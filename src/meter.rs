@@ -438,9 +438,13 @@ pub const SPEC_JITTER_TAU_S: f32 = 0.08;
 /// while the 1.4 s deep band moved ~1 % per frame ("very sluggish").
 pub const SPEC_INTEGRATION_S: f32 = 0.25;
 /// v162: number of points in the equal-per-octave DISPLAY resample
-/// (see [`Spectrum::resample_log`]). Chosen larger than any realistic
-/// panel width (≈450 px in the wide master), so the point count no
-/// longer depends on width and spacing is uniform at every frequency.
+/// (see [`Spectrum::resample_log`]). The point count does not depend on
+/// width and spacing is uniform at every frequency. POINTS mode paints
+/// `floor(width / SPEC_BAR_PITCH_PX)` bars clamped to this count, so a
+/// panel wider than 1024 x 3 = 3072 pt (4K at 1x, ultrawide) leaves its
+/// right edge unpainted — measured 2026-12-14: 3840 pt covers 80 %, 5485 pt
+/// 56 %; filed as card t_fe7afbbb (the unclamped bar mapping has empty
+/// bars past 3072 pt, which is why the painters clamp).
 pub const DISPLAY_POINTS: usize = 1024;
 /// v162: frequency span of the display grid (the range `paint_spectrum`
 /// draws its log axis over; the resample grid matches it exactly).
@@ -606,8 +610,11 @@ impl SpecBand {
             })
             .unzip();
         // Usable bin slice for this band's frequency range, clamped so the
-        // slice is never empty and never past Nyquist (defensive for
-        // degenerate rates; real JACK backends are >= 8 kHz).
+        // slice is never empty and never past Nyquist at ANY rate (measured
+        // 2026-12-14: Spectrum::new + 100 pushes + resample_log at 1 / 8 /
+        // 40 / 61 / 62 / 100 / 4000 / 8000 / 22050 / 44100 / 96000 / 384000
+        // Hz all construct and stay finite over 1024 cells; pinned by
+        // v480_spectrum_survives_degenerate_rates).
         let bin_lo = ((f_lo * n as f32 / sr).ceil() as usize).clamp(1, n / 2 - 1);
         let bin_hi = ((f_hi * n as f32 / sr).floor() as usize + 1).clamp(bin_lo + 1, n / 2);
         let slice = bin_hi - bin_lo;
@@ -709,8 +716,10 @@ fn build_bands(sr: f32) -> Vec<SpecBand> {
         f_lo *= 2.0;
     }
     if raw.is_empty() {
-        // Degenerate rates (Nyquist <= SPEC_F_MIN — unreachable for real
-        // JACK backends): one minimal band so the bank is never empty.
+        // Degenerate rates (Nyquist <= SPEC_F_MIN, i.e. sr <= 60 Hz — no
+        // real backend reports one, but it is constructible and pinned by
+        // v480_spectrum_survives_degenerate_rates): one minimal band so the
+        // bank is never empty.
         raw.push((SPEC_F_MIN, nyq.max(SPEC_F_MIN * 1.01), 4));
     }
     // Merge adjacent same-size bands (lossless: identical FFT of the
@@ -1089,8 +1098,11 @@ fn smooth_kernel_w(r: i64, k: i64) -> f32 {
 /// Lock-free single-producer / single-consumer ring of interleaved
 /// stereo master samples: the RT thread writes every block after master
 /// gain, the GUI drains it once per frame. Overflow drops NEW samples
-/// (the RT thread never blocks, waits, or re-reads a mutex); at ~1.4 s
-/// capacity a stalled UI only ever loses meter resolution.
+/// (the RT thread never blocks, waits, or re-reads a mutex). Capacity is
+/// ~1.4 s (65536 frames @48 kHz): a UI stall LONGER than that drops the
+/// newest audio, which is then absent from LUFS and the spectrum. Pinned by
+/// `meter_ring_wrap_and_overflow_drop`; the tier-paced pump keeps normal
+/// frames far below it (the `v324_` pump pins assert zero ring drops).
 ///
 /// Storage is one `AtomicU32` per sample (f32 bit patterns), so there is
 /// no unsafe aliasing anywhere.
@@ -1371,7 +1383,8 @@ mod tests {
         }
     }
 
-    // ---- v294 probe (temporary) ----
+    // ---- v294 test helpers (permanent): PinkGen + band readback, shared by
+    // the v294 / v326 jitter + rise pins below ----
     struct PinkGen(u64, [f32; 7]);
     impl PinkGen {
         fn new(seed: u64) -> Self { Self(seed, [0.0; 7]) }
@@ -1895,6 +1908,9 @@ mod tests {
             s.push(&block);
         }
         let push_us = t.elapsed().as_secs_f64() * 1e6 / N as f64;
+        // Re-measured 2026-12-14 (citest, this host): push 0.46 us/block,
+        // refresh 1035.8 us/frame — the `Spectrum::new` ~1082 us figure holds
+        // within run noise.
         // v326 (card t_3538b47b): the refresh loop INTERLEAVES a push —
         // since v294 a refresh that follows no new audio skips every
         // primed band (dt <= 0 gate), so a push-less loop measured the
@@ -3308,5 +3324,27 @@ mod tests {
             "frames_available must never be plain pub (v345)"
         );
         assert!(src.contains(concat!("pub(crate) fn ", "frames_available(")));
+    }
+
+    /// v480 (card t_c8ce0bf0, kit/meter comment sweep): the "defensive for
+    /// degenerate rates" comments in `SpecBand::new` / the band-bank builder
+    /// were an unmeasured dismissal. Measured: the analyzer constructs,
+    /// ingests and projects at every rate from 1 Hz to 384 kHz — no panic,
+    /// 1024 finite display cells. This pin is the proof the comments cite.
+    #[test]
+    fn v480_spectrum_survives_degenerate_rates() {
+        for sr in [1u32, 8, 40, 61, 62, 100, 4_000, 8_000, 22_050, 44_100, 96_000, 384_000] {
+            let mut s = Spectrum::new(sr);
+            let blk = vec![0.25f32; 2 * 480];
+            for _ in 0..100 {
+                s.push(&blk);
+                s.refresh(0.0);
+            }
+            let (mut db, mut pk) = (Vec::new(), Vec::new());
+            s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
+            assert_eq!(db.len(), DISPLAY_POINTS, "sr {sr}: display cell count");
+            assert!(db.iter().all(|x| x.is_finite()), "sr {sr}: non-finite dB cell");
+            assert!(pk.iter().all(|x| x.is_finite()), "sr {sr}: non-finite peak cell");
+        }
     }
 }
