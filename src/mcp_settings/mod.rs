@@ -109,6 +109,7 @@ pub const LIVE: &[&str] = &[
     "rec_src",
     "rec_prev",
     "rec_loop",
+    "rec_loop_all",
     "value_binds",
     "drum",
     "show_drums",
