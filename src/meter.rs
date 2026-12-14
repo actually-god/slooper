@@ -438,9 +438,11 @@ pub const SPEC_JITTER_TAU_S: f32 = 0.08;
 /// while the 1.4 s deep band moved ~1 % per frame ("very sluggish").
 pub const SPEC_INTEGRATION_S: f32 = 0.25;
 /// v162: number of points in the equal-per-octave DISPLAY resample
-/// (see [`Spectrum::resample_log`]). Chosen larger than any realistic
-/// panel width (≈450 px in the wide master), so the point count no
-/// longer depends on width and spacing is uniform at every frequency.
+/// (see [`Spectrum::resample_log`]). The point count does not depend on
+/// width and spacing is uniform at every frequency. NOT larger than every
+/// panel: above 3072 pt (4K / ultrawide) the POINTS bar count would
+/// exceed it, so [`spec_bar_geometry`] (v510) caps the bars here and
+/// widens their pitch instead.
 pub const DISPLAY_POINTS: usize = 1024;
 /// v162: frequency span of the display grid (the range `paint_spectrum`
 /// draws its log axis over; the resample grid matches it exactly).
@@ -479,11 +481,20 @@ pub const SPEC_BAR_PITCH_PX: f32 = 3.0;
 
 /// v274: the bar geometry for a panel `width` px wide — THE one mapping
 /// both the master painter and (mirrored) the plugin analysers use:
-/// `n_bars = max(1, floor(width / SPEC_BAR_PITCH_PX))`, `pitch =
-/// width / n_bars` (∈ [pitch_px, pitch_px·(1 + 1/n_bars))), so the bars
-/// tile the panel EXACTLY and every bar is the same width.
+/// `n_bars = clamp(floor(width / SPEC_BAR_PITCH_PX), 1, DISPLAY_POINTS)`,
+/// `pitch = width / n_bars` (∈ [pitch_px, pitch_px·(1 + 1/n_bars)) up to
+/// 3072 pt; `width / 1024` beyond — v510), so the bars tile the panel
+/// EXACTLY, every bar is the same width and owns at least one cell.
 pub fn spec_bar_geometry(width: f32) -> (usize, f32) {
-    let n = ((width / SPEC_BAR_PITCH_PX).floor() as usize).max(1);
+    // v510 (card t_fe7afbbb): the bar count is CAPPED at the display grid.
+    // Past `DISPLAY_POINTS * SPEC_BAR_PITCH_PX` = 3072 pt the uncapped law
+    // yields more bars than cells, so `spec_bar_first_cell` returns EMPTY
+    // bars and the painters (which clamped to npts) left the right 20-44 %
+    // of a 4K/ultrawide panel unpainted. Capping HERE (the one geometry
+    // home) widens the pitch to `width / DISPLAY_POINTS` instead: every
+    // bar owns >= 1 cell, bars still tile the panel exactly and stay
+    // equal-width; widths <= 3072 are identical to the v274 law.
+    let n = ((width / SPEC_BAR_PITCH_PX).floor() as usize).clamp(1, DISPLAY_POINTS);
     (n, width / n as f32)
 }
 
@@ -2085,6 +2096,24 @@ mod tests {
     /// pixel width at any panel size, bars tile the panel exactly, and
     /// the cell→bar mapping is exact-integer, contiguous, monotone and
     /// mutually inverse (no float drift at grid boundaries).
+    #[test]
+    fn v510_bar_geometry_every_bar_owns_a_cell_at_any_width() {
+        use crate::meter::{spec_bar_first_cell, spec_bar_geometry, DISPLAY_POINTS};
+        for &w in &[3071.0f32, 3072.0, 3100.0, 3840.0, 5485.0, 7680.0] {
+            let (n, pitch) = spec_bar_geometry(w);
+            assert!(n >= 1 && n <= DISPLAY_POINTS, "width {w}: {n} bars vs 1024 cells");
+            assert!((pitch * n as f32 - w).abs() < 1e-2, "width {w}: bars must tile");
+            for j in 0..n {
+                let c0 = spec_bar_first_cell(j, DISPLAY_POINTS, n);
+                let c1 = spec_bar_first_cell(j + 1, DISPLAY_POINTS, n);
+                assert!(c0 < c1, "width {w}: bar {j} empty");
+            }
+        }
+        // v274 law kept for widths <= 3072
+        assert_eq!(spec_bar_geometry(1440.0).0, 480);
+        assert_eq!(spec_bar_geometry(3072.0), (1024, 3.0));
+    }
+
     #[test]
     fn v274_bar_geometry_equal_width() {
         use crate::meter::{
