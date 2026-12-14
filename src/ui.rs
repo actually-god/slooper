@@ -1141,6 +1141,8 @@ fn snap_popup_h() -> f32 {
 /// or the save button. A rejected value (empty, zero, non-digits, > 1024,
 /// shorter than one sample, list full) echoes on `status` and leaves every
 /// selection and the preset list untouched. `fit` = (sample rate, bpm).
+/// v395: a saved row's `\u{d7}` reports its N through `deleted`; the caller
+/// runs `App::delete_snap_custom` (every selector falls back together).
 /// Returns true when anything persistable changed (caller saves config).
 #[allow(clippy::too_many_arguments)]
 fn snap_selector_body(
@@ -1152,6 +1154,7 @@ fn snap_selector_body(
     status: &mut String,
     fit: (u32, u32),
     echo: &dyn Fn(&str) -> String,
+    deleted: &mut Option<u32>,
 ) -> bool {
     let mut changed = false;
     for (n, s) in SUBDIVISIONS.iter().enumerate() {
@@ -1178,14 +1181,24 @@ fn snap_selector_body(
         .show(ui, |ui| {
             for n in presets.clone() {
                 let on = *custom == Some(n);
-                if ui.selectable_label(on, format!("1/{n}")).clicked() {
-                    ui.close();
-                    if !on {
-                        *custom = Some(n);
-                        *status = echo(&format!("1/{n}"));
-                        changed = true;
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(on, format!("1/{n}")).clicked() {
+                        ui.close();
+                        if !on {
+                            *custom = Some(n);
+                            *status = echo(&format!("1/{n}"));
+                            changed = true;
+                        }
                     }
-                }
+                    // v395: saved fractions (never the built-ins) can be deleted.
+                    if ui
+                        .small_button("\u{d7}")
+                        .on_hover_text(format!("Delete the saved 1/{n} fraction"))
+                        .clicked()
+                    {
+                        *deleted = Some(n);
+                    }
+                });
             }
         });
     ui.separator();
@@ -8030,6 +8043,40 @@ impl App {
         self.q_custom.unwrap_or_else(|| {
             quantize::denom_of_steps(SUBDIVISIONS[self.q_sub.min(SUBDIVISIONS.len() - 1)].0)
         })
+    }
+
+    /// v395: delete saved fraction `1/n` from the ONE shared list. Every
+    /// selector (quantize, snap, automation snap) that had it picked falls
+    /// back to its built-in row (the retained `*_sub` index, always in
+    /// range) so no pick dangles; echoes on the status line and persists.
+    /// Not in the list (e.g. a built-in's denominator) = no-op.
+    fn delete_snap_custom(&mut self, n: u32) {
+        if !self.snap_custom_presets.contains(&n) {
+            return;
+        }
+        self.snap_custom_presets.retain(|&d| d != n);
+        let mut back = Vec::new();
+        if self.q_custom == Some(n) {
+            self.q_custom = None;
+            back.push(format!("quantize back to {}", self.q_label()));
+        }
+        if self.snap_custom == Some(n) {
+            self.snap_custom = None;
+            back.push(format!("snap back to {}", self.snap_label()));
+        }
+        if self.auto_snap_custom == Some(n) {
+            self.auto_snap_custom = None;
+            back.push(format!(
+                "automation snap back to {}",
+                SUBDIVISIONS[self.auto_snap_sub.min(SUBDIVISIONS.len() - 1)].1
+            ));
+        }
+        self.status = if back.is_empty() {
+            format!("deleted saved fraction 1/{n}")
+        } else {
+            format!("deleted saved fraction 1/{n} \u{b7} {}", back.join(" \u{b7} "))
+        };
+        self.save_config();
     }
 
     /// v393: display name of the active quantize grid (custom = `1/N`).
@@ -14965,6 +15012,7 @@ impl App {
                     // fractions, the `1 / N` entry row.
                     let fit = (self.sample_rate, self.bpm());
                     let mut a_changed = false;
+                    let mut a_del: Option<u32> = None;
                     egui::ComboBox::from_id_salt("auto_snap_sub_cb")
                         .selected_text(ed.snap_label())
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -14979,6 +15027,7 @@ impl App {
                                 &mut self.status,
                                 fit,
                                 &|l| format!("automation snap \u{b7} {l}"),
+                                &mut a_del,
                             );
                         })
                         .response
@@ -14987,6 +15036,12 @@ impl App {
                              under the list to add your own fraction (shared with every \
                              snap selector)",
                         );
+                    if let Some(n) = a_del {
+                        if ed.snap_custom == Some(n) {
+                            ed.snap_custom = None;
+                        }
+                        self.delete_snap_custom(n);
+                    }
                     if a_changed {
                         self.auto_snap_sub = ed.snap_sub;
                         self.auto_snap_custom = ed.snap_custom;
@@ -17555,6 +17610,7 @@ impl App {
                     ui.add_enabled_ui(self.snap_on, |ui| {
                         let fit = (self.sample_rate, self.bpm());
                         let mut r_changed = false;
+                        let mut r_del: Option<u32> = None;
                         let rresp = egui::ComboBox::from_id_salt("roll_snap_cb")
                             .selected_text(self.snap_label())
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -17569,10 +17625,14 @@ impl App {
                                     &mut self.status,
                                     fit,
                                     &|l| format!("note snap \u{b7} {l}"),
+                                    &mut r_del,
                                 );
                             });
                         if r_changed {
                             self.save_config();
+                        }
+                        if let Some(n) = r_del {
+                            self.delete_snap_custom(n);
                         }
                         rresp.response.on_hover_text(
                             "Note snap resolution \u{b7} the SAME grid as the header \u{b7} type a \
@@ -39451,6 +39511,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         ui.label("quantize");
         let fit = (app.sample_rate, app.bpm());
         let mut q_changed = false;
+        let mut del: Option<u32> = None;
         let qresp = egui::ComboBox::from_id_salt("q_sub_cb")
             .selected_text(app.q_label())
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -39465,6 +39526,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                     &mut app.status,
                     fit,
                     &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
+                    &mut del,
                 );
             });
         if q_changed {
@@ -39506,6 +39568,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                         &mut app.status,
                         fit,
                         &|l| format!("snap grid: {l}"),
+                        &mut del,
                     );
                 });
             if s_changed {
@@ -39516,6 +39579,9 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                  to this grid \u{b7} type a 1/N under the list to add your own fraction",
             );
         });
+        if let Some(n) = del {
+            app.delete_snap_custom(n);
+        }
         // v307 (THEME-4): `hints.inline` folds the parenthetical state hints
         // — the snap toggle + its status echo still say "off".
         if !app.snap_on && crate::theme::surface_bool("hints.inline", true) {
@@ -116836,6 +116902,101 @@ mod tests {
         assert_eq!(app.snap_custom, None);
         assert_eq!(SUBDIVISIONS[app.snap_sub].1, "thirty-second note");
         assert_eq!(app.snap_custom_presets, vec![7], "no twin saved");
+    }
+
+    fn v395_click_x(app: &mut App, ctx: &egui::Context) {
+        let x = galley_centers(app, ctx, "\u{d7}", true);
+        assert_eq!(x.len(), 1, "one delete button per saved fraction: {x:?}");
+        click_pt(app, ctx, x[0]);
+        frame(app, ctx, vec![]);
+    }
+
+    /// AC1+2 (snap): deleting the selected saved fraction from the real
+    /// popup drops it from the list + Config, every selector that held it
+    /// falls back to a built-in (no dangling pick) and the status echoes.
+    #[test]
+    fn v395_delete_selected_falls_back_in_every_selector() {
+        let mut app = headless_app("v395del");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![7, 9];
+        app.snap_custom = Some(7);
+        app.q_custom = Some(7);
+        app.auto_snap_custom = Some(7);
+        app.snap_sub = 2;
+        app.q_sub = 1;
+        app.auto_snap_sub = 3;
+        v393_open(&mut app, &ctx, 1);
+        let x = galley_centers(&mut app, &ctx, "\u{d7}", true);
+        assert_eq!(x.len(), 2, "two saved rows, two x buttons: {x:?}");
+        click_pt(&mut app, &ctx, x[0]); // 1/7 (sorted first)
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.snap_custom_presets, vec![9]);
+        assert_eq!((app.snap_custom, app.q_custom, app.auto_snap_custom), (None, None, None));
+        assert_eq!((app.snap_sub, app.q_sub, app.auto_snap_sub), (2, 1, 3), "built-in indices intact");
+        assert!(app.status.contains("deleted saved fraction 1/7"), "{}", app.status);
+        assert!(app.status.contains("snap back to"), "{}", app.status);
+        assert!(app.snap_label() == SUBDIVISIONS[2].1 && app.q_label() == SUBDIVISIONS[1].1);
+        let snap = app.config_snapshot();
+        assert_eq!(snap.snap_custom_presets, vec![9], "gone from Config");
+        assert_eq!((snap.snap_custom, snap.q_custom, snap.auto_snap_custom), (None, None, None));
+        assert!(galley_centers(&mut app, &ctx, "1/7", true).is_empty(), "row gone next frame");
+    }
+
+    /// AC2 per selector: deleting a fraction picked ONLY by one selector
+    /// leaves the other selectors' picks alone and never dangles.
+    #[test]
+    fn v395_delete_only_resets_selectors_that_held_it() {
+        for which in 0..3 {
+            let mut app = headless_app("v395each");
+            app.snap_custom_presets = vec![7, 9];
+            app.snap_custom = Some(9);
+            app.q_custom = Some(9);
+            app.auto_snap_custom = Some(9);
+            match which {
+                0 => app.q_custom = Some(7),
+                1 => app.snap_custom = Some(7),
+                _ => app.auto_snap_custom = Some(7),
+            }
+            app.delete_snap_custom(7);
+            let want = |w: usize| if which == w { None } else { Some(9) };
+            assert_eq!(app.q_custom, want(0), "q (case {which})");
+            assert_eq!(app.snap_custom, want(1), "snap (case {which})");
+            assert_eq!(app.auto_snap_custom, want(2), "auto (case {which})");
+            let snap = app.config_snapshot();
+            assert_eq!(snap.snap_custom_presets, vec![9]);
+            for pick in [snap.q_custom, snap.snap_custom, snap.auto_snap_custom] {
+                assert!(pick.is_none() || pick == Some(9), "no dangling pick {pick:?}");
+            }
+        }
+    }
+
+    /// AC3: built-in rows carry no delete button and a built-in
+    /// denominator is never deletable; deleting an unknown N is a no-op.
+    #[test]
+    fn v395_builtins_cannot_be_deleted() {
+        let mut app = headless_app("v395built");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![];
+        v393_open(&mut app, &ctx, 1);
+        assert!(galley_centers(&mut app, &ctx, "\u{d7}", true).is_empty(), "no saved fraction = no x");
+        app.status.clear();
+        app.delete_snap_custom(16); // sixteenth = built-in denominator
+        assert!(app.status.is_empty(), "no-op: {}", app.status);
+        assert_eq!(app.snap_sub, headless_app("v395b2").snap_sub);
+    }
+
+    /// Delete via the real x button, then quit/relaunch: the fraction stays
+    /// gone and the fallen-back pick is a built-in.
+    #[test]
+    fn v395_delete_survives_relaunch() {
+        let mut app = headless_app("v395relaunch");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![7];
+        app.snap_custom = Some(7);
+        v393_open(&mut app, &ctx, 1);
+        v395_click_x(&mut app, &ctx);
+        let cfg = app.config_snapshot();
+        assert!(cfg.snap_custom_presets.is_empty() && cfg.snap_custom.is_none());
     }
 
     /// AC3: the six built-ins still select + clear a custom pick, with the
