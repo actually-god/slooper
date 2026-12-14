@@ -1015,7 +1015,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `End` | playhead to the end of the selection (loop / project end when nothing is selected) |
 | `Ctrl+S` | save project (name prompt on first save) |
 | `Ctrl+Shift+S` | save under a new name |
-| `Delete` | remove all selected clips |
+| `Delete` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. Asset rack rows are not Delete targets (use their menu) |
 | `Ctrl` + `Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl` + `Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips |
@@ -1029,8 +1029,16 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `ArrowLeft` / `ArrowRight` | nudge the selection one snap unit earlier / later — selected grid clips (snap off = one sample), the focused piano roll's notes, or the automation curve's selected node while the pointer is over the canvas; **Shift** = one bar (a beat in the roll). Holding the key repeats; the group clamps together at the start (rebindable: *nudge …* rows under editing) |
 | `ArrowUp` / `ArrowDown` | piano roll: selected notes one semitone up / down (**Shift** = an octave; `PageUp`/`PageDown` still jump an octave); automation: the selected node's value 1 % of the range (**Shift** = 10 %); inert on the grid |
 
-While the **piano roll has focus**, `Ctrl + A/C/V` and `Delete` edit notes
-instead — `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note edits (the roll keeps its own history, separate from the project's) — and transport keys stay quiet until focus leaves the roll.
+While the **piano roll has focus**, `Ctrl + A/C/X/V` and `Delete` edit notes
+instead — `Ctrl+X` cuts the selected notes (copy, then delete; an empty selection
+answers in the status line) — and `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note
+edits (the roll keeps its own history, separate from the project's). Transport keys
+stay quiet until focus leaves the roll.
+
+**Confirm dialogs block the keyboard.** While a "are you sure?" dialog is open
+(for example *Remove child track?* or *Delete asset?*), Space, Delete, Backspace
+and the clipboard keys do nothing to the window behind it. `Escape` answers No, and
+the dialog's own buttons still work.
 
 ## MIDI control
 
