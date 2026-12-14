@@ -76,7 +76,8 @@ and a Linux tarball.
 - **Mixer & routing** — per-track vol/gain/pan/solo, a **Route** popup that
   sends a track to MASTER, other tracks, several at once or nowhere, and a
   listen-only **SC** popup that keys effects and hosted plugins from other
-  tracks. The master channel has its own effect chain, peak/RMS/LUFS meters
+  tracks — for the whole chain, or scoped to one effect. The master
+  channel has its own effect chain, peak/RMS/LUFS meters
   and an inspectable spectrum (hold-click readout, peak hold); the mixer
   window flips between strip and column layouts on `F9`.
 - **Dock everything** — panels dock to any edge, float, or tab-group; named
