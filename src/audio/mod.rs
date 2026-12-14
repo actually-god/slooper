@@ -8168,7 +8168,7 @@ impl Proc {
         // emitted so playhead crossings — while playing OR while scrubbing —
         // fire exactly one click each. Re-anchored on transport starts and
         // seeks (the position jump itself must not burst-fire).
-        // v421: the click grid is the pure `tempo::metro::MetroGrid` seam —
+        // v422: the click grid is the pure `tempo::metro::MetroGrid` seam —
         // one tempo (legacy, byte-identical) or the published map's sections
         // (clicks + accents restart at every section downbeat). The tempo
         // curve (`auto.tempo`) still overrides the playing section's spacing.
