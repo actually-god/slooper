@@ -40931,7 +40931,6 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
             clip_props_strip(ui, app);
         });
-        ui.separator();
         // v335 (card t_a4c0609e): the v68 center-area mix-page takeover
         // is RETIRED — the grid is never replaced; both mixer layouts
         // live inside the mixer subwindow (`mixer_window_body`).
@@ -49765,12 +49764,17 @@ mod tests {
             .expect("master registered");
         let dr = app.dock_rects[mi];
         let r = if dr[2] > 8.0 { dr } else { win_rect(&app, mi) };
+        // v457: the zeroize "0" is the LEFTMOST "0" inside the master rect
+        // (its left gutter). A first-match find went fragile once the header
+        // lost its rule row: a mixer-column "0" 9 px higher slid into the
+        // rect's top edge and won the probe.
         let z = galley_centers(&mut app, &ctx, "0", true)
             .into_iter()
-            .find(|c| {
+            .filter(|c| {
                 egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
                     .contains(*c)
             })
+            .min_by(|a, b| a.x.total_cmp(&b.x))
             .expect("MASTER OUT's \"0\" zeroize button is painted");
         frame(
             &mut app,
@@ -122995,6 +122999,100 @@ mod tests {
             assert!(!vb.contains(gone), "view_buttons must not carry {gone}");
         }
         assert!(vb.contains(concat!(".button(\"Ex", "port\")")), "Export stays");
+    }
+
+    /// v457 (card t_d684b376, UI sweep main/header): the main GUI's stacked
+    /// header rows are top bar -> grid toolbar -> (clip-props strip while one
+    /// clip is selected) -> ruler. The `ui.separator()` rule that used to sit
+    /// between the strip and the ruler (a 4th stacked row of pure chrome:
+    /// ~9 px of dead height at every window size) is retired - the ruler is
+    /// itself the boundary. Pins the consolidated geometry at the default
+    /// frame (ruler top, header height) and overlap-freeness at the default,
+    /// the 780x480 floor and the 853-px fold, with every strip control still
+    /// painted (reachable).
+    #[test]
+    fn v457_main_header_rows_consolidated_no_overlap() {
+        // Scan one frame at `size`; returns (text, rect) of every galley.
+        fn scan(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<(String, egui::Rect)> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let hits = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        egui::Rect::from_min_size(t.pos + t.galley.rect.min.to_vec2(), t.galley.rect.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            hits
+        }
+        let mut app = headless_app("v457hdr");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        for w in 0..win_count(&app) {
+            set_visible(&mut app, w, false);
+        }
+        frame(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        // (a) nothing selected: topbar + toolbar only -> ruler hugs the toolbar.
+        app.sel_clips.clear();
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let rr = app.ruler_rect.expect("ruler painted");
+        assert!(rr.min.y <= 78.0, "2-row header: ruler top {:.1} must stay <= 78 (was 86 with the rule)", rr.min.y);
+        // (b) one clip selected: the strip is the third (and last) header row.
+        app.select_one((0, 0, 0));
+        for (w, h) in [(1440.0f32, 853.0f32), (1440.0, 2600.0), (780.0, 480.0), (900.0, 853.0)] {
+            for _ in 0..3 {
+                scan(&mut app, &ctx, egui::vec2(w, h));
+            }
+            let hits = scan(&mut app, &ctx, egui::vec2(w, h));
+            let rr = app.ruler_rect.expect("ruler painted");
+            let tool = hits.iter().find(|(t, _)| t == "Automation").expect("toolbar row paints").1;
+            assert!(tool.max.y <= rr.min.y, "{w}x{h}: toolbar {tool:?} clear of the ruler {rr:?}");
+            let mut strip_bottom = tool.max.y;
+            for needle in ["gain", "fade in", "fade out"] {
+                let r = hits
+                    .iter()
+                    .filter(|(t, r)| t.contains(needle) && r.min.y > tool.max.y)
+                    .map(|(_, r)| *r)
+                    .next();
+                let r = r.unwrap_or_else(|| panic!("{w}x{h}: strip control {needle:?} must stay painted (reachable)"));
+                assert!(r.max.y <= rr.min.y + 0.5, "{w}x{h}: {needle:?} {r:?} overlaps the ruler {rr:?}");
+                strip_bottom = strip_bottom.max(r.max.y);
+            }
+            // Header height: strip bottom -> ruler top is the item gap only (no rule row).
+            assert!(
+                rr.min.y - strip_bottom <= 8.0,
+                "{w}x{h}: {:.1} px between the strip and the ruler - a stacked rule/row crept back",
+                rr.min.y - strip_bottom
+            );
+            if (w, h) == (1440.0, 853.0) {
+                assert!(rr.min.y <= 99.0, "3-row header: ruler top {:.1} must stay <= 99 (was 105.8)", rr.min.y);
+            }
+        }
+        // Source polarity (needles split so this pin never matches itself):
+        // no ui.separator() between the strip call and the timeline math.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
+        let cp = &prod[prod.find(concat!("fn central_", "panels(")).unwrap()..];
+        let seam = &cp[cp.find(concat!("clip_props_", "strip(ui, app);")).unwrap()
+            ..cp.find(concat!("let sr = app.", "sample_rate.max(1) as f64;")).unwrap()];
+        assert!(!seam.contains(concat!("ui.sepa", "rator()")), "no rule row between the clip strip and the ruler");
     }
 }
 
