@@ -8,7 +8,7 @@ key map, drum kits, MIDI patterns, the transport (play / stop / seek / tempo)
 and project save / load, plus live backend health (xruns / DSP load). It is
 off by default — no socket is opened until you tick it in Settings.
 
-The registry today exposes **68 tools**; every one is documented below,
+The registry today exposes **72 tools**; every one is documented below,
 generated from the live registry itself.
 
 ## Enable it
@@ -606,6 +606,51 @@ No arguments.
 | `name` | string | no | a project name from project.list |
 | `path` | string | no | absolute path of a .slooper file (alternative to name) |
 | `slices` | object | no | optional {instruments, synth_setup, bindings, mixer, fx, drum, tempo: bool} — false skips that setup slice |
+
+### tempo.* — the tempo map (time sections)
+
+A project's tempo map is one or more stepped **time sections**, each with its
+own bpm and time signature, starting on a whole bar. Section 0 always starts
+at bar 1 and is the one the top-bar bpm / beat boxes edit; the "+ time" button
+and the ruler markers add and edit the rest. These tools ride the same seam,
+so an edit lands in the grid, the engine, the metronome and the project save,
+and each call is ONE undo step. `index` is 0-based; `bar` is the 1-based bar
+number a section starts on. Out-of-range values are refused, never clamped.
+
+#### `tempo.sections.list`
+*read.* The project's tempo map: every time section in order — index (0-based), bar (1-based bar it starts on), bpm, beats (per bar), den (beat unit: 1|2|4|8|16), sub (metronome clicks per beat) — plus the count. A project with no added sections has exactly one (index 0). Read-only.
+
+No arguments.
+
+#### `tempo.sections.add`
+*write.* Add a time section starting at the 1-based `bar` (>= 2: bar 1 belongs to section 0), through the '+ time' button's own seam. The new section inherits the section it splits; any of bpm / beats / den / sub given overrides that. Refused when a section already starts on that bar or the map is full (64 sections). One undo step. Echoes the observed post-change map.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `bar` | integer | yes | 1-based bar the section starts on (2..=10000) |
+| `beats` | integer | no | beats per bar 1..=16 (default: inherited) |
+| `bpm` | integer | no | tempo 20..=300 (default: inherited) |
+| `den` | integer | no | beat unit 1\|2\|4\|8\|16 (default: inherited) |
+| `sub` | integer | no | metronome clicks per beat 1..=16 (default: inherited) |
+
+#### `tempo.sections.set`
+*write.* Edit one time section (the marker popover / top-bar boxes' seam): any subset of bpm / beats / den / sub, and `bar` to MOVE a section after the first to another 1-based bar (strictly between its neighbours). At least one field is required; section 0 cannot move. Validated before anything is applied. One undo step. Echoes the observed post-change map.
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `index` | integer | yes | 0-based section index (tempo.sections.list) |
+| `bar` | integer | no | move the section to start on this 1-based bar (index >= 1 only) |
+| `beats` | integer | no | beats per bar 1..=16 |
+| `bpm` | integer | no | tempo 20..=300 |
+| `den` | integer | no | beat unit 1\|2\|4\|8\|16 |
+| `sub` | integer | no | metronome clicks per beat 1..=16 |
+
+#### `tempo.sections.remove`
+*write.* Remove time section `index` (>= 1; section 0 is permanent): the previous section extends over its bars. One undo step. Echoes the observed post-change map. Destructive (replaces/overwrites state).
+
+| argument | type | required | notes |
+| --- | --- | --- | --- |
+| `index` | integer | yes | 0-based section index, >= 1 |
 
 ### clips.* — arrangement clips: list, move, split, delete, trim
 
