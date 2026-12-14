@@ -17608,6 +17608,13 @@ mod v420_tests {
         Note { ch: 0, note: 60, vel: 100, press: 0, start, len, bend: None }
     }
 
+    /// v429: only `Rhythm` clips walk the map — the v420 map pins use these.
+    fn rhythm_clip(pos: u64) -> Clip {
+        let mut c = Clip::new(0, pos);
+        c.follow = crate::tempo::Follow::Rhythm;
+        c
+    }
+
     /// Notes at every quarter of a 12-quarter pattern (bar 0-1 = 8 quarters
     /// at 120, then 4 quarters at 90).
     fn pat12() -> Pattern {
@@ -17634,7 +17641,7 @@ mod v420_tests {
         let (b1, _) = c.section_bounds(1);
         assert_eq!(b1, 192_000, "2 bars x 4 q x 24000 spq");
         let pat = pat12();
-        let cl = Clip::new(0, 0);
+        let cl = rhythm_clip(0);
         let mut ev = Vec::new();
         stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
         let got = ons(&ev);
@@ -17669,7 +17676,7 @@ mod v420_tests {
         // starts 1 quarter before the boundary, 3 quarters long
         pat.notes.push(note(7 * PPQ as u32, 3 * PPQ as u32));
         let mut ev = Vec::new();
-        stage_midi_events(&pat, &Clip::new(0, 0), SR, TickCtx::new(Some(&c), SR), &mut ev);
+        stage_midi_events(&pat, &rhythm_clip(0), SR, TickCtx::new(Some(&c), SR), &mut ev);
         let on = ev.iter().find(|e| e.1 == 3).unwrap().0;
         let off = ev.iter().find(|e| e.1 == 0).unwrap().0;
         assert_eq!(on, 7 * 24_000);
@@ -17684,7 +17691,7 @@ mod v420_tests {
         let c = two_sections().compile(SR);
         let mut pat = Pattern::new(120); // authored at 120, plays at 90
         pat.notes.push(note(PPQ as u32, 120));
-        let cl = Clip::new(0, 200_000);
+        let cl = rhythm_clip(200_000);
         let mut ev = Vec::new();
         stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
         assert_eq!(ons(&ev), vec![200_000 + 32_000]);
@@ -17696,7 +17703,7 @@ mod v420_tests {
     fn v420_cut_head_walks_from_the_clip_start() {
         let c = two_sections().compile(SR);
         let pat = pat12();
-        let mut cl = Clip::new(0, 100_000);
+        let mut cl = rhythm_clip(100_000);
         cl.cut = 48_000; // 2 quarters of pattern time at 120 bpm
         let mut ev = Vec::new();
         stage_midi_events(&pat, &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
@@ -17747,7 +17754,7 @@ mod v420_tests {
         let c = two_sections().compile(SR);
         let pat = pat12();
         let mut arr = Arrangement::default();
-        arr.insert(0, 0, Clip::new(0, 0));
+        arr.insert(0, 0, rhythm_clip(0));
         let cache: Vec<Option<Arc<Pattern>>> = vec![Some(Arc::new(pat))];
         const BLOCK: usize = 512;
         let mut abs = Vec::new();
@@ -17800,5 +17807,128 @@ mod v420_tests {
         let s1 = offline_sync(&e, SR, 192_000 + 32_000); // 1 quarter into 3/4 @ 90
         assert_eq!((s1.bpm, s1.beats_per_bar), (90.0, 3.0));
         assert!((s1.pos_beats - 9.0).abs() < 1e-9, "pos_beats {}", s1.pos_beats);
+    }
+}
+
+/// v429 (tm-toggle-midi, t_4f26892d): MIDI clips honor the per-clip
+/// preserve-rhythm / preserve-time toggle across a tempo change.
+#[cfg(test)]
+mod v429_tests {
+    use super::*;
+    use crate::arrange::{Arrangement, Clip};
+    use crate::midipat::{Note, Pattern, PPQ};
+    use crate::tempo::{Follow, TempoMap, TickCtx};
+
+    const SR: u32 = 48_000;
+
+    /// 120 bpm for 2 bars of 4/4, then 60 bpm.
+    fn map() -> TempoMap {
+        let mut m = TempoMap::single(120, 4, 1);
+        let b = m.insert(2).unwrap();
+        m.set(b, 60, 4, 4, 1).unwrap();
+        m
+    }
+
+    fn pat() -> Pattern {
+        let mut p = Pattern::new(120);
+        p.len_ticks = 12 * PPQ as u32;
+        for q in 0..12u32 {
+            p.notes.push(Note { ch: 0, note: 60, vel: 100, press: 0, start: q * PPQ as u32, len: 120, bend: None });
+        }
+        p
+    }
+
+    fn ons(ev: &[(u64, u8, u8, u8, u8)]) -> Vec<u64> {
+        let mut v: Vec<u64> = ev.iter().filter(|e| e.1 == 3).map(|e| e.0).collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn stage(mode: Follow) -> Vec<u64> {
+        let c = map().compile(SR);
+        let mut cl = Clip::new(0, 0);
+        cl.follow = mode;
+        let mut ev = Vec::new();
+        stage_midi_events(&pat(), &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
+        ons(&ev)
+    }
+
+    /// RHYTHM: beat positions kept, wall-time stretches - notes after the
+    /// boundary (bar 2 = 192000) sit 48000 samples apart (60 bpm).
+    #[test]
+    fn v429_rhythm_clip_keeps_beats_and_stretches_wall_time() {
+        let got = stage(Follow::Rhythm);
+        let want: Vec<u64> = (0..12u64)
+            .map(|q| if q < 8 { q * 24_000 } else { 192_000 + (q - 8) * 48_000 })
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    /// TIME: wall-time positions kept (pattern's own 120 bpm), beats shift
+    /// - the map's tempo change never moves a note.
+    #[test]
+    fn v429_time_clip_keeps_wall_time_across_the_change() {
+        let got = stage(Follow::Time);
+        let want: Vec<u64> = (0..12u64).map(|q| q * 24_000).collect();
+        assert_eq!(got, want);
+    }
+
+    /// DEFAULT = today: a fresh clip is `Time` and stages byte-identical to
+    /// the legacy (map-less) path, for the whole event list.
+    #[test]
+    fn v429_default_mode_is_todays_behavior_exactly() {
+        assert_eq!(Clip::new(0, 0).follow, Follow::Time);
+        let c = map().compile(SR);
+        for (pos, cut) in [(0u64, 0u64), (150_000, 0), (30_000, 24_000)] {
+            let mut cl = Clip::new(0, pos);
+            cl.cut = cut;
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            stage_midi_events(&pat(), &cl, SR, TickCtx::legacy(), &mut a);
+            stage_midi_events(&pat(), &cl, SR, TickCtx::new(Some(&c), SR), &mut b);
+            assert_eq!(a, b, "pos {pos} cut {cut}");
+        }
+    }
+
+    /// The RT block stager honors the toggle per clip.
+    #[test]
+    fn v429_rt_stager_gates_the_walk_per_clip() {
+        let c = map().compile(SR);
+        let mut abs: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+        for (i, mode) in [Follow::Time, Follow::Rhythm].into_iter().enumerate() {
+            let mut cl = Clip::new(0, 0);
+            cl.follow = mode;
+            let mut arr = Arrangement::default();
+            arr.insert(0, 0, cl);
+            let cache: Vec<Option<Arc<Pattern>>> = vec![Some(Arc::new(pat()))];
+            let mut ring = 0u64;
+            const BLOCK: usize = 512;
+            for p0 in (0..700_000usize).step_by(BLOCK) {
+                let mut ev = Vec::new();
+                stage_track_events(
+                    0, &arr, &cache, &[], &[], false, true, p0 as u64, (p0 + BLOCK) as u64, BLOCK,
+                    SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring, None,
+                );
+                for e in ev.iter().filter(|e| e.1 == 3) {
+                    abs[i].push(p0 as u64 + e.0 as u64);
+                }
+            }
+        }
+        assert_eq!(abs[0], (0..12u64).map(|q| q * 24_000).collect::<Vec<_>>());
+        assert_eq!(abs[1][8], 192_000);
+        assert_eq!(abs[1][9], 240_000);
+        assert_ne!(abs[0], abs[1]);
+    }
+
+    /// Clip length follows the mode: a Rhythm clip's `alen` is the walked
+    /// span (2 bars at 120 + 4 quarters at 60), a Time clip's the pattern's.
+    #[test]
+    fn v429_clip_length_follows_the_mode() {
+        let c = map().compile(SR);
+        let tc = TickCtx::new(Some(&c), SR);
+        let p = pat();
+        let mut cl = Clip::new(0, 0);
+        assert_eq!(tc.alen(&p, &cl, SR), p.len_samples(SR));
+        cl.follow = Follow::Rhythm;
+        assert_eq!(tc.alen(&p, &cl, SR), 192_000 + 4 * 48_000);
     }
 }
