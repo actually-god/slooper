@@ -1330,7 +1330,9 @@ pub fn yabridge_sync(roots: &[PathBuf]) -> Option<String> {
     }
     let mut added = 0usize;
     for d in &dll_dirs {
-        // `add` is idempotent in practice; errors (already known) are fine.
+        // `yabridgectl add` on an already-registered folder succeeds with no
+        // output (verified 2026-12-14, two adds against a fresh config), so
+        // the result is deliberately not inspected; `sync` below reports.
         let _ = std::process::Command::new(&exe)
             .arg("add")
             .arg(d)
@@ -2273,16 +2275,9 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: poll(2) over one fd; timeout in ms (>0, < i32::MAX).
-        let r = unsafe {
-            libc::poll(
-                &pfd as *const libc::pollfd as *mut libc::pollfd,
-                1,
-                (slice.as_millis().max(1)) as i32,
-            )
-        };
+        let r = poll_retry_eintr(&pfd, (slice.as_millis().max(1)) as i32);
         if r < 0 {
-            break; // EINTR races are fine: the deadline rules.
+            break; // a real poll error (EINTR is retried inside the helper)
         }
         if r == 0 {
             continue;
@@ -2355,6 +2350,25 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
         plugin_id: None,
         error: Some(why),
     }]
+}
+
+/// v503: `poll(2)` over one fd that RETRIES on EINTR. The host process loads
+/// third-party plugins and Wine bridges that install signal handlers; a
+/// signal landing on the scan thread made the parent read loop treat
+/// EINTR as fatal, discard the child's rows and report a healthy probe as
+/// "crashed or timed out" (repro: v503_poll_retry_eintr_survives_a_signal;
+/// the old comment called this race "fine"). Each retry re-polls only one
+/// `timeout_ms` slice, and the caller re-checks its deadline every slice.
+#[cfg(unix)]
+fn poll_retry_eintr(pfd: &libc::pollfd, timeout_ms: i32) -> i32 {
+    loop {
+        // SAFETY: poll(2) over one fd; timeout in ms (>0, < i32::MAX).
+        let r = unsafe { libc::poll(pfd as *const libc::pollfd as *mut libc::pollfd, 1, timeout_ms) };
+        if r < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return r;
+    }
 }
 
 #[cfg(windows)]
@@ -2867,10 +2881,12 @@ pub(crate) const MIDI_QUEUE_CAP: usize = 8192;
 
 /// v227 (card t_4a538e7e): how many consecutive blocks `deliver_midi` may
 /// defer a due run while the VST3 command-ring producer end is contended
-/// before the run is COUNTED into `midi_drops`. At `VST_BLOCK` 512 that is
-/// ~10 ms at 48 kHz — far more than the µs-long ring pushes the UI holds
-/// for (worst case one preemption timeslice), yet bounded, so a poisoned
-/// or retired control can never pin stale events onto the RT queue.
+/// before the run is COUNTED into `midi_drops`. The run is deferred for up
+/// to this many blocks: at `VST_BLOCK` 512 and 48 kHz one block is 10.7 ms,
+/// so the budget is ~43 ms — far more than the µs-long ring pushes the UI
+/// holds for (worst case one preemption timeslice), yet bounded, so a
+/// poisoned or retired control can never pin stale events onto the RT
+/// queue (pins: v227_retry_budget_counts_drops / _resets_after_success).
 pub(crate) const MIDI_RETRY_MAX: u32 = 4;
 
 // ------------------------------------------------------------ rt state ---
@@ -2926,7 +2942,8 @@ struct RtState {
     midi_drops: Arc<AtomicU64>,
     /// VST2-only: stable heap slots for raw events — `api::Events` carries
     /// pointers, so the events must not move. Filled on first use, reused.
-    // The Box is load-bearing (address stability), hence no Vec::into_boxed-slice style fix.
+    // The Box is load-bearing (address stability: `api::Events` carries raw
+    // pointers into these slots), so clippy's vec_box is allowed here.
     #[allow(clippy::vec_box)]
     ev_pool: Vec<Box<vst2::api::Event>>,
     /// VST2-only: the per-block `processEvents` flexible-array buffer —
@@ -3263,7 +3280,7 @@ fn cached_entry(path: &Path) -> Option<VstEntry> {
 // 27-33 Hz and reads as delayed mouse input and low editor framerate
 // (JUCE and VST3 message queues want 4-10 ms service; Steinberg's own
 // VST3 host runs its message loop continuously). With no editors open,
-// the old 30 ms idle tick costs nothing.
+// the 30 ms idle tick (IDLE_TICK_MS) costs nothing.
 type GuiJob = Box<dyn FnOnce() + Send + 'static>;
 
 /// Pump tick while at least one plugin editor is open (ms): every tick is
@@ -3351,7 +3368,8 @@ fn gui_tx() -> &'static std::sync::mpsc::Sender<GuiJob> {
 }
 
 /// Run `f` on the VST GUI thread and block the caller for its result.
-/// Never call from a GUI job (deadlock); no job ever does.
+/// Never call from a GUI job (deadlock). No src/ caller does: GUI-lane code
+/// uses `post` (pin: ui::tests::v270_no_blocking_open_on_gui_lane).
 pub fn on_gui_thread<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -4104,7 +4122,7 @@ fn open_v3(
         let vendor = pinfo.map(|i| i.vendor).unwrap_or_default();
         note_instantiated(path, VstKind::V3, plugin_name(path), vendor, instrument);
     }
-    // v261 (card t_4f016777, docs/SIDECHAIN.md § HOST SC BUS): detect a
+    // v261 (card t_4f016777, docs/SIDECHAIN.md § Hosted plugin side-chain bus): detect a
     // SideChain INPUT bus (official busType 1) and OPT INTO it — real SC
     // plugins ship the bus inactive; the key signal must be requested.
     // Activation happens BEFORE the runner takes the plugin (setup-time
@@ -4754,8 +4772,8 @@ impl RtStageEntry {
         self.process_sc(input, &[], output);
     }
 
-    /// v261: `process` with a side-chain feed (docs/SIDECHAIN.md § HOST
-    /// SC BUS). `sc` is the mono key aligned to `input`'s block window;
+    /// v261: `process` with a side-chain feed (docs/SIDECHAIN.md §
+    /// Hosted plugin side-chain bus). `sc` is the mono key aligned to `input`'s block window;
     /// entries whose open() detected NO side-chain bus ignore it.
     pub fn process_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         use crate::ffiguard;
@@ -5339,8 +5357,11 @@ impl RtStageEntry {
     }
 }
 
-/// Minimal VST2 host: the crate calls back for identity, time info
-/// (ignored) and automation (ignored — slooper's transport is the master).
+/// Minimal VST2 host: answers identity only. `get_time_info` keeps the
+/// trait default (None), so a hosted VST2 sees NO host transport/tempo —
+/// a known gap, not a design choice (follow-up card t_d2de8ad2: the same
+/// gap exists for VST3 and CLAP). Plugin-initiated automation callbacks are
+/// not consumed; parameter edits reach the host through the cell mirror.
 struct StubHost;
 
 impl vst2::host::Host for StubHost {
@@ -7355,6 +7376,68 @@ mod tests {
         );
     }
 
+    /// v503 (card t_45d680fc, comment sweep): the isolated-probe parent
+    /// loop used to treat a signal-interrupted `poll(2)` (EINTR) as fatal —
+    /// its comment called that "fine" — discarding the child's rows and
+    /// greying a healthy plugin as "crashed or timed out". The helper must
+    /// ride through a signal that lands mid-wait and still report the fd
+    /// ready. Real signal (SIGUSR1 to the polling thread), real pipe.
+    #[cfg(unix)]
+    #[test]
+    fn v503_poll_retry_eintr_survives_a_signal() {
+        extern "C" fn noop(_: libc::c_int) {}
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: install a no-op SIGUSR1 handler WITHOUT SA_RESTART so a
+        // delivered signal interrupts poll(2) with EINTR.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = noop as extern "C" fn(libc::c_int) as usize;
+            sa.sa_flags = 0;
+            libc::sigemptyset(&mut sa.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut()), 0);
+        }
+        let me = unsafe { libc::pthread_self() } as usize;
+        let w = fds[1];
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            unsafe { libc::pthread_kill(me as libc::pthread_t, libc::SIGUSR1) };
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            unsafe {
+                libc::write(w, b"x".as_ptr() as *const libc::c_void, 1);
+                libc::close(w);
+            }
+        });
+        let pfd = libc::pollfd {
+            fd: fds[0],
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = poll_retry_eintr(&pfd, 2000);
+        t.join().unwrap();
+        unsafe { libc::close(fds[0]) };
+        assert_eq!(r, 1, "a signal mid-wait must not abort the poll (got {r})");
+        // The probe parent loop must route through the helper, not raw poll.
+        let code = include_str!("vsthost.rs");
+        let unix_body = code
+            .split(concat!("#[cfg(unix)]\n", "fn probe_isolated("))
+            .nth(1)
+            .and_then(|s| s.split(concat!("#[cfg(windows)]\n", "fn probe_isolated(")).next())
+            .expect("unix probe_isolated region");
+        let parent_loop = unix_body
+            .split(concat!("parent: read the pipe", " until EOF"))
+            .nth(1)
+            .and_then(|s| s.split(concat!("Reap the", " child")).next())
+            .expect("parent read loop region");
+        let active: String = parent_loop
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(active.contains(concat!("poll_retry_", "eintr(&pfd")));
+        assert!(!active.contains(concat!("libc::", "poll(")), "raw poll(2) crept back");
+    }
+
     // ================= W7: probe child process (re-exec protocol) =========
     //
     // The Windows twin re-executes the app as `slooper --slooper-probe
@@ -7929,7 +8012,7 @@ mod tests {
             .join("vst3")
             .join("Surge XT Effects.vst3");
         // Linux .vst3 is a BUNDLE DIRECTORY; open() resolves the
-        // Contents/x86_64-linux module internally (bundle_module).
+        // Contents/x86_64-linux module internally (vst3-host's loader).
         if !rig.is_dir() {
             eprintln!("skip: rig not installed at {rig:?}");
             return;
@@ -10026,7 +10109,8 @@ mod tests {
     /// the cell driven to the announced range the heard pitch is right at
     /// every range; undriven (the pre-fix state) it is wrong. This is the
     /// Ultra failure expressed as arithmetic over the SAME wire the engine
-    /// produces — the live-plugin proof is examples/v297_bend_probe.rs.
+    /// produces; the live-plugin check was a scratch rig (the example was
+    /// removed under the hygiene rule that examples must be referenced).
     #[test]
     fn v297_driven_cell_makes_rpn0_ignoring_plugin_land_on_the_written_pitch() {
         let cell = detect_bend_range_cell(&[v297_desc("Bend Range")], |_, n| v297_ultra_label(n))
