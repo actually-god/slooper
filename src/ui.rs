@@ -42434,12 +42434,16 @@ fn lane_row(
             let room = (cx1 - cx0) - 6.0 - if sel { LANE_X_HINT_SLOT } else { 0.0 };
             let shown = fit_font(ui.ctx(), name, room, nfont.clone());
             if !shown.is_empty() {
-                let g = ui
-                    .painter()
-                    .layout_no_wrap(shown, nfont, Color32::from_gray(220));
+                let g = ui.painter().layout_no_wrap(
+                    shown,
+                    nfont,
+                    Color32::from_gray(220),
+                );
                 let nx = cx0 + 3.0;
                 let ny = lane_yield_y(tag_rect, nx, g.size().x, rect.min.y + 2.0);
-                ui.painter().galley(egui::pos2(nx, ny), g, Color32::from_gray(220));
+                // The galley carries its own color (job format); the
+                // fallback is never consulted.
+                ui.painter().galley(egui::pos2(nx, ny), g, Color32::PLACEHOLDER);
             }
         }
         // Trimmed state: mark where the asset's ORIGINAL data boundary
