@@ -572,7 +572,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOPBAR_STATUS_MIN_W: f32 = 96.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_TAIL_COMPACT: f32 = 346.0;", 1), // v182 ts-026: topbar fold-tier single home
     ("ui.rs", "const TOPBAR_TAIL_FOLD: f32 = 600.0;", 1), // v182 ts-026: topbar fold-tier single home
-    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 850.0;", 1), // v182 ts-026: topbar fold-tier single home
+    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 920.0;", 1), // v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("claphost.rs", "const OUT_RING: usize = 256;", 1), // non-UI file claphost.rs: ABI/plumbing const
@@ -677,7 +677,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("quantize.rs", "pub const TRIM_FLOOR_DB: f32 = -60.0;", 1), // non-UI file quantize.rs: ABI/plumbing const
     ("quantize.rs", "pub const BEATS_PER_WHOLE: u32 = 4;", 1), // v389 (t_fff2e221): non-UI grid math const, 1/N whole-note denominators
     ("quantize.rs", "pub const MAX_DENOMINATOR: u32 = 1024;", 1), // v389 (t_fff2e221): non-UI parse bound for custom 1/N
-    ("project.rs", "pub const VERSION: u32 = 3;", 1), // non-UI file project.rs: ABI/plumbing const
+    ("project.rs", "pub const VERSION: u32 = 4;", 1), // non-UI file project.rs: ABI/plumbing const
+    ("project.rs", "pub const BASE_VERSION: u32 = 3;", 1), // v407 (card t_f9fc30c5): the version a single-section project still WRITES — format constant (zero geometry), single home read by Project::file_version
     ("vsthost.rs", "pub const VST_BLOCK: usize = 512;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const VST_MAX_PARAMS: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub(crate) const MIDI_QUEUE_CAP: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
@@ -715,11 +716,14 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui/igraph_view.rs", "const STUB_LEN: f32 = 24.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("tune.rs", "pub const BUNDLED_PACK_EDO: u32 = 24;", 1), // v336 (card t_76bb6854): NOT geometry — the bundled 24-EDO pack's default-binding EDO number, caught by the mechanical const scan; ONE home for the default binding (tune::ensure_bundled_default); pinned by v336_default_binding_law; card comment on t_2076e182
     ("mcp/script.rs", "const MAX_STEPS: usize = 10_000;", 1), // v405 (card t_187e5ab5): .slscript whole-script step cap — a DoS bound on parsed script text (zero geometry), single home read only by script::parse; card comment on t_187e5ab5
+    ("mcp/script.rs", "const MAX_LOOP_ITERS: usize = 4096;", 1), // v417 (card t_3f1c49a6): .slscript loop/poll DoS bound — iterations per for; zero geometry, single home read only by script::parse
+    ("mcp/script.rs", "const MAX_LOOP_DEPTH: usize = 4;", 1), // v417 (card t_3f1c49a6): .slscript loop/poll DoS bound — loop nesting depth; zero geometry, single home read only by script::parse
     ("config.rs", "pub const DOCK_HIST_PER_WINDOW: usize = 32;", 1), // v337 (card t_5c1e5f9c): dock-geometry-history LRU cap — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
     ("config.rs", "pub const DOCK_HIST_PER_EDGE: usize = 6;", 1), // v337 (card t_5c1e5f9c): per-(window,edge) history cap — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
     ("config.rs", "pub const DOCK_HIST_GLOBAL_CAP: usize = 512;", 1), // v337 (card t_5c1e5f9c): hard global record cap so a config cannot grow unbounded — persistence bound (zero geometry), single home read only by DockHist::trim; card comment on t_5c1e5f9c
     ("config.rs", "pub const DOCK_HIST_MAX_PX: f32 = 16384.0;", 1), // v337 (card t_5c1e5f9c): hostile-input clamp ceiling for a hand-edited history rect — persistence bound (not layout geometry), single home read by DockGeomRec::new + the restore lookup; card comment on t_5c1e5f9c
     ("config.rs", "pub const SNAP_CUSTOM_CAP: usize = 32;", 1), // v391 (card t_d0a73f9f): cap on the shared custom snap-preset list — persistence bound (zero geometry), single home read by normalize_snap_presets + pinned in v391_normalize_dedupe_sort_cap; card comment on t_d0a73f9f
+    ("tempo.rs", "pub const MAX_SECTIONS: usize = 64;", 1), // v407 (card t_f9fc30c5): cap on tempo-map sections — persistence/lookup bound (zero geometry), single home read by TempoMap edit fns + from_sections; pinned in v407_tempo_edit_ops_and_repair
     ("ui.rs", "const SNAP_SAVED_BAND_H: f32 = 150.0;", 1), // v393 (card t_d91d2384): max height of the saved-fractions list inside a snap selector POPUP (scroll band keeps the entry row on screen at SNAP_CUSTOM_CAP entries) — popup-internal, single home read only by snap_selector_body; card comment on t_d91d2384
 ];
 
