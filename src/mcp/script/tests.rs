@@ -95,7 +95,7 @@ fn v405_script_five_calls_through_real_dispatcher_final_state_and_call_log() {
         assert_eq!(row["seq"], json!(i + 1));
     }
     assert_eq!(rows[1]["args"]["value"], json!(90), "args are logged RESOLVED");
-    assert_eq!(rows[8], json!({"done": true, "exit": 0, "steps": 6}));
+    assert_eq!(rows[7], json!({"done": true, "exit": 0, "steps": 6}));
     assert_eq!(r.steps, 6);
     // The runner issued sequential ids 1..n: the same call log by hand.
     assert!(!log.contains("token"));
@@ -216,7 +216,7 @@ fn v405_script_validation_failures_exit_2_and_execute_nothing() {
         (r#"{"call":"project.save","args":{}}"#, "tool but the script header declares mode", 3),
         (r#"{"call":"settings.set","args":{"name":"mcp_read_only","value":false}}"#, "may not change `mcp_read_only`", 3),
         (r#"{"call":"mixer.set","args":{"track":0,"control":"vol","value":"$ghost"}}"#, "unknown variable `$ghost`", 3),
-        (r#"{"call":"mixer.set","args":{"track":0,"control":"vol","value":5},"surprise":1}"#, "unknown key `surprise`", 3),
+        (r#"{"call":"mixer.set","args":{"track":0,"control":"vol","value":"${ghost}"}}"#, "unknown variable `$ghost`", 3),
     ];
     for (tail, frag, line) in cases {
         let text = format!(
@@ -225,7 +225,7 @@ fn v405_script_validation_failures_exit_2_and_execute_nothing() {
         );
         let r = go(&mut app, &text, &no_vars(), Mode::Write);
         assert_eq!(r.exit, ExitCode::Invalid, "{tail}");
-        let e = r.error.unwrap();
+        let e = r.error.clone().unwrap();
         assert!(e.message.contains(frag), "{tail}: {}", e.message);
         assert_eq!(e.line, line, "{tail}");
         assert!(r.calls().is_empty(), "NOTHING executes when validation fails: {tail}");
@@ -239,6 +239,7 @@ fn v405_script_validation_failures_exit_2_and_execute_nothing() {
         ("{\"slscript\":1}\n", 1),
         ("{\"slscript\":1,\"mode\":\"god\"}\n", 1),
         ("{\"slscript\":1,\"mode\":\"read\"}\n[1]\n", 2),
+        ("{\"slscript\":1,\"mode\":\"read\"}\n{\"call\":\"core.echo\",\"surprise\":1}\n", 2),
         ("{\"slscript\":1,\"mode\":\"read\"}\n{\"call\":\"core.echo\",\"set\":\"x\"}\n", 2),
     ] {
         let e = parse(text).unwrap_err();
@@ -296,7 +297,7 @@ fn v405_script_read_only_latch_exit_4_and_transport_exits() {
 fn v405_script_variables_captures_and_interpolation() {
     let mut app = five_app("v405vars");
     let text = r##"{"slscript":1,"mode":"read","vars":{"who":"world","n":2}}
-{"call":"core.echo","args":{"text":"hello ${who} x$n $$5"},"as":"e","expect":[{"path":"echo","eq":"hello world x2 $5"}]}
+{"call":"core.echo","args":{"text":"hello ${who} x${n} $$5"},"as":"e","expect":[{"path":"echo","eq":"hello world x2 $5"}]}
 {"set":"copy","value":"$e.echo"}
 {"call":"core.echo","args":{"text":"$copy"},"expect":[{"path":"echo","eq":"hello world x2 $5"}]}
 {"call":"clips.list","args":{},"as":"cl"}
