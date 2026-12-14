@@ -223,6 +223,14 @@ pub fn parse_marker(value: &str) -> Option<(u32, String)> {
 type EdgeKey = (String, String, String, String);
 
 /// v430: observation port -> model port (one place decides the kind).
+/// Port lists are sorted (inputs first, then name) so enumeration order
+/// never leaks into the snapshot (same determinism law as the nodes).
+fn node_ports(ports: &[ObsPort]) -> Vec<NodePort> {
+    let mut v: Vec<NodePort> = ports.iter().map(node_port).collect();
+    v.sort_by(|a, b| (a.is_output, &a.short).cmp(&(b.is_output, &b.short)));
+    v
+}
+
 fn node_port(p: &ObsPort) -> NodePort {
     NodePort {
         short: p.short.clone(),
@@ -357,7 +365,7 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
         other_vis
             .iter()
             .find(|c| c.name == name)
-            .map(|c| c.ports.iter().map(node_port).collect())
+            .map(|c| node_ports(&c.ports))
             .unwrap_or_default()
     };
 
@@ -378,7 +386,7 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
             kind,
             version: c.version.clone(),
             backend: c.backend.clone(),
-            ports: c.ports.iter().map(node_port).collect(),
+            ports: node_ports(&c.ports),
         });
         for p in &c.ports {
             node_of.insert((c.name.as_str(), p.short.as_str()), idx);
