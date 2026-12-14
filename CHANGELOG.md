@@ -20,6 +20,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The Routing Graph window now draws every audio device and client on the server.** USB interfaces, system sinks and sources, MIDI bridges and apps appear as labelled nodes with their ports, in a dashed-outline group to the right of the slooper instances; a long list scrolls. MIDI ports follow the "MIDI wires" box. The empty and WASAPI messages are unchanged.
 - **Five example automation scripts in `examples/scripts/`.** Mixer levels,
   song sections (bar positions), clip split/move/trim, an automation lane and
   per-track stem export, each a small `.slscript` with a header saying what it
