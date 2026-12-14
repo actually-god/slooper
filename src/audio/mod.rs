@@ -4788,15 +4788,16 @@ pub(crate) const TUNE_MARK: u8 = 0xF4;
 pub(crate) const TUNE_KEY: u8 = 0xF5;
 /// v401: `[TUNE_PANIC, 0, 0]` — release every per-note-tuned voice.
 pub(crate) const TUNE_PANIC: u8 = 0xF6;
-/// Full scale of the marker payload: +-1 semitone = +-[`TUNE_MARK_FS`] units
+/// Full scale of the marker payload: +-1 semitone = +-[`TUNE_MARK_UNITS`] units
 /// (quantum 0.000122 st = 0.012 c; an EDO residual never exceeds +-0.5 st).
-pub(crate) const TUNE_MARK_FS: f32 = 8191.0;
+pub(crate) const TUNE_MARK_UNITS: i16 = 8191;
 
 /// Encode a residual (semitones, |st| <= 1) as the 14-bit offset-binary
 /// tuning marker. RT-safe.
 #[inline]
 pub(crate) fn tune_mark(st: f32) -> [u8; 3] {
-    let q = (st * TUNE_MARK_FS).round().clamp(-TUNE_MARK_FS, TUNE_MARK_FS) as i16;
+    let fs = TUNE_MARK_UNITS as f32;
+    let q = (st * fs).round().clamp(-fs, fs) as i16;
     let raw = (q + 8192) as u16;
     [TUNE_MARK, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8]
 }
@@ -4806,7 +4807,7 @@ pub(crate) fn tune_mark(st: f32) -> [u8; 3] {
 #[inline]
 pub(crate) fn tune_mark_st(msg: [u8; 3]) -> f32 {
     let raw = (((msg[2] & 0x7F) as u16) << 7 | (msg[1] & 0x7F) as u16) as i16;
-    (raw - 8192) as f32 / TUNE_MARK_FS
+    (raw - 8192) as f32 / TUNE_MARK_UNITS as f32
 }
 
 /// v401: public re-export of [`stage_edo`] for the acceptance probe
@@ -4854,6 +4855,7 @@ pub fn stage_edo_probe(
 /// one voice (the later note-off stops it). A track bend range of 0 parks
 /// the injected wheel at center — residuals are then lost and the nearest
 /// key alone decides the pitch.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_edo(
     evq: &mut Vec<(usize, [u8; 3])>,
     off: usize,
