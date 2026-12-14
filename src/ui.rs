@@ -1141,6 +1141,8 @@ fn snap_popup_h() -> f32 {
 /// or the save button. A rejected value (empty, zero, non-digits, > 1024,
 /// shorter than one sample, list full) echoes on `status` and leaves every
 /// selection and the preset list untouched. `fit` = (sample rate, bpm).
+/// v395: a saved row's `\u{d7}` reports its N through `deleted`; the caller
+/// runs `App::delete_snap_custom` (every selector falls back together).
 /// Returns true when anything persistable changed (caller saves config).
 #[allow(clippy::too_many_arguments)]
 fn snap_selector_body(
@@ -1152,6 +1154,7 @@ fn snap_selector_body(
     status: &mut String,
     fit: (u32, u32),
     echo: &dyn Fn(&str) -> String,
+    deleted: &mut Option<u32>,
 ) -> bool {
     let mut changed = false;
     for (n, s) in SUBDIVISIONS.iter().enumerate() {
@@ -1178,14 +1181,24 @@ fn snap_selector_body(
         .show(ui, |ui| {
             for n in presets.clone() {
                 let on = *custom == Some(n);
-                if ui.selectable_label(on, format!("1/{n}")).clicked() {
-                    ui.close();
-                    if !on {
-                        *custom = Some(n);
-                        *status = echo(&format!("1/{n}"));
-                        changed = true;
+                ui.horizontal(|ui| {
+                    if ui.selectable_label(on, format!("1/{n}")).clicked() {
+                        ui.close();
+                        if !on {
+                            *custom = Some(n);
+                            *status = echo(&format!("1/{n}"));
+                            changed = true;
+                        }
                     }
-                }
+                    // v395: saved fractions (never the built-ins) can be deleted.
+                    if ui
+                        .small_button("\u{d7}")
+                        .on_hover_text(format!("Delete the saved 1/{n} fraction"))
+                        .clicked()
+                    {
+                        *deleted = Some(n);
+                    }
+                });
             }
         });
     ui.separator();
@@ -7225,14 +7238,10 @@ impl App {
                     let out =
                         crate::fxgui::param_row(ui, ui.id().with(("v74param", k)), &spec, &mut v);
                     // v331 (THEME-7): the param row joins the anchor
-                    // registry + the paint-only knob seam.
+                    // registry. v396 (ANALOG-S5, law 6): the paint-only knob
+                    // seam now lives INSIDE the shared `fxgui::param_row`
+                    // (hosted + stock rows inherit it) — no call-site seam.
                     self.mix_geom.param_rows.push(out.r.rect);
-                    if crate::theme::active_skins().is_some() {
-                        let norm = ((v - spec.v_min)
-                            / (spec.v_max - spec.v_min).max(1e-9))
-                            .clamp(0.0, 1.0);
-                        self.skin_seam(ui, "knob", out.r.rect, false, self.seam_vars(0, norm).with_response(&out.r));
-                    }
                     if p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
                     }
@@ -8034,6 +8043,40 @@ impl App {
         self.q_custom.unwrap_or_else(|| {
             quantize::denom_of_steps(SUBDIVISIONS[self.q_sub.min(SUBDIVISIONS.len() - 1)].0)
         })
+    }
+
+    /// v395: delete saved fraction `1/n` from the ONE shared list. Every
+    /// selector (quantize, snap, automation snap) that had it picked falls
+    /// back to its built-in row (the retained `*_sub` index, always in
+    /// range) so no pick dangles; echoes on the status line and persists.
+    /// Not in the list (e.g. a built-in's denominator) = no-op.
+    fn delete_snap_custom(&mut self, n: u32) {
+        if !self.snap_custom_presets.contains(&n) {
+            return;
+        }
+        self.snap_custom_presets.retain(|&d| d != n);
+        let mut back = Vec::new();
+        if self.q_custom == Some(n) {
+            self.q_custom = None;
+            back.push(format!("quantize back to {}", self.q_label()));
+        }
+        if self.snap_custom == Some(n) {
+            self.snap_custom = None;
+            back.push(format!("snap back to {}", self.snap_label()));
+        }
+        if self.auto_snap_custom == Some(n) {
+            self.auto_snap_custom = None;
+            back.push(format!(
+                "automation snap back to {}",
+                SUBDIVISIONS[self.auto_snap_sub.min(SUBDIVISIONS.len() - 1)].1
+            ));
+        }
+        self.status = if back.is_empty() {
+            format!("deleted saved fraction 1/{n}")
+        } else {
+            format!("deleted saved fraction 1/{n} \u{b7} {}", back.join(" \u{b7} "))
+        };
+        self.save_config();
     }
 
     /// v393: display name of the active quantize grid (custom = `1/N`).
@@ -14979,6 +15022,7 @@ impl App {
                     // fractions, the `1 / N` entry row.
                     let fit = (self.sample_rate, self.bpm());
                     let mut a_changed = false;
+                    let mut a_del: Option<u32> = None;
                     egui::ComboBox::from_id_salt("auto_snap_sub_cb")
                         .selected_text(ed.snap_label())
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -14993,6 +15037,7 @@ impl App {
                                 &mut self.status,
                                 fit,
                                 &|l| format!("automation snap \u{b7} {l}"),
+                                &mut a_del,
                             );
                         })
                         .response
@@ -15001,6 +15046,12 @@ impl App {
                              under the list to add your own fraction (shared with every \
                              snap selector)",
                         );
+                    if let Some(n) = a_del {
+                        if ed.snap_custom == Some(n) {
+                            ed.snap_custom = None;
+                        }
+                        self.delete_snap_custom(n);
+                    }
                     if a_changed {
                         self.auto_snap_sub = ed.snap_sub;
                         self.auto_snap_custom = ed.snap_custom;
@@ -17569,6 +17620,7 @@ impl App {
                     ui.add_enabled_ui(self.snap_on, |ui| {
                         let fit = (self.sample_rate, self.bpm());
                         let mut r_changed = false;
+                        let mut r_del: Option<u32> = None;
                         let rresp = egui::ComboBox::from_id_salt("roll_snap_cb")
                             .selected_text(self.snap_label())
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -17583,10 +17635,14 @@ impl App {
                                     &mut self.status,
                                     fit,
                                     &|l| format!("note snap \u{b7} {l}"),
+                                    &mut r_del,
                                 );
                             });
                         if r_changed {
                             self.save_config();
+                        }
+                        if let Some(n) = r_del {
+                            self.delete_snap_custom(n);
                         }
                         rresp.response.on_hover_text(
                             "Note snap resolution \u{b7} the SAME grid as the header \u{b7} type a \
@@ -27143,6 +27199,18 @@ impl App {
         vertical: bool,
         vars: crate::theme::overlay::SeamVars,
     ) -> bool {
+        Self::skin_seam_in(ui, kind, rect, vertical, vars)
+    }
+
+    /// v396 (ANALOG-S5): the seam without an `App` — the shared kit
+    /// renderer (`fxgui`) has no App to hold. Same paint-only contract.
+    pub(crate) fn skin_seam_in(
+        ui: &egui::Ui,
+        kind: &str,
+        rect: egui::Rect,
+        vertical: bool,
+        vars: crate::theme::overlay::SeamVars,
+    ) -> bool {
         if crate::theme::active_skins().is_none() {
             return false;
         }
@@ -27175,6 +27243,26 @@ impl App {
     /// only paint. The skin's own chrome/paint/indicator (`skin_seam`)
     /// draws the control in its place.
     fn skin_scope<R>(ui: &mut egui::Ui, kind: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        Self::skin_scope_in(ui, kind, false, add)
+    }
+
+    /// v396 (ANALOG-S5): the `knob` kind's scope. A param row is a slider
+    /// WITH a value box + label, so the fader-style "paint nothing" swap
+    /// would blank the readout (the value box text rides `fg_stroke`, its
+    /// frame rides `weak_bg_fill`/`bg_stroke`). The readout scope keeps
+    /// those and removes only the RAIL + HANDLE (`bg_fill` transparent,
+    /// zero-width `fg_stroke` that keeps its colour for the text) + trailing
+    /// fill; the knob seam paints the thin value track and the face.
+    pub(crate) fn skin_scope_readout<R>(ui: &mut egui::Ui, kind: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        Self::skin_scope_in(ui, kind, true, add)
+    }
+
+    fn skin_scope_in<R>(
+        ui: &mut egui::Ui,
+        kind: &str,
+        keep_readout: bool,
+        add: impl FnOnce(&mut egui::Ui) -> R,
+    ) -> R {
         let replaces = crate::theme::active_skins().is_some_and(|d| d.replaces(kind));
         if !replaces {
             return add(ui);
@@ -27183,18 +27271,30 @@ impl App {
         let mut st = (*saved).clone();
         let none = egui::Color32::TRANSPARENT;
         let w = &mut st.visuals.widgets;
-        for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-            v.bg_fill = none;
-            v.weak_bg_fill = none;
-            v.bg_stroke = egui::Stroke::NONE;
-            v.fg_stroke = egui::Stroke::NONE;
-            v.expansion = 0.0;
+        if keep_readout {
+            // Slider rail = inactive.bg_fill, handle = interact().bg_fill/
+            // fg_stroke/expansion; the value box (a Button) reads
+            // weak_bg_fill + bg_stroke + fg_stroke.color — leave those.
+            for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                v.bg_fill = none;
+                v.fg_stroke.width = 0.0;
+                v.expansion = 0.0;
+            }
+            st.visuals.slider_trailing_fill = false;
+        } else {
+            for v in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                v.bg_fill = none;
+                v.weak_bg_fill = none;
+                v.bg_stroke = egui::Stroke::NONE;
+                v.fg_stroke = egui::Stroke::NONE;
+                v.expansion = 0.0;
+            }
+            // A `selectable` button (solo) paints its pressed state from the
+            // selection colours, not the widget states.
+            st.visuals.selection.bg_fill = none;
+            st.visuals.selection.stroke = egui::Stroke::NONE;
+            st.visuals.slider_trailing_fill = false;
         }
-        // A `selectable` button (solo) paints its pressed state from the
-        // selection colours, not the widget states.
-        st.visuals.selection.bg_fill = none;
-        st.visuals.selection.stroke = egui::Stroke::NONE;
-        st.visuals.slider_trailing_fill = false;
         ui.set_style(st);
         let r = add(ui);
         ui.set_style(saved);
@@ -39482,6 +39582,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         ui.label("quantize");
         let fit = (app.sample_rate, app.bpm());
         let mut q_changed = false;
+        let mut del: Option<u32> = None;
         let qresp = egui::ComboBox::from_id_salt("q_sub_cb")
             .selected_text(app.q_label())
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -39496,6 +39597,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                     &mut app.status,
                     fit,
                     &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
+                    &mut del,
                 );
             });
         if q_changed {
@@ -39537,6 +39639,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                         &mut app.status,
                         fit,
                         &|l| format!("snap grid: {l}"),
+                        &mut del,
                     );
                 });
             if s_changed {
@@ -39547,6 +39650,9 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                  to this grid \u{b7} type a 1/N under the list to add your own fraction",
             );
         });
+        if let Some(n) = del {
+            app.delete_snap_custom(n);
+        }
         // v307 (THEME-4): `hints.inline` folds the parenthetical state hints
         // — the snap toggle + its status echo still say "off".
         if !app.snap_on && crate::theme::surface_bool("hints.inline", true) {
@@ -116892,6 +116998,101 @@ mod tests {
         assert_eq!(app.snap_custom_presets, vec![7], "no twin saved");
     }
 
+    fn v395_click_x(app: &mut App, ctx: &egui::Context) {
+        let x = galley_centers(app, ctx, "\u{d7}", true);
+        assert_eq!(x.len(), 1, "one delete button per saved fraction: {x:?}");
+        click_pt(app, ctx, x[0]);
+        frame(app, ctx, vec![]);
+    }
+
+    /// AC1+2 (snap): deleting the selected saved fraction from the real
+    /// popup drops it from the list + Config, every selector that held it
+    /// falls back to a built-in (no dangling pick) and the status echoes.
+    #[test]
+    fn v395_delete_selected_falls_back_in_every_selector() {
+        let mut app = headless_app("v395del");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![7, 9];
+        app.snap_custom = Some(7);
+        app.q_custom = Some(7);
+        app.auto_snap_custom = Some(7);
+        app.snap_sub = 2;
+        app.q_sub = 1;
+        app.auto_snap_sub = 3;
+        v393_open(&mut app, &ctx, 1);
+        let x = galley_centers(&mut app, &ctx, "\u{d7}", true);
+        assert_eq!(x.len(), 2, "two saved rows, two x buttons: {x:?}");
+        click_pt(&mut app, &ctx, x[0]); // 1/7 (sorted first)
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.snap_custom_presets, vec![9]);
+        assert_eq!((app.snap_custom, app.q_custom, app.auto_snap_custom), (None, None, None));
+        assert_eq!((app.snap_sub, app.q_sub, app.auto_snap_sub), (2, 1, 3), "built-in indices intact");
+        assert!(app.status.contains("deleted saved fraction 1/7"), "{}", app.status);
+        assert!(app.status.contains("snap back to"), "{}", app.status);
+        assert!(app.snap_label() == SUBDIVISIONS[2].1 && app.q_label() == SUBDIVISIONS[1].1);
+        let snap = app.config_snapshot();
+        assert_eq!(snap.snap_custom_presets, vec![9], "gone from Config");
+        assert_eq!((snap.snap_custom, snap.q_custom, snap.auto_snap_custom), (None, None, None));
+        assert!(galley_centers(&mut app, &ctx, "1/7", true).is_empty(), "row gone next frame");
+    }
+
+    /// AC2 per selector: deleting a fraction picked ONLY by one selector
+    /// leaves the other selectors' picks alone and never dangles.
+    #[test]
+    fn v395_delete_only_resets_selectors_that_held_it() {
+        for which in 0..3 {
+            let mut app = headless_app("v395each");
+            app.snap_custom_presets = vec![7, 9];
+            app.snap_custom = Some(9);
+            app.q_custom = Some(9);
+            app.auto_snap_custom = Some(9);
+            match which {
+                0 => app.q_custom = Some(7),
+                1 => app.snap_custom = Some(7),
+                _ => app.auto_snap_custom = Some(7),
+            }
+            app.delete_snap_custom(7);
+            let want = |w: usize| if which == w { None } else { Some(9) };
+            assert_eq!(app.q_custom, want(0), "q (case {which})");
+            assert_eq!(app.snap_custom, want(1), "snap (case {which})");
+            assert_eq!(app.auto_snap_custom, want(2), "auto (case {which})");
+            let snap = app.config_snapshot();
+            assert_eq!(snap.snap_custom_presets, vec![9]);
+            for pick in [snap.q_custom, snap.snap_custom, snap.auto_snap_custom] {
+                assert!(pick.is_none() || pick == Some(9), "no dangling pick {pick:?}");
+            }
+        }
+    }
+
+    /// AC3: built-in rows carry no delete button and a built-in
+    /// denominator is never deletable; deleting an unknown N is a no-op.
+    #[test]
+    fn v395_builtins_cannot_be_deleted() {
+        let mut app = headless_app("v395built");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![];
+        v393_open(&mut app, &ctx, 1);
+        assert!(galley_centers(&mut app, &ctx, "\u{d7}", true).is_empty(), "no saved fraction = no x");
+        app.status.clear();
+        app.delete_snap_custom(16); // sixteenth = built-in denominator
+        assert!(app.status.is_empty(), "no-op: {}", app.status);
+        assert_eq!(app.snap_sub, headless_app("v395b2").snap_sub);
+    }
+
+    /// Delete via the real x button, then quit/relaunch: the fraction stays
+    /// gone and the fallen-back pick is a built-in.
+    #[test]
+    fn v395_delete_survives_relaunch() {
+        let mut app = headless_app("v395relaunch");
+        let ctx = egui::Context::default();
+        app.snap_custom_presets = vec![7];
+        app.snap_custom = Some(7);
+        v393_open(&mut app, &ctx, 1);
+        v395_click_x(&mut app, &ctx);
+        let cfg = app.config_snapshot();
+        assert!(cfg.snap_custom_presets.is_empty() && cfg.snap_custom.is_none());
+    }
+
     /// AC3: the six built-ins still select + clear a custom pick, with the
     /// original echo text; a full list rejects instead of dropping.
     #[test]
@@ -117091,6 +117292,243 @@ mod tests {
         }
     }
 
+    // ---- v396 (ANALOG-S5): FX param rows themed through the shared renderer ----
+
+    /// v396 helper: every visible Rect fill in a frame.
+    fn v396_rects(out: &egui::FullOutput) -> Vec<(egui::Rect, egui::Color32)> {
+        out.shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) if r.fill.a() > 0 => Some((r.rect, r.fill)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// v396: settle the analog theme live (the style lands the NEXT frame).
+    fn v396_analog_on(app: &mut App, ctx: &egui::Context) {
+        app.ui_theme = "analog".to_string();
+        for _ in 0..3 {
+            let _ = v338_frame(app, ctx, vec![]);
+        }
+    }
+
+    /// Law 6 SOURCE pin: exactly ONE knob skin seam call in the whole
+    /// production tree, inside `fxgui::knob_seam`, which BOTH the shared
+    /// `param_row` and the script `tr_slider` call; the call-site seam that
+    /// `params_body` used to carry is gone. Needles are concat-split so the
+    /// pin never matches its own literal.
+    #[test]
+    fn v396_param_row_knob_seam_shared() {
+        fn prod(src: &str) -> String {
+            let cut = ["\nmod tests {", "\n    mod tests {", "\npub(crate) mod tests"]
+                .iter()
+                .filter_map(|p| src.find(p))
+                .min()
+                .unwrap_or(src.len());
+            src[..cut]
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        let mut stack = vec![root];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    files.push(p);
+                }
+            }
+        }
+        let n_seam = concat!("skin_seam(", "ui, \"knob\"");
+        let n_seam_in = concat!("skin_seam_in(", "ui, \"knob\"");
+        let mut hits: Vec<(String, usize)> = Vec::new();
+        for f in &files {
+            let body = prod(&std::fs::read_to_string(f).unwrap());
+            let n = body.matches(n_seam).count() + body.matches(n_seam_in).count();
+            if n > 0 {
+                hits.push((f.file_name().unwrap().to_string_lossy().into_owned(), n));
+            }
+        }
+        assert_eq!(hits, vec![("fxgui.rs".to_string(), 1)], "exactly ONE knob skin seam, inside fxgui.rs");
+        let gui = prod(include_str!("fxgui.rs"));
+        let seam_fn = gui.find(concat!("fn knob_", "seam(")).expect("knob_seam fn");
+        let seam_hit = gui.find(n_seam_in).expect("the one seam call");
+        assert!(seam_hit > seam_fn && seam_hit - seam_fn < 2600, "the seam call lives in knob_seam");
+        let pr = gui.find("pub fn param_row(").expect("param_row");
+        let pr_end = gui[pr..].find("\nfn knob_").map_or(gui.len(), |e| pr + e);
+        assert!(gui[pr..pr_end].contains(concat!("knob_", "seam(ui")), "param_row binds the shared seam");
+        assert!(gui[pr..pr_end].contains(concat!("skin_scope_readout(ui, \"knob\"", "")), "param_row scopes the slider");
+        let ts = gui.find("extern \"C\" fn tr_slider(").expect("tr_slider");
+        let ts_end = gui[ts..].find("extern \"C\" fn tr_knob(").map_or(gui.len(), |e| ts + e);
+        assert!(gui[ts..ts_end].contains(concat!("knob_", "seam(br.ui")), "tr_slider binds the shared seam");
+        assert!(gui[ts..ts_end].contains(concat!("skin_scope_readout(br.ui, \"knob\"", "")), "tr_slider scopes the slider");
+        // The retired call-site seam must be gone from ui.rs.
+        let ui = prod(include_str!("ui.rs"));
+        assert!(!ui.contains(n_seam) && !ui.contains(n_seam_in), "no knob seam at the params_body call site");
+        // v74: hosted + stock still render through the ONE param_row.
+        assert!(ui.contains("fxgui::param_row(ui, ui.id().with((\"v74param\", k)), &spec, &mut v)"));
+        assert!(gui.contains("param_row(ui, ui.id().with((\"fxauto-row\", k))"));
+    }
+
+    /// Acceptance: the stock auto-grid editor under analog shows a knob face
+    /// on every SLIDER row (not the enum pickers), the readouts survive the
+    /// replace scope, hover feedback lands, and the built-in restores the
+    /// exact pre-theme paint.
+    #[test]
+    fn v396_stock_fx_editor_gets_knob_skin() {
+        let (mut app, ctx) = open_script_fx_editor("v396stock", "vfilter");
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..2 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let base = v338_shape_dump(&v338_frame(&mut app, &ctx, vec![]));
+        v396_analog_on(&mut app, &ctx);
+        kit_clear();
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let face = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        let rects = v396_rects(&out);
+        let mut checked = 0;
+        for label in ["cutoff", "resonance", "drive", "mix"] {
+            let row = *kit_probe(label).first().unwrap_or_else(|| panic!("{label} row painted"));
+            let z = rects
+                .iter()
+                .find(|(r, c)| *c == face && (r.min - row.min).length() < 0.6 && (r.width() - r.height()).abs() < 0.6)
+                .unwrap_or_else(|| panic!("{label}: no square knob face at the row's left"))
+                .0;
+            assert!(row.expand(0.6).contains_rect(z), "{label}: knob zone inside the row rect (no layout change)");
+            checked += 1;
+        }
+        assert_eq!(checked, 4);
+        let mode = *kit_probe("mode").first().expect("mode picker painted");
+        assert!(!rects.iter().any(|(r, c)| *c == face && r.intersects(mode)), "enum picker rows carry no knob face");
+        let texts = painted_texts(&mut app, &ctx);
+        assert!(texts.iter().any(|t| t.contains("4000")), "cutoff readout survives; {texts:?}");
+        // Hover feedback: the face brightens under the pointer.
+        let row = *kit_probe("cutoff").first().unwrap();
+        let on = egui::pos2(row.min.x + 70.0, row.center().y);
+        let _ = v338_frame(&mut app, &ctx, vec![moved(on)]);
+        let hov = v396_rects(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(
+            hov.iter().any(|(r, c)| *c == egui::Color32::from_rgb(0x20, 0x1c, 0x17) && (r.min - row.min).length() < 0.6),
+            "knob face shows hover feedback"
+        );
+        let _ = v338_frame(&mut app, &ctx, vec![egui::Event::PointerGone]);
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let back = v338_shape_dump(&v338_frame(&mut app, &ctx, vec![]));
+        if base != back {
+            let (a, b): (Vec<&str>, Vec<&str>) = (base.split(';').collect(), back.split(';').collect());
+            let at = a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+            panic!(
+                "built-in must restore byte-identical shapes: {} vs {} segments, first diff at {at}:\n base: {:?}\n back: {:?}",
+                a.len(), b.len(), a.get(at), b.get(at)
+            );
+        }
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// The hosted PARAMETERS window rides the same renderer: slider rows get
+    /// the knob face under analog, the enum picker row does not, and the
+    /// drag still lands (hit-test untouched).
+    #[test]
+    fn v396_hosted_param_rows_get_knob_skin() {
+        use crate::vsthost::StageEntry;
+        let mut app = headless_app("v396host");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let entry = v74_host_entry();
+        frame(&mut app, &ctx, vec![]);
+        app.fx_rows[0].push(ChainRow::Vst {
+            bypass: false,
+            sc_srcs: 0,
+            path: "/v396".into(),
+            kind: crate::vsthost::VstKind::V2,
+            plugin_id: None,
+            name: "v396host".into(),
+            params: vec![],
+            entry: Some(entry.clone()),
+            state: None,
+            open_rx: None,
+            program: None,
+        });
+        app.params_win = Some(GuiTarget::Chain(0, 0));
+        v396_analog_on(&mut app, &ctx);
+        for _ in 0..2 {
+            kit_clear();
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        kit_clear();
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let face = egui::Color32::from_rgb(0x16, 0x12, 0x0e);
+        let rects = v396_rects(&out);
+        let row = *kit_probe("V74hz").first().expect("hosted slider row");
+        assert!(
+            rects.iter().any(|(r, c)| *c == face && (r.min - row.min).length() < 0.6 && (r.width() - r.height()).abs() < 0.6),
+            "hosted slider row has the knob face"
+        );
+        let mode = *kit_probe("V74mode").first().expect("hosted enum row");
+        assert!(!rects.iter().any(|(r, c)| *c == face && r.intersects(mode)), "enum row: no knob face");
+        let p0 = egui::pos2(row.min.x + 60.0, row.center().y);
+        let before = entry.params().get(0);
+        let _ = v338_frame(&mut app, &ctx, vec![moved(p0)]);
+        let _ = v338_frame(&mut app, &ctx, vec![btn(p0, egui::PointerButton::Primary, true)]);
+        let pm = egui::pos2(p0.x + 40.0, p0.y);
+        let _ = v338_frame(&mut app, &ctx, vec![moved(pm), btn(pm, egui::PointerButton::Primary, true)]);
+        let _ = v338_frame(&mut app, &ctx, vec![btn(pm, egui::PointerButton::Primary, false)]);
+        assert!(entry.params().get(0) > before + 0.02, "the drag still moves the param under the skin");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// Analog sets the four `chrome.knob_*` tokens, so the SCRIPT `tr_knob`
+    /// faces (hand-painted from the kit) read in the console palette; the
+    /// built-in keeps the frozen blue-gray values.
+    #[test]
+    fn v396_script_knob_tokens_themed() {
+        let (mut app, ctx) = open_script_fx_editor("v396tok", "space_echo");
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..2 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let circles = |out: &egui::FullOutput| -> Vec<egui::Color32> {
+            out.shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Circle(c) => Some(c.fill),
+                    _ => None,
+                })
+                .collect()
+        };
+        let builtin = egui::Color32::from_rgb(48, 52, 60);
+        let c0 = circles(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(c0.contains(&builtin), "built-in knob face = the frozen kit fill");
+        v396_analog_on(&mut app, &ctx);
+        let pal = crate::kit::active_palette();
+        assert_eq!(pal.knob_fill, egui::Color32::from_rgb(0x16, 0x12, 0x0e));
+        assert_eq!(pal.knob_fill_hover, egui::Color32::from_rgb(0x20, 0x1c, 0x17));
+        assert_eq!(pal.knob_ring, egui::Color32::from_rgb(0x4c, 0x41, 0x33));
+        assert_eq!(pal.knob_ring_hover, egui::Color32::from_rgb(0x8a, 0x7d, 0x68));
+        let c1 = circles(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(c1.contains(&pal.knob_fill) && !c1.contains(&builtin), "tr_knob faces use the analog tokens");
+        assert!(crate::kit::contrast_ratio(pal.accent, pal.knob_fill) >= 3.0, "needle vs face >= 3:1 (law 8)");
+        app.ui_theme = crate::theme::BUILTIN_ID.to_string();
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let c2 = circles(&v338_frame(&mut app, &ctx, vec![]));
+        assert!(c2.contains(&builtin) && !c2.contains(&pal.knob_fill), "built-in restores the kit knob");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
 
     // ── v397 (card t_d807fa3f, analog-overhaul S7): `skins.spectrum` +
     // `skins.meter` — housing / LED-ladder / phosphor on the MASTER OUT
