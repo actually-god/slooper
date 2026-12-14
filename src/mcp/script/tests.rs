@@ -669,3 +669,151 @@ fn v417_script_runner_source_sleeps_only_through_the_injected_sleeper() {
         assert!(!joined.contains(banned), "script.rs must not use `{banned}`");
     }
 }
+
+// ── v426: the shipped example scripts (card t_0079bf17) ─────────────────
+//
+// `examples/scripts/*.slscript` are documentation that RUNS: this ONE pin
+// executes every file against a headless app through the real dispatcher.
+// It fails when a script (a) loses its what/inputs/determinism header,
+// (b) names an MCP tool the live table does not have, (c) stops running
+// green, or (d) stops producing the identical ordered call log twice.
+
+/// The five scripts the card ships; a sixth file is welcome (it is run
+/// too), but deleting one of these is a red pin.
+const V426_EXPECTED: [&str; 5] = ["mixer-levels", "sections", "clip-arrange", "automation-lane", "export-stems"];
+
+fn v426_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join("scripts")
+}
+
+/// `(stem, text)` for every `.slscript`, sorted by name.
+fn v426_scripts() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = std::fs::read_dir(v426_dir())
+        .expect("examples/scripts exists")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "slscript"))
+        .map(|p| (p.file_stem().unwrap().to_string_lossy().into_owned(), std::fs::read_to_string(&p).unwrap()))
+        .collect();
+    v.sort();
+    v
+}
+
+/// Tool names a script's raw text mentions as `"call"` / `"poll"` values
+/// (loop bodies included — they are plain lines before expansion).
+fn v426_tool_names(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|v| v.get("call").or_else(|| v.get("poll")).and_then(|t| t.as_str()).map(String::from))
+        .collect()
+}
+
+/// Fixture every example runs against: 4+ tracks (headless default 16),
+/// 48 kHz, one 1000-sample clip on track 0 and one on track 2.
+fn v426_app(tag: &str) -> App {
+    let mut app = five_app(tag);
+    let a = add_audio(&mut app, "v426b", 48_000);
+    let mut c = Clip::new(a, 0);
+    c.play_len = Some(1_000);
+    app.arr.insert(2, 0, c);
+    app
+}
+
+/// Real sleeper for the `export.status` poll: the render runs on a worker
+/// thread, so the attempts must be paced (bounded to 20 ms each).
+struct V426Pace;
+
+impl Sleeper for V426Pace {
+    fn sleep_ms(&mut self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms.min(20)));
+    }
+}
+
+fn v426_run(name: &str, text: &str, tag: &str, out: &std::path::Path) -> (Report, App) {
+    let mut app = v426_app(tag);
+    let script = parse(text).unwrap_or_else(|e| panic!("{name}: must parse: {e:?}"));
+    let mut vars = no_vars();
+    if name == "export-stems" {
+        vars.insert("out".into(), json!(out.to_string_lossy()));
+    }
+    let tools = app.mcp_tools.clone();
+    let r = run_with_sleeper(&script, &tools, &vars, Mode::Write, &mut InProcess(&mut app), &mut V426Pace);
+    (r, app)
+}
+
+#[test]
+fn v426_example_scripts_run_green_against_real_tools_and_are_deterministic() {
+    let scripts = v426_scripts();
+    let names: Vec<&str> = scripts.iter().map(|(n, _)| n.as_str()).collect();
+    for want in V426_EXPECTED {
+        assert!(names.contains(&want), "examples/scripts/{want}.slscript is missing (have {names:?})");
+    }
+    let live = headless_app("v426tools");
+    let table: Vec<&str> = live.mcp_tools.iter().map(|t| t.name).collect();
+    let out = std::env::temp_dir().join("sp-v426-stems");
+    for (name, text) in &scripts {
+        // (1) header comment: what / inputs / determinism.
+        let head: Vec<&str> = text.lines().take_while(|l| l.trim_start().starts_with('#')).collect();
+        for key in ["# what:", "# inputs:", "# determinism:"] {
+            assert!(head.iter().any(|l| l.contains(key)), "{name}: header comment lacks `{key}`");
+        }
+        // (2) every tool it names exists — a precise message before the runner's own.
+        let used = v426_tool_names(text);
+        assert!(!used.is_empty(), "{name}: no call/poll lines found");
+        for t in &used {
+            assert!(table.contains(&t.as_str()), "{name}: references MCP tool `{t}`, which is not in the live tool table");
+        }
+        // (3) it runs green, twice, with the identical ordered call stream.
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let (r1, app1) = v426_run(name, text, "v426a", &out);
+        assert_eq!(r1.exit, ExitCode::Ok, "{name}: {:?}", r1.error);
+        assert!(r1.calls().len() >= 3, "{name}: ran {} calls", r1.calls().len());
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        let (r2, _app2) = v426_run(name, text, "v426b", &out);
+        assert_eq!(r2.exit, ExitCode::Ok, "{name} (2nd run): {:?}", r2.error);
+        assert_eq!(r1.render(LogMode::Calls), r2.render(LogMode::Calls), "{name}: call stream differs between runs");
+        // (4) per-script final state, read from the app the dispatcher mutated.
+        let mut app1 = app1;
+        match name.as_str() {
+            "mixer-levels" => {
+                for t in 0..4 {
+                    let g = crate::mcp::testkit::structured(&mut app1, "mixer.get", json!({"track": t}));
+                    assert_eq!((g["vol"].clone(), g["pan"].clone()), (json!(100), json!(64)), "mixer-levels track {t}: {g}");
+                }
+                assert_eq!(app1.master_midi, 110, "mixer-levels master");
+            }
+            "sections" => {
+                let g = crate::mcp::testkit::structured(&mut app1, "transport.get", json!({}));
+                assert_eq!((g["bpm"].clone(), g["bar"].clone(), g["loop"]["on"].clone()), (json!(120), json!(1), json!(true)), "{g}");
+            }
+            "clip-arrange" => {
+                let clips = &app1.arr.tracks[0].lanes[0].clips;
+                assert_eq!(clips.len(), 2, "split made two clips");
+                let mut pos: Vec<u64> = clips.iter().map(|c| c.pos).collect();
+                pos.sort_unstable();
+                assert_eq!(pos, vec![0, 2000], "left half stays, right half moved");
+            }
+            "automation-lane" => {
+                let l = crate::mcp::testkit::structured(&mut app1, "automation.list", json!({}));
+                let lanes = l["assets"].as_array().or_else(|| l["automation"].as_array()).cloned().unwrap_or_default();
+                assert_eq!(lanes.len(), 1, "one lane (written, then overwritten in place): {l}");
+                let id = lanes[0]["asset"].clone();
+                let g = crate::mcp::testkit::structured(&mut app1, "automation.get", json!({"asset": id}));
+                let dip = g["nodes"][1]["v"].as_f64().unwrap_or(-1.0);
+                assert!((dip - 0.3).abs() < 1e-6, "overwritten with the dip (f32 on disk): {g}");
+            }
+            "export-stems" => {
+                let mut files: Vec<String> = std::fs::read_dir(&out)
+                    .unwrap()
+                    .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+                    .collect();
+                files.sort();
+                assert!(files.contains(&"track-1.wav".to_string()) && files.contains(&"track-3.wav".to_string()), "stems on disk: {files:?}");
+            }
+            other => panic!("example `{other}` has no final-state check — add one to v426"),
+        }
+    }
+}
