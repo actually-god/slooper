@@ -17,6 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod metro;
+
 /// Most sections a map may hold (bounded lookups + editor; the v391
 /// `SNAP_CUSTOM_CAP` precedent).
 pub const MAX_SECTIONS: usize = 64;

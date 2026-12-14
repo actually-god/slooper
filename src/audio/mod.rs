@@ -8168,18 +8168,22 @@ impl Proc {
         // emitted so playhead crossings — while playing OR while scrubbing —
         // fire exactly one click each. Re-anchored on transport starts and
         // seeks (the position jump itself must not burst-fire).
-        let metro_bpm = auto
-            .tempo
-            .or_else(|| {
-                let b = self.engine.metro_bpm.load(Ordering::Relaxed);
-                Some(b)
-            })
-            .unwrap_or(120)
-            .clamp(20, 300)
-            .max(1);
-        let metro_sub = self.engine.metro_sub.load(Ordering::Relaxed).clamp(1, 16);
-        let metro_num = self.engine.metro_num.load(Ordering::Relaxed).clamp(1, 16);
-        let sub_len = (60.0 * self.sr as f64 / metro_bpm as f64) / metro_sub as f64;
+        // v422: the click grid is the pure `tempo::metro::MetroGrid` seam —
+        // one tempo (legacy, byte-identical) or the published map's sections
+        // (clicks + accents restart at every section downbeat). The tempo
+        // curve (`auto.tempo`) still overrides the playing section's spacing.
+        let metro_bpm = self.engine.metro_bpm.load(Ordering::Relaxed);
+        let metro_sub = self.engine.metro_sub.load(Ordering::Relaxed);
+        let metro_num = self.engine.metro_num.load(Ordering::Relaxed);
+        let metro_map = self.tempo_cache.clone(); // refcount bump, no alloc
+        let metro_grid = crate::tempo::metro::MetroGrid::new(
+            metro_map.as_deref(),
+            self.sr,
+            metro_bpm,
+            auto.tempo,
+            metro_sub,
+            metro_num,
+        );
         // The next click is the first grid line at or after the playhead.
         // Re-anchor on transport starts and backward seeks; a forward seek
         // keeps the old anchor so crossing grid lines while scrubbing still
@@ -8193,7 +8197,7 @@ impl Proc {
             // Activating the click (or starting/seeking back into a run)
             // drops the anchor one grid line behind the playhead, so the
             // very first block fires the click at the current line.
-            self.metro_idx = (self.pos as f64 / sub_len).ceil() as i64 - 1;
+            self.metro_idx = metro_grid.anchor_before(self.pos as f64);
             self.metro_clock = self.pos as f64;
         } else if seek.is_some() {
             // Forward seek: keep the grid anchor (scrub crossings still
@@ -8796,25 +8800,13 @@ impl Proc {
                 } else {
                     metro_base + i as f64
                 };
-                let idx = (p / sub_len) as i64;
+                let idx = metro_grid.key_at(p);
                 if idx > self.metro_idx {
                     self.metro_idx = idx;
                     self.metro_start = self.sample_no as i64;
-                    // Tone of this click: the first quarter note of the
-                    // measure is the downbeat, the other quarter notes get
-                    // the plain quarter tone, everything in between gets the
-                    // subdivision tone.
-                    let beat = (idx / metro_sub as i64) % metro_num as i64;
-                    let k = idx % metro_sub as i64;
-                    self.metro_tone = if k == 0 {
-                        if beat == 0 {
-                            0
-                        } else {
-                            1
-                        }
-                    } else {
-                        2
-                    };
+                    // Tone of this click (downbeat / beat / subdivision) —
+                    // decided by the grid seam, per section under a map.
+                    self.metro_tone = metro_grid.tone(idx);
                 }
             }
             if self.metro_start >= 0 {
@@ -9121,7 +9113,7 @@ impl Proc {
                 if let Some(wrapped) = wrap_pos(pos_now, ls, le) {
                     pos_now = wrapped;
                     // Wrap re-anchors the metronome grid without a burst.
-                    self.metro_idx = (pos_now as f64 / sub_len).ceil() as i64 - 1;
+                    self.metro_idx = metro_grid.anchor_before(pos_now as f64);
                     // v42: loop record — every pass commits as its own take
                     // and capture resumes ~50 ms after the wrap; passes
                     // stack as child clips, so the loop ADDS up by playback.
