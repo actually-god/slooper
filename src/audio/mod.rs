@@ -1956,6 +1956,11 @@ impl Engine {
     }
 
     pub fn set_transport(&self, on: bool) {
+        // v439: a stop drops a never-consumed lead-in request (no RT ran
+        // between arm and stop - a stale request must not gate MIDI capture).
+        if !on {
+            self.count_in_req.store(0, Ordering::Relaxed);
+        }
         self.transport_on.store(on as u8, Ordering::Relaxed);
     }
 
@@ -18489,5 +18494,323 @@ mod v429_tests {
         assert_eq!(tc.alen(&p, &cl, SR), p.len_samples(SR));
         cl.follow = Follow::Rhythm;
         assert_eq!(tc.alen(&p, &cl, SR), 192_000 + 4 * 48_000);
+    }
+}
+
+// ---- v439 (card t_7474aac2): COUNT-IN before a recording starts ------------
+// The RT half is driven through `process_block` (new_proc + stub BlockIo, the
+// v117/v281 idiom): 120 bpm 4/4 @ 48k = 24000 samples per beat, so a 2-bar
+// count-in is 8 clicks and a 192000-sample lead-in.
+#[cfg(test)]
+mod v439_tests {
+    use super::*;
+
+    const SR: u32 = 48_000;
+    const BEAT: usize = 24_000;
+
+    /// Slot 0 serves both directions; the input is a unique ramp
+    /// (`base + i + 1`) so a take's first sample names its source frame.
+    struct Io {
+        inp: Vec<f32>,
+        out: Vec<f32>,
+    }
+    impl crate::backend::BlockIo for Io {
+        fn in_buf(&self, slot: usize) -> *const f32 {
+            if slot == 0 {
+                self.inp.as_ptr()
+            } else {
+                std::ptr::null()
+            }
+        }
+        fn out_buf(&self, slot: usize) -> *mut f32 {
+            if slot == 0 {
+                self.out.as_ptr() as *mut f32
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    fn rig() -> (Arc<Engine>, Proc, std::sync::mpsc::Receiver<Evt>) {
+        let e = Engine::new();
+        e.set_sample_rate(SR);
+        // Output capture must be the CLICK only (the input monitor would
+        // pass the ramp straight through).
+        e.set_monitor_on(false);
+        e.ensure_dev_bufs();
+        let (h, rx) = std::sync::mpsc::sync_channel::<Evt>(4096);
+        let p = new_proc(
+            EvtTx(h),
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(crate::meter::MeterRing::new()),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(1)), // slot 0 connected as input
+            Arc::new(AtomicU64::new(1)), // mono-fold output (v117 idiom)
+            Arc::new(AtomicU64::new(1)),
+            e.clone(),
+            SR,
+        );
+        (e, p, rx)
+    }
+
+    /// Run `total` frames in blocks of `n` (event offsets per block via
+    /// `midi_at`), returning the output stream.
+    fn run(p: &mut Proc, total: usize, n: usize, midi_at: &dyn Fn(usize) -> Vec<(u32, Vec<u8>)>) -> Vec<f32> {
+        run_from(p, 0, total, n, midi_at)
+    }
+
+    /// `base` = absolute frame of the first block (keeps the input ramp and
+    /// the MIDI schedule continuous across calls).
+    fn run_from(
+        p: &mut Proc,
+        base: usize,
+        total: usize,
+        n: usize,
+        midi_at: &dyn Fn(usize) -> Vec<(u32, Vec<u8>)>,
+    ) -> Vec<f32> {
+        let mut out = Vec::with_capacity(total);
+        let mut done = 0usize;
+        while done < total {
+            let inp: Vec<f32> = (0..n).map(|i| (base + done + i + 1) as f32).collect();
+            let io = Io { inp, out: vec![0.0; n] };
+            let mut evs = midi_at(base + done);
+            p.process_block(n, &mut evs, &io);
+            let take = n.min(total - done);
+            out.extend_from_slice(&io.out[..take]);
+            done += n;
+        }
+        out
+    }
+
+    fn no_midi(_: usize) -> Vec<(u32, Vec<u8>)> {
+        Vec::new()
+    }
+
+    /// Onsets of the click stream: first non-silent sample after >= 2000
+    /// silent ones, with the click's peak.
+    fn onsets(out: &[f32]) -> Vec<(usize, f32)> {
+        let mut v = Vec::new();
+        let mut quiet = 100_000usize;
+        let mut cur: Option<(usize, f32)> = None;
+        for (i, s) in out.iter().enumerate() {
+            if s.abs() > 1e-6 {
+                if quiet >= 2000 {
+                    if let Some(c) = cur.take() {
+                        v.push(c);
+                    }
+                    cur = Some((i, 0.0));
+                }
+                if let Some(c) = cur.as_mut() {
+                    c.1 = c.1.max(s.abs());
+                }
+                quiet = 0;
+            } else {
+                quiet += 1;
+            }
+        }
+        if let Some(c) = cur {
+            v.push(c);
+        }
+        v
+    }
+
+    fn arm_audio_take(e: &Engine) {
+        e.set_recording(true);
+        e.start_rec(0);
+        assert_eq!(e.rec_state_of(0), TR_REC);
+    }
+
+    #[test]
+    fn v439_two_bar_count_in_eight_clicks_then_take_on_the_downbeat() {
+        let (e, mut p, _rx) = rig();
+        arm_audio_take(&e);
+        e.request_count_in(2);
+        e.set_transport(true);
+        // 777-frame blocks: the downbeat (192000) lands MID-block, so the
+        // sample-exact split is what is under test, not block alignment.
+        let blocks = (192_000 + 6_000) / 777 + 1;
+        let total = blocks * 777;
+        let after = total - 192_000; // frames past the downbeat
+        let out = run(&mut p, total, 777, &no_midi);
+        // metronome is OFF (default) yet the lead-in clicked: 8 clicks, on
+        // the beat grid, bar accent (tone 0 = loudest) on 0 and 4.
+        assert!(!e.metro().0, "metronome stays off");
+        let on = onsets(&out[..192_000]);
+        assert_eq!(on.len(), 8, "8 clicks precede the downbeat: {on:?}");
+        for (k, (at, _)) in on.iter().enumerate() {
+            assert!(
+                (k * BEAT..=k * BEAT + 2).contains(at),
+                "click {k} at {at}, wanted {}",
+                k * BEAT
+            );
+        }
+        assert!(on[0].1 > on[1].1 * 1.2 && on[4].1 > on[5].1 * 1.2, "bar accents: {on:?}");
+        assert_eq!(onsets(&out[192_000..]).len(), 0, "no clicks after the downbeat (metro off)");
+        // The playhead held for the whole lead-in and runs from the
+        // downbeat: 6000 frames after it.
+        assert_eq!(e.pos(), after as u64, "playhead = frames since the downbeat");
+        assert_eq!(e.rec_at(0), 0, "take lands at the playhead it was armed on");
+        assert!(!e.counting_in(), "lead-in finished");
+        // The take: its FIRST sample is input frame 192000 (value 192001),
+        // contiguous after, exactly 6000 long — no extra latency.
+        let n = e.fan_frames_of(0) as usize;
+        assert_eq!(n, after, "capture ran only from the downbeat");
+        let take = e.copy_dev_take(0, 0);
+        assert_eq!(take[0], 192_001.0, "take's first sample = the downbeat frame");
+        assert_eq!(take[after - 1], (192_000 + after) as f32);
+        assert!(take.windows(2).all(|w| w[1] == w[0] + 1.0), "contiguous, no gap");
+    }
+
+    #[test]
+    fn v439_count_in_zero_is_byte_identical_to_no_count_in() {
+        let run_one = |poke: bool| {
+            let (e, mut p, _rx) = rig();
+            e.metro_on.store(1, Ordering::Relaxed);
+            arm_audio_take(&e);
+            if poke {
+                e.request_count_in(0);
+            }
+            e.set_transport(true);
+            let out = run(&mut p, 50_560, 640, &no_midi);
+            let take = e.copy_dev_take(0, 0).to_vec();
+            (out, take, e.pos())
+        };
+        let a = run_one(false);
+        let b = run_one(true);
+        assert_eq!(a.0.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), b.0.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        assert_eq!(a.1, b.1);
+        assert_eq!(a.2, b.2);
+        assert_eq!(a.1[0], 1.0, "no lead-in: the take starts on input frame 0");
+        assert_eq!(a.2, 50_560);
+        // anything outside {0,1,2,4} sanitizes to off
+        let (e, _p, _rx) = rig();
+        e.request_count_in(3);
+        assert_eq!(e.count_in_request(), 0);
+        e.request_count_in(4);
+        assert_eq!(e.count_in_request(), 4);
+    }
+
+    #[test]
+    fn v439_loop_record_starts_on_the_downbeat_and_wraps_after() {
+        let (e, mut p, rx) = rig();
+        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 96_000);
+        e.set_loop_region(0, 96_000);
+        e.set_loop_tl(true);
+        e.set_rec_loop(0, true);
+        arm_audio_take(&e);
+        e.request_count_in(1);
+        e.set_transport(true);
+        // 1 bar = 96000 samples = the whole loop region: the lead-in must
+        // NOT wrap/commit anything, the take starts clean at the downbeat.
+        run(&mut p, 96_000, 1000, &no_midi);
+        assert_eq!(e.claim_takes(), 0, "no pass committed during the lead-in");
+        assert_eq!(e.rec_len_of(0), 0, "nothing captured during the lead-in");
+        assert!(e.rec_is_loop(0));
+        // First loop pass: capture from the downbeat, wrap commits it.
+        run_from(&mut p, 96_000, 96_000, 1000, &no_midi);
+        let got = e.claim_takes();
+        assert_eq!(got & 1, 1, "the first loop pass committed at the wrap");
+        assert_eq!(e.rec_at(0), 0);
+        let first = e.rec_read(0, 0);
+        assert_eq!(first, 96_001.0, "loop pass starts on the downbeat frame");
+        drop(rx);
+    }
+
+    #[test]
+    fn v439_arming_while_rolling_never_counts_in() {
+        // "Punch" style: the transport is already running when the recorder
+        // arms — the request is dropped and the take starts right there.
+        let (e, mut p, _rx) = rig();
+        e.set_transport(true);
+        run(&mut p, 5_000, 500, &no_midi);
+        assert_eq!(e.pos(), 5_000);
+        arm_audio_take(&e);
+        e.request_count_in(2);
+        let out = run(&mut p, 4_000, 500, &no_midi);
+        assert!(!e.counting_in());
+        assert_eq!(e.count_in_request(), 0, "stale request dropped");
+        assert_eq!(onsets(&out).len(), 0, "no clicks");
+        assert_eq!(e.pos(), 9_000, "playhead never held");
+        assert_eq!(e.rec_at(0), 5_000);
+        assert_eq!(e.copy_dev_take(0, 0)[0], 1.0 + 0.0, "take begins on the first block after arming");
+    }
+
+    #[test]
+    fn v439_midi_events_survive_the_downbeat_split() {
+        let (e, mut p, rx) = rig();
+        e.set_transport(false);
+        e.request_count_in(1); // 96000-sample lead-in
+        e.set_transport(true);
+        // Block 96 (frames 95808..96000+...) with n=1000: downbeat at 96000
+        // sits at offset 192 of the block starting at 95808? use n=1000
+        // blocks: block 95 covers 95000..96000 (pure lead-in); use n=777.
+        let ev = |done: usize| -> Vec<(u32, Vec<u8>)> {
+            if done == 95_571 {
+                // offset 10 = lead-in side, offset 500 = past the downbeat
+                vec![(10, vec![0x90, 60, 100]), (500, vec![0x80, 60, 0])]
+            } else {
+                Vec::new()
+            }
+        };
+        run(&mut p, 97_000, 777, &ev);
+        let mut seen = 0;
+        while let Ok(m) = rx.try_recv() {
+            if matches!(m, Evt::Midi(_)) {
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 2, "events either side of the downbeat both reach the GUI");
+    }
+
+    #[test]
+    fn v439_stop_cancels_a_running_count_in() {
+        let (e, mut p, _rx) = rig();
+        e.request_count_in(2);
+        e.set_transport(true);
+        run(&mut p, 10_000, 500, &no_midi);
+        assert!(e.counting_in(), "lead-in running");
+        assert_eq!(e.pos(), 0, "playhead held");
+        e.set_transport(false);
+        run(&mut p, 1_000, 500, &no_midi);
+        assert!(!e.counting_in(), "stop ended the lead-in");
+        assert_eq!(e.pos(), 0);
+    }
+
+    #[test]
+    fn v439_config_roundtrip_and_sanitize() {
+        use crate::config::Config;
+        assert_eq!(Config::default().count_in_bars, 0, "default off");
+        for ok in [0u32, 1, 2, 4] {
+            let c = Config { count_in_bars: ok, ..Config::default() };
+            let j = serde_json::to_string(&c).unwrap();
+            let back: Config = serde_json::from_str(&j).unwrap();
+            assert_eq!(back.count_in_bars, ok);
+        }
+        let bad: Config = serde_json::from_str(r#"{"count_in_bars": 3}"#).unwrap();
+        assert_eq!(bad.count_in_bars, 0, "an unoffered length loads as off");
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.count_in_bars, 0, "pre-v439 files load as off");
+    }
+
+    /// Source pins (unique active call sites): the wrapper delegates with no
+    /// lead-in, the core gates capture/transport on `cin_mode`.
+    #[test]
+    fn v439_rt_wiring_is_pinned() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let active = |needle: &str| {
+            src.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains(needle))
+                .count()
+        };
+        for needle in [
+            concat!("return self.process_block_core", "(n, midi, io);"),
+            concat!("let transport = self.engine.transport_on() ", "&& !self.cin_mode;"),
+            concat!("if any_rec ", "&& !self.cin_mode {"),
+            concat!("if live ", "&& self.cin_mode {"),
+        ] {
+            assert_eq!(active(needle), 1, "unique active site: {needle}");
+        }
     }
 }
