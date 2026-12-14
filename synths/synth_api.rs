@@ -373,3 +373,72 @@ unsafe impl Sync for SynthInfoV2 {}
 unsafe impl Sync for SynthInfoV3 {}
 unsafe impl Sync for SynthHostV1 {}
 unsafe impl Sync for SynthAssetV1 {}
+
+// ---------------------------------------------------------------------
+// v445 (card t_82558bb7, sampler envelope series): the AUTO declick ramp.
+// ---------------------------------------------------------------------
+
+/// Largest AUTO attack ramp (ms). A recording that needs more than this
+/// to hide its start step still gets only this much — the transient is
+/// never softened beyond 5 ms, and a residual step is the lesser evil.
+#[allow(dead_code)]
+pub const AUTO_ATTACK_CAP_MS: f64 = 5.0;
+/// Largest AUTO tail ramp-out (ms). Looser than the attack cap: softening
+/// the last 10 ms of a decayed tail costs nothing audible.
+#[allow(dead_code)]
+pub const AUTO_RELEASE_CAP_MS: f64 = 10.0;
+/// A boundary EXCESS (|edge sample| minus the signal's own local slope)
+/// at or below this (1e-3 = -60 dBFS) is inaudible: no ramp, so a
+/// recording that already starts/ends at ~0 keeps its transient untouched.
+#[allow(dead_code)]
+pub const AUTO_CLICK_FLOOR: f64 = 1.0e-3;
+/// The gentlest ramp that still reads as click-free: the excess may be
+/// spread over time no steeper than this many full-scale units per
+/// millisecond (0.25/ms = a 0.5 start offset needs 2 ms, a full-scale
+/// one 4 ms). Sample-rate independent by construction.
+#[allow(dead_code)]
+pub const AUTO_SLOPE_MAX_PER_MS: f64 = 0.25;
+
+/// The per-recording AUTO envelope: `(attack_ms, release_ms)` for the
+/// PLAYABLE window `buf` (the trimmed slice the voice will actually
+/// sound) at sample rate `sr`. `attack_ms` ramps the note start,
+/// `release_ms` ramps out before the buffer end / tail cut.
+///
+/// Rule (pure, allocation-free, RT-safe — evaluated per note-on):
+/// the click at an edge is the part of the edge sample that the signal's
+/// OWN slope cannot explain: `excess = |x_edge| - mean(|dx|)` over the 4
+/// nearest sample pairs. A signal that is already at ~0 or that is
+/// simply rising/falling steeply through the edge (a sharp drum attack)
+/// has `excess <= AUTO_CLICK_FLOOR` (1e-3) and returns 0 ms — untouched.
+/// Otherwise the ramp is the SHORTEST that spreads the excess at no more
+/// than `AUTO_SLOPE_MAX_PER_MS` (0.25 per ms): `ms = excess / 0.25`,
+/// capped at `AUTO_ATTACK_CAP_MS` (5 ms, start) and
+/// `AUTO_RELEASE_CAP_MS` (10 ms, end). Non-finite input, fewer than 8
+/// frames or a non-positive `sr` fold to `(0, 0)`.
+#[allow(dead_code)]
+pub fn slooper_auto_env(buf: &[f32], sr: f64) -> (f64, f64) {
+    let n = buf.len();
+    if n < 8 || !(sr > 0.0) {
+        return (0.0, 0.0);
+    }
+    let ramp = |edge: f64, slope: f64, cap: f64| -> f64 {
+        if !edge.is_finite() || !slope.is_finite() {
+            return 0.0;
+        }
+        let excess = edge.abs() - slope;
+        if excess <= AUTO_CLICK_FLOOR {
+            return 0.0;
+        }
+        (excess / AUTO_SLOPE_MAX_PER_MS).min(cap)
+    };
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    for k in 0..4 {
+        s0 += (buf[k + 1] as f64 - buf[k] as f64).abs();
+        s1 += (buf[n - 1 - k] as f64 - buf[n - 2 - k] as f64).abs();
+    }
+    (
+        ramp(buf[0] as f64, s0 * 0.25, AUTO_ATTACK_CAP_MS),
+        ramp(buf[n - 1] as f64, s1 * 0.25, AUTO_RELEASE_CAP_MS),
+    )
+}

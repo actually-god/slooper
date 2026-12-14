@@ -5725,6 +5725,160 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         v444_near(x[20_000 + 960 + 100], 0.0, 1e-6, "and ends it");
     }
 
+    // ===================== v445 pins (sampler AUTO declick, card t_82558bb7) =====================
+    // `slooper_auto_env` rule: edge excess = |edge sample| - local mean
+    // slope; <= 1e-3 -> 0 ms; else excess / 0.25-per-ms, capped 5 ms
+    // (attack) / 10 ms (release). Explicit env_* always overrides.
+
+    use crate::synth_api::{slooper_auto_env, AUTO_ATTACK_CAP_MS, AUTO_RELEASE_CAP_MS};
+
+    /// A sine of `len` frames starting at phase `ph0` (radians).
+    fn v445_sine(len: usize, ph0: f64, f: f64, amp: f32) -> Arc<[f32]> {
+        (0..len)
+            .map(|i| ((ph0 + i as f64 * std::f64::consts::TAU * f / 48_000.0).sin() as f32) * amp)
+            .collect()
+    }
+
+    #[test]
+    fn v445_auto_env_zero_edges_get_zero_ms() {
+        // A buffer that starts AND ends at 0 keeps its transient untouched.
+        let z: Vec<f32> = (0..4800).map(|i| if i == 0 || i == 4799 { 0.0 } else { 0.8 }).collect();
+        assert_eq!(slooper_auto_env(&z, 48_000.0), (0.0, 0.0));
+        // Near-zero (|x| < 1e-3) is also inaudible: no ramp.
+        let q: Vec<f32> = (0..4800).map(|i| if i == 0 || i == 4799 { 5e-4 } else { 0.8 }).collect();
+        assert_eq!(slooper_auto_env(&q, 48_000.0), (0.0, 0.0));
+        // A sine from phase 0: starts at 0 and its edge is explained by its slope.
+        let s = v445_sine(4800, 0.0, 100.0, 0.9);
+        let (a, _) = slooper_auto_env(&s, 48_000.0);
+        assert_eq!(a, 0.0, "starts at 0");
+        // Degenerate inputs fold to (0, 0).
+        assert_eq!(slooper_auto_env(&[], 48_000.0), (0.0, 0.0));
+        assert_eq!(slooper_auto_env(&[0.9; 4], 48_000.0), (0.0, 0.0));
+        assert_eq!(slooper_auto_env(&[0.9; 100], 0.0), (0.0, 0.0));
+        assert_eq!(slooper_auto_env(&[f32::NAN; 100], 48_000.0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn v445_auto_env_offset_buffer_ramps_within_caps() {
+        let dc = vec![0.5f32; 4800];
+        let (a, r) = slooper_auto_env(&dc, 48_000.0);
+        assert!((a - 2.0).abs() < 1e-9, "0.5 offset -> 2 ms (0.25/ms law): {a}");
+        assert!((r - 2.0).abs() < 1e-9, "same at the end: {r}");
+        assert!(a > 0.0 && a <= AUTO_ATTACK_CAP_MS && r > 0.0 && r <= AUTO_RELEASE_CAP_MS);
+        // Monotone: a bigger step never asks for a SHORTER ramp.
+        let small = slooper_auto_env(&vec![0.05f32; 4800], 48_000.0).0;
+        let big = slooper_auto_env(&vec![0.9f32; 4800], 48_000.0).0;
+        assert!(small > 0.0 && small < a && a < big, "monotone: {small} < {a} < {big}");
+        // The cap holds even for a full-scale offset.
+        let full = slooper_auto_env(&vec![1.0f32; 4800], 48_000.0);
+        assert!(full.0 <= AUTO_ATTACK_CAP_MS && full.1 <= AUTO_RELEASE_CAP_MS, "{full:?}");
+        assert_eq!((AUTO_ATTACK_CAP_MS, AUTO_RELEASE_CAP_MS), (5.0, 10.0), "documented caps");
+        // Sample-rate independent.
+        assert_eq!(slooper_auto_env(&dc, 96_000.0), slooper_auto_env(&dc, 44_100.0));
+    }
+
+    #[test]
+    fn v445_auto_env_retains_a_sharp_attack() {
+        // Drum-like: opens at 0.3 and slams up to 0.9 within 20 samples
+        // (0.03/sample), then decays (tau = 20 ms).
+        let drum: Vec<f32> = (0..9_600usize)
+            .map(|i| {
+                let rise = (0.3 + 0.03 * i as f64).min(0.9);
+                let dec = if i > 20 { (-((i - 20) as f64) / 960.0).exp() } else { 1.0 };
+                (rise * dec) as f32
+            })
+            .collect();
+        let (a, _) = slooper_auto_env(&drum, 48_000.0);
+        assert!(a > 0.0, "a 0.3 opening step still needs a ramp: {a}");
+        assert!(a < 1.5, "but a SHORT one (the slope pays for part of the step): {a} ms");
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        let peak_in = drum.iter().take(240).cloned().fold(0.0f32, f32::max);
+        let out = v444_render(&reg, drum.clone().into(), None, 40_000, 2_000);
+        let peak_out = out.iter().take(240).cloned().fold(0.0f32, f32::max);
+        assert!(peak_out >= 0.8 * peak_in, "retain >= 80% of the first-5ms peak: {peak_out} vs {peak_in}");
+        // Negative control: an explicit 5 ms ramp (the cap) retains less.
+        let capped = v444_render(&reg, drum.into(), Some(HostEnv { attack_ms: Some(5.0), ..Default::default() }), 40_000, 2_000);
+        let peak_cap = capped.iter().take(240).cloned().fold(0.0f32, f32::max);
+        assert!(peak_cap < peak_out, "control: an explicit 5 ms ramp retains less ({peak_cap} < {peak_out})");
+    }
+
+    #[test]
+    fn v445_engine_auto_removes_the_click_on_a_mid_cycle_cut_sine() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // 220 Hz sine starting at phase 1.2 rad (~0.93 of peak), cut
+        // mid-cycle at 4801 frames: it steps at BOTH ends.
+        let sine = || v445_sine(4801, 1.2, 220.0, 0.8);
+        // Pre-v445 behaviour = the explicit off pair (attack 0, release 0).
+        let off = HostEnv { attack_ms: Some(0.0), release_ms: Some(0.0), ..Default::default() };
+        let raw = v444_render(&reg, sine(), Some(off), 40_000, 8_000);
+        let auto = v444_render(&reg, sine(), None, 40_000, 8_000);
+        let (mr, ma) = (v444_max_step(&raw), v444_max_step(&auto));
+        assert!(mr > 0.4, "repro: the cut sine steps hard without the ramp: {mr}");
+        assert!(ma < 0.1, "auto removes the click (same step metric): {ma}");
+        assert!(auto[0].abs() < 0.05, "starts from ~0: {}", auto[0]);
+        let last = auto.iter().rposition(|&v| v != 0.0).unwrap();
+        assert!(auto[last].abs() < 0.05, "ends at ~0: {}", auto[last]);
+        // The ramp is SHORT: the body of the note is bit-identical.
+        assert_eq!(auto[480..4_000], raw[480..4_000], "the middle of the note is untouched");
+    }
+
+    #[test]
+    fn v445_explicit_env_overrides_auto() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // Explicit attack 0 beats the auto ramp: the DC buffer opens at 0.5.
+        let ex0 = v444_render(&reg, v444_dc(4801), Some(HostEnv { attack_ms: Some(0.0), ..Default::default() }), 40_000, 8_000);
+        v444_near(ex0[0], 0.5, 1e-6, "explicit attack 0 -> no auto ramp");
+        // Explicit 10 ms attack: the v444 linear shape, not auto's 2 ms.
+        let ex10 = v444_render(&reg, v444_dc(4801), Some(HostEnv { attack_ms: Some(10.0), ..Default::default() }), 40_000, 8_000);
+        v444_near(ex10[240], 0.25, 1e-4, "explicit 10 ms attack is honoured (240/480 * 0.5)");
+        // The auto path alone: 0.5 opening -> 2 ms = 96 frames linear.
+        let auto = v444_render(&reg, v444_dc(4801), None, 40_000, 8_000);
+        v444_near(auto[0], 0.0, 1e-6, "auto starts at 0");
+        v444_near(auto[48], 0.25, 2e-3, "auto 2 ms ramp midpoint");
+        v444_near(auto[96], 0.5, 1e-6, "auto ramp done at 96 frames");
+        // Explicit release replaces the auto tail ramp (1 ms, not 2).
+        let rel = v444_render(&reg, v444_dc(4801), Some(HostEnv { release_ms: Some(1.0), ..Default::default() }), 40_000, 8_000);
+        v444_near(rel[4_800 - 48], 0.5, 1e-4, "tail ramp starts 48 frames (1 ms) before the end");
+        v444_near(auto[4_800 - 96], 0.5, 1e-4, "auto tail ramp starts 96 frames (2 ms) before the end");
+    }
+
+    #[test]
+    fn v445_auto_is_recomputed_when_the_asset_content_changes() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        // ONE live instance: note 1 over an offset buffer (auto ramp), the
+        // asset is then REPLACED under the same id (v10 re-read) by a
+        // zero-start buffer: note 2 must open untouched at once.
+        set_host_envs(Arc::new(vec![]));
+        set_host_assets(Arc::new(vec![v444_dc(4801)]), 48_000);
+        let inst = v51_sampler(&reg);
+        inst.set_map(&[(0, 60, 127)], 0);
+        let mut ev = vec![(0u64, 3u8, 0u8, 60u8, 127u8)];
+        let mut a = vec![0f32; 2_000];
+        crate::audio::render_midi_events(&inst, &mut ev, 0, 2_000, &mut a);
+        v444_near(a[0], 0.0, 1e-6, "offset content: auto ramp starts at 0");
+        v444_near(a[48], 0.25, 2e-3, "offset content: 2 ms ramp midpoint");
+        let mut z = vec![0.9f32; 4801];
+        z[0] = 0.0;
+        set_host_assets(Arc::new(vec![z.into()]), 48_000);
+        let mut ev2 = vec![(0u64, 3u8, 0u8, 60u8, 127u8)];
+        let mut b = vec![0f32; 2_000];
+        crate::audio::render_midi_events(&inst, &mut ev2, 0, 2_000, &mut b);
+        v444_near(b[1], 0.9, 1e-6, "zero-start content: auto is 0 ms, the transient is untouched");
+        set_host_assets(Arc::new(vec![]), 48_000);
+    }
+
     // ---- v188 (SAMP-XF-1): curve-driven crossfade engine pins -------
     //
     // Golden = FNV-1a over the rendered buffer + peak bits + 6 sample-
