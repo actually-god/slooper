@@ -48090,6 +48090,7 @@ mod tests {
             kind,
             version: None,
             backend: None,
+            ports: Vec::new(),
         };
         let snap1 = GraphSnapshot {
             nodes: vec![
@@ -111621,7 +111622,7 @@ mod tests {
         assert!(!v301_galleys(&sh, "reading the audio server").is_empty(), "no snapshot yet");
         assert!(v301_galleys(&sh, "No other slooper").is_empty());
         app.handle_evt(crate::audio::Evt::Graph(GraphSnapshot {
-            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None }],
+            nodes: vec![GraphNode { client: "slooper".into(), pid: Some(1), kind: NodeKind::Self_, version: None, backend: None, ports: Vec::new() }],
             edges: vec![],
             self_client: "slooper".into(),
             taken_at_ms: crate::instances::now_ms(),
