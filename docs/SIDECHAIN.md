@@ -177,6 +177,13 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   their picker surfacing is future work (their masks stay inert until
   then — default-feed behavior unchanged).
 
+**Hosted plugins (v435).** A hosted VST3/CLAP row whose OPEN entry
+exposes a side-chain input bus (`StageEntry::has_sc_bus`: VST3 activated
+SideChain bus, CLAP non-main input port) joins the same per-effect picker
+(cable chooser + chain `SC` button) and stores its pick in
+`ChainSave::Vst.sc_srcs`; VST2, SC-less plugins and still-loading rows are
+never offered (v80 honesty).
+
 ## LISTEN-ONLY model (v260)
 
 Source selection is a LISTENER's decision and nothing else. The only
