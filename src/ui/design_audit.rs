@@ -311,51 +311,21 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", ".fill(Color32::from_rgba_premultiplied(255, 120, 120, 24))", 1), // destructive-red alpha wash (one site, bind_overlay); DESTROY-with-alpha token adoption deferred — t_a2141b1d
     ("ui.rs", "2 => Color32::from_rgb(255, 120, 120),", 1), // rack kind data palette single home (v176)
     ("ui.rs", "3 => Color32::from_rgb(190, 150, 255),", 1), // rack kind data palette single home (v176)
-    ("ui.rs", "Color32::from_gray(120)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(120),", 2), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(140)", 1), // single-site disabled-row tint; frozen not tokenized — token decision deferred to t_a2141b1d
-    ("ui.rs", "Color32::from_gray(140),", 4), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "RichText::new(format!(\"+{n}\")).small().color(Color32::from_gray(140)),", 1), // v218 card t_53082dbc: chain "+N" overflow chip — same disabled-row tint family as the two lines above
-    ("ui.rs", "Color32::from_gray(150),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(160)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(160),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(175),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(195),", 2), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(210),", 1), // frozen drift (ts-026 pass closed v182 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(220),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(225)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(225),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(28)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(45)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(66)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(75)", 2), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_gray(95)", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "Color32::from_rgb(112, 122, 238),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(136, 202, 96),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(152, 162, 178),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(170, 70, 74)", 1), // clip kind data color (clip_paint_color)
     ("ui.rs", "Color32::from_rgb(176, 112, 234),", 1), // track-hue data palette (kit.rs module doc)
-    ("ui.rs", "Color32::from_rgb(210, 225, 250)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_rgb(225, 120, 120)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_rgb(226, 226, 232),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "Color32::from_rgb(226, 96, 122),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(228, 206, 84),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "Color32::from_rgb(230, 104, 198),", 1), // track-hue data palette (kit.rs module doc)
-    ("ui.rs", "Color32::from_rgb(230, 230, 170),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "Color32::from_rgb(240, 156, 64),", 1), // track-hue data palette (kit.rs module doc)
-    ("ui.rs", "Color32::from_rgb(255, 165, 160)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_rgb(255, 200, 110)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_rgb(255, 210, 210),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_rgb(255, 225, 130)", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
     ("ui.rs", "const COL_DOCK_BTN: egui::Color32 = egui::Color32::from_rgb(48, 52, 60);", 1), // v182 ts-026: dock-chrome home block (chrome, not data — ts-028 audit)
     ("ui.rs", "Color32::from_rgb(64, 196, 176),", 1), // track-hue data palette (kit.rs module doc)
     ("ui.rs", "const COL_DOCK_BTN_HOT: egui::Color32 = egui::Color32::from_rgb(70, 96, 128);", 1), // v182 ts-026: dock-chrome home block
     ("ui.rs", "Color32::from_rgb(86, 178, 234),", 1), // track-hue data palette (kit.rs module doc)
-    ("ui.rs", "Color32::from_rgba_premultiplied(10, 10, 14, 160),", 2), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_rgba_premultiplied(90, 150, 230, 55),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "Color32::from_rgba_unmultiplied(196, 64, 64, 80),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
+    ("ui.rs", "Color32::from_rgba_unmultiplied(196, 64, 64, 80),", 1), // v540 deliberate single-site exemption: the live-take wash is the ONLY unmultiplied-alpha literal and `from_rgba_unmultiplied` is not a `const fn`, so it cannot live in a const home (a fn/static home would be a new idiom for one site); value frozen
     ("ui.rs", "_ => Color32::from_rgb(210, 175, 120),", 1), // rack kind data palette single home (v176)
-    ("ui.rs", "btn = btn.fill(Color32::from_rgb(60, 90, 120));", 2), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "const COL_AUTO_CURVE: Color32 = Color32::from_rgb(255, 130, 130);", 1), // arrangement data-palette single home (v175 ts-021; values pinned by v175_arrangement_tints_single_home)
     ("ui.rs", "const COL_AUTO_CURVE_SEL: Color32 = Color32::from_rgb(255, 190, 190);", 1), // arrangement data-palette single home (v175 ts-021; values pinned by v175_arrangement_tints_single_home)
     ("ui.rs", "const COL_BAR_LINE: Color32 = Color32::from_gray(135);", 1), // named palette home const (kit.rs module doc)
@@ -405,29 +375,57 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_SKIP_WASH_HOVER: Color32 = Color32::from_rgba_premultiplied(16, 16, 16, 16);", 1), // v378 t_9cd01ec2: skip-button hover wash, was an inline computed literal (values unchanged)
     ("ui.rs", "const COL_SKIP_WASH_PRESS: Color32 = Color32::from_rgba_premultiplied(40, 40, 40, 40);", 1), // v378 t_9cd01ec2: skip-button press wash
     ("ui.rs", "const COL_SNAP_LINE: Color32 = Color32::from_gray(44);", 1), // named palette home const (kit.rs module doc)
-    ("ui.rs", "egui::Color32::from_rgb(110, 190, 120),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Color32::from_rgb(160, 110, 200),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Color32::from_rgb(200, 160, 90),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Color32::from_rgb(220, 120, 90),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Color32::from_rgb(90, 140, 220),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Color32::from_rgb(90, 180, 190),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_gray(70)),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_gray(90)),", 2), // frozen drift (ts-026 pass closed v182 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Stroke::new(1.0, Color32::from_rgb(255, 150, 150)),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Stroke::new(1.0f32, Color32::from_gray(10)),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Stroke::new(1.2, Color32::from_gray(220)),", 1), // frozen drift (ts-026 pass closed v182 untokenized; t_a2141b1d)
+    // v540 (card t_a2141b1d): the ts-021/022/026 follow-up rows drained to named homes (values byte-frozen at the historical literals; pinned by v540_audit_drift_rows_drained).
+    ("ui.rs", "const COL_ASSET_WAVE: Color32 = Color32::from_rgb(210, 225, 250);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_AUTO_NODE: Color32 = Color32::from_rgb(255, 200, 110);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_AUTO_NODE_BIG: Color32 = Color32::from_rgb(255, 225, 130);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_BIND_HANDLE: Color32 = Color32::from_gray(175);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_BIND_IDLE_TXT: Color32 = Color32::from_gray(160);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_BIND_LAMP_EDGE: Color32 = Color32::from_gray(90);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_BIND_LAMP_ON: Color32 = Color32::from_rgb(230, 70, 70);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_BIND_LAMP_TXT: Color32 = Color32::from_gray(160);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_BIND_NAME: Color32 = Color32::from_gray(195);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_BIND_PARAM_TXT: Color32 = Color32::from_rgb(226, 226, 232);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_CLIP_AUTO_HOT: Color32 = Color32::from_rgb(255, 165, 160);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_CLIP_AUTO_LINE: Color32 = Color32::from_rgb(225, 120, 120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_CLIP_EDGE_HOT: Color32 = Color32::from_rgb(255, 214, 120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_CLIP_NAME_TXT: Color32 = Color32::from_gray(220);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_DOCK_ICON: Color32 = Color32::from_gray(220);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_DOCK_MSG_EDGE: Color32 = Color32::from_gray(90);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_DOCK_MSG_TXT: Color32 = Color32::from_gray(210);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_DROP_IDLE: Color32 = Color32::from_gray(75);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_FADE_WEDGE: Color32 = Color32::from_black_alpha(120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_LEARN_FILL: Color32 = Color32::from_rgb(60, 90, 120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_LIVE_TAKE_PEAK: Color32 = Color32::from_rgb(255, 150, 150);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_LIVE_TAKE_TXT: Color32 = Color32::from_rgb(255, 210, 210);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_LOOP_BAND: Color32 = Color32::from_rgba_premultiplied(90, 150, 230, 55);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_PAD_HATCH: Color32 = Color32::from_rgba_premultiplied(10, 10, 14, 160);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_BAR_LINE: Color32 = Color32::from_gray(120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_BAR_TXT: Color32 = Color32::from_gray(150);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_BEAT_LINE: Color32 = Color32::from_gray(75);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_BEND_LANE: Color32 = Color32::from_gray(16);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_BEND_MID: Color32 = Color32::from_gray(70);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_CANVAS: Color32 = Color32::from_rgb(22, 22, 26);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_END: Color32 = Color32::from_rgb(230, 180, 90);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_KEY_BLACK: Color32 = Color32::from_gray(28);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_KEY_HAIR: Color32 = Color32::from_gray(10);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_KEY_LBL: Color32 = Color32::from_gray(225);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_ROW_LINE: Color32 = Color32::from_gray(66);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_ROW_OCT: Color32 = Color32::from_gray(95);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_SB_THUMB: Color32 = Color32::from_gray(120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_SB_TRACK: Color32 = Color32::from_black_alpha(90);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_ROLL_STEP_LINE: Color32 = Color32::from_gray(45);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_SYNTH_PICK: Color32 = Color32::from_rgb(120, 190, 255);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "const COL_VALUE_DIM: Color32 = Color32::from_gray(140);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
+    ("ui.rs", "egui::Color32::from_rgb(110, 190, 120),", 1), // v540 SMAP_TINTS: the six-entry layer-tint cycle table IS the home (one const array, indexed by slot; values frozen by v178_stock_tints_single_home) — per-entry tokens would fork the cycle
+    ("ui.rs", "egui::Color32::from_rgb(160, 110, 200),", 1), // v540 SMAP_TINTS: the six-entry layer-tint cycle table IS the home (one const array, indexed by slot; values frozen by v178_stock_tints_single_home) — per-entry tokens would fork the cycle
+    ("ui.rs", "egui::Color32::from_rgb(200, 160, 90),", 1), // v540 SMAP_TINTS: the six-entry layer-tint cycle table IS the home (one const array, indexed by slot; values frozen by v178_stock_tints_single_home) — per-entry tokens would fork the cycle
+    ("ui.rs", "egui::Color32::from_rgb(220, 120, 90),", 1), // v540 SMAP_TINTS: the six-entry layer-tint cycle table IS the home (one const array, indexed by slot; values frozen by v178_stock_tints_single_home) — per-entry tokens would fork the cycle
+    ("ui.rs", "egui::Color32::from_rgb(90, 140, 220),", 1), // v540 SMAP_TINTS: the six-entry layer-tint cycle table IS the home (one const array, indexed by slot; values frozen by v178_stock_tints_single_home) — per-entry tokens would fork the cycle
+    ("ui.rs", "egui::Color32::from_rgb(90, 180, 190),", 1), // v540 SMAP_TINTS: the six-entry layer-tint cycle table IS the home (one const array, indexed by slot; values frozen by v178_stock_tints_single_home) — per-entry tokens would fork the cycle
     // v296 (t_4b38360f): the roll's inline playhead green hoisted to a named home (same value; the stroke site now reads the const — one literal, not a new colour).
     ("ui.rs", "const COL_ROLL_BAR: Color32 = Color32::from_rgb(90, 220, 120);", 1),
-    ("ui.rs", "egui::Stroke::new(1.6, Color32::from_rgb(120, 190, 255)),", 1), // frozen drift (ts-023 pass closed v178 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Stroke::new(1.6f32, Color32::from_rgb(230, 180, 90)),", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "egui::Stroke::new(2.0, Color32::from_rgb(255, 214, 120)),", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "let wedge = Color32::from_black_alpha(120);", 1), // frozen drift (ts-021 pass closed v175 untokenized; t_a2141b1d)
-    ("ui.rs", "p.rect_filled(sq, 2.0, Color32::from_rgb(230, 70, 70));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     ("ui.rs", "const COL_DOCK_TAB_BG: egui::Color32 = egui::Color32::from_rgb(24, 26, 30);", 1), // v182 ts-026: dock-chrome home block
-    ("ui.rs", "painter.rect_filled(bend_lane, 0.0, Color32::from_gray(16));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "painter.rect_filled(hbar, 0.0, Color32::from_black_alpha(90));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "painter.rect_filled(rect, 2.0, Color32::from_rgb(22, 22, 26));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
-    ("ui.rs", "painter.rect_filled(vbar, 0.0, Color32::from_black_alpha(90));", 1), // frozen drift (ts-022 pass closed v177 untokenized; t_a2141b1d)
     // v232 (t_7f07b51a): removed ("ui.rs", "painter.rect_filled(vel_lane, 0.0, Color32::from_gray(18));", 1)
     // — the pre-v232 inline lane fill migrated to the COL_VEL_LANE palette home above.
 ];
@@ -481,8 +479,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const MIX_COL_FH_TOP: f32 = 82.0;", 1), // v184 top home; v215 (t_0a148554) 60->82: one SOLO cell row joins the mix-page row stack (uniform with the dock strips' v109 stack — the v184 probe law keeps the fader height viewport-invariant)
     ("ui.rs", "const MIX_COL_FH_RESERVE: f32 = 180.0;", 1), // v204 card t_fa57df56: +22 SC row (sidechain popup joins the parity row family); v197 card t_ccd5ffbe: v184 reserve 140 + 18px Route row under the column fader (mix page parity row); v184 card t_ef31d00d
     ("ui.rs", "const MIX_COL_FADER_H: f32 = 100.0;", 1), // v327 card t_ef7c20a4 FIXED-INTERACTABLES: the mix-column fader's FIXED flow reserve = the length egui paints a vertical slider at (Spacing::slider_width; never overridden by app or themes — the add_sized box never controlled the drawn fader). The pre-v327 56.0 reserve floor left the 100pt fader overlapping the rows below on pages shorter than ~362px; freezing at the drawn length keeps the rows below at constant position and makes MIX_COL_MIN_H (82+100+180=362) the honest content minimum. Proportional path survives behind layout.scale_interactables
-    ("ui.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // lane geometry home (frozen; ts-022 pass closed v177; t_a2141b1d)
-    ("ui.rs", "const BOT_DB: f32 = -60.0;", 1), // lane geometry home (filed to v174/ts-022 filed)
+    ("ui.rs", "const BEND_LANE_H: f32 = 46.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const BOT_DB: f32 = -60.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const BEZIER_SUBDIV: usize = 8;", 1), // v329 card t_b8e71eeb: LINE-curve batching — Bézier samples per curve segment (the tessellation density of the batched spectrum trace; NOT layout geometry — the v176 scan is mechanical over EVERY local ui.rs const). Fixed by design: the batched mesh layout the v329_* law pins extract against is a compile-time constant; 8 keeps the sampled polyline sub-pixel even at the sharpest spectrum spike.
     ("theme/overlay.rs", "pub const SKIN_PRIM_CAP: usize = 12;", 1), // v392 ANALOG-S3 (card t_f733530f): the per-kind cap on `skins.<kind>.paint` primitives - an overlay budget/validation constant (design 11.5 family, sibling of MAX_PRIMS_PER_ELEMENT), NOT layout geometry; a skin paints once per control so the worst frame is 64 strips x 6 controls x 12 prims; over the cap that skin is dropped with a stated warning; pinned by v392_skin_prim_cap_and_budget (cap + < FRAME_BUDGET_MS DIAG).
     ("theme/overlay.rs", "pub const CABLE_DENSE_CAP: usize = 32;", 1), // v358 ANALOG-2 (card t_4fd7b076): the cable density cap — an overlay budget/validation constant (design § 11.5 family), NOT layout geometry: above 32 cables the engine sets $dense and the analog theme falls back to hot-only cables (32 = patch-bay legibility limit; the v358 budget pin measures the full-density frame).
@@ -514,6 +512,11 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("claphost.rs", "pub const CLAP_AUDIO_PORT_IS_MAIN: u32 = 1 << 0;", 1), // non-UI file claphost.rs: CLAP ABI flag (v261 SC bus detection)
     ("claphost.rs", "pub const CLAP_NOTE_DIALECT_CLAP: u32 = 1 << 0;", 1), // non-UI file claphost.rs: CLAP ABI flag (v400 note-ports dialect probe; card t_fa75827a)
     ("claphost.rs", "pub const CLAP_NOTE_EXPRESSION_TUNING: i32 = 2;", 1), // non-UI file claphost.rs: CLAP ABI id (v400 per-note tuning expression; card t_fa75827a)
+    ("claphost.rs", "pub const CLAP_TRANSPORT_HAS_TEMPO: u32 = 1 << 0;", 1), // non-UI file claphost.rs: CLAP ABI flag (v520 clap_event_transport flags, byte-exact vs events.h; card t_d2de8ad2)
+    ("claphost.rs", "pub const CLAP_TRANSPORT_HAS_BEATS_TIMELINE: u32 = 1 << 1;", 1), // non-UI file claphost.rs: CLAP ABI flag (v520 clap_event_transport flags; card t_d2de8ad2)
+    ("claphost.rs", "pub const CLAP_TRANSPORT_HAS_SECONDS_TIMELINE: u32 = 1 << 2;", 1), // non-UI file claphost.rs: CLAP ABI flag (v520 clap_event_transport flags; card t_d2de8ad2)
+    ("claphost.rs", "pub const CLAP_TRANSPORT_HAS_TIME_SIGNATURE: u32 = 1 << 3;", 1), // non-UI file claphost.rs: CLAP ABI flag (v520 clap_event_transport flags; card t_d2de8ad2)
+    ("claphost.rs", "pub const CLAP_TRANSPORT_IS_PLAYING: u32 = 1 << 4;", 1), // non-UI file claphost.rs: CLAP ABI flag (v520 clap_event_transport flags; card t_d2de8ad2)
     ("claphost.rs", "const DISCOVERY_MAX_PRESETS: usize = 1024;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("claphost.rs", "const DISCOVERY_MAX_PROVIDERS: u32 = 8;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("ui.rs", "const DRUM_MAX_PADS: usize = 16;", 1), // geometry single-home declaration
@@ -545,9 +548,9 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("vstedit/win32.rs", "const IDM_CLOSE: usize = 0x5102;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/win32.rs", "const IDM_REDOCK: usize = 0x5101;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/x11.rs", "const IS_VIEWABLE: i32 = 2;", 1), // non-UI file vstedit/x11.rs: ABI/plumbing const
-    ("ui.rs", "const KEYS_W: f32 = 58.0;", 1), // lane geometry home (frozen; ts-022 pass closed v177; t_a2141b1d)
-    ("ui.rs", "const LANE_H: f32 = 48.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
-    ("ui.rs", "const LANE_MIN_H: f32 = 36.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const KEYS_W: f32 = 58.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const LANE_H: f32 = 48.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const LANE_MIN_H: f32 = 36.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("meter.rs", "const LUFS_OFFSET: f64 = -0.691;", 1), // non-UI file meter.rs: ABI/plumbing const
     ("audio/mod.rs", "const MAX_AUD_VOICES: usize = 12;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("assets.rs", "const MAX_DEPTH: usize = 4;", 1), // non-UI file assets.rs: ABI/plumbing const
@@ -580,24 +583,24 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("claphost.rs", "const OUT_RING: usize = 256;", 1), // non-UI file claphost.rs: ABI/plumbing const
-    ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("vsthost.rs", "const RING_CAP: usize = 1 << 16;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("claphost.rs", "const RING_CAP: usize = 64 * 1024;", 1), // non-UI file claphost.rs: ABI/plumbing const
-    ("ui.rs", "const RULER_HANDLE_HIT: f32 = 8.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const RULER_HANDLE_HIT: f32 = 8.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("lib.rs", "const SIGTRAP: i32 = 5;", 1), // non-UI file lib.rs: ABI/plumbing const
     ("ui.rs", "const SMAP_BW: f32 = 14.0;", 1), // geometry single-home declaration
     ("ui.rs", "const SMAP_NW: usize = 128;", 1), // geometry single-home declaration
-    ("ui.rs", "const SMAP_ROLL_W: f32 = 75.0 * SMAP_WW;", 1), // lane geometry home (frozen; ts-023 pass closed v178; t_a2141b1d)
+    ("ui.rs", "const SMAP_ROLL_W: f32 = 75.0 * SMAP_WW;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const SMAP_WW: f32 = 24.0;", 1), // geometry single-home declaration
     ("ui.rs", "const SNAP_BOTTOM: f32 = 110.0;", 1), // geometry single-home declaration
     ("ui.rs", "const SNAP_EDGE: f32 = 150.0;", 1), // geometry single-home declaration
     ("ui.rs", "const TOPBAR_H: f32 = 44.0;", 1), // geometry single-home declaration
-    ("ui.rs", "const TOP_DB: f32 = 6.0;", 1), // lane geometry home (filed to v174/ts-022 filed)
+    ("ui.rs", "const TOP_DB: f32 = 6.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     // v296 (t_4b38360f): height of the roll's ruler band (the bar-number strip) — the seek/start-marker grab area; ~ one 9 px bar numeral + padding, same family as the v271 grab bands.
     ("ui.rs", "const ROLL_RULER_H: f32 = 16.0;", 1),
-    ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
-    ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d; v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone)
-    ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const TRACK_MIN_H: f32 = 96.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const TRACK_SEP: f32 = 3.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed) — v280 card t_804a3ae8 restored 5->3 px — the v275 thickening targeted the wrong element; the child dividers ride this family thickness in the COL_LANE_DIVIDER tone
+    ("ui.rs", "const TRACK_SEP_HIT: f32 = 7.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     // v330 (card t_61687f01): the track-tint alpha home — the built-in
     // per-(base, surface) constants, the single source for the whole-track
     // color wash (track_tint); a theme's explicit `tint.track_alpha` token
@@ -613,7 +616,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TRACK_TINT_STRIP_DARK: f32 = 0.09;", 1), // v330 tint alpha home (built-in dark strip)
     ("ui.rs", "const TRACK_TINT_STRIP_LIGHT: f32 = 0.04;", 1), // v330 tint alpha home (built-in light strip — capped by the fixed gray(140) level caption at 3.17:1)
     ("ui.rs", "const LANE_X_HINT_SLOT: f32 = 12.0;", 1), // v492 card t_5c721033: lane clip-name elision reserves the selection x slot (13 px glyph ~7 + 3 inset + 2 air); single home, no color
-    ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // lane geometry home (frozen; ts-022 pass closed v177; t_a2141b1d)
+    ("ui.rs", "const VEL_LANE_H: f32 = 30.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     // v271 (t_e1e33b3c): the lane-resize clamp bounds — set_vel_lane_h and
     // the frame read share these homes; mcp_settings/meta mirrors the domain.
     ("ui.rs", "const VEL_LANE_MIN_H: f32 = 12.0;", 1),
@@ -621,16 +624,16 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const VEL_REF_LABEL_MIN_GAP: f32 = 6.0;", 1),
     ("ui.rs", "const EDO_INTERMEDIATE_MIN_ROW_H: f32 = 9.0;", 1),
     ("ui.rs", "const VEL_LANE_MAX_H: f32 = 240.0;", 1),
-    ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // lane geometry home (frozen; ts-022 pass closed v177; t_a2141b1d)
+    ("ui.rs", "const VEL_PAD: f32 = 2.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const WAVE_CACHE_MAX: usize = 8;", 1), // v245: cache cap (bytes bound ≤256 KB), not layout geometry
     ("ui.rs", "const WIN_BTN_STRIP: f32 = 64.0;", 1), // geometry single-home declaration
     ("ui.rs", "const WIN_DOCK_BTN_W: f32 = 22.0;", 1), // geometry single-home declaration
     ("ui.rs", "const WIN_HEAD_H: f32 = 27.0;", 1), // geometry single-home declaration
-    ("ui.rs", "const ZOOM_DEFAULT: f32 = 160.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
-    ("ui.rs", "const ZOOM_MAX: f32 = 2400.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
-    ("ui.rs", "const ZOOM_MIN: f32 = 3.0;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
-    ("ui.rs", "const ZOOM_WHEEL_LINE: f32 = 0.12;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
-    ("ui.rs", "const ZOOM_WHEEL_PX: f32 = 0.01;", 1), // lane geometry home (frozen; ts-021 pass closed v175; t_a2141b1d)
+    ("ui.rs", "const ZOOM_DEFAULT: f32 = 160.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const ZOOM_MAX: f32 = 2400.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const ZOOM_MIN: f32 = 3.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const ZOOM_WHEEL_LINE: f32 = 0.12;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
+    ("ui.rs", "const ZOOM_WHEEL_PX: f32 = 0.01;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("midipat.rs", "pub const BEND_FULL_ST: f32 = 12.0;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("claphost.rs", "pub const CLAP_LOG_DEBUG: u32 = 0;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("claphost.rs", "pub const CLAP_LOG_ERROR: u32 = 3;", 1), // non-UI file claphost.rs: ABI/plumbing const
@@ -872,5 +875,84 @@ fn v432_sc_ruling_doc_and_persistence_contract() {
         (cd, concat!("fn chooser_", "items(")),
     ] {
         assert!(hay.contains(needle), "surviving SC surface missing: {needle}");
+    }
+}
+
+#[test]
+fn v540_audit_drift_rows_drained() {
+    // Card t_a2141b1d: the follow-up rows frozen by the ts-021/022/023/026
+    // passes were never taken. They are drained: every colour row either reads a
+    // named home (values byte-frozen) or carries a stated exemption reason,
+    // and every geometry row says it is the confirmed final home.
+    let me = include_str!("design_audit.rs");
+    // Needles built by concat! so this pin never matches its own literals.
+    for needle in [concat!("drift ", "filed"), concat!("(filed ", "to ts-"), concat!("(filed ", "to v174")] {
+        assert_eq!(me.matches(needle).count(), 0, "stale follow-up wording `{needle}` is back in the baseline");
+    }
+    let src = include_str!("../ui.rs");
+    let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+    // (a) each drained home keeps its historical literal verbatim ...
+    let homes: &[(&str, &str)] = &[
+        ("COL_ASSET_WAVE", "Color32::from_rgb(210, 225, 250)"),
+        ("COL_AUTO_NODE", "Color32::from_rgb(255, 200, 110)"),
+        ("COL_AUTO_NODE_BIG", "Color32::from_rgb(255, 225, 130)"),
+        ("COL_BIND_HANDLE", "Color32::from_gray(175)"),
+        ("COL_BIND_IDLE_TXT", "Color32::from_gray(160)"),
+        ("COL_BIND_LAMP_EDGE", "Color32::from_gray(90)"),
+        ("COL_BIND_LAMP_ON", "Color32::from_rgb(230, 70, 70)"),
+        ("COL_BIND_LAMP_TXT", "Color32::from_gray(160)"),
+        ("COL_BIND_NAME", "Color32::from_gray(195)"),
+        ("COL_BIND_PARAM_TXT", "Color32::from_rgb(226, 226, 232)"),
+        ("COL_CLIP_AUTO_HOT", "Color32::from_rgb(255, 165, 160)"),
+        ("COL_CLIP_AUTO_LINE", "Color32::from_rgb(225, 120, 120)"),
+        ("COL_CLIP_EDGE_HOT", "Color32::from_rgb(255, 214, 120)"),
+        ("COL_CLIP_NAME_TXT", "Color32::from_gray(220)"),
+        ("COL_DOCK_ICON", "Color32::from_gray(220)"),
+        ("COL_DOCK_MSG_EDGE", "Color32::from_gray(90)"),
+        ("COL_DOCK_MSG_TXT", "Color32::from_gray(210)"),
+        ("COL_DROP_IDLE", "Color32::from_gray(75)"),
+        ("COL_FADE_WEDGE", "Color32::from_black_alpha(120)"),
+        ("COL_LEARN_FILL", "Color32::from_rgb(60, 90, 120)"),
+        ("COL_LIVE_TAKE_PEAK", "Color32::from_rgb(255, 150, 150)"),
+        ("COL_LIVE_TAKE_TXT", "Color32::from_rgb(255, 210, 210)"),
+        ("COL_LOOP_BAND", "Color32::from_rgba_premultiplied(90, 150, 230, 55)"),
+        ("COL_PAD_HATCH", "Color32::from_rgba_premultiplied(10, 10, 14, 160)"),
+        ("COL_ROLL_BAR_LINE", "Color32::from_gray(120)"),
+        ("COL_ROLL_BAR_TXT", "Color32::from_gray(150)"),
+        ("COL_ROLL_BEAT_LINE", "Color32::from_gray(75)"),
+        ("COL_ROLL_BEND_LANE", "Color32::from_gray(16)"),
+        ("COL_ROLL_BEND_MID", "Color32::from_gray(70)"),
+        ("COL_ROLL_CANVAS", "Color32::from_rgb(22, 22, 26)"),
+        ("COL_ROLL_END", "Color32::from_rgb(230, 180, 90)"),
+        ("COL_ROLL_KEY_BLACK", "Color32::from_gray(28)"),
+        ("COL_ROLL_KEY_HAIR", "Color32::from_gray(10)"),
+        ("COL_ROLL_KEY_LBL", "Color32::from_gray(225)"),
+        ("COL_ROLL_ROW_LINE", "Color32::from_gray(66)"),
+        ("COL_ROLL_ROW_OCT", "Color32::from_gray(95)"),
+        ("COL_ROLL_SB_THUMB", "Color32::from_gray(120)"),
+        ("COL_ROLL_SB_TRACK", "Color32::from_black_alpha(90)"),
+        ("COL_ROLL_STEP_LINE", "Color32::from_gray(45)"),
+        ("COL_SYNTH_PICK", "Color32::from_rgb(120, 190, 255)"),
+        ("COL_VALUE_DIM", "Color32::from_gray(140)"),
+    ];
+    for (name, lit) in homes {
+        assert!(
+            prod.contains(&format!("const {name}: Color32 = {lit};")),
+            "palette home {name} must stay exactly {lit} (values byte-frozen)"
+        );
+        // ... and is actually READ (a home nobody reads is dead drift).
+        let reads = prod.matches(name).count();
+        assert!(reads >= 2, "palette home {name} is declared but never read");
+        // ... and is rostered, so adding a fork of it needs a decision.
+        assert!(
+            me.contains(&format!("const {name}: Color32 = {lit};")),
+            "palette home {name} missing from COLOR_BASE"
+        );
+    }
+    // (b) the migrated literals no longer appear inline in the roll painter.
+    let roll = &prod[prod.find("fn roll_inner(").expect("roll_inner")..];
+    let roll = &roll[..roll.find("\nfn ").unwrap_or(roll.len())];
+    for forked in ["from_gray(120)", "from_gray(75)", "from_gray(45)", "from_rgb(22, 22, 26)", "from_gray(140)"] {
+        assert!(!roll.contains(forked), "roll_inner re-forked literal {forked}");
     }
 }

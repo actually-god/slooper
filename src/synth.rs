@@ -568,6 +568,34 @@ pub struct SynthParamDesc {
     pub default: f32,
 }
 
+impl SynthParamDesc {
+    /// v507: automation / value-bind domain (NORMALIZED 0..=1) -> the
+    /// param's declared native units. Twin of `fx::ParamDesc::denorm`
+    /// (clamped; non-finite or degenerate range collapses to `min`).
+    pub fn denorm(&self, n: f32) -> f32 {
+        denorm_range(self.min, self.max, n)
+    }
+
+    /// v507: inverse of [`SynthParamDesc::denorm`] (native -> 0..=1).
+    pub fn norm(&self, v: f32) -> f32 {
+        norm_range(self.min, self.max, v)
+    }
+}
+
+fn denorm_range(min: f32, max: f32, n: f32) -> f32 {
+    if !n.is_finite() || max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
+        return min;
+    }
+    min + (max - min) * n.clamp(0.0, 1.0)
+}
+
+fn norm_range(min: f32, max: f32, v: f32) -> f32 {
+    if !v.is_finite() || max.partial_cmp(&min) != Some(std::cmp::Ordering::Greater) {
+        return 0.0;
+    }
+    ((v - min) / (max - min)).clamp(0.0, 1.0)
+}
+
 #[derive(Clone, Debug)]
 pub struct SynthDesc {
     pub name: String,
@@ -617,6 +645,10 @@ pub struct Instance {
     state: *mut core::ffi::c_void,
     sample_rate: f64,
     n_params: usize,
+    /// v507: declared `(min, max)` per param, so the RT automation route
+    /// (which has no `SynthDesc`) can map the normalized 0..=1 curve domain
+    /// onto native units (`set_param_norm`). Immutable after `new`.
+    ranges: Box<[(f32, f32)]>,
     params: Box<[AtomicU32; MAX_PARAMS]>,
     param_gen: AtomicU64,
     /// v51: multi-sample key map (the bundled sampler's piano-roll state).
@@ -664,6 +696,7 @@ impl Instance {
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
+            ranges: desc.params.iter().take(MAX_PARAMS).map(|p| (p.min, p.max)).collect(),
             params: Box::new(core::array::from_fn(|k| {
                 let d = desc.params.get(k).map(|p| p.default).unwrap_or(0.0);
                 AtomicU32::new(values.get(k).copied().unwrap_or(d).to_bits())
@@ -687,12 +720,16 @@ impl Instance {
             name: String::new(),
             author: None,
             description: None,
+            // v507: keep the DECLARED range (the fresh copy must still map
+            // normalized automation onto native units); the value itself
+            // rides `values` below.
             params: vals
                 .iter()
-                .map(|v| SynthParamDesc {
+                .enumerate()
+                .map(|(k, v)| SynthParamDesc {
                     label: String::new(),
-                    min: *v,
-                    max: *v,
+                    min: self.ranges.get(k).map_or(*v, |r| r.0),
+                    max: self.ranges.get(k).map_or(*v, |r| r.1),
                     default: *v,
                 })
                 .collect(),
@@ -722,6 +759,24 @@ impl Instance {
             self.params[k].store(v.to_bits(), Ordering::Relaxed);
             self.param_gen.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// v507: write one param from the NORMALIZED 0..=1 automation domain
+    /// (curve nodes, value-binds): maps onto the declared native range of
+    /// param `k` first. The ONE seam the RT route and the GUI apply share
+    /// (script-synth twin of `fx::Instance::set_param_norm`); returns the
+    /// native value written (None = param not declared, nothing written).
+    pub fn set_param_norm(&self, k: usize, n: f32) -> Option<f32> {
+        let &(min, max) = self.ranges.get(k)?;
+        let v = denorm_range(min, max, n);
+        self.set_param(k, v);
+        Some(v)
+    }
+
+    /// v507: param `k`'s native value as its normalized 0..=1 position
+    /// (the read seam for curve / value-menu "current"). None = undeclared.
+    pub fn norm_of(&self, k: usize, v: f32) -> Option<f32> {
+        self.ranges.get(k).map(|&(min, max)| norm_range(min, max, v))
     }
 
     /// v51: publish this instance's multi-sample key map. Slots beyond
@@ -4452,6 +4507,178 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 { &DESC }
         );
     }
 
+    // ---- v490 (card t_22b41d99): granular grain scheduling is block-size
+    // invariant. The v448 comment sweep measured "lag 0 / RMS 0.5%" on the
+    // MIXED cloud, which conflated spawn timing with what the grains READ.
+    // Clean measurement (isolated grains: density 12 / 30 ms -> no overlap,
+    // exact-zero silence between bursts -> onset = first |x|>1e-9 run start,
+    // no threshold on mixed grains): spawn timing was already invariant
+    // (+/-1 sample = ceil quantization of `pre`), but the scan playhead
+    // advanced once per block AFTER the spawn loop, so every grain of a long
+    // block read the block-head position (pre-fix: 3.3% relative-energy diff
+    // between 1 s and 256-sample blocks at scan 0.1). v490 samples the
+    // playhead at each grain's exact spawn offset. These pins drive the REAL
+    // bundled script through Instance::process_into at different block sizes
+    // (fresh instance per render: the grain RNG re-seeds at create).
+
+    /// Isolated-grain asset: pure LCG noise (no tone), so a burst never dips
+    /// below the onset threshold mid-grain (a windowed sine crosses zero).
+    fn v490_noise_asset() -> Arc<[f32]> {
+        let mut s: u32 = 12345;
+        (0..120_000)
+            .map(|_| {
+                s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7FFF_FFFF;
+                ((s as f64 / 0x3FFF_FFFF as f64) * 2.0 - 1.0) as f32
+            })
+            .collect()
+    }
+
+    /// One granular render: FRESH instance, one held note, `block`-sized
+    /// process_into calls (the engine's own drive path, primed like
+    /// render_midi_events). Returns the render, its onset list (first index
+    /// of each |x| > 1e-9 run) and the f64 total energy.
+    fn v490_render(
+        reg: &Registry,
+        params: &[f32],
+        block: usize,
+        total: usize,
+    ) -> (Vec<f32>, Vec<usize>, f64) {
+        let inst = reg
+            .create_instance("granular", 48_000.0, params)
+            .expect("granular instance");
+        let mut p = [0f32; crate::synth::MAX_PARAMS];
+        inst.read_params(&mut p);
+        unsafe { inst.process_into(&mut [], &p) }; // prime, like render_midi_events
+        inst.note_on(0, 60, 127);
+        let mut out = vec![0f32; total];
+        for chunk in out.chunks_mut(block) {
+            unsafe { inst.process_into(chunk, &p) };
+        }
+        inst.note_off(0, 60);
+        inst.all_off();
+        let (mut ons, mut run, mut e) = (Vec::new(), false, 0f64);
+        for (i, &v) in out.iter().enumerate() {
+            let a = v.abs() as f64;
+            e += a * a;
+            if a > 1e-9 {
+                if !run {
+                    ons.push(i);
+                    run = true;
+                }
+            } else {
+                run = false;
+            }
+        }
+        (out, ons, e)
+    }
+
+    /// Per-burst peak amplitude — shift-invariant: a +-1-sample onset jitter
+    /// moves samples, not values.
+    fn v490_peaks(x: &[f32], ons: &[usize]) -> Vec<f64> {
+        ons.iter()
+            .map(|&o| {
+                let (mut pk, mut run) = (0f64, false);
+                for &v in &x[o..] {
+                    let a = v.abs() as f64;
+                    if a > 1e-9 {
+                        run = true;
+                        pk = pk.max(a);
+                    } else if run {
+                        break;
+                    }
+                }
+                pk
+            })
+            .collect()
+    }
+
+    /// Onset-count + timing + content equality of two renders of one cloud.
+    fn v490_assert_same_cloud(
+        label: &str,
+        (xa, oa, ea): &(Vec<f32>, Vec<usize>, f64),
+        (xb, ob, eb): &(Vec<f32>, Vec<usize>, f64),
+    ) {
+        assert_eq!(ob.len(), oa.len(), "{label}: onset count differs");
+        let dmax = ob
+            .iter()
+            .zip(oa)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            dmax <= 1,
+            "{label}: spawn onsets diverge by {dmax} samples (> 1 breaks the ceil quantization of `pre`)"
+        );
+        let rel = (eb - ea).abs() / ea.max(*eb).max(1e-30);
+        assert!(rel < 1e-9, "{label}: total energy rel diff {rel:.3e} >= 1e-9");
+        let (pa, pb) = (v490_peaks(xa, oa), v490_peaks(xb, ob));
+        let pk = pa
+            .iter()
+            .zip(&pb)
+            .map(|(a, b)| (a - b).abs() / a.max(*b).max(1e-30))
+            .fold(0f64, f64::max);
+        assert!(pk < 1e-9, "{label}: per-grain peak rel diff {pk:.3e} >= 1e-9");
+    }
+
+    #[test]
+    fn v490_granular_scheduling_block_size_invariance() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v490_noise_asset()]), 48_000);
+        // asset, gain, grain ms, density, spray, pitch, scatter, scan, shape
+        let iso = [0.0f32, 0.8, 30.0, 12.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+        // (A) spawn timing: every block size gives the SAME onsets (+/-1
+        // sample ceil quantization) and the SAME grain content. This leg held
+        // pre-v490 too; it keeps the `pre` mechanism honest.
+        let big = v490_render(&reg, &iso, 48_000, 96_000);
+        assert!(big.2 > 1e-6, "control render must actually sound: {}", big.2);
+        assert_eq!(big.1.len(), 24, "2 s at 12 grains/s = 24 spawns");
+        for &blk in &[1024usize, 512, 256] {
+            let x = v490_render(&reg, &iso, blk, 96_000);
+            v490_assert_same_cloud(&format!("A scan=0 block {blk}"), &big, &x);
+        }
+
+        // (B) the v490 fix: with scan, the playhead is sampled per spawn, so
+        // block size no longer changes WHAT the grains read. Embedded control:
+        // scan must actually move the cloud (else this leg is vacuous).
+        // Pre-fix measurement: 3.3% rel-energy / 6.6% peak diff between the
+        // two block sizes — reverting the fix turns this leg red.
+        let scan = [0.0f32, 0.8, 30.0, 12.0, 0.0, 0.0, 0.0, 0.1, 1.0];
+        let s_big = v490_render(&reg, &scan, 48_000, 96_000);
+        let s_small = v490_render(&reg, &scan, 256, 96_000);
+        let ctrl = (s_big.2 - big.2).abs() / big.2.max(1e-30);
+        assert!(
+            ctrl > 1e-3,
+            "control: scan=0.1 must move the cloud vs scan=0 (rel {ctrl:.3e} <= 1e-3 — leg vacuous)"
+        );
+        v490_assert_same_cloud("B scan=0.1 block 256 vs 48000", &s_big, &s_small);
+
+        // (C) documented NON-invariance: the 32-grain pool caps spawns per
+        // block. density 120 + 2 ms grains keep bursts isolated (spacing 400
+        // samples >> len <= 125), so the onset count IS the spawn count:
+        // 256-sample blocks spawn the full 120/s; a 1 s block caps at 32.
+        // Skipped spawns consume NO RNG draws, so the starved block's draw
+        // stream also desyncs (len/amp jitter rides it) — see the granular.rs
+        // contract comment.
+        let starv = [0.0f32, 0.8, 2.0, 120.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let c_big = v490_render(&reg, &starv, 48_000, 48_000);
+        let c_small = v490_render(&reg, &starv, 256, 48_000);
+        eprintln!(
+            "v490 starvation: 1s-block {} grains vs 256-block {} (density 120, pool 32)",
+            c_big.1.len(),
+            c_small.1.len()
+        );
+        assert_eq!(c_small.1.len(), 120, "256-sample blocks must spawn the full 120/s");
+        assert_eq!(c_big.1.len(), 32, "a 1 s block must cap at the 32-grain pool");
+        assert!(
+            c_big.1.len() * 3 < c_small.1.len(),
+            "starvation must be severe (documented contract)"
+        );
+    }
+
     // v164 (card t_0c73850c): the script-facing host callback answers at
     // the LIVE tuning, and the default tuning is bit-exact pre-v164 math.
     #[test]
@@ -6536,6 +6763,128 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         inst.set_map_curve(&[(0, 60, 127)], 1, 0);
         assert_eq!(inst.map_bits(), 0x8000_0001);
     }
+    /// v489 (card t_079965f2) tri_osc low-pass gain sweep, measured through
+    /// the real SynthInfoV1 process(): a sustained pure sine (sine wave, sub 0,
+    /// detune 0 -> both oscillators in phase, env pinned at 0.75) at each
+    /// MIDI key; amplitude by Hann-windowed single-bin DFT at the exact key
+    /// frequency, referred to the unfiltered level (1.7 * 0.75 * vel * 0.22).
+    /// The pre-fix chain (4 identical Chamberlin stages at Q = 0.5 + 7.5 res)
+    /// measured +23.8 dB at the 4 kHz default cutoff, +50 dB at res 0.5 and
+    /// leaked back UP above 16 kHz (-24.7 dB at 16k, +0.3 at 20k).
+    fn v489_gain_db(
+        inst: &Arc<Instance>,
+        p: &[f32; MAX_PARAMS],
+        note: u8,
+        oct: i32,
+    ) -> f64 {
+        let sr = 48_000.0f64;
+        inst.all_off();
+        inst.note_on(0, note, 100);
+        let (settle, win) = (9_600usize, 9_600usize);
+        let mut out = vec![0.0f32; settle + win];
+        let mut at = 0usize;
+        while at < out.len() {
+            let end = (at + 1024).min(out.len());
+            let mut blk = vec![0.0f32; end - at];
+            unsafe { inst.process_into(&mut blk, p) };
+            out[at..end].copy_from_slice(&blk);
+            at = end;
+        }
+        inst.all_off();
+        let f = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0) * 2.0f64.powi(oct);
+        let (mut re, mut im, mut ws) = (0.0f64, 0.0f64, 0.0f64);
+        for n in 0..win {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / win as f64).cos();
+            let ph = std::f64::consts::TAU * f * (settle + n) as f64 / sr;
+            let x = out[settle + n] as f64;
+            re += x * w * ph.cos();
+            im += x * w * ph.sin();
+            ws += w;
+        }
+        let amp = 2.0 * (re * re + im * im).sqrt() / ws;
+        let vel = (100.0f64 / 127.0).powf(0.7);
+        let unity = 1.7 * 0.75 * vel * 0.22 * p[0] as f64;
+        20.0 * (amp / unity).max(1e-12).log10()
+    }
+
+    fn v489_params(inst: &Arc<Instance>, cutoff: f32, res: f32, fenv: f32, oct: f32) -> [f32; MAX_PARAMS] {
+        let reg_desc = inst.n_params;
+        assert_eq!(reg_desc, 11, "tri_osc param layout moved: re-derive the v489 sweep indices");
+        let mut p = [0.0f32; MAX_PARAMS];
+        // gain, waveform(sine), octave, sub, detune, cutoff, res, fenv, attack, release, glide
+        p[..11].copy_from_slice(&[0.8, 0.0, oct, 0.0, 0.0, cutoff, res, fenv, 0.001, 0.35, 0.0]);
+        p
+    }
+
+    #[test]
+    fn v489_tri_osc_filter_is_a_lowpass_no_resonant_blowup() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v489tri");
+        let inst = reg
+            .create_instance("tri_osc", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("tri_osc — errors: {:?}", reg.errors()));
+        let desc = reg.desc("tri_osc").unwrap().clone();
+
+        // (1) DEFAULTS (every param at its default incl. cutoff 4000, res 0.2,
+        // filter env 0.5), sine for a clean measurement: passband ~0 dB and
+        // NO peak above +1 dB at any key (pre-fix: +23.8 dB at 4 kHz).
+        let mut d = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            d[k] = pd.default;
+        }
+        d[1] = 0.0; // sine
+        d[3] = 0.0; // sub off
+        d[4] = 0.0; // detune off
+        let mut peak = f64::MIN;
+        for note in (36u8..=119).step_by(1) {
+            peak = peak.max(v489_gain_db(&inst, &d, note, 0));
+        }
+        assert!(peak <= 1.0, "default tri_osc low-pass peaks +{peak:.2} dB (a low-pass must not)");
+        let pass = v489_gain_db(&inst, &d, 48, 0); // 130.8 Hz
+        assert!(pass.abs() <= 0.5, "passband must sit ~0 dB, got {pass:.2} dB at 131 Hz");
+
+        // (2) fixed cutoff (filter env off) 4000 Hz, default res 0.2: -3 dB
+        // class at the cutoff, then strictly falling past it (notes 108..=127).
+        let c4 = v489_params(&inst, 4000.0, 0.2, 0.0, 0.0);
+        let mut prev = f64::MAX;
+        let mut tail = Vec::new();
+        for note in 108u8..=127 {
+            let g = v489_gain_db(&inst, &c4, note, 0);
+            assert!(g < prev - 0.05, "stopband must fall monotonically: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+            tail.push(g);
+        }
+        assert!(tail[0] < 1.0 && tail[tail.len() - 1] < -30.0, "past-cutoff roll-off too shallow: {tail:?}");
+
+        // (3) the stopband must not LEAK UP near Nyquist (pre-fix: -24.7 dB
+        // at 16 kHz, +0.3 dB at 20 kHz): cutoff 16 kHz, res 0, octave +1 =>
+        // keys 119..=122 sit at 15.8 / 16.7 / 17.7 / 18.8 kHz.
+        let c16 = v489_params(&inst, 16_000.0, 0.0, 0.0, 1.0);
+        let mut prev = f64::MAX;
+        for note in 119u8..=122 {
+            let g = v489_gain_db(&inst, &c16, note, 1);
+            assert!(g < prev - 0.05, "16 kHz-cutoff stopband leaks up: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+        }
+        assert!(prev < -3.0, "18.8 kHz must be well below passband at a 16 kHz cutoff, got {prev:.2}");
+
+        // (4) the resonance knob must stay MEANINGFUL but bounded: res 0.5
+        // peaks a few dB (pre-fix +50 dB), res 1 peaks well above res 0.
+        let peak_of = |res: f32| -> f64 {
+            let q = v489_params(&inst, 4000.0, res, 0.0, 0.0);
+            (96u8..=112).map(|n| v489_gain_db(&inst, &q, n, 0)).fold(f64::MIN, f64::max)
+        };
+        let (p0, p5, p10) = (peak_of(0.0), peak_of(0.5), peak_of(1.0));
+        assert!(p0 <= 0.5, "res 0 is the flat Butterworth: peak {p0:.2}");
+        assert!(p5 <= 4.0, "res 0.5 must not blow up (was +50 dB): {p5:.2}");
+        assert!(p10 > p5 + 6.0 && p10 < 20.0, "res 1 must resonate audibly yet bounded: {p10:.2} vs {p5:.2}");
+        crate::tune::set(back.0, back.1);
+    }
+
 
     /// v485 (t_6df255ae): `prune_stale("piano")` must only reap artifacts
     /// of EXACTLY the stem `piano` — a hyphenated sibling stem `piano-2`
@@ -6572,5 +6921,96 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert!(!sib_stale.exists());
         assert!(sibling.exists() && keep.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v546 (card t_f6309b03) pad low-pass gain sweep through the real
+    /// SynthInfoV1 process(): sustained in-phase sine pair (detune 0; env
+    /// settled at 0.8 after a 10 ms attack), Hann-windowed single-bin DFT at
+    /// the key frequency, referred to the unfiltered level (1.7 * 0.8 * vel *
+    /// 0.35 * gain). Pre-fix (two identical Chamberlin stages at Q 1.8):
+    /// +10 dB at the cutoff.
+    fn v546_pad_gain_db(inst: &Arc<Instance>, p: &[f32; MAX_PARAMS], note: u8) -> f64 {
+        let sr = 48_000.0f64;
+        inst.all_off();
+        inst.note_on(0, note, 100);
+        let (settle, win) = (9_600usize, 9_600usize);
+        let mut out = vec![0.0f32; settle + win];
+        let mut at = 0usize;
+        while at < out.len() {
+            let end = (at + 1024).min(out.len());
+            let mut blk = vec![0.0f32; end - at];
+            unsafe { inst.process_into(&mut blk, p) };
+            out[at..end].copy_from_slice(&blk);
+            at = end;
+        }
+        inst.all_off();
+        let f = 440.0 * 2.0f64.powf((note as f64 - 69.0) / 12.0);
+        let (mut re, mut im, mut ws) = (0.0f64, 0.0f64, 0.0f64);
+        for n in 0..win {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * n as f64 / win as f64).cos();
+            let ph = std::f64::consts::TAU * f * (settle + n) as f64 / sr;
+            let x = out[settle + n] as f64;
+            re += x * w * ph.cos();
+            im += x * w * ph.sin();
+            ws += w;
+        }
+        let amp = 2.0 * (re * re + im * im).sqrt() / ws;
+        let vel = (100.0f64 / 127.0).powf(0.8);
+        let unity = 1.7 * 0.8 * vel * 0.35 * p[0] as f64;
+        20.0 * (amp / unity).max(1e-12).log10()
+    }
+
+    #[test]
+    fn v546_pad_filter_is_a_lowpass_no_resonant_blowup() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v546pad");
+        let inst = reg
+            .create_instance("pad", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("pad - errors: {:?}", reg.errors()));
+        let desc = reg.desc("pad").unwrap().clone();
+        assert_eq!(desc.params.len(), 6, "pad param layout moved: re-derive the v546 indices");
+        // gain, attack, release, cutoff, detune, bright
+        let mk = |cutoff: f32| -> [f32; MAX_PARAMS] {
+            let mut p = [0.0f32; MAX_PARAMS];
+            p[..6].copy_from_slice(&[0.8, 0.01, 1.4, cutoff, 0.0, 0.6]);
+            p
+        };
+        // actual swept cutoff at env 0.8, vel(100), bright 0.6 (mirrors process())
+        let vel = (100.0f64 / 127.0).powf(0.8);
+        let fc_of = |c: f64| c * (0.25 + 0.75 * 0.8) * (0.6 + 0.4 * vel * 0.6) + 120.0;
+        let key_hz = |n: u8| 440.0 * 2.0f64.powf((n as f64 - 69.0) / 12.0);
+
+        // (1) defaults + a spread of cutoffs: no key peaks above +3 dB.
+        let mut d = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            d[k] = pd.default;
+        }
+        d[4] = 0.0; // detune off (keep the pair in phase)
+        for p in [d, mk(800.0), mk(2400.0), mk(4000.0), mk(9000.0)] {
+            let peak = (36u8..=115).map(|n| v546_pad_gain_db(&inst, &p, n)).fold(f64::MIN, f64::max);
+            assert!(peak <= 3.0, "pad low-pass peaks +{peak:.2} dB (a low-pass must not)");
+        }
+        let pass = v546_pad_gain_db(&inst, &mk(4000.0), 48);
+        assert!(pass.abs() <= 0.5, "passband must sit ~0 dB, got {pass:.2} dB at 131 Hz");
+
+        // (2) cutoff 2400: -3 dB class at the cutoff, strictly falling past it.
+        let c = mk(2400.0);
+        let fc = fc_of(2400.0);
+        let first = (36u8..=127).find(|&n| key_hz(n) > fc * 1.0).unwrap();
+        let mut prev = f64::MAX;
+        let mut tail = Vec::new();
+        for note in first..=127 {
+            let g = v546_pad_gain_db(&inst, &c, note);
+            assert!(g < prev + 0.05, "stopband must fall monotonically: note {note} {g:.2} dB !< {prev:.2}");
+            prev = g;
+            tail.push(g);
+        }
+        assert!(tail[0] > -8.0 && tail[0] < 1.0, "gain just past the cutoff should be a few dB down: {tail:?}");
+        assert!(prev < -30.0, "past-cutoff roll-off too shallow: {tail:?}");
+        crate::tune::set(back.0, back.1);
     }
 }
