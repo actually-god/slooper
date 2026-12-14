@@ -328,6 +328,28 @@ pub trait StageEntry: Send + Sync {
     /// Drop all buffered audio (transport seek). Audio thread only.
     fn flush(&self);
     fn midi_drops(&self) -> u64;
+    /// v400 (card t_fa75827a): TRUE when this entry takes an EXACT per-note
+    /// tuning offset (CLAP: the plugin advertises the CLAP note dialect on
+    /// its input note port = `clap_event_note_expression`), so
+    /// `audio::stage_edo` sends each note's EDO residual WITH the note
+    /// (kind-8 carrier, 0xF5 on the wire) instead of the one channel-wide
+    /// pitch bend that chord notes would share. Default false: VST2 /
+    /// VST3 / built-ins / non-advertising CLAPs keep the bend path.
+    fn per_note_tuning(&self) -> bool {
+        false
+    }
+    /// v401: how [`crate::audio::stage_edo_m`] must deliver the EDO residual to
+    /// this entry — derived from the two capability flags (VST3 `kTuningTypeID`
+    /// wins; CLAP note dialect next; everything else keeps the bend path).
+    fn tune_mode(&self) -> crate::audio::TuneMode {
+        if self.note_tuning() {
+            crate::audio::TuneMode::Vst3
+        } else if self.per_note_tuning() {
+            crate::audio::TuneMode::Clap
+        } else {
+            crate::audio::TuneMode::Off
+        }
+    }
     /// v103 (card t_62c5a14e): per-track pitch-bend RANGE in semitones
     /// (0 = bend disabled) sent to the plugin as RPN0 and used to rescale
     /// the roll-space bend currency (midipat::BEND_FULL_ST, ±12 st full
@@ -4944,17 +4966,17 @@ impl RtStageEntry {
                 if let Some(c) = g.as_mut() {
                     use vst3_host::midi::MidiEvent;
                     // v401 (card t_8497ae2e): per-note tuning prefix state. The
-                    // EDO pass places `[TUNE_MARK]` (residual) / `[TUNE_KEY]`
-                    // (physical key) markers immediately before the note
-                    // message they belong to; they are consumed here and never
-                    // reach the plugin as MIDI.
+                    // EDO pass places a kind-8 carrier `[0xF5, lsb, msb]`
+                    // (residual) / `[TUNE_KEY]` (physical key) immediately
+                    // before the note message they belong to; they are
+                    // consumed here and never reach the plugin as MIDI.
                     let mut tune_pend: Option<f32> = None;
                     let mut key_pend: Option<u8> = None;
                     for q in deliver.iter() {
                         let delta = (q.pos - start).clamp(0, VST_BLOCK as i64 - 1) as i32;
                         match q.m[0] {
-                            crate::audio::TUNE_MARK => {
-                                tune_pend = Some(crate::audio::tune_mark_st(q.m));
+                            0xF5 => {
+                                tune_pend = Some(crate::audio::tune_st(q.m[1], q.m[2]) as f32);
                                 continue;
                             }
                             crate::audio::TUNE_KEY => {
@@ -10143,7 +10165,7 @@ mod tests {
 #[cfg(test)]
 mod v401_tests {
     use super::*;
-    use crate::audio::{stage_edo, tune_mark, tune_mark_st, TUNE_KEY, TUNE_MARK, TUNE_PANIC};
+    use crate::audio::{stage_edo_m, tune_raw, tune_st, TuneMode, TUNE_KEY, TUNE_PANIC};
     use std::path::PathBuf;
 
     fn fixture(dir: &str, stem: &str) -> PathBuf {
@@ -10273,14 +10295,14 @@ mod v401_tests {
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
         let mut res = [0.0f32; 16];
         for &k in keys {
-            stage_edo(&mut evq, 16, 3, 0, k, 100, &mut res, tuned);
+            stage_edo_m(&mut evq, 16, 3, 0, k, 100, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
         }
         entry.process_with_midi(&inp, &mut outp, &evq);
         entry.process(&inp, &mut outp);
         if !off_keys.is_empty() {
             evq.clear();
             for &k in off_keys {
-                stage_edo(&mut evq, 8, 0, 0, k, 0, &mut res, tuned);
+                stage_edo_m(&mut evq, 8, 0, 0, k, 0, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
             }
             entry.process_with_midi(&inp, &mut outp, &evq);
             entry.process(&inp, &mut outp);
@@ -10415,7 +10437,7 @@ mod v401_tests {
         );
         let mut evq = Vec::new();
         let mut res = [0.0f32; 16];
-        stage_edo(&mut evq, 16, 3, 0, 61, 100, &mut res, load.entry.note_tuning());
+        stage_edo_m(&mut evq, 16, 3, 0, 61, 100, &mut res, load.entry.tune_mode());
         assert!(
             evq.iter().all(|(_, m)| m[0] < 0xF0),
             "bend-path stream carries no private markers: {evq:?}"
@@ -10435,8 +10457,8 @@ mod v401_tests {
         ] {
             let (mut a, mut b) = (Vec::new(), Vec::new());
             let mut res = [0.0f32; 16];
-            stage_edo(&mut a, 7, kind, ch, d1, d2, &mut res, false);
-            stage_edo(&mut b, 7, kind, ch, d1, d2, &mut res, true);
+            stage_edo_m(&mut a, 7, kind, ch, d1, d2, &mut res, TuneMode::Off);
+            stage_edo_m(&mut b, 7, kind, ch, d1, d2, &mut res, TuneMode::Vst3);
             assert_eq!(a, b, "kind {kind}: tuned flag must not change a 12-EDO stream");
             assert_eq!(a.len(), 1);
         }
@@ -10450,27 +10472,27 @@ mod v401_tests {
         let _t = Tune::set(24, 60);
         let mut evq = Vec::new();
         let mut res = [0.0f32; 16];
-        stage_edo(&mut evq, 10, 3, 1, 61, 99, &mut res, true);
+        stage_edo_m(&mut evq, 10, 3, 1, 61, 99, &mut res, TuneMode::Vst3);
         assert_eq!(evq.len(), 3, "mark + key + note-on, no bend: {evq:?}");
-        assert_eq!(evq[0].1, tune_mark(0.5));
+        assert_eq!(evq[0].1, [0xF5, (tune_raw(0.5) & 0x7F) as u8, (tune_raw(0.5) >> 7) as u8]);
         assert_eq!(evq[1].1, [TUNE_KEY, 61, 0]);
         assert_eq!(evq[2].1, [0x91, 60, 99]);
         assert_eq!(res[1], 0.0, "wheel residual stays zero on the per-note path");
         evq.clear();
-        stage_edo(&mut evq, 4, 0, 1, 61, 0, &mut res, true);
+        stage_edo_m(&mut evq, 4, 0, 1, 61, 0, &mut res, TuneMode::Vst3);
         assert_eq!(
             evq.iter().map(|x| x.1).collect::<Vec<_>>(),
             vec![[TUNE_KEY, 61, 0], [0x81, 60, 0]]
         );
         for st in [-0.5f32, -0.368, 0.0, 0.001, 0.5, 1.0] {
-            let m = tune_mark(st);
-            assert_eq!(m[0], TUNE_MARK);
-            assert!(m[1] < 0x80 && m[2] < 0x80, "7-bit data bytes");
-            assert!((tune_mark_st(m) - st).abs() < 1.5e-4, "{st}");
+            let raw = tune_raw(st);
+            let (lsb, msb) = ((raw & 0x7F) as u8, (raw >> 7) as u8);
+            assert!(lsb < 0x80 && msb < 0x80, "7-bit data bytes");
+            assert!((tune_st(lsb, msb) as f32 - st).abs() < 1.5e-4, "{st}");
         }
         // Marker statuses must sit in the system-common range no channel-
         // voice stream can carry (checked at compile time).
-        const _: () = assert!(TUNE_MARK >= 0xF0 && TUNE_KEY >= 0xF0 && TUNE_PANIC >= 0xF0);
+        const _: () = assert!(TUNE_KEY >= 0xF0 && TUNE_PANIC >= 0xF0);
     }
 
     /// Goertzel power (Hann) of `x` at `f` Hz, 48 kHz.
@@ -10510,7 +10532,7 @@ mod v401_tests {
         let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
         let mut res = [0.0f32; 16];
         for &k in keys {
-            stage_edo(&mut evq, 8, 3, 0, k, 110, &mut res, tuned);
+            stage_edo_m(&mut evq, 8, 3, 0, k, 110, &mut res, if tuned { TuneMode::Vst3 } else { TuneMode::Off });
         }
         let mut all = Vec::new();
         for b in 0..90 {
