@@ -979,7 +979,7 @@ impl ParamDesc {
     /// its declared units (Hz / dB / ms), so this maps `n` linearly onto
     /// `min..=max` (clamped; a degenerate range collapses to `min`).
     pub fn denorm(&self, n: f32) -> f32 {
-        if !n.is_finite() || !(self.max > self.min) {
+        if !n.is_finite() || self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
             return self.min;
         }
         self.min + (self.max - self.min) * n.clamp(0.0, 1.0)
@@ -988,7 +988,7 @@ impl ParamDesc {
     /// v500: inverse of [`ParamDesc::denorm`] - a native value to the
     /// normalized 0..=1 position a curve / value menu carries.
     pub fn norm(&self, v: f32) -> f32 {
-        if !v.is_finite() || !(self.max > self.min) {
+        if !v.is_finite() || self.max.partial_cmp(&self.min) != Some(std::cmp::Ordering::Greater) {
             return 0.0;
         }
         ((v - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
