@@ -1,0 +1,7 @@
+# slooper script skeleton (.slscript). Copy this file, then edit the header and steps.
+# Validate offline first:  slooper --run-script skeleton.slscript --dry-run
+# Run it live:             slooper --run-script skeleton.slscript
+{"slscript":1,"mode":"write","name":"skeleton","vars":{"track":0,"vol":90}}
+{"call":"mixer.set","args":{"track":"$track","control":"vol","value":"$vol"},"as":"m","expect":[{"path":"row.vol","eq":90}]}
+{"call":"mixer.get","args":{"track":"$track"},"expect":[{"path":"vol","eq":90}]}
+{"assert":[{"ref":"$m.row.vol","eq":90}]}
