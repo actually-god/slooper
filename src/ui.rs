@@ -608,9 +608,36 @@ struct AutoEdit {
     /// asset always stores samples; bars decide the grid, the labels and
     /// the snap the canvas edits with.
     len_bars: bool,
+    /// v406 (card t_cc79bf38): the Z+drag freehand stroke in flight, as
+    /// canvas fractions `(x 0..1 left→right, y 0..1 bottom→top)` — the
+    /// pitch tool's `nb_live` idiom. Non-empty = a stroke owns the press
+    /// (node arming / click-add stand down); committed or cleared on release.
+    stroke: Vec<(f32, f32)>,
+    /// v406: this editor's own undo history over `(target, nodes)` — the
+    /// roll-buffer idiom (`roll_hist_observe`): snapshot-at-rest, ONE entry
+    /// per finished edit (a whole stroke = one step).
+    hist: crate::history::History<(String, Vec<crate::automation::Node>)>,
 }
 
 impl AutoEdit {
+    /// v406 (card t_cc79bf38): the editor's own undo watcher — twin of
+    /// `roll_hist_observe`. Seeds on first sight; afterwards commits ONE
+    /// entry per finished edit (state differs from the base AND no pointer
+    /// button is down; `force` commits a pending change right now).
+    fn hist_observe(&mut self, pointer_down: bool, force: bool) {
+        if self.hist.base().is_none() {
+            self.hist.seed((self.target.clone(), self.nodes.clone()));
+            return;
+        }
+        let dirty = self
+            .hist
+            .base()
+            .is_some_and(|b| b.0 != self.target || b.1 != self.nodes);
+        if dirty && (force || !pointer_down) {
+            self.hist.commit((self.target.clone(), self.nodes.clone()));
+        }
+    }
+
     /// v394: the window's snap grid as a whole-note denominator (`1/N`) —
     /// the custom pick when set, else the SUBDIVISIONS row's `4 * steps`
     /// (the `App::snap_denom` law).
@@ -5117,6 +5144,13 @@ impl App {
         // above (all of which return before here), so a dialog, a typing
         // field, the roll's own stack or a key-learn cell always wins.
         if let Some(redo) = undo_combo(ctx, &self.short_keys) {
+            // v406 (card t_cc79bf38): over the automation manager's canvas the
+            // combo steps THAT editor's own stack (its curve is buffer-local
+            // until SAVE, like the roll's) — the v363 nudge routing law.
+            let hover = ctx.input(|i| i.pointer.hover_pos());
+            if self.auto_undo_step(redo, hover) {
+                return;
+            }
             if redo {
                 self.redo_project();
             } else {
@@ -13277,6 +13311,8 @@ impl App {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
         self.status = format!(
             "automation: curve bound to {} \u{2014} save creates the asset + clip{}",
@@ -13357,6 +13393,8 @@ impl App {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
     }
 
@@ -14801,6 +14839,44 @@ impl App {
         }
     }
 
+    /// v406 (card t_cc79bf38): Ctrl+Z / Ctrl+Y with the pointer over the
+    /// automation manager's canvas steps the editor's own history. `false`
+    /// = not ours (pointer elsewhere / no manager) — the project stack runs.
+    fn auto_undo_step(&mut self, redo: bool, hover: Option<egui::Pos2>) -> bool {
+        let over = self.auto_edit.is_some()
+            && hover
+                .zip(self.auto_canvas_rect)
+                .is_some_and(|(h, r)| r.contains(h));
+        if !over {
+            return false;
+        }
+        let Some(ed) = self.auto_edit.as_mut() else {
+            return false;
+        };
+        ed.hist_observe(true, true);
+        let step = if redo { ed.hist.redo() } else { ed.hist.undo() }.cloned();
+        self.status = match step {
+            Some((target, nodes)) => {
+                ed.target = target;
+                ed.nodes = nodes;
+                ed.sel = ed.sel.min(ed.nodes.len().saturating_sub(1));
+                ed.drag = None;
+                ed.stroke.clear();
+                ed.changed = true;
+                format!(
+                    "automation {} \u{b7} {} step(s) left",
+                    if redo { "redo" } else { "undo" },
+                    ed.hist.undo_len()
+                )
+            }
+            None => format!(
+                "automation: nothing to {}",
+                if redo { "redo" } else { "undo" }
+            ),
+        };
+        true
+    }
+
     /// v365 (card t_7cc00c74): Delete/Backspace with the pointer over the
     /// automation manager's curve canvas — the node under the pointer
     /// (else the selected one) goes through the SAME body as RMB.
@@ -14934,6 +15010,13 @@ impl App {
         use crate::automation::{Automation, Node};
         let (rmin, rmax) = crate::automation::target_range(&ed.target);
         let len = ed.len_samples.max(1);
+        // v406 (card t_cc79bf38): this editor's own undo history — ONE entry
+        // per finished edit (a whole freehand stroke = one step). REC draws
+        // nodes every frame, so recording is not observed (it would flood
+        // the stack); the take is one undo entry once REC stops.
+        if !ed.rec {
+            ed.hist_observe(ui.ctx().input(|i| i.pointer.any_down()), false);
+        }
         // v23: target list can be thousands deep (plugin params)
         // — search box drives the combo's contents.
         let q = target_search_box(ui, "filter automation target");
@@ -15146,7 +15229,7 @@ impl App {
                     }
                     ui.label(
                         RichText::new(
-                            "click = add \u{b7} drag = move \u{b7} dbl-click / wheel = curvature \u{b7} r-click = delete",
+                            "click = add \u{b7} drag = move \u{b7} Z+drag = draw curve \u{b7} dbl-click / wheel = curvature \u{b7} r-click = delete",
                         )
                             .weak()
                             .italics(),
@@ -15373,8 +15456,76 @@ impl App {
                 );
             }
         }
+        // v406 (card t_cc79bf38): Z+drag = FREEHAND CURVE — the pitch tool's
+        // modifier + idiom on the automation canvas. Press with a bare Z
+        // held starts a stroke (live accent preview); release commits it
+        // through the pitch tool's own smart fit (`fit_pitch_stroke`) as ONE
+        // edit that replaces the stroked span. While a stroke owns the
+        // press, the node click/drag/delete gestures below stand down.
+        let z_down = ui.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command);
+        let mut stroke_owns = false;
+        if ed.stroke.is_empty() {
+            if z_down
+                && !ed.rec
+                && resp.hovered()
+                && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary))
+            {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    ed.stroke.push(auto_stroke_frac(rect, pos));
+                    ed.drag = None;
+                    self.status = format!(
+                        "drawing an automation curve \u{b7} release to keep \u{b7} {id}",
+                        id = ed.target
+                    );
+                }
+            }
+        } else if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+            // same extend/update rule as the pitch stroke (`nb_live`)
+            let (fx, fy) = auto_stroke_frac(rect, pos);
+            let extend = ed.stroke.last().is_some_and(|lp| fx - lp.0 >= 1e-4);
+            if extend {
+                ed.stroke.push((fx, fy));
+            } else if let Some(lp) = ed.stroke.last_mut() {
+                lp.1 = fy;
+            }
+        }
+        if !ed.stroke.is_empty() {
+            stroke_owns = true;
+            let pal = crate::kit::active_palette();
+            let pp = ui.painter().with_clip_rect(rect);
+            let at = |q: &(f32, f32)| {
+                egui::pos2(
+                    rect.min.x + q.0 * rect.width(),
+                    rect.max.y - q.1 * rect.height(),
+                )
+            };
+            for w in ed.stroke.windows(2) {
+                pp.line_segment([at(&w[0]), at(&w[1])], egui::Stroke::new(1.8, pal.accent));
+            }
+            if let Some(q) = ed.stroke.last() {
+                pp.circle_filled(at(q), 3.5, pal.accent);
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                let stroke = std::mem::take(&mut ed.stroke);
+                self.status = match auto_commit_stroke(ed, &stroke, rmin, rmax, len, |fx| {
+                    t_of(rect.min.x + fx * rect.width())
+                }) {
+                    Some((n, t0, t1)) => format!(
+                        "automation: freehand curve > {n} nodes {} \u{2192} {} \u{b7} Ctrl+Z undoes \u{b7} {id}",
+                        pos_label(t0),
+                        pos_label(t1),
+                        id = ed.target
+                    ),
+                    None => "automation: curve too short \u{b7} Z+drag a longer stroke across the canvas"
+                        .into(),
+                };
+            }
+        }
         // gestures
-        if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
+        if let Some(pos) = resp
+            .interact_pointer_pos()
+            .filter(|_| resp.clicked() && !stroke_owns)
+        {
             let hit = nearest_auto_node(&ed.nodes, pos, x_of, y_of);
             match hit {
                 Some(idx) => {
@@ -15411,8 +15562,9 @@ impl App {
         // v0.15: arm the drag at PRESS time (directly on a node).
         // clicked() only fires on release-without-move, so the old
         // "arm on click" code never let a press flow into a drag.
-        let just_pressed =
-            resp.hovered() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+        let just_pressed = resp.hovered()
+            && !stroke_owns
+            && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
         if just_pressed {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if let Some(idx) = nearest_auto_node(&ed.nodes, pos, x_of, y_of) {
@@ -15421,7 +15573,7 @@ impl App {
                 }
             }
         }
-        if resp.drag_started_by(egui::PointerButton::Primary) {
+        if resp.drag_started_by(egui::PointerButton::Primary) && !stroke_owns {
             if let Some(pos) = resp.interact_pointer_pos() {
                 if let Some(idx) = nearest_auto_node(&ed.nodes, pos, x_of, y_of) {
                     ed.sel = idx;
@@ -15429,7 +15581,7 @@ impl App {
                 }
             }
         }
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        if resp.dragged_by(egui::PointerButton::Primary) && !stroke_owns {
             if let Some(idx) = ed.drag {
                 let lo = if idx > 0 {
                     ed.nodes.get(idx - 1).map(|q| q.t + 1)
@@ -15453,7 +15605,7 @@ impl App {
                 }
             }
         }
-        if resp.drag_stopped() {
+        if resp.drag_stopped() && !stroke_owns {
             // v179: the move echoes ONCE at release (mid-drag would spam).
             if let Some(idx) = ed.drag {
                 if let Some(n) = ed.nodes.get(idx) {
@@ -15514,7 +15666,7 @@ impl App {
             ed.drag = None;
         }
         resp.on_hover_text(format!(
-            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, double-click a node to cycle its segment curvature, right-click a node to delete it \u{b7} wheel over a node (or HOLD it and wheel) bends its curvature \u{b1}0.1, pick the segment TYPE in the bottom strip",
+            "automation curve for {} (drives {} from {:.2} to {:.2}): click empty space to add a node, drag nodes to move them, hold Z and drag to draw a freehand curve (simplified into nodes on release; Ctrl+Z undoes it), double-click a node to cycle its segment curvature, right-click a node to delete it \u{b7} wheel over a node (or HOLD it and wheel) bends its curvature \u{b1}0.1, pick the segment TYPE in the bottom strip",
             ed.target,
             crate::automation::describe_target(&ed.target),
             rmin,
@@ -29335,6 +29487,79 @@ fn auto_delete_node(ed: &mut AutoEdit, idx: usize) -> String {
     } else {
         "automation: the last node always stays \u{b7} use Close to discard".to_string()
     }
+}
+
+/// v406 (card t_cc79bf38): the freehand stroke fit rides the pitch tool's
+/// smart fit (`fit_pitch_stroke`, never forked): canvas y fractions are
+/// lifted x100 so the fit tolerance reads as a PERCENT of the target's
+/// range — `AUTO_FIT_EPS` = 1 % of the range.
+const AUTO_FIT_SCALE: f32 = 100.0;
+const AUTO_FIT_EPS: f32 = 1.0;
+
+/// v406: pointer -> canvas fractions `(x 0..1 left to right, y 0..1 bottom
+/// to top)`, clamped onto the canvas (a stroke that leaves it rides the edge).
+fn auto_stroke_frac(rect: egui::Rect, pos: egui::Pos2) -> (f32, f32) {
+    (
+        ((pos.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0),
+        ((rect.max.y - pos.y) / rect.height().max(1.0)).clamp(0.0, 1.0),
+    )
+}
+
+/// v406: commit a finished freehand stroke into the curve. The stroke is
+/// simplified by the pitch tool's smart fit (fewest nodes within the eps
+/// band, each carrying its best curvature `c`), mapped to samples through
+/// `t_of` (the canvas's own snap-aware time law: the lane's snap setting
+/// when on, Alt = freehand) and to values clamped into the target's
+/// `target_range`. The fitted run REPLACES every existing node inside its
+/// span (inclusive); nodes outside keep their place. Returns
+/// `(node count, first t, last t)`, or `None` for a stroke too short to fit
+/// (nothing changes).
+fn auto_commit_stroke(
+    ed: &mut AutoEdit,
+    stroke: &[(f32, f32)],
+    rmin: f32,
+    rmax: f32,
+    len: i64,
+    t_of: impl Fn(f32) -> i64,
+) -> Option<(usize, i64, i64)> {
+    use crate::automation::Node;
+    if stroke.len() < 2 {
+        return None;
+    }
+    let pts: Vec<(f32, f32)> = stroke
+        .iter()
+        .map(|&(x, y)| (x, y * AUTO_FIT_SCALE))
+        .collect();
+    let (fit, _) = fit_pitch_stroke(&pts, AUTO_FIT_EPS);
+    let mut fresh: Vec<Node> = Vec::with_capacity(fit.len());
+    for p in &fit {
+        let t = t_of(p.t).clamp(0, len);
+        let f = (p.cents / AUTO_FIT_SCALE).clamp(0.0, 1.0);
+        let v = (rmin + f * (rmax - rmin)).clamp(rmin.min(rmax), rmax.max(rmin));
+        match fresh.last_mut() {
+            // two fit nodes snapped onto one grid line: the later value wins
+            Some(l) if l.t >= t => l.v = v,
+            _ => fresh.push(Node {
+                t,
+                v,
+                c: p.c.unwrap_or(0.0).clamp(-1.0, 1.0),
+            }),
+        }
+    }
+    if fresh.len() < 2 {
+        return None;
+    }
+    // the first node's `c` is the arrival from a node it no longer follows
+    fresh[0].c = 0.0;
+    let (t0, t1) = (fresh[0].t, fresh[fresh.len() - 1].t);
+    ed.nodes.retain(|n| n.t < t0 || n.t > t1);
+    let at = ed.nodes.partition_point(|n| n.t < t0);
+    let n = fresh.len();
+    ed.nodes.splice(at..at, fresh);
+    ed.sel = at + n - 1;
+    ed.drag = None;
+    ed.changed = true;
+    Some((n, t0, t1))
 }
 
 fn nearest_auto_node(
@@ -113040,6 +113265,8 @@ mod tests {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -114782,6 +115009,8 @@ mod tests {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -114803,6 +115032,208 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
         v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
         assert_eq!(node(&app).t, t, "off-canvas arrows never move the curve");
+    }
+
+    // ---- v406 (card t_cc79bf38): automation Z+drag freehand curve ----
+    fn v406_rig(tag: &str, snap_on: bool, target: &str) -> (App, egui::Context, egui::Rect) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        let n = |t: i64, v: f32| crate::automation::Node { t, v, c: 0.0 };
+        app.auto_edit = Some(Box::new(AutoEdit {
+            snap_on,
+            snap_sub: 3, // sixteenth = 6_000 samples
+            snap_custom: None,
+            asset: None,
+            host: None,
+            name: "automation".into(),
+            target: target.into(),
+            len_samples: 48_000,
+            nodes: vec![n(0, 0.5), n(48_000, 0.5)],
+            sel: 0,
+            drag: None,
+            changed: false,
+            rec: false,
+            rec_start: 0,
+            len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
+        }));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r = app.auto_canvas_rect.expect("canvas registered");
+        (app, ctx, r)
+    }
+
+    fn v406_z(down: bool) -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// Z held, press at the first sample, travel through the rest, release
+    /// at the last. `pts` are canvas FRACTIONS (x left->right, y bottom->top).
+    fn v406_stroke(app: &mut App, ctx: &egui::Context, r: egui::Rect, pts: &[(f32, f32)]) {
+        let at = |q: &(f32, f32)| egui::pos2(r.min.x + q.0 * r.width(), r.max.y - q.1 * r.height());
+        let p0 = at(&pts[0]);
+        frame(app, ctx, vec![moved(p0)]);
+        frame(
+            app,
+            ctx,
+            vec![v406_z(true), btn(p0, egui::PointerButton::Primary, true)],
+        );
+        for q in &pts[1..] {
+            frame(app, ctx, vec![moved(at(q))]);
+        }
+        let pl = at(&pts[pts.len() - 1]);
+        frame(
+            app,
+            ctx,
+            vec![btn(pl, egui::PointerButton::Primary, false), v406_z(false)],
+        );
+        frame(app, ctx, vec![]);
+    }
+
+    fn v406_dome() -> Vec<(f32, f32)> {
+        (0..=40)
+            .map(|i| {
+                let x = i as f32 / 40.0;
+                (0.05 + 0.9 * x, 0.15 + 0.7 * (std::f32::consts::PI * x).sin())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v406_z_drag_draws_a_simplified_curve_and_undo_removes_it_in_one_step() {
+        let (mut app, ctx, r) = v406_rig("v406draw", false, crate::automation::TARGET_TRACK_VOL);
+        let (rmin, rmax) = crate::automation::target_range(crate::automation::TARGET_TRACK_VOL);
+        let dome = v406_dome();
+        v406_stroke(&mut app, &ctx, r, &dome);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert!(ed.stroke.is_empty(), "the stroke buffer clears on release");
+        assert!(
+            ed.nodes.len() >= 3 && ed.nodes.len() < dome.len() / 2,
+            "a multi-node curve, simplified from {} samples: {} nodes",
+            dome.len(),
+            ed.nodes.len()
+        );
+        assert!(ed.nodes.windows(2).all(|w| w[0].t < w[1].t), "strictly increasing t");
+        assert!(
+            ed.nodes.iter().any(|n| n.c.abs() > 1e-6),
+            "curvature fitted: {:?}",
+            ed.nodes
+        );
+        // the stroke spans x 0.05..0.95: the flat line's OUTER nodes (t 0 and
+        // the end) survive untouched, everything between is the fitted run
+        let n = ed.nodes.len();
+        assert_eq!((ed.nodes[0].t, ed.nodes[0].v), (0, 0.5), "outer start node kept");
+        assert_eq!((ed.nodes[n - 1].t, ed.nodes[n - 1].v), (48_000, 0.5), "outer end node kept");
+        let (first, last) = (ed.nodes[1], ed.nodes[n - 2]);
+        let want = |y: f32| rmin + y * (rmax - rmin);
+        assert!(
+            (first.v - want(dome[0].1)).abs() < 0.03,
+            "start value {} vs {}",
+            first.v,
+            want(dome[0].1)
+        );
+        assert!(
+            (last.v - want(dome[40].1)).abs() < 0.03,
+            "end value {} vs {}",
+            last.v,
+            want(dome[40].1)
+        );
+        assert!(
+            first.t > 0 && last.t < 48_000,
+            "the run sits strictly inside the lane: {} .. {}",
+            first.t,
+            last.t
+        );
+        assert!(ed.changed, "the edit marks the curve unsaved");
+        assert!(app.status.contains("freehand curve"), "status echo: {}", app.status);
+        let curve = ed.nodes.clone();
+        // Ctrl+Z over the canvas: ONE step removes the whole stroke
+        let c = r.center();
+        frame_keys(&mut app, &ctx, vec![moved(c)]);
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), 2, "undo removed the stroke in one step: {:?}", ed.nodes);
+        assert_eq!((ed.nodes[0].t, ed.nodes[1].t), (0, 48_000));
+        assert!(app.status.contains("automation undo"), "undo echo: {}", app.status);
+        v377_combo(&mut app, &ctx, egui::Key::Z, true);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), curve.len(), "redo restores the stroke");
+        assert!(ed
+            .nodes
+            .iter()
+            .zip(&curve)
+            .all(|(a, b)| a.t == b.t && (a.v - b.v).abs() < 1e-6));
+    }
+
+    #[test]
+    fn v406_stroke_respects_snap_and_the_target_range_clamp() {
+        let (mut app, ctx, r) = v406_rig("v406snap", true, crate::automation::TARGET_TRACK_PAN);
+        let (rmin, rmax) = crate::automation::target_range(crate::automation::TARGET_TRACK_PAN);
+        // overshoots the canvas top mid-stroke (the pointer leaves the rect)
+        let stroke: Vec<(f32, f32)> = (0..=30)
+            .map(|i| {
+                let x = 0.04 + 0.92 * i as f32 / 30.0;
+                (x, if (12..=18).contains(&i) { 1.4 } else { 0.3 })
+            })
+            .collect();
+        v406_stroke(&mut app, &ctx, r, &stroke);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert!(ed.nodes.len() >= 4, "a plateau fits >= 4 nodes: {:?}", ed.nodes);
+        for n in &ed.nodes {
+            assert_eq!(n.t % 6_000, 0, "snap ON: node t {} sits on the sixteenth grid", n.t);
+            assert!(n.v >= rmin && n.v <= rmax, "value {} inside the target range", n.v);
+        }
+        assert!(
+            ed.nodes.iter().any(|n| (n.v - rmax).abs() < 1e-3),
+            "the off-canvas excursion clamps to the range top ({rmax}): {:?}",
+            ed.nodes
+        );
+    }
+
+    #[test]
+    fn v406_plain_click_still_adds_one_node_and_a_short_z_stroke_commits_nothing() {
+        let (mut app, ctx, r) = v406_rig("v406plain", false, crate::automation::TARGET_TRACK_VOL);
+        let p0 = egui::pos2(r.min.x + 0.3 * r.width(), r.min.y + 0.3 * r.height());
+        frame(&mut app, &ctx, vec![moved(p0)]);
+        frame(&mut app, &ctx, vec![btn(p0, egui::PointerButton::Primary, true)]);
+        assert!(app.auto_edit.as_ref().unwrap().stroke.is_empty(), "no Z = no stroke");
+        frame(&mut app, &ctx, vec![btn(p0, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.auto_edit.as_ref().unwrap().nodes.len(), 3, "click still adds ONE node");
+        let p1 = egui::pos2(r.min.x + 0.7 * r.width(), r.min.y + 0.6 * r.height());
+        frame(&mut app, &ctx, vec![moved(p1)]);
+        frame(&mut app, &ctx, vec![v406_z(true), btn(p1, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(p1, egui::PointerButton::Primary, false), v406_z(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), 3, "a zero-length Z stroke changes nothing: {:?}", ed.nodes);
+        assert!(app.status.contains("too short"), "honest echo: {}", app.status);
+    }
+
+    #[test]
+    fn v406_hint_strip_and_hover_name_the_gesture_and_reuse_the_pitch_fit() {
+        // source pin (concat-split needles; every polarity is split)
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find(concat!("mod ", "tests {")).unwrap_or(src.len())];
+        assert!(prod.contains(concat!("Z+drag = ", "draw curve")), "hint strip names the gesture");
+        assert!(
+            prod.contains(concat!("hold Z and ", "drag to draw a freehand curve")),
+            "hover names it"
+        );
+        assert!(
+            prod.contains(concat!("fit_pitch_stroke(&", "pts, AUTO_FIT_EPS)")),
+            "the commit reuses the pitch tool's fit — no forked simplifier"
+        );
     }
 
     // ---- v373 (card t_e05332b0): audio-asset snapshot memo ----
@@ -117170,6 +117601,8 @@ mod tests {
             rec: false,
             rec_start: 0,
             len_bars: false,
+            stroke: Vec::new(),
+            hist: Default::default(),
         }));
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
