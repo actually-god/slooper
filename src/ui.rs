@@ -18022,6 +18022,8 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
+        // v443: the start-section axis (None = one section = legacy).
+        let roll_axis = self.roll_start_section(roll.edit_asset);
         // ---- toolbar ----
         ui.horizontal(|ui| {
                     // DAW-style routing: pick the TRACK whose instrument AND
