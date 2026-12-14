@@ -1,4 +1,4 @@
-//! v421 (card t_efcbb651, docs/TEMPO-MAP-DESIGN.md D3-D5, § 8): the METRONOME
+//! v422 (card t_efcbb651, docs/TEMPO-MAP-DESIGN.md D3-D5, § 8): the METRONOME
 //! CLICK GRID over the tempo map — the one pure seam the RT click loop (and
 //! the count-in card after it) asks "which click is this sample in, and what
 //! tone is it?".
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn v421_metro_clicks_follow_tempo_and_meter_change() {
+    fn v422_metro_clicks_follow_tempo_and_meter_change() {
         let tm = two();
         let c = tm.compile(SR);
         let g = MetroGrid::new(Some(&c), SR, 120, None, 2, 4);
@@ -267,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn v421_metro_seek_anchor_and_next_click() {
+    fn v422_metro_seek_anchor_and_next_click() {
         let tm = two();
         let c = tm.compile(SR);
         let g = MetroGrid::new(Some(&c), SR, 120, None, 2, 4);
@@ -293,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn v421_metro_single_section_is_legacy_bit_identical() {
+    fn v422_metro_single_section_is_legacy_bit_identical() {
         for &(bpm, sub, num) in &[(120u32, 1u32, 4u32), (97, 3, 7), (20, 16, 1), (300, 2, 16)] {
             let single = TempoMap::single(bpm, num, sub).compile(SR);
             let none = MetroGrid::new(None, SR, bpm, None, sub, num);
@@ -319,7 +319,7 @@ mod tests {
     }
 
     #[test]
-    fn v421_metro_auto_tempo_overrides_playing_section_spacing_only() {
+    fn v422_metro_auto_tempo_overrides_playing_section_spacing_only() {
         let tm = two();
         let c = tm.compile(SR);
         let g = MetroGrid::new(Some(&c), SR, 120, Some(60), 2, 4);
@@ -331,7 +331,7 @@ mod tests {
     }
 
     #[test]
-    fn v421_metro_den8_pulses_every_eighth() {
+    fn v422_metro_den8_pulses_every_eighth() {
         // 6/8 @ 120 quarter-bpm: beat = eighth = 0.5 quarter.
         let mut tm = TempoMap::single(120, 4, 1);
         let b = tm.insert(1).unwrap();
@@ -360,7 +360,7 @@ mod tests {
     /// The RT click loop asks the grid seam for the anchor, key and tone;
     /// the legacy `sub_len` / idx-modulo maths is gone from it.
     #[test]
-    fn v421_metro_rt_loop_uses_the_grid_seam() {
+    fn v422_metro_rt_loop_uses_the_grid_seam() {
         let src = engine_active();
         for needle in [
             concat!("metro_grid", ".key_at(p)"),
@@ -376,7 +376,7 @@ mod tests {
 
     /// Publishing a map reaches the engine (the RT swaps it on `tempo_gen`).
     #[test]
-    fn v421_metro_engine_publishes_the_map() {
+    fn v422_metro_engine_publishes_the_map() {
         let e = crate::audio::Engine::new();
         assert!(e.tempo_map().is_none());
         let g0 = e.tempo_gen();
