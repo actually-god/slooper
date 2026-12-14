@@ -1454,7 +1454,8 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
             // The lane-strip rack-drop contract (27049+): insert, select,
             // persist, echo — only the pointer-snapped pos becomes an
             // explicit sample position.
-            app.arr.insert(t, lane, crate::arrange::Clip::new(a as u32, pos));
+            let nc = app.new_clip(a as u32, pos);
+            app.arr.insert(t, lane, nc);
             let li = app.arr.tracks[t].lanes[lane].clips.len() - 1;
             app.select_one((t, lane, li));
             app.push_project();
