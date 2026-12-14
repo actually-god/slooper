@@ -28799,6 +28799,8 @@ impl App {
                 },
                 labels: Some(&labels),
                 edge_slots: &edge_slots,
+                // v421: the mixer's own float window layer (see `covering_window_rects`).
+                mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
                 // v1: the resolve-time protected-anchor rejection (row
                 // 19) IS the contract; the paint-time overlap drop stays
                 // empty until the protected-rect registry lands.
@@ -31084,6 +31086,31 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
     })
 }
 
+/// v418 (card t_7064e4d8): is a floating window's title-bar chip COVERED by
+/// another floating window? The dock-button / link chips ride a Foreground
+/// layer (egui windows cannot host title-bar widgets), and egui paints
+/// Foreground ABOVE every `Order::Middle` window — so without this gate a
+/// lower window's chip shows THROUGH the window stacked over its title bar.
+/// A chip counts as covered when the topmost window layer at its centre or
+/// any corner is a `Middle` layer that is NOT the owner (identified by its
+/// area rect == the window's own rect). Paint-only: the geometry and the
+/// press hit-test are untouched.
+fn win_chip_occluded(ctx: &egui::Context, own: &[f32; 4], chip: egui::Rect) -> bool {
+    let same = |a: egui::Rect| {
+        (a.min.x - own[0]).abs() <= 1.5
+            && (a.min.y - own[1]).abs() <= 1.5
+            && (a.width() - own[2]).abs() <= 1.5
+            && (a.height() - own[3]).abs() <= 1.5
+    };
+    let probes = [chip.center(), chip.left_top(), chip.right_top(), chip.left_bottom(), chip.right_bottom()];
+    probes.iter().any(|p| {
+        ctx.layer_id_at(*p).is_some_and(|l| {
+            l.order == egui::Order::Middle
+                && ctx.memory(|m| m.area_rect(l.id)).is_some_and(|a| !same(a))
+        })
+    })
+}
+
 fn is_docked(app: &App, idx: usize) -> bool {
     if idx < 4 {
         app.side_wins.dock[idx][0] == 1
@@ -31984,6 +32011,25 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
     });
 }
 
+/// v419: is any part of `chip` covered by a floating window? Probes the
+/// centre + four corners with `layer_id_at` (the v385 wheel-gate layer
+/// semantics): a `Order::Middle` layer at any probe = a window sits on
+/// top of the chip there. Exposed corners are untouched.
+fn corner_chip_covered(ctx: &egui::Context, chip: egui::Rect) -> bool {
+    [
+        chip.center(),
+        chip.left_top(),
+        chip.right_top(),
+        chip.left_bottom(),
+        chip.right_bottom(),
+    ]
+    .iter()
+    .any(|&q| {
+        ctx.layer_id_at(q)
+            .is_some_and(|l| l.order == egui::Order::Middle)
+    })
+}
+
 /// v344 (DOCK-CORNERS discoverability, card t_fee57d58): the corner map —
 /// one chip at each corner of the dock band labelling WHO wins that
 /// corner. The label is the EFFECTIVE owner (`corner_owner_at`, the ONE
@@ -32025,6 +32071,13 @@ fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
             _ => egui::pos2(band.max.x - sz.x - 4.0, band.max.y - sz.y - 4.0),
         };
         let chip = egui::Rect::from_min_size(min, sz);
+        // v419 (RC-paint-2): the chip lives on a Foreground layer and its
+        // hover sense is layer-agnostic, so a floating window (an
+        // `Order::Middle` layer) parked over the corner would show the
+        // chip + tooltip THROUGH itself. Covered chip: no paint, no sense.
+        if corner_chip_covered(ui.ctx(), chip) {
+            continue;
+        }
         p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
         p.rect_stroke(
             chip,
@@ -33953,7 +34006,12 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 continue;
             }
             let br = win_dock_btn_rect(&r);
-            let hot = hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
+            // v418: a chip covered by a window stacked above its owner
+            // paints NOTHING (chip, hover highlight, tooltip) — see
+            // `win_chip_occluded`. The mixer's link chip gates the same
+            // way on its own rect below.
+            let dock_covered = win_chip_occluded(ui.ctx(), &r, br);
+            let hot = !dock_covered && hover.map(|h| br.expand(2.0).contains(h)).unwrap_or(false);
             let (fill, stroke) = if hot {
                 (COL_DOCK_BTN_HOT, egui::Stroke::new(1.2, crate::kit::active_palette().accent))
             } else {
@@ -33962,6 +34020,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     egui::Stroke::new(1.0, crate::kit::active_palette().muted),
                 )
             };
+            if !dock_covered {
             p.rect_filled(br, 3.0, fill);
             p.rect_stroke(br, 3.0, stroke, egui::StrokeKind::Inside);
             // Vector icon: a pane docking into the right edge of a frame
@@ -34005,6 +34064,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     Color32::from_gray(210),
                 );
             }
+            }
             // v277 (card t_e780ec9c): the mixer's link/unlink chip —
             // immediately LEFT of the dock button, same Foreground-layer
             // mechanism. Selected (OWN LAYOUT, the non-default mode) = the
@@ -34014,6 +34074,11 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             // the hit-test rides `win_link_chip_rect` (the same fn).
             if idx == 3 {
                 let cr = win_link_chip_rect(&r);
+                // v418: covered by a window stacked above -> paint nothing
+                // (last item of the loop body, so `continue` skips only this).
+                if win_chip_occluded(ui.ctx(), &r, cr) {
+                    continue;
+                }
                 let chip_hot = hover.map(|h| cr.expand(2.0).contains(h)).unwrap_or(false);
                 // v335: EFFECTIVE state + forced-off hover (the ONE
                 // state helper shared with the docked widget).
@@ -110396,6 +110461,143 @@ mod tests {
         );
     }
 
+    /// v419 (card t_20298af0, RC-paint-2): the corner-map chips paint on a
+    /// Foreground layer and hover through a layer-agnostic sense, so a
+    /// floating window parked over a band corner showed the chip (and its
+    /// tooltip) THROUGH itself. Pin: float the synth picker over the TL
+    /// chip -> that chip neither paints inside the window rect nor tips on
+    /// hover there; the three exposed chips still paint (no blanket
+    /// suppression); with the window moved away the TL chip returns and
+    /// its tooltip fires (the control that proves the hover probe works).
+    #[test]
+    fn v419_corner_map_chips_yield_to_floating_windows() {
+        let mut app = headless_app("v419cmap");
+        let ctx = egui::Context::default();
+        v299_dock_bindings_on_top(&mut app, &ctx);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // One frame -> every painted chip label + centre, every chip-fill
+        // rect, and whether the corner tooltip painted.
+        let probe = |app: &mut App, ctx: &egui::Context, hover: Option<egui::Pos2>| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                events: hover
+                    .map(|p| vec![egui::Event::PointerMoved(p)])
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut chips: Vec<(String, egui::Pos2)> = Vec::new();
+            let mut fills: Vec<egui::Rect> = Vec::new();
+            for cs in &out.shapes {
+                match &cs.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        let txt = t.galley.text();
+                        if ["TL·", "TR·", "BL·", "BR·"]
+                            .iter()
+                            .any(|p| txt.starts_with(p))
+                        {
+                            chips.push((
+                                txt.to_string(),
+                                t.pos + t.galley.rect.center().to_vec2(),
+                            ));
+                        }
+                    }
+                    egui::epaint::Shape::Rect(r) if r.fill == COL_CARRY_CHIP => {
+                        fills.push(r.rect);
+                    }
+                    _ => {}
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            (chips, fills, false)
+        };
+        let (chips0, _, _) = probe(&mut app, &ctx, None);
+        for (t, q) in &chips0 {
+            let tt = hover_until_tip(&mut app, &ctx, *q, &["corner-to-corner"]);
+            eprintln!("DIAG {t} {q:?} tip={}", tt.iter().any(|x| x.contains("corner-to-corner")));
+        }
+        assert_eq!(chips0.len(), 4, "four chips with the dock exposed: {chips0:?}");
+        let tl = chips0
+            .iter()
+            .find(|(t, _)| t.starts_with("TL·"))
+            .map(|(_, p)| *p)
+            .expect("TL chip");
+        // Float the synth picker over the TL chip.
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        let pidx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Synths(0))
+            .map(|n| 4 + n)
+            .expect("picker slot registered");
+        let pr = [tl.x - 40.0, tl.y - 30.0, 300.0, 220.0];
+        *win_rect_mut(&mut app, pidx) = pr;
+        app.request_float_rect(pidx, pr);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let wr = egui::Rect::from_min_size(egui::pos2(pr[0], pr[1]), egui::vec2(pr[2], pr[3]));
+        assert!(
+            wr.contains(tl),
+            "the window covers the TL chip (chip {tl:?}, window {wr:?})"
+        );
+        // Hover INSIDE the window on the chip, many frames (tooltip delay).
+        let tip = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
+            .iter()
+            .any(|t| t.contains("corner-to-corner"));
+        let (chips, fills, _) = probe(&mut app, &ctx, None);
+        assert!(
+            !chips.iter().any(|(t, _)| t.starts_with("TL·")),
+            "the covered TL chip label must not paint through the window: {chips:?}"
+        );
+        assert!(
+            !fills.iter().any(|r| r.intersects(wr)),
+            "no chip fill may paint inside the floating window rect {wr:?}: {fills:?}"
+        );
+        assert!(
+            !tip,
+            "hovering the window over the chip must not raise the corner tooltip"
+        );
+        for want in ["TR·", "BL·", "BR·"] {
+            assert!(
+                chips
+                    .iter()
+                    .any(|(t, p)| t.starts_with(want) && !wr.contains(*p)),
+                "exposed chip {want} still paints (no blanket suppression): {chips:?}"
+            );
+        }
+        // Control: window away -> TL chip back, tooltip fires.
+        let away = [1000.0f32, 600.0, 200.0, 150.0];
+        *win_rect_mut(&mut app, pidx) = away;
+        app.request_float_rect(pidx, away);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Leave first so egui's tooltip delay re-arms on the re-entry.
+        frame(&mut app, &ctx, vec![moved(egui::pos2(720.0, 400.0))]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let tip2 = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
+            .iter()
+            .any(|t| t.contains("corner-to-corner"));
+        let (chips2, _, _) = probe(&mut app, &ctx, None);
+        assert!(
+            chips2.iter().any(|(t, _)| t.starts_with("TL·")),
+            "uncovered, the TL chip paints again: {chips2:?}"
+        );
+        assert!(tip2, "uncovered, the TL chip's hover tooltip fires (control)");
+    }
+
     /// v344 half (b) source law (doctrine law 10): the corner map is
     /// paint + hover ONLY (no click sense, effective-owner labels, the
     /// carry-chip layer idiom), ONE call site at the end of the dock
@@ -114957,6 +115159,143 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    // ---- v421 (card t_56ff16c1): floating windows over the mixer occlude
+    // the theme's Foreground canvas layer (cables + edge labels) ------------
+
+    /// One frame; returns the visual bounds of every shape on the theme's
+    /// canvas layer (`slooper-theme-l2`) THAT frame (read inside the run,
+    /// before egui drains the graphics layers) — cables, plugs, halos and
+    /// label plates/galleys alike.
+    fn v421_l2_bounds(app: &mut App, ctx: &egui::Context) -> Vec<egui::Rect> {
+        let mut bounds = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                events: vec![],
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui_root(ui);
+                let lid = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("slooper-theme-l2"));
+                bounds = ui.ctx().graphics(|g| {
+                    g.get(lid)
+                        .map(|pl| pl.all_entries().map(|c| c.shape.visual_bounding_rect()).collect())
+                        .unwrap_or_default()
+                });
+            },
+        );
+        out.textures_delta.clear();
+        bounds
+    }
+
+    /// Float the rack window (idx 0) at `r`.
+    fn v421_place_rack(app: &mut App, ctx: &egui::Context, r: [f32; 4]) {
+        app.show_rack = true;
+        if is_docked(app, 0) {
+            float_out(app, 0);
+        }
+        *win_rect_mut(app, 0) = r;
+        app.request_float_rect(0, r);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// AC (repro + control, both polarities): with analog active and the
+    /// mixer floated, a floating window STACKED OVER the cables paints no
+    /// shape on the canvas layer inside its rect (cables, plugs, labels
+    /// yield); the same window sent BELOW the mixer (or moved away) leaves
+    /// the cables painting — the yield is occlusion, not a blanket hide.
+    #[test]
+    fn v421_canvas_layer_yields_to_a_window_stacked_over_the_mixer() {
+        let (mut app, ctx) = v358_rig("v421occl", true);
+        let base = v358_cables(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base.len(), 2, "control: both cables paint with nothing over the mixer");
+        let l2_free = v421_l2_bounds(&mut app, &ctx);
+        assert!(!l2_free.is_empty(), "control: the canvas layer paints");
+        let mut bb = egui::Rect::NOTHING;
+        for c in &base {
+            for p in &c.pts {
+                bb.extend_with(*p);
+            }
+        }
+        // A rack window centred on the cables' bounding box, stacked ABOVE
+        // the mixer (move_to_top).
+        let c = bb.center();
+        let r = [c.x - 260.0, c.y - 120.0, 520.0, 240.0];
+        v421_place_rack(&mut app, &ctx, r);
+        let rack_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        let mixer_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 3u8)));
+        ctx.move_to_top(rack_layer);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let win = ctx.memory(|m| m.area_rect(rack_layer.id)).expect("the rack window has an area");
+        assert!(win.contains_rect(bb.shrink(1.0)), "pin geometry: the window swallows the cables {win:?} vs {bb:?}");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert!(
+            v358_cables(&out).iter().all(|cb| !cb.pts.iter().any(|p| win.contains(*p))),
+            "no cable point paints inside the covering window"
+        );
+        assert!(v383_labels(&out).iter().all(|(_, lr)| !win.intersects(*lr)), "no label under the window");
+        let l2 = v421_l2_bounds(&mut app, &ctx);
+        assert!(
+            l2.iter().all(|b| !win.intersects(*b)),
+            "no canvas-layer shape intersects the covering window: {l2:?} vs {win:?}"
+        );
+
+        // Control B: the window BELOW the mixer does not occlude — the
+        // mixer (and its cables) is the topmost.
+        ctx.move_to_top(mixer_layer);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(v358_cables(&out).len(), 2, "a window under the mixer hides no cable");
+        // Control C: re-cover, then slide the window away — cables return.
+        ctx.move_to_top(rack_layer);
+        let away = [20.0f32, 600.0, 400.0, 235.0];
+        v421_place_rack(&mut app, &ctx, away);
+        ctx.move_to_top(rack_layer);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        assert_eq!(v358_cables(&out).len(), 2, "an unrelated window hides no cable");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (docked mixer): the same yield holds when the mixer is the DOCKED
+    /// strip panel — a floating window over it occludes the cables
+    /// (every visible floating window is above a docked panel).
+    #[test]
+    fn v421_canvas_layer_yields_to_a_window_over_the_docked_mixer() {
+        let (mut app, ctx) = v358_rig("v421dock", false);
+        let base = v358_cables(&v338_frame(&mut app, &ctx, vec![]));
+        assert_eq!(base.len(), 2, "control: docked-strip cables paint");
+        let mut bb = egui::Rect::NOTHING;
+        for c in &base {
+            for p in &c.pts {
+                bb.extend_with(*p);
+            }
+        }
+        let c = bb.center();
+        v421_place_rack(&mut app, &ctx, [c.x - 160.0, c.y - 120.0, 320.0 + bb.width(), 240.0 + bb.height()]);
+        let rack_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let win = ctx.memory(|m| m.area_rect(rack_layer.id)).expect("the rack window has an area");
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let l2 = v421_l2_bounds(&mut app, &ctx);
+        assert!(l2.iter().all(|b| !win.intersects(*b)), "canvas shape under the window: {l2:?} vs {win:?}");
+        assert!(
+            v358_cables(&out).iter().all(|cb| !cb.pts.iter().any(|p| win.contains(*p))),
+            "no docked-mixer cable point inside the window"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
     /// v358 AC (strip horizontal scroll): in a NARROW strip mixer (panel
     /// narrower than the 296 pt content floor) the shared horizontal
     /// scroll slides the strips AND their jack plates together; the cable
@@ -118562,6 +118901,7 @@ mod tests {
                         labels: None,
                         protected: &[],
                         edge_slots: &[],
+                        mixer_win: None,
                     };
                     let _ = paint(&frame);
                 });
@@ -118814,6 +119154,98 @@ mod tests {
         click(&mut app, &ctx);
         assert!(app.backend.engine.chain_enabled(0), "column click turns chain back on");
         assert!(app.status.contains("track 1 FX chain ON"), "echo: {}", app.status);
+    }
+
+    // ---- v418 (card t_7064e4d8): title-bar chips never paint through a
+    // window stacked above their owner --------------------------------------
+
+    /// One frame; returns the visual bounds of every shape on the
+    /// `win-dock-btn` Foreground layer THAT frame (read inside the run,
+    /// before egui drains the graphics layers).
+    fn v418_chip_bounds(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<egui::Rect> {
+        let mut bounds = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                events,
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui_root(ui);
+                let lid = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("win-dock-btn"));
+                bounds = ui.ctx().graphics(|g| {
+                    g.get(lid)
+                        .map(|pl| pl.all_entries().map(|c| c.shape.visual_bounding_rect()).collect())
+                        .unwrap_or_default()
+                });
+            },
+        );
+        out.textures_delta.clear();
+        bounds
+    }
+
+    /// Two FLOATING windows, the upper one (monitor idx 2 is drawn after
+    /// the rack idx 0 = on top) covering the lower one's dock-button
+    /// corner: the covered chip — body AND hover highlight/tooltip — paints
+    /// NOTHING; the topmost window keeps its own chip; once the cover moves
+    /// away the lower chip is back (control: the gate is occlusion, not a
+    /// blanket removal).
+    #[test]
+    fn v418_dock_chip_hidden_under_covering_window() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut app = headless_app("v418chip");
+        frame(&mut app, &ctx, vec![]);
+        float_out(&mut app, 0);
+        float_out(&mut app, 2);
+        let lo = [600.0f32, 300.0, 400.0, 235.0]; // rack (lower)
+        let hi = [850.0f32, 280.0, 400.0, 235.0]; // monitor (covers lo's chip)
+        for (i, r) in [(0usize, lo), (2usize, hi)] {
+            *win_rect_mut(&mut app, i) = r;
+            app.request_float_rect(i, r);
+        }
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let lo_chip = win_dock_btn_rect(&win_rect(&app, 0));
+        let hi_chip = win_dock_btn_rect(&win_rect(&app, 2));
+        let hi_rect = {
+            let r = win_rect(&app, 2);
+            egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+        };
+        assert!(hi_rect.contains_rect(lo_chip), "pin geometry: the cover swallows the lower chip");
+        assert!(win_visible(&app, 0) && win_visible(&app, 2) && !is_docked(&app, 0) && !is_docked(&app, 2));
+
+        let hits = |b: &[egui::Rect], r: egui::Rect| b.iter().any(|s| s.intersects(r));
+        // Idle AND hovering the covered chip (hot highlight + tooltip).
+        for hover in [false, true] {
+            if hover {
+                let _ = v418_chip_bounds(&mut app, &ctx, vec![moved(lo_chip.center())]);
+            }
+            let b = v418_chip_bounds(&mut app, &ctx, vec![]);
+            assert!(hits(&b, hi_chip), "the topmost window's own chip still paints: {b:?}");
+            assert!(
+                !hits(&b, lo_chip.expand(2.0)),
+                "covered chip must not paint at all (hover={hover}): {b:?}"
+            );
+        }
+        // Control: slide the cover away — the lower chip paints again.
+        let away = [850.0f32, 600.0, 400.0, 235.0];
+        *win_rect_mut(&mut app, 2) = away;
+        app.request_float_rect(2, away);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let b = v418_chip_bounds(&mut app, &ctx, vec![]);
+        assert!(hits(&b, lo_chip), "uncovered chip paints again: {b:?}");
     }
 }
 

@@ -2258,6 +2258,11 @@ pub struct OverlayFrame<'a> {
     /// `dst` that listens to `src`. Names NEVER enter the VM (§ 11.3 label
     /// rule); the labeller reads them here, the same way `labels` rides.
     pub edge_slots: &'a [(u16, u16, String)],
+    /// v421: the egui `Id` of the mixer's own floating window (None = the
+    /// frame has no such window). Floating windows stacked ABOVE it (or,
+    /// while it is docked / hidden, every visible floating window) occlude
+    /// the Foreground canvas layer — `covering_window_rects`.
+    pub mixer_win: Option<Id>,
 }
 
 /// One edge label queued for the declutter pass (v383).
@@ -2369,6 +2374,11 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
     // back; every other cable — and the pick that was just made — paints
     // on the very next frame.
     stats.popups = open_popup_rects(frame.ctx);
+    // v421: floating windows stacked over the mixer occlude the cables the
+    // same way a popup does (the Foreground canvas paints ABOVE every
+    // `Order::Middle` window, so without this a cable/label showed THROUGH
+    // a subwindow). Same geometric yield + drop path as the popups.
+    stats.popups.extend(covering_window_rects(frame.ctx, frame.mixer_win));
     stats.labels_open = !frame.vm.dense
         || frame
             .vm
@@ -2404,6 +2414,36 @@ fn open_popup_rects(ctx: &Context) -> Vec<Rect> {
             .filter_map(|l| m.area_rect(l.id))
             .filter(|r| r.is_finite() && r.width() > 1.0 && r.height() > 1.0)
             .collect()
+    })
+}
+
+/// v421: the area rects of the visible floating windows (`Order::Middle`)
+/// that sit ABOVE the mixer in egui's layer stack. `mixer_win` = the
+/// mixer's own window layer id: it and every window below it are skipped
+/// (the mixer's own chrome and lower windows cannot occlude the cables the
+/// Foreground layer paints over them by design); when the mixer window is
+/// not visible (docked / hidden) EVERY visible floating window is above
+/// the docked panel and counts. Back-to-front order = `Memory::layer_ids`.
+fn covering_window_rects(ctx: &Context, mixer_win: Option<Id>) -> Vec<Rect> {
+    ctx.memory(|m| {
+        let vis = m.areas().visible_layer_ids();
+        let mut out = Vec::new();
+        for l in m.layer_ids() {
+            if l.order != Order::Middle || !vis.contains(&l) {
+                continue;
+            }
+            if mixer_win == Some(l.id) {
+                // Everything collected so far sits BELOW the mixer.
+                out.clear();
+                continue;
+            }
+            if let Some(r) = m.area_rect(l.id) {
+                if r.is_finite() && r.width() > 1.0 && r.height() > 1.0 {
+                    out.push(r);
+                }
+            }
+        }
+        out
     })
 }
 
@@ -3363,6 +3403,7 @@ pub fn skin_paint(
             labels: None,
             protected: &[],
             edge_slots: &[],
+            mixer_win: None,
         };
         let mut stats = PaintStats::default();
         for prim in &skin.paint {

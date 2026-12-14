@@ -52,7 +52,7 @@ fn render(entry: &dyn slooper::vsthost::StageEntry, keys: &[u8], tuned: bool) ->
         entry.process_with_midi(&sil, &mut out, &[]);
     }
     let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
-    let mut res = [0.0f32; 16];
+    let mut res = slooper::audio::EdoRes::default();
     for &k in keys {
         slooper::audio::stage_edo_probe(&mut evq, 8, 3, 0, k, 110, &mut res, tuned);
     }
