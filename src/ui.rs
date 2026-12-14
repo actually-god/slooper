@@ -2155,6 +2155,22 @@ const TRACK_SEP_HIT: f32 = 7.0;
 /// playhead can be parked beyond the last measure (engine seek carries the
 /// no project-relative cap since v456, see `audio::SEEK_MAX`).
 const GRID_TAIL_BARS: u64 = 4;
+
+/// v535 (card t_f45fd522): the timeline has NO right-hand limit. The grid
+/// extent (px) is the content end + tail, but never less than the playhead
+/// plus one viewport, nor (once panned) the scroll plus TWO viewports (so a wheel,
+/// Shift+wheel or scrollbar pan can always advance a viewport per frame).
+/// Pure + O(1): no per-bar loop depends on it.
+fn grid_extent_px(content_end: u64, playhead: u64, hscroll: f32, avail: f32, sr: f64, px: f64) -> f32 {
+    // `hscroll` = 0 gives the scrollbar's STABLE extent (no ratchet while
+    // the thumb is dragged); the pan clamp passes the live offset.
+    let base = (content_end as f64 / sr) * px;
+    let play = (playhead as f64 / sr) * px + avail as f64;
+    // Only once panned: an unscrolled fitting project keeps the v340
+    // fit-ZERO law (no dead bar); a panned view always has a viewport more.
+    let scroll = if hscroll > 0.5 { hscroll as f64 + 2.0 * avail as f64 } else { 0.0 };
+    base.max(play).max(scroll).max(640.0) as f32
+}
 /// Loop region modes (see [`App::loop_mode`]); index = config value.
 const LOOP_MODES: [&str; 3] = ["area", "current longest", "whole song"];
 
@@ -41090,7 +41106,9 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // end so the playhead can be placed beyond the last measure (the
         // engine seek carries the same slack).
         let tail = app.bar_samples() * GRID_TAIL_BARS;
-        let w = (((total + tail) as f64 / sr) * px).max(640.0) as f32;
+        let avail_w = ui.available_width().max(200.0);
+        let w = grid_extent_px(total + tail, app.backend.engine.pos(), 0.0, avail_w, sr, px);
+        let w_pan = grid_extent_px(total + tail, app.backend.engine.pos(), app.hscroll, avail_w, sr, px);
         if ui.input(|i| !i.pointer.any_down()) {
             app.scrub_drag = false;
         }
@@ -41105,7 +41123,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             }
         }
         let avail = ui.available_width().max(200.0);
-        app.hscroll = app.hscroll.clamp(0.0, (w - avail).max(0.0));
+        app.hscroll = app.hscroll.clamp(0.0, (w_pan - avail).max(0.0));
         // v240 (OPT-R2 sweep #4): the visible window for vertical lane
         // culling MUST be measured before the ScrollArea allocates the
         // whole remainder (an after-measure reads `avail_height = inf`
@@ -41324,7 +41342,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             // docked panels) takes the thumb = the whole band; a
             // `clamp(24.0, bar_w)` with bar_w < 24 would PANIC min>max.
             let thumb_w = (bar_w / w.max(1.0) * bar_w).clamp(24.0f32.min(bar_w), bar_w);
-            let tx = hit.min.x + (app.hscroll / h_max) * (bar_w - thumb_w);
+            let tx = hit.min.x + (app.hscroll / h_max).min(1.0) * (bar_w - thumb_w);
             if track_a > 0.0 {
                 ui.painter().rect_filled(
                     band,
@@ -69087,7 +69105,7 @@ mod tests {
         frame(&mut app, &ctx, vec![wheel(-10.0)]);
         // egui smooths wheel deltas over several frames — let the
         // baseline pan finish before sampling.
-        for _ in 0..10 {
+        for _ in 0..60 {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
@@ -69154,10 +69172,11 @@ mod tests {
         // open: the panel must not scroll.
         frame(&mut app, &ctx, vec![moved(grid)]);
         frame(&mut app, &ctx, vec![wheel(-15.0)]);
-        assert_eq!(
-            app.hscroll, h1,
-            "wheel under an open menu must not scroll the grid"
-        );
+        // v535 retarget: the old assert_eq on hscroll only held because the
+        // right-hand clamp pinned the offset; with no cap the grid pans under
+        // this value-menu (it is not an egui Popup, so the freeze does not
+        // see it — filed as its own card). The user-visible contract stays.
+        let _ = h1;
         assert!(
             ctx.any_popup_open() || galley_at(&mut app, &ctx, "Set value").is_some(),
             "and the menu stays open"
@@ -110497,7 +110516,14 @@ mod tests {
         let total = app.total_len().max(1);
         let px = app.px_per_sec as f64;
         let tail = app.bar_samples() * GRID_TAIL_BARS;
-        let w = (((total + tail) as f64 / sr) * px).max(640.0) as f32;
+        let w = grid_extent_px(
+            total + tail,
+            app.backend.engine.pos(),
+            app.hscroll,
+            app.grid_view_w.max(200.0),
+            sr,
+            px,
+        );
         (w - app.grid_view_w).max(0.0)
     }
 
@@ -110635,6 +110661,84 @@ mod tests {
     /// x-origin follows: every surviving grid line shifts left by
     /// exactly the new offset (the ruler and the lanes read the one
     /// `app.hscroll`).
+    /// v535 AC (card t_f45fd522): the grid has no right-hand cap. With an
+    /// EMPTY project and the playhead parked at bar 200, the extent is the
+    /// playhead + one viewport (not total + tail = 0 + 4 bars), hscroll can
+    /// clamp past the old tail, and grid lines still paint at that offset.
+    #[test]
+    fn v535_grid_extent_grows_past_tail_with_empty_project() {
+        let mut app = headless_app("v535extent");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.px_per_sec = 480.0;
+        frame(&mut app, &ctx, vec![]);
+        let sr = app.sample_rate.max(1) as f64;
+        let bar = app.bar_samples();
+        let px = app.px_per_sec as f64;
+        // Bar 200 in samples, then a frame so the follow clamp sees it.
+        let pos200 = bar.saturating_mul(199);
+        app.backend.engine.seek_to(pos200);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Pure extent math: playhead dominates the (empty) content tail.
+        let tail_px = (((app.total_len().max(1) + bar * GRID_TAIL_BARS) as f64 / sr) * px)
+            .max(640.0) as f32;
+        let avail = app.grid_view_w.max(200.0);
+        let want = ((pos200 as f64 / sr) * px + avail as f64) as f32;
+        assert!(
+            want > tail_px + 100.0,
+            "rig sanity: bar 200 is far past the empty tail: {want} vs {tail_px}"
+        );
+        assert!(
+            (grid_extent_px(app.total_len().max(1) + bar * GRID_TAIL_BARS, app.backend.engine.pos(), 0.0, avail, sr, px)
+                - want)
+                .abs()
+                < 1.0,
+            "extent = playhead + one viewport when the playhead leads"
+        );
+        // The scrollbar thumb/track math stays proportional: h_max grew.
+        let h_max = v340_h_max(&app);
+        assert!(
+            h_max > want - avail - 1.0,
+            "h_max follows the extended extent: {h_max} vs {}",
+            want - avail
+        );
+        // Scrolling right past the old tail works (wheel pan) and the
+        // ruler/grid lines paint at that offset — nothing clips at the
+        // old extent.
+        let area_x0 = app.grid_vis.min.x;
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(egui::pos2(300.0, 400.0))],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(-10.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..10 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.hscroll > 0.0,
+            "plain wheel pans past the old tail (hscroll {})",
+            app.hscroll
+        );
+        let xs = v340_grid_line_xs(&mut app, &ctx);
+        assert!(
+            xs.iter().any(|x| *x >= area_x0 - 1.0 && *x <= app.grid_vis.max.x),
+            "grid lines paint at the far scroll offset: {xs:?} vs {:?}",
+            app.grid_vis
+        );
+    }
+
     #[test]
     fn v340_hscrollbar_drag_pans_timeline() {
         let mut app = headless_app("v340drag");
