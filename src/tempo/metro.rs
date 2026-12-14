@@ -30,6 +30,66 @@ pub struct MetroGrid<'a> {
     num: u32,
 }
 
+/// v439 (card t_7474aac2): the COUNT-IN lead-in grid — `bars` bars of
+/// beat-spaced clicks laid on the tempo/meter of the section the take starts
+/// in. Pure + `Copy` like [`MetroGrid`]; the RT count-in state machine asks it
+/// "which lead-in click is this sample in, and what tone is it?". Click `j`
+/// (0-based, `bars * num` of them) first sounds at sample `ceil(j * beat)` of
+/// the lead-in; the downbeat the take starts on is `len_samples()` (one
+/// click past the last).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeadIn {
+    beat: f64,
+    num: u32,
+    bars: u32,
+}
+
+impl LeadIn {
+    /// Inert placeholder (0 bars) - what an idle RT holds.
+    pub const fn none() -> Self {
+        LeadIn { beat: 1.0, num: 1, bars: 0 }
+    }
+
+    /// Clicks in the lead-in (beats per bar x bars).
+    pub fn clicks(&self) -> u32 {
+        self.num * self.bars
+    }
+
+    /// Lead-in length in samples (== the sample the take's downbeat sits on).
+    pub fn len_samples(&self) -> u64 {
+        (self.clicks() as f64 * self.beat).ceil() as u64
+    }
+
+    /// Key (0-based click index) of the click covering lead-in offset `off`;
+    /// `-1` before the first click (negative offset = pre-roll). The key
+    /// rises past the last emitted one exactly on `ceil(j * beat)`.
+    pub fn key_at(&self, off: i64) -> i64 {
+        if off < 0 {
+            return -1;
+        }
+        let mut k = (off as f64 / self.beat) as i64;
+        // Division rounding can land one click early/late — pin to the
+        // exact `ceil(j * beat)` law.
+        while ((k + 1) as f64 * self.beat).ceil() <= off as f64 {
+            k += 1;
+        }
+        while k > 0 && (k as f64 * self.beat).ceil() > off as f64 {
+            k -= 1;
+        }
+        k.min(self.clicks() as i64 - 1)
+    }
+
+    /// Tone of click `key`: bar downbeat (0) or beat (1) — no subdivisions in
+    /// a count-in.
+    pub fn tone(&self, key: i64) -> u8 {
+        if key.rem_euclid(self.num.max(1) as i64) == 0 {
+            0
+        } else {
+            1
+        }
+    }
+}
+
 /// The next click at or after a position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Click {
@@ -167,6 +227,29 @@ impl<'a> MetroGrid<'a> {
                 }
             }
         }
+    }
+
+    /// v439: the count-in lead-in for a take starting at timeline sample
+    /// `p` — `bars` bars of beat clicks on the playing section's tempo and
+    /// meter (legacy: the engine atomics; map: section k at `p`; a tempo
+    /// automation override substitutes the spacing like the live click).
+    pub fn lead_in(&self, p: u64, bars: u32) -> LeadIn {
+        let (beat, num) = match self.map {
+            None => (
+                60.0 * self.sr as f64 / self.bpm.unwrap_or(120).max(1) as f64,
+                self.num,
+            ),
+            Some(m) => {
+                let k = m.section_at_sample(p);
+                let c = &m.secs[k];
+                let spq = match self.bpm {
+                    Some(b) => 60.0 * self.sr as f64 / b.max(1) as f64,
+                    None => c.spq_grid,
+                };
+                (spq * c.beat_q, c.num.max(1))
+            }
+        };
+        LeadIn { beat: beat.max(1.0), num: num.max(1), bars }
     }
 
     /// Anchor for (re)starting at `p` — the key one click BEHIND the next
