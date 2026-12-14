@@ -57,8 +57,8 @@ struct Voice {
     o2: f64,
     o3: f64,
     // Two cascaded Chamberlin 2-poles = 24 dB low-pass.
-    lp1a: f64, bp1a: f64, lp2a: f64, bp2a: f64,
-    lp1b: f64, bp1b: f64, lp2b: f64, bp2b: f64,
+    // v489: TPT-SVF integrator states of the two 2-pole low-pass stages.
+    ic1a: f64, ic2a: f64, ic1b: f64, ic2b: f64,
     age: f64,
 }
 
@@ -75,8 +75,7 @@ impl Voice {
     const DEAD: Voice = Voice {
         alive: false, note: 0, stage: Stage::Dead, pedal_held: false,
         env: 0.0, vel: 0.0, press: 0.0, freq: 0.0, target: 0.0, o1: 0.0, o2: 0.0, o3: 0.0,
-        lp1a: 0.0, bp1a: 0.0, lp2a: 0.0, bp2a: 0.0,
-        lp1b: 0.0, bp1b: 0.0, lp2b: 0.0, bp2b: 0.0, age: 0.0,
+        ic1a: 0.0, ic2a: 0.0, ic1b: 0.0, ic2b: 0.0, age: 0.0,
     };
 }
 
@@ -255,8 +254,17 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
 
     let k_att = 1.0 / (attack * sr);
     let k_rel = 1.0 / (release * sr);
-    let q = 0.5 + res * 7.5;
-    let dcoef = 1.0 / q;
+    // v489: 4th-order (24 dB/oct) low-pass = two cascaded TPT-SVF 2-pole
+    // stages at the 4th-order BUTTERWORTH pole Qs (0.5412, 1.3066): flat
+    // passband, -3 dB at the cutoff, no peak at res 0. The old chain cascaded
+    // FOUR identical Chamberlin stages each at Q = 0.5 + 7.5*res, so the gain
+    // at the cutoff was Q^4 (+24 dB at the defaults, +50 dB at res 0.5) and
+    // the Chamberlin form folded back above sr/6 (stopband leak at 16 kHz
+    // cutoff). Resonance now only raises the SECOND stage's Q (the pair
+    // peaks together near the cutoff): measured peak +0.2 dB at the default
+    // res 0.2, +2.5 dB at 0.5, +15 dB at 1.0 (cutoff well below Nyquist).
+    let inv_q1 = 1.0 / 0.5412;
+    let inv_q2 = 1.0 / (1.3066 * 8.0f64.powf(res * res));
     let cents = (detune / 1200.0).exp2();
     let glide_k = if glide > 0.0005 {
         1.0 - (-1.0 / (glide * sr)).exp()
@@ -312,20 +320,29 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             let mut mix = osc(v.o1, mode) + 0.7 * osc(v.o2, mode);
             mix += sub * v.o3.sin();
 
-            // --- 24 dB low-pass, cutoff swept by the amp envelope ---
+            // --- 24 dB low-pass (v489: Butterworth TPT-SVF pair), cutoff swept by the amp envelope ---
             let sweep = (1.0 - fenv) + fenv * (0.1 + 0.9 * v.env) * (0.5 + 0.5 * v.vel);
             let fcut = (cutoff * sweep).clamp(40.0, sr * 0.45);
-            let fnk = (TAU * fcut / sr).sin().min(0.85);
-            v.bp1a += fnk * (mix - v.lp1a - dcoef * v.bp1a);
-            v.lp1a += fnk * v.bp1a;
-            v.bp2a += fnk * (v.lp1a - v.lp2a - dcoef * v.bp2a);
-            v.lp2a += fnk * v.bp2a;
-            v.bp1b += fnk * (v.lp2a - v.lp1b - dcoef * v.bp1b);
-            v.lp1b += fnk * v.bp1b;
-            v.bp2b += fnk * (v.lp1b - v.lp2b - dcoef * v.bp2b);
-            v.lp2b += fnk * v.bp2b;
+            let g = (core::f64::consts::PI * fcut / sr).tan();
+            // stage A
+            let a1 = 1.0 / (1.0 + g * (g + inv_q1));
+            let (a2, a3) = (g * a1, g * g * a1);
+            let v3 = mix - v.ic2a;
+            let v1 = a1 * v.ic1a + a2 * v3;
+            let v2 = v.ic2a + a2 * v.ic1a + a3 * v3;
+            v.ic1a = 2.0 * v1 - v.ic1a;
+            v.ic2a = 2.0 * v2 - v.ic2a;
+            let stage_a = v2;
+            // stage B (carries the resonance)
+            let b1 = 1.0 / (1.0 + g * (g + inv_q2));
+            let (b2, b3) = (g * b1, g * g * b1);
+            let w3 = stage_a - v.ic2b;
+            let w1 = b1 * v.ic1b + b2 * w3;
+            let w2 = v.ic2b + b2 * v.ic1b + b3 * w3;
+            v.ic1b = 2.0 * w1 - v.ic1b;
+            v.ic2b = 2.0 * w2 - v.ic2b;
 
-            let smp = v.lp2b * v.env * v.vel * (1.0 + 0.5 * v.press) * gain * 0.22;
+            let smp = w2 * v.env * v.vel * (1.0 + 0.5 * v.press) * gain * 0.22;
             if smp.is_finite() {
                 unsafe { *out.add(k) += smp as f32 };
             } else {

@@ -8061,14 +8061,20 @@ impl App {
             // master slots stay slider-only — an honest v272 limit. The
             // requests are still DROPPED so a stale one cannot fire.
             if ed.loop_i != FX_MASTER {
+                // v500: the editor's `v` is the param's NATIVE value; the
+                // menu / Set-value dialog / bound curve speak the
+                // normalized automation domain — hand them the position.
+                let nrm = |ed: &crate::fxgui::FxEditor, k: usize, v: f32| {
+                    ed.desc.params.get(k).map_or(v, |pd| pd.norm(v))
+                };
                 ctx_req = ed
                     .ctx_menu
                     .take()
-                    .map(|(k, v, _)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), v));
+                    .map(|(k, v, _)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), nrm(ed, k, v)));
                 dbl_req = ed
                     .dbl_set
                     .take()
-                    .map(|(k, v)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), v));
+                    .map(|(k, v)| (ed.loop_i, format!("fx:{}:{}", ed.slot, k), nrm(ed, k, v)));
             } else {
                 ed.ctx_menu.take();
                 ed.dbl_set.take();
@@ -13537,6 +13543,26 @@ impl App {
         self.status = msg;
     }
 
+    /// v500: write one script-FX param in its NATIVE declared unit (row
+    /// table + live instance + persist flag). The shared tail of the
+    /// automation-domain apply (after `ParamDesc::denorm`) and the MCP
+    /// native-unit setter. False = not a script row / no such param.
+    fn apply_fx_script_native(&mut self, track: usize, r: usize, i: usize, v: f32) -> bool {
+        let Some(ChainRow::Script { params, .. }) = self.fx_rows[track].get_mut(r) else {
+            return false;
+        };
+        let Some(p) = params.get_mut(i) else {
+            return false;
+        };
+        *p = v;
+        if let Some(Some(inst)) = self.fx_live[track].get(r).cloned() {
+            inst.set_param(i, v);
+        }
+        self.fx_save_pending = true;
+        self.status = format!("set effect row {r} param {i} = {v:.3}");
+        true
+    }
+
     /// v29 R7: apply a value in the TARGET's own domain (the units
     /// `target_range` describes) straight to the control — shared by the
     /// "Set value" dialog and by MIDI value bindings.
@@ -13620,20 +13646,21 @@ impl App {
                 let (Ok(r), Ok(i)) = (r.parse::<usize>(), i.parse::<usize>()) else {
                     return false;
                 };
-                let applied = if let Some(ChainRow::Script { params, stem, .. }) =
-                    self.fx_rows[track].get_mut(r)
-                {
-                    if let Some(p) = params.get_mut(i) {
-                        *p = v;
-                        if let Some(Some(inst)) = self.fx_live[track].get(r).cloned() {
-                            inst.set_param(i, v);
-                        }
-                        let _ = stem;
-                        self.fx_save_pending = true;
-                        true
-                    } else {
-                        false
-                    }
+                // v500: this seam speaks the AUTOMATION domain (normalized
+                // 0..=1 — value-bind knobs, the Set-value dialog); a script
+                // row stores its declared native units, so map through the
+                // declared range. `mcp05_fx_set_param` (MCP, native units)
+                // calls `apply_fx_script_native` directly instead.
+                let v = match self.fx_rows[track].get(r) {
+                    Some(ChainRow::Script { stem, .. }) => self
+                        .fx_registry
+                        .desc(stem)
+                        .and_then(|d| d.params.get(i))
+                        .map_or(v, |pd| pd.denorm(v)),
+                    _ => v,
+                };
+                let applied = if self.apply_fx_script_native(track, r, i, v) {
+                    true
                 } else if let Some(ChainRow::Vst {
                     entry: Some(e),
                     params,
@@ -18109,6 +18136,57 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
+        // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
+        // natural size (the window floor is 80x70, far under the toolbar's
+        // width and the canvas's 120 px floor) the toolbar's trailing
+        // controls, the canvas and the footer were silently CLIPPED. The
+        // whole body now rides the shared `kit::solid_scroll` (v89 chrome):
+        // bars paint only on overflow, none when it fits. An unbounded
+        // region (auto-sized float) has no frame to scroll inside, so it
+        // paints straight through (the `body_clipped` rule).
+        if !ui.available_size().is_finite() {
+            return self.roll_body(
+                ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
+                preview, stop_preview, audition, placed, curve_echo,
+            );
+        }
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt("roll_body_scroll").auto_shrink([false, false]),
+            |ui| {
+                self.roll_body(
+                    ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
+                    preview, stop_preview, audition, placed, curve_echo,
+                )
+            },
+        );
+        // Published for the v505 pin: (content size, viewport size).
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(ROLL_SCROLL_EXTENT),
+                (out.content_size, out.inner_rect.size()),
+            )
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn roll_body(
+        &mut self,
+        ui: &mut egui::Ui,
+        roll: &mut PianoRoll,
+        sec_per_beat: f64,
+        step_sec: f64,
+        min_len_ticks: u32,
+        playhead: u64,
+        sr: u32,
+        save: &mut bool,
+        clear: &mut bool,
+        preview: &mut bool,
+        stop_preview: &mut bool,
+        audition: &mut Option<u8>,
+        placed: &mut Option<u8>,
+        curve_echo: &mut Option<String>,
+    ) {
         // v443: the start-section axis (None = one section = legacy).
         let roll_axis = self.roll_start_section(roll.edit_asset);
         // ---- toolbar ----
@@ -21854,7 +21932,17 @@ impl App {
     }
     /// The GUI's own value-apply seam (rows + live instance + persist),
     /// addressed exactly like a value-bind target.
+    ///
+    /// v500: MCP `plugin.param.set` speaks each param's NATIVE declared
+    /// unit (validate_value range-checks it), so a script row writes
+    /// through `apply_fx_script_native` — NOT the normalized automation
+    /// domain `apply_target_value` carries. Hosted rows keep the
+    /// (normalized) target seam.
     pub(crate) fn mcp05_fx_set_param(&mut self, t: usize, r: usize, k: usize, v: f32) -> bool {
+        let t = t.min(self.n_tracks - 1);
+        if self.apply_fx_script_native(t, r, k, v) {
+            return true;
+        }
         self.apply_target_value(t, &format!("fx:{r}:{k}"), v)
     }
     pub(crate) fn mcp05_synth_set_param(&mut self, t: usize, k: usize, v: f32) -> bool {
@@ -31584,6 +31672,8 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 /// pre-pass). Drift here = the gate checks a layer nobody paints on =
 /// the roll silently yields the wheel forever.
 const ROLL_WIN_ID: &str = "piano_roll_win";
+/// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
+const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
 /// v385: the automation manager's floating-window id (same law).
 const AUTO_WIN_ID: &str = "dynwin-auto";
 
@@ -33440,6 +33530,13 @@ fn titlebar_band_w(ui: &egui::Ui, idx: usize, scroll_chip: bool) -> f32 {
 /// yields first, the buttons never move.
 fn fit_title(ctx: &egui::Context, full: &str, avail: f32, style: egui::TextStyle) -> String {
     let font = style.resolve(&ctx.global_style());
+    fit_font(ctx, full, avail, font)
+}
+
+/// v492: the measured-ellipsis ladder behind [`fit_title`], keyed by an
+/// explicit font (the lane painter's 10 px clip name is not a `TextStyle`).
+/// ONE truncator (law 6): longest prefix + `…` whose galley fits `avail`.
+fn fit_font(ctx: &egui::Context, full: &str, avail: f32, font: egui::FontId) -> String {
     let gw = |s: &str| {
         ctx.fonts_mut(|f| {
             f.layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::WHITE)
@@ -37905,6 +38002,9 @@ const MIX_STRIP_COL_GAP: f32 = 3.0;
 /// v218 single-home cell widths of the strip rows (buttons reserve
 /// slots — v32 no-reflow law).
 const MIX_STRIP_NAME_W: f32 = 56.0;
+/// v475 (card t_3e12c3ce): width of the strip head's colour-chip edge tab
+/// (was a 7 px square that overlapped the centred 'Track N' label).
+const MIX_STRIP_CHIP_W: f32 = 3.0;
 const MIX_STRIP_REC_W: f32 = 40.0;
 const MIX_STRIP_SRC_W: f32 = 12.0;
 const MIX_STRIP_MUTE_W: f32 = 38.0; // mute and solo ride equal cells
@@ -38771,6 +38871,56 @@ const MIX_SB_W: f32 = 10.0;
 /// where it will be reveals it.
 const MIX_SB_W_DORMANT: f32 = 2.0;
 
+/// v475 (card t_3e12c3ce): does the strip view's vertical scrollbar paint
+/// (and sense) this frame? ONE pure home for the overflow law the bar's own
+/// painter reads (`v_max > 0.01 && bar >= 24 px`) — hoisted so the strip
+/// viewport can reserve the bar's MIX_SB_W gutter BEFORE laying strips out
+/// (flow layout, law 3): below MIX_STRIP_CONTENT_W + MIX_SB_W the bar's hit
+/// band used to sit ON the strip controls (a '+N' chip / readout / slider
+/// end lost its right 10 px to the bar). Reads the same tied / independent
+/// stack law the strips use; `grip` = the resize-grab trim the bar keeps.
+fn mixer_vbar_shown(app: &App, base: egui::Rect, tied: bool, grip: f32) -> bool {
+    let top = if tied && app.grid_anchor > 0.0 {
+        app.grid_anchor.min(base.max.y)
+    } else {
+        base.min.y
+    };
+    let view_top = top.max(base.min.y);
+    let stack_h: f32 = (0..app.n_tracks)
+        .map(|t| {
+            (if tied {
+                app.track_h(t)
+            } else {
+                LANE_H.max(TRACK_MIN_H)
+            }) + TRACK_SEP_HIT
+        })
+        .sum();
+    let strip_view_h = (base.max.y - view_top).max(1.0);
+    let v_max = if tied {
+        let gv = if app.grid_vis.height() > 0.0 {
+            app.grid_vis.height()
+        } else {
+            strip_view_h
+        };
+        (stack_h - gv).max(0.0)
+    } else {
+        (stack_h - strip_view_h).max(0.0)
+    };
+    v_max > 0.01 && (base.max.y - grip) - view_top >= 24.0
+}
+
+/// v475 (card t_3e12c3ce): the gutter the strip viewport gives the vertical
+/// scrollbar — MIX_SB_W only where the controls would otherwise run under
+/// it (panel narrower than the content floor + bar); wider docks keep the
+/// full-width strip paint byte-for-byte (their controls end at the floor).
+fn mixer_strip_gutter(panel_w: f32, bar_shown: bool) -> f32 {
+    if bar_shown && panel_w < MIX_STRIP_CONTENT_W + MIX_SB_W {
+        MIX_SB_W
+    } else {
+        0.0
+    }
+}
+
 fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // v30-batch-2: the dock/window header carries the title, so
     // the old in-panel MIXER heading is gone (it double-stacked).
@@ -38854,8 +39004,13 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // shift+wheel or trackpad-x. LINKED slides every strip together
     // under the shared `mix_scroll_x`; PER-STRIP moves only the strip
     // under the cursor (its own table) — the others freeze.
-    let content_w = base.width().max(MIX_STRIP_CONTENT_W);
-    let hover_w = (content_w - base.width()).max(0.0);
+    // v475: the strip viewport = the panel minus the scrollbar gutter (0 on
+    // wide docks / when no bar paints) — `content_w` lays out against IT.
+    let grip = ui.style().interaction.resize_grab_radius_side + 1.0;
+    let gutter = mixer_strip_gutter(base.width(), mixer_vbar_shown(app, base, tied, grip));
+    let view_w = base.width() - gutter;
+    let content_w = view_w.max(MIX_STRIP_CONTENT_W);
+    let hover_w = (content_w - view_w).max(0.0);
     if hover_w > 0.0 && ui.rect_contains_pointer(base) {
         let (d_x, pt) = ui.input(|i| {
             let s = i.smooth_scroll_delta;
@@ -38940,16 +39095,15 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     ui.scope_builder(
         egui::UiBuilder::new().id_salt("mixstrips").max_rect(base),
         |ui| {
-    ui.shrink_clip_rect(egui::Rect::from_min_max(
+    // v475: the strips clip to the viewport MINUS the bar gutter.
+    let strip_clip = egui::Rect::from_min_max(
         egui::pos2(base.min.x, band_bottom.max(base.min.y)),
-        base.max,
-    ));
+        egui::pos2(base.max.x - gutter, base.max.y),
+    );
+    ui.shrink_clip_rect(strip_clip);
     app.mix_strip_rects.clear();
     // v358: the cable viewport (the strips' clip: panel below the band).
-    app.mix_geom.mixer_view = egui::Rect::from_min_max(
-        egui::pos2(base.min.x, band_bottom.max(base.min.y)),
-        base.max,
-    );
+    app.mix_geom.mixer_view = strip_clip;
     for t in 0..app.n_tracks {
         // v52 R5: on the independent path the strips keep a UNIFORM
         // mixer-owned height — the main GUI's track heights (which follow
@@ -39091,7 +39245,6 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         (m, strip_view_h)
     };
     app.mix_sb_rect = egui::Rect::NOTHING;
-    let grip = ui.style().interaction.resize_grab_radius_side + 1.0;
     // v279: the HIT band stays the full MIX_SB_W width in EVERY state —
     // egui's floating-bar law ("we always sense interaction with the
     // full width, even if we animate it growing/shrinking"): a dormant
@@ -39874,9 +40027,14 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             );
         if let Some(sw) = chip {
             let hr = head.rect;
+            // v475 (card t_3e12c3ce): the chip is an EDGE TAB inside the
+            // name frame's leading pad — MIX_STRIP_CHIP_W x 7 at x 0.5. The
+            // v218 7x7 square at x 3 sat ON the centred 'Track N' galley
+            // (text starts x 7.5 for one digit, 3.85 for two: 2.5 / 6 px of
+            // overlap). Its right edge (3.5) clears every 2-digit label.
             let cr = egui::Rect::from_min_size(
-                hr.min + egui::vec2(3.0, (hr.height() - 7.0) * 0.5),
-                egui::vec2(7.0, 7.0),
+                hr.min + egui::vec2(0.5, (hr.height() - 7.0) * 0.5),
+                egui::vec2(MIX_STRIP_CHIP_W, 7.0),
             );
             ui.painter().rect_filled(cr, 0.0, sw);
         }
@@ -42071,6 +42229,25 @@ pub(crate) static LANE_BODIES: std::sync::Mutex<Vec<(usize, usize)>> = const {
     std::sync::Mutex::new(Vec::new())
 };
 
+/// v492: width reserved at a SELECTED clip's right end for the delete-hint
+/// x (13 px glyph ~7 px + its 3 px inset + 2 px air) - the clip name's
+/// elision budget subtracts it so the two never share pixels.
+const LANE_X_HINT_SLOT: f32 = 12.0;
+
+/// v492: lane-strip text YIELD rule. `tag` is the lane tag's rect; an item
+/// painted at `[x, x + w]` from `base_y` that would share columns with the
+/// tag AND start above its bottom drops to just under the tag (strips are
+/// at least `LANE_MIN_H` = 36 px, so the 10-13 px item still fits). Pure
+/// geometry: the pin drives the real frame, this keeps the rule in one home.
+fn lane_yield_y(tag: egui::Rect, x: f32, w: f32, base_y: f32) -> f32 {
+    let cols = x < tag.max.x && x + w > tag.min.x;
+    if cols && base_y < tag.max.y {
+        tag.max.y + 1.0
+    } else {
+        base_y
+    }
+}
+
 /// One lane strip: grid + clips + interactions, clipped to its own rect and
 /// sharing the pinned ruler's x window (pan offset included). Pressing empty
 /// grid scrubs the playhead; clips drag with snap; rack drags arrive through
@@ -42213,13 +42390,17 @@ fn lane_row(
             sw,
         );
     }
-    ui.painter().text(
-        rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0),
-        egui::Align2::LEFT_TOP,
+    // v492 (card t_5c721033): the tag is measured so the clip name and the
+    // selection x can YIELD below it (`lane_yield_y`) instead of overprinting
+    // it when a clip starts under / ends near the strip's left edge.
+    let tag_g = ui.painter().layout_no_wrap(
         format!("T{} {}", t + 1, if k == 0 { "track" } else { "child" }),
         egui::FontId::proportional(9.0),
         crate::kit::active_palette().muted,
     );
+    let tag_pos = rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0);
+    let tag_rect = egui::Rect::from_min_size(tag_pos, tag_g.size());
+    ui.painter().galley(tag_pos, tag_g, crate::kit::active_palette().muted);
     for (ci, (c, name)) in clips.iter().enumerate() {
         let alen = app.asset_len(c.asset);
         let cx0 = x_of(x0, c.pos, sr, px);
@@ -42387,13 +42568,25 @@ fn lane_row(
             }
         }
         if cx1 - cx0 > 36.0 && !name.is_empty() {
-            ui.painter().text(
-                egui::pos2(cx0 + 3.0, rect.min.y + 2.0),
-                egui::Align2::LEFT_TOP,
-                name,
-                egui::FontId::proportional(10.0),
-                Color32::from_gray(220),
-            );
+            // v492: the name is ELIDED to the clip body (minus the
+            // selection x's slot) - it used to run past the clip's right
+            // edge into the x hint and the NEXT clip - and yields below
+            // the lane tag when it would start under it.
+            let nfont = egui::FontId::proportional(10.0);
+            let room = (cx1 - cx0) - 6.0 - if sel { LANE_X_HINT_SLOT } else { 0.0 };
+            let shown = fit_font(ui.ctx(), name, room, nfont.clone());
+            if !shown.is_empty() {
+                let g = ui.painter().layout_no_wrap(
+                    shown,
+                    nfont,
+                    Color32::from_gray(220),
+                );
+                let nx = cx0 + 3.0;
+                let ny = lane_yield_y(tag_rect, nx, g.size().x, rect.min.y + 2.0);
+                // The galley carries its own color (job format); the
+                // fallback is never consulted.
+                ui.painter().galley(egui::pos2(nx, ny), g, Color32::PLACEHOLDER);
+            }
         }
         // Trimmed state: mark where the asset's ORIGINAL data boundary
         // sits, so the user can see what a re-extend would reveal.
@@ -42440,13 +42633,14 @@ fn lane_row(
                 );
             }
             // Selection hint: these clips are what Delete removes.
-            ui.painter().text(
-                egui::pos2(cx1 - 3.0, rect.min.y + 1.0),
-                egui::Align2::RIGHT_TOP,
-                "\u{d7}",
+            let xg = ui.painter().layout_no_wrap(
+                "\u{d7}".to_string(),
                 egui::FontId::proportional(13.0),
                 COL_DEL_HINT,
             );
+            let xx = cx1 - 3.0 - xg.size().x;
+            let xy = lane_yield_y(tag_rect, xx, xg.size().x, rect.min.y + 1.0);
+            ui.painter().galley(egui::pos2(xx, xy), xg, COL_DEL_HINT);
         }
     }
     // Rack drag: ghost preview while a native egui drag hovers this strip
@@ -64823,7 +65017,7 @@ mod tests {
     fn v265_nb_one_law_source() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let auto = v86_fn_region(prod, "fn auto_inner(");
         let table = concat!("automation::", "CURVE_TYPES");
         assert!(roll.contains(table), "the roll strip must use the shared preset table");
@@ -78114,11 +78308,15 @@ mod tests {
         assert_eq!(app.trk_color[0], Some(4), "track default set from the strip");
         assert_eq!(app.status, "track 1 color: teal", "status echoes");
         // Chips paint in BOTH panels: lane tag (grid side) + strip header.
-        let (r, g, b, _) = CLIP_PALETTE[4].to_tuple();
-        let chips = painted_rects(&mut app, &ctx, (r, g, b))
-            .into_iter()
-            .filter(|rq| rq.width() < 20.0)
-            .collect::<Vec<_>>();
+        // v475 RETARGET: the strip chip is now a 3 px edge tab, below
+        // `painted_rects`' 4 px floor — read it through the palette-fill
+        // census (`v475_frame`, the same 7 px-tall chip filter).
+        let (_t, _w, chips) = v475_frame(
+            &mut app,
+            &ctx,
+            egui::vec2(1440.0, 853.0),
+            egui::pos2(20.0, 18.0),
+        );
         assert!(chips.iter().any(|rq| rq.center().x < 400.0), "lane-tag chip paints");
         assert!(
             chips.iter().any(|rq| rq.center().x > 1000.0),
@@ -78150,12 +78348,14 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.trk_color[0], None, "reset clears the track default");
         assert!(app.status.contains("color reset"), "status: {}", app.status);
-        let (r, g, b, _) = CLIP_PALETTE[4].to_tuple();
-        let chips = painted_rects(&mut app, &ctx, (r, g, b))
-            .into_iter()
-            .filter(|rq| rq.width() < 20.0)
-            .count();
-        assert_eq!(chips, 0, "both chips are gone after reset");
+        // v475 RETARGET: palette-fill census (the strip chip is a 3 px tab).
+        let (_t, _w, chips) = v475_frame(
+            &mut app,
+            &ctx,
+            egui::vec2(1440.0, 853.0),
+            egui::pos2(20.0, 18.0),
+        );
+        assert_eq!(chips.len(), 0, "both chips are gone after reset: {chips:?}");
     }
 
     // ---- v61 (S12): track templates ---------------------------------------
@@ -90332,6 +90532,90 @@ mod tests {
         }
     }
 
+    /// v510 (card t_fe7afbbb): POINTS bars cover the FULL panel at any
+    /// width. Pre-fix the painter clamped the bar count to the 1024-cell
+    /// grid while the pitch stayed 3 px, so a 3840 pt (4K) panel painted
+    /// bars only over its left 3072 pt (80 %). The pin paints wideband
+    /// noise at 3840 / 5485 pt and demands (a) the LAST painted bar
+    /// reaches the panel right edge, (b) every bar equal-width, (c) the
+    /// painted bar count == the geometry's bar count (no empty bars), and
+    /// (d) the v274 law is unchanged at 3072 pt (3 px pitch, 1024 bars).
+    #[test]
+    fn v510_points_bars_reach_right_edge_on_wide_panel() {
+        use crate::meter::{spec_bar_geometry, MasterMeter, DISPLAY_POINTS, FFT_WINDOW};
+        let mut mm = MasterMeter::new(48_000);
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        let mut state: u32 = 987_654_321;
+        for _ in 0..FFT_WINDOW {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = 0.3 * ((state >> 8) as f32 / 8_388_608.0 - 1.0);
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+        mm.refresh_display(0.0);
+        assert_eq!(mm.disp_db.len(), DISPLAY_POINTS);
+        // v274 law untouched at the boundary
+        let (n3072, p3072) = spec_bar_geometry(3072.0);
+        assert_eq!((n3072, p3072), (1024, 3.0), "v274 law at 3072 pt");
+        for &width in &[3840.0f32, 5485.0] {
+            let (n_bars, pitch) = spec_bar_geometry(width);
+            assert!(n_bars <= DISPLAY_POINTS, "width {width}: bars {n_bars} > cells");
+            let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(width, 100.0));
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, false));
+            out.textures_delta.clear();
+            let mut bottom_xs: Vec<f32> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Mesh(m) = &cs.shape {
+                    for v in &m.vertices {
+                        let (r, g, b, a) = v.color.to_tuple();
+                        if a < 100 || (r == g && g == b) {
+                            continue; // dim / neutral (caps, text, grid)
+                        }
+                        if (r as i16 - 24).abs() <= 8 && (g as i16 - 24).abs() <= 8 && (b as i16 - 29).abs() <= 8 {
+                            continue; // bg
+                        }
+                        if (r as i16 - 58).abs() <= 8 && (g as i16 - 58).abs() <= 8 && (b as i16 - 66).abs() <= 8 {
+                            continue; // grid
+                        }
+                        if (v.pos.y - rect.max.y).abs() < 0.01 {
+                            bottom_xs.push(v.pos.x);
+                        }
+                    }
+                }
+            }
+            bottom_xs.sort_by(f32::total_cmp);
+            assert!(!bottom_xs.is_empty(), "width {width}: no bars painted");
+            let painted = bottom_xs.len() / 2;
+            let last_right = *bottom_xs.last().unwrap();
+            assert!(
+                last_right >= width - 1.0,
+                "width {width}: last bar ends at {last_right}, panel right edge {width} — right side unpainted ({painted} bars of {n_bars})"
+            );
+            assert_eq!(
+                painted, n_bars,
+                "width {width}: painted bars {painted} != geometry bars {n_bars} (empty/clamped bars)"
+            );
+            for pair in bottom_xs.as_chunks::<2>().0 {
+                assert!(
+                    (pair[1] - pair[0] - (pitch - 1.0)).abs() < 0.01,
+                    "width {width}: bar width {} != law {}",
+                    pair[1] - pair[0],
+                    pitch - 1.0
+                );
+            }
+        }
+    }
+
     /// AC2b (extends the spec-1 family): a sine at low / mid / high
     /// frequency paints its brightest bar at the log-x position of that
     /// frequency — ±3 px covers the bar's half-width (1.5 px) plus the
@@ -96273,7 +96557,7 @@ mod tests {
             "COL_ROLL_SEL must ALIAS the grid cap token, never re-fork it"
         );
         // (b) The roll painter carries NONE of those literals inline.
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         for b in [
             "from_rgb(120, 185, 255)",
             "from_rgb(80, 150, 245)",
@@ -96601,6 +96885,129 @@ mod tests {
         crate::tune::set(back.0, back.1);
     }
 
+    /// v505: (scroll extent content/viewport, bar rects, texts).
+    type V505Run = ((egui::Vec2, egui::Vec2), Vec<egui::Rect>, Vec<(String, egui::Rect, egui::Rect)>);
+
+    /// v505 helper: run `n` frames at `screen` (optionally with extra events on
+    /// the last one) and return (scroll extent content/viewport, bar-ish rects
+    /// (the shared solid scrollbar chrome), texts).
+    fn v505_roll_run(
+        app: &mut App,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> V505Run {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let mut bars = Vec::new();
+        let mut texts = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::epaint::Shape::Rect(rs) => {
+                    let (w, h) = (rs.rect.width(), rs.rect.height());
+                    // solid bar chrome: ~4..12 px thick, below the canvas, inside the window
+                    if rs.fill.a() > 0 && h > 3.0 && h <= 12.0 && w >= 20.0 && wr.contains_rect(rs.rect) {
+                        bars.push(rs.rect);
+                    }
+                }
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    texts.push((t.galley.text().trim().to_string(), r, cs.clip_rect));
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        let e: (egui::Vec2, egui::Vec2) =
+            ctx.data(|d| d.get_temp(egui::Id::new(ROLL_SCROLL_EXTENT))).expect("roll scroll extent published");
+        (e, bars, texts)
+    }
+
+    #[test]
+    fn v505_roll_body_scrolls_when_it_cannot_fit() {
+        // Law 6: the bars come from the shared `kit::solid_scroll`. Default
+        // size: the content fits, NO scroll chrome. Folded / minimum / tiny
+        // windows: the body overflows, the extent covers the whole content
+        // (content > viewport on the overflowing axis) and a bar paints.
+        for (label, sz, over_x) in [
+            ("default", egui::vec2(1440.0, 853.0), false),
+            ("fold853", egui::vec2(853.0, 600.0), true),
+            ("min", egui::vec2(560.0, 380.0), true),
+            ("tiny", egui::vec2(300.0, 200.0), true),
+        ] {
+            let mut app = headless_app("v505scroll");
+            let ctx = egui::Context::default();
+            app.piano_roll = Some(Box::new(v166_roll_rig()));
+            let mut r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+            for _ in 0..4 {
+                r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+            }
+            let ((content, view), bars, _) = r;
+            // the bar TRACK spans the viewport width (footer slider rails are 100 px)
+            let bars: Vec<egui::Rect> = bars.into_iter().filter(|b| b.width() >= view.x - 2.0).collect();
+            if over_x {
+                assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow viewport {view:?} horizontally");
+                assert!(!bars.is_empty(), "{label}: an overflowing roll body paints a scrollbar");
+            } else {
+                assert!(content.x <= view.x + 1.0 && content.y <= view.y + 1.0, "{label}: fits ({content:?} vs {view:?})");
+                assert!(bars.is_empty(), "{label}: no scrollbar when the content fits: {bars:?}");
+            }
+        }
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        let inner = v86_fn_region(prod, "fn roll_inner(");
+        assert!(
+            inner.contains(concat!("kit::solid_", "scroll(")),
+            "roll_inner rides the shared kit helper (no twin)"
+        );
+        assert!(!inner.contains("ScrollArea::"), "no hand-rolled ScrollArea in roll_inner");
+    }
+
+    #[test]
+    fn v505_roll_trailing_toolbar_controls_reachable_by_scroll() {
+        // At the minimum window the toolbar's trailing `save` button is clipped
+        // away; a horizontal wheel over the toolbar scrolls it into view.
+        let sz = egui::vec2(560.0, 380.0);
+        let mut app = headless_app("v505reach");
+        let ctx = egui::Context::default();
+        app.piano_roll = Some(Box::new(v166_roll_rig()));
+        let mut r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        for _ in 0..4 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        }
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let shown = |texts: &[(String, egui::Rect, egui::Rect)]| {
+            texts.iter().any(|(t, g, c)| t == "save" && c.intersects(*g) && wr.contains_rect(*g))
+        };
+        assert!(!shown(&r.2), "premise: save is clipped at the minimum size");
+        // park the pointer on the toolbar row (not the canvas) and wheel right
+        let cv = app.piano_roll.as_ref().unwrap().canvas_rect.unwrap();
+        let hp = egui::pos2(wr.min.x + 40.0, cv.min.y - 8.0);
+        r = v505_roll_run(&mut app, &ctx, sz, vec![egui::Event::PointerMoved(hp)]);
+        for _ in 0..3 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-2000.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: Default::default(),
+            }]);
+        }
+        for _ in 0..4 {
+            r = v505_roll_run(&mut app, &ctx, sz, vec![]);
+        }
+        assert!(shown(&r.2), "scrolled right: the trailing save button is reachable");
+    }
+
     #[test]
     fn v463_roll_footer_hint_stays_inside_window() {
         let (mut app, ctx) = v166_open_roll("v463hint");
@@ -96619,7 +97026,7 @@ mod tests {
     fn v447_roll_dead_controls_source_gone() {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let active: Vec<&str> =
             roll.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
         let has = |needle: &str| active.iter().any(|l| l.contains(needle));
@@ -107874,7 +108281,7 @@ mod tests {
     fn v247_roll_membership_set_source_law() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        let roll = v86_fn_region(prod, "fn roll_inner(");
+        let roll = v86_fn_region(prod, "fn roll_body(");
         let build = concat!(
             "let sel_note_set: HashSet<usize> = roll.sel_notes",
             ".iter().copied().collect();"
@@ -123170,6 +123577,297 @@ mod tests {
         assert!(vb.contains(concat!(".button(\"Ex", "port\")")), "Export stays");
     }
 
+    // ═════════ v475 (card t_3e12c3ce): mixer overlap sweep ═════════
+
+    /// v475 helper: one frame at `scr` hovering `hover`; returns (text
+    /// galleys cut to their own clip rect, the INTERACTIVE widget rects egui
+    /// recorded this pass, the strip head colour-chip rects) - the rect
+    /// census the sweep's pair table was built from.
+    fn v475_frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        scr: egui::Vec2,
+        hover: egui::Pos2,
+    ) -> (Vec<(String, egui::Rect)>, Vec<egui::Rect>, Vec<egui::Rect>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
+            time: Some(test_time()),
+            events: vec![moved(hover)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        out.textures_delta.clear();
+        let shapes = std::mem::take(&mut out.shapes);
+        let mut texts = Vec::new();
+        let mut chips = Vec::new();
+        for cs in &shapes {
+            match &cs.shape {
+                egui::Shape::Text(t) => {
+                    let r = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(cs.clip_rect);
+                    if r.is_positive() && !t.galley.text().trim().is_empty() {
+                        texts.push((t.galley.text().to_string(), r));
+                    }
+                }
+                egui::Shape::Rect(rs) => {
+                    let r = rs.rect.intersect(cs.clip_rect);
+                    // the strip head's colour chip: full-strength CLIP_PALETTE
+                    // fill, 7 px tall, <= 8 px wide
+                    if r.is_positive()
+                        && r.height() > 6.5
+                        && r.height() < 7.5
+                        && r.width() <= 8.0
+                        && CLIP_PALETTE.contains(&rs.fill)
+                    {
+                        chips.push(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut wid = Vec::new();
+        ctx.viewport(|v| {
+            for (_, ws) in v.this_pass.widgets.layers() {
+                for w in ws {
+                    if (w.sense.senses_click() || w.sense.senses_drag())
+                        && w.interact_rect.is_positive()
+                    {
+                        wid.push(w.interact_rect);
+                    }
+                }
+            }
+        });
+        (texts, wid, chips)
+    }
+
+    /// v475 helper: a docked strip mixer rig - `n` coloured tracks, 12 chain
+    /// slots on track 0 (the worst-case content), dock `edge` sized `size`.
+    fn v475_rig(tag: &str, edge: i16, size: f32, n: usize) -> (App, egui::Context) {
+        let mut app = headless_app(tag);
+        app.drain_events();
+        for k in 0..MAX_LOOPS {
+            app.trk_color[k] = Some((k % 6) as u8);
+        }
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_mixer = true;
+        app.n_tracks = n;
+        for k in 0..12 {
+            app.fx_rows[0].push(ChainRow::Script {
+                stem: format!("slot{k}"),
+                params: Vec::new(),
+                bypass: false,
+                sc_srcs: 0,
+            });
+        }
+        app.side_wins.dock[3] = [1, edge, 0];
+        if edge <= 1 {
+            app.side_wins.mixer[2] = size;
+        } else {
+            app.side_wins.mixer[3] = size;
+        }
+        app.mixer_view.side = MixerView::Strip;
+        app.mixer_view.top_bottom = MixerView::Strip;
+        app.mixer_view.float = MixerView::Strip;
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        (app, ctx)
+    }
+
+    /// v475 helper: settle the rig (pointer inside the panel - the v253
+    /// memo-skip law) and return the LAST frame's census. `after(i, app)`
+    /// runs before frame i (scroll extremes).
+    fn v475_settle(
+        app: &mut App,
+        ctx: &egui::Context,
+        after: impl Fn(usize, &mut App),
+    ) -> (Vec<(String, egui::Rect)>, Vec<egui::Rect>, Vec<egui::Rect>) {
+        let scr = egui::vec2(1440.0, 853.0);
+        let mut last = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..8 {
+            let r = app.dock_rects[3];
+            let p = if r[2] > 0.0 && r[3] > 0.0 {
+                egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            } else {
+                egui::pos2(1160.0, 260.0)
+            };
+            after(i, app);
+            last = v475_frame(app, ctx, scr, p);
+        }
+        last
+    }
+
+    /// Interactive widgets (never the bar itself or a container wrapping
+    /// it) whose rect shares area with the scrollbar's band.
+    fn v475_bar_hits(wid: &[egui::Rect], bar: egui::Rect) -> Vec<egui::Rect> {
+        wid.iter()
+            .copied()
+            .filter(|w| *w != bar && !w.contains_rect(bar) && !bar.contains_rect(*w))
+            .filter(|w| {
+                let o = w.intersect(bar);
+                o.is_positive() && o.width() * o.height() > 0.5
+            })
+            .collect()
+    }
+
+    /// AC (pair: strip controls x vertical scrollbar band): with the bar
+    /// painted (8 tracks overflow the dock) no strip control shares a pixel
+    /// with it at ANY dock width - before v475 every width under 306 px
+    /// overlapped (150 px: 30 pairs; 300 px: the lane '+5' chip lost its
+    /// right 10 px). Also at the horizontal scroll extreme, and the pure
+    /// gutter law.
+    #[test]
+    fn v475_strip_controls_clear_the_scrollbar_band() {
+        for sz in [150.0f32, 250.0, 290.0, 300.0, 310.0, 373.0] {
+            for hmax in [false, true] {
+                let (mut app, ctx) = v475_rig(&format!("v475bar{sz}{hmax}"), 1, sz, 8);
+                let (_t, wid, _c) = v475_settle(&mut app, &ctx, |i, a| {
+                    if hmax && i == 5 {
+                        a.mix_scroll_x = 1.0e6;
+                    }
+                });
+                let bar = app.mix_sb_rect;
+                assert!(bar.is_positive(), "sz {sz}: 8 tracks overflow so the bar paints");
+                let hits = v475_bar_hits(&wid, bar);
+                assert!(
+                    hits.is_empty(),
+                    "sz {sz} hmax {hmax}: strip controls overlap the scrollbar band {bar:?}: {hits:?}"
+                );
+            }
+        }
+        // Pure law: the gutter exists only where controls would run under the bar.
+        assert_eq!(mixer_strip_gutter(MIX_STRIP_CONTENT_W + MIX_SB_W - 0.5, true), MIX_SB_W);
+        assert_eq!(mixer_strip_gutter(MIX_STRIP_CONTENT_W + MIX_SB_W, true), 0.0);
+        assert_eq!(mixer_strip_gutter(150.0, false), 0.0, "no bar, no gutter");
+        // Wide docks keep the full-width strip (default path byte-identical).
+        let (mut app, ctx) = v475_rig("v475wide", 1, 373.0, 8);
+        v475_settle(&mut app, &ctx, |_, _| {});
+        let strip = app.mix_geom.strip[0];
+        assert!(
+            (strip.width() - app.mix_panel_rect.width()).abs() < 0.5,
+            "373 px dock: strip {strip:?} spans the panel {:?}",
+            app.mix_panel_rect
+        );
+    }
+
+    /// AC (pair: strip head colour chip x 'Track N' label): the painted chip
+    /// and its label are disjoint for 1-digit AND 2-digit track numbers
+    /// (before v475: 2.5 px / 6 px of overlap on every coloured strip).
+    #[test]
+    fn v475_strip_colour_chip_clears_track_label() {
+        for sz in [300.0f32, 373.0] {
+            let (mut app, ctx) = v475_rig(&format!("v475chip{sz}"), 1, sz, 12);
+            app.mixer_follow_tracks = false; // independent: `mixer_scroll` drives the strips
+            let mut seen = std::collections::BTreeSet::new();
+            for pass in 0..2 {
+                let (texts, _w, chips) = v475_settle(&mut app, &ctx, |i, a| {
+                    if pass == 1 && i == 4 {
+                        a.mixer_scroll = 1.0e6; // bring Track 10-12 into view
+                    }
+                });
+                for (txt, r) in texts.iter().filter(|(t, _)| t.starts_with("Track ")) {
+                    let hit: Vec<_> = chips.iter().filter(|c| c.intersects(*r)).collect();
+                    assert!(hit.is_empty(), "sz {sz}: chip {hit:?} overlaps {txt:?} {r:?}");
+                    if chips.iter().any(|c| (c.center().y - r.center().y).abs() < 4.0) {
+                        seen.insert(txt.clone());
+                    }
+                }
+            }
+            assert!(
+                seen.iter().any(|t| t.len() == 7) && seen.iter().any(|t| t.len() == 8),
+                "sz {sz}: the pin saw coloured 1-digit AND 2-digit labels: {seen:?}"
+            );
+        }
+    }
+
+    /// Checked-pairs completeness pin: the columns view on every dock edge
+    /// and the default-width strip view hold NO text x text and NO
+    /// interactive x interactive overlap (containers excluded), so the
+    /// sweep's "none found" verdict for those pairs stays true; plus the
+    /// source needles for the two v475 fixes (concat-split, unique sites).
+    #[test]
+    fn v475_mixer_overlap_completeness_audit() {
+        fn pairs(
+            name: &str,
+            panel: egui::Rect,
+            texts: &[(String, egui::Rect)],
+            wid: &[egui::Rect],
+        ) {
+            // the MIXER panel only (the main GUI's own rows are its card's surface)
+            let texts: Vec<_> = texts.iter().filter(|t| panel.contains_rect(t.1.shrink(0.5))).cloned().collect();
+            let wid: Vec<egui::Rect> = wid.iter().copied().filter(|w| panel.contains_rect(w.shrink(0.5))).collect();
+            // skin double-paint (REC/on/solo re-label) = same string, same spot
+            let mut t3: Vec<&(String, egui::Rect)> = Vec::new();
+            for t in &texts {
+                if !t3.iter().any(|u| u.0 == t.0 && (u.1.center() - t.1.center()).length() < 2.5) {
+                    t3.push(t);
+                }
+            }
+            for i in 0..t3.len() {
+                for j in (i + 1)..t3.len() {
+                    let o = t3[i].1.intersect(t3[j].1);
+                    assert!(
+                        !(o.is_positive() && o.width() * o.height() > 2.0),
+                        "{name}: text overlap {:?} x {:?}",
+                        t3[i],
+                        t3[j]
+                    );
+                }
+            }
+            for i in 0..wid.len() {
+                for j in (i + 1)..wid.len() {
+                    let (a, b) = (wid[i], wid[j]);
+                    if a == b || a.contains_rect(b) || b.contains_rect(a) {
+                        continue;
+                    }
+                    let o = a.intersect(b);
+                    assert!(
+                        !(o.is_positive() && o.width() * o.height() > 2.0),
+                        "{name}: widget overlap {a:?} x {b:?}"
+                    );
+                }
+            }
+        }
+        // columns view at all four dock edges, 6 tracks
+        for edge in [0i16, 1, 2, 3] {
+            let (mut app, ctx) = v475_rig(&format!("v475colv{edge}"), edge, 373.0, 6);
+            v335_force_columns(&mut app);
+            let (t, w, _c) = v475_settle(&mut app, &ctx, |_, _| {});
+            let r = app.dock_rects[3];
+            let panel = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]));
+            assert!(panel.is_positive(), "columns edge {edge}: the mixer docked");
+            pairs(&format!("columns edge {edge}"), panel, &t, &w);
+        }
+        // strip view at the default dock width on both side edges
+        for edge in [0i16, 1] {
+            let (mut app, ctx) = v475_rig(&format!("v475stv{edge}"), edge, 373.0, 4);
+            let (t, w, _c) = v475_settle(&mut app, &ctx, |_, _| {});
+            let r = app.dock_rects[3];
+            let panel = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]));
+            assert!(panel.is_positive(), "strip edge {edge}: the mixer docked");
+            pairs(&format!("strip edge {edge}"), panel, &t, &w);
+        }
+        // source needles (UNIQUE call sites; split so this pin never matches itself)
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        assert_eq!(
+            prod.matches(concat!("mixer_strip_gutter(", "base.width()")).count(),
+            1,
+            "ONE gutter derivation in mixer_body"
+        );
+        assert!(
+            prod.contains(concat!("ui.shrink_clip_rect(", "strip_clip)")),
+            "the strips clip to the gutter-trimmed viewport"
+        );
+        assert!(
+            prod.contains(concat!("egui::vec2(MIX_STRIP_CHIP", "_W, 7.0)")),
+            "the strip head chip is the edge tab"
+        );
+        assert!(
+            !prod.contains(concat!("hr.min + egui::vec2(3.0, ", "(hr.height() - 7.0) * 0.5)")),
+            "the 7x7 square at x 3 (the label overlap) stays retired"
+        );
+    }
+
     /// v457 (card t_d684b376, UI sweep main/header): the main GUI's stacked
     /// header rows are top bar -> grid toolbar -> (clip-props strip while one
     /// clip is selected) -> ruler. The `ui.separator()` rule that used to sit
@@ -123263,9 +123961,125 @@ mod tests {
             ..cp.find(concat!("let sr = app.", "sample_rate.max(1) as f64;")).unwrap()];
         assert!(!seam.contains(concat!("ui.sepa", "rator()")), "no rule row between the clip strip and the ruler");
     }
+
+    /// v492 (card t_5c721033, UI sweep main GUI x overlap): the lane strip's
+    /// painted text must be pairwise DISJOINT at every window size. Found by
+    /// the sweep probe: (1) a clip starting at the strip's left edge (the
+    /// default first clip) printed its name straight over the "Tn track" tag
+    /// (rects [12,121]-[44,131] vs [11,122]-[28,133]); (2) a selected short
+    /// clip's name ran past its own end into the delete-x hint. Fixes:
+    /// `lane_yield_y` drops a name/x that would share columns with the tag
+    /// under it, and the name is elided (`fit_font`) to the clip body minus
+    /// `LANE_X_HINT_SLOT`. Checked pairs: tag x name, tag x x-hint, name x
+    /// x-hint, name x name (neighbouring clips), lane text x next strip's
+    /// tag, ruler numbers x lane text - at the 1440x853 default, the
+    /// 780x480 window floor and the 853 fold width, panned to 0 / mid / max.
+    /// Evidence table: card comment on t_5c721033.
+    #[test]
+    fn v492_main_lane_text_pairs_are_disjoint() {
+        fn scan(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> Vec<(String, egui::Rect)> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let hits = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Text(t) => Some((
+                        t.galley.text().to_string(),
+                        egui::Rect::from_min_size(t.pos + t.galley.rect.min.to_vec2(), t.galley.rect.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            hits
+        }
+        let mut app = headless_app("v492lane");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        for w in 0..win_count(&app) {
+            set_visible(&mut app, w, false);
+        }
+        frame(&mut app, &ctx, vec![]);
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.assets[a as usize].name = "kick_long_sample_name".to_string();
+        // Track 0: a clip AT the strip's left edge (the tag collision) + a
+        // child-lane clip; track 1: a SHORT selected clip (~46 px) whose long
+        // name must elide inside its body, followed by a neighbour.
+        app.arr.insert(0, 0, Clip::new(a, 0));
+        app.arr.insert(0, 1, Clip::new(a, 20_000));
+        let mut short = Clip::new(a, 5_000);
+        short.play_len = Some(14_000);
+        app.arr.insert(1, 0, short);
+        app.arr.insert(1, 0, Clip::new(a, 30_000));
+        app.sel_clips = vec![(0, 0, 0), (0, 1, 0), (1, 0, 0), (1, 0, 1)];
+        let mut checked = 0usize;
+        for (w, h) in [(1440.0f32, 853.0f32), (780.0, 480.0), (853.0, 600.0)] {
+            for hs in [0.0f32, 90.0, 1.0e9] {
+                app.hscroll = hs;
+                for _ in 0..4 {
+                    scan(&mut app, &ctx, egui::vec2(w, h));
+                }
+                let hits = scan(&mut app, &ctx, egui::vec2(w, h));
+                let rr = app.ruler_rect.expect("ruler painted");
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h));
+                let body: Vec<&(String, egui::Rect)> = hits
+                    .iter()
+                    .filter(|(t, r)| !t.trim().is_empty() && r.min.y >= rr.min.y)
+                    .collect();
+                assert!(
+                    body.iter().any(|(t, _)| t.contains(" track")),
+                    "{w}x{h} hs={hs}: lane tags paint (probe sanity)"
+                );
+                for i in 0..body.len() {
+                    // Painted-and-visible only: a galley wholly outside the
+                    // screen is clipped away by egui (lane/ruler clip rects).
+                    if !screen.intersects(body[i].1) {
+                        continue;
+                    }
+                    for j in (i + 1)..body.len() {
+                        if !screen.intersects(body[j].1) {
+                            continue;
+                        }
+                        let x = body[i].1.intersect(body[j].1);
+                        checked += 1;
+                        assert!(
+                            !(x.width() > 0.5 && x.height() > 0.5),
+                            "{w}x{h} hs={hs}: {:?} {:?} overlaps {:?} {:?}",
+                            body[i].0,
+                            body[i].1,
+                            body[j].0,
+                            body[j].1
+                        );
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "pairs were actually compared ({checked})");
+        // The pure yield rule: columns shared + starts above the tag bottom
+        // -> drops under the tag; otherwise untouched.
+        let tag = egui::Rect::from_min_size(egui::pos2(4.0, 1.0), egui::vec2(32.0, 10.0));
+        assert!(lane_yield_y(tag, 3.0, 17.0, 2.0) > tag.max.y, "shares columns -> yields");
+        assert_eq!(lane_yield_y(tag, 50.0, 17.0, 2.0), 2.0, "clear columns -> stays");
+        assert_eq!(lane_yield_y(tag, 3.0, 17.0, 20.0), 20.0, "already below -> stays");
+    }
+
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
 #[cfg(test)]
 #[path = "mcp/script/tests.rs"]
 mod v405_script_pins;
+
+// v500: script-FX automation / value-bind native-range pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v500_fx_native_range_tests.rs"]
+mod v500_fx_native_range_pins;

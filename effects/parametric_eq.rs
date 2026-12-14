@@ -476,15 +476,15 @@ extern "C" fn gui_draw(
 
     // Param snapshot.
     let np = api.n_params.max(NPARAMS as u32).min(32);
-    let gp = |k: u32| unsafe { (api.get_param)(c, k) };
-    let sp = |k: u32, v: f32| unsafe { (api.set_param)(c, k, v) };
+    let gp = |k: u32| (api.get_param)(c, k);
+    let sp = |k: u32, v: f32| (api.set_param)(c, k, v);
     let mut p = [0.0f32; 32];
     for k in 0..np as usize {
         p[k] = gp(k as u32);
     }
 
     // ---- graph backdrop + grid -------------------------------------------
-    unsafe {
+    {
         (api.rect_filled)(c, gx, gy, gw, gph, 0.09, 0.10, 0.13, 1.0);
         // horizontal dB lines every 6 dB on the LOG axis (+30 top edge,
         // −∞ bottom edge — see DB_SPAN); 0 dB is drawn brighter.
@@ -576,13 +576,13 @@ extern "C" fn gui_draw(
                 }
                 let x0 = gx + j as f32 * pitch + 0.5;
                 let h = up * gph;
-                unsafe {
+                {
                     (api.rect_filled)(c, x0, gy + gph - h, bar_w, h, r, g, b, 0.45);
                 }
             }
         }
         // Legend naming the two layers, top-left inside the graph.
-        unsafe {
+        {
             let pre = std::ffi::CString::new("pre EQ").unwrap();
             (api.text)(c, gx + 4.0, gy + 2.0, 9.0, 1, 0.30, 0.85, 0.55, 0.95, pre.as_ptr());
             let post = std::ffi::CString::new("post EQ").unwrap();
@@ -593,7 +593,7 @@ extern "C" fn gui_draw(
         for (dbf, lab) in [(0.0f32, "0"), (-45.0, "-45"), (-90.0, "-90")] {
             let y = gy + ((-dbf) / 90.0) * gph;
             let s = std::ffi::CString::new(lab.to_string()).unwrap();
-            unsafe { (api.text)(c, gx + gw - 16.0, (y - 4.0).max(gy + 1.0), 8.0, 1, 0.30, 0.85, 0.55, 0.8, s.as_ptr()) };
+            { (api.text)(c, gx + gw - 16.0, (y - 4.0).max(gy + 1.0), 8.0, 1, 0.30, 0.85, 0.55, 0.8, s.as_ptr()) };
         }
     }
 
@@ -630,7 +630,7 @@ extern "C" fn gui_draw(
             pts.push(x);
             pts.push(y);
         }
-        unsafe { (api.polyline)(c, pts.as_ptr(), pts.len() as u32 / 2, 0, 2.0, 0.42, 0.72, 1.0, 1.0) };
+        { (api.polyline)(c, pts.as_ptr(), pts.len() as u32 / 2, 0, 2.0, 0.42, 0.72, 1.0, 1.0) };
 
         // ---- band handles + interaction ---------------------------------
         // Drawn at the SAME geometry the grab test below uses (handle_pt).
@@ -642,7 +642,7 @@ extern "C" fn gui_draw(
             let (hx, hy) = handle_pt(bi, &p, gx, gy, gw, gph);
             let sel = gs.sel == bi;
             let (r, g, bcol) = if sel { (1.0, 0.75, 0.30) } else { (0.45, 0.62, 0.85) };
-            unsafe {
+            {
                 (api.rect_filled)(c, hx - 4.0, hy - 4.0, 8.0, 8.0, r, g, bcol, 1.0);
                 if sel {
                     (api.rect_stroke)(c, hx - 6.0, hy - 6.0, 12.0, 12.0, 1.0, 1.0, 0.85, 0.45, 0.9);
@@ -657,7 +657,7 @@ extern "C" fn gui_draw(
     let my = fr.mouse_y;
     if inside && mx >= gx && mx <= gx + gw && my >= gy && my <= gy + gph {
         let hf = x2f(mx - gx, gw);
-        unsafe {
+        {
             (api.line)(c, mx, gy, mx, gy + gph, 1.0, 0.4, 0.4, 0.45, 0.7);
             let s = std::ffi::CString::new(fmt_hz(hf)).unwrap();
             (api.text)(c, mx, gy + 7.0, 10.0, 1, 0.9, 0.9, 0.95, 1.0, s.as_ptr());
@@ -715,10 +715,10 @@ extern "C" fn gui_draw(
     let y2 = sy + 30.0;
     let tw = |sz: f32, s: &str| -> f32 {
         let cs = std::ffi::CString::new(s).unwrap();
-        unsafe { (api.text_width)(c, sz, cs.as_ptr()) }
+        (api.text_width)(c, sz, cs.as_ptr())
     };
     let bw = 46.0f32;
-    unsafe {
+    {
         let x0 = 8.0f32;
         for bi in 0..NBANDS {
             let typ = gp((bi * 4) as u32) as i32;
