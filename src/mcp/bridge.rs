@@ -61,7 +61,13 @@ pub(crate) fn write_endpoint(port: u16, token: &str) -> io::Result<PathBuf> {
 
 /// (port, token) from the discovery file; None when absent/malformed.
 pub fn read_endpoint() -> Option<(u16, String)> {
-    let body = std::fs::read_to_string(endpoint_path()).ok()?;
+    read_endpoint_at(&endpoint_path())
+}
+
+/// [`read_endpoint`] against an explicit discovery file (v410: the
+/// `--run-script --endpoint <file>` override and the pins' fake servers).
+pub(crate) fn read_endpoint_at(path: &std::path::Path) -> Option<(u16, String)> {
+    let body = std::fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&body).ok()?;
     let port = v.get("port")?.as_u64()? as u16;
     let token = v.get("token")?.as_str()?.to_string();
@@ -73,6 +79,12 @@ pub fn read_endpoint() -> Option<(u16, String)> {
 
 /// One line in → (Some(body) | None = 202 notification | Err) out.
 fn forward(port: u16, token: &str, body: &[u8]) -> io::Result<Option<Vec<u8>>> {
+    forward_full(port, token, body).map(|(_, b)| b)
+}
+
+/// [`forward`] that also surfaces the HTTP status (v410: the script
+/// runner maps anything but 200 to its transport exit code).
+pub(crate) fn forward_full(port: u16, token: &str, body: &[u8]) -> io::Result<(u16, Option<Vec<u8>>)> {
     let mut sock = TcpStream::connect(("127.0.0.1", port))?;
     // The server-side UI wait is 5 s; 10 s bounds the client side so a
     // wedged server can never hang the agent forever.
@@ -111,11 +123,11 @@ fn forward(port: u16, token: &str, body: &[u8]) -> io::Result<Option<Vec<u8>>> {
         }
     }
     if code == 202 || clen == 0 {
-        return Ok(None);
+        return Ok((code, None));
     }
     let mut buf = vec![0u8; clen];
     br.read_exact(&mut buf)?;
-    Ok(Some(buf))
+    Ok((code, Some(buf)))
 }
 
 /// The `--mcp-bridge` main loop (called from main.rs BEFORE any GUI/JACK
