@@ -965,26 +965,29 @@ fn vel_curve_at(pts: &[(f64, f32)], sec: f64) -> Option<f32> {
 /// MIDPOINT (start + len/2) lies inside the stroke's x-extent gets its
 /// velocity set to the curve's height there (rounded, clamped 1..=127 —
 /// the `vel_at_y` floor). With a selection only the selected notes are
-/// eligible. Returns how many notes were set.
+/// eligible. Returns (notes set, bars under the stroke ignoring the
+/// selection) so the echo can name a selection-scoped stroke (v471).
 fn apply_vel_curve(
     pat: &mut Pattern,
     sel: &[usize],
     pts: &[(f64, f32)],
     sec_per_beat: f64,
-) -> usize {
+) -> (usize, usize) {
     let mut n_set = 0;
+    let mut n_under = 0;
     for (i, n) in pat.notes.iter_mut().enumerate() {
-        if !sel.is_empty() && !sel.contains(&i) {
-            continue;
-        }
         let mid_tick = n.start as f64 + n.len.max(1) as f64 / 2.0;
         let sec = mid_tick * sec_per_beat / PPQ as f64;
         if let Some(v) = vel_curve_at(pts, sec) {
+            n_under += 1;
+            if !sel.is_empty() && !sel.contains(&i) {
+                continue;
+            }
             n.vel = (v.round() as i32).clamp(1, 127) as u8;
             n_set += 1;
         }
     }
-    n_set
+    (n_set, n_under)
 }
 
 /// v377: roll-buffer twin of `App::history_observe` — the per-roll stack
@@ -20634,10 +20637,14 @@ impl App {
                     // is up).
                     let live = std::mem::take(&mut roll.vel_live);
                     let sel = roll.sel_notes.clone();
-                    let n = apply_vel_curve(&mut roll.pat, &sel, &live, sec_per_beat);
+                    let (n, under) = apply_vel_curve(&mut roll.pat, &sel, &live, sec_per_beat);
                     if n > 0 {
                         roll.changed = true;
-                        self.status = format!("velocity curve: {n} note(s) set");
+                        self.status = if under > n {
+                            format!("velocity curve: {n} of {under} bar(s) under the stroke set \u{b7} selected notes only \u{2014} Ctrl+A or deselect for all")
+                        } else {
+                            format!("velocity curve: {n} note(s) set")
+                        };
                     } else {
                         self.status = "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set".into();
                     }
@@ -118935,6 +118942,29 @@ mod tests {
         let floor = bot - 2.0;
         v382_stroke(&mut app, &ctx, &[egui::pos2(gx + 5.0, floor), egui::pos2(gx + 450.0, floor)]);
         assert_eq!(v382_vels(&app), vec![64, 1, 64, 1, 64, 64], "floor is 1: {}", app.status);
+    }
+
+    /// v471: a selection-scoped stroke names its scope in the echo; an
+    /// unscoped stroke keeps the plain wording.
+    #[test]
+    fn v471_curve_echo_names_selection_scope() {
+        let mut app = headless_app("v471scope");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 3);
+        app.vel_edit_mode = 1;
+        app.piano_roll.as_mut().unwrap().sel_notes = vec![2];
+        let y = bot - 100.0;
+        v382_stroke(&mut app, &ctx, &[egui::pos2(gx + 5.0, y), egui::pos2(gx + 300.0, y)]);
+        assert!(
+            app.status.contains("1 of 3 bar(s) under the stroke set")
+                && app.status.contains("selected notes only")
+                && app.status.contains("Ctrl+A"),
+            "scoped echo: {}",
+            app.status
+        );
+        app.piano_roll.as_mut().unwrap().sel_notes.clear();
+        v382_stroke(&mut app, &ctx, &[egui::pos2(gx + 5.0, y), egui::pos2(gx + 300.0, y)]);
+        assert_eq!(app.status, "velocity curve: 3 note(s) set", "{}", app.status);
     }
 
     #[test]
