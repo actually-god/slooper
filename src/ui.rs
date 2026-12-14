@@ -36916,14 +36916,13 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         })))
         .small()
         .min_size(egui::vec2(56.0, 0.0));
-        let rec_resp = App::skin_scope(ui, "led", |ui| {
-            ui.add_sized([56.0, 18.0], rec_btn).on_hover_text(
+        let rec_resp = App::skin_scope(ui, "led", |ui| ui.add_sized([56.0, 18.0], rec_btn))
+            .on_hover_text(
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track \u{b7} choose sources in \
                  the Mixer dock strip. Stop bounces the takes to assets + \
                  clips at the playhead.",
-            )
-        });
+            );
         if rec_resp.clicked() {
             app.toggle_record_all(t);
         }
@@ -38407,13 +38406,12 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 crate::kit::active_palette().warn
             })))
             .small();
-        let rec_resp = App::skin_scope(ui, "led", |ui| {
-            ui.add_sized([MIX_STRIP_REC_W, row_h], rec_btn).on_hover_text(
+        let rec_resp = App::skin_scope(ui, "led", |ui| ui.add_sized([MIX_STRIP_REC_W, row_h], rec_btn))
+            .on_hover_text(
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track at once; stop bounces the \
                  takes to assets + clips at the playhead",
-            )
-        });
+            );
         if rec_resp.clicked() {
             app.toggle_record_all(t);
         }
@@ -38553,12 +38551,11 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // v32: reserved slot — "on"↔"mute" must not move the strip.
         let mute_btn = egui::Button::new(if on { "on" } else { "mute" })
             .small();
-        let mute_resp = App::skin_scope(ui, "toggle", |ui| {
-            ui.add_sized([MIX_STRIP_MUTE_W, row_h], mute_btn).on_hover_text(
+        let mute_resp = App::skin_scope(ui, "toggle", |ui| ui.add_sized([MIX_STRIP_MUTE_W, row_h], mute_btn))
+            .on_hover_text(
                 "While the transport runs, a muted track contributes nothing \
                  (its clips stay on the timeline). Right-click for automation.",
-            )
-        });
+            );
         mute_resp.context_menu(|ui| {
             auto_menu(
                 ui,
