@@ -681,4 +681,5 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 | effect-script author | `effects/template.rs` (self-documenting) + *Track effects & plugins* in USAGE.md + bundled suite examples (`effects/`, roster in [EFFECT-SUITE.md](EFFECT-SUITE.md)) |
 | synth-script / VST author | [PLUGINS.md](PLUGINS.md) + `synths/synth_api.rs` |
 | AI agent driving the app | [MCP.md](MCP.md) (enable flow, token, bridge, tool reference) |
+| script author (human or agent) | [SCRIPTING.md](SCRIPTING.md) (how-to, invariants, prompt skeleton) + [SCRIPTING-DESIGN.md](SCRIPTING-DESIGN.md) (format + exit-code spec) |
 | CI/automation agents | this file |

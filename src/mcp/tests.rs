@@ -1168,3 +1168,31 @@ fn v400_scripting_design_anchors_exist() {
     let t = super::tools::table();
     assert!(t.iter().any(|d| d.read) && t.iter().any(|d| !d.read && d.destructive));
 }
+
+/// docs-track (t_9ccb5ab4): docs/SCRIPTING.md is the agent+human script guide.
+/// Its skeleton must be the SAME bytes as docs/scripting/skeleton.slscript,
+/// that file must plan offline through the real planner (validates, no
+/// instance), and the guide must cite the format spec and the exit codes.
+#[test]
+fn docs_scripting_skeleton_pinned_and_plans_offline() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skel = std::fs::read_to_string(root.join("docs/scripting/skeleton.slscript"))
+        .expect("docs/scripting/skeleton.slscript exists");
+    let guide = std::fs::read_to_string(root.join("docs/SCRIPTING.md"))
+        .expect("docs/SCRIPTING.md exists");
+    // The guide embeds the skeleton's header+steps verbatim (comments excluded).
+    for line in skel.lines().filter(|l| l.starts_with('{')) {
+        assert!(guide.contains(line), "docs/SCRIPTING.md lost skeleton line: {line}");
+    }
+    assert!(guide.contains("SCRIPTING-DESIGN.md"), "guide must cite the format spec");
+    assert!(guide.contains("docs/scripting/skeleton.slscript"), "guide must link the skeleton file");
+    for code in ["`0`", "`2`", "`6`"] {
+        assert!(guide.contains(code), "guide exit-code table missing {code}");
+    }
+    // The skeleton validates and plans with no running instance.
+    let script = super::script::parse(&skel).expect("skeleton parses");
+    let tools = super::tools::table();
+    let plan = super::script::plan(&script, &tools, &Default::default(), super::script::Mode::Write)
+        .expect("skeleton validates offline");
+    assert_eq!(plan.steps.len(), 2, "plan lists calls only: mixer.set + mixer.get (assert runs at run time)");
+}
