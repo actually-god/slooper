@@ -5,14 +5,20 @@
 // removed, moved or resized: every control keeps its hit-test, ranges,
 // hover text, labels and status echoes (paint-only, law 1). The look:
 //   - warm charcoal panels with an amber accent (chrome tokens below);
-//   - fader grooves + caps on every level control (mix-page vol/gain/pan,
-//     dock-strip vol/gain/pan, master fader) via `skins.fader`;
+//   - v398 (ANALOG-S4): fader / pan / mute+solo / REC are REPLACING skins
+//     (`replace: true` + `paint[]`): the base rail, handle and frame are
+//     suppressed, not covered. Every level control (mix-page vol/gain/pan,
+//     dock-strip vol/gain/pan, master fader) is a printed SCALE (-inf and +6
+//     end marks + a bright UNITY notch; on pan the same notch is the CENTRE
+//     mark) over a recessed slot and a knurled cap with grip lines + index
+//     (hover / press lighten it); mute/solo are lever switches (bat UP at
+//     rest, DOWN engaged + a lit legend underline); REC is a lamp with a
+//     bezel ring, lens specular and a glow ring only while armed;
 //   - knob faces on every fx param row (stock + hosted, via the shared
 //     `fxgui::param_row` seam) and the script-FX knobs, via `skins.knob`
 //     + `chrome.knob_*` (v396);
-//   - mute/solo as hardware switch plates (`skins.toggle`), REC/STOP as a
-//     hardware lamp (`skins.led`) — both state-driven off the seam's OWN
-//     state, and the base labels ("on"↔"mute", "REC"↔"STOP", "solo")
+//   - mute/solo plates (`skins.toggle`) and the REC/STOP lamp (`skins.led`)
+//     are state-driven off the seam's OWN state, and the base labels ("on"↔"mute", "REC"↔"STOP", "solo")
 //     re-paint over the plates, so state stays readable without color
 //     (law 8 / a11y: the label swaps are the cue; the plates' lightness
 //     step is the redundant cue);
@@ -20,7 +26,6 @@
 //     OWN color (a read of the painted palette — the chip, the v330 wash
 //     and the label all stay authoritative), with screw-head rivets;
 //   - wood-grain end cheeks on the mix-page columns;
-//   - tick scales on the mix-page vol/gain faders;
 //   - PATCH CABLES (v358, ANALOG-2): every routing edge the mixer holds is
 //     drawn as a sagging patch wire between the strips' jack plates — a
 //     VIEW over the real routing table (the Route/SC popups stay the
@@ -72,16 +77,24 @@
 // 6.40 / 5.96 (WORST 4.34) · slot #8fcf9a 6.33 / 9.32 / 8.69 · hot halo +
 // plug ring = accent #d9a45f 5.16 / 7.60 / 7.09. Pinned by
 // v358_analog_cable_contrast over the real bundled doc.
+// v398 scale / cap / lever tones (WCAG vs the slot #16120e AND the panel
+// #201c17 — the marks carry meaning, so both floors apply): end marks
+// #8a7d68 4.63 / 4.21, UNITY / CENTRE notch #ece4d4 14.74 / 13.40, cap
+// #d9a45f 8.36 / 7.60 (hover #e8bb7f 10.51 / 9.55, pressed #f6d9a6 13.66 /
+// 12.42) against the slot; lever bat rest #8a7d68 vs plate #262119 3.97, bat
+// engaged #ece4d4 vs mute plate #3d4148 8.11 / solo #6e5a2a 5.26; REC glow
+// ring #f07f66 vs the armed lens #6e2f2a 3.77 / vs panel 6.40 (the ring, not
+// the lens tone, carries the armed state — the new shape cue).
+// Pinned by v338_analog_contrast_matrix over the real bundled doc.
 // Decorative tones (hairline family, exempt like the built-in sep family —
 // they never carry state alone): groove #16120e, rail #4c4133 (1.87 on
 // groove), wood #4a3524 (1.47 on panel), grain #5d4530 (1.29 on wood),
-// tick #8a7d68 (4.63 on groove), tape rivets #16120e, VU needle/accent
-// #d9a45f (7.60 on panel).
+// jack rim #8a7d68, tape rivets #16120e, VU needle/accent #d9a45f (7.60 on
+// panel), grip lines #7a5a2e on the cap, hover rims #8a7d68.
 //
 // Out of reach per the T4 design (recorded in docs/themes/analog.md):
 // rack-ear WINDOW frames (no window-frame anchor in v1), transport "tape"
-// (no transport anchor), strip-slider tick scales (the strip's level
-// sliders carry no anchor rects — cap + rail land via the skin), PNG
+// (no transport anchor), PNG
 // textures (assets load from a DISK theme folder only; bundled ships
 // vector, per design § 11.1), skinned-control hover FILL (the chrome
 // covers it; tooltip + cursor + value feedback stay — v331 skin schema).
@@ -179,13 +192,52 @@
   // decoration follows live recorded rects; controls never scale.
   // No `surfaces` block: every control stays exactly where it is.
 
-  // --- T4 skins (paint-only; the base widgets keep everything) ---------
+  // --- T4 skins: REPLACING recipes (v398, ANALOG-S4) --------------------
+  // Each skin below is the WHOLE paint of its control (`replace: true` — the
+  // base rail / handle / fill / frame are suppressed by the v392 scope, never
+  // covered): hit-test, ranges, hover text, labels and echoes stay the base
+  // widget's. Seam names (v390): $norm $unity $hover $active $mute $solo $rec
+  // + the widget rect $rect.x/.y/.w/.h. The expression language has no
+  // comparison, so a recipe that serves BOTH orientations (mix-page columns =
+  // vertical, dock strips / pan / master = horizontal) blends them with
+  // V = clamp($rect.h - $rect.w, 0, 1): every real control differs by >= 1 px
+  // between its axes, so V is exactly 0 or 1. Travel maths mirrors egui 0.36's
+  // Slider::position_range (handle radius T/2.5, rect aspect 0.75 -> the
+  // handle CENTRE rides  n * L + (0.3 - 0.6 n) * T  from the low end, T =
+  // min(w,h), L = max(w,h)); that is why a scale mark at $unity lands exactly
+  // under the cap at unity (pin v398_analog_scale_marks_at_unity).
   "skins": {
-    // The fader family: a near-black groove with a warm rail, the cap
-    // riding the base slider's OWN normalized value in the accent.
+    // The channel fader / pan / master slider: scale (-inf + 6 end marks and
+    // a bright UNITY notch — on pan the same notch is the CENTRE mark), a
+    // recessed slot whose rim brightens on hover / press, and a knurled cap
+    // (two grip lines + an index line) riding the base slider's OWN value;
+    // the cap itself lightens on hover and again while dragged.
     "fader": {
-      "chrome": { "fill": "#16120e", "stroke": "#4c4133", "stroke_width": 1.0, "radius": 2.0 },
-      "indicator": "cap"
+      "replace": true,
+      "paint": [
+        // scale: -inf / +6 end marks, then the UNITY (pan: centre) notch — all on the
+        // base slider's own travel line (A(n) above), drawn first so the slot + cap sit over them
+        { "kind": "rect", "x": "=$rect.x + clamp($rect.h - $rect.w, 0.0, 1.0) * 0.5 * ($rect.w - (min($rect.w, $rect.h) - 2.0)) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * ((0.0 * max($rect.w, $rect.h) + (0.3 - 0.6 * 0.0) * min($rect.w, $rect.h)) - 0.5 * 1.0)", "y": "=$rect.y + clamp($rect.h - $rect.w, 0.0, 1.0) * ($rect.h - (0.0 * max($rect.w, $rect.h) + (0.3 - 0.6 * 0.0) * min($rect.w, $rect.h)) - 0.5 * 1.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 0.5 * ($rect.h - (min($rect.w, $rect.h) - 2.0))",
+                  "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * (min($rect.w, $rect.h) - 2.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 1.0", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 1.0 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (min($rect.w, $rect.h) - 2.0)", "fill": "#8a7d68" },
+        { "kind": "rect", "x": "=$rect.x + clamp($rect.h - $rect.w, 0.0, 1.0) * 0.5 * ($rect.w - (min($rect.w, $rect.h) - 2.0)) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * ((1.0 * max($rect.w, $rect.h) + (0.3 - 0.6 * 1.0) * min($rect.w, $rect.h)) - 0.5 * 1.0)", "y": "=$rect.y + clamp($rect.h - $rect.w, 0.0, 1.0) * ($rect.h - (1.0 * max($rect.w, $rect.h) + (0.3 - 0.6 * 1.0) * min($rect.w, $rect.h)) - 0.5 * 1.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 0.5 * ($rect.h - (min($rect.w, $rect.h) - 2.0))",
+                  "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * (min($rect.w, $rect.h) - 2.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 1.0", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 1.0 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (min($rect.w, $rect.h) - 2.0)", "fill": "#8a7d68" },
+        { "kind": "rect", "x": "=$rect.x + clamp($rect.h - $rect.w, 0.0, 1.0) * 0.5 * ($rect.w - min($rect.w, $rect.h)) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (($unity * max($rect.w, $rect.h) + (0.3 - 0.6 * $unity) * min($rect.w, $rect.h)) - 0.5 * 1.5)", "y": "=$rect.y + clamp($rect.h - $rect.w, 0.0, 1.0) * ($rect.h - ($unity * max($rect.w, $rect.h) + (0.3 - 0.6 * $unity) * min($rect.w, $rect.h)) - 0.5 * 1.5) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 0.5 * ($rect.h - min($rect.w, $rect.h))",
+                  "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * min($rect.w, $rect.h) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 1.5", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 1.5 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * min($rect.w, $rect.h)", "fill": "#ece4d4" },
+        // the recessed slot; its rim brightens on hover / press
+        { "kind": "rect", "x": "=$rect.x + clamp($rect.h - $rect.w, 0.0, 1.0) * 0.5 * ($rect.w - 4.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * ((0.5 * max($rect.w, $rect.h) + (0.3 - 0.6 * 0.5) * min($rect.w, $rect.h)) - 0.5 * (max($rect.w, $rect.h) - 0.6 * min($rect.w, $rect.h) + 4.0))", "y": "=$rect.y + clamp($rect.h - $rect.w, 0.0, 1.0) * ($rect.h - (0.5 * max($rect.w, $rect.h) + (0.3 - 0.6 * 0.5) * min($rect.w, $rect.h)) - 0.5 * (max($rect.w, $rect.h) - 0.6 * min($rect.w, $rect.h) + 4.0)) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 0.5 * ($rect.h - 4.0)",
+                  "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 4.0 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (max($rect.w, $rect.h) - 0.6 * min($rect.w, $rect.h) + 4.0)", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * (max($rect.w, $rect.h) - 0.6 * min($rect.w, $rect.h) + 4.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 4.0", "radius": 2.0, "fill": "#16120e",
+                  "stroke": "=sel($active, #d9a45f, sel($hover, #8a7d68, #4c4133))", "stroke_width": 1.0 },
+        // the knurled cap riding $norm: body (hover / press variants), two grip lines, index line
+        { "kind": "rect", "x": "=$rect.x + clamp($rect.h - $rect.w, 0.0, 1.0) * 0.5 * ($rect.w - (0.62 * min($rect.w, $rect.h))) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (($norm * max($rect.w, $rect.h) + (0.3 - 0.6 * $norm) * min($rect.w, $rect.h)) - 0.5 * 10.0)", "y": "=$rect.y + clamp($rect.h - $rect.w, 0.0, 1.0) * ($rect.h - ($norm * max($rect.w, $rect.h) + (0.3 - 0.6 * $norm) * min($rect.w, $rect.h)) - 0.5 * 10.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 0.5 * ($rect.h - (0.62 * min($rect.w, $rect.h)))",
+                  "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * (0.62 * min($rect.w, $rect.h)) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 10.0", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 10.0 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (0.62 * min($rect.w, $rect.h))", "radius": 2.0, "fill": "=sel($active, #f6d9a6, sel($hover, #e8bb7f, #d9a45f))",
+                  "stroke": "#16120e", "stroke_width": 1.0 },
+        { "kind": "rect", "x": "=$rect.x + clamp($rect.h - $rect.w, 0.0, 1.0) * 0.5 * ($rect.w - (0.62 * min($rect.w, $rect.h) - 4.0)) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * ((($norm * max($rect.w, $rect.h) + (0.3 - 0.6 * $norm) * min($rect.w, $rect.h)) + -3.0) - 0.5 * 1.0)", "y": "=$rect.y + clamp($rect.h - $rect.w, 0.0, 1.0) * ($rect.h - (($norm * max($rect.w, $rect.h) + (0.3 - 0.6 * $norm) * min($rect.w, $rect.h)) + -3.0) - 0.5 * 1.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 0.5 * ($rect.h - (0.62 * min($rect.w, $rect.h) - 4.0))",
+                  "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * (0.62 * min($rect.w, $rect.h) - 4.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 1.0", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 1.0 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (0.62 * min($rect.w, $rect.h) - 4.0)", "fill": "#7a5a2e" },
+        { "kind": "rect", "x": "=$rect.x + clamp($rect.h - $rect.w, 0.0, 1.0) * 0.5 * ($rect.w - (0.62 * min($rect.w, $rect.h) - 4.0)) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * ((($norm * max($rect.w, $rect.h) + (0.3 - 0.6 * $norm) * min($rect.w, $rect.h)) + 3.0) - 0.5 * 1.0)", "y": "=$rect.y + clamp($rect.h - $rect.w, 0.0, 1.0) * ($rect.h - (($norm * max($rect.w, $rect.h) + (0.3 - 0.6 * $norm) * min($rect.w, $rect.h)) + 3.0) - 0.5 * 1.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 0.5 * ($rect.h - (0.62 * min($rect.w, $rect.h) - 4.0))",
+                  "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * (0.62 * min($rect.w, $rect.h) - 4.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 1.0", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 1.0 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (0.62 * min($rect.w, $rect.h) - 4.0)", "fill": "#7a5a2e" },
+        { "kind": "rect", "x": "=$rect.x + clamp($rect.h - $rect.w, 0.0, 1.0) * 0.5 * ($rect.w - (0.62 * min($rect.w, $rect.h) - 2.0)) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (($norm * max($rect.w, $rect.h) + (0.3 - 0.6 * $norm) * min($rect.w, $rect.h)) - 0.5 * 1.5)", "y": "=$rect.y + clamp($rect.h - $rect.w, 0.0, 1.0) * ($rect.h - ($norm * max($rect.w, $rect.h) + (0.3 - 0.6 * $norm) * min($rect.w, $rect.h)) - 0.5 * 1.5) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 0.5 * ($rect.h - (0.62 * min($rect.w, $rect.h) - 2.0))",
+                  "w": "=clamp($rect.h - $rect.w, 0.0, 1.0) * (0.62 * min($rect.w, $rect.h) - 2.0) + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * 1.5", "h": "=clamp($rect.h - $rect.w, 0.0, 1.0) * 1.5 + (1.0 - clamp($rect.h - $rect.w, 0.0, 1.0)) * (0.62 * min($rect.w, $rect.h) - 2.0)", "fill": "#16120e" }
+      ]
     },
     // The knob family (v396, ANALOG-S5): drawn through the ONE shared knob
     // seam in `fxgui::param_row` (+ the script `tr_slider`), at a SQUARE
@@ -209,27 +261,53 @@
       "indicator": "pointer",
       "replace": true
     },
-    // Hardware switch plates. The seam answers ONLY the control's own
-    // state (the call sites zero what the control does not own), so the
-    // chain reads per-button: mute plate / solo plate / resting plate.
+    // Mute / solo switch plates with a LEVER: a slot in the left gutter and a
+    // bat that sits UP at rest and DOWN while engaged (mute / solo — the seam
+    // answers ONLY the button's own state), plus a legend underline that lights
+    // with it (zero-width = not painted). State reads by SHAPE (bat position, underline) as well as tone
+    // (the plate steps). The base label ("on"<->"mute", \"solo\") re-paints
+    // over the plate (skin_label). The rim brightens on hover / press.
     "toggle": {
+      "replace": true,
       "chrome": {
         "fill": "=sel($mute, #3d4148, sel($solo, #6e5a2a, #262119))",
-        "stroke": "#4c4133",
+        "stroke": "=sel($active, #d9a45f, sel($hover, #8a7d68, #4c4133))",
         "stroke_width": 1.0,
         "radius": 3.0
-      }
+      },
+      "paint": [
+        // the lever: a slot in the left gutter and a bat that sits UP at rest and DOWN when
+        // engaged (mute / solo) — state by SHAPE; the legend underline EXISTS only then
+        { "kind": "rect", "x": "=$rect.x + 2.0", "y": "=$rect.y + 3.0", "w": 2.0, "h": "=$rect.h - 6.0",
+          "radius": 1.0, "fill": "#0e0b08" },
+        { "kind": "rect", "x": "=$rect.x + 1.0", "y": "=sel(or($mute, $solo), $rect.y + $rect.h - 9.0, $rect.y + 3.0)",
+          "w": 4.0, "h": 6.0, "radius": 1.5, "fill": "=sel(or($mute, $solo), #ece4d4, #8a7d68)" },
+        { "kind": "rect", "x": "=$rect.x + 9.0", "y": "=$rect.y + $rect.h - 3.5", "w": "=sel(or($mute, $solo), $rect.w - 18.0, 0.0)", "h": 1.5,
+          "radius": 0.5, "fill": "#ece4d4" }
+      ]
     },
-    // The REC/STOP lamp: a dark bezel that glows warm red while armed —
-    // real state drives the lamp (§ 11.4); the STOP label swap re-paints
-    // over it (the a11y cue).
+    // The REC / STOP lamp: dark lens (glowing warm red while armed), a bezel
+    // ring that brightens on hover, a lens specular, and a GLOW RING that
+    // exists only while armed / recording — lamp state by shape, not tone
+    // alone (the STOP label swap re-paints over it).
     "led": {
+      "replace": true,
       "chrome": {
         "fill": "=sel($rec, #6e2f2a, #262119)",
         "stroke": "#4c4133",
         "stroke_width": 1.0,
         "radius": 9.0
-      }
+      },
+      "paint": [
+        // the bezel ring (brightens on hover), the lens specular, and a glow ring that exists
+        // ONLY while armed — lamp state by shape, not tone alone
+        { "kind": "rect", "x": "=$rect.x", "y": "=$rect.y", "w": "=$rect.w", "h": "=$rect.h", "radius": 9.0,
+          "fill": "=rgba(0, 0, 0, 0.0)", "stroke": "=sel($hover, #d9a45f, #8a7d68)", "stroke_width": 2.0 },
+        { "kind": "rect", "x": "=$rect.x + 10.0", "y": "=$rect.y + 3.0", "w": "=$rect.w - 20.0", "h": 2.0,
+          "radius": 1.0, "fill": "=sel($rec, rgba(255, 214, 200, 0.55), rgba(236, 228, 212, 0.14))" },
+        { "kind": "rect", "x": "=$rect.x + 2.5", "y": "=$rect.y + 2.5", "w": "=sel($rec, $rect.w - 5.0, 0.0)", "h": "=$rect.h - 5.0",
+          "radius": 7.0, "fill": "=rgba(0, 0, 0, 0.0)", "stroke": "#f07f66", "stroke_width": 1.5 }
+      ]
     },
     // v397 (ANALOG-S7): the MASTER OUT analyzer + meter HOUSINGS. These two
     // kinds take ONLY paint[] + the engine toggles (no chrome — it would
@@ -462,29 +540,6 @@
           { "kind": "rect", "x": "=$track.rect.column.x + $track.rect.column.w - 2.0",
             "y": "=$track.rect.column.y + 4.0",
             "w": 1.0, "h": "=$track.rect.column.h - 8.0", "fill": "#5d4530", "radius": 0.0 }
-        ] },
-      // Tick scales on the mix-page vol/gain faders (MUST 2): two warm
-      // ticks per fader at the 25%/75% travel marks (1-px RECTS, not
-      // lines — the frame-budget pin's tessellation lesson; the budget
-      // pin also prices every $track reference, so the scale carries two
-      // ticks per fader — the ledger's v1 gap list records the strip
-      // rows' missing anchors). The rail itself is the skin's chrome
-      // stroke; the clip (the fader rect) keeps the ticks inside.
-      { "id": "ticks", "layer": "surface", "for": "tracks",
-        "anchors": [ { "surface": "mixer.fader", "track": "=$track", "point": "center" } ],
-        "primitives": [
-          { "kind": "rect", "x": "=$track.rect.fader.x + 2.0",
-            "y": "=$track.rect.fader.y + 0.25 * $track.rect.fader.h",
-            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
-          { "kind": "rect", "x": "=$track.rect.fader.x + 2.0",
-            "y": "=$track.rect.fader.y + 0.75 * $track.rect.fader.h",
-            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
-          { "kind": "rect", "x": "=$track.rect.gain.x + 2.0",
-            "y": "=$track.rect.gain.y + 0.25 * $track.rect.gain.h",
-            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 },
-          { "kind": "rect", "x": "=$track.rect.gain.x + 2.0",
-            "y": "=$track.rect.gain.y + 0.75 * $track.rect.gain.h",
-            "w": 3.0, "h": 1.0, "fill": "#8a7d68", "radius": 0.0 }
         ] },
       // The VU needle (STRETCH / design § 11.7 row 7): a needle + hub +
       // scale dome on the MASTER meter face, anchored at its bottom
