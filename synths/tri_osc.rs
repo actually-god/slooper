@@ -80,9 +80,13 @@ impl Voice {
     };
 }
 
-/// Harmonic-limited waveforms (6 partials max) — naive waves alias badly
-/// at synth pitches; truncating the series is cheap and mostly enough.
-/// `mode` is already quantized to 0..=3.
+/// Harmonic-limited waveforms — triangle 5 partials (k <= 9 odd), saw 8,
+/// square 5; naive waves alias badly at synth pitches. Truncation is a
+/// bandlimit TRADE-OFF, not a guarantee: a partial above Nyquist folds at
+/// its own amplitude (measured, note 108 @ 44.1k: the folded triangle
+/// 7th/9th harmonics sit <= -43 dB below the fundamental — quiet there,
+/// but the fold level follows the partial's 1/k amplitude, never a
+/// silence guarantee). `mode` is already quantized to 0..=3.
 fn osc(p: f64, mode: i32) -> f64 {
     match mode {
         0 => p.sin(),

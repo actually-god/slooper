@@ -47,8 +47,11 @@ const PARTIALS: usize = 32;
 const TAU: f64 = core::f64::consts::TAU;
 
 // Table sine: 4096-entry linear-interpolated unit circle, phase in turns
-// [0,1). ~10x cheaper than f64 sin per partial and band-clean enough for
-// additive partials (each bin is a single sine).
+// [0,1). ~10x cheaper than f64 sin per partial. The TABLE is band-clean
+// (measured: interpolation images <= -54 dB below their partial, 4096
+// points); the SUM is not band-limited — a partial above Nyquist folds at
+// its own amplitude (measured: partial 6 of note 108 at 25116 Hz folds to
+// 18984 Hz at -15.6 dB = its full 1/6 level).
 const TLOG: usize = 12;
 const TLEN: usize = 1 << TLOG;
 const TMASK: usize = TLEN - 1;

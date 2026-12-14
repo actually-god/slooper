@@ -311,9 +311,13 @@ extern "C" fn process_st(
     let x_r = s.lp2r.run(s.lp1r.run(dry_r as f64)) as f32;
     let x_m = (x_l + x_r) * 0.5;
 
-    // --- detector feed: decimate x8 by boxcar mean (null at the Nyquist
-    // of the decimated rate — cheap anti-alias that kills the worst
-    // folding band), hop = YIN_W/2 decimated samples ---
+    // --- detector feed: decimate x8 by boxcar mean, hop = YIN_W/2
+    // decimated samples. NOT a brickwall anti-alias — measured kernel
+    // response: nulls at multiples of sr/8 (the decimated rate, 5512.5 Hz
+    // at 44.1k), the decimated Nyquist (sr/16) itself passes at -3.9 dB,
+    // first sidelobe -12.8 dB. Partial folding suppression on the YIN
+    // feed only: det[] is read solely by the YIN window (:186), never
+    // the audio path ---
     s.rms = s.rms * 0.999 + (dry_m as f64) * (dry_m as f64) * 0.001;
     s.acc += x_m as f64;
     s.dci += 1;
