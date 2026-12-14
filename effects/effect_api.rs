@@ -471,7 +471,8 @@ pub struct GuiFrameV1 {
 /// Immediate-mode canvas + param access. Every function takes the `ctx`
 /// from [`GuiApiV1::ctx`] as its first argument — pass it through
 /// untouched. Coordinates are canvas points (origin top-left, y down).
-/// Colors are RGBA floats 0..1.
+/// Colors are RGBA floats 0..1. The canvas background is a fixed dark fill
+/// in both the light and dark app themes, so author colors for a dark ground.
 #[repr(C)]
 pub struct GuiApiV1 {
     /// Must be [`SLOOPER_EFFECT_GUI_ABI`] (checked for you).
