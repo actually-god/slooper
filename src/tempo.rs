@@ -355,6 +355,22 @@ pub struct GridLine {
     pub bar_span: f64,
 }
 
+/// v431: one piece of a PRESERVE RHYTHM audio warp — `in_len` source
+/// samples play over `out_len` timeline samples (see
+/// [`CompiledMap::warp_segments`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WarpSeg {
+    pub in_len: u64,
+    pub out_len: u64,
+}
+
+impl WarpSeg {
+    /// Ratio ~1 (within a rounded sample): nothing to stretch.
+    pub fn is_identity(&self) -> bool {
+        self.in_len.abs_diff(self.out_len) <= 1
+    }
+}
+
 /// A [`TempoMap`] compiled for one sample rate: immutable, binary-searched
 /// (<= 64 entries), allocation-free on every lookup (RT-safe to read).
 #[derive(Clone, Debug, PartialEq)]
@@ -638,6 +654,63 @@ impl CompiledMap {
     pub fn sync_at(&self, s: u64) -> (f64, f64, f64) {
         let c = &self.secs[self.section_at_sample(s)];
         (c.bpm as f64, c.bar_q, self.samples_to_q(s as f64))
+    }
+
+    /// v431 (tm-toggle-audio, design § 6.2/§ 7): bpm of the section that
+    /// contains timeline sample `s`.
+    pub fn bpm_at(&self, s: u64) -> u32 {
+        self.secs[self.section_at_sample(s)].bpm
+    }
+
+    /// v431: how PRESERVE RHYTHM warps an audio clip. `src_len` source
+    /// samples recorded at `native_bpm` start at timeline sample `start`;
+    /// their BEAT length is the invariant, so each tempo section the clip
+    /// passes through maps `in_len` source samples onto `out_len` timeline
+    /// samples (`out/in = native_bpm / section bpm`). Cumulative lengths
+    /// are rounded, so the segments sum EXACTLY to `src_len` and to the
+    /// rounded total wall-clock length. A clip that stays in sections of
+    /// its native tempo comes out as ratio-1 segments (callers skip the
+    /// bake). Pure, allocation only for the returned vec.
+    pub fn warp_segments(&self, start: u64, src_len: u64, native_bpm: u32) -> Vec<WarpSeg> {
+        let mut out = Vec::new();
+        if src_len == 0 {
+            return out;
+        }
+        let spq_n = 60.0 * self.sr as f64 / native_bpm.max(1) as f64;
+        let q0 = self.samples_to_q(start as f64);
+        let s0 = self.q_to_samples(q0);
+        let q_end = q0 + src_len as f64 / spq_n;
+        let mut k = self
+            .secs
+            .partition_point(|c| c.start_q <= q0)
+            .saturating_sub(1);
+        let (mut cum_in, mut cum_out) = (0u64, 0u64);
+        loop {
+            let seg_end_q = match self.secs.get(k + 1) {
+                Some(n) if n.start_q < q_end => n.start_q,
+                _ => q_end,
+            };
+            let last = seg_end_q >= q_end;
+            let end_in = if last {
+                src_len
+            } else {
+                (((seg_end_q - q0) * spq_n).round() as u64).min(src_len)
+            };
+            let end_out = (self.q_to_samples(seg_end_q) - s0).round().max(0.0) as u64;
+            if end_in > cum_in || end_out > cum_out {
+                out.push(WarpSeg {
+                    in_len: end_in.saturating_sub(cum_in),
+                    out_len: end_out.saturating_sub(cum_out),
+                });
+                cum_in = end_in.max(cum_in);
+                cum_out = end_out.max(cum_out);
+            }
+            if last {
+                break;
+            }
+            k += 1;
+        }
+        out
     }
 
     /// `(num, den, sub)` of section `k` (what a click/accent grid needs).
