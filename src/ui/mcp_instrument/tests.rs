@@ -72,7 +72,7 @@ fn v315_instrument_registered() {
 #[test]
 fn v315_registry_count() {
     let n = crate::mcp::tools::table().len();
-    assert_eq!(n, 72, "registry = 50 slot + 14 main-only + backend.stats + instrument.*");
+    assert_eq!(n, 73, "registry = 50 slot + 14 main-only + backend.stats + instrument.* + settings.reload_themes (v472)");
 }
 
 // ── R2/R3: the card's literal AC — fresh project, bind, describe ─────────

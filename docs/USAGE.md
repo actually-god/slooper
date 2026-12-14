@@ -726,7 +726,7 @@ the note body, no separate lane to discover:
   snaps its time to the grid, **Ctrl** snaps its pitch to 100-cent
   steps. **Alt + Z** + drag warps the whole curve's magnitude at once.
   Grab a dot and a **curve type** selector (straight / settle / rush)
-  pops up at the window's bottom, and the **wheel over the dot** —
+  pops up in the roll's toolbar row, and the **wheel over the dot** —
   hovering it or HOLDING it — bends its **curvature amount** ±0.1 per
   notch (same law as the automation manager's nodes).
 - **Clear**: **Shift + right-click** clears just the curve and keeps
