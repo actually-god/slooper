@@ -9,7 +9,7 @@
 // v207 (MIX-SC-3): `ext sc` (0..1) blends this slot's sidechain key row
 // into the follower: det = (1-amt)*|input| + amt*|key| — a KEYED wah:
 // the cutoff rides another track's groove (sources picked on the slot,
-// chain window: listen, docs/SIDECHAIN.md § per-consumer). amt = 0 is
+// mixer SC popup, docs/SIDECHAIN.md § per-consumer). amt = 0 is
 // bit-exact pre-v207. Pure v2 SC shape (process_sc without process_st)
 // so the loader flags this script sidechain-capable and the picker shows.
 include!("effect_api.rs");
@@ -229,7 +229,7 @@ static META: [ParamMetaV1; NPARAMS] = [
 ];
 
 static DESC_TXT: &core::ffi::CStr =
-    c"State-variable resonant filter: LP/BP/HP/notch, 12 or 24 dB/oct, drive, and an envelope follower for auto-wah. ext sc keys the follower from this slot's sidechain sources (keyed wah; chain window: listen).";
+    c"State-variable resonant filter: LP/BP/HP/notch, 12 or 24 dB/oct, drive, and an envelope follower for auto-wah. ext sc keys the follower from this slot's sidechain sources (keyed wah; mixer SC popup).";
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
     abi: SLOOPER_EFFECT_ABI,

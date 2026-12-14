@@ -9,7 +9,7 @@
 // into the shared detector: (1-amt)*|input| + amt*|key|. Mode 1 with a
 // key is the classic ducker; mode 2 with a key is a sidechain GATE
 // (opens while the chosen sources are hot). Sources are picked per slot
-// (chain window: listen, docs/SIDECHAIN.md § per-consumer); amt = 0
+// (mixer SC popup, docs/SIDECHAIN.md § per-consumer); amt = 0
 // keeps the detector path bit-exact pre-v207. Pure v2 SC shape: this
 // mono script exports process_sc WITHOUT process_st so the loader flags
 // it sidechain-capable (that flag is what surfaces the slot picker).
@@ -225,7 +225,7 @@ static META: [ParamMetaV1; NPARAMS] = [
 ];
 
 static DESC_TXT: &core::ffi::CStr =
-    c"Single-band dynamics three ways: compressor, transparent brickwall limiter (soft 0.98 ceiling) and noise gate. ext sc keys the detector from this slot's sidechain sources (ducker / SC gate; chain window: listen).";
+    c"Single-band dynamics three ways: compressor, transparent brickwall limiter (soft 0.98 ceiling) and noise gate. ext sc keys the detector from this slot's sidechain sources (ducker / SC gate; mixer SC popup).";
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
     abi: SLOOPER_EFFECT_ABI,

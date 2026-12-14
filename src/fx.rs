@@ -7991,6 +7991,39 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// v448 (t_1340f2ac comment sweep): bundled scripts must not describe a
+    /// removed chain-row SC surface ("chain window: listen", "Sidechain in"
+    /// row, CHAIN-window SC). Per-effect picks live in the mixer SC popup
+    /// (docs/SIDECHAIN.md ruling, v441). Source-scan over the shipped scripts.
+    #[test]
+    fn v448_bundled_scripts_name_mixer_sc_popup_not_chain_window() {
+        let scripts = [
+            include_str!("../effects/compressor.rs"),
+            include_str!("../effects/effect_api.rs"),
+            include_str!("../effects/limiter.rs"),
+            include_str!("../effects/multiband.rs"),
+            include_str!("../effects/vfilter.rs"),
+            include_str!("../effects/sidechain_comp.rs"),
+        ];
+        let stale = [
+            concat!("chain ", "window"),
+            concat!("\"Sidechain ", "in\" row"),
+            concat!("mixer ", "CHAIN"),
+        ];
+        for src in scripts {
+            for needle in stale {
+                assert!(
+                    !src.contains(needle),
+                    "stale SC wording {needle:?} in a bundled script"
+                );
+            }
+        }
+        // Positive polarity: the replacement wording is present (the concat!
+        // split keeps this needle from matching its own literal).
+        assert!(include_str!("../effects/compressor.rs")
+            .contains(concat!("mixer SC ", "popup")));
+    }
+
     #[test]
     fn v349_sidechain_duck_preset_matches_old_defaults() {
         let ps = builtin_presets("compressor");
