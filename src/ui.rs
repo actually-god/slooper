@@ -2287,6 +2287,16 @@ pub fn filtered_targets(targets: &[(String, String)], q: &str) -> Vec<(String, S
 /// egui temp data under a fixed id, so both pickers (the checkbox list
 /// and the inline row menu) stay in sync.
 pub fn target_search_box(ui: &mut egui::Ui, placeholder: &str) -> String {
+    let mut out = String::new();
+    ui.horizontal(|ui| out = target_search_inline(ui, placeholder));
+    out
+}
+
+/// v584 (card t_5c35b3de): the search box's row-LESS body - the same
+/// widgets `target_search_box` wraps in its own `ui.horizontal`, so a
+/// caller can share ONE header row (the automation manager's search +
+/// Select value + draw mode row) instead of stacking a row per control.
+pub fn target_search_inline(ui: &mut egui::Ui, placeholder: &str) -> String {
     // The placeholder doubles as the identity: two search boxes can be
     // open at once (manager + bindings rack) and must not share text.
     let id = egui::Id::new(("slooper_target_search", placeholder));
@@ -2295,17 +2305,15 @@ pub fn target_search_box(ui: &mut egui::Ui, placeholder: &str) -> String {
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_default();
     let mut q2 = q.clone();
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("search").weak().small());
-        ui.add(
-            egui::TextEdit::singleline(&mut q2)
-                .desired_width(170.0)
-                .hint_text(placeholder),
-        );
-        if !q2.is_empty() && ui.small_button("×").clicked() {
-            q2.clear();
-        }
-    });
+    ui.label(egui::RichText::new("search").weak().small());
+    ui.add(
+        egui::TextEdit::singleline(&mut q2)
+            .desired_width(170.0)
+            .hint_text(placeholder),
+    );
+    if !q2.is_empty() && ui.small_button("×").clicked() {
+        q2.clear();
+    }
     if q2 != q {
         ui.ctx().data_mut(|d| d.insert_temp(id, q2.clone()));
     }
@@ -15564,7 +15572,52 @@ impl App {
         }
         // v23: target list can be thousands deep (plugin params)
         // — search box drives the combo's contents.
-        let q = target_search_box(ui, "filter automation target");
+        // v584 (card t_5c35b3de): header rows 4 -> 3 (the lone Select-value +
+        // draw-mode row merged into the search row; wrapped so a narrow
+        // dock folds instead of clipping). Law 3: the draw-mode selector
+        // stays in the TOP config rows.
+        let mut q = String::new();
+        ui.horizontal_wrapped(|ui| {
+            q = target_search_inline(ui, "filter automation target");
+            if ui
+                .button("Select value\u{2026}")
+                .on_hover_text(
+                    "choose which value this curve drives: the mixer strips, the \
+                             master, and a static 1:1 panel per plugin showing every \
+                             parameter at its current value \u{b7} click one to bind",
+                )
+                .clicked()
+            {
+                self.auto_pick_open = true;
+            }
+            // v408 (card t_63650ba8): the freehand DRAW-MODE selector —
+            // the roll's v273 pair (law 3: the manager's TOP config rows,
+            // flow layout above the canvas, so it cannot overlap it at any
+            // window size). Same widget family + wording as the roll's;
+            // persisted in Config `auto_draw_mode` (its own switch).
+            ui.label(RichText::new("draw mode:").weak().small())
+                .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
+            for (m, name, tip) in [
+                (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 1% of the range, each node carrying its best curvature"),
+                (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to end with the best-fit curvature"),
+            ] {
+                let active = self.auto_draw_mode == m;
+                if ui
+                    .selectable_label(active, name)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && !active
+                {
+                    self.auto_draw_mode = m;
+                    self.save_config();
+                    self.status = if m == 1 {
+                        "automation draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
+                    } else {
+                        "automation draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
+                    };
+                }
+            }
+        });
         let shown = filtered_targets(targets, &q);
         ui.horizontal(|ui| {
                     ui.label("target");
@@ -15780,47 +15833,6 @@ impl App {
                             .italics(),
                     );
                 });
-
-        ui.horizontal(|ui| {
-            if ui
-                .button("Select value\u{2026}")
-                .on_hover_text(
-                    "choose which value this curve drives: the mixer strips, the \
-                             master, and a static 1:1 panel per plugin showing every \
-                             parameter at its current value \u{b7} click one to bind",
-                )
-                .clicked()
-            {
-                self.auto_pick_open = true;
-            }
-            // v408 (card t_63650ba8): the freehand DRAW-MODE selector —
-            // the roll's v273 pair (law 3: the manager's TOP config rows,
-            // flow layout above the canvas, so it cannot overlap it at any
-            // window size). Same widget family + wording as the roll's;
-            // persisted in Config `auto_draw_mode` (its own switch).
-            ui.label(RichText::new("draw mode:").weak().small())
-                .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
-            for (m, name, tip) in [
-                (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 1% of the range, each node carrying its best curvature"),
-                (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to end with the best-fit curvature"),
-            ] {
-                let active = self.auto_draw_mode == m;
-                if ui
-                    .selectable_label(active, name)
-                    .on_hover_text(tip)
-                    .clicked()
-                    && !active
-                {
-                    self.auto_draw_mode = m;
-                    self.save_config();
-                    self.status = if m == 1 {
-                        "automation draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
-                    } else {
-                        "automation draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
-                    };
-                }
-            }
-        });
 
         // ---- the curve canvas ------------------------------------
         let (rect, resp) =
@@ -98864,6 +98876,113 @@ mod tests {
             "strip-title bind overlay gone"
         );
         assert!(pick.contains("TARGET_TRACK_VOL"), "vol cell twin stays");
+    }
+
+    /// v584 (card t_5c35b3de, UI sweep automation-header): one painted frame
+    /// of the open automation manager at `screen` -> (text, galley rect)
+    /// for every galley, plus the registered curve-canvas rect.
+    fn v584_auto_texts(
+        app: &mut App,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+    ) -> (Vec<(String, egui::Rect)>, egui::Rect) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let v: Vec<(String, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    Some((t.galley.text().trim().to_string(), r))
+                }
+                _ => None,
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (v, app.auto_canvas_rect.expect("auto canvas rect registered"))
+    }
+
+    /// v584: the manager's header ROWS (everything above the curve canvas
+    /// inside the window body) are three, not four: row 1 = search +
+    /// Select value + draw mode, row 2 = target + snap + length, row 3 =
+    /// name + gesture hint. Row count = distinct galley centre-y bands;
+    /// height = search galley top -> canvas top. Every control stays
+    /// painted at the default size; at the fold/min sizes no header galley
+    /// paints into the canvas.
+    #[test]
+    fn v584_automation_header_rows_consolidated() {
+        for (label, sz) in [
+            ("default", egui::vec2(1440.0, 853.0)),
+            ("fold853", egui::vec2(853.0, 600.0)),
+            ("min", egui::vec2(560.0, 380.0)),
+        ] {
+            let mut app = headless_app("v584hdr");
+            let ctx = egui::Context::default();
+            v26_manager_open(&mut app, &ctx);
+            v26_settle(&mut app, &ctx);
+            let (mut texts, mut cv) = v584_auto_texts(&mut app, &ctx, sz);
+            for _ in 0..3 {
+                (texts, cv) = v584_auto_texts(&mut app, &ctx, sz);
+            }
+            let find = |n: &str| texts.iter().filter(|(t, _)| t == n).map(|(_, r)| *r).last();
+            let search = find("search").unwrap_or_else(|| panic!("{label}: search paints"));
+            // header controls = the manager's own captions (the docked mixer
+            // and other windows paint their own galleys beside it).
+            let mut bands: Vec<f32> = Vec::new();
+            for cap in ["search", "target", "snap", "length", "name", "Select value\u{2026}", "draw mode:"] {
+                if let Some(r) = texts
+                    .iter()
+                    .filter(|(t, r)| t == cap && r.min.x >= search.min.x - 6.0 && r.max.x <= cv.max.x + 4.0 && r.max.y <= cv.min.y + 0.5)
+                    .map(|(_, r)| *r)
+                    .last()
+                {
+                    if !bands.iter().any(|b| (b - r.center().y).abs() < 8.0) {
+                        bands.push(r.center().y);
+                    }
+                }
+            }
+            let h = cv.min.y - search.min.y;
+            eprintln!("v584 {label}: header rows {} height {h:.1} bands {bands:?}", bands.len());
+            if label == "default" {
+                assert_eq!(bands.len(), 3, "default: exactly 3 stacked header rows, got {bands:?}");
+                let sel = find("Select value\u{2026}").expect("default: Select value paints");
+                assert!((sel.center().y - search.center().y).abs() < 4.0, "Select value rides the search row");
+                for n in ["target", "name", "draw mode:", "continuous", "simple", "snap", "length"] {
+                    assert!(find(n).is_some(), "default: {n:?} stays reachable");
+                }
+                assert!(
+                    (find("draw mode:").unwrap().center().y - search.center().y).abs() < 4.0,
+                    "draw mode rides row 1"
+                );
+                assert!(h <= 100.0, "default header height {h} regrew past 3 rows");
+            }
+            // overlap: every header-band galley (centre within the three
+            // rows) ends above the canvas; other panels' galleys are not ours.
+            let last_band = bands.iter().cloned().fold(f32::MIN, f32::max);
+            for (t, r) in &texts {
+                if r.center().y >= search.min.y - 6.0
+                    && r.center().y <= last_band + 4.0
+                    && r.min.x >= search.min.x - 6.0
+                    && r.max.x <= cv.max.x + 4.0
+                {
+                    assert!(r.max.y <= cv.min.y + 1.0, "{label}: header galley {t:?} {r:?} overlaps canvas {cv:?}");
+                }
+            }
+        }
+        // source needles (concat-split): the lone Select-value + draw-mode row is gone.
+        let prod = v178_prod();
+        let inner = v86_fn_region(prod, "fn auto_inner(");
+        assert_eq!(inner.matches(concat!("target_search_", "inline(")).count(), 1, "search rides the shared row");
+        assert!(!inner.contains(concat!("target_search_", "box(")), "no own search row");
     }
 
     /// AC4: at the frozen default size every bottom-bar affordance of the
