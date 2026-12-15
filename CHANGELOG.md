@@ -21,6 +21,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **Hosted plugins now follow the project's tempo.** VST2, VST3 and CLAP
   plugins used to run at a fixed 120 BPM in 4/4 whatever the project said, so
   tempo-synced delays, LFOs and arpeggiators drifted off the beat. Slooper now
