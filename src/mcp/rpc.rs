@@ -15,11 +15,11 @@ use crate::ui::App;
 use super::tools::{ToolDef, ToolError};
 
 /// Spec revisions accepted on one dispatcher (handshake era + 2026 stateless).
-pub const PROTOCOLS: [&str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
+const PROTOCOLS: [&str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
 /// Handshake-era "latest we speak" (2026-07-28 needs no initialize).
 pub const LATEST: &str = "2025-11-25";
 
-pub fn ok_resp(id: &Value, result: Value) -> Value {
+fn ok_resp(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
