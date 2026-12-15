@@ -42106,13 +42106,12 @@ fn grid_snap_tier_denom(app: &App) -> Option<u32> {
 fn roll_grid_step_sec(step_sec: f64, sec_per_beat: f64, px_per_sec: f64) -> f64 {
     // the paint_grid / tempo-map 4 px law (a local, not a new geometry home)
     let min_px = 4.0;
-    if !(step_sec > 0.0) || !(px_per_sec > 0.0) || step_sec * px_per_sec >= min_px {
+    // positive form on purpose: NaN / non-positive inputs fall back to the raw step
+    let sane = step_sec > 0.0 && sec_per_beat > 0.0 && px_per_sec > 0.0;
+    if !sane || step_sec * px_per_sec >= min_px {
         return step_sec;
     }
     let mut u = sec_per_beat;
-    if !(u > 0.0) {
-        return step_sec;
-    }
     while u * px_per_sec < min_px && u < 1.0e9 {
         u *= 2.0;
     }
