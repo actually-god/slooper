@@ -220,7 +220,7 @@ fn opt_idx(args: &Value, key: &str) -> Result<Option<usize>, ToolError> {
     }
 }
 
-pub(super) fn opt_pos(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+fn opt_pos(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_u64() {
