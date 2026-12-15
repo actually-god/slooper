@@ -2263,6 +2263,12 @@ pub struct OverlayFrame<'a> {
     /// while it is docked / hidden, every visible floating window) occlude
     /// the Foreground canvas layer — `covering_window_rects`.
     pub mixer_win: Option<Id>,
+    /// v820: the egui `Id` of the MASTER OUT window / the PARAMETERS window
+    /// (None = none exists). The L1 window-side surfaces paint INTO their
+    /// owner window's own layer while it is a visible float, so egui orders
+    /// them with the window (see `l1_layer`).
+    pub master_win: Option<Id>,
+    pub params_win: Option<Id>,
 }
 
 /// One edge label queued for the declutter pass (v383).
@@ -2769,22 +2775,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
         // surfaces on Background, window surfaces on Middle — the § 11.2
         // amendment), L2 on Foreground (the dock-ghost precedent).
         let lid = match el.layer {
-            Layer::Surface => {
-                let window_side = matches!(
-                    el.anchors[0].surface,
-                    "mixer.strip"
-                    | "mixer.strip_jack"
-                    | "mixer.column_jack"
-                    | "master.meter"
-                    | "master.fader"
-                    | "param.row"
-                );
-                if window_side {
-                    LayerId::new(Order::Middle, Id::new("slooper-theme-l1"))
-                } else {
-                    LayerId::new(Order::Background, Id::new("slooper-theme-l1"))
-                }
-            }
+            Layer::Surface => l1_layer(frame, el.anchors[0].surface),
             Layer::Canvas => LayerId::new(Order::Foreground, Id::new("slooper-theme-l2")),
         };
         let mut p = frame.ctx.layer_painter(lid);
@@ -2799,6 +2790,40 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             stats.drawn += 1;
         }
     }
+}
+
+/// v820: the layer an L1 surface element paints into.
+///
+/// Window-side surfaces (mixer strips/jack plates, master meter/fader,
+/// param rows) used to ride ONE area-less `Order::Middle` layer, which egui
+/// draws after EVERY window area — so a floating window stacked over the
+/// mixer showed the plates punched through it (v421 fixed only the L2
+/// canvas layer). Now such an element paints into its OWNER window's own
+/// layer while that window is a visible float: egui's layer stack then
+/// occludes it exactly like the window's own widgets (partial overlaps
+/// included), and the window's close/collapse/dock simply removes it.
+/// While the owner is docked/hidden the surface lives in a panel, so it
+/// goes to the `Background` l1 layer — below every floating window.
+fn l1_layer(frame: &OverlayFrame, surface: &str) -> LayerId {
+    let owner = match surface {
+        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" => frame.mixer_win,
+        "master.meter" | "master.fader" => frame.master_win,
+        "param.row" => frame.params_win,
+        _ => None,
+    };
+    let window_side = matches!(
+        surface,
+        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" | "master.meter" | "master.fader" | "param.row"
+    );
+    if window_side {
+        if let Some(id) = owner {
+            let lid = LayerId::new(Order::Middle, id);
+            if frame.ctx.memory(|m| m.areas().visible_layer_ids().contains(&lid)) {
+                return lid;
+            }
+        }
+    }
+    LayerId::new(Order::Background, Id::new("slooper-theme-l1"))
 }
 
 /// The recorded rect of one anchor (None = hidden/absent → row 18).
@@ -3420,7 +3445,7 @@ pub fn skin_paint(
             labels: None,
             protected: &[],
             edge_slots: &[],
-            mixer_win: None,
+            mixer_win: None, master_win: None, params_win: None,
         };
         let mut stats = PaintStats::default();
         for prim in &skin.paint {
