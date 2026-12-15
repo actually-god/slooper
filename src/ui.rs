@@ -46446,7 +46446,6 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
     // Local copy so the closure can borrow `app` while `.open()` holds the
     // window's open-state; written back after show.
     let mut open = app.show_export;
-    let mut cancelled = false;
     let mut done = false;
     egui::Window::new(RichText::new("EXPORT").strong())
         .open(&mut open)
@@ -46593,20 +46592,16 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 ui.label(RichText::new("MP3 / OGG encoding needs ffmpeg on PATH.").weak().small());
             }
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").on_hover_text("close without exporting").clicked() {
-                    // v181 (TS-025 R7): a closed dialog echoes too.
-                    app.status =
-                        "export window closed \u{2014} nothing rendered".into();
-                    cancelled = true;
-                }
-                if ui.button("Export").on_hover_text("render the mix to the chosen file").clicked() {
-                    app.do_export();
-                    done = true;
-                }
-            });
+            if ui.button("Export").on_hover_text("render the mix to the chosen file").clicked() {
+                app.do_export();
+                done = true;
+            }
         });
-    app.show_export = open && !cancelled && !done;
+    if !open && !done {
+        // v181 R7: the title-bar X is the dismissal action; keep its echo.
+        app.status = "export window closed \u{2014} nothing rendered".into();
+    }
+    app.show_export = open && !done;
 }
 
 /// The unified per-track mixer chain window. Scripted effects and hosted
@@ -49098,37 +49093,26 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
                     .small(),
             );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Save")
-                    .on_hover_text(format!(
-                        "write \u{201c}<name>\u{201d}.{} into the projects \
-                         folder \u{b7} an existing file is replaced only \
-                         after you confirm",
-                        project::EXT
-                    ))
-                    .clicked()
-                {
-                    do_save = true;
-                }
-                if ui
-                    .button("Cancel")
-                    .on_hover_text("close the prompt without saving")
-                    .clicked()
-                {
-                    // v181 (TS-025 R7): even a refusal echoes.
-                    app.status =
-                        "save prompt closed \u{2014} nothing was written".into();
-                    app.show_save_prompt = false;
-                }
-            });
+            if ui
+                .button("Save")
+                .on_hover_text(format!(
+                    "write \u{201c}<name>\u{201d}.{} into the projects \
+                     folder \u{b7} an existing file is replaced only \
+                     after you confirm",
+                    project::EXT
+                ))
+                .clicked()
+            {
+                do_save = true;
+            }
         });
-    if do_save || enter_hit {
+    if !open {
+        // Closing wins over Enter in the same frame: X never saves.
+        app.show_save_prompt = false;
+        app.status = "save prompt closed \u{2014} nothing was written".into();
+    } else if do_save || enter_hit {
         let n = app.save_draft.clone();
         app.do_save(&n);
-    }
-    if !open {
-        app.show_save_prompt = false;
     }
 }
 
@@ -101963,28 +101947,93 @@ mod tests {
         assert!(dir.join("mix.wav").exists(), "the file is really there");
     }
 
+    fn click_file_dialog_title_close(app: &mut App, ctx: &egui::Context, title: &str) {
+        let title_center = galley_at_last(app, ctx, title).expect("dialog title paints").center();
+        let layer = ctx.layer_id_at(title_center).expect("dialog title layer");
+        assert_eq!(layer.order, egui::Order::Middle, "{title} is a floating window");
+        let window = ctx.memory(|m| m.area_rect(layer.id)).expect("dialog frame");
+        // The vector X has no galley. Use the painted title's row and
+        // egui's heading-sized last slot at the right edge of the frame.
+        let style = ctx.global_style();
+        let heading = egui::TextStyle::Heading.resolve(&style);
+        let slot = ctx.fonts_mut(|f| f.row_height(&heading));
+        let margin = egui::Frame::window(&style).total_margin().right;
+        click_pt(app, ctx, egui::pos2(window.right() - margin - slot * 0.5, title_center.y));
+    }
+
     #[test]
     fn v181_cancel_echoes() {
-        // R7: closing save-prompt / export-window echoes too.
+        // R7: closing save-prompt / export-window echoes too. v988: use
+        // the surviving dismissal affordance, the existing title-bar X.
         let mut app = headless_app("v181cancl");
         let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
+        clear_canvas(&mut app);
         app.show_save_prompt = true;
         frame(&mut app, &ctx, vec![]);
-        click_last(&mut app, &ctx, "Cancel");
-        assert!(!app.show_save_prompt, "Cancel closes");
+        click_file_dialog_title_close(&mut app, &ctx, "SAVE PROJECT");
+        assert!(!app.show_save_prompt, "title X closes the save prompt");
         assert!(
             app.status.contains("nothing was written"),
-            "save-prompt Cancel echoes: {}",
+            "save-prompt close echoes: {}",
             app.status
         );
         app.show_export = true;
         frame(&mut app, &ctx, vec![]);
-        click_last(&mut app, &ctx, "Cancel");
-        assert!(!app.show_export, "Cancel closes the export window");
+        click_file_dialog_title_close(&mut app, &ctx, "EXPORT");
+        assert!(!app.show_export, "title X closes the export window");
         assert!(
             app.status.contains("nothing rendered"),
-            "export Cancel echoes: {}",
+            "export close echoes: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v988_file_dialog_dismissal_completeness() {
+        let mut app = headless_app("v988-dialogs");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let dir = crate::paths::data_dir().join("projects");
+        std::fs::create_dir_all(&dir).unwrap();
+        app.project_dir = dir.to_string_lossy().into_owned();
+        app.save_draft = "cancel-fixture".into();
+        let saved = project::project_path(&dir, &app.save_draft);
+        app.show_save_prompt = true;
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at_last(&mut app, &ctx, "Project name:").is_some());
+        assert!(
+            galleys_all(&mut app, &ctx, "Cancel").is_empty(),
+            "SAVE PROJECT still paints a redundant Cancel"
+        );
+        click_file_dialog_title_close(&mut app, &ctx, "SAVE PROJECT");
+        assert!(!app.show_save_prompt && !saved.exists(), "title X dismisses without saving");
+        app.show_save_prompt = true;
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Save");
+        assert!(saved.is_file(), "the remaining Save button actually writes");
+
+        let rendered = dir.join("cancel-export.wav");
+        app.export_path = rendered.to_string_lossy().into_owned();
+        app.show_export = true;
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at_last(&mut app, &ctx, "What to export:").is_some());
+        assert!(
+            galleys_all(&mut app, &ctx, "Cancel").is_empty(),
+            "EXPORT still paints a redundant Cancel"
+        );
+        click_file_dialog_title_close(&mut app, &ctx, "EXPORT");
+        assert!(
+            !app.show_export && matches!(app.export_job, ExportJob::Idle) && !rendered.exists(),
+            "title X dismisses without rendering"
+        );
+        app.sel_clips.clear();
+        app.export_sel = true;
+        app.show_export = true;
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Export");
+        assert!(
+            app.status.contains("select at least one clip"),
+            "Export still submits; validation must not echo dismissal: {}",
             app.status
         );
     }
