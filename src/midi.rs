@@ -199,7 +199,7 @@ pub fn note_name(note: u8) -> String {
 }
 
 /// Standard names for the most common CC numbers; "GENERIC" otherwise.
-pub fn cc_name(number: u8) -> &'static str {
+pub(crate) fn cc_name(number: u8) -> &'static str {
     const TABLE: [(u8, &str); 47] = [
         (0, "BANK SEL MSB"),
         (1, "MODULATION"),
@@ -636,7 +636,7 @@ pub const N_ACTIONS: usize = MidiAction::ALL.len();
 /// retired per-track knob slots (73..=120: VolLoop/GainLoop interleaved,
 /// then PanLoop). Below 73 nothing moves (the AC "live bindings' slots
 /// unchanged" law); ≥121 shifts by −48.
-pub fn drop_shift_slot(i: usize) -> Option<usize> {
+pub(crate) fn drop_shift_slot(i: usize) -> Option<usize> {
     if i < 73 {
         Some(i)
     } else if i < 121 {
