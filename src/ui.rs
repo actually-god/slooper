@@ -16546,11 +16546,16 @@ impl App {
                 }
                 let mut vv = n.v;
                 let before = vv;
-                let bv = ui.add(
-                    egui::DragValue::new(&mut vv)
-                        .speed(0.002)
-                        .range(rmin..=rmax),
-                );
+                let bv = ui
+                    .add(
+                        egui::DragValue::new(&mut vv)
+                            .speed(0.002)
+                            .range(rmin..=rmax),
+                    )
+                    // v588 (law 6/7, v581 hover contract): the value cell was
+                    // the row's only un-hovered control — its siblings (the
+                    // position cells above) name what they do + the gesture.
+                    .on_hover_text("node value \u{b7} drag or type to set it \u{b7} stays inside the target's range");
                 if p_changed(&bv, before, &mut vv) {
                     n.v = vv;
                     ed.changed = true;
@@ -58960,7 +58965,7 @@ mod tests {
         // Find the curve canvas the proven v15 way: a click inside adds
         // exactly one node (same scan, same coordinates).
         let mut cp = None;
-        'outer: for y in (380i32..=560).step_by(6) {
+        'outer: for y in (440i32..=560).step_by(6) {
             for x in (260i32..=700).step_by(40) {
                 let p = egui::pos2(x as f32, y as f32);
                 frame(
@@ -58982,6 +58987,18 @@ mod tests {
             }
         }
         let p = cp.expect("click empty canvas adds a node");
+        // v588-DIAG (temporary): the caption rows grew ~13 px above the
+        // canvas; confirm where the first add-click landed vs the node.
+        eprintln!(
+            "v588-DIAG p={p:?} nodes={:?}",
+            app.auto_edit
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .map(|n| (n.t, n.v))
+                .collect::<Vec<_>>()
+        );
         // Right-click the NEW node (it sits exactly under p): it vanishes.
         rmb(&mut app, &ctx, p);
         frame(&mut app, &ctx, vec![]);
@@ -99854,7 +99871,7 @@ mod tests {
             concat!("ui.label(", "\"target\")"),
             concat!("ui.label(", "\"length\")"),
             concat!("ui.label(", "\"name\")"),
-            concat!("[140.0, 18.0]"),
+            "[140.0, 18.0]",
             concat!(".button(", "\"delete\")"),
             concat!("ui.label(", "\"no node selected"),
         ] {
