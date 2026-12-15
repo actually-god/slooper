@@ -8364,7 +8364,7 @@ mod tests {
             !refresh.contains(concat!("(self.programs.len()", " - 1) as f32")),
             "no inline (len-1) mapping may return to refresh_program"
         );
-        let shared = body_of(src, "pub(crate) fn norm_to_program");
+        let shared = body_of(src, "fn norm_to_program");
         assert!(
             shared.contains(concat!("count <= 1 || ", "!v.is_finite()")),
             "norm_to_program must keep the count<2 + non-finite guard"
