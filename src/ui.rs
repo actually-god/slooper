@@ -37691,15 +37691,15 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         );
                                         ui.close();
                                     }
-                                    if !app.record_target.is_empty()
-                                        && ui.button("clear recordings target").on_hover_text("recordings stop going to this folder").clicked()
-                                    {
-                                        app.record_target.clear();
-                                        app.save_config();
-                                        app.status =
-                                            "recordings > primary folder (default)".into();
-                                        ui.close();
-                                    }
+                                    // v980 (card t_9f063755): the sub-folder
+                                    // menu's "clear recordings target" is
+                                    // RETIRED — it cleared the ONE global
+                                    // record_target field no matter which
+                                    // sub-folder was right-clicked (its hover
+                                    // "this folder" was a lie), and the folder
+                                    // TITLE row's menu carries the identical
+                                    // clear + save + status echo. The root
+                                    // menu is the one reset seam.
                                     // v34 R15: remove an (empty) sub-folder
                                     // from disk, not just from the view.
                                     if !key_tail.is_empty()
@@ -41878,7 +41878,8 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                         "scanning plugin folders\u{2026}"
                     } else {
                         "(only script synths found \u{2014} drop a VST instrument into \
-                                 one of the folders below and press Rescan Plugins)"
+                                 one of the folders below and press Rescan Plugins in \
+                                 the MIXER CHAIN window)"
                     })
                     .weak()
                     .small(),
@@ -41953,20 +41954,17 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     for d in &app.vst_dirs {
         ui.label(RichText::new(d.as_str()).monospace().small().weak());
     }
-    ui.horizontal(|ui| {
-        if ui
-            .button("Rescan Plugins")
-            .on_hover_text("Scan the folders above for new plugins")
-            .clicked()
-        {
-            app.vst_rescan();
-        }
-        ui.label(
-            RichText::new("add your own folders to the list in the MIXER CHAIN window")
-                .weak()
-                .small(),
-        );
-    });
+    // v980 (card t_9f063755): the picker's duplicate "Rescan Plugins"
+    // button is RETIRED — the MIXER CHAIN window's Rescan Plugins is the
+    // one rescan seam (same app.vst_rescan() Cmd), and this window already
+    // delegates plugin-folder management there (the hint below).
+    ui.label(
+        RichText::new(
+            "add your own folders to the list in the MIXER CHAIN window \u{b7} rescan plugins there",
+        )
+        .weak()
+        .small(),
+    );
     if !app.vst_note.is_empty() {
         ui.label(RichText::new(&app.vst_note).weak().small());
     }
@@ -74778,9 +74776,9 @@ mod tests {
         assert!(!samples.join("kit-b/hat.wav").exists());
     }
 
-    // ================= v50 R5: recordings target ==================
+    // ================= v50 R5 / v980: recordings target ==================
     #[test]
-    fn v50_recordings_target_menu_and_fallback() {
+    fn v980_rack_recording_reset_lives_in_root_menu() {
         let mut app = headless_app("v50rectgt");
         let samples = std::env::temp_dir().join("sp-uity-v50rectgt/samples");
         let _ = std::fs::remove_dir_all(&samples);
@@ -74814,14 +74812,88 @@ mod tests {
             cfg.record_target,
             samples.join("kit-b").display().to_string()
         );
-        // Clearing via the folder TITLE row menu (a fresh anchor: egui
-        // 0.36 popups keyed on a ui.interact response do not reliably
-        // re-arm on that same response within one session — every other
-        // menu pin in this suite also opens each anchor once).
-        let t = galley_centers(&mut app, &ctx, "samples [primary]", true)[0];
-        rmb(&mut app, &ctx, t);
+        // Use each menu anchor once: response-keyed egui popups do not
+        // reliably re-arm on the same response in one headless session.
+        let ka = galley_at_last(&mut app, &ctx, "- kit-a (1)").expect("subfolder row").center();
+        rmb(&mut app, &ctx, ka);
+        assert!(galley_at_last(&mut app, &ctx, "use for recordings").is_some(),
+            "the subfolder menu must be open for the absence check");
+        assert!(galley_at_last(&mut app, &ctx, "clear recordings target").is_none(),
+            "the subfolder menu must not duplicate the global reset");
+        frame(&mut app, &ctx, v124_tap(egui::Key::Escape));
+
+        let root = galley_at_last(&mut app, &ctx, "samples [primary]").expect("rack root").center();
+        rmb(&mut app, &ctx, root);
         click_label(&mut app, &ctx, "clear recordings target");
         assert_eq!(app.record_dir(), samples.join("kit-a"));
+        assert_eq!(app.status, "recordings > primary folder (default)");
+        assert!(crate::config::Config::load().record_target.is_empty());
+    }
+
+    // ================= v980: picker rescan duplicate retired ============
+    /// v980 (card t_9f063755): the synth picker's "Rescan Plugins" was a
+    /// duplicate of the MIXER CHAIN window's button (same `vst_rescan()`
+    /// Cmd, and the picker already delegates plugin-folder management
+    /// there). Source polarity: the picker region must NOT carry the
+    /// button while the chain region must (active lines only — a
+    /// commented-out call is not a surviving seam). Runtime: the picker
+    /// (tall viewport — its rescan sat below the 853 fold) no longer
+    /// paints one, and the surviving twin fires and echoes.
+    #[test]
+    fn v980_picker_rescan_plugins_retired_chain_twin_works() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs
+            .find("\nmod tests")
+            .expect("mod tests anchor at col 0")];
+        let pick = v86_fn_region(prod, "fn synth_pick_body(");
+        let chain = v86_fn_region(prod, "fn chain_win_body(");
+        // Plain literal is safe here: `prod` is sliced BEFORE `mod tests`,
+        // so this pin's own needle can never self-match (concat! not needed;
+        // clippy zero).
+        let needle = ".button(\"Rescan Plugins\")";
+        let active = |region: &str| {
+            region.lines().any(|l| {
+                let s = l.trim_start();
+                !s.starts_with("//") && s.contains(needle)
+            })
+        };
+        assert!(
+            !active(pick),
+            "the synth picker must not duplicate the chain window's rescan seam"
+        );
+        assert!(
+            active(chain),
+            "the chain window's Rescan Plugins is the surviving twin (active call)"
+        );
+        let mut app = headless_app("v980rescan");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        app.synth_pick = Some(0);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_centers(&mut app, &ctx, "Rescan Plugins", true).is_empty(),
+            "the picker must not paint a duplicate rescan button (tall viewport)"
+        );
+        app.synth_pick = None;
+        app.fx_window = Some(0);
+        app.vst_scanned = true;
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        let rp = painted_text_rect(&ctx, &mut app, "Rescan Plugins")
+            .expect("the chain window's rescan button paints")
+            .center();
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(rp), btn(rp, egui::PointerButton::Primary, true)],
+        );
+        frame(&mut app, &ctx, vec![btn(rp, egui::PointerButton::Primary, false)]);
+        assert!(
+            app.status.starts_with("scanning"),
+            "the surviving twin must echo the rescan; status={:?}",
+            app.status
+        );
     }
 
     // ================= v50 R6: projects in the rack ================
@@ -86154,7 +86226,10 @@ mod tests {
             offenders.join("\n")
         );
         assert!(
-            checked >= 30,
+            checked >= 29,
+            // v980 floor retarget: the picker's duplicate "Rescan Plugins"
+            // removal dropped one affordance (was exactly 30); the floor
+            // stays a broken-scan detector, not a contract count.
             "scan found only {checked} plugin affordances \u{b7} broken scan"
         );
     }
@@ -86426,13 +86501,15 @@ mod tests {
             texts.iter().any(|t| t.contains("switch this track")),
             "picker rows must state the bind action; galleys: {texts:?}"
         );
-        // The picker's Rescan scripts / Rescan Plugins pair sits BELOW
-        // the 853-px fold in this float state (measured via DIAG 11-18:
-        // both absent from the viewport) — no runtime hover arm is
-        // reachable there. Their own-hover statements are pinned by
-        // v86_plugin_hover_region_scan (synth_pick_body region), and the
-        // IDENTICAL Rescan Plugins hover copies paint for real in
-        // v86_chain_widget_tips_paint.
+        // v980 retarget: the picker's "Rescan Plugins" button is RETIRED
+        // (duplicate of the MIXER CHAIN window's rescan seam) — only its
+        // unique "Rescan scripts" sibling remains, and it sits BELOW the
+        // 853-px fold in this float state (measured via DIAG 11-18:
+        // absent from the viewport), so no runtime hover arm is reachable
+        // there. Its own-hover statement is pinned by
+        // v86_plugin_hover_region_scan (synth_pick_body region); the
+        // retired button's twin is pinned working by
+        // v980_picker_rescan_plugins_retired_chain_twin_works.
     }
 
     /// v86 R8: picking a plugin in the "+ VST plugin" popup echoes the
