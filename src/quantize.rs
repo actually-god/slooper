@@ -136,13 +136,13 @@ pub fn round_up_to(pos: u64, bar: u64) -> u64 {
 pub const TRIM_FLOOR_DB: f32 = -60.0;
 
 /// dB -> linear amplitude.
-pub fn db_to_amp(db: f32) -> f32 {
+pub(crate) fn db_to_amp(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
 /// First and last non-silent sample window `[start, end)` over `thr`.
 /// `None` when the buffer is pure silence.
-pub fn trim_bounds(buf: &[f32], thr: f32) -> Option<(usize, usize)> {
+pub(crate) fn trim_bounds(buf: &[f32], thr: f32) -> Option<(usize, usize)> {
     let mut start = None;
     let mut end = 0usize;
     for (i, &v) in buf.iter().enumerate() {
