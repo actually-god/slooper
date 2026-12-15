@@ -1541,7 +1541,6 @@ const COL_ROLL_CANVAS: Color32 = Color32::from_rgb(22, 22, 26);
 const COL_ROLL_BAR_LINE: Color32 = Color32::from_gray(120);
 const COL_ROLL_BEAT_LINE: Color32 = Color32::from_gray(75);
 const COL_ROLL_STEP_LINE: Color32 = Color32::from_gray(45);
-const COL_ROLL_BAR_TXT: Color32 = Color32::from_gray(150);
 const COL_ROLL_KEY_BLACK: Color32 = Color32::from_gray(28);
 const COL_ROLL_KEY_HAIR: Color32 = Color32::from_gray(10);
 const COL_ROLL_KEY_LBL: Color32 = Color32::from_gray(225);
@@ -1552,8 +1551,6 @@ const COL_ROLL_BEND_LANE: Color32 = Color32::from_gray(16);
 const COL_ROLL_BEND_MID: Color32 = Color32::from_gray(70);
 /// The glide-dot readout IS the velocity-lane hover readout hue (one literal).
 const COL_ROLL_DOT_TXT: Color32 = COL_VEL_HOVER_TXT;
-const COL_ROLL_SB_TRACK: Color32 = Color32::from_black_alpha(90);
-const COL_ROLL_SB_THUMB: Color32 = Color32::from_gray(120);
 /// Dim value/hint text (roll legacy-glide hint, bind-cell readouts, the
 /// mixer disabled-row tint and the chain "+N" chip) — ONE gray(140).
 const COL_VALUE_DIM: Color32 = Color32::from_gray(140);
@@ -1701,9 +1698,6 @@ const COL_VEL_TICK_BAR: Color32 = Color32::from_gray(52);
 /// ppp/mf/fff reference lines (cool, low alpha: guides, never noise).
 const COL_VEL_REF_LINE: Color32 = Color32::from_rgba_premultiplied(28, 34, 42, 90);
 const COL_VEL_REF_TXT: Color32 = Color32::from_rgba_premultiplied(94, 104, 119, 160);
-/// "velocity · drag a bar · wheel…" lane label (the legacy-glide strip's
-/// gray label language).
-const COL_VEL_LABEL: Color32 = Color32::from_gray(110);
 /// Bright cap on each bar's top edge — the v127 law pixel, made visible;
 /// hotter on selected bars.
 const COL_VEL_EDGE: Color32 = Color32::from_rgb(165, 210, 255);
@@ -3185,6 +3179,10 @@ pub struct App {
     /// drives the per-mode single source (grid ScrollArea state / own
     /// free scroll), never a mirror of this rect.
     mix_sb_rect: egui::Rect,
+    /// v541: the horizontal twins (strip view / mix page) — NOTHING while fitting.
+    mix_hsb_rect: egui::Rect,
+    mix_page_vsb_rect: egui::Rect,
+    mix_page_hsb_rect: egui::Rect,
     /// v340 (card t_7915a9b0): the grid's horizontal-scrollbar HIT band,
     /// published by `central_panels` while the timeline overflows
     /// (NOTHING while it fits — the v279 fit-zero law). Geometry-for-pins
@@ -4425,6 +4423,9 @@ impl App {
             mix_strip_rects: Vec::new(),
             mix_panel_rect: egui::Rect::NOTHING,
             mix_sb_rect: egui::Rect::NOTHING,
+            mix_hsb_rect: egui::Rect::NOTHING,
+            mix_page_vsb_rect: egui::Rect::NOTHING,
+            mix_page_hsb_rect: egui::Rect::NOTHING,
             grid_hsb_rect: egui::Rect::NOTHING,
             sel_clips: Vec::new(),
             sel_clips_set: HashSet::new(),
@@ -15293,7 +15294,13 @@ impl App {
                             let d = ui.input(|i| {
                                 let mut acc = 0.0f32;
                                 for ev in i.events.iter() {
-                                    if let egui::Event::MouseWheel { delta, unit, .. } = ev {
+                                    // v575: ONLY a bare wheel paints velocity — a
+                                    // modified wheel (shift = pan, ctrl = zoom) belongs
+                                    // to the grid scroller / timeline, not the step.
+                                    if let egui::Event::MouseWheel { delta, unit, modifiers, .. } = ev {
+                                        if modifiers.any() {
+                                            continue;
+                                        }
                                         let sc = match unit {
                                             egui::MouseWheelUnit::Line => 24.0,
                                             _ => 1.0,
@@ -16269,7 +16276,8 @@ impl App {
                             .speed(0.25)
                             .suffix(" beats")
                             .range(0.0..=len as f64 / beat_s),
-                    );
+                    )
+                    .on_hover_text("node position in beats (1 beat = one metronome tick) \u{b7} drag or type to move it \u{b7} stays between its neighbours");
                     if p_changed(&bb, before, &mut bt) {
                         n.t = (bt * beat_s).round().clamp(0.0, len as f64) as i64;
                         resort = Some(n.t);
@@ -16283,7 +16291,8 @@ impl App {
                             .speed(0.01)
                             .suffix(" s")
                             .range(0.0..=len as f64 / sr),
-                    );
+                    )
+                    .on_hover_text("node position in seconds \u{b7} drag or type to move it \u{b7} stays between its neighbours");
                     if p_changed(&bts, before, &mut ts) {
                         n.t = (ts * sr).round().clamp(0.0, len as f64) as i64;
                         resort = Some(n.t);
@@ -17771,6 +17780,10 @@ impl App {
         let over_canvas = roll.canvas_rect.is_some_and(|r| wheel_over(ui.ctx(), owner, r, hover));
         let mut wheel_dx = 0.0f32;
         let mut wheel_dy = 0.0f32;
+        // v575: shift+wheel = horizontal PAN (screen px, same feel as the
+        // timeline's PAN_WHEEL_LINE) — it used to fall into the plain
+        // branch and scroll the pitch axis instead.
+        let mut wheel_pan = 0.0f32;
         if over_canvas {
             let mut tz = 0.0f32;
             let mut rz = 0.0f32;
@@ -17791,6 +17804,13 @@ impl App {
                             false
                         } else if modifiers.command || modifiers.ctrl {
                             tz += (delta.y * s).clamp(-1.5, 1.5);
+                            false
+                        } else if modifiers.shift {
+                            let ps = match unit {
+                                egui::MouseWheelUnit::Line => PAN_WHEEL_LINE,
+                                _ => 1.0,
+                            };
+                            wheel_pan += (delta.x + delta.y) * ps;
                             false
                         } else {
                             wheel_dx += delta.x;
@@ -17844,6 +17864,12 @@ impl App {
                     }
                 }
             }
+        }
+        if wheel_pan != 0.0 {
+            // v575: px -> seconds through the roll's own scale (the same
+            // px_per_beat / sec_per_beat the x_of mapping uses).
+            let px_per_sec = (roll.px_per_beat as f64 / sec_per_beat).max(1.0);
+            roll.scroll_sec = (roll.scroll_sec - wheel_pan as f64 / px_per_sec).max(0.0);
         }
         if wheel_dx != 0.0 {
             // Plain wheel: horizontal = a quarter beat per line notch,
@@ -18318,7 +18344,7 @@ impl App {
                         // popup rows stay full-width; only the collapsed
                         // label ellipsizes.
                         .width(122.0)
-                        .selected_text(RichText::new(cur_label).small())
+                        .selected_text(cur_label)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(route.is_empty(), "default (piano)")
@@ -18387,7 +18413,7 @@ impl App {
                         };
                     }
                     if ui
-                        .small_button("quantize")
+                        .button("quantize")
                         .on_hover_text("Snap every note onto the quantize grid")
                         .clicked()
                     {
@@ -18558,7 +18584,7 @@ impl App {
                             .color(crate::kit::legible(ui.visuals(), crate::kit::PREVIEW_GO))
                     };
                     if ui
-                        .small_button(lbl)
+                        .button(lbl)
                         .on_hover_text(if running {
                             "Stop the audition (SPACE does this too)"
                         } else {
@@ -18573,7 +18599,7 @@ impl App {
                         }
                     }
                     if ui
-                        .small_button("clear")
+                        .button("clear")
                         .on_hover_text("Delete every note, CC and pressure event in this pattern")
                         .clicked()
                     {
@@ -18595,7 +18621,7 @@ impl App {
                     // arms it (a silent no-op click was the dead action).
                     ui.add_enabled_ui(n_curves > 0, |ui| {
                         if ui
-                            .small_button(RichText::new("clear curve").weak())
+                            .button("clear curve")
                             .on_hover_text("Remove the pitch curves from the selected notes (the notes stay)")
                             .on_disabled_hover_text("nothing selected carries a curve \u{b7} select a curve-carrying note, or Z+drag draws one")
                             .clicked()
@@ -18613,7 +18639,7 @@ impl App {
                         }
                     });
                     if ui
-                        .small_button(RichText::new("save").strong())
+                        .button(RichText::new("save").strong())
                         .on_hover_text(
                             "Save as a MIDI asset in the primary folder and place \
                              a clip on the selected track at the playhead",
@@ -18877,12 +18903,14 @@ impl App {
                     egui::Stroke::new(if is_bar { 1.4f32 } else { 1.0f32 }, col),
                 );
                 if is_bar {
+                    // v565: the ONE ruler-number style (kit::RULER_NUM[_PX]),
+                    // anchored like the main ruler's (+3 px from the band top).
                     painter.text(
-                        egui::pos2(x + 2.0, rect.min.y + 6.0),
+                        egui::pos2(x + 3.0, rect.min.y + 3.0),
                         egui::Align2::LEFT_TOP,
                         format!("{bar_no}"),
-                        egui::FontId::proportional(9.0),
-                        COL_ROLL_BAR_TXT,
+                        egui::FontId::proportional(crate::kit::RULER_NUM_PX),
+                        crate::kit::RULER_NUM,
                     );
                 }
             }
@@ -19496,7 +19524,9 @@ impl App {
                 egui::Align2::LEFT_TOP,
                 "velocity \u{b7} drag a bar \u{b7} wheel over note or bar",
                 egui::FontId::proportional(8.0),
-                COL_VEL_LABEL,
+                // v565: the lane caption IS the kit muted caption tone
+                // (gray110, 4.4:1 on COL_VEL_LANE) - was a re-fork.
+                crate::kit::active_palette().muted,
             );
             for (idx, note) in roll.pat.notes.iter().enumerate() {
                 let x0 = x_of(t_of(note.start));
@@ -21114,8 +21144,21 @@ impl App {
             egui::pos2(rect.max.x - SB, rect.min.y),
             egui::pos2(rect.max.x, rect.max.y - SB),
         );
-        painter.rect_filled(hbar, 0.0, COL_ROLL_SB_TRACK);
-        painter.rect_filled(vbar, 0.0, COL_ROLL_SB_TRACK);
+        // v565 (card t_380a6329): the roll's hand-painted bars take the ONE
+        // kit scrollbar chrome (palette sb_track / sb_thumb, hot face
+        // sb_thumb_hi on hover/drag - the grid + mixer bars' contract; the
+        // idle values are the same bytes the roll's own consts held).
+        let sb_pal = crate::kit::active_palette();
+        let sb_hot = |r: egui::Rect, id: &str| {
+            hover.is_some_and(|p| r.contains(p))
+                || ui.ctx().dragged_id() == Some(egui::Id::new(id))
+        };
+        let h_hot = sb_hot(hbar, "roll_hsb");
+        let v_hot = sb_hot(vbar, "roll_vsb");
+        let h_thumb = if h_hot { sb_pal.sb_thumb_hi } else { sb_pal.sb_thumb };
+        let v_thumb = if v_hot { sb_pal.sb_thumb_hi } else { sb_pal.sb_thumb };
+        painter.rect_filled(hbar, 0.0, sb_pal.sb_track);
+        painter.rect_filled(vbar, 0.0, sb_pal.sb_track);
         let h_max_px = (content_w - view_w as f64).max(0.0);
         let thumb_w = (view_w as f64 / content_w * view_w as f64).clamp(24.0, view_w as f64) as f32;
         let hx = hbar.min.x
@@ -21130,7 +21173,7 @@ impl App {
                 egui::pos2(hx + thumb_w, hbar.max.y - 1.5),
             ),
             3.0,
-            COL_ROLL_SB_THUMB,
+            h_thumb,
         );
         let thumb_h = (view_h / (128.0 * roll.row_h) * view_h).clamp(24.0, view_h);
         let v_frac = if v_max > 0.0 {
@@ -21147,7 +21190,7 @@ impl App {
                 egui::pos2(vbar.max.x - 1.5, vy + thumb_h),
             ),
             3.0,
-            COL_ROLL_SB_THUMB,
+            v_thumb,
         );
         // Alloced AFTER the canvas so the bars steal their pixels.
         let hresp = ui.interact(hbar, egui::Id::new("roll_hsb"), Sense::drag());
@@ -23697,7 +23740,10 @@ impl App {
             let sl = Slider::new(&mut nv, pd.min..=pd.max).text(&pd.label);
             // v29: no click union (drag-killer); bind_value_controls
             // reads slider_click_gestures for the RMB/dbl pair.
-            let mut resp = ui.add(sl);
+            let mut resp = ui.add(sl).on_hover_text(format!(
+                "{} \u{b7} drag to set \u{b7} range {}..{} \u{b7} right-click = automate, double-click = type a value",
+                pd.label, pd.min, pd.max
+            ));
             // v20 R3: right-click = automation asset for this
             // slider (owner = this track); double-click = Set value.
             // v507: the slider edits NATIVE units; the value menu / Set-value
@@ -28409,6 +28455,17 @@ impl App {
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|p| prev_mix_rect.contains(p));
+        // v575 (card t_04a64130): shift+wheel is the horizontal pan of
+        // WHATEVER surface is under the pointer — the timeline claims it
+        // only where no docked window hosts its own content. Docked
+        // windows paint on the Background layer (same as the grid), so
+        // the layer-aware `covered` test below cannot see them; the
+        // rect test uses LAST frame's dock rects (this router runs
+        // before any panel paints, same as `prev_mix_rect`).
+        let over_docked_win = ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| docked_dyn_win_at(self, p));
         // Ctrl/Cmd+wheel zooms the timeline (same state as the zoom slider);
         // Shift+wheel pans it horizontally. egui turns MouseWheel into
         // smooth_scroll_delta (and its own interface zoom) while processing
@@ -28614,6 +28671,7 @@ impl App {
                         false
                     } else if modifiers.shift
                         && !over_mix
+                        && !over_docked_win
                         && !covered
                         && !(modifiers.command || modifiers.ctrl)
                     {
@@ -31878,6 +31936,38 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| {
         ctx.layer_id_at(p)
             .is_none_or(|l| l.order != egui::Order::Middle)
+    })
+}
+
+/// v575 (card t_04a64130): is `p` inside a DOCKED, visible dynamic window's
+/// panel (last frame's `dock_rects`)? Those windows host their own
+/// horizontally scrollable content (roll, drums, params, sampler map, hosted frames):
+/// the timeline's shift+wheel pan must yield to them. The primary docked
+/// panels (rack / bindings / midi log: vertical lists, no horizontal
+/// content) and the mixer (`over_mix`) keep their existing handling.
+fn docked_dyn_win_at(app: &App, p: egui::Pos2) -> bool {
+    (4..win_count(app)).any(|i| {
+        // Only kinds whose body scrolls/pans horizontally themselves
+        // (roll canvas, drum grid, params + hosted-frame ScrollArea::both,
+        // sampler map). Vertical-only / fixed bodies (chain, master, auto
+        // canvas, fx) keep the timeline pan under the pointer.
+        matches!(
+            app.dyn_wins[i - 4].kind,
+            DynKind::Roll
+                | DynKind::Drums
+                | DynKind::Params
+                | DynKind::Synth(_)
+                | DynKind::Vst(_)
+                | DynKind::VstFx(_, _)
+        ) && win_visible(app, i)
+            && is_docked(app, i)
+            && app.dock_rects.get(i).is_some_and(|r| {
+                r[2] > 8.0 && r[3] > 8.0 && egui::Rect::from_min_size(
+                    egui::pos2(r[0], r[1]),
+                    egui::vec2(r[2], r[3]),
+                )
+                .contains(p)
+            })
     })
 }
 
@@ -38578,6 +38668,68 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     let _ = ui.allocate_exact_size(base.size(), Sense::hover());
     // v387: the cable-drag zones allocate LAST (they win the hit-test).
     cable_drag::cable_drag_pass(ui, app, true);
+    // v541 (card t_1a87f830): the columns view's scrollbars — both axes were
+    // wheel-only (shift+wheel / plain wheel) with nothing visible. The ONE
+    // shared `mix_float_bar`, drawn LAST so a grab wins over the columns.
+    // Per-column mode drives the selected track's own offsets.
+    let sel = app.selected.min(MAX_LOOPS - 1);
+    app.mix_page_hsb_rect = egui::Rect::NOTHING;
+    app.mix_page_vsb_rect = egui::Rect::NOTHING;
+    let v_bar = vover > 0.01 && rows.height() >= 24.0 + MIX_SB_W;
+    if max_scroll > 0.01 && rows.width() >= 24.0 {
+        let hit = egui::Rect::from_min_max(
+            egui::pos2(rows.min.x, rows.max.y - MIX_SB_W),
+            egui::pos2(rows.max.x - if v_bar { MIX_SB_W } else { 0.0 }, rows.max.y),
+        );
+        let cur = if app.mixer_scroll_linked { app.mix_hscroll } else { app.mix_col_x[sel] };
+        if let Some(t) = mix_float_bar(
+            ui,
+            "mixpage_hsb",
+            false,
+            hit,
+            rows,
+            cur.clamp(0.0, max_scroll),
+            max_scroll,
+            rows.width(),
+            total,
+            "Drag to scroll the columns sideways \u{b7} linked: every column \
+             moves together; per-strip: the selected track's column",
+        ) {
+            if app.mixer_scroll_linked {
+                app.mix_hscroll = t;
+            } else {
+                app.mix_col_x[sel] = t;
+            }
+        }
+        app.mix_page_hsb_rect = hit;
+    }
+    if v_bar {
+        let hit = egui::Rect::from_min_max(
+            egui::pos2(rows.max.x - MIX_SB_W, rows.min.y),
+            egui::pos2(rows.max.x, rows.max.y),
+        );
+        let cur = if app.mixer_scroll_linked { app.mix_page_y } else { app.mix_col_y[sel] };
+        if let Some(t) = mix_float_bar(
+            ui,
+            "mixpage_vsb",
+            true,
+            hit,
+            rows,
+            cur.clamp(0.0, vover),
+            vover,
+            row_h,
+            MIX_COL_MIN_H,
+            "Drag to scroll the columns up and down \u{b7} linked: every column \
+             moves together; per-strip: the selected track's column",
+        ) {
+            if app.mixer_scroll_linked {
+                app.mix_page_y = t;
+            } else {
+                app.mix_col_y[sel] = t;
+            }
+        }
+        app.mix_page_vsb_rect = hit;
+    }
 }
 
 /// One channel column of the mix page. All rows FIXED size and
@@ -39410,95 +39562,165 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // a thumb at all (a header-collapsed mixer, v49's rig), so no bar.
     if v_max > 0.01 && vbar.height() >= 24.0 {
         let scroll = if tied { app.vscroll } else { app.mixer_scroll }.clamp(0.0, v_max);
-        // Alloced BEFORE painting so a grab wins the hit-test against
-        // the strip pile; the explicit Id is stable across the v34
-        // double pass (the piano-roll `roll_hsb` precedent).
-        let resp = ui
-            .interact(vbar, egui::Id::new("mix_vsb"), Sense::drag())
-            .on_hover_text(
-                "Drag to scroll the mixer \u{b7} while linked the \
-                 main GUI's track view scrolls with it",
-            );
-        // v279 (card t_b3777f34): the main GUI's FLOATING chrome on kit
-        // tokens — DORMANT: invisible (opacity 0, nothing painted);
-        // PANEL hover: faint reveal (track 0.4, handle 0.6 animated,
-        // still MIX_SB_W_DORMANT wide — egui's area-hover law); BAR-band
-        // hover or drag: full reveal (width grows to MIX_SB_W, track
-        // 0.7, handle 1.0 on the hot face). The opacity numbers and both
-        // triggers are egui's own (`is_hovering_outer_rect` =
-        // rect_contains_pointer over the area; `bar_hover` = the
-        // full-width band). `animate_bool_responsive` fades;
-        // animation_time=0 (the v89 pin law) snaps every state for pins.
-        let bar_hover = resp.hovered() || resp.dragged();
-        let panel_hover = ui.rect_contains_pointer(base);
-        let width_t = ui
-            .ctx()
-            .animate_bool_responsive(egui::Id::new("mix_sb_bar_hover"), bar_hover);
-        let outer_t = ui
-            .ctx()
-            .animate_bool_responsive(egui::Id::new("mix_sb_outer_hover"), panel_hover);
-        let band_w = MIX_SB_W_DORMANT + (MIX_SB_W - MIX_SB_W_DORMANT) * width_t;
-        let band = egui::Rect::from_min_max(
-            egui::pos2(base.max.x - band_w, view_top),
-            egui::pos2(base.max.x, base.max.y - grip),
-        );
-        let (track_a, handle_a) = if bar_hover {
-            (0.7, 1.0)
-        } else if panel_hover {
-            (0.4, 0.6 * outer_t)
-        } else {
-            (0.0, 0.0)
-        };
-        let bar_h = vbar.height().max(1.0);
-        let thumb_h = (view_h / stack_h.max(1.0) * bar_h).clamp(24.0, bar_h);
-        let ty = vbar.min.y + (scroll / v_max) * (bar_h - thumb_h);
-        if track_a > 0.0 {
-            ui.painter()
-                .rect_filled(band, 0.0, crate::kit::active_palette().sb_track.gamma_multiply(track_a));
-        }
-        let thumb = if bar_hover {
-            crate::kit::active_palette().sb_thumb_hi
-        } else {
-            crate::kit::active_palette().sb_thumb
-        };
-        // The v254 1.5 px inset scales with the animated width so the
-        // thumb never degenerates while the bar is thin.
-        let inset = 1.5 * (band_w / MIX_SB_W);
-        if handle_a > 0.0 {
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(band.min.x + inset, ty + 1.5),
-                    egui::pos2(band.max.x - inset, ty + thumb_h - 1.5),
-                ),
-                3.0,
-                thumb.gamma_multiply(handle_a),
-            );
-        }
-        if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
-            if let Some(pp) = resp.interact_pointer_pos() {
-                let travel = (bar_h - thumb_h).max(1.0);
-                let target = ((pp.y - vbar.min.y - thumb_h * 0.5) / travel)
-                    .clamp(0.0, 1.0)
-                    * v_max;
-                if tied {
-                    // Write the grid's OWN scroll state — the same seam
-                    // egui's wheel handler writes (the v240 pins drive it
-                    // the same way); `vscroll` and the strips arrive via
-                    // the grid pass's existing mirror.
-                    if let Some(id) = app.grid_scroll_id {
-                        ui.ctx().data_mut(|d| {
-                            d.get_temp_mut_or_default::<egui::scroll_area::State>(id)
-                                .offset
-                                .y = target;
-                        });
-                    }
-                } else {
-                    app.mixer_scroll = target;
+        // v541: the chrome + gesture live in the ONE shared `mix_float_bar`
+        // (the strip horizontal bar and both mix-page bars ride it too).
+        if let Some(target) = mix_float_bar(
+            ui,
+            "mix_vsb",
+            true,
+            vbar,
+            base,
+            scroll,
+            v_max,
+            view_h,
+            stack_h,
+            "Drag to scroll the mixer \u{b7} while linked the \
+             main GUI's track view scrolls with it",
+        ) {
+            if tied {
+                // Write the grid's OWN scroll state — the same seam
+                // egui's wheel handler writes (the v240 pins drive it
+                // the same way); `vscroll` and the strips arrive via
+                // the grid pass's existing mirror.
+                if let Some(id) = app.grid_scroll_id {
+                    ui.ctx().data_mut(|d| {
+                        d.get_temp_mut_or_default::<egui::scroll_area::State>(id)
+                            .offset
+                            .y = target;
+                    });
                 }
+            } else {
+                app.mixer_scroll = target;
             }
         }
         app.mix_sb_rect = vbar;
     }
+    // v541 (card t_1a87f830): the strip view's HORIZONTAL bar. Below
+    // MIX_STRIP_CONTENT_W the strips scroll sideways (v184) but only by
+    // shift+wheel — nothing visible. Same floating chrome on the bottom
+    // edge (dormant = invisible, so it overlays like egui's own floating bar);
+    // it stops short of the vertical bar's gutter.
+    app.mix_hsb_rect = egui::Rect::NOTHING;
+    if hover_w > 0.01 {
+        let hbar = egui::Rect::from_min_max(
+            egui::pos2(base.min.x, base.max.y - grip - MIX_SB_W),
+            egui::pos2(base.max.x - gutter, base.max.y - grip),
+        );
+        if hbar.width() >= 24.0 {
+            // PER-STRIP drives the ACTIVE track's own offset (the bar's
+            // hover text says so); LINKED drives the shared one.
+            let cur = if app.mixer_scroll_linked {
+                app.mix_scroll_x
+            } else {
+                app.mix_strip_off[app.selected.min(MAX_LOOPS - 1)]
+            };
+            if let Some(target) = mix_float_bar(
+                ui,
+                "mix_hsb",
+                false,
+                hbar,
+                base,
+                cur.clamp(0.0, hover_w),
+                hover_w,
+                view_w,
+                content_w,
+                "Drag to scroll the strips sideways \u{b7} linked: every strip \
+                 moves together; per-strip: the selected track's strip",
+            ) {
+                if app.mixer_scroll_linked {
+                    app.mix_scroll_x = target;
+                } else {
+                    app.mix_strip_off[app.selected.min(MAX_LOOPS - 1)] = target;
+                }
+            }
+            app.mix_hsb_rect = hbar;
+        }
+    }
+}
+
+/// v541 (card t_1a87f830): the mixer's ONE floating scroll-bar renderer +
+/// gesture (extracted from the v279 vertical bar, byte-for-byte chrome:
+/// dormant = invisible, panel hover = faint reveal, bar-band hover/drag =
+/// full MIX_SB_W reveal on kit tokens `sb_track`/`sb_thumb`/`sb_thumb_hi`).
+/// `hit` = the full-width sense band (full MIX_SB_W thick on the cross
+/// axis), `panel` = the hover-reveal area, `scroll`/`max` = offset and its
+/// range, `view`/`content` = viewport and content length (thumb ratio).
+/// Returns the target offset while the bar is dragged / clicked.
+#[allow(clippy::too_many_arguments)]
+fn mix_float_bar(
+    ui: &mut egui::Ui,
+    id: &str,
+    vertical: bool,
+    hit: egui::Rect,
+    panel: egui::Rect,
+    scroll: f32,
+    max: f32,
+    view: f32,
+    content: f32,
+    hover: &str,
+) -> Option<f32> {
+    // Alloced BEFORE painting so a grab wins the hit-test against the
+    // strip pile; the explicit Id is stable across the v34 double pass.
+    let resp = ui.interact(hit, egui::Id::new(id), Sense::drag()).on_hover_text(hover);
+    let bar_hover = resp.hovered() || resp.dragged();
+    let panel_hover = ui.rect_contains_pointer(panel);
+    let width_t = ui
+        .ctx()
+        .animate_bool_responsive(egui::Id::new((id, "bar_hover")), bar_hover);
+    let outer_t = ui
+        .ctx()
+        .animate_bool_responsive(egui::Id::new((id, "outer_hover")), panel_hover);
+    let band_w = MIX_SB_W_DORMANT + (MIX_SB_W - MIX_SB_W_DORMANT) * width_t;
+    let band = if vertical {
+        egui::Rect::from_min_max(egui::pos2(hit.max.x - band_w, hit.min.y), hit.max)
+    } else {
+        egui::Rect::from_min_max(egui::pos2(hit.min.x, hit.max.y - band_w), hit.max)
+    };
+    let (track_a, handle_a) = if bar_hover {
+        (0.7, 1.0)
+    } else if panel_hover {
+        (0.4, 0.6 * outer_t)
+    } else {
+        (0.0, 0.0)
+    };
+    let len = if vertical { hit.height() } else { hit.width() }.max(1.0);
+    let thumb_len = (view / content.max(1.0) * len).clamp(24.0, len);
+    let lo = if vertical { hit.min.y } else { hit.min.x };
+    let off = lo + (scroll / max) * (len - thumb_len);
+    if track_a > 0.0 {
+        ui.painter()
+            .rect_filled(band, 0.0, crate::kit::active_palette().sb_track.gamma_multiply(track_a));
+    }
+    let thumb = if bar_hover {
+        crate::kit::active_palette().sb_thumb_hi
+    } else {
+        crate::kit::active_palette().sb_thumb
+    };
+    // The v254 1.5 px inset scales with the animated width so the thumb
+    // never degenerates while the bar is thin.
+    let inset = 1.5 * (band_w / MIX_SB_W);
+    if handle_a > 0.0 {
+        let r = if vertical {
+            egui::Rect::from_min_max(
+                egui::pos2(band.min.x + inset, off + 1.5),
+                egui::pos2(band.max.x - inset, off + thumb_len - 1.5),
+            )
+        } else {
+            egui::Rect::from_min_max(
+                egui::pos2(off + 1.5, band.min.y + inset),
+                egui::pos2(off + thumb_len - 1.5, band.max.y - inset),
+            )
+        };
+        ui.painter().rect_filled(r, 3.0, thumb.gamma_multiply(handle_a));
+    }
+    if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
+        if let Some(pp) = resp.interact_pointer_pos() {
+            let travel = (len - thumb_len).max(1.0);
+            let at = if vertical { pp.y } else { pp.x };
+            return Some(((at - lo - thumb_len * 0.5) / travel).clamp(0.0, 1.0) * max);
+        }
+    }
+    None
 }
 
 /// v197 (MIX-RT-2): would enabling destination `d` for sender `s` close a
@@ -41821,8 +42043,8 @@ fn paint_grid(
                     egui::pos2(x + 3.0, rect.min.y + 3.0),
                     egui::Align2::LEFT_TOP,
                     format!("{}", b / num + 1),
-                    egui::FontId::proportional(10.0),
-                    Color32::GRAY,
+                    egui::FontId::proportional(crate::kit::RULER_NUM_PX),
+                    crate::kit::RULER_NUM,
                 );
             }
         }
@@ -41941,8 +42163,8 @@ fn paint_grid_sections(
                 egui::pos2(x + 3.0, rect.min.y + 3.0),
                 egui::Align2::LEFT_TOP,
                 format!("{}", bar + 1),
-                egui::FontId::proportional(10.0),
-                Color32::GRAY,
+                egui::FontId::proportional(crate::kit::RULER_NUM_PX),
+                crate::kit::RULER_NUM,
             );
         }
     }
@@ -46578,7 +46800,9 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 any = true;
             ui.horizontal(|ui| {
                 let before = app.gui_scale;
-                let r = ui.add(egui::Slider::new(&mut app.gui_scale, 0.7..=1.6).suffix("×"));
+                let r = ui
+                    .add(egui::Slider::new(&mut app.gui_scale, 0.7..=1.6).suffix("×"))
+                    .on_hover_text("interface scale 0.7\u{d7} \u{2013} 1.6\u{d7} \u{b7} drag or type to resize the whole UI \u{b7} applied live and saved");
                 if p_changed(&r, before, &mut app.gui_scale) {
                     app.save_config();
                 }
@@ -46592,7 +46816,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     egui::DragValue::new(&mut n)
                         .range(1..=MAX_LOOPS as i64)
                         .speed(1),
-                );
+                )
+                .on_hover_text(format!(
+                    "number of tracks (1\u{2013}{MAX_LOOPS}) \u{b7} drag or type \u{b7} shrinking prunes group members past the new count"
+                ));
                 if p_changed(&r, before, &mut n) {
                     app.n_tracks = n as usize;
                     app.selected = app.selected.min(app.n_tracks - 1);
@@ -47537,7 +47764,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                         egui::DragValue::new(&mut app.edo_n)
                             .range(1..=128)
                             .speed(1),
-                    );
+                    )
+                    .on_hover_text("divisions per octave (1\u{2013}128) \u{b7} drag or type \u{b7} sets the step size of the tuning grid");
                     ui.label(format!("(1 step = {:.2} cents)", 1200.0 / app.edo_n.max(1) as f64));
                 });
                 ui.horizontal(|ui| {
@@ -96914,6 +97142,177 @@ mod tests {
         v
     }
 
+    /// v565 (card t_380a6329, UI sweep roll-style): one painted frame of the
+    /// open roll -> every text (string, rect, size, colour) + every filled
+    /// rect. The probe the style pins below read.
+    #[allow(clippy::type_complexity)]
+    fn v565_roll_paint(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, egui::Rect, f32, egui::Color32)>, Vec<(egui::Rect, egui::Color32)>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for cs in out.shapes.iter() {
+            match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    let f = &t.galley.job.sections[0].format;
+                    texts.push((t.galley.text().trim().to_string(), r, f.font_id.size, f.color));
+                }
+                egui::epaint::Shape::Rect(r) => rects.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (texts, rects)
+    }
+
+    /// The smallest FILLED rect that contains `r`'s centre (= the widget
+    /// frame a label sits on).
+    fn v565_frame_of(rects: &[(egui::Rect, egui::Color32)], r: egui::Rect) -> egui::Rect {
+        rects
+            .iter()
+            .filter(|(q, f)| *f != egui::Color32::TRANSPARENT && q.contains(r.center()) && q.width() < 300.0)
+            .map(|(q, _)| *q)
+            .min_by(|x, y| x.area().total_cmp(&y.area()))
+            .expect("a widget frame under the label")
+    }
+
+    /// v565 (laws 6/7): the roll's buttons, captions and combos share the
+    /// main-GUI text-button / body-label style - ONE font size, ONE row
+    /// height, no `small_button` / `.weak().small()` one-offs left in the
+    /// toolbar.
+    #[test]
+    fn v565_roll_toolbar_matches_main_gui_control_style() {
+        let (mut app, ctx) = v166_open_roll("v565tb");
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (texts, rects) = v565_roll_paint(&mut app, &ctx, vec![]);
+        let from = texts.iter().rposition(|t| t.0.contains("Piano roll")).unwrap_or(0);
+        let t = &texts[from..];
+        let find = |w: &str| t.iter().find(|x| x.0 == w).unwrap_or_else(|| panic!("{w:?} not painted"));
+        // Reference = the roll's own checkbox/selectable/combo row (13 px body,
+        // the main-GUI button text size) and the main header's `Save` button.
+        let body = find("snap");
+        assert_eq!(body.2, 13.0, "reference body size");
+        let combo_h = v565_frame_of(&rects, find("sixteenth note").1).height();
+        for w in ["quantize", "clear", "save", "preview", "preview:"] {
+            let g = find(w);
+            assert_eq!(g.2, body.2, "{w:?} font size {} must be the body size {}", g.2, body.2);
+        }
+        for w in ["quantize", "clear", "save", "preview"] {
+            let h = v565_frame_of(&rects, find(w).1).height();
+            assert_eq!(h, combo_h, "{w:?} button row {h} must equal the combo/selectable row {combo_h}");
+        }
+        // Captions keep the main-GUI caption style (the spectrum panel's
+        // `trace:` is weak + 9 px): same size, weak tone - widening them to
+        // body size overflowed the default window width (v382 budget).
+        let cap = find("draw mode:");
+        assert_eq!(cap.2, 9.0, "draw mode: caption size");
+        assert_eq!(cap.3, ctx.global_style().visuals.weak_text_color(), "draw mode: caption tone = weak");
+        // The collapsed preview-route combo text is the body size too.
+        let route = t.iter().find(|x| x.0.contains("default (piano)")).expect("route combo text");
+        assert_eq!(route.2, body.2, "preview route combo text size");
+        // Source: no small-button / small-weak one-offs left in the roll body.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        let roll = v86_fn_region(prod, "fn roll_body(");
+        let active: Vec<&str> = roll.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let has = |n: &str| active.iter().any(|l| l.contains(n));
+        assert!(!has(concat!(".small_", "button(")), "roll toolbar buttons are plain kit buttons");
+        assert!(!has(concat!("selected_text(RichText::new(cur_label)", ".small()")), "route combo text is body size");
+    }
+
+    /// v565 (laws 6/7/8): the roll's hand-painted scrollbars wear the ONE kit
+    /// chrome - palette track + thumb at rest, the hot thumb face on hover
+    /// (the grid/mixer contract; the roll's forked consts had no hover).
+    #[test]
+    fn v565_roll_scrollbars_use_kit_chrome_with_hover() {
+        let (mut app, ctx) = v166_open_roll("v565sb");
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let pal = crate::kit::active_palette();
+        let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas painted");
+        let hbar_y = cv.max.y - 5.0;
+        let in_hbar = |r: &egui::Rect| r.center().y > cv.max.y - 10.0 && r.center().y < cv.max.y && r.width() > 10.0;
+        let (_, rects) = v565_roll_paint(&mut app, &ctx, vec![]);
+        assert!(rects.iter().any(|(r, f)| *f == pal.sb_track && r.width() > 100.0 && r.center().y > cv.max.y - 10.0), "h bar bed paints the kit sb_track");
+        assert!(rects.iter().any(|(r, f)| *f == pal.sb_thumb && in_hbar(r)), "resting h thumb = kit sb_thumb");
+        assert!(!rects.iter().any(|(r, f)| *f == pal.sb_thumb_hi && in_hbar(r)), "no hot face at rest");
+        // Hover the bar: the thumb takes the hot face.
+        let over = egui::pos2(cv.min.x + 80.0, hbar_y);
+        let mut got = false;
+        for _ in 0..3 {
+            let (_, r2) = v565_roll_paint(&mut app, &ctx, vec![moved(over)]);
+            got = r2.iter().any(|(r, f)| *f == pal.sb_thumb_hi && in_hbar(r));
+        }
+        assert!(got, "hovered h thumb paints kit sb_thumb_hi");
+        // Source: the forked roll consts are gone.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        assert!(!prod.contains(concat!("COL_ROLL_SB", "_THUMB")), "forked thumb const retired");
+        assert!(!prod.contains(concat!("COL_ROLL_SB", "_TRACK")), "forked track const retired");
+    }
+
+    /// v565 (laws 6/7/8): ruler bar numbers + the velocity-lane caption read
+    /// kit tokens - the roll's ruler numbers equal the main ruler's style
+    /// (size AND tone), and the lane caption is the palette muted tone.
+    #[test]
+    fn v565_roll_ruler_and_lane_text_use_kit_tokens() {
+        let (mut app, ctx) = v166_open_roll("v565rl");
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (texts, _) = v565_roll_paint(&mut app, &ctx, vec![]);
+        let from = texts.iter().rposition(|t| t.0.contains("Piano roll")).unwrap_or(0);
+        let t = &texts[from..];
+        // The roll's bar numbers: bare digits painted at the ruler band top.
+        let nums: Vec<_> = t
+            .iter()
+            .filter(|x| x.0.chars().all(|c| c.is_ascii_digit()) && !x.0.is_empty() && x.1.min.y < 160.0 && x.1.min.y > 120.0)
+            .collect();
+        assert!(!nums.is_empty(), "roll ruler numbers paint: {t:?}");
+        for n in &nums {
+            assert_eq!(n.2, crate::kit::RULER_NUM_PX, "{:?} ruler number size", n.0);
+            assert_eq!(n.3, crate::kit::RULER_NUM, "{:?} ruler number tone", n.0);
+        }
+        let cap = t.iter().find(|x| x.0.starts_with("velocity")).expect("lane caption");
+        assert_eq!(cap.3, crate::kit::active_palette().muted, "lane caption = palette muted");
+        // WCAG floor (law 8): the shared ruler tone on both beds it sits on.
+        let on_main = crate::kit::contrast_ratio(crate::kit::RULER_NUM, COL_RULER_BG);
+        let band = {
+            let a = crate::kit::SB_TRACK.a() as f32 / 255.0;
+            let c = COL_ROLL_CANVAS;
+            egui::Color32::from_rgb(
+                (c.r() as f32 * (1.0 - a)).round() as u8,
+                (c.g() as f32 * (1.0 - a)).round() as u8,
+                (c.b() as f32 * (1.0 - a)).round() as u8,
+            )
+        };
+        let on_roll = crate::kit::contrast_ratio(crate::kit::RULER_NUM, band);
+        assert!(on_main >= 3.0 && on_roll >= 3.0, "ruler number contrast main {on_main:.2} roll {on_roll:.2}");
+        // Source: both main ruler painters + the roll read the tokens, no GRAY literal.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 3, "main x2 + roll x1 size sites");
+        assert!(!prod.contains(concat!("COL_ROLL_BAR", "_TXT")), "forked roll ruler tone retired");
+        assert!(!prod.contains(concat!("COL_VEL_", "LABEL")), "forked lane caption tone retired");
+    }
+
     #[test]
     fn v463_roll_curve_type_strip_rides_toolbar_not_lane() {
         // The selected curve point's type strip is a TOOLBAR item (flow layout,
@@ -99497,6 +99896,137 @@ mod tests {
         assert_eq!(mixer_pan_dx(egui::vec2(0.0, -9.0), true), -9.0);
         assert_eq!(mixer_pan_dx(egui::vec2(-9.0, 0.0), false), -9.0);
         assert_eq!(mixer_pan_dx(egui::vec2(0.0, -9.0), false), 0.0);
+    }
+
+    /// v575 helper: REAL-mouse shift+wheel notches at `p` (SHIFT in the
+    /// input-state modifiers too, like winit), then drain the smoothing tail.
+    fn v575_shift_wheel(app: &mut App, ctx: &egui::Context, p: egui::Pos2, dy: f32) {
+        v460_frame_shift(app, ctx, vec![moved(p)]);
+        v460_frame_shift(app, ctx, v460_shift_notch(p, dy));
+        for _ in 0..4 {
+            v460_frame_shift(app, ctx, vec![moved(p)]);
+        }
+    }
+
+    /// v575 (card t_04a64130) matrix cell: piano roll, shift+wheel. The
+    /// roll's own router used to fold shift into the PLAIN branch (pitch
+    /// scroll) and, DOCKED, the global pre-pass stole the notch for the
+    /// timeline. Now shift+wheel pans the roll's TIME axis in both layouts
+    /// and touches neither the pitch scroll nor the timeline.
+    #[test]
+    fn v575_roll_shift_wheel_pans_time_floating_and_docked() {
+        for docked in [false, true] {
+            let mut app = headless_app("v575roll");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            let mut canvas = open_roll_headless(&mut app, &ctx);
+            if docked {
+                let ridx = app
+                    .dyn_wins
+                    .iter()
+                    .position(|w| w.kind == DynKind::Roll)
+                    .map(|n| 4 + n)
+                    .expect("roll slot");
+                app.piano_roll.as_mut().unwrap().vscroll_px = 100.0;
+                dock_at(&mut app, ridx, 0, egui::pos2(60.0, 200.0));
+                for _ in 0..6 {
+                    frame(&mut app, &ctx, vec![]);
+                }
+                assert!(is_docked(&app, ridx), "roll docked");
+                canvas = app.piano_roll.as_ref().unwrap().canvas_rect.expect("docked canvas");
+            }
+            let p = canvas.center();
+            app.piano_roll.as_mut().unwrap().scroll_sec = 4.0;
+            let (v0, s0, g0) = {
+                let r = app.piano_roll.as_ref().unwrap();
+                (r.vscroll_px, r.scroll_sec, app.hscroll)
+            };
+            v575_shift_wheel(&mut app, &ctx, p, -3.0);
+            let (v1, s1, g1) = {
+                let r = app.piano_roll.as_ref().unwrap();
+                (r.vscroll_px, r.scroll_sec, app.hscroll)
+            };
+            eprintln!("V575DIAG roll docked={docked}: scroll_sec {s0}->{s1} vscroll {v0}->{v1} hscroll {g0}->{g1}");
+            assert!(s1 > s0 + 0.05, "docked={docked}: shift+wheel pans the roll's time axis ({s0} -> {s1})");
+            assert!((v1 - v0).abs() < 0.01, "docked={docked}: pitch scroll untouched ({v0} -> {v1})");
+            assert!((g1 - g0).abs() < 0.01, "docked={docked}: the timeline behind it does not pan ({g0} -> {g1})");
+            v575_shift_wheel(&mut app, &ctx, p, 3.0);
+            let s2 = app.piano_roll.as_ref().unwrap().scroll_sec;
+            assert!(s2 < s1 - 0.05, "docked={docked}: opposite notch pans back ({s1} -> {s2})");
+        }
+    }
+
+    /// v575 matrix cell: the main timeline keeps shift+wheel where no
+    /// docked window hosts its own pan (negative control for the docked
+    /// yield: the bare grid still pans the arrangement).
+    #[test]
+    fn v575_grid_shift_wheel_still_pans_timeline() {
+        let mut app = headless_app("v575grid");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.hscroll = 300.0;
+        let g0 = app.hscroll;
+        let p = app.grid_vis.center();
+        v575_shift_wheel(&mut app, &ctx, p, -3.0);
+        assert!(app.hscroll > g0 + 5.0, "shift+wheel over the grid pans the timeline ({g0} -> {})", app.hscroll);
+    }
+
+    /// v575 matrix cell: DRUM grid. A SHIFT wheel over a step must not
+    /// paint its velocity (the step reader took ANY wheel event); the bare
+    /// wheel still does (positive control).
+    #[test]
+    fn v575_drum_step_ignores_shift_wheel_but_bare_wheel_paints() {
+        let mut app = headless_app("v575drum");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_drums = true;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (pp, ss, rect) = *app.drum_probe.first().expect("drum step painted");
+        app.drum.grid[pp][ss] = 60;
+        let c = rect.center();
+        frame(&mut app, &ctx, vec![moved(c)]);
+        v575_shift_wheel(&mut app, &ctx, c, 3.0);
+        assert_eq!(app.drum.grid[pp][ss], 60, "shift+wheel over a step leaves its velocity alone");
+        frame(&mut app, &ctx, vec![moved(c)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_ne!(app.drum.grid[pp][ss], 60, "the bare wheel still paints the step (positive control)");
+    }
+
+    /// v575 matrix cell: a DOCKED drum machine owns shift+wheel over its
+    /// body (its grid ScrollArea pans natively) — the global pre-pass must
+    /// not steal the notch for the arrangement timeline behind it.
+    #[test]
+    fn v575_docked_drums_shift_wheel_does_not_pan_timeline() {
+        let mut app = headless_app("v575dd");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_drums = true;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        dock_at(&mut app, 4, 1, egui::pos2(1380.0, 300.0));
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(is_docked(&app, 4) && app.dock_rects[4][2] > 8.0, "drums docked + painted");
+        let r = app.dock_rects[4];
+        let p = egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        app.hscroll = 300.0;
+        let g0 = app.hscroll;
+        v575_shift_wheel(&mut app, &ctx, p, -3.0);
+        assert!(
+            (app.hscroll - g0).abs() < 0.01,
+            "shift+wheel over a docked drum machine must not pan the timeline ({g0} -> {})",
+            app.hscroll
+        );
     }
 
     /// R1/router: shift+wheel is the mixer's sideways scroller over the
@@ -124430,6 +124960,150 @@ mod tests {
                 assert_eq!(app.hscroll, h0, "{label} docked={docked}: timeline pan untouched");
             }
         }
+    }
+
+    /// v541 helper: press-drag the published bar `rect` to its far end
+    /// (horizontal -> right, vertical -> down), then settle.
+    fn v541_drag_to_end(app: &mut App, ctx: &egui::Context, bar: egui::Rect, horizontal: bool) {
+        assert!(!bar.is_negative(), "the bar must be painted to drag it");
+        let (a, b) = if horizontal {
+            (egui::pos2(bar.min.x + 6.0, bar.center().y), egui::pos2(bar.max.x + 40.0, bar.center().y))
+        } else {
+            (egui::pos2(bar.center().x, bar.min.y + 6.0), egui::pos2(bar.center().x, bar.max.y + 40.0))
+        };
+        frame(app, ctx, vec![moved(a)]);
+        frame(app, ctx, vec![btn(a, egui::PointerButton::Primary, true)]);
+        for s in 1..=6 {
+            let f = s as f32 / 6.0;
+            frame(app, ctx, vec![moved(a + (b - a) * f)]);
+        }
+        frame(app, ctx, vec![btn(b, egui::PointerButton::Primary, false)]);
+        for _ in 0..4 {
+            frame(app, ctx, vec![]);
+        }
+    }
+
+    /// v541 helper: settle with the pointer inside the mixer panel.
+    fn v541_settle(app: &mut App, ctx: &egui::Context, n: usize) {
+        for _ in 0..n {
+            let r = app.dock_rects[3];
+            let p = if r[2] > 0.0 && r[3] > 0.0 {
+                egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+            } else {
+                egui::pos2(1160.0, 260.0)
+            };
+            frame(app, ctx, vec![moved(p)]);
+        }
+    }
+
+    fn v541_strip_rig(tag: &str, size: f32, n: usize) -> (App, egui::Context) {
+        let (mut app, ctx) = v475_rig(tag, 1, size, n);
+        v541_settle(&mut app, &ctx, 8);
+        (app, ctx)
+    }
+
+    /// AC (strip view, horizontal): a dock narrower than the 296 px strip
+    /// floor paints the shared floating bar on the bottom edge and dragging
+    /// it reaches the FULL extent (content_w - view_w); a dock that fits
+    /// paints none (negative control). The chrome is the same
+    /// `mix_float_bar` the vertical bar uses (audit pin below).
+    #[test]
+    fn v541_strip_horizontal_bar_reaches_full_extent() {
+        let (mut app, ctx) = v541_strip_rig("v541sh", 200.0, 8);
+        let panel = app.mix_panel_rect;
+        assert!(panel.width() < MIX_STRIP_CONTENT_W, "narrow dock {panel:?}");
+        let bar = app.mix_hsb_rect;
+        assert!(!bar.is_negative(), "overflow -> horizontal bar");
+        assert!(bar.max.y <= panel.max.y + 0.5 && bar.min.x >= panel.min.x - 0.5, "{bar:?} inside {panel:?}");
+        assert_eq!(app.mix_scroll_x, 0.0);
+        v541_drag_to_end(&mut app, &ctx, bar, true);
+        let gutter = if app.mix_sb_rect.is_negative() { 0.0 } else { MIX_SB_W };
+        let full = MIX_STRIP_CONTENT_W.max(panel.width() - gutter) - (panel.width() - gutter);
+        assert!(
+            (app.mix_scroll_x - full).abs() < 1.5,
+            "drag to the end covers the full content: {} vs {full}",
+            app.mix_scroll_x
+        );
+        // per-strip mode drives the selected strip's own offset
+        let (mut app2, ctx2) = v541_strip_rig("v541sp", 200.0, 8);
+        app2.mixer_scroll_linked = false;
+        v541_settle(&mut app2, &ctx2, 3);
+        let sel = app2.selected;
+        let hb = app2.mix_hsb_rect;
+        v541_drag_to_end(&mut app2, &ctx2, hb, true);
+        assert!(app2.mix_strip_off[sel] > 5.0, "{:?}", &app2.mix_strip_off[..3]);
+        assert!(app2.mix_scroll_x.abs() < 0.01, "shared offset untouched");
+        // negative control: fits -> no bar
+        let (wide, _c) = v541_strip_rig("v541sw", 373.0, 8);
+        assert!(wide.mix_hsb_rect.is_negative(), "fitting width -> no horizontal bar");
+    }
+
+    /// AC (columns view): a narrow, short floating mixer paints BOTH shared
+    /// bars and dragging each to its end reaches the full extent; a roomy
+    /// window with few columns paints neither.
+    #[test]
+    fn v541_columns_bars_reach_full_extent() {
+        let mut app = headless_app("v541col");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.n_tracks = 8;
+        v335_float_columns(&mut app, [300.0, 60.0, 260.0, 300.0]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let hb = app.mix_page_hsb_rect;
+        let vb = app.mix_page_vsb_rect;
+        assert!(!hb.is_negative() && !vb.is_negative(), "both bars: {hb:?} {vb:?}");
+        let rows = app.mix_geom.mixer_view;
+        let total = 8.0 * (MIX_COL_W + MIX_COL_GAP) - MIX_COL_GAP;
+        v541_drag_to_end(&mut app, &ctx, hb, true);
+        let h_full = total - rows.width();
+        assert!((app.mix_hscroll - h_full).abs() < 1.5, "h {} vs {h_full}", app.mix_hscroll);
+        let rows = app.mix_geom.mixer_view;
+        let v_full = MIX_COL_MIN_H - rows.height().max(160.0);
+        let vb = app.mix_page_vsb_rect;
+        v541_drag_to_end(&mut app, &ctx, vb, false);
+        assert!((app.mix_page_y - v_full).abs() < 1.5, "v {} vs {v_full}", app.mix_page_y);
+        // negative control
+        let mut roomy = headless_app("v541colr");
+        let ctx = egui::Context::default(); // fresh memory: window sizes persist per ctx
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut roomy);
+        roomy.show_master = false;
+        roomy.n_tracks = 2;
+        v335_float_columns(&mut roomy, [100.0, 5.0, 700.0, 820.0]);
+        for _ in 0..4 {
+            frame(&mut roomy, &ctx, vec![]);
+        }
+        assert!(
+            roomy.mix_page_hsb_rect.is_negative() && roomy.mix_page_vsb_rect.is_negative(),
+            "roomy: {:?} {:?} view {:?}",
+            roomy.mix_page_hsb_rect,
+            roomy.mix_page_vsb_rect,
+            roomy.mix_geom.mixer_view
+        );
+    }
+
+    /// Completeness: ONE shared renderer (law 6) draws all four mixer bars.
+    #[test]
+    fn v541_mixer_scroll_completeness_audit() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        for id in ["mix_vsb", "mix_hsb", "mixpage_hsb", "mixpage_vsb"] {
+            let needle = format!("{}\"{id}\",\n", "            ");
+            assert_eq!(prod.matches(&needle).count(), 1, "bar {id}: one mix_float_bar call");
+        }
+        assert_eq!(
+            prod.matches(concat!("ui.interact(hit, egui::Id::new(id), ", "Sense::drag())")).count(),
+            1,
+            "ONE bar interact site"
+        );
+        assert!(
+            !prod.contains(concat!("egui::Id::new(\"mix_sb_bar", "_hover\")")),
+            "the vertical bar's twin chrome stays retired"
+        );
     }
 
 }
