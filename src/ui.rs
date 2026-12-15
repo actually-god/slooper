@@ -16276,7 +16276,8 @@ impl App {
                             .speed(0.25)
                             .suffix(" beats")
                             .range(0.0..=len as f64 / beat_s),
-                    );
+                    )
+                    .on_hover_text("node position in beats (1 beat = one metronome tick) \u{b7} drag or type to move it \u{b7} stays between its neighbours");
                     if p_changed(&bb, before, &mut bt) {
                         n.t = (bt * beat_s).round().clamp(0.0, len as f64) as i64;
                         resort = Some(n.t);
@@ -16290,7 +16291,8 @@ impl App {
                             .speed(0.01)
                             .suffix(" s")
                             .range(0.0..=len as f64 / sr),
-                    );
+                    )
+                    .on_hover_text("node position in seconds \u{b7} drag or type to move it \u{b7} stays between its neighbours");
                     if p_changed(&bts, before, &mut ts) {
                         n.t = (ts * sr).round().clamp(0.0, len as f64) as i64;
                         resort = Some(n.t);
@@ -23738,7 +23740,10 @@ impl App {
             let sl = Slider::new(&mut nv, pd.min..=pd.max).text(&pd.label);
             // v29: no click union (drag-killer); bind_value_controls
             // reads slider_click_gestures for the RMB/dbl pair.
-            let mut resp = ui.add(sl);
+            let mut resp = ui.add(sl).on_hover_text(format!(
+                "{} \u{b7} drag to set \u{b7} range {}..{} \u{b7} right-click = automate, double-click = type a value",
+                pd.label, pd.min, pd.max
+            ));
             // v20 R3: right-click = automation asset for this
             // slider (owner = this track); double-click = Set value.
             // v507: the slider edits NATIVE units; the value menu / Set-value
@@ -46759,7 +46764,9 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 any = true;
             ui.horizontal(|ui| {
                 let before = app.gui_scale;
-                let r = ui.add(egui::Slider::new(&mut app.gui_scale, 0.7..=1.6).suffix("×"));
+                let r = ui
+                    .add(egui::Slider::new(&mut app.gui_scale, 0.7..=1.6).suffix("×"))
+                    .on_hover_text("interface scale 0.7\u{d7} \u{2013} 1.6\u{d7} \u{b7} drag or type to resize the whole UI \u{b7} applied live and saved");
                 if p_changed(&r, before, &mut app.gui_scale) {
                     app.save_config();
                 }
@@ -46773,7 +46780,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     egui::DragValue::new(&mut n)
                         .range(1..=MAX_LOOPS as i64)
                         .speed(1),
-                );
+                )
+                .on_hover_text(format!(
+                    "number of tracks (1\u{2013}{MAX_LOOPS}) \u{b7} drag or type \u{b7} shrinking prunes group members past the new count"
+                ));
                 if p_changed(&r, before, &mut n) {
                     app.n_tracks = n as usize;
                     app.selected = app.selected.min(app.n_tracks - 1);
@@ -47718,7 +47728,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                         egui::DragValue::new(&mut app.edo_n)
                             .range(1..=128)
                             .speed(1),
-                    );
+                    )
+                    .on_hover_text("divisions per octave (1\u{2013}128) \u{b7} drag or type \u{b7} sets the step size of the tuning grid");
                     ui.label(format!("(1 step = {:.2} cents)", 1200.0 / app.edo_n.max(1) as f64));
                 });
                 ui.horizontal(|ui| {
