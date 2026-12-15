@@ -30077,6 +30077,8 @@ impl App {
                 edge_slots: &edge_slots,
                 // v421: the mixer's own float window layer (see `covering_window_rects`).
                 mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
+                master_win: Some(egui::Id::new("master_out_window")),
+                params_win: Some(egui::Id::new("slooper_params_win")),
                 // v1: the resolve-time protected-anchor rejection (row
                 // 19) IS the contract; the paint-time overlap drop stays
                 // empty until the protected-rect registry lands.
@@ -110915,11 +110917,20 @@ mod tests {
             }
         }
         let p1 = crate::wake::pings();
-        assert_eq!(ok, 256, "the evt queue holds 256");
-        assert_eq!(
-            p1 - p0,
-            256,
-            "successful try_sends ping; a full queue (UI behind) adds NO wake storm"
+        // A still-alive background worker may land one stray event (steals a
+        // queue slot -> ok=255) or ping the process-global counter (+1..2)
+        // mid-loop, so pin the INVARIANTS, not exact counts: the queue is
+        // bounded at 256, every success pings, and the >=8 failed sends add
+        // NO pings (a ping-per-failure storm would give delta == 264).
+        assert!(
+            (248..=256).contains(&ok),
+            "the evt queue holds 256 (minus stray worker events): ok={ok}"
+        );
+        let delta = p1 - p0;
+        assert!(delta >= ok, "successful try_sends ping: delta={delta} ok={ok}");
+        assert!(
+            delta <= ok + 4,
+            "a full queue (UI behind) adds NO wake storm: delta={delta} ok={ok}"
         );
     }
 
@@ -121086,6 +121097,166 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    // ---- v820 (card t_e7f007bd): the L1 window-side plates ride their OWNER
+    // window's layer, so a floating window stacked over the mixer occludes
+    // them (v421 fixed only the L2 canvas layer) ------------------------
+
+    /// One frame; returns, per layer, the visual bounds of every shape that
+    /// layer holds THAT frame (read inside the run, before egui drains the
+    /// graphics) plus egui's back-to-front layer order.
+    fn v820_layers(
+        app: &mut App,
+        ctx: &egui::Context,
+    ) -> (Vec<egui::LayerId>, std::collections::HashMap<egui::LayerId, Vec<egui::Rect>>) {
+        let mut order = Vec::new();
+        let mut shapes = std::collections::HashMap::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                events: vec![],
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui_root(ui);
+                order = ui.ctx().memory(|m| m.layer_ids().collect());
+                for lid in &order {
+                    let b: Vec<egui::Rect> = ui.ctx().graphics(|g| {
+                        g.get(*lid)
+                            .map(|pl| pl.all_entries().map(|c| c.shape.visual_bounding_rect()).collect())
+                            .unwrap_or_default()
+                    });
+                    shapes.insert(*lid, b);
+                }
+                for ord in [egui::Order::Middle, egui::Order::Background] {
+                    let l1 = egui::LayerId::new(ord, egui::Id::new("slooper-theme-l1"));
+                    let b: Vec<egui::Rect> = ui.ctx().graphics(|g| {
+                        g.get(l1)
+                            .map(|pl| pl.all_entries().map(|c| c.shape.visual_bounding_rect()).collect())
+                            .unwrap_or_default()
+                    });
+                    shapes.insert(l1, b);
+                }
+            },
+        );
+        out.textures_delta.clear();
+        (order, shapes)
+    }
+
+    fn v820_pos(order: &[egui::LayerId], l: egui::LayerId) -> usize {
+        order.iter().position(|x| *x == l).expect("layer is in egui's stack")
+    }
+
+    /// AC (repro + controls, both mixer shapes): with analog active and the
+    /// mixer floated, the jack plates NEVER ride the shared area-less
+    /// Middle layer (egui draws that after every window), they paint on the
+    /// mixer window's OWN layer — so a window stacked over the mixer
+    /// (move_to_top) is drawn AFTER them, and the same window under the
+    /// mixer is drawn BEFORE them (the plates stay visible).
+    fn v820_float_pin(columns: bool, tag: &str) {
+        let (mut app, ctx) = v358_rig(tag, columns);
+        if !columns {
+            // A FLOATING strip mixer (the rig's strip shape is docked).
+            app.side_wins.dock[3] = [0, 1, 0];
+            app.side_wins.mixer = [600.0, 80.0, 400.0, 600.0];
+            app.mixer_view.float = MixerView::Strip;
+            for _ in 0..4 {
+                let _ = v338_frame(&mut app, &ctx, vec![]);
+            }
+        }
+        let rack = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        let mixer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 3u8)));
+        let legacy = egui::LayerId::new(egui::Order::Middle, egui::Id::new("slooper-theme-l1"));
+        let jacks = if columns { app.mix_geom.column_jack.clone() } else { app.mix_geom.strip_jack.clone() };
+        assert!(!jacks.is_empty(), "control: the mixer records jack plates");
+        let mut bb = egui::Rect::NOTHING;
+        for j in &jacks {
+            bb.extend_with(j.center());
+        }
+        let c = bb.center();
+        v421_place_rack(&mut app, &ctx, [c.x - 260.0, c.y - 120.0, 520.0 + bb.width(), 240.0 + bb.height()]);
+        ctx.move_to_top(rack);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let (order, shapes) = v820_layers(&mut app, &ctx);
+        assert!(shapes[&legacy].is_empty(), "no plate rides the shared Middle l1 layer: {:?}", shapes[&legacy]);
+        let win = ctx.memory(|m| m.area_rect(rack.id)).expect("rack window has an area");
+        assert!(
+            shapes[&mixer].iter().any(|r| win.intersects(*r)),
+            "pin geometry: plates (mixer layer) sit under the covering window {win:?}"
+        );
+        assert!(
+            v820_pos(&order, mixer) < v820_pos(&order, rack),
+            "the covering window draws AFTER the mixer's plates (occludes them)"
+        );
+        // Control B: the mixer on top — it draws after the rack, plates stay.
+        ctx.move_to_top(mixer);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let (order, shapes) = v820_layers(&mut app, &ctx);
+        assert!(v820_pos(&order, rack) < v820_pos(&order, mixer), "a window under the mixer hides nothing");
+        assert!(!shapes[&mixer].is_empty() && shapes[&legacy].is_empty());
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    #[test]
+    fn v820_column_plates_yield_to_a_window_stacked_over_the_mixer() {
+        v820_float_pin(true, "v820col");
+    }
+
+    #[test]
+    fn v820_strip_plates_yield_to_a_window_stacked_over_the_mixer() {
+        v820_float_pin(false, "v820strip");
+    }
+
+    /// AC (master section): a floated MASTER OUT window's analog meter /
+    /// fader dressing rides ITS OWN layer, never the shared Middle l1 one.
+    #[test]
+    fn v820_master_dressing_rides_the_master_window_layer() {
+        let (mut app, ctx) = v358_rig("v820mst", true);
+        app.show_master = true;
+        let midx = app.dyn_reg(DynKind::Master, "MASTER OUT".into());
+        if is_docked(&app, midx) {
+            float_out(&mut app, midx);
+        }
+        for _ in 0..6 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let legacy = egui::LayerId::new(egui::Order::Middle, egui::Id::new("slooper-theme-l1"));
+        let master = egui::LayerId::new(egui::Order::Middle, egui::Id::new("master_out_window"));
+        let (order, shapes) = v820_layers(&mut app, &ctx);
+        assert!(order.contains(&master), "control: the MASTER OUT window floats");
+        assert!(app.mix_geom.master_meter.width() > 1.0, "control: the meter face is recorded");
+        assert!(shapes[&legacy].is_empty(), "nothing rides the shared Middle l1 layer: {:?}", shapes[&legacy]);
+        assert!(!shapes[&master].is_empty(), "master dressing paints on the window's own layer");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (docked mixer): the docked strips' plates ride the Background l1
+    /// layer, strictly below every floating window — never the Middle one.
+    #[test]
+    fn v820_docked_plates_paint_below_floating_windows() {
+        let (mut app, ctx) = v358_rig("v820dock", false);
+        let legacy = egui::LayerId::new(egui::Order::Middle, egui::Id::new("slooper-theme-l1"));
+        let bg = egui::LayerId::new(egui::Order::Background, egui::Id::new("slooper-theme-l1"));
+        let rack = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        v421_place_rack(&mut app, &ctx, [100.0, 100.0, 400.0, 300.0]);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let (order, shapes) = v820_layers(&mut app, &ctx);
+        assert!(shapes[&legacy].is_empty(), "docked plates must not ride the Middle layer");
+        assert!(!shapes[&bg].is_empty(), "control: docked plates paint (Background l1)");
+        // egui draws by Order first: Background < Middle (windows), always.
+        assert!(bg.order < rack.order && order.contains(&rack), "floating windows draw above the docked plates");
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
     /// AC (docked mixer): the same yield holds when the mixer is the DOCKED
     /// strip panel — a floating window over it occludes the cables
     /// (every visible floating window is above a docked panel).
@@ -124947,7 +125118,7 @@ mod tests {
                         labels: None,
                         protected: &[],
                         edge_slots: &[],
-                        mixer_win: None,
+                        mixer_win: None, master_win: None, params_win: None,
                     };
                     let _ = paint(&frame);
                 });
