@@ -1439,6 +1439,13 @@ pub struct McpPending {
     pub prev: serde_json::Value,
 }
 
+impl McpPending {
+    /// Same clobber guard for next-start validation and for the actual save.
+    pub(crate) fn applies_to(&self, live: &serde_json::Value) -> bool {
+        live.get(&self.name).unwrap_or(&serde_json::Value::Null) == &self.prev
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
