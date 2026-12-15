@@ -675,7 +675,6 @@ impl AutoEdit {
 fn roll_fix_overlaps(
     pat: &mut Pattern,
     sel_notes: &mut Vec<usize>,
-    sel_anchor: &mut Option<usize>,
     drag_notes: &mut Vec<(usize, crate::midipat::Note)>,
     changed: &mut bool,
     newest: &[usize],
@@ -686,7 +685,6 @@ fn roll_fix_overlaps(
     }
     if !fix.remap.is_empty() {
         *sel_notes = sel_notes.iter().filter_map(|i| fix.remap.get(*i).copied().flatten()).collect();
-        *sel_anchor = sel_anchor.and_then(|i| fix.remap.get(i).copied().flatten());
         drag_notes.clear();
     }
     *changed = true;
@@ -698,7 +696,7 @@ fn roll_fix_overlaps(
 /// space draws a note, drag on a note moves its whole selection, drag a
 /// note's edges resizes it (loop-area-handle style), right-click opens
 /// the length menu (Shift+RMB deletes),
-/// Ctrl/Shift+drag on empty space rubber-band-selects. The window owns the
+/// Ctrl+drag on empty space rubber-band-selects. The window owns the
 /// full note-keyboard range through two scrollbars and closes with its X.
 struct PianoRoll {
     pat: Pattern,
@@ -725,8 +723,6 @@ struct PianoRoll {
     /// REBUILT on selection gestures — `pat.sort()` runs at save only, so
     /// indices stay valid while the window is open.
     sel_notes: Vec<usize>,
-    /// Shift-range anchor note.
-    sel_anchor: Option<usize>,
     /// Snapshot of the selected notes when a move-drag grabs: the group
     /// moves rigidly from these bases regardless of what the selection
     /// did mid-drag.
@@ -807,11 +803,9 @@ enum RollGesture {
         t0: f64,
         end0: f64,
     },
-    /// Rubber-band box from `from` to the pointer. `add` keeps the
-    /// previous selection (Ctrl/Shift held at press).
+    /// Rubber-band box from `from` to the pointer (replaces the selection).
     Marquee {
         from: egui::Pos2,
-        add: bool,
     },
     /// v105 (pb-3): freehand pitch curve being drawn ON a note (Z+drag,
     /// spec docs/SAMPLER-PITCH.md § 4). The in-flight stroke rides
@@ -5156,7 +5150,6 @@ impl App {
                     {
                         let n = r.sel_notes.len();
                         r.sel_notes.clear();
-                        r.sel_anchor = None;
                         r.sel_bend = None;
                         r.sel_nb_pt = None;
                         self.status = format!("deselected {n} note(s)");
@@ -5696,7 +5689,6 @@ impl App {
         let adj = roll_fix_overlaps(
             &mut roll.pat,
             &mut roll.sel_notes,
-            &mut roll.sel_anchor,
             &mut roll.drag_notes,
             &mut roll.changed,
             &newest,
@@ -17798,7 +17790,6 @@ impl App {
                         roll.pat.bpm = bpm;
                         roll.changed = true;
                         roll.sel_notes.clear();
-                        roll.sel_anchor = None;
                         roll.drag_notes.clear();
                         roll.gesture = RollGesture::None;
                         roll.sel_bend = None;
@@ -17890,7 +17881,7 @@ impl App {
                     }
                 }
                 roll.changed = true;
-                let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_anchor, &mut roll.drag_notes, &mut roll.changed, &nw) };
+                let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &nw) };
                 self.status = format!(
                     "octave {} \u{b7} {} note(s){}",
                     if octave > 0 { "up" } else { "down" },
@@ -18290,7 +18281,6 @@ impl App {
             roll.pat.bends.clear();
             roll.pat.bend_segs.clear();
             roll.sel_notes.clear();
-            roll.sel_anchor = None;
             roll.changed = true;
             // v38 R6: a destructive button says it landed.
             self.status = "pattern cleared \u{b7} the clip on the grid plays empty now too".into();
@@ -18355,7 +18345,6 @@ impl App {
                 None => self.save_piano_roll(&mut roll.pat, sel),
             }
             roll.sel_notes.clear();
-            roll.sel_anchor = None;
         }
         if !open {
             // The X closes the roll for real (was: reopened next frame,
@@ -19958,7 +19947,6 @@ impl App {
         // note surface. Returns (notes, glides) deleted.
         let sweep_step = |pat: &mut Pattern,
                           sel: &mut Vec<usize>,
-                          anchor: &mut Option<usize>,
                           sel_bend: &mut Option<usize>,
                           a: egui::Pos2,
                           b: egui::Pos2|
@@ -19976,7 +19964,7 @@ impl App {
                         }
                     }
                 } else if let Some((i, _, _)) = note_hit(&pat.notes, &pat.note_bends, p) {
-                    roll_remove_note_at(pat, sel, anchor, i);
+                    roll_remove_note_at(pat, sel, i);
                     dn += 1;
                 }
             }
@@ -20319,7 +20307,7 @@ impl App {
                             // v105: the retired lane creates NOTHING — a
                             // miss in the orphan strip rubber-bands like
                             // empty grid (new curves draw on the note).
-                            roll.gesture = RollGesture::Marquee { from: pt, add: false };
+                            roll.gesture = RollGesture::Marquee { from: pt };
                         }
                     }
                 } else if in_vel(pt) && vel_curve_now {
@@ -20336,7 +20324,6 @@ impl App {
                     if let Some(i) = vel_hit_at(&roll.pat.notes, pt) {
                         if !roll.sel_notes.contains(&i) {
                             roll.sel_notes = vec![i];
-                            roll.sel_anchor = Some(i);
                         }
                         roll.gesture = RollGesture::VelDrag { idx: i };
                         let v = vel_at_y(pt.y);
@@ -20353,10 +20340,7 @@ impl App {
                         }
                         roll.changed = true;
                     } else {
-                        roll.gesture = RollGesture::Marquee {
-                            from: pt,
-                            add: false,
-                        };
+                        roll.gesture = RollGesture::Marquee { from: pt };
                     }
                 } else if in_vel_handle(pt) {
                     // v271 (t_e1e33b3c): the seam grab band resizes the
@@ -20380,7 +20364,6 @@ impl App {
                     let (idx, _, _) = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt).unwrap();
                     if !roll.sel_notes.contains(&idx) {
                         roll.sel_notes = vec![idx];
-                        roll.sel_anchor = Some(idx);
                     }
                     let nm = note_name(roll.pat.notes[idx].note);
                     let row = roll.pat.notes[idx].note as i32;
@@ -20423,7 +20406,6 @@ impl App {
                     // note too — grab -> drag stays two gestures from cold.
                     if !roll.sel_notes.contains(&idx) {
                         roll.sel_notes = vec![idx];
-                        roll.sel_anchor = Some(idx);
                     }
                     roll.gesture = RollGesture::NbPt { idx, pi };
                     // v264 (card t_0dc36e26): grabbing a point SELECTS it —
@@ -20482,7 +20464,6 @@ impl App {
                             };
                             if !roll.sel_notes.contains(&idx) {
                                 roll.sel_notes = vec![idx];
-                                roll.sel_anchor = Some(idx);
                             }
                             roll.gesture = RollGesture::Resize {
                                 idx,
@@ -20505,13 +20486,11 @@ impl App {
                                     None => roll.sel_notes.push(idx),
                                 }
                                 roll.sel_notes.sort_unstable();
-                                roll.sel_anchor = Some(idx);
                             } else if !roll.sel_notes.contains(&idx) {
                                 // v386: the Shift range-select that lived
                                 // here is RETIRED (Shift+LMB paints now; the
                                 // paint branch above takes the press first).
                                 roll.sel_notes = vec![idx];
-                                roll.sel_anchor = Some(idx);
                             }
                             // Group move: snapshot every selected
                             // note; drag moves them all.
@@ -20552,10 +20531,7 @@ impl App {
                             // Rubber-band on empty space (v386: Ctrl/Cmd
                             // only — Shift paints). Ctrl adds nothing
                             // special: a plain marquee replaces.
-                            roll.gesture = RollGesture::Marquee {
-                                from: pt,
-                                add: false,
-                            };
+                            roll.gesture = RollGesture::Marquee { from: pt };
                         } else {
                             // Draw a new note (drag lengthens it).
                             let st = tick_of(snap(sec));
@@ -20569,7 +20545,6 @@ impl App {
                             bend: None,});
                             let idx = roll.pat.notes.len() - 1;
                             roll.sel_notes = vec![idx];
-                            roll.sel_anchor = Some(idx);
                             roll.drag_notes.clear();
                             roll.gesture = RollGesture::Move {
                                 idx,
@@ -20653,7 +20628,6 @@ impl App {
                             let (dn, dg) = sweep_step(
                                 &mut roll.pat,
                                 &mut roll.sel_notes,
-                                &mut roll.sel_anchor,
                                 &mut roll.sel_bend,
                                 a,
                                 pt,
@@ -20989,7 +20963,7 @@ impl App {
                     if self.preview_running() && self.roll_hold.is_none() {
                         *preview = true;
                     }
-                } else if let RollGesture::Marquee { from, add } = roll.gesture {
+                } else if let RollGesture::Marquee { from } = roll.gesture {
                     let box_r = egui::Rect::from_two_pos(from, pt);
                     let hits: Vec<usize> = roll
                         .pat
@@ -21008,17 +20982,7 @@ impl App {
                         })
                         .map(|(i, _)| i)
                         .collect();
-                    if add {
-                        for h in hits {
-                            if !roll.sel_notes.contains(&h) {
-                                roll.sel_notes.push(h);
-                            }
-                        }
-                        roll.sel_notes.sort_unstable();
-                    } else {
-                        roll.sel_notes = hits;
-                    }
-                    roll.sel_anchor = roll.sel_notes.first().copied();
+                    roll.sel_notes = hits;
                     self.status = format!("selected {} note(s) by box", roll.sel_notes.len());
                 } else if let RollGesture::Paint { row, vlo, vhi, n } = roll.gesture {
                     // v386: the release frame's final pointer position still
@@ -21059,7 +21023,6 @@ impl App {
                         let (a, b) = sweep_step(
                             &mut roll.pat,
                             &mut roll.sel_notes,
-                            &mut roll.sel_anchor,
                             &mut roll.sel_bend,
                             if live { prev } else { from },
                             pt,
@@ -21231,7 +21194,7 @@ impl App {
                 } else if was_move && roll.changed {
                     // v308: the dropped notes win same-pitch ties.
                     let newest = roll.sel_notes.clone();
-                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_anchor, &mut roll.drag_notes, &mut roll.changed, &newest);
+                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = if was_fresh {
                         "note placed \u{b7} wheel over it = velocity".into()
                     } else {
@@ -21242,7 +21205,7 @@ impl App {
                     }
                 } else if was_resize && roll.changed {
                     let newest = roll.sel_notes.clone();
-                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_anchor, &mut roll.drag_notes, &mut roll.changed, &newest);
+                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = "note length changed \u{b7} drag the yellow caps".into();
                     if !adj.is_empty() {
                         self.status.push_str(&format!(" \u{b7} {adj}"));
@@ -21618,7 +21581,7 @@ impl App {
         }
         roll.sel_notes = idxs.clone();
         roll.changed = true;
-        let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_anchor, &mut roll.drag_notes, &mut roll.changed, &idxs);
+        let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &idxs);
         self.status = format!("pasted {} note(s) at the playhead", clip.len());
         if !adj.is_empty() {
             self.status.push_str(&format!(" \u{b7} {adj}"));
@@ -21704,7 +21667,6 @@ impl App {
                     canvas_rect: None,
                     new_vel: 100,
                     sel_notes: Vec::new(),
-                    sel_anchor: None,
                     drag_notes: Vec::new(),
                     focused: true,
                     win_rect: None,
@@ -21798,7 +21760,6 @@ impl App {
         rb.edit_asset = Some(id);
         rb.changed = false;
         rb.sel_notes.clear();
-        rb.sel_anchor = None;
         rb.drag_notes.clear();
         rb.gesture = RollGesture::None;
         rb.sel_bend = None;
@@ -35661,7 +35622,6 @@ fn roll_paint_extend(
 fn roll_remove_note_at(
     pat: &mut Pattern,
     sel_notes: &mut Vec<usize>,
-    sel_anchor: &mut Option<usize>,
     i: usize,
 ) {
     if i >= pat.notes.len() {
@@ -35674,11 +35634,6 @@ fn roll_remove_note_at(
             *s -= 1;
         }
     }
-    *sel_anchor = match *sel_anchor {
-        Some(a) if a == i => None,
-        Some(a) if a > i => Some(a - 1),
-        o => o,
-    };
 }
 
 /// v386: the sample points of the segment `a`→`b`, about 1 px apart and
@@ -57489,7 +57444,6 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             sel_notes: Vec::new(),
-            sel_anchor: None,
             drag_notes: Vec::new(),
             focused: false,
             win_rect: None,
@@ -57761,7 +57715,6 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             sel_notes: Vec::new(),
-            sel_anchor: None,
             drag_notes: Vec::new(),
             focused: true,
             win_rect: None,
@@ -94036,7 +93989,6 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             sel_notes: Vec::new(),
-            sel_anchor: None,
             drag_notes: Vec::new(),
             focused: false,
             win_rect: None,
@@ -109679,10 +109631,12 @@ mod tests {
         // set reads — the 11 PER-EVENT linear sites must survive verbatim.
         // v265 (card t_0dc36e26) adds a 12th: the curve-dot selection prune
         // reads sel_notes membership once per event, same per-event idiom.
+        // t_1919f193 retired the dead Marquee{add} arm (its `!sel_notes.contains`
+        // was unreachable — every marquee replaces the selection): 12 -> 11.
         assert_eq!(
             prod.matches(concat!("roll.sel_notes.", "contains(")).count(),
-            12,
-            "the per-event linear sites survive as-is (13 minus the 2 paint loops, plus v265's prune)"
+            11,
+            "the per-event linear sites survive as-is (13 minus the 2 paint loops, plus v265's prune, minus the retired Marquee add arm)"
         );
     }
 
