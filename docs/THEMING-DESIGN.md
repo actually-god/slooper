@@ -910,7 +910,8 @@ widget rect:
 - `indicator` — `cap` (fader: a cap rect at the value position) or `pointer`
   (knob: a line at `angle(value)`), computed by the engine from the SAME
   normalized value the base widget uses, clamped 0..1;
-- `hide_base_indicator: bool` — suppresses the base fill/handle ONLY when an
+- `hide_base_indicator: bool` — **RETIRED v900 (superseded by v392 `replace`;
+  parsed, ignored, one deprecation diag).** Original v331 intent: suppress the base fill/handle ONLY when an
   indicator is present. Numeric/dB readouts are NEVER suppressible: a skin
   may replace how a value LOOKS on the control, never that it is readable.
 
@@ -1136,7 +1137,7 @@ for the engine card's reference; not a PR, never merged.
 2. **Schema keys:** `overlay: { elements: [ { id, layer: "surface"|"canvas",
    anchors: [...], when (optional visibility expression), primitives: [...] }
    ] }` and `skins: { fader|knob|toggle|led: { chrome: {...}, indicator:
-   "cap"|"pointer"|null, hide_base_indicator: bool } }` — additive top-level
+   "cap"|"pointer"|null, hide_base_indicator: bool (retired v900) } }` — additive top-level
    keys, no ABI bump (§ 11.6); `theme_schema.jsonc` gains both blocks with
    `// example:` lines (the D8 single-source rule: every key appears in the
    schema AND `docs/THEMING.md` — a pin enforces it).
