@@ -300,7 +300,8 @@ mod tests {
     #[test]
     fn v389_denominator_fits_one_sample_rule() {
         assert!(denominator_fits(48_000, 120, MAX_DENOMINATOR));
-        // 20 bpm @ 8 kHz is slow (fits); an absurdly low rate cannot hold 1/1024.
+        // 999 bpm @ 8 kHz: a 1/1024 note is 1.875 samples (fits); at 1 kHz it
+        // is 0.23 samples, so only the coarser 1/16 still fits.
         assert!(denominator_fits(8_000, 999, MAX_DENOMINATOR)); // 1.875 samples
         assert!(!denominator_fits(1_000, 999, MAX_DENOMINATOR));
         assert!(denominator_fits(1_000, 999, 16));
