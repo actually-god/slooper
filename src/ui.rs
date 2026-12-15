@@ -30259,7 +30259,9 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
             .strong()
             .small(),
     )
-    .min_size(egui::vec2(crate::kit::TB_TOGGLE_WIDE_W, 0.0));
+    // v514: the group toggle is a TB_BTN_H sibling of METRO / LOOP REC / COUNT-IN
+    // (it was 18 px beside their 20 — min_size height 0 let the small text decide).
+    .min_size(egui::vec2(crate::kit::TB_TOGGLE_WIDE_W, crate::kit::TB_BTN_H));
     ui.add_enabled_ui(!mem.is_empty(), |ui| {
         let g_resp = ui
             .add(g_btn)
@@ -41792,6 +41794,9 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     // narrower than the old dockless canvas; unwrapped it silently pushed
     // the fade-out slider past the clip rect (invisible, unclickable).
     ui.horizontal_wrapped(|ui| {
+        // v514: every cell of the strip centres on ONE line — the row height is
+        // fixed up front (the strip's tallest cell: the slider's value box).
+        ui.set_row_height(crate::kit::CLIP_ROW_H);
         // v30-batch-2: keep the strip COMPACT — with the side windows
         // docked by default the canvas is ~500 px, and a Slider's
         // Extend-mode text label makes unwrapped rows overflow silently.
@@ -42223,7 +42228,12 @@ const RULER_HANDLE_HIT: f32 = 8.0;
 /// plus a filled triangle). No font-glyph dependency — the skip
 /// characters tofu in the default font.
 fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_at_least(egui::vec2(22.0, 19.0), egui::Sense::click());
+    // v514: ONE row height with its neighbours — a 19 px cell grew the toolbar row
+    // past the 18 px interact height, so every widget after it centred 0.5 px low.
+    let (r, resp) = ui.allocate_at_least(
+        egui::vec2(22.0, ui.spacing().interact_size.y),
+        egui::Sense::click(),
+    );
     let p = ui.painter();
     if resp.hovered() || resp.clicked() {
         p.rect_filled(
@@ -125231,3 +125241,8 @@ mod v507_synth_native_range_pins;
 #[cfg(test)]
 #[path = "ui/v513_main_style_tests.rs"]
 mod v513_main_style_pins;
+
+// v514: main-GUI row alignment pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v514_main_align_tests.rs"]
+mod v514_main_align_pins;
