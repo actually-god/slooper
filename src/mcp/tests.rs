@@ -1316,10 +1316,31 @@ fn v810_tool_error_constructors_match_error_kinds() {
     assert_eq!(unemitted, [&"read_only"], "only the latch kind is not a ToolError constructor");
 }
 
-/// v810: print one live token so the sweep card can verify the derivation
-/// claim in `gen_token`'s doc (the 2nd 64-bit word is a pure function of the
-/// 1st). Not an assertion about the defect — that is tracked on its own card.
+/// v860: the MCP scope's zero-external-caller items stay narrow. Each was
+/// `pub` with no user outside its own file (grep over src/, tests/, examples/
+/// on the sweep date); `pub` hides that from dead_code/unused. Re-widening one
+/// without a real external caller goes red here. `Cond`/`PlanStep`/`Cli` stay
+/// `pub` only because pub signatures name them (private_interfaces lint).
+/// Needles are concat!-split so this file can never match itself (v154).
 #[test]
-fn v810_gen_token_sample_for_the_card() {
-    eprintln!("v810 token sample: {}", super::gen_token());
+fn v860_mcp_scope_private_items_stay_private() {
+    let pubw = concat!("p", "ub ");
+    let files: [(&str, &str, &[&str]); 5] = [
+        ("http", include_str!("http.rs"), &["fn host_ok", "fn origin_ok", "fn token_ok"]),
+        ("rpc", include_str!("rpc.rs"), &["const PROTOCOLS", "fn ok_resp"]),
+        (
+            "script",
+            include_str!("script.rs"),
+            &["fn of_tool", "fn effective_vars", "struct NoSleep"],
+        ),
+        ("script_cli", include_str!("script_cli.rs"), &["struct HttpTransport"]),
+        ("mcp_plugins", include_str!("../mcp_plugins/mod.rs"), &["const MIDI_MAX_GROW_BARS"]),
+    ];
+    for (file, src, decls) in files {
+        for d in decls {
+            let needle = format!("{pubw}{d}");
+            let widened = src.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(&needle));
+            assert!(!widened, "{file}: `{d}` was re-widened to pub - it has no external caller (v860)");
+        }
+    }
 }
