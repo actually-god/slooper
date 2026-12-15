@@ -312,8 +312,14 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
             // ~zero error and the strict-less scan picked the EARLIEST
             // (lo = base - search/2) every frame, so the analysis cursor
             // crept backwards and a "compressed" stretch came out LONGER
-            // than the source. The penalty is negligible against real
-            // signal errors (hundreds) and only decides exact ties.
+            // than the source. The penalty is ABSOLUTE (1e-6 per squared
+            // sample of deviation) while `err` scales with the square of the
+            // input gain, so it is NOT gain-invariant: measured 2026-12-15 on
+            // a 220 Hz tone + noise at factor 0.86, 48000 -> 41984 samples at
+            // unit gain but 42304 at gain <= 0.3 (identical to penalty 0) —
+            // the same material stretches to a different length depending on
+            // its level (follow-up card filed; the v63 pins hold at unit
+            // gain only).
             let mut best_score = f64::MAX;
             for cand in (lo..=hi).step_by(2) {
                 let mut err = 0.0f64;
