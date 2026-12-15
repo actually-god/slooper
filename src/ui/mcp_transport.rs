@@ -7,8 +7,9 @@
 //! write rides the exact seam the mouse path uses —
 //!
 //! - play / stop  → the engine's direct transport atomics + `transport_evt`
-//!   (the SAME mirror body `Evt::Transport` runs; PlayAll semantics: at or
-//!   past the end restarts at the top, auditions clear before a real run),
+//!   (the SAME mirror body `Evt::Transport` runs; PlayAll semantics: play
+//!   starts AT the playhead and rolls past the project end until STOP
+//!   (v474); auditions clear before a real run),
 //! - position     → `Engine::seek_to` (clamped only by SEEK_MAX (v456), the echo names
 //!   the OBSERVED position),
 //! - loop         → `set_loop_tl` (v210 ONE home),
@@ -47,8 +48,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
         name: "transport.get",
         description: "The live transport: playing, recording (+ which tracks are \
                       record-armed), playhead position (samples, seconds, 1-based bar.beat), \
-                      project length, loop on/region, grid tempo (bpm) and beats per \
-                      measure, metronome on/off, engine sample rate. Read-only.",
+                      project length (the CONTENT length - end of the last clip/asset; the \
+                      playhead is not capped there), loop on/region, grid tempo (bpm) and \
+                      beats per measure, metronome on/off, engine sample rate. Read-only.",
         schema: json!({"type": "object", "properties": {}}),
         read: true,
         destructive: false,
@@ -62,8 +64,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
                       the bpm/beat boxes). Every field is optional but at least one is \
                       required; all are validated BEFORE any is applied, and applied in \
                       the order tempo, loop, metronome, position, playing (so a seek + \
-                      play starts from the new position). `playing:true` at/past the \
-                      project end restarts from the top (the PLAY button's rule). \
+                      play starts from the new position). `playing:true` starts AT the \
+                      playhead and rolls on past the project end until STOP (v474: no \
+                      restart at the top; loop still wraps at the loop region). \
                       Position is ONE of `position` (engine samples), `seconds` or \
                       `bar` (1-based bar number, seeks to its start). Echoes the \
                       observed post-change transport.",
@@ -71,7 +74,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
             "type": "object",
             "properties": {
                 "playing": {"type": "boolean", "description": "true = PLAY (from the playhead), false = STOP (the playhead holds)"},
-                "position": {"type": "integer", "description": "playhead in engine samples (>= 0; clamped a little past the project end)"},
+                "position": {"type": "integer", "description": "playhead in engine samples (>= 0; no project-end cap - only the SEEK_MAX sanity bound applies (v456/v561))"},
                 "seconds": {"type": "number", "description": "playhead in seconds (alternative to position)"},
                 "bar": {"type": "integer", "description": "playhead to the start of this 1-based bar of the grid (alternative to position)"},
                 "loop": {"type": "boolean", "description": "loop checkbox: the playhead wraps at the loop region end"},
