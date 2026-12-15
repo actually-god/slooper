@@ -834,6 +834,41 @@ mod tests {
         );
     }
 
+    /// v940 (t_003e6fe2): tests/e2e.rs carries `#[ignore = "slow-tier: …"]`
+    /// pins (v186 live-JACK fan-out) that every `--lib`-scoped runner skips —
+    /// scripts/test-full.sh must give them their own ACTIVE step, and the CI
+    /// non-mirroring decision must stay documented beside it.
+    #[test]
+    fn v940_test_full_runs_the_e2e_slow_tier() {
+        let full = w11_repo_file("scripts/test-full.sh");
+        let active: Vec<&str> = full.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+        let step = active
+            .iter()
+            .find(|l| l.contains("run_step e2e-slow "))
+            .expect("test-full.sh lost its active e2e-slow step");
+        for needle in ["--test e2e", "--locked", "--ignored"] {
+            assert!(step.contains(needle), "e2e-slow step lacks `{needle}`: {step}");
+        }
+        assert!(!step.contains("--lib"), "e2e-slow step must target the e2e binary, not --lib: {step}");
+        // the vacuous-run guard (a run that reports no passing pin must fail)
+        assert!(
+            active.iter().any(|l| l.contains("NO slow-tier e2e pin reported ok")),
+            "e2e-slow step lost its vacuous-run guard"
+        );
+        // CI disposition stays stated in the step's comment block
+        assert!(
+            full.contains("NOT mirrored in .github/workflows/ci.yml"),
+            "e2e-slow step must document the CI disposition"
+        );
+        // the pin it exists for is still an ignored slow-tier e2e test
+        let e2e = w11_repo_file("tests/e2e.rs");
+        let at = e2e.find("fn e2e_v186_rt_fanout_live_mix").expect("v186 e2e pin");
+        assert!(
+            e2e[..at].rsplit("#[test]").next().unwrap().contains("#[ignore = \"slow-tier:"),
+            "v186 must stay an ignored slow-tier pin (or this runner has nothing to run)"
+        );
+    }
+
     #[test]
     fn gpl2_notice_points_at_the_on_media_text_file() {
         let n = w11_repo_file("synths/THIRD-PARTY-NOTICES.md");
