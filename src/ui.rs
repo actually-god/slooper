@@ -41185,20 +41185,11 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // row overflows. `TOOLBAR_SCROLL_EXTENT` = (content, viewport).
         let tb_out = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                // The bar's reserved height must not ANIMATE in (a layout
-                // that creeps for ~80 ms shifts every row under the toolbar).
-                // egui animates the bar's reserved height off the CONTEXT
-                // style: zero it for this call only (restored below) so the
-                // rows under the toolbar land at their final y on frame 1.
-                let prev_anim = ui.ctx().global_style().animation_time;
-                ui.ctx().global_style_mut(|s| s.animation_time = 0.0);
-                let r = crate::kit::solid_scroll(
+                crate::kit::solid_scroll(
                     ui,
                     |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, true]),
                     |ui| grid_toolbar(ui, app),
-                );
-                ui.ctx().global_style_mut(|s| s.animation_time = prev_anim);
-                r
+                )
             })
             .inner;
         ui.ctx().data_mut(|d| {
@@ -123243,6 +123234,9 @@ mod tests {
         let i = m.insert(2).expect("insert section at bar 2");
         m.set(i, 90, 3, 4, 1).expect("90 bpm 3/4");
         app.set_tempo_map(m);
+        frame(&mut app, &ctx, vec![]);
+        // v512: the toolbar scroll area learns its content height on its
+        // first frame, so the ruler settles one frame later - settle first.
         frame(&mut app, &ctx, vec![]);
         (app, ctx)
     }
