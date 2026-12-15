@@ -21,6 +21,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The playhead is no longer capped at the last bar.** It can be placed
+  past the end of the content, and the transport keeps rolling until you
+  stop it, whether the project is empty or not. The timeline grid grows
+  with the playhead and the scroll. (PRs #490, #497, #513)
 - **Hosted plugins now follow the project's tempo.** VST2, VST3 and CLAP
   plugins used to run at a fixed 120 BPM in 4/4 whatever the project said, so
   tempo-synced delays, LFOs and arpeggiators drifted off the beat. Slooper now
