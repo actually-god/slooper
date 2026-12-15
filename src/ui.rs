@@ -14498,8 +14498,11 @@ impl App {
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
                                     ui.set_width(PICK_MASTER_W);
+                                    // v588 (law 6/7): the section label was a
+                                    // 10 px one-off next to the MIXER / T#
+                                    // labels' 9 px strong+small — one size now.
                                     ui.label(
-                                        RichText::new("MASTER").strong().small().size(10.0),
+                                        RichText::new("MASTER").strong().small(),
                                     );
                                     let fv = target_preview_frac(self, track, crate::automation::TARGET_MASTER_VOL);
                                     bind_fader_cell(
@@ -16070,7 +16073,12 @@ impl App {
             // flow layout above the canvas, so it cannot overlap it at any
             // window size). Same widget family + wording as the roll's;
             // persisted in Config `auto_draw_mode` (its own switch).
-            ui.label(RichText::new("draw mode:").weak().small())
+            // v588 (card t_e3c972ee, UI sweep automation-style): the
+            // manager's row captions ride the ONE caption-in-a-control-row
+            // helper (law 6/7) — the roll toolbar's `kit::caption` (v582)
+            // is the reference; this label was a raw weak+small twin with
+            // the baseline drift the helper exists to kill.
+            crate::kit::caption(ui, "draw mode:", false)
                 .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
             for (m, name, tip) in [
                 (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 1% of the range, each node carrying its best curvature"),
@@ -16095,7 +16103,8 @@ impl App {
         });
         let shown = filtered_targets(targets, &q);
         ui.horizontal(|ui| {
-                    ui.label("target");
+                    // v588: field captions ride kit::caption (law 6/7).
+                    crate::kit::caption(ui, "target", false);
                     let cur = targets
                         .iter()
                         .find(|(id, _)| id == &ed.target)
@@ -16228,7 +16237,8 @@ impl App {
                     // beats-per-measure, entering the mode rounds to whole
                     // bars, and the length DragValue can never leave the
                     // beat grid.
-                    ui.label("length");
+                    // v588: caption via kit::caption (law 6/7).
+                    crate::kit::caption(ui, "length", false);
                     egui::ComboBox::from_id_salt("auto_len_unit")
                         .selected_text(if ed.len_bars { "bars" } else { "sec" })
                         .show_ui(ui, |ui| {
@@ -16278,14 +16288,13 @@ impl App {
                                 id = ed.target
                             );
                         }
-                        ui.label(
-                            RichText::new(format!(
-                                "= {:.2} s @ {} bpm",
-                                ed.len_samples as f64 / sr,
-                                bpm
-                            ))
-                            .weak()
-                            .small(),
+                        // v588: the reading is a control-row caption —
+                        // kit::caption (law 6/7), same family as the field
+                        // labels around it.
+                        crate::kit::caption(
+                            ui,
+                            format!("= {:.2} s @ {} bpm", ed.len_samples as f64 / sr, bpm),
+                            false,
                         );
                     } else {
                         let mut secs = ed.len_samples as f64 / sr;
@@ -16310,7 +16319,8 @@ impl App {
                     }
                 });
         ui.horizontal(|ui| {
-                    ui.label("name");
+                    // v588: caption via kit::caption (law 6/7).
+                    crate::kit::caption(ui, "name", false);
                     if ui
                         .add(egui::TextEdit::singleline(&mut ed.name).desired_width(160.0))
                         .on_hover_text(
@@ -16768,7 +16778,8 @@ impl App {
         let mut resort: Option<i64> = None;
         ui.horizontal(|ui| {
             if let Some(n) = ed.nodes.get_mut(ed.sel) {
-                ui.label(format!("node {}", ed.sel + 1));
+                // v588: caption via kit::caption (law 6/7).
+                crate::kit::caption(ui, format!("node {}", ed.sel + 1), false);
                 if bars_mode {
                     // v26: bars mode edits BEATS (1 beat = the
                     // metronome's finest whole unit here).
@@ -16804,11 +16815,16 @@ impl App {
                 }
                 let mut vv = n.v;
                 let before = vv;
-                let bv = ui.add(
-                    egui::DragValue::new(&mut vv)
-                        .speed(0.002)
-                        .range(rmin..=rmax),
-                );
+                let bv = ui
+                    .add(
+                        egui::DragValue::new(&mut vv)
+                            .speed(0.002)
+                            .range(rmin..=rmax),
+                    )
+                    // v588 (law 6/7, v581 hover contract): the value cell was
+                    // the row's only un-hovered control — its siblings (the
+                    // position cells above) name what they do + the gesture.
+                    .on_hover_text("node value \u{b7} drag or type to set it \u{b7} stays inside the target's range");
                 if p_changed(&bv, before, &mut vv) {
                     n.v = vv;
                     ed.changed = true;
@@ -16820,10 +16836,15 @@ impl App {
                 let before = cc;
                 let bc = ui
                     .add_sized(
-                        [140.0, 18.0],
+                        // v588 (law 6/7): the ONE parameter-row slider cell —
+                        // the clip-props strip's v513 kit token family
+                        // (CLIP_SLIDER_*), was a 140x18 one-off with no
+                        // explicit trailing fill.
+                        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
                         egui::Slider::new(&mut cc, -1.0..=1.0)
                             .text("curve")
-                            .custom_formatter(|v, _| format!("{v:+.2}")),
+                            .custom_formatter(|v, _| format!("{v:+.2}"))
+                            .trailing_fill(true),
                     )
                     .on_hover_text(
                         "curvature of the segment arriving at this node: 0 straight \u{b7} \
@@ -16836,7 +16857,12 @@ impl App {
                     ed.changed = true;
                 }
                 if ui
-                    .button("delete")
+                    // v588 (law 6/7, v176/v181 family): the destructive
+                    // slot wears the DESTROY token — the rack's "delete
+                    // file" identity; behavior untouched.
+                    .button(
+                        RichText::new("delete").color(crate::kit::active_palette().destroy),
+                    )
                     .on_hover_text("remove the selected curve node (one node always stays)")
                     .clicked()
                 {
@@ -16856,7 +16882,14 @@ impl App {
                     }
                 }
             } else {
-                ui.label("no node selected \u{2014} click the curve to add one");
+                // v588 (law 6/7): the empty-state message was a plain 13 px
+                // label in a window whose own hint idiom (AUTO_HINT, the
+                // "unsaved" readout) is weak+italics — one treatment now.
+                ui.label(
+                    RichText::new("no node selected \u{2014} click the curve to add one")
+                        .weak()
+                        .italics(),
+                );
             }
         });
         if let Some(tt) = resort {
@@ -16875,7 +16908,8 @@ impl App {
         // from here. Normalised storage = one shape fits any
         // target and length.
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("presets:").weak());
+            // v588: captions via kit::caption (law 6/7).
+            crate::kit::caption(ui, "presets:", false);
             if !crate::automation::presets_dir().exists() {
                 crate::automation::seed_factory_presets();
             }
@@ -16909,7 +16943,11 @@ impl App {
                 }
                 let nm = name.clone();
                 btn.context_menu(|ui| {
-                    if ui.button("delete preset")
+                    // v588 (law 6/7): destructive slot wears DESTROY.
+                    if ui
+                        .button(
+                            RichText::new("delete preset").color(crate::kit::active_palette().destroy),
+                        )
                         .on_hover_text("delete this preset file from disk")
                         .clicked()
                     {
@@ -16926,7 +16964,8 @@ impl App {
             if ui.available_rect_before_wrap().width() < AUTO_SAVE_GROUP_W {
                 ui.end_row();
             }
-            ui.label(RichText::new("save:").weak());
+            // v588: caption via kit::caption (law 6/7).
+            crate::kit::caption(ui, "save:", false);
             ui.add(
                 egui::TextEdit::singleline(&mut self.auto_preset_name)
                     .desired_width(110.0)
@@ -16987,7 +17026,9 @@ impl App {
             if ed.sel > 0 && ed.sel < ed.nodes.len() {
                 let cur = ed.nodes[ed.sel].c;
                 ui.separator();
-                ui.label(RichText::new("curve type:").weak())
+                // v588: caption via kit::caption (law 6/7) — the roll's
+                // curve-type strip uses the SAME helper + wording.
+                crate::kit::caption(ui, "curve type:", false)
                     .on_hover_text("shape of the segment arriving at the selected node");
                 for (name, val, tip) in crate::automation::CURVE_TYPES.iter().map(|(n, v)| {
                     (
@@ -59404,7 +59445,7 @@ mod tests {
         // Find the curve canvas the proven v15 way: a click inside adds
         // exactly one node (same scan, same coordinates).
         let mut cp = None;
-        'outer: for y in (380i32..=560).step_by(6) {
+        'outer: for y in (440i32..=560).step_by(6) {
             for x in (260i32..=700).step_by(40) {
                 let p = egui::pos2(x as f32, y as f32);
                 frame(
@@ -100734,6 +100775,128 @@ mod tests {
         assert!(c.x > v.x + 1.0 && c.y > v.y + 1.0, "min window overflows both axes: {c:?} vs {v:?}");
         let (c, v) = run([20.0, 20.0, 760.0, 800.0], egui::vec2(1440.0, 853.0));
         assert!(c.x <= v.x + 1.0 && c.y <= v.y + 1.0, "roomy window fits, no bar: {c:?} vs {v:?}");
+    }
+
+    // ===== v588 (card t_e3c972ee, UI sweep automation-style) =====
+    /// The automation manager's style tokens live on ONE family: every row
+    /// caption rides `kit::caption` (the v582 roll-toolbar helper), the
+    /// curvature slider rides the kit param-cell tokens + the clip-props
+    /// trailing-fill treatment, the destructive slots wear kit::DESTROY
+    /// (the rack "delete file" identity, v176/v181), and the picker's
+    /// section labels are one 9 px strong+small size.
+    #[test]
+    fn v588_manager_style_tokens_on_one_family() {
+        // --- behavior 1: the destructive slot wears kit::DESTROY, the
+        // harmless slot stays plain (both polarities, sabotage-provable).
+        let (mut app, ctx, _) = v585_rig(
+            "v588dest",
+            egui::vec2(1440.0, 853.0),
+            [20.0, 20.0, 760.0, 800.0],
+            (0.5, 0.5),
+            false,
+        );
+        assert_eq!(
+            v181_galley_color(&mut app, &ctx, "delete"),
+            crate::kit::DESTROY,
+            "the node delete slot must wear the DESTROY token"
+        );
+        assert_ne!(
+            v181_galley_color(&mut app, &ctx, "save curve"),
+            crate::kit::DESTROY,
+            "negative polarity: the save slot stays plain"
+        );
+        // --- behavior 2: the manager's row captions are ONE galley size —
+        // "draw mode:" (was raw weak+small) and "target" (was plain 13 px)
+        // and "presets:" (was weak 13 px) all paint the same row height.
+        let g = v585_galleys(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        let h = |needle: &str| {
+            g.iter()
+                .find(|(t, _, _)| t == needle)
+                .unwrap_or_else(|| panic!("v588: caption {needle:?} paints"))
+                .1
+                .height()
+        };
+        let (dm, tg, pr) = (h("draw mode:"), h("target"), h("presets:"));
+        assert!(
+            (dm - tg).abs() < 0.5 && (dm - pr).abs() < 0.5,
+            "captions share one galley size: draw mode {dm} vs target {tg} vs presets {pr}"
+        );
+        // --- behavior 3: the picker's section labels are one size (MASTER
+        // was a 10 px one-off next to MIXER's 9 px).
+        let mut app2 = headless_app("v588pick");
+        let ctx2 = egui::Context::default();
+        v26_manager_open(&mut app2, &ctx2);
+        app2.auto_pick_open = true;
+        v26_settle(&mut app2, &ctx2);
+        for _ in 0..4 {
+            let _ = v585_galleys(&mut app2, &ctx2, egui::vec2(1440.0, 853.0));
+        }
+        let g2 = v585_galleys(&mut app2, &ctx2, egui::vec2(1440.0, 853.0));
+        // LAST-match read (the galley_at_last law): the main GUI's top bar
+        // paints its own "MIXER" button 13 px BEFORE any window, so a
+        // first-match read compares the bar button against the picker's
+        // 9 px section label; windows paint last, so the picker's own pair
+        // is the last occurrence of each.
+        let h2 = |needle: &str| {
+            g2.iter()
+                .rev()
+                .find(|(t, _, _)| t == needle)
+                .unwrap_or_else(|| panic!("v588: picker label {needle:?} paints"))
+                .1
+                .height()
+        };
+        let (mx, ms) = (h2("MIXER"), h2("MASTER"));
+        assert!(
+            (mx - ms).abs() < 0.5,
+            "picker section labels share one size: MIXER {mx} vs MASTER {ms}"
+        );
+        // --- source needles (concat-split; self-file vacuity doctrine):
+        // the manager body routes its captions + slider cell + destructive
+        // slots through the kit, and the raw twins are GONE.
+        let prod = v178_prod();
+        let inner = v86_fn_region(prod, "fn auto_inner(");
+        assert!(
+            inner.matches(concat!("kit::", "caption(")).count() >= 9,
+            "every row caption rides kit::caption"
+        );
+        for dead in [
+            concat!("RichText::new(", "\"draw mode:\")"),
+            concat!("RichText::new(", "\"curve type:\")"),
+            concat!("RichText::new(", "\"presets:\")"),
+            concat!("RichText::new(", "\"save:\")"),
+            concat!("ui.label(", "\"target\")"),
+            concat!("ui.label(", "\"length\")"),
+            concat!("ui.label(", "\"name\")"),
+            "[140.0, 18.0]",
+            concat!(".button(", "\"delete\")"),
+            concat!("ui.label(", "\"no node selected"),
+        ] {
+            assert!(!inner.contains(dead), "raw twin survived: {dead:?}");
+        }
+        assert!(
+            inner.contains(concat!("RichText::new(", "\"no node selected"))
+                && inner.contains(".weak()")
+                && inner.contains(".italics()"),
+            "the empty-state message rides the window's weak+italics hint idiom"
+        );
+        assert!(
+            inner.contains(concat!("kit::CLIP_SLIDER_", "W"))
+                && inner.contains(concat!("kit::CLIP_SLIDER_", "H"))
+                && inner.contains("trailing_fill"),
+            "the curve slider rides the kit param cell + trailing fill"
+        );
+        assert!(
+            inner.contains(concat!(
+                "RichText::new(\"delete preset\").color(",
+                "crate::kit::active_palette().destroy)"
+            )),
+            "the preset delete slot wears the DESTROY token"
+        );
+        // --- the kit tokens are frozen at the clip-props family values
+        // (v513 introduced CLIP_SLIDER_*; v514 owns the current 18 px height
+        // — v588 adopts the token, no forked twin: the freeze follows kit).
+        assert_eq!(crate::kit::CLIP_SLIDER_W, 130.0);
+        assert_eq!(crate::kit::CLIP_SLIDER_H, 18.0);
     }
 
     /// v585 pair: the picker window's bind-cell VALUE readout (trim `+6.0`,
