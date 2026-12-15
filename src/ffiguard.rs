@@ -12,14 +12,23 @@
 //! surface it and stop using that entry (the plugin entry itself is HELD,
 //! never dropped on the spot — a throw may have left its internals dead).
 //!
-//! Windows builds compile the fallback [`guarded`] (direct call, no shim):
-//! the guard exists for the wine-bridge/`libstdc++` plugin world, and the
-//! gnullvm cross-check gate must not require a target C++ toolchain.
+//! v790 (card t_9502ab25): the shim now ships on native Windows (MSVC) too.
+//! Measured on windows-latest (v770): without it a plugin C++ throw through
+//! `guarded` is a fast-fail (0xc0000409, NO minidump, `catch_unwind` cannot
+//! help). `build.rs` compiles the same `ffiguard.cpp` with an EXPLICIT
+//! `/EHsc` there: C++ exceptions ONLY. An access violation (SEH) is
+//! deliberately NOT swallowed — `catch(...)` over a faulting plugin would
+//! leave its state undefined and hide the crash; it still reaches
+//! `crash.rs`' unhandled-exception filter and writes the minidump.
+//!
+//! Only the gnullvm (`target_env = "gnu"` on Windows) cross-check build
+//! compiles the fallback [`guarded`] (direct call, no shim): that gate must
+//! not require a target C++ toolchain.
 
-/// True when a real catch shim is linked in (unix).
-pub const GUARD: bool = cfg!(not(windows));
+/// True when a real catch shim is linked in (unix + Windows MSVC).
+pub const GUARD: bool = cfg!(not(all(windows, target_env = "gnu")));
 
-#[cfg(not(windows))]
+#[cfg(not(all(windows, target_env = "gnu")))]
 pub fn guarded<R, F: FnOnce() -> R>(f: F) -> Result<R, String> {
     use std::ffi::c_void;
     extern "C" {
@@ -82,9 +91,9 @@ pub fn guarded<R, F: FnOnce() -> R>(f: F) -> Result<R, String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, target_env = "gnu"))]
 pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, String> {
-    // Native Windows plugin hosting: no shim, no bridge EH — direct call.
+    // gnullvm cross-check build: no shim (no target C++ toolchain) — direct call.
     Ok(f())
 }
 
@@ -92,9 +101,9 @@ pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, String> {
 mod tests {
     use super::*;
 
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, target_env = "gnu")))]
     #[link(name = "slooper_ffiguard_test", kind = "static")]
-    extern "C" {
+    extern "C-unwind" {
         fn fg_raise_std(ctx: *mut std::ffi::c_void);
         fn fg_raise_other(ctx: *mut std::ffi::c_void);
     }
@@ -104,7 +113,7 @@ mod tests {
     /// in `Err` with the process alive. If unwinding tables ever disappear
     /// (e.g. someone flips the release profile back to panic = "abort"),
     /// this test ABORTS the test process — loud, not silent.
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, target_env = "gnu")))]
     #[test]
     fn v42_ffiguard_catches_std_exception() {
         let r = guarded(|| unsafe { fg_raise_std(std::ptr::null_mut()) });
@@ -115,7 +124,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
+    #[cfg(not(all(windows, target_env = "gnu")))]
     #[test]
     fn v42_ffiguard_catches_foreign_and_keeps_working() {
         let r = guarded(|| unsafe { fg_raise_other(std::ptr::null_mut()) });
@@ -124,58 +133,25 @@ mod tests {
         assert_eq!(guarded(|| 7u32 * 6).unwrap(), 42);
     }
 
-    // ===================================================== v770 (t_a1ecf124)
-    // MEASUREMENT: what does a native Windows plugin's escaping C++ / SEH
-    // exception do through the no-shim `guarded`? Each case runs in a CHILD
-    // (this same libtest exe re-run with --exact + an env var) because a
-    // fatal case kills its process; the parent bounds the wait, prints one
-    // `V770-VERDICT` line per case (grep them from the CI log) and asserts
-    // only what is already established: the benign passthrough works and the
-    // candidate twins (C++ shim / SEH+C++ shim) survive their throws.
+    // ===================================================== v770 / v790
+    // Windows (MSVC) throw matrix THROUGH THE REAL `guarded`. Each case runs
+    // in a CHILD (this same libtest exe re-run with --exact + an env var)
+    // because a fatal case kills its process; the parent bounds the wait and
+    // prints one `V770-VERDICT` line per case. v770 measured the no-shim
+    // build (cxx_direct = 0xc0000409 fast-fail, no minidump); v790 ships the
+    // shim and pins the new contract per row.
     #[cfg(all(windows, target_env = "msvc"))]
     #[link(name = "slooper_ffiguard_test", kind = "static")]
     extern "C-unwind" {
-        fn fg_raise_std(ctx: *mut std::ffi::c_void);
         fn fg_raise_av(ctx: *mut std::ffi::c_void);
-        fn fg_try_call(
-            fun: extern "C-unwind" fn(*mut std::ffi::c_void),
-            ctx: *mut std::ffi::c_void,
-            err: *mut i8,
-            errlen: i32,
-        ) -> i32;
-        fn fg_try_call_seh(
-            inner: unsafe extern "C-unwind" fn(
-                extern "C-unwind" fn(*mut std::ffi::c_void),
-                *mut std::ffi::c_void,
-                *mut i8,
-                i32,
-            ) -> i32,
-            fun: extern "C-unwind" fn(*mut std::ffi::c_void),
-            ctx: *mut std::ffi::c_void,
-            err: *mut i8,
-            errlen: i32,
-            code: *mut u32,
-        ) -> i32;
     }
 
     #[cfg(all(windows, target_env = "msvc"))]
     const V770_CASES: &[&str] = &[
-        "cxx_direct",      // C++ throw through today's Windows `guarded`
-        "av_direct",       // access violation through today's `guarded`
-        "cxx_catch_unwind", // ... wrapped in std::panic::catch_unwind
-        "cxx_shim",        // C++ throw through the unix shim compiled on MSVC
-        "av_shim",         // AV through the C++ shim (catch(...) w/o /EHa)
-        "av_seh",          // AV through __try/__except around the shim
+        "cxx_direct",       // C++ throw through `guarded` -> Err, process lives
+        "cxx_catch_unwind", // ... wrapped in std::panic::catch_unwind: still Err
+        "av_direct",        // access violation: NOT swallowed -> minidump + death
     ];
-
-    #[cfg(all(windows, target_env = "msvc"))]
-    extern "C-unwind" fn v770_raise_cxx(p: *mut std::ffi::c_void) {
-        unsafe { fg_raise_std(p) }
-    }
-    #[cfg(all(windows, target_env = "msvc"))]
-    extern "C-unwind" fn v770_raise_av(p: *mut std::ffi::c_void) {
-        unsafe { fg_raise_av(p) }
-    }
 
     /// Run one case in THIS process (child mode). Prints the AFTER marker
     /// only if control returns to Rust.
@@ -184,7 +160,6 @@ mod tests {
         use std::io::Write;
         use std::panic::{catch_unwind, AssertUnwindSafe};
         let np = std::ptr::null_mut();
-        let mut msg = [0i8; 256];
         let say = |s: String| {
             println!("V770-AFTER {case}: {s}");
             let _ = std::io::stdout().flush();
@@ -194,7 +169,7 @@ mod tests {
         match case {
             "cxx_direct" => {
                 let r = guarded(|| unsafe { fg_raise_std(np) });
-                say(format!("returned {:?}", r.is_ok()));
+                say(format!("err={:?}", r.err()));
             }
             "av_direct" => {
                 let r = guarded(|| unsafe { fg_raise_av(np) });
@@ -202,22 +177,7 @@ mod tests {
             }
             "cxx_catch_unwind" => {
                 let r = catch_unwind(AssertUnwindSafe(|| guarded(|| unsafe { fg_raise_std(np) })));
-                say(format!("catch_unwind is_err={}", r.is_err()));
-            }
-            "cxx_shim" => {
-                let c = unsafe { fg_try_call(v770_raise_cxx, np, msg.as_mut_ptr(), 256) };
-                say(format!("code={c}"));
-            }
-            "av_shim" => {
-                let c = unsafe { fg_try_call(v770_raise_av, np, msg.as_mut_ptr(), 256) };
-                say(format!("code={c}"));
-            }
-            "av_seh" => {
-                let mut code = 0u32;
-                let c = unsafe {
-                    fg_try_call_seh(fg_try_call, v770_raise_av, np, msg.as_mut_ptr(), 256, &mut code)
-                };
-                say(format!("code={c} seh=0x{code:08x}"));
+                say(format!("panicked={} err={:?}", r.is_err(), r.ok().and_then(|g| g.err())));
             }
             other => say(format!("unknown case {other}")),
         }
@@ -237,7 +197,8 @@ mod tests {
         use std::process::{Command, Stdio};
         use std::time::{Duration, Instant};
         let exe = std::env::current_exe().expect("harness exe");
-        let mut survived = std::collections::BTreeMap::new();
+        // case -> (after-marker reached, exit code, minidumps, stdout)
+        let mut got = std::collections::BTreeMap::new();
         for case in V770_CASES {
             let dir = std::env::temp_dir().join(format!("v770-crash-{case}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
@@ -297,12 +258,41 @@ mod tests {
                     }
                 }
             }
-            survived.insert(*case, after && code == Some(0));
+            got.insert(*case, (after, code, dumps, out));
         }
-        // The established facts (candidate twins survive; everything else is
-        // MEASURED and read from the verdict lines above, not asserted).
-        assert!(survived["cxx_shim"], "the C++ shim must catch a C++ throw on MSVC");
-        assert!(survived["av_seh"], "the SEH+shim twin must survive an access violation");
+        // v790 contract. A plugin C++ throw is an Err the host survives, with
+        // what() intact, through plain guarded AND catch_unwind (no panic).
+        for c in ["cxx_direct", "cxx_catch_unwind"] {
+            let (after, code, dumps, out) = &got[c];
+            assert!(*after && *code == Some(0), "{c}: process must live (exit 0): {code:?} {out}");
+            assert!(out.contains("ffiguard test throw"), "{c}: what() must survive: {out}");
+            assert_eq!(*dumps, 0, "{c}: a caught throw is not a crash");
+        }
+        assert!(got["cxx_catch_unwind"].3.contains("panicked=false"), "{}", got["cxx_catch_unwind"].3);
+        // AV POLICY (pinned): the shim is /EHsc = C++ exceptions only. An
+        // access violation is NOT swallowed - it reaches crash.rs' filter:
+        // exit 0xc0000005 + exactly one minidump, never the AFTER marker.
+        let (after, code, dumps, _) = &got["av_direct"];
+        assert!(!*after, "an AV must not be swallowed by guarded");
+        assert_eq!(*code, Some(0xc0000005u32 as i32), "AV must die with the AV code");
+        assert_eq!(*dumps, 1, "AV must leave one minidump");
+    }
+
+    /// v790: the build seam. `guarded` routes through the C++ shim everywhere
+    /// except the gnullvm cross-check, and build.rs forces /EHsc on MSVC so
+    /// `catch(...)` can never swallow an SEH access violation.
+    #[test]
+    fn v790_shim_seam_pinned() {
+        let rs = include_str!("ffiguard.rs");
+        let b = include_str!("../build.rs");
+        let g = concat!("pub const GUARD: bool = cfg!(not(all(windows, target_env = ", "\"gnu\")));");
+        assert!(rs.contains(g));
+        assert!(GUARD == cfg!(not(all(windows, target_env = "gnu"))));
+        assert!(b.contains(concat!("flag(\"/EH", "sc\")")), "build.rs must pin /EHsc");
+        // ONE build_shim() helper feeds BOTH archives (shim + fixtures).
+        assert_eq!(b.matches(concat!("flag(\"/EH", "sc\")")).count(), 1);
+        assert!(b.contains("build_shim(true)"), "MSVC must call the helper");
+        assert!(!b.contains(concat!("/EH", "a")), "never async EH: it would swallow AVs");
     }
 
     #[test]

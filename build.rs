@@ -1,7 +1,8 @@
 //! v42 build script: compiles the C++ exception-firewall shim
 //! (`src/ffiguard/ffiguard.cpp`) into a static lib linked against the crate.
-//! Skipped on Windows: native VST hosting there has no yabridge — and the
-//! gnullvm cross-check gate stays free of a target C++ toolchain.
+//! v790: also compiled on Windows MSVC (with an explicit /EHsc); skipped only
+//! on the gnullvm cross-check target, which stays free of a target C++
+//! toolchain.
 
 fn main() {
     println!("cargo:rerun-if-changed=src/ffiguard/ffiguard.cpp");
@@ -50,39 +51,38 @@ fn main() {
                  this target) — slooper.exe ships without the embedded icon"
             );
         }
-        // v770 (t_a1ecf124): MSVC only (the gnullvm cross-check stays free
-        // of a target C++ toolchain). The shipped exe still links NO shim on
-        // Windows; this archive holds the throw-measurement fixtures + a
-        // candidate twin of the shim, linked by cfg(test) ONLY (ffiguard.rs).
+        // v790 (t_9502ab25): native-Windows MSVC ships the C++ catch shim
+        // too (v770 measured the no-shim build dying 0xc0000409 on a plugin
+        // throw). EXPLICIT /EHsc: C++ exceptions only - catch(...) must NOT
+        // swallow an SEH access violation (that keeps going to crash.rs'
+        // minidump). The gnullvm cross-check (target_env gnu) stays free of
+        // a target C++ toolchain and keeps the no-shim fallback.
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
-            cc::Build::new()
-                .cpp(true)
-                .file("src/ffiguard/ffiguard.cpp")
-                .file("src/ffiguard/ffiguard_test.cpp")
-                .warnings(false)
-                .cargo_metadata(false)
-                .compile("slooper_ffiguard_test");
-            println!(
-                "cargo:rustc-link-search=native={}",
-                std::env::var("OUT_DIR").unwrap()
-            );
-            println!("cargo:rerun-if-changed=src/ffiguard/ffiguard_test.cpp");
+            build_shim(true);
         }
         return;
     }
-    cc::Build::new()
-        .cpp(true)
-        .file("src/ffiguard/ffiguard.cpp")
-        .opt_level(2)
-        .warnings(false)
-        .compile("slooper_ffiguard");
+    build_shim(false);
+}
+
+/// Compile the ffiguard shim (+ the test-only throw fixtures archive). `msvc`
+/// adds the explicit `/EHsc` (see the call site).
+fn build_shim(msvc: bool) {
+    let mk = || {
+        let mut b = cc::Build::new();
+        b.cpp(true).warnings(false);
+        if msvc {
+            b.flag("/EHsc");
+        } else {
+            b.opt_level(2);
+        }
+        b
+    };
+    mk().file("src/ffiguard/ffiguard.cpp").compile("slooper_ffiguard");
     // v362: throw fixtures live in their own archive; cargo_metadata(false) =
     // no unconditional link-lib (only cfg(test) #[link]s it).
-    cc::Build::new()
-        .cpp(true)
+    mk()
         .file("src/ffiguard/ffiguard_test.cpp")
-        .opt_level(2)
-        .warnings(false)
         .cargo_metadata(false)
         .compile("slooper_ffiguard_test");
     println!(
