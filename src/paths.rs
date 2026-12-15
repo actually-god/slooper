@@ -36,10 +36,52 @@
 
 use std::path::{Path, PathBuf};
 
+/// Replace a file only after all bytes have been written and synced to a
+/// unique sibling. Failure leaves the old destination untouched.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, || Ok(()))
+}
+
+/// [`write_atomic`] with a seam: `before_rename` runs after the temp file
+/// is fully written and synced; an Err there models a fault (ENOSPC, kill)
+/// at the commit point and must leave the destination byte-identical.
+pub fn write_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(
+        std::io::ErrorKind::InvalidInput, "destination has no filename"))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let (tmp, mut file) = loop {
+        let mut tmp_name = name.to_os_string();
+        tmp_name.push(format!(".tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = parent.join(tmp_name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| before_rename());
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Env var: full replacement for [`data_dir`] (wins over XDG).
 pub const DATA_DIR_ENV: &str = "SLOOPER_DATA_DIR";
 /// Env var: full replacement for [`config_dir`] (wins over XDG).
-pub const CONFIG_DIR_ENV: &str = "SLOOPER_CONFIG_DIR";
+const CONFIG_DIR_ENV: &str = "SLOOPER_CONFIG_DIR";
 
 /// A set, non-empty environment variable as a path. Empty means unset.
 fn env_path(var: &str) -> Option<PathBuf> {
@@ -52,7 +94,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
 /// The user's home folder: `HOME` on Unix; `USERPROFILE` (then `HOME`) on
 /// Windows; `.` when nothing is set (matches the pre-W2 fallbacks —
 /// relative paths are preferable to panicking in a headless test).
-pub fn home_dir() -> PathBuf {
+fn home_dir() -> PathBuf {
     #[cfg(windows)]
     {
         env_path("USERPROFILE")
@@ -126,6 +168,7 @@ pub fn config_dir() -> PathBuf {
 /// `<data_dir>/impulses` — the convolver IR drop-folder (the bundled
 /// convolver effect script re-implements this resolution standalone; keep
 /// the two in sync — see `effects/convolver.rs`).
+#[cfg(test)] // v730: test-only pin of the drop-folder path law (zero prod callers)
 pub fn impulses_dir() -> PathBuf {
     data_dir().join("impulses")
 }
@@ -556,6 +599,36 @@ mod tests {
         );
     }
 
+    /// v870 (t_8709cf2d): the v259 real-CLAP evidence step is BLOCKING.
+    /// It ran continue-on-error until the output of three consecutive
+    /// windows-native runs proved a real cargo run (`evidence: painted
+    /// 913x569` + CLAP-EVIDENCE-GREEN). A continue-on-error step reports
+    /// `success` on script failure, so re-adding it would silently
+    /// un-gate Windows CLAP hosting. Also pins that the step still derives
+    /// its verdict from the OUTPUT (evidence-line grep + sentinel).
+    #[test]
+    fn v870_clap_evidence_step_is_blocking() {
+        let wf = w11_repo_file(".github/workflows/ci.yml");
+        let name = concat!("- name: Real CLAP editor evidence", " (v259");
+        let start = wf.find(name).expect("CLAP evidence step anchor");
+        let rest = &wf[start + name.len()..];
+        let end = rest.find("\n      - name:").expect("next step anchor");
+        let step = &rest[..end];
+        let coe = concat!("continue-on-error", ":");
+        let active_coe: Vec<&str> =
+            step.lines().filter(|l| !l.trim_start().starts_with('#') && l.contains(coe)).collect();
+        assert!(active_coe.is_empty(), "CLAP evidence step must be blocking (v870): {active_coe:?}");
+        let active = |needle: &str| {
+            step.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(needle))
+        };
+        assert!(active("grep -q \"evidence: painted\""), "verdict must come from the output evidence line");
+        assert!(active("echo \"CLAP-EVIDENCE-GREEN\""), "sentinel line must stay");
+        assert!(active("exit 1"), "failure paths must exit nonzero");
+        // Sibling steps stay as they were: the full lib suite is blocking too.
+        let full = wf.find("- name: Full lib suite (BLOCKING").expect("full-suite anchor");
+        assert!(start < full, "evidence step precedes the full suite");
+    }
+
     /// v376 (t_2895d794): the v84 doctrine — "every lib-suite run is wrapped
     /// by scripts/ci-suite-guard.sh" — must be TRUE in ci.yml, not
     /// aspirational. A bare `cargo test` step false-greens a dead pin when
@@ -565,7 +638,7 @@ mod tests {
     /// with a stated premise (mirrored in the ci.yml comment): `--no-run`
     /// (compile-only — no `test result:` line can exist, so the guard's
     /// missing-summary rule would FALSE-FAIL it) and the v259 CLAP-evidence
-    /// step (win job, continue-on-error; its evidence-line verdict rules out
+    /// step (win job, BLOCKING since v870; its evidence-line verdict rules out
     /// skip-paths AND filtered-out vacuity, which a 0-passed/filtered-out
     /// summary line would pass).
     #[test]
@@ -609,6 +682,69 @@ mod tests {
                 "guard label `{label}` missing — the v376 wrap was removed or renamed"
             );
         }
+    }
+
+    /// v840 (code sweep, card t_7e332940): the e2e comment that said
+    /// "no shipped build reads [the igraph registry] until IGRAPH-2 lands"
+    /// was STALE — IGRAPH-2 landed and both the JACK idle tick and the
+    /// routing-graph window consume it. Pin the live call sites so the
+    /// comment (and any future "not yet read" claim) is checked against
+    /// code, not memory. Source-scan with concat! needles so this file
+    /// does not match its own assertion.
+    #[test]
+    fn v840_igraph_registry_has_shipped_readers() {
+        let jack = w11_repo_file("src/audio/jack.rs");
+        let ui = w11_repo_file("src/ui.rs");
+        let e2e = w11_repo_file("tests/e2e.rs");
+        assert_eq!(
+            jack.matches(concat!("crate::igraph::graph_read_", "due(")).count(),
+            1,
+            "the JACK idle tick must gate the registry read on graph_read_due"
+        );
+        assert_eq!(
+            ui.matches(concat!("igraph_view::", "window(ui, self)")).count(),
+            1,
+            "the routing-graph window must render from the shipped UI"
+        );
+        assert!(
+            !e2e.contains(concat!("until IGRAPH-2", " lands")),
+            "the e2e igraph comment must not claim IGRAPH-2 is pending"
+        );
+    }
+
+    /// v840 (code sweep, card t_7e332940): three tooling comments excused or
+    /// misdescribed live behavior — the VST3 fixtures called the Linux-only
+    /// ModuleEntry/ModuleExit exports "harmless" on Windows (the Windows
+    /// loader never looks them up), ci.yml still called the CLAP evidence step
+    /// continue-on-error after v870 made it blocking, and release.yml said the
+    /// gnullvm target "cannot embed" the icon while build.rs embeds it when a
+    /// windres sits beside the cross linker. Needles are concat!-split so this
+    /// file does not match its own assertions.
+    #[test]
+    fn v840_tooling_comments_state_current_contracts() {
+        for rel in [
+            "scripts/porting/v66_vst3_fixture.c",
+            "scripts/porting/v78_multi_fixture.c",
+            "scripts/porting/v270_slow_vst3_fixture.c",
+            "scripts/porting/v401_vst3_fixture.c",
+        ] {
+            let src = w11_repo_file(rel);
+            assert!(
+                !src.contains(concat!("the rest ", "harmless")),
+                "{rel}: the Windows loader invariant must be stated, not waved off"
+            );
+            assert!(src.contains("never looked up"), "{rel}: loader invariant missing");
+        }
+        let ci = w11_repo_file(".github/workflows/ci.yml");
+        assert!(
+            !ci.contains(concat!("(win job, continue-on-", "error)")),
+            "ci.yml must not call the blocking CLAP evidence step continue-on-error"
+        );
+        let rel = w11_repo_file(".github/workflows/release.yml");
+        assert!(
+            !rel.contains(concat!("it ", "cannot embed the")),
+            "release.yml must not claim gnullvm can never embed the icon"
+        );
     }
 
     // ---- GPL-2 sample-blob compliance (t_2d1da517): the embedded piano

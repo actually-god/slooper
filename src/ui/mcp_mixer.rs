@@ -131,7 +131,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
     v.push(ToolDef {
         name: "chain.list",
         description: "One track's live effect chain: every slot with kind, name, id, \
-                      status (loading | ready | failed | dead), bypass and editor_open. \
+                      status (loading | ready | failed | dead), bypass, latency_samples \
+                      (the plugin's reported latency; 0 for scripts and loading rows) \
+                      and editor_open. \
                       track:\"master\" addresses the MASTER OUT chain (script effects \
                       only). Read-only.",
         schema: json!({
@@ -274,7 +276,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
 
 // ── shared arg helpers ────────────────────────────────────────────────────
 
-fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
+pub(super) fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
     let t = args
         .get("track")
         .and_then(|t| t.as_u64())
@@ -757,6 +759,12 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
     let bypass = match row {
         ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => *bypass,
     };
+    // v710 (card t_473f1089): the slot's REPORTED plugin latency in samples
+    // (0 for scripts and for a plugin still loading / reporting none).
+    let latency_samples = match row {
+        ChainRow::Vst { entry: Some(e), .. } => e.latency_samples(),
+        _ => 0,
+    };
     let editor_open = match row {
         ChainRow::Script { .. } => app
             .fx_editor
@@ -784,6 +792,7 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
         "id": id,
         "status": status,
         "bypass": bypass,
+        "latency_samples": latency_samples,
         "editor_open": editor_open,
     })
 }
