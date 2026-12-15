@@ -39,11 +39,11 @@ pub(crate) mod testkit;
 
 use std::io;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -327,31 +327,34 @@ impl Drop for Running {
     }
 }
 
-/// 32 hex chars. NOT crypto RNG — this is a same-user loopback secret
-/// (threat model, design §3: defends against browser drive-by, not the
-/// account owner). Seed entropy: wall clock + pid + counter + a stack
-/// address, mixed through SplitMix64 rounds.
+/// 32 lowercase hex chars = 16 bytes straight from the OS CSPRNG
+/// (v840: was clock+pid+stack-address SplitMix64, <=64 effective bits).
+/// The port is open to every local user, so the token must be unguessable.
 fn gen_token() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let stack_probe = &nanos as *const u64 as u64;
-    let mut s = nanos ^ ((std::process::id() as u64) << 33) ^ stack_probe ^ 0x9E37_79B9_7F4A_7C15;
-    let mut out = String::with_capacity(32);
-    for _ in 0..2 {
-        s = splitmix64(s);
-        out.push_str(&format!("{s:016x}"));
-    }
-    // The counter keeps tokens distinct even within one clock tick.
-    let _ = COUNTER.fetch_add(1, Ordering::Relaxed);
-    out
+    token_from(os_random16())
 }
 
-fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+/// Pure seam: 16 bytes -> 32 lowercase hex.
+fn token_from(b: [u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(unix)]
+fn os_random16() -> [u8; 16] {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .expect("OS CSPRNG (/dev/urandom) unavailable");
+    b
+}
+
+#[cfg(windows)]
+fn os_random16() -> [u8; 16] {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut b = [0u8; 16];
+    // SAFETY: valid mutable buffer; null alg handle + system-preferred-RNG flag.
+    let st = unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    assert!(st.0 >= 0, "BCryptGenRandom failed: {:#x}", st.0);
+    b
 }
