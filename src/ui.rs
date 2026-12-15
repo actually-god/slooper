@@ -5112,6 +5112,17 @@ impl App {
             // clip clipboard must not clobber while the user is typing.
             return;
         }
+        // v680 (card t_a8643b2c): a non-confirm DIALOG is modal for the
+        // keyboard too. Only `kit::confirm` was (v356); the save prompt,
+        // load browser, load-options chooser, track templates, export,
+        // rename / new-folder / set-value boxes and the drum-commit notice
+        // let Space start the transport, Home/End seek and Delete wipe the
+        // selection BEHIND them whenever no text field of theirs held focus
+        // (the save prompt never grabs focus at all). Same swallow-all
+        // idiom as the confirm gate; Ctrl+S / Ctrl+K already ran above.
+        if self.key_modal_open() {
+            return;
+        }
         if ccopy || ccut || cpaste {
             // While the piano roll owns the keyboard these keys belong to
             // the ROLL (handled in `piano_roll_window`) — never clips.
@@ -5164,6 +5175,42 @@ impl App {
         // the transport mid-edit was the user complaint). The roll reads
         // its own Ctrl+C/V/A/Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            // v680 (card t_a8643b2c): the playhead go-to pair is the ONE
+            // transport pair the roll has no key of its own for (Space is
+            // its preview transport) — Home / End used to be DEAD while the
+            // roll was focused. They only move the playhead (nothing
+            // destructive behind the roll), so they pass through, honouring
+            // the rebindable slots and every learn-mode swallow below.
+            if self.learning_slot.is_none()
+                && self.midi_learning_slot.is_none()
+                && self.knob_learn.is_none()
+                && self.value_learning.is_none()
+            {
+                let (gs, ge) = (
+                    self.short_keys[MidiAction::idx(MidiAction::GotoStart)],
+                    self.short_keys[MidiAction::idx(MidiAction::GotoEnd)],
+                );
+                let hit = ctx.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                            if !modifiers.command && !modifiers.ctrl && !modifiers.alt =>
+                        {
+                            if Some(*key) == gs {
+                                Some(true)
+                            } else if Some(*key) == ge {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(to_start) = hit {
+                    self.goto_edge(to_start);
+                }
+            }
+
             // v670 (card t_f1f702e9): Escape lets go of the roll's selection
             // (notes + glide + bend point) — the mirror of its Ctrl+A. Lives
             // HERE (not in the roll window body) so the confirm-dialog /
@@ -5437,6 +5484,15 @@ impl App {
                 })
                 .collect()
         });
+        // v680 (card t_a8643b2c): a Tab-focused widget (button, checkbox,
+        // slider) activates on Space / Enter inside egui itself — the same
+        // press must not ALSO fire a bound transport / edit slot (one key,
+        // two actions: the button's click AND play/stop).
+        let widget_focus = ctx.memory(|m| m.focused().is_some());
+        let pressed_keys: Vec<egui::Key> = pressed_keys
+            .into_iter()
+            .filter(|k| !(widget_focus && matches!(k, egui::Key::Space | egui::Key::Enter)))
+            .collect();
 
         // v25: GUI zoom on the keyboard — Ctrl/Cmd +/− steps 10 %,
         // Ctrl/Cmd+0 snaps back to 100 %. The Settings ▸ GUI slider's keys;
@@ -5557,6 +5613,23 @@ impl App {
         }
     }
 
+    /// v680 (card t_a8643b2c): is a keyboard-modal DIALOG open (everything
+    /// except `kit::confirm`, which has its own `pending_confirm` gate)?
+    /// While true the global shortcut router, the arrow nudge and the
+    /// focused roll's key block all stand down — see `handle_shortcuts`.
+    fn key_modal_open(&self) -> bool {
+        self.palette.is_some()
+            || self.show_save_prompt
+            || self.show_load
+            || self.show_load_opts
+            || self.show_tpl
+            || self.show_export
+            || self.rack_rename.is_some()
+            || self.rack_newsub.is_some()
+            || self.value_dialog.is_some()
+            || self.drum_commit_note.is_some()
+    }
+
     /// v363 (card t_07fb45bd): this frame's nudge key presses as
     /// `(dx, dy, coarse)` — slot order Left/Right/Up/Down, Shift = coarse.
     /// Unlike the bare-binding list this KEEPS auto-repeat (hold an arrow
@@ -5567,6 +5640,7 @@ impl App {
     /// automation) and the piano-roll key block.
     fn nudge_presses(&self, ctx: &egui::Context) -> Vec<(i32, i32, bool)> {
         if self.palette.is_some()
+            || self.key_modal_open()
             || self.pending_confirm.is_some()
             || self.learning_slot.is_some()
             || self.midi_learning_slot.is_some()
@@ -17975,7 +18049,11 @@ impl App {
         // v356: the roll's own key block honours the same confirm-modal
         // swallow (a focused roll owns Delete/Space/Ctrl+C even though
         // `handle_shortcuts` returned early for it).
-        if roll.focused && !ui.ctx().text_edit_focused() && self.pending_confirm.is_none() {
+        if roll.focused
+            && !ui.ctx().text_edit_focused()
+            && self.pending_confirm.is_none()
+            && !self.key_modal_open()
+        {
             // v22: same real-event path as `handle_shortcuts` — egui-winit
             // delivers Ctrl+C/V as Event::Copy / Event::Paste and swallows
             // the key; accept both signals here too.
@@ -126978,7 +127056,8 @@ mod tests {
             "strip FX chip rides kit::chip"
         );
     }
-
+    // v680: transport keys (Space / Home / End) vs dialogs, roll focus, widget focus.
+    include!("ui/v680_transport_keys_tests.rs");
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
