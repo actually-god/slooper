@@ -16,8 +16,9 @@
 //!   visible sized child OR non-sentinel pixels on the container),
 //!   `WM_CLOSE` as the close-button protocol, a Win32 message pump run on
 //!   the shared vst2-gui thread — never the UI thread. W8b adds EMBED mode
-//!   (`SLOOPER_WIN_EMBED`): the container is a `WS_CHILD` under the winit
-//!   HWND with slooper-drawn chrome; the X11 twin carries the inert seam.
+//!   (Settings switch `win_editor_embed` or the `SLOOPER_WIN_EMBED` force-
+//!   override): the container is a `WS_CHILD` under the winit HWND with
+//!   slooper-drawn chrome; the X11 twin carries the inert seam.
 //!
 //! Everything the rest of the tree touches (`EditorWindow`, `open_editor`,
 //! `pump_editors`, `probe_child`, the shadow-edit test hooks, …) resolves
@@ -1162,11 +1163,12 @@ mod seam_tests {
     /// v259 (card t_de9809a4) AC1 evidence pin, CROSS-OS: opens a REAL
     /// gui-bearing CLAP through the shipped flow and proves the
     /// create/parent/show/verify path paints on the OS running the test.
-    /// Path from SLOOPER_CLAP_REAL_TEST (CI windows step); default
-    /// ~/.clap/CHOWTapeModel.clap (the FOSS JUCE plugin, acquisition
-    /// recorded on the card). Skips silently when the file is absent —
-    /// the Linux lane runs it via the ignored slow-tier invocation, the
-    /// windows CI step downloads it and runs it with the env set.
+    /// Path from SLOOPER_CLAP_REAL_TEST ONLY (no default path; the windows CI
+    /// step downloads Surge XT.clap and sets it, the Linux evidence run
+    /// points it at e.g. ~/.clap/CHOWTapeModel.clap). Skips silently when the
+    /// env is unset or the file is absent — only the ignored slow-tier
+    /// invocation with the env set is evidence (the CI step greps its
+    /// `evidence: painted` line).
     #[test]
     #[ignore = "slow-tier: dlopen+desktop"]
     fn v259_real_clap_editor_paints_any_os() {
