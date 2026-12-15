@@ -1309,3 +1309,53 @@ fn v173_surface_roster_scan() {
         missing.join("\n")
     );
 }
+
+/// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
+/// `v173_hover_program_scan` skips them (module doc, known scope limits), so
+/// this sibling pin counts every production `Slider::new(` / `DragValue::new(`
+/// in ui.rs and requires an `on_hover_text`/`on_hover` within a 25-line window
+/// from the constructor. The exemption set is intentionally EMPTY: a new
+/// unhovered slider is a regression, not an accepted gap.
+#[test]
+fn v581_slider_dragvalue_hover_scan() {
+    let raw = include_str!("../ui.rs");
+    let prod = match raw.find("\nmod tests") {
+        Some(i) => &raw[..i],
+        None => raw,
+    };
+    let lines: Vec<&str> = prod.lines().collect();
+    let mut sites = 0usize;
+    let mut gaps: Vec<String> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim_start().starts_with("//") {
+            continue;
+        }
+        if !(l.contains("Slider::new(") || l.contains("DragValue::new(")) {
+            continue;
+        }
+        sites += 1;
+        let win = lines[i..(i + 25).min(lines.len())].join("\n");
+        if !(win.contains("on_hover_text") || win.contains("on_hover(")) {
+            gaps.push(format!("ui.rs:{} {}", i + 1, l.trim()));
+        }
+    }
+    // broken-scan guard: production ui.rs carries 37 Slider/DragValue sites
+    // (measured v581); a floor below that catches a scan that stopped matching.
+    assert!(sites >= 37, "slider scan found only {sites} sites — broken scan");
+    assert!(
+        gaps.is_empty(),
+        "Slider/DragValue without hover text (v581: add on_hover_text naming what it does + range/gesture):\n{}",
+        gaps.join("\n")
+    );
+    // the six v581 sites carry their distinctive hover needles.
+    for needle in [
+        "node position in beats",
+        "node position in seconds",
+        "interface scale 0.7",
+        "number of tracks (1",
+        "divisions per octave (1",
+        "drag to set \\u{b7} range",
+    ] {
+        assert!(raw.contains(needle), "v581 hover needle missing: {needle}");
+    }
+}
