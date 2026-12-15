@@ -52860,6 +52860,40 @@ mod tests {
     }
 
     #[test]
+    fn v994_roll_quantize_button_uses_drawn_fractional_lines() {
+        let mut app = headless_app("v994rollq");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        open_roll_headless(&mut app, &ctx);
+        app.q_custom = Some(7);
+        app.snap_custom_presets.push(7);
+        assert_eq!(app.q_denom(), 7);
+        // (raw start, raw duration, snapped start, snapped duration).
+        // The rounded 1/7 lines are 0, 274, 549, 823, …, 1920.
+        let cases = [
+            (548, 548, 549, 549), // line two, not 2 × round(1920/7)
+            (0, 1, 0, 274),      // preserve zero, enforce a one-step minimum
+            (275, 273, 274, 274),
+            (137, 137, 274, 274), // equal distance to the first two stored lines
+            (1918, 120, 1920, 274),
+        ];
+        app.piano_roll.as_mut().unwrap().pat.notes = cases.iter().enumerate()
+            .map(|(i, &(start, len, _, _))| crate::midipat::Note {
+                ch: 0, note: 60 + i as u8, vel: 100, press: 0, start, len, bend: None,
+            }).collect();
+        let q = galley_at_last(&mut app, &ctx, "quantize").expect("quantize button").center();
+        click_pt(&mut app, &ctx, q);
+        assert_eq!(app.status, "quantized 5 note(s) to 1/7");
+        let pat = &app.piano_roll.as_ref().unwrap().pat;
+        assert_eq!(pat.notes.len(), cases.len());
+        for (i, (start, len, want_start, want_len)) in cases.into_iter().enumerate() {
+            let n = pat.notes.iter().find(|n| n.note == 60 + i as u8).unwrap();
+            assert_eq!((n.start, n.len), (want_start, want_len), "start {start}, duration {len}");
+        }
+        assert_eq!(pat.len_ticks, 2194, "roll still ends at the last note's tail");
+    }
+
+    #[test]
     fn piano_roll_save_writes_asset_and_clip() {
         let mut app = headless_app("rollsave");
         let ctx = egui::Context::default();
