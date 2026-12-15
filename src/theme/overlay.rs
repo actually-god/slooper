@@ -55,6 +55,9 @@ pub const MAX_PRIMS_TOTAL: usize = 1024;
 /// only production caller (`App::overlay_vm_at`) discards the flag, so a
 /// truncated frame loses its later cables without an echo.
 pub const MAX_EDGES: usize = 512;
+/// v711: [`VmParam::kind`] codes — the two row shapes `fxgui::param_row` paints.
+pub const PARAM_KIND_SLIDER: u8 = 0;
+pub const PARAM_KIND_PICKER: u8 = 1;
 /// v358 (ANALOG-2): cables drawn at full density. Above it `$dense` is
 /// true and the bundled analog theme falls back to hot-only cables. 32 =
 /// the legibility limit (a 64-track rack with every track keyed from two
@@ -103,9 +106,8 @@ pub const EDGE_MASTER: u16 = u16::MAX;
 // follows the base layout in every `layout.scale_interactables` mode.
 // ---------------------------------------------------------------------------
 
-/// The v1 anchor surfaces. `param.row` resolves to the FIRST recorded param
-/// row whose `VmParam.track` equals the element's track — today every
-/// recorded row carries track 0 (see [`VmParam`]; follow-up t_269d6fcd).
+/// The v1 anchor surfaces. `param.row` resolves to the first recorded row
+/// whose [`VmParam::track`] matches the element's track.
 pub const ANCHOR_SURFACES: &[&str] = &[
     "mixer.column",
     "mixer.head",
@@ -1787,12 +1789,12 @@ pub struct VmEdge {
     pub kind: u8,
 }
 
-/// One recorded painted param row (§ 11.3). As built by `App::overlay_vm_at`
-/// from `MixGeom::param_rows` (rects only) the row is a PLACEHOLDER: `track`
-/// is always 0, `kind` is the row's index in the frame (not slider/picker),
-/// `norm` is always 0.0 (measured 2026-12-15 on the hosted PARAMETERS window,
-/// two rows: track 0/0, kind 0/1, norm 0/0). Only `rect` is real. The design
-/// (§ 11.3: track idx, kind slider/picker, norm) is follow-up t_269d6fcd.
+/// One recorded painted param row (§ 11.3), from the shared
+/// `fxgui::param_row` renderer. `track` is the owning track (hosted params
+/// windows are track-scoped; the script-only master chain has no hosted
+/// rows). `kind` is [`PARAM_KIND_SLIDER`] or [`PARAM_KIND_PICKER`]. `norm`
+/// is the post-edit value in 0..=1 (log-aware for sliders, choice position
+/// for pickers).
 #[derive(Clone, Copy, Debug)]
 pub struct VmParam {
     pub track: u16,
