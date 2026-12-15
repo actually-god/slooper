@@ -21,6 +21,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Escape now closes the topmost menu or dialog from anywhere, and F9 works
+  while the piano roll has focus.** One press closes one thing, menus first:
+  a right-click value menu or window menu (they used to ignore Escape while
+  the pointer was still on them), then the Save, Load, Load-options, Export,
+  Track templates and drum-commit dialogs and the automation target picker.
+  The command palette, rename, new-folder and set-value boxes keep their own
+  Escape, and key-learn still takes Escape to cancel itself. F9 (and a
+  rebound *toggle mixer layout* key) flipped nothing while the roll was
+  focused; it now does.
 - **Space, Home and End no longer act behind an open dialog, and Home / End work while the piano roll has focus.** The Save, Load, Load-options, Track templates, Export, Rename, New folder and Set value boxes and the drum "commit" notice now hold the keyboard like the confirm dialogs do, so a stray Space can't start playback behind them. Home and End used to do nothing while the piano roll was focused; they now move the playhead (Space stays the roll's preview key). A button reached with Tab no longer also starts playback when you press Space on it.
 - **Delete and Backspace now work on three more selections.** With the
   pointer on the asset rack, the selected asset is removed from the project

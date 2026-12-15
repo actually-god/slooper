@@ -5083,6 +5083,27 @@ impl App {
                     || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
             )
         });
+        // v760 (card t_bc642a7a): Escape closes the TOPMOST dismissible
+        // surface from anywhere — menus first, then the keyboard-modal
+        // dialogs, then the automation target picker. Runs BEFORE the
+        // text-focus guard and the modal swallow (a dialog's own text field
+        // must not trap Escape; surfaces owning their Escape return false).
+        if self.learning_slot.is_none()
+            && self.midi_learning_slot.is_none()
+            && self.knob_learn.is_none()
+            && self.value_learning.is_none()
+            && ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }
+                    )
+                })
+            })
+            && self.escape_close_topmost(ctx)
+        {
+            return; // swallow the key
+        }
         if ctx.text_edit_focused() {
             // The focused text edit consumes Copy/Cut/Paste itself; the
             // clip clipboard must not clobber while the user is typing.
@@ -5164,6 +5185,25 @@ impl App {
                 });
                 if let Some(to_start) = hit {
                     self.goto_edge(to_start);
+                }
+                // v760 (card t_bc642a7a): the mixer-layout flip is a WINDOW
+                // key, not an edit key — F9 ("from anywhere") and the
+                // rebindable ToggleMixPage row used to be dead while the
+                // roll had focus. Nothing is destructive behind it.
+                let mix = self.short_keys[MidiAction::idx(MidiAction::ToggleMixPage)];
+                let flip = ctx.input(|i| {
+                    i.events.iter().any(|e| match e {
+                        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => {
+                            !modifiers.command
+                                && !modifiers.ctrl
+                                && !modifiers.alt
+                                && (*key == egui::Key::F9 || Some(*key) == mix)
+                        }
+                        _ => false,
+                    })
+                });
+                if flip {
+                    self.toggle_mixer_view();
                 }
             }
 
@@ -5559,6 +5599,72 @@ impl App {
         for (dx, dy, coarse) in self.nudge_presses(ctx) {
             self.nudge_selection(dx, dy, coarse, hover);
         }
+    }
+
+    /// v760 (card t_bc642a7a): close the single topmost dismissible surface
+    /// for one Escape press; `true` = something closed (key consumed).
+    /// Order: right-click menus (value menu, window-slot menu) -> dialogs
+    /// that own NO Escape of their own (drum-commit notice, load options,
+    /// export, track templates, save prompt, load browser) -> the
+    /// automation target picker. The command palette, rename / new-folder /
+    /// set-value boxes and `kit::confirm` already close on Escape inside
+    /// their own windows, so they return `false` here (their dialog stays
+    /// modal via `key_modal_open`). The menus used to dismiss on Escape
+    /// only with the pointer OUTSIDE them (`kit::armed_outside_click`'s
+    /// frozen quirk) — and a right-click leaves the pointer on the menu's
+    /// corner, so Escape did nothing until the mouse moved away.
+    fn escape_close_topmost(&mut self, ctx: &egui::Context) -> bool {
+        if self.value_menu.is_some() {
+            self.value_menu = None;
+            self.value_menu_armed = false;
+            return true;
+        }
+        if self.win_menu.is_some() {
+            self.win_menu = None;
+            self.win_menu_armed = false;
+            return true;
+        }
+        if self.palette.is_some()
+            || self.rack_rename.is_some()
+            || self.rack_newsub.is_some()
+            || self.value_dialog.is_some()
+            || ctx.any_popup_open()
+        {
+            return false;
+        }
+        if self.drum_commit_note.is_some() {
+            self.drum_commit_note = None;
+            return true;
+        }
+        if self.show_load_opts {
+            self.show_load_opts = false;
+            self.pending_proj = None;
+            self.status = "load cancelled".into();
+            return true;
+        }
+        if self.show_export {
+            self.show_export = false;
+            self.status = "export window closed \u{2014} nothing rendered".into();
+            return true;
+        }
+        if self.show_tpl {
+            self.show_tpl = false;
+            return true;
+        }
+        if self.show_save_prompt {
+            self.show_save_prompt = false;
+            self.status = "save prompt closed \u{2014} nothing was written".into();
+            return true;
+        }
+        if self.show_load {
+            self.show_load = false;
+            return true;
+        }
+        if self.auto_pick_open {
+            self.auto_pick_open = false;
+            return true;
+        }
+        false
     }
 
     /// v680 (card t_a8643b2c): is a keyboard-modal DIALOG open (everything
@@ -125231,6 +125337,9 @@ mod tests {
 
     // v680: transport keys (Space / Home / End) vs dialogs, roll focus, widget focus.
     include!("ui/v680_transport_keys_tests.rs");
+
+    // v760: window-management keys (Escape-closes-topmost, F9 under a focused roll).
+    include!("ui/v760_window_keys_tests.rs");
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
