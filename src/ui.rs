@@ -10280,7 +10280,9 @@ impl App {
     }
 
     /// True when a timeline position falls inside the horizontal view.
-    pub fn hscroll_visible(&self, pos: u64) -> bool {
+    /// Test-only seam: production never asks (the scroll pins own the view).
+    #[cfg(test)]
+    fn hscroll_visible(&self, pos: u64) -> bool {
         let sr = self.sample_rate.max(1) as f64;
         let x = (pos as f64 / sr * self.px_per_sec as f64) as f32;
         x >= self.hscroll - 1.0 && x <= self.hscroll + self.grid_view_w + 1.0
@@ -11526,8 +11528,10 @@ impl App {
             .open(&mut open)
             .default_width(680.0)
             .show(ui.ctx(), |ui| {
-                ui.label("Edits apply live, are saved with the project, and never touch the source file.");
-                ui.horizontal(|ui| {
+                // v589 (card t_c52f63da): header rows 2 -> 1 - the info line
+                // and the audition button share ONE wrapped row (the v584
+                // family idiom: folds at narrow widths, never clips).
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(self.sample_rate > 0, egui::Button::new(if playing { "stop" } else { "play" }))
                         .on_hover_text("audition this sample at the master output (click again to stop)")
@@ -11538,6 +11542,7 @@ impl App {
                     if self.sample_rate == 0 {
                         ui.label("waiting for the audio engine\u{2026}");
                     }
+                    ui.label("Edits apply live, are saved with the project, and never touch the source file.");
                 });
                 // ---- v63 waveform canvas --------------------------------------
                 // One allocated response covers the canvas AND the stretch strip
@@ -50388,8 +50393,8 @@ mod tests {
     fn grid_units_follow_subdivision() {
         // 120 BPM: quarter = 2× eighth; snap unit ordering is monotonic.
         let (sr, bpm) = (48_000, 120);
-        assert!(quantize::unit_samples(sr, bpm, 1) > quantize::unit_samples(sr, bpm, 2));
-        assert!(quantize::unit_samples(sr, bpm, 2) > quantize::unit_samples(sr, bpm, 3));
+        assert!(quantize::unit_samples_denom(sr, bpm, 4) > quantize::unit_samples_denom(sr, bpm, 8));
+        assert!(quantize::unit_samples_denom(sr, bpm, 8) > quantize::unit_samples_denom(sr, bpm, 12));
     }
 
     #[test]
@@ -62004,7 +62009,7 @@ mod tests {
       "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
                         "w": 18, "h": 4, "fill": "#ff0000" } ] } ] },
   "skins": { "fader": { "chrome": { "fill": "=sel($active, #2a2c33, sel($hover, #2a2c33, #2a2c33))" },
-                        "indicator": "cap", "hide_base_indicator": true } }
+                        "indicator": "cap" } }
 }"##;
 
         /// One sandboxed measurement: (recorded fader rect, value after
@@ -80371,6 +80376,94 @@ mod tests {
             galley_at_last(&mut app, &ctx, "play").is_some(),
             "editor offers a play button"
         );
+    }
+
+    /// v589 (card t_c52f63da, UI sweep sampleedit-header): one painted frame
+    /// at `screen` -> (text, galley rect) for every galley.
+    fn v589_se_texts(app: &mut App, ctx: &egui::Context, screen: egui::Vec2) -> Vec<(String, egui::Rect)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let v: Vec<(String, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    Some((t.galley.text().trim().to_string(), r))
+                }
+                _ => None,
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    /// v589: the Edit-sample window's header is the title bar + ONE body
+    /// row (info line + play/stop audition share a wrapped row), not two
+    /// stacked body rows. Rows = distinct galley centre-y bands among the
+    /// header captions above the canvas; height = title-bar galley top ->
+    /// canvas top. Every header control stays painted; at the fold / min
+    /// sizes no header galley paints into the canvas.
+    #[test]
+    fn v589_sample_edit_header_rows_consolidated() {
+        const INFO: &str = "Edits apply live, are saved with the project, and never touch the source file.";
+        for (label, sz) in [
+            ("default", egui::vec2(1440.0, 853.0)),
+            ("fold853", egui::vec2(853.0, 600.0)),
+            ("min", egui::vec2(560.0, 380.0)),
+        ] {
+            let mut app = headless_app("v589hdr");
+            let ctx = egui::Context::default();
+            let _key = v63_open_editor(&mut app, &ctx, "v589hdr");
+            let mut texts = Vec::new();
+            for _ in 0..4 {
+                texts = v589_se_texts(&mut app, &ctx, sz);
+            }
+            let g = app.se_geom.expect("canvas geometry recorded");
+            let cv = g.rect;
+            let find = |n: &str| texts.iter().filter(|(t, _)| t == n).map(|(_, r)| *r).next_back();
+            let title = texts
+                .iter()
+                .filter(|(t, r)| t.starts_with("Edit sample \u{2014}") && r.max.y <= cv.min.y)
+                .map(|(_, r)| *r)
+                .next_back()
+                .unwrap_or_else(|| panic!("{label}: window title paints above the canvas"));
+            let info = find(INFO).unwrap_or_else(|| panic!("{label}: info line stays painted"));
+            let play = find("play").unwrap_or_else(|| panic!("{label}: play button stays painted"));
+            let mut bands: Vec<f32> = Vec::new();
+            for r in [info, play] {
+                if !bands.iter().any(|b| (b - r.center().y).abs() < 6.0) {
+                    bands.push(r.center().y);
+                }
+            }
+            let h = cv.min.y - title.min.y;
+            eprintln!("v589 {label}: header body rows {} height {h:.1} bands {bands:?}", bands.len());
+            if label == "default" {
+                assert_eq!(bands.len(), 1, "default: info + play share ONE body row, got {bands:?}");
+                assert!(h <= 62.0, "default header height {h} regrew past title + 1 row");
+            }
+            // every header galley of THIS window (title, play, info) ends above the canvas
+            for (t, r) in [("title", title), ("info", info), ("play", play)] {
+                assert!(r.max.y <= cv.min.y + 1.0, "{label}: header galley {t} {r:?} overlaps canvas {cv:?}");
+            }
+            // (a wrapped-row galley rect includes its leading indent, so the
+            // info rect legitimately starts under the button - compare the
+            // right edges instead: the line must trail the button, inside the canvas width)
+            assert!(info.max.x > play.max.x && info.max.x <= cv.max.x + 2.0, "{label}: info line {info:?} must trail play {play:?} inside the window");
+        }
+        // source needles (concat-split): the shared wrapped header row
+        let prod = v178_prod();
+        let body = v86_fn_region(prod, "fn sample_edit_window(");
+        assert_eq!(body.matches(concat!("Edits apply live, are saved", " with the project")).count(), 1, "info line once");
+        assert!(body.contains(concat!("ui.horizontal", "_wrapped(|ui| {\n                    if ui\n                        .add_enabled(self.sample_rate")), "audition + info share one wrapped row");
     }
 
     // ================= v64: roll retarget + note clipboard across tracks ====
@@ -122848,6 +122941,54 @@ mod tests {
         done();
     }
 
+    /// v890 (card t_2c9710cf): the drag-patch chooser is a NON-memory
+    /// `open_bool` Popup, so `Popup::is_any_open` is false while it is up —
+    /// the v383 "a cable never sits on an open menu" yield must still hold:
+    /// no shape on the canvas layer intersects the chooser's area; closing
+    /// it (Esc) brings the cables back over that very rect (control).
+    #[test]
+    fn v890_open_cable_chooser_yields_cables_and_labels() {
+        for columns in [false, true] {
+            let (mut app, ctx) = rig(if columns { "v890c" } else { "v890s" }, columns);
+            let v = vis(&app, columns);
+            let (a, b) = (v[0], v[1]);
+            let (out_a, _) = halves(&app, columns, a);
+            let (_, in_b) = halves(&app, columns, b);
+            // cables near the drop point: the rig's route + sc, plus an edge a -> b
+            app.set_track_route(a, 1u128 << b, true);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            drag(&mut app, &ctx, out_a, in_b, true);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            assert!(app.cable_choose.is_some(), "columns={columns}: chooser open");
+            assert!(!egui::Popup::is_any_open(&ctx), "the premise: the chooser is NOT memory-tracked");
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("cable_chooser")))
+                .expect("chooser area exists");
+            let inside = |bs: &[egui::Rect]| bs.iter().filter(|r| r.intersects(rect)).count();
+            let open = v421_l2_bounds(&mut app, &ctx);
+            assert_eq!(inside(&open), 0, "columns={columns}: no cable/plug/label on the open chooser {rect:?}");
+            // control: Esc closes the chooser and the cables paint over that rect again
+            frame(&mut app, &ctx, vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            assert!(app.cable_choose.is_none());
+            let closed = v421_l2_bounds(&mut app, &ctx);
+            assert!(inside(&closed) > 0, "columns={columns}: control — the same rect carries cables once closed");
+            done();
+        }
+    }
+
     #[test]
     fn v387_gesture_exists_only_where_jack_plates_are_drawn() {
         let (mut app, ctx) = rig("v387bi", false);
@@ -123424,12 +123565,12 @@ mod tests {
                 assert_eq!(app.snap_denom(), 4 * steps);
                 assert_eq!(
                     app.snap_unit().to_bits(),
-                    quantize::unit_samples(sr, app.bpm(), *steps).to_bits(),
+                    quantize::unit_samples_denom(sr, app.bpm(), quantize::denom_of_steps(*steps)).to_bits(),
                     "snap {name} @ {sr}/{bpm}"
                 );
                 assert_eq!(
                     app.q_unit().to_bits(),
-                    quantize::unit_samples(sr, app.bpm(), *steps).to_bits(),
+                    quantize::unit_samples_denom(sr, app.bpm(), quantize::denom_of_steps(*steps)).to_bits(),
                     "quantize {name}"
                 );
                 assert_eq!(app.snap_label(), *name);
