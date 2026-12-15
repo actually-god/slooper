@@ -35618,7 +35618,9 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
             .weak()
             .small(),
     );
-    ui.separator();
+    // v594 (card t_957d44de, UI sweep settings-header): the separator that
+    // sat under this caption is gone and search + target picker + bind
+    // button share ONE wrapped row (was three stacked rows). Laws 3/6.
     let track = app.selected.min(app.n_tracks.saturating_sub(1)) as u32;
     let mut target = app
         .vb_target
@@ -35626,55 +35628,53 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
         .or_else(|| app.auto_edit.as_ref().map(|ed| ed.target.clone()))
         .unwrap_or_else(|| crate::automation::TARGET_TRACK_VOL.to_string());
     let targets = binding_target_choices(app, track as usize);
-    let q = target_search_box(ui, "filter binding target");
-    let shown = filtered_targets(&targets, &q);
-    let cur = targets
-        .iter()
-        .find(|(id, _)| id == &target)
-        .map(|(_, l)| l.clone())
-        .unwrap_or_else(|| target.clone());
-    egui::ComboBox::from_id_salt("vb_target")
-        // Prefixed so the rack's combo never impersonates the
-        // manager's own target readout (galley-matching pins).
-        .selected_text(format!("bind to > {cur}"))
-        .width(210.0)
-        .show_ui(ui, |ui| {
-            for (id, label) in shown.iter() {
-                if ui
-                    .selectable_value(&mut target, id.clone(), label)
-                    .changed()
-                {
-                    app.vb_target = Some(target.clone());
-                }
-            }
-        });
     let is_bool = target == crate::automation::TARGET_TRACK_MUTE;
-    // v177 (ts-022): the bound-controls rows wrap instead of clipping —
-    // a plain horizontal row pushes relearn/× OUT of the window once the
-    // binding label is long, leaving rows the user cannot edit or remove.
+    // v177 (ts-022): the row WRAPS instead of clipping - a plain horizontal
+    // row pushes the combo / bind button OUT of a narrow window.
     ui.horizontal_wrapped(|ui| {
-                let label = if is_bool { "bind switch" } else { "bind knob\u{2026}" };
-                let hover = if is_bool {
-                    "click, then MOVE/PRESS the control \u{b7} every message toggles this value"
-                } else {
-                    "click, then follow the wizard: axis, minimum, maximum \u{b7} the control\u{2019}s full travel drives this value"
-                };
-                if ui
-                    .button(RichText::new(label).strong())
-                    .on_hover_text(hover)
-                    .clicked()
-                {
-                    app.vb_target = Some(target.clone());
-                    if is_bool {
-                        app.value_learning = Some((usize::MAX, target.clone(), track));
-                        app.status =
-                            "switch binding \u{2014} move or press a control to bind it"
-                                .to_string();
-                    } else {
-                        app.arm_value_knob_learn(&target, track, usize::MAX);
+        let q = target_search_inline(ui, "filter binding target");
+        let shown = filtered_targets(&targets, &q);
+        let cur = targets
+            .iter()
+            .find(|(id, _)| id == &target)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| target.clone());
+        egui::ComboBox::from_id_salt("vb_target")
+            // Prefixed so the rack's combo never impersonates the
+            // manager's own target readout (galley-matching pins).
+            .selected_text(format!("bind to > {cur}"))
+            .width(210.0)
+            .show_ui(ui, |ui| {
+                for (id, label) in shown.iter() {
+                    if ui
+                        .selectable_value(&mut target, id.clone(), label)
+                        .changed()
+                    {
+                        app.vb_target = Some(target.clone());
                     }
                 }
             });
+        let label = if is_bool { "bind switch" } else { "bind knob\u{2026}" };
+        let hover = if is_bool {
+            "click, then MOVE/PRESS the control \u{b7} every message toggles this value"
+        } else {
+            "click, then follow the wizard: axis, minimum, maximum \u{b7} the control\u{2019}s full travel drives this value"
+        };
+        if ui
+            .button(RichText::new(label).strong())
+            .on_hover_text(hover)
+            .clicked()
+        {
+            app.vb_target = Some(target.clone());
+            if is_bool {
+                app.value_learning = Some((usize::MAX, target.clone(), track));
+                app.status =
+                    "switch binding \u{2014} move or press a control to bind it".to_string();
+            } else {
+                app.arm_value_knob_learn(&target, track, usize::MAX);
+            }
+        }
+    });
     ui.separator();
     ui.label(RichText::new("bound controls").weak().small());
     let mut unbind: Option<usize> = None;
@@ -47249,10 +47249,10 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
                      automatically (manually: pw-link 'your-midi-port' 'slooper:midi_in'). \
                      Detected input is also printed to stdout.",
         );
-    });
-    // v44: Clear rides its own row when the status text ate the width
-    // (it is one click either way; clipping it away would be worse).
-    ui.horizontal(|ui| {
+        // v594 (card t_957d44de, UI sweep settings-header): Clear joins the
+        // status row (it used to ride its own row under it). The row is
+        // horizontal_wrapped, so v44's promise holds - when the status text
+        // eats the width Clear wraps to a second line instead of clipping.
         if ui
             .small_button("Clear")
             .on_hover_text("empty the monitor log")
@@ -47358,7 +47358,6 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
 fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
     egui::Panel::left("settings").resizable(true).default_size(410.0).min_size(330.0).show(ui, |ui| {
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading(RichText::new("SETTINGS").strong());
 
             // ---- v43 R5: navigation -----------------------------------------
             // The panel is one long scroll otherwise; finding (say) the MPE
@@ -47369,7 +47368,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // "clear" button that rode this row is RETIRED - a duplicate of
             // the always-visible "all" chip below, which clears the SAME
             // `sett_filter` field (one verb, one home).
+            // v594 (card t_957d44de, UI sweep settings-header): the title and
+            // the search box share ONE row (the heading used to sit alone on
+            // its own row above the search row); the chip row is unchanged.
             ui.horizontal_wrapped(|ui| {
+                ui.heading(RichText::new("SETTINGS").strong());
                 ui.add(
                     egui::TextEdit::singleline(&mut app.sett_filter)
                         .hint_text("search settings\u{2026}")
@@ -126429,6 +126432,9 @@ mod tests {
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
     include!("ui/v593_settings_dead_tests.rs");
+
+    // v594: SETTINGS / MIDI BINDINGS / MIDI MONITOR header consolidation.
+    include!("ui/v594_settings_header_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
