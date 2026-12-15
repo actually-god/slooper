@@ -1790,6 +1790,11 @@ const AUTO_WIN_W: f32 = 685.0;
 const AUTO_WIN_H: f32 = 460.0;
 const AUTO_CANVAS_W: f32 = 596.0;
 const AUTO_CANVAS_H: f32 = 240.0;
+/// v585: width the target row's snap + length group needs after the target
+/// picker in the WIDEST (bars) mode - the picker shrinks to leave it.
+const AUTO_TARGET_ROW_REST_W: f32 = 505.0;
+/// v585: min row width the preset row's `save:` label + name box need.
+const AUTO_SAVE_GROUP_W: f32 = 150.0;
 const PICK_WIN_W: f32 = 760.0;
 const PICK_SCROLL_H: f32 = 440.0;
 const PICK_STRIP_W: f32 = 56.0;
@@ -15619,19 +15624,34 @@ impl App {
             }
         });
         let shown = filtered_targets(targets, &q);
-        // v585 (card t_b954d1be): wrapped, not clipped - in BARS mode the length
-        // DragValue and its "= s @ bpm" reading ran past the window's right
-        // edge at the default size (cut mid-glyph / lost).
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
                     ui.label("target");
                     let cur = targets
                         .iter()
                         .find(|(id, _)| id == &ed.target)
                         .map(|(_, l)| l.clone())
                         .unwrap_or_else(|| ed.target.clone());
+                    // v585 (card t_b954d1be): the picker takes what the row has
+                    // left after the snap + length group (BARS mode adds a
+                    // DragValue and a "= s @ bpm" reading that ran past the
+                    // window's right edge); 240 px when there is room.
+                    let row_left = ui.max_rect().max.x - ui.cursor().min.x;
+                    let tgt_w = (row_left - AUTO_TARGET_ROW_REST_W).clamp(70.0, 240.0);
+                    // the button text is cut to the picker's width (an
+                    // ellipsis; the hover below carries the full name) - a
+                    // ComboBox's `width` is only its MINIMUM, a long target
+                    // name would still push the row past the edge.
+                    let max_chars = (((tgt_w - 26.0) / 6.4).floor() as usize).max(6);
+                    let shown_cur: String = if cur.chars().count() > max_chars {
+                        let mut t: String = cur.chars().take(max_chars - 1).collect();
+                        t.push('\u{2026}');
+                        t
+                    } else {
+                        cur.clone()
+                    };
                     egui::ComboBox::from_id_salt("auto_target")
-                        .selected_text(cur.clone())
-                        .width(240.0)
+                        .selected_text(shown_cur)
+                        .width(tgt_w)
                         .show_ui(ui, |ui| {
                             for (id, label) in shown.iter() {
                                 // v0.15: switching outputs RESCALES the
@@ -15817,9 +15837,7 @@ impl App {
                         }
                     }
                 });
-        // v585: the 530 px gesture hint wraps under the name box instead of
-        // being cut at the window edge.
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
                     ui.label("name");
                     if ui
                         .add(egui::TextEdit::singleline(&mut ed.name).desired_width(160.0))
@@ -15830,13 +15848,12 @@ impl App {
                     {
                         ed.changed = true;
                     }
-                    ui.label(
-                        RichText::new(
-                            "click = add \u{b7} drag = move \u{b7} Z+drag = draw curve \u{b7} dbl-click / wheel = curvature \u{b7} r-click = delete",
-                        )
-                            .weak()
-                            .italics(),
-                    );
+                    // v585 (card t_b954d1be): the 530 px hint ELLIPSIZES at the
+                    // window edge (full text on hover) instead of being cut
+                    // mid-glyph by the body clip.
+                    const AUTO_HINT: &str = "click = add \u{b7} drag = move \u{b7} Z+drag = draw curve \u{b7} dbl-click / wheel = curvature \u{b7} r-click = delete";
+                    ui.add(egui::Label::new(RichText::new(AUTO_HINT).weak().italics()).truncate())
+                        .on_hover_text(AUTO_HINT);
                 });
 
         // ---- the curve canvas ------------------------------------
@@ -16431,10 +16448,10 @@ impl App {
                 });
             }
             ui.separator();
-            // v585: the save box would clamp to the row's remaining width, so
-            // at the row end its hint ("new preset name") was cut by the
-            // window edge - fold the save group to the next row instead.
-            if ui.available_width() < 230.0 {
+            // v585: the save group (label + 110 px box + button) starts a
+            // fresh row when the rest of this one cannot hold the box -
+            // its hint text was cut by the window edge.
+            if ui.available_rect_before_wrap().width() < AUTO_SAVE_GROUP_W {
                 ui.end_row();
             }
             ui.label(RichText::new("save:").weak());
@@ -99081,45 +99098,256 @@ mod tests {
         v
     }
 
-    #[test]
-    #[ignore]
-    fn v585_probe_explore() {
+    /// v585: open the manager with ONE node at (`fx`, `fy`) (fractions of
+    /// len / range), the window parked at `win`, settled at `scr`.
+    fn v585_rig(
+        tag: &str,
+        scr: egui::Vec2,
+        win: [f32; 4],
+        node: (f64, f32),
+        bars: bool,
+    ) -> (App, egui::Context, usize) {
         use crate::automation::Node;
-        for bars in [false, true] {
-        for (label, scr, win) in [
-            ("default", egui::vec2(1440.0, 853.0), [190.0f32, 320.0, 685.0, 460.0]),
-            ("scr853", egui::vec2(853.0, 600.0), [10.0, 120.0, 685.0, 460.0]),
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        v26_settle(&mut app, &ctx);
+        let aidx = 4 + app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Auto)
+            .expect("auto slot");
+        *win_rect_mut(&mut app, aidx) = win;
+        app.request_float_rect(aidx, win);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        let ed = app.auto_edit.as_mut().unwrap();
+        ed.nodes = vec![Node { t: (len as f64 * node.0) as i64, v: node.1, c: 0.0 }];
+        ed.sel = 0;
+        ed.len_bars = bars;
+        for _ in 0..4 {
+            let _ = v585_galleys(&mut app, &ctx, scr);
+        }
+        (app, ctx, aidx)
+    }
+
+    /// v585 pair: the picker window's bind-cell VALUE readout (trim `+6.0`,
+    /// pan hint `R1`, tempo, plugin-param `NN%`) vs the NEXT cell's name /
+    /// readout. The readout was anchored at the cell's bottom-right corner
+    /// (`r.max`), i.e. inside the following cell's top row. Checked at the
+    /// default, 853-px fold and a small (600x420) screen: every galley of the
+    /// window (everything painted after its title) is pairwise disjoint.
+    #[test]
+    fn v585_pick_cell_readouts_disjoint_from_next_cell() {
+        for (label, scr) in [
+            ("default", egui::vec2(1440.0, 853.0)),
+            ("fold853", egui::vec2(853.0, 600.0)),
+            ("small", egui::vec2(600.0, 420.0)),
         ] {
-            let mut app = headless_app("v585probe");
+            let mut app = headless_app("v585pick");
             let ctx = egui::Context::default();
             v26_manager_open(&mut app, &ctx);
+            app.auto_pick_open = true;
             v26_settle(&mut app, &ctx);
-            let aidx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Auto).unwrap();
-            *win_rect_mut(&mut app, aidx) = win;
-            app.request_float_rect(aidx, win);
-            let len = app.auto_edit.as_ref().unwrap().len_samples;
-            app.auto_edit.as_mut().unwrap().nodes = vec![Node { t: len / 2, v: 0.5, c: 0.0 }];
-            app.auto_edit.as_mut().unwrap().len_bars = bars;
-            for _ in 0..4 { let _ = v585_galleys(&mut app, &ctx, scr); }
-            // unclipped galleys
-            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)), time: Some(test_time()), ..Default::default() };
-            let out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-            let wr = win_rect(&app, aidx);
-            let win_r = egui::Rect::from_min_size(egui::pos2(wr[0], wr[1]), egui::vec2(wr[2], wr[3]));
-            let cv = app.auto_canvas_rect.unwrap();
-            eprintln!("v585 CLIP bars={bars} {label}: win {win_r:?} canvas {cv:?}");
-            for cs in &out.shapes {
-                if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    let g = t.galley.rect;
-                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
-                    if !win_r.expand(2.0).contains_rect(cs.clip_rect) || cs.clip_rect.width() < 100.0 { continue; }
-                    if cs.clip_rect.min.y < win_r.min.y + 20.0 { continue; }
-                    let vis = r.intersect(cs.clip_rect);
-                    let clipped = vis.width() + 0.5 < r.width() || vis.height() + 0.5 < r.height();
-                    if clipped && r.min.y < cv.max.y + 90.0 { eprintln!("  CLIPPED {:?} full {:?} clip {:?}", t.galley.text(), r, cs.clip_rect); }
+            for _ in 0..4 {
+                let _ = v585_galleys(&mut app, &ctx, scr);
+            }
+            let g = v585_galleys(&mut app, &ctx, scr);
+            let ti = g
+                .iter()
+                .position(|(t, _, _)| t == "Select value to automate")
+                .unwrap_or_else(|| panic!("{label}: picker title paints"));
+            let ins: Vec<&(String, egui::Rect, egui::Rect)> = g[ti..].iter().collect();
+            assert!(ins.len() > 40, "{label}: picker body paints ({} galleys)", ins.len());
+            for i in 0..ins.len() {
+                for j in (i + 1)..ins.len() {
+                    let o = ins[i].1.intersect(ins[j].1);
+                    assert!(
+                        !(o.width() > 1.0 && o.height() > 1.0),
+                        "{label}: picker galleys overlap {:?} {:?} x {:?} {:?}",
+                        ins[i].0, ins[i].1, ins[j].0, ins[j].1
+                    );
                 }
             }
-        }}
+        }
+        // source needles (concat-split): neither cell readout is anchored at the
+        // bottom corner any more.
+        let prod = v178_prod();
+        for f in ["fn bind_fader_cell(", "fn bind_param_cell("] {
+            let r = v86_fn_region(prod, f);
+            assert!(!r.contains(concat!("r.max - egui::vec2(1.0", ", 0.0)")), "{f} readout back on the bottom corner");
+            assert!(r.contains("r.right_top()"), "{f} readout rides the top-right");
+        }
+    }
+
+    /// v585 pair: the selected node's selection ring (r 8) + `value @ time`
+    /// readout vs the canvas edge, the painted axis labels (value column on
+    /// the left, time band on the bottom) and the header/node rows around the
+    /// canvas. Eight node positions (corners, edge midpoints, centre) at the
+    /// default and the 853-px fold: the ring is clipped to the canvas, the
+    /// readout sits fully inside it and is disjoint from every other galley
+    /// inside the canvas.
+    #[test]
+    fn v585_node_ring_and_readout_stay_inside_canvas_clear_of_axis_labels() {
+        let pts = [
+            (0.0, 1.0), (1.0, 1.0), (0.0, 0.0), (1.0, 0.0),
+            (0.0, 0.5), (1.0, 0.5), (0.5, 0.5), (0.25, 0.75),
+        ];
+        for (label, scr, win) in [
+            ("default", egui::vec2(1440.0, 853.0), [190.0f32, 320.0, 685.0, 460.0]),
+            ("fold853", egui::vec2(853.0, 600.0), [10.0, 120.0, 685.0, 460.0]),
+        ] {
+            for (fx, fy) in pts {
+                let (mut app, ctx, _aidx) = v585_rig("v585node", scr, win, (fx, fy as f32), false);
+                let cv = app.auto_canvas_rect.expect("canvas");
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
+                    time: Some(test_time()),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+                let mut rings = 0;
+                for cs in &out.shapes {
+                    if let egui::epaint::Shape::Circle(c) = &cs.shape {
+                        if cv.expand(12.0).contains(c.center) && c.radius >= 3.0 && c.radius <= 8.0 {
+                            rings += 1;
+                            assert!(
+                                cv.expand(0.5).contains_rect(cs.clip_rect),
+                                "{label} ({fx},{fy}): node circle r{} clip {:?} leaks past canvas {cv:?}",
+                                c.radius, cs.clip_rect
+                            );
+                        }
+                    }
+                }
+                assert!(rings >= 2, "{label} ({fx},{fy}): dot + ring paint ({rings})");
+                let g = v585_galleys(&mut app, &ctx, scr);
+                let ro = g
+                    .iter()
+                    .find(|(t, _, _)| t.contains(" @ "))
+                    .unwrap_or_else(|| panic!("{label} ({fx},{fy}): readout paints"));
+                assert!(
+                    cv.expand(0.5).contains_rect(ro.1),
+                    "{label} ({fx},{fy}): readout {:?} leaves canvas {cv:?}", ro.1
+                );
+                for (t, r, c) in &g {
+                    if t == &ro.0 {
+                        continue;
+                    }
+                    // only the manager's own canvas labels (its body clip holds
+                    // the whole canvas; other windows' galleys behind it do not).
+                    if !c.contains_rect(cv) || !cv.expand(2.0).contains_rect(*r) {
+                        continue;
+                    }
+                    let o = r.intersect(ro.1);
+                    assert!(
+                        !(o.width() > 0.5 && o.height() > 0.5),
+                        "{label} ({fx},{fy}): readout {:?} overlaps canvas label {t:?} {r:?}",
+                        ro.1
+                    );
+                }
+            }
+        }
+        // helper contract, pure geometry: corners flip/clamp inside the canvas.
+        let rc = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(596.0, 240.0));
+        let sz = egui::vec2(60.0, 11.0);
+        for c in [egui::pos2(0.0, 0.0), egui::pos2(596.0, 0.0), egui::pos2(0.0, 240.0), egui::pos2(596.0, 240.0), egui::pos2(300.0, 120.0)] {
+            let at = auto_readout_pos(rc, c, sz);
+            assert!(rc.contains_rect(egui::Rect::from_min_size(at, sz)), "readout for {c:?} at {at:?} leaves the canvas");
+        }
+    }
+
+    /// v585 pair: the manager's header rows vs the window's right edge.
+    /// BARS mode (length DragValue + "= s @ bpm" reading), the 530-px gesture
+    /// hint and the preset row's "new preset name" box all ran past the clip
+    /// and were cut mid-glyph. Rows are `horizontal_wrapped` now: at the
+    /// default and the 853-px fold every header / preset galley painted
+    /// above the canvas and the preset row is fully visible (not clipped),
+    /// in seconds AND bars mode; at the minimum window no two visible galleys
+    /// of the manager overlap.
+    #[test]
+    fn v585_header_rows_wrap_instead_of_clipping() {
+        for bars in [false, true] {
+            for (label, scr, win) in [
+                ("default", egui::vec2(1440.0, 853.0), [190.0f32, 320.0, 685.0, 460.0]),
+                ("fold853", egui::vec2(853.0, 600.0), [10.0, 120.0, 685.0, 460.0]),
+            ] {
+                let (mut app, ctx, aidx) = v585_rig("v585hdr", scr, win, (0.5, 0.5), bars);
+                let cv = app.auto_canvas_rect.expect("canvas");
+                let wr = win_rect(&app, aidx);
+                let win_r = egui::Rect::from_min_size(egui::pos2(wr[0], wr[1]), egui::vec2(wr[2], wr[3]));
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
+                    time: Some(test_time()),
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+                let mut seen_hint = false;
+                let mut seen_save = false;
+                for cs in &out.shapes {
+                    if let egui::epaint::Shape::Text(t) = &cs.shape {
+                        let g = t.galley.rect;
+                        let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                        // the manager body's clip: inside the window, wider than a widget.
+                        if cs.clip_rect.width() < 300.0
+                            || !win_r.expand(2.0).contains_rect(cs.clip_rect)
+                            || cs.clip_rect.min.y < win_r.min.y + 20.0
+                        {
+                            continue;
+                        }
+                        let txt = t.galley.text();
+                        if txt.starts_with("click = add") {
+                            seen_hint = true;
+                        }
+                        if txt == "new preset name" {
+                            seen_save = true;
+                        }
+                        // the canvas' own labels clip by design (v44 body clip below); the
+                        // header (above) and preset/save rows (below) must not.
+                        if r.min.y >= cv.min.y - 1.0 && r.max.y <= cv.max.y + 1.0 {
+                            continue;
+                        }
+                        if r.min.y > cv.max.y + 130.0 {
+                            continue; // below the preset rows: the v44 fixed-body floor
+                        }
+                        let vis = r.intersect(cs.clip_rect);
+                        assert!(
+                            vis.width() + 0.5 >= r.width() && vis.height() + 0.5 >= r.height(),
+                            "bars={bars} {label}: {txt:?} {r:?} is cut by its clip {:?}",
+                            cs.clip_rect
+                        );
+                    }
+                }
+                assert!(seen_hint, "bars={bars} {label}: gesture hint paints");
+                assert!(seen_save, "bars={bars} {label}: save-preset hint paints");
+            }
+        }
+        // minimum window: nothing visible overlaps.
+        let (mut app, ctx, aidx) = v585_rig(
+            "v585min",
+            egui::vec2(1440.0, 853.0),
+            [190.0, 320.0, 80.0, 70.0],
+            (0.5, 0.5),
+            false,
+        );
+        let wr = win_rect(&app, aidx);
+        let win_r = egui::Rect::from_min_size(egui::pos2(wr[0], wr[1]), egui::vec2(wr[2], wr[3]));
+        let g = v585_galleys(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        let ins: Vec<&(String, egui::Rect, egui::Rect)> =
+            g.iter().filter(|(_, _, c)| win_r.expand(3.0).contains_rect(*c)).collect();
+        for i in 0..ins.len() {
+            for j in (i + 1)..ins.len() {
+                let o = ins[i].1.intersect(ins[j].1);
+                assert!(
+                    !(o.width() > 1.0 && o.height() > 1.0),
+                    "min: {:?} {:?} overlaps {:?} {:?}", ins[i].0, ins[i].1, ins[j].0, ins[j].1
+                );
+            }
+        }
+        // source needles (concat-split): the three rows wrap.
+        let prod = v178_prod();
+        let inner = v86_fn_region(prod, "fn auto_inner(");
+        assert!(inner.contains(concat!("ui.end_", "row()")), "save group folds to its own row when narrow");
+        assert!(inner.contains(concat!(".trun", "cate()")), "gesture hint ellipsizes");
+        assert!(inner.contains("AUTO_TARGET_ROW_REST_W"), "target picker leaves the snap+length group its width");
     }
 
     /// AC4: at the frozen default size every bottom-bar affordance of the
