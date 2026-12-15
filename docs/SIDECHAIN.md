@@ -239,7 +239,8 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   a track row and a slot row contributes the identical scaled tap to
   both. `Engine::sc_src_mask()` ORs a published slot-source union, so
   a muted source feeding only a SLOT still renders and keys it (v95
-  gate). `sc_has_incoming(t)` reports any incoming key for the UI.
+  gate). `sc_has_incoming(t)` (pin readback, `cfg(test)`) reports any incoming
+  key; the mixer (SC) tag reads `app.sc_send` + its own chain rows.
 * Engine seam: `Engine::set_sc_slot_src(t, k, mask)` (reads:
   `sc_slot_src`, `sc_has_incoming`); the App seam is `set_slot_sc_src`.
   Every write rides the whole-chain republish (v80 bypass law) —
