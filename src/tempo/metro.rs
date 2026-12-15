@@ -201,7 +201,7 @@ impl<'a> MetroGrid<'a> {
     /// (design name `next_click_at_or_after`). Across a section end that is the
     /// next section's downbeat. The count-in card reuses this to lay its
     /// lead-in grid.
-    pub fn next_click(&self, p: f64) -> Click {
+    pub(crate) fn next_click(&self, p: f64) -> Click {
         match self.map {
             None => {
                 let sl = self.legacy_sub_len();
@@ -248,7 +248,7 @@ impl<'a> MetroGrid<'a> {
     /// `p` — `bars` bars of beat clicks on the playing section's tempo and
     /// meter (legacy: the engine atomics; map: section k at `p`; a tempo
     /// automation override substitutes the spacing like the live click).
-    pub fn lead_in(&self, p: u64, bars: u32) -> LeadIn {
+    pub(crate) fn lead_in(&self, p: u64, bars: u32) -> LeadIn {
         let (beat, num) = match self.map {
             None => (
                 60.0 * self.sr as f64 / self.bpm.unwrap_or(120).max(1) as f64,
