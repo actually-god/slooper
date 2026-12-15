@@ -51,6 +51,7 @@ pub fn ping() {
 }
 
 /// Total `ping()` calls this process (observation seam for pins).
+#[cfg(test)] // v730: observation seam, only ui pins read it
 pub fn pings() -> u64 {
     PINGS.load(Ordering::Relaxed)
 }
