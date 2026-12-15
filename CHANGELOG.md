@@ -31,9 +31,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Theme PNG images no longer vanish after one frame.** An `image` primitive or `chrome.src` picture in a user theme painted for a single frame and then disappeared (and the flat-fill fallback never kicked in). The theme now keeps each uploaded texture alive for as long as the theme is active.
 - **The Analog theme's jack plates no longer show through windows dragged over the mixer.** With the Analog theme, a window floated over the mixer (or the master section or a parameters window) used to have the mixer's jack-plate sockets, meters and fader dressing painted on top of it. That dressing now sits in its own window's layer, so windows above it cover it and windows below it do not hide it.
 - **Space, Home and End no longer act behind an open dialog, and Home / End work while the piano roll has focus.** The Save, Load, Load-options, Track templates, Export, Rename, New folder and Set value boxes and the drum "commit" notice now hold the keyboard like the confirm dialogs do, so a stray Space can't start playback behind them. Home and End used to do nothing while the piano roll was focused; they now move the playhead (Space stays the roll's preview key). A button reached with Tab no longer also starts playback when you press Space on it.
+- **Analog parameter sliders fill their visible track from end to end.** Small nonzero values now show an accent instead of an empty rail, and maximum values fill the rail all the way to the right.
 - **`settings.set n_tracks` accepts the full track range.** The MCP settings tools capped the track count at 16 (refusing 17–128 as out of range, and a track count above 16 set in the GUI listed with a maximum of 16), although the app allows up to 128 tracks. Both now use the same 1–128 range.
+- **Right-click in the piano roll's velocity lane or ruler no longer deletes or menus the note hidden underneath.** Shift+RMB and the plain-RMB note menu now ignore both zones, matching the Shift+RMB sweep.
 - **On Windows, a stalled MIDI callback can no longer overwrite a live MIDI event.** If a MIDI device's callback thread froze mid-event, was skipped, and woke up after the input queue had wrapped around, its stale message could replace a note you had just played, and the live note was never heard. The queue now lets only one side own each slot, so the late message is simply discarded.
 - **Ctrl+Z / Ctrl+Y no longer die after a piano roll is collapsed or tabbed away.** A roll you had clicked in kept the keyboard even when it stopped being drawn, so undo, redo, Delete and Space did nothing until you clicked back into it. The roll now holds the keyboard only while it is on screen.
 - **Delete and Backspace now work on three more selections.** With the
@@ -64,6 +67,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   bent one no longer inherits the old bend. A plugin that ignores MIDI
   channels plays the exact chord; one that routes by channel plays the
   rotated notes on other parts.
+- **The MCP endpoint token now comes from the operating system's secure random generator.** It was derived from the clock, process id and an address, which left far fewer than 128 bits of real randomness. The token is still 32 lowercase hex characters, so nothing that reads it changes.
 
 ### Added
 
