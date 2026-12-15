@@ -12,7 +12,7 @@
 //! Pipeline: [`jsonc`] parse (positions on every value) → ABI/base checks →
 //! var DAG (memoised, cycle-detected) → token evaluation ([`expr`]
 //! expressions, clamps from [`schema::TOKENS`]) → contrast floors
-//! ([`kit::contrast_ratio`], law 8) → [`Resolved`].
+//! ([`crate::kit::contrast_ratio`], law 8) → [`Resolved`].
 //!
 //! [`ThemeState`] is the GUI-thread seam: it snapshots the base `Style`,
 //! pushes a resolved theme onto the `egui::Context` once per change, and
@@ -114,8 +114,6 @@ pub struct Resolved {
     pub chrome: BTreeMap<&'static str, [u8; 4]>,
     /// Supplied non-chrome tokens.
     pub tokens: BTreeMap<&'static str, TokenValue>,
-    /// Where each supplied token was written (floor diagnostics name it).
-    pub pos: BTreeMap<&'static str, jsonc::Pos>,
     /// Supplied `surfaces.*` values.
     pub surfaces: BTreeMap<&'static str, SurfaceValue>,
     /// `suggest.windows` flags (explicit-apply only, never automatic).
@@ -138,7 +136,6 @@ pub struct Entry {
     /// (mtime, len) at load — the hot-reload stat key (design D5).
     pub stamp: (u64, u64),
     pub name: String,
-    pub base: Base,
     pub valid: bool,
     pub theme: Option<Resolved>,
     /// Warnings when valid, all diagnostics when rejected — rendered with
@@ -269,7 +266,6 @@ pub fn bundled_entries() -> Vec<Entry> {
                     file,
                     stamp: (0, 0),
                     name: theme.name.clone(),
-                    base: theme.base,
                     valid: true,
                     diags: theme.warnings.clone(),
                     theme: Some(theme),
@@ -279,7 +275,6 @@ pub fn bundled_entries() -> Vec<Entry> {
                     file,
                     stamp: (0, 0),
                     name: String::new(),
-                    base: Base::Dark,
                     valid: false,
                     theme: None,
                     diags,
@@ -383,7 +378,6 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
             file: dir.display().to_string(),
             stamp: (0, 0),
             name: String::new(),
-            base: Base::Dark,
             valid: false,
             theme: None,
             diags: vec![n],
@@ -400,7 +394,6 @@ fn scan_one(path: &Path, seen: &mut HashSet<String>) -> Entry {
         file: file.clone(),
         stamp: (0, 0),
         name: String::new(),
-        base: Base::Dark,
         valid: false,
         theme: None,
         diags: vec![Diag::err(&file, at1(), msg)],
@@ -432,7 +425,6 @@ fn scan_one(path: &Path, seen: &mut HashSet<String>) -> Entry {
                 file,
                 stamp,
                 name: theme.name.clone(),
-                base: theme.base,
                 valid: true,
                 theme: Some(theme),
                 diags,
@@ -443,7 +435,6 @@ fn scan_one(path: &Path, seen: &mut HashSet<String>) -> Entry {
             file,
             stamp,
             name: String::new(),
-            base: Base::Dark,
             valid: false,
             theme: None,
             diags,
@@ -929,7 +920,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
     let vbase = base.visuals();
     let tok_color = |k: &str, t: &BTreeMap<&str, TokenValue>, p: &crate::kit::Palette| -> Option<Color32> {
         match t.get(k) {
-            Some(TokenValue::Color(c)) => Some(c32(*c)),
+            Some(TokenValue::Color(c)) => Some(expr::to_color32(*c)),
             _ => match k.strip_prefix("visuals.") {
                 Some("panel_fill") => Some(vbase.panel_fill),
                 Some("window_fill") => Some(vbase.window_fill),
@@ -1127,7 +1118,6 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         base,
         chrome,
         tokens,
-        pos,
         surfaces,
         windows,
         warnings: diags,
@@ -1144,10 +1134,6 @@ fn kind_name(k: &schema::Kind) -> &'static str {
         schema::Kind::Bool => "a boolean",
         schema::Kind::Enum(_) => "a string from the table",
     }
-}
-
-fn c32(c: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
 /// Evaluate one token node against its declared kind.
@@ -1269,10 +1255,10 @@ pub fn apply(style: &mut Style, theme: &Resolved) {
     }
     // chrome tokens that also live on the Style (design § 3.1).
     if let Some(c) = theme.chrome.get("chrome.text") {
-        style.visuals.widgets.noninteractive.fg_stroke.color = c32(*c);
+        style.visuals.widgets.noninteractive.fg_stroke.color = expr::to_color32(*c);
     }
     if let Some(c) = theme.chrome.get("chrome.muted") {
-        style.visuals.weak_text_color = Some(c32(*c));
+        style.visuals.weak_text_color = Some(expr::to_color32(*c));
     }
 }
 
@@ -1280,32 +1266,32 @@ pub fn apply(style: &mut Style, theme: &Resolved) {
 /// apply step never lets egui see a NaN/negative size).
 fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
     match (key, v) {
-        ("visuals.panel_fill", TokenValue::Color(c)) => style.visuals.panel_fill = c32(*c),
-        ("visuals.window_fill", TokenValue::Color(c)) => style.visuals.window_fill = c32(*c),
-        ("visuals.faint_bg", TokenValue::Color(c)) => style.visuals.faint_bg_color = c32(*c),
-        ("visuals.extreme_bg", TokenValue::Color(c)) => style.visuals.extreme_bg_color = c32(*c),
-        ("visuals.selection_bg", TokenValue::Color(c)) => style.visuals.selection.bg_fill = c32(*c),
-        ("visuals.selection_stroke", TokenValue::Color(c)) => style.visuals.selection.stroke.color = c32(*c),
+        ("visuals.panel_fill", TokenValue::Color(c)) => style.visuals.panel_fill = expr::to_color32(*c),
+        ("visuals.window_fill", TokenValue::Color(c)) => style.visuals.window_fill = expr::to_color32(*c),
+        ("visuals.faint_bg", TokenValue::Color(c)) => style.visuals.faint_bg_color = expr::to_color32(*c),
+        ("visuals.extreme_bg", TokenValue::Color(c)) => style.visuals.extreme_bg_color = expr::to_color32(*c),
+        ("visuals.selection_bg", TokenValue::Color(c)) => style.visuals.selection.bg_fill = expr::to_color32(*c),
+        ("visuals.selection_stroke", TokenValue::Color(c)) => style.visuals.selection.stroke.color = expr::to_color32(*c),
         ("visuals.widget_inactive_bg", TokenValue::Color(c)) => {
-            style.visuals.widgets.inactive.bg_fill = c32(*c);
+            style.visuals.widgets.inactive.bg_fill = expr::to_color32(*c);
             // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
             // (bg_fill reaches sliders/checkboxes): one token drives both so
             // a themed button actually follows it (v320, card t_7088e9b2).
-            style.visuals.widgets.inactive.weak_bg_fill = c32(*c);
+            style.visuals.widgets.inactive.weak_bg_fill = expr::to_color32(*c);
         }
         ("visuals.widget_hover_bg", TokenValue::Color(c)) => {
-            style.visuals.widgets.hovered.bg_fill = c32(*c);
+            style.visuals.widgets.hovered.bg_fill = expr::to_color32(*c);
             // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
             // (bg_fill reaches sliders/checkboxes): one token drives both so
             // a themed button actually follows it (v320, card t_7088e9b2).
-            style.visuals.widgets.hovered.weak_bg_fill = c32(*c);
+            style.visuals.widgets.hovered.weak_bg_fill = expr::to_color32(*c);
         }
         ("visuals.widget_active_bg", TokenValue::Color(c)) => {
-            style.visuals.widgets.active.bg_fill = c32(*c);
+            style.visuals.widgets.active.bg_fill = expr::to_color32(*c);
             // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
             // (bg_fill reaches sliders/checkboxes): one token drives both so
             // a themed button actually follows it (v320, card t_7088e9b2).
-            style.visuals.widgets.active.weak_bg_fill = c32(*c);
+            style.visuals.widgets.active.weak_bg_fill = expr::to_color32(*c);
         }
         ("visuals.widget_stroke", TokenValue::Num(w)) => {
             let w = (*w as f32).clamp(0.0, 2.5);
@@ -1320,9 +1306,9 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
         }
         ("visuals.button_frame", TokenValue::Bool(b)) => style.visuals.button_frame = *b,
         ("visuals.striped", TokenValue::Bool(b)) => style.visuals.striped = *b,
-        ("visuals.window_stroke", TokenValue::Color(c)) => style.visuals.window_stroke.color = c32(*c),
+        ("visuals.window_stroke", TokenValue::Color(c)) => style.visuals.window_stroke.color = expr::to_color32(*c),
         ("visuals.separator", TokenValue::Color(c)) => {
-            style.visuals.widgets.noninteractive.bg_stroke.color = c32(*c);
+            style.visuals.widgets.noninteractive.bg_stroke.color = expr::to_color32(*c);
         }
         ("visuals.window_corner_radius", TokenValue::Num(r)) => {
             style.visuals.window_corner_radius = CornerRadius::same(r.clamp(0.0, 12.0) as u8);
@@ -1372,10 +1358,6 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
     }
 }
 
-/// The GUI-thread theme seam. Owns the base `Style` snapshot, the installed
-/// palette and the change key; `sync` is the ONE place that pushes Visuals
-/// (design § 3.4 apply-seam row). With no theme active the legacy path runs
-/// byte-for-byte: `set_visuals(Visuals::light() | Visuals::dark())`.
 /// `SLOOPER_NO_THEME=1` (or `true`) forces the built-in look; read ONCE
 /// at boot (design failure row 15).
 pub fn no_theme_env() -> bool {
@@ -1390,8 +1372,8 @@ pub fn no_theme_env() -> bool {
 // `kit::active_palette` — painters READ, only [`ThemeState::sync`] WRITES —
 // so with no theme every reader answers the built-in default (law 9: the
 // compiled-in look stays byte-identical). Surfaces resolve into
-// [`Resolved::surfaces`] but no painter consumed them until this seam;
-// `suggest.windows` stays EXPLICIT-apply only (design § 3.2: a theme never
+// [`Resolved::surfaces`]; painters read them through the readers below
+// (`surface_bool`); `suggest.windows` stays EXPLICIT-apply only (design § 3.2: a theme never
 // rearranges windows by itself).
 // ---------------------------------------------------------------------------
 
@@ -1533,6 +1515,10 @@ pub fn active_windows() -> BTreeMap<&'static str, bool> {
     })
 }
 
+/// The GUI-thread theme seam. Owns the base `Style` snapshot, the installed
+/// palette and the change key; `sync` is the ONE place that pushes Visuals
+/// (design § 3.4 apply-seam row). With no theme active the built-in path
+/// runs byte-for-byte: `set_visuals(light_visuals() | Visuals::dark())`.
 #[derive(Default)]
 pub struct ThemeState {
     key: Option<(bool, String, u64)>,
@@ -1654,7 +1640,7 @@ impl ThemeState {
         }
         let entry = crate::theme::with_entry(&id, |e| (e.file.clone(), e.stamp));
         let Some((file, e_stamp)) = entry else { return false };
-        let stamp = crate::theme::stamp_of_path(std::path::Path::new(&file));
+        let stamp = stamp_of(Path::new(&file));
         self.last_poll = Some((now, stamp));
         if stamp != e_stamp {
             crate::theme::rescan(&crate::theme::default_dir());
@@ -1662,11 +1648,6 @@ impl ThemeState {
         }
         false
     }
-}
-
-/// `pub(crate)` alias so `poll` can stat without a private-fn reach.
-pub fn stamp_of_path(p: &Path) -> (u64, u64) {
-    stamp_of(p)
 }
 
 #[cfg(test)]

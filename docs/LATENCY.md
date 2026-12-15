@@ -153,11 +153,20 @@ quantum = lower latency" intuition predicts:
    preview bounces, VSTi bounces) COMPENSATE it** — the pass feeds the
    plugin `L` extra zeros and discards its first `L` output samples, so the
    rendered audio is sample-aligned with the dry path. The **live path does
-   not compensate**: monitoring and playback through a lookahead plugin
-   still sound `L` samples late relative to un-processed tracks (the echo
-   ring carries dry audio until the plugin produces output). Recording is
-   unaffected (takes capture the dry input). Live look-ahead compensation is
-   a follow-up.
+   not compensate the live monitor**: monitoring through a lookahead plugin
+   still sounds `L` samples late (a live input cannot be read ahead).
+   **Live clip playback IS compensated since v790**: a track whose chain
+   reports latency `L` reads its clip windows `L` samples AHEAD
+   (`Proc::pdc_leads` + `clip_read_segments`), so the plugin's delayed
+   output lands on the grid next to dry tracks; fades / crossfades follow
+   the source timeline and a looping transport wraps the look-ahead to the
+   loop start. Limits: the first `L` samples after a cold start or seek on a
+   latent track stay silent (the plugin is not primed), tracks whose
+   pre-chain sum feeds a routing destination or a sidechain keep the
+   report-only behaviour, VSTi/MIDI tracks and the live keyboard are not
+   compensated, and the alignment is exact when the engine block is a
+   multiple of the plugin block (512; the 1024 default). Recording is
+   unaffected (takes capture the dry input).
 6. **Per-block CPU — 10-13% of period worst case.** Not a latency contributor
    at any tested quantum; the budget walls in the cost pin catch structural
    regressions (≥2× cost growth).
