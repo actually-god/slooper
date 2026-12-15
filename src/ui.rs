@@ -110500,8 +110500,12 @@ mod tests {
             "the grid viewport really moved: lane0 {t0:?} vs anchor-vscroll {}",
             app.grid_anchor - off1
         );
-        // -- Negative control (AC2): Ctrl+wheel over the panel = the
-        // router's timeline zoom; the linked scroll stays put.
+        // -- Negative control (AC2): Ctrl+wheel over the panel is NOT a
+        // scroll gesture — the linked scroll stays put. v580 (card
+        // t_1ee8ce7d) RETARGET: it used to assert the router's timeline
+        // zoom here; Ctrl+wheel zooms the surface under the pointer, and
+        // the docked mixer is not a timeline surface, so the timeline must
+        // stay put too (the old contract was the leak).
         let mut app2 = headless_app("v279zoom");
         let ctx2 = egui::Context::default();
         v254_rig(&mut app2, &ctx2);
@@ -110525,8 +110529,8 @@ mod tests {
             frame(&mut app2, &ctx2, vec![]);
         }
         assert!(
-            (app2.px_per_sec - px0).abs() > 0.5,
-            "ctrl+wheel still zooms the timeline over the mixer: {px0} -> {}",
+            (app2.px_per_sec - px0).abs() < 1e-6,
+            "ctrl+wheel over the docked mixer must not zoom the timeline: {px0} -> {}",
             app2.px_per_sec
         );
         let st2 = ctx2
@@ -124319,10 +124323,6 @@ mod tests {
         v580_frame(app, ctx, m, vec![moved(p)]);
         v580_frame(app, ctx, m, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move, modifiers: m }]);
         for _ in 0..3 { v580_frame(app, ctx, m, vec![moved(p)]); }
-    }
-    fn v580_state(app: &App) -> (f32, f32, f32, f32) {
-        let (a, b) = app.piano_roll.as_ref().map(|r| (r.px_per_beat, r.row_h)).unwrap_or((0.0, 0.0));
-        (app.px_per_sec, app.hscroll, a, b)
     }
     /// v580 (card t_1ee8ce7d) matrix pin: Ctrl/Cmd+wheel over ANY docked
     /// window zooms nothing behind it — the arrangement timeline kept
