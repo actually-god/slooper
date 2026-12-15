@@ -50390,8 +50390,8 @@ mod tests {
     fn grid_units_follow_subdivision() {
         // 120 BPM: quarter = 2× eighth; snap unit ordering is monotonic.
         let (sr, bpm) = (48_000, 120);
-        assert!(quantize::unit_samples(sr, bpm, 1) > quantize::unit_samples(sr, bpm, 2));
-        assert!(quantize::unit_samples(sr, bpm, 2) > quantize::unit_samples(sr, bpm, 3));
+        assert!(quantize::unit_samples_denom(sr, bpm, 4) > quantize::unit_samples_denom(sr, bpm, 8));
+        assert!(quantize::unit_samples_denom(sr, bpm, 8) > quantize::unit_samples_denom(sr, bpm, 12));
     }
 
     #[test]
@@ -123426,12 +123426,12 @@ mod tests {
                 assert_eq!(app.snap_denom(), 4 * steps);
                 assert_eq!(
                     app.snap_unit().to_bits(),
-                    quantize::unit_samples(sr, app.bpm(), *steps).to_bits(),
+                    quantize::unit_samples_denom(sr, app.bpm(), quantize::denom_of_steps(*steps)).to_bits(),
                     "snap {name} @ {sr}/{bpm}"
                 );
                 assert_eq!(
                     app.q_unit().to_bits(),
-                    quantize::unit_samples(sr, app.bpm(), *steps).to_bits(),
+                    quantize::unit_samples_denom(sr, app.bpm(), quantize::denom_of_steps(*steps)).to_bits(),
                     "quantize {name}"
                 );
                 assert_eq!(app.snap_label(), *name);
