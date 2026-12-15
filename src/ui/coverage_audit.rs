@@ -969,7 +969,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.project_dir = p.to_string_lossy().into_owned();", n: 1, why: "skip:file-dialog — the picked path shows in the field/panel it follows" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sel_midi.insert(n.clone());", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter = q.to_string();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
-    Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 2, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
+    Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsmap_body\tself.smap_sel = Some(i);", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tfile_buttons\tapp.show_load = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_fx_row\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -1042,7 +1042,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "hov", site: "ui.rs\tsmap_body\tegui::ComboBox::from_id_salt((\"smapcombo\", t, i))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\trec_group_button\tlet g_btn = egui::Button::new(", n: 1, why: "skip:response-hover — hover + disabled-reason text chain on the .add(g_btn) response (v182_rec_group_empty_disabled pins the reason)" },
     Ex { kind: "hov", site: "ui.rs\tsynth_sliders_body\tegui::ComboBox::from_id_salt((\"sampler_asset_pick\", t))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\ttarget_search_box\tif !q2.is_empty() && ui.small_button(\"×\").clicked() {", n: 1, why: "skip:self-explaining-glyph — standard clear glyph, shown only when non-empty (v76 R2)" },
+    Ex { kind: "hov", site: "ui.rs\ttarget_search_inline\tif !q2.is_empty() && ui.small_button(\"×\").clicked() {", n: 1, why: "skip:self-explaining-glyph — standard clear glyph, shown only when non-empty (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tvalue_binds_body\t.selectable_value(&mut target, id.clone(), label)", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tvalue_binds_body\tegui::ComboBox::from_id_salt(\"vb_target\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
 ];

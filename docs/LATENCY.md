@@ -16,7 +16,7 @@ honest negative on what was *not* changed and why. The executable rig is
 | Graph traversal (route's own hop count) | 0 extra cycles (6-19 µs jitter) | ~0% |
 | Engine contribution (longest live route) | 0.09-0.24 ms (median 0.11-0.18) | <1% |
 | Engine contribution, in blocks | **0** (pinned, see below) | 0% |
-| Hosted plugin latency | 0 by default; each plugin adds its own reported latency | n/a |
+| Hosted plugin latency | 0 by default; each plugin reports its own (v710: read at open, compensated in offline renders, reported-only live) | n/a |
 
 **End-to-end, longest realistic live route** (external source → in0 → monitor →
 track chain → routing → master chain → out0): **≈ 21.5 ms one-way** at the
@@ -145,9 +145,28 @@ quantum = lower latency" intuition predicts:
    sub-millisecond block processing on the longest route.
 4. **Graph traversal — 0 cycles.** Same-cycle topological delivery; nothing
    to cut.
-5. **Hosted plugin latency — 0 by default.** Each VST/CLAP plugin adds its own
-   reported latency (host-side `get_latency`); that is a per-plugin term the
-   engine neither adds nor can remove.
+5. **Hosted plugin latency — 0 by default, REPORTED since v710.** Each
+   VST2/VST3/CLAP plugin reports its own latency (`initialDelay` /
+   `getLatencySamples` / `clap.latency`); slooper reads it once at open
+   (`StageEntry::latency_samples`, shown per slot as `latency_samples` in
+   MCP `chain.list`). **Offline renders (export, stems, selection, clip and
+   preview bounces, VSTi bounces) COMPENSATE it** — the pass feeds the
+   plugin `L` extra zeros and discards its first `L` output samples, so the
+   rendered audio is sample-aligned with the dry path. The **live path does
+   not compensate the live monitor**: monitoring through a lookahead plugin
+   still sounds `L` samples late (a live input cannot be read ahead).
+   **Live clip playback IS compensated since v790**: a track whose chain
+   reports latency `L` reads its clip windows `L` samples AHEAD
+   (`Proc::pdc_leads` + `clip_read_segments`), so the plugin's delayed
+   output lands on the grid next to dry tracks; fades / crossfades follow
+   the source timeline and a looping transport wraps the look-ahead to the
+   loop start. Limits: the first `L` samples after a cold start or seek on a
+   latent track stay silent (the plugin is not primed), tracks whose
+   pre-chain sum feeds a routing destination or a sidechain keep the
+   report-only behaviour, VSTi/MIDI tracks and the live keyboard are not
+   compensated, and the alignment is exact when the engine block is a
+   multiple of the plugin block (512; the 1024 default). Recording is
+   unaffected (takes capture the dry input).
 6. **Per-block CPU — 10-13% of period worst case.** Not a latency contributor
    at any tested quantum; the budget walls in the cost pin catch structural
    regressions (≥2× cost growth).
