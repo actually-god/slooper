@@ -543,6 +543,33 @@ fn v331_overlay_text_floor() {
     assert_eq!(r3.overlay.unwrap().elements.len(), 1, "a bound color passes the resolve floor");
 }
 
+/// v800 (comment sweep, measured 2026-12-15): the row-21 floor binds every
+/// CONSTANT text color — a literal AND a constant-folded `=#hex` (both read
+/// 1.51:1 vs the built-in panel and drop the element) — while a binding that
+/// reads runtime state (`$hover`) is NOT floored at resolve time (the author
+/// wraps it in `ensure_contrast`). This is the invariant the overlay.rs
+/// row-21 comment states; the v331 pin above only covered the literal.
+#[test]
+fn v800_theme_text_floor_constant_vs_bound() {
+    let doc = |color: &str| {
+        format!(
+            r##"{{ "slooper-theme": 1,
+              "overlay": {{ "elements": [ {{ "id": "t", "layer": "surface",
+                "anchors": [ {{ "surface": "mixer.head", "track": 0 }} ],
+                "primitives": [ {{ "kind": "text", "x": 0, "y": 0, "text": "hi",
+                                  "color": {color} }} ] }} ] }} }}"##
+        )
+    };
+    for (label, color) in [("literal", r##""#3a3a3a""##), ("constant-folded", r##""=#3a3a3a""##)] {
+        let r = ok(&doc(color));
+        assert_eq!(r.overlay.as_ref().expect("block survives").elements.len(), 0, "{label}: dropped");
+        assert!(warns(&r).iter().any(|m| m.contains("overlay text ratio")), "{label}: {:?}", warns(&r));
+    }
+    let r = ok(&doc(r##""=sel($hover, #3a3a3a, #3b3b3b)""##));
+    assert_eq!(r.overlay.as_ref().unwrap().elements.len(), 1, "a state-reading binding is the author's job");
+    assert!(warns(&r).is_empty(), "{:?}", warns(&r));
+}
+
 /// The skins block validation: unknown kinds warn+ignore (the unchanged
 /// policy); hide_base_indicator needs an indicator AND a chrome.
 #[test]
@@ -724,7 +751,7 @@ fn v331_overlay_needs_vm_flags() {
 }
 
 /// AC5 tripwire: the overlay pass stays under the STATED per-frame budget
-/// (FRAME_BUDGET_MS) at the max load — 64 tracks, the full element budget
+/// (FRAME_BUDGET_MS) at the max load — MAX_LOOPS (128) tracks, the full element budget
 /// (256 elements × 4 prims = 1024 prims, the total cap), every element
 /// anchored to a real recorded rect. The synthetic doc bypasses the
 /// resolver on purpose: this measures PAINT cost, not validation.
@@ -764,7 +791,7 @@ fn v331_overlay_frame_budget() {
         elements: els,
         needs_vm: false,
     };
-    // 64 tracks of recorded rects (the head vecs carry real geometry).
+    // MAX_LOOPS tracks of recorded rects (the head vecs carry real geometry).
     let rects: Vec<TrackRects> = (0..n)
         .map(|t| TrackRects {
             head: egui::Rect::from_min_size(
@@ -1636,7 +1663,7 @@ fn v338_tracks_iteration_resolve() {
     );
 }
 
-/// v338 AC4: the analog theme's overlay pass at max load (64 tracks —
+/// v338 AC4: the analog theme's overlay pass at max load (MAX_LOOPS = 128 tracks —
 /// every per-track element iterating, the master needle riding its face)
 /// stays under the engine's stated budget. The v331 rig, the REAL bundled
 /// doc, the real binding shapes.
@@ -1650,7 +1677,7 @@ fn v338_analog_frame_budget() {
     let theme = e.theme.expect("valid");
     let doc = theme.overlay.expect("overlay");
     let n = crate::audio::MAX_LOOPS;
-    // 64 tracks of recorded geometry — every surface the analog elements
+    // MAX_LOOPS tracks of recorded geometry — every surface the analog elements
     // anchor to is real (strip/head/column/fader/gain + the master face).
     let rect = |t: usize, w: f32, h: f32| {
         egui::Rect::from_min_size(egui::pos2(8.0 + t as f32 * 40.0, 100.0), egui::vec2(w, h))
@@ -1849,7 +1876,7 @@ fn v358_cables_density_fallback_and_budget() {
         // (early exit, up to 15 batches) - a REAL per-frame regression
         // raises the MINIMUM too, so every batch exceeds it and the tripwire
         // keeps its teeth at the unchanged product budget. The deterministic
-        // work counts live in v433_cables_work_budget_is_deterministic.
+        // work counts are asserted below: zero drops, bounded `drawn`.
         let mut stats = PaintStats::default();
         let (ms, _ran) = v433_best_batch(
             || {
