@@ -1541,7 +1541,6 @@ const COL_ROLL_CANVAS: Color32 = Color32::from_rgb(22, 22, 26);
 const COL_ROLL_BAR_LINE: Color32 = Color32::from_gray(120);
 const COL_ROLL_BEAT_LINE: Color32 = Color32::from_gray(75);
 const COL_ROLL_STEP_LINE: Color32 = Color32::from_gray(45);
-const COL_ROLL_BAR_TXT: Color32 = Color32::from_gray(150);
 const COL_ROLL_KEY_BLACK: Color32 = Color32::from_gray(28);
 const COL_ROLL_KEY_HAIR: Color32 = Color32::from_gray(10);
 const COL_ROLL_KEY_LBL: Color32 = Color32::from_gray(225);
@@ -1552,8 +1551,6 @@ const COL_ROLL_BEND_LANE: Color32 = Color32::from_gray(16);
 const COL_ROLL_BEND_MID: Color32 = Color32::from_gray(70);
 /// The glide-dot readout IS the velocity-lane hover readout hue (one literal).
 const COL_ROLL_DOT_TXT: Color32 = COL_VEL_HOVER_TXT;
-const COL_ROLL_SB_TRACK: Color32 = Color32::from_black_alpha(90);
-const COL_ROLL_SB_THUMB: Color32 = Color32::from_gray(120);
 /// Dim value/hint text (roll legacy-glide hint, bind-cell readouts, the
 /// mixer disabled-row tint and the chain "+N" chip) — ONE gray(140).
 const COL_VALUE_DIM: Color32 = Color32::from_gray(140);
@@ -1701,9 +1698,6 @@ const COL_VEL_TICK_BAR: Color32 = Color32::from_gray(52);
 /// ppp/mf/fff reference lines (cool, low alpha: guides, never noise).
 const COL_VEL_REF_LINE: Color32 = Color32::from_rgba_premultiplied(28, 34, 42, 90);
 const COL_VEL_REF_TXT: Color32 = Color32::from_rgba_premultiplied(94, 104, 119, 160);
-/// "velocity · drag a bar · wheel…" lane label (the legacy-glide strip's
-/// gray label language).
-const COL_VEL_LABEL: Color32 = Color32::from_gray(110);
 /// Bright cap on each bar's top edge — the v127 law pixel, made visible;
 /// hotter on selected bars.
 const COL_VEL_EDGE: Color32 = Color32::from_rgb(165, 210, 255);
@@ -18348,7 +18342,7 @@ impl App {
                         // popup rows stay full-width; only the collapsed
                         // label ellipsizes.
                         .width(122.0)
-                        .selected_text(RichText::new(cur_label).small())
+                        .selected_text(cur_label)
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(route.is_empty(), "default (piano)")
@@ -18417,7 +18411,7 @@ impl App {
                         };
                     }
                     if ui
-                        .small_button("quantize")
+                        .button("quantize")
                         .on_hover_text("Snap every note onto the quantize grid")
                         .clicked()
                     {
@@ -18588,7 +18582,7 @@ impl App {
                             .color(crate::kit::legible(ui.visuals(), crate::kit::PREVIEW_GO))
                     };
                     if ui
-                        .small_button(lbl)
+                        .button(lbl)
                         .on_hover_text(if running {
                             "Stop the audition (SPACE does this too)"
                         } else {
@@ -18603,7 +18597,7 @@ impl App {
                         }
                     }
                     if ui
-                        .small_button("clear")
+                        .button("clear")
                         .on_hover_text("Delete every note, CC and pressure event in this pattern")
                         .clicked()
                     {
@@ -18625,7 +18619,7 @@ impl App {
                     // arms it (a silent no-op click was the dead action).
                     ui.add_enabled_ui(n_curves > 0, |ui| {
                         if ui
-                            .small_button(RichText::new("clear curve").weak())
+                            .button("clear curve")
                             .on_hover_text("Remove the pitch curves from the selected notes (the notes stay)")
                             .on_disabled_hover_text("nothing selected carries a curve \u{b7} select a curve-carrying note, or Z+drag draws one")
                             .clicked()
@@ -18643,7 +18637,7 @@ impl App {
                         }
                     });
                     if ui
-                        .small_button(RichText::new("save").strong())
+                        .button(RichText::new("save").strong())
                         .on_hover_text(
                             "Save as a MIDI asset in the primary folder and place \
                              a clip on the selected track at the playhead",
@@ -18907,12 +18901,14 @@ impl App {
                     egui::Stroke::new(if is_bar { 1.4f32 } else { 1.0f32 }, col),
                 );
                 if is_bar {
+                    // v565: the ONE ruler-number style (kit::RULER_NUM[_PX]),
+                    // anchored like the main ruler's (+3 px from the band top).
                     painter.text(
-                        egui::pos2(x + 2.0, rect.min.y + 6.0),
+                        egui::pos2(x + 3.0, rect.min.y + 3.0),
                         egui::Align2::LEFT_TOP,
                         format!("{bar_no}"),
-                        egui::FontId::proportional(9.0),
-                        COL_ROLL_BAR_TXT,
+                        egui::FontId::proportional(crate::kit::RULER_NUM_PX),
+                        crate::kit::RULER_NUM,
                     );
                 }
             }
@@ -19526,7 +19522,9 @@ impl App {
                 egui::Align2::LEFT_TOP,
                 "velocity \u{b7} drag a bar \u{b7} wheel over note or bar",
                 egui::FontId::proportional(8.0),
-                COL_VEL_LABEL,
+                // v565: the lane caption IS the kit muted caption tone
+                // (gray110, 4.4:1 on COL_VEL_LANE) - was a re-fork.
+                crate::kit::active_palette().muted,
             );
             for (idx, note) in roll.pat.notes.iter().enumerate() {
                 let x0 = x_of(t_of(note.start));
@@ -21144,8 +21142,21 @@ impl App {
             egui::pos2(rect.max.x - SB, rect.min.y),
             egui::pos2(rect.max.x, rect.max.y - SB),
         );
-        painter.rect_filled(hbar, 0.0, COL_ROLL_SB_TRACK);
-        painter.rect_filled(vbar, 0.0, COL_ROLL_SB_TRACK);
+        // v565 (card t_380a6329): the roll's hand-painted bars take the ONE
+        // kit scrollbar chrome (palette sb_track / sb_thumb, hot face
+        // sb_thumb_hi on hover/drag - the grid + mixer bars' contract; the
+        // idle values are the same bytes the roll's own consts held).
+        let sb_pal = crate::kit::active_palette();
+        let sb_hot = |r: egui::Rect, id: &str| {
+            hover.is_some_and(|p| r.contains(p))
+                || ui.ctx().dragged_id() == Some(egui::Id::new(id))
+        };
+        let h_hot = sb_hot(hbar, "roll_hsb");
+        let v_hot = sb_hot(vbar, "roll_vsb");
+        let h_thumb = if h_hot { sb_pal.sb_thumb_hi } else { sb_pal.sb_thumb };
+        let v_thumb = if v_hot { sb_pal.sb_thumb_hi } else { sb_pal.sb_thumb };
+        painter.rect_filled(hbar, 0.0, sb_pal.sb_track);
+        painter.rect_filled(vbar, 0.0, sb_pal.sb_track);
         let h_max_px = (content_w - view_w as f64).max(0.0);
         let thumb_w = (view_w as f64 / content_w * view_w as f64).clamp(24.0, view_w as f64) as f32;
         let hx = hbar.min.x
@@ -21160,7 +21171,7 @@ impl App {
                 egui::pos2(hx + thumb_w, hbar.max.y - 1.5),
             ),
             3.0,
-            COL_ROLL_SB_THUMB,
+            h_thumb,
         );
         let thumb_h = (view_h / (128.0 * roll.row_h) * view_h).clamp(24.0, view_h);
         let v_frac = if v_max > 0.0 {
@@ -21177,7 +21188,7 @@ impl App {
                 egui::pos2(vbar.max.x - 1.5, vy + thumb_h),
             ),
             3.0,
-            COL_ROLL_SB_THUMB,
+            v_thumb,
         );
         // Alloced AFTER the canvas so the bars steal their pixels.
         let hresp = ui.interact(hbar, egui::Id::new("roll_hsb"), Sense::drag());
@@ -41991,8 +42002,8 @@ fn paint_grid(
                     egui::pos2(x + 3.0, rect.min.y + 3.0),
                     egui::Align2::LEFT_TOP,
                     format!("{}", b / num + 1),
-                    egui::FontId::proportional(10.0),
-                    Color32::GRAY,
+                    egui::FontId::proportional(crate::kit::RULER_NUM_PX),
+                    crate::kit::RULER_NUM,
                 );
             }
         }
@@ -42111,8 +42122,8 @@ fn paint_grid_sections(
                 egui::pos2(x + 3.0, rect.min.y + 3.0),
                 egui::Align2::LEFT_TOP,
                 format!("{}", bar + 1),
-                egui::FontId::proportional(10.0),
-                Color32::GRAY,
+                egui::FontId::proportional(crate::kit::RULER_NUM_PX),
+                crate::kit::RULER_NUM,
             );
         }
     }
@@ -97082,6 +97093,177 @@ mod tests {
         drop(prims);
         out.textures_delta.clear();
         v
+    }
+
+    /// v565 (card t_380a6329, UI sweep roll-style): one painted frame of the
+    /// open roll -> every text (string, rect, size, colour) + every filled
+    /// rect. The probe the style pins below read.
+    #[allow(clippy::type_complexity)]
+    fn v565_roll_paint(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> (Vec<(String, egui::Rect, f32, egui::Color32)>, Vec<(egui::Rect, egui::Color32)>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            events,
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for cs in out.shapes.iter() {
+            match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    let f = &t.galley.job.sections[0].format;
+                    texts.push((t.galley.text().trim().to_string(), r, f.font_id.size, f.color));
+                }
+                egui::epaint::Shape::Rect(r) => rects.push((r.rect, r.fill)),
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (texts, rects)
+    }
+
+    /// The smallest FILLED rect that contains `r`'s centre (= the widget
+    /// frame a label sits on).
+    fn v565_frame_of(rects: &[(egui::Rect, egui::Color32)], r: egui::Rect) -> egui::Rect {
+        rects
+            .iter()
+            .filter(|(q, f)| *f != egui::Color32::TRANSPARENT && q.contains(r.center()) && q.width() < 300.0)
+            .map(|(q, _)| *q)
+            .min_by(|x, y| x.area().total_cmp(&y.area()))
+            .expect("a widget frame under the label")
+    }
+
+    /// v565 (laws 6/7): the roll's buttons, captions and combos share the
+    /// main-GUI text-button / body-label style - ONE font size, ONE row
+    /// height, no `small_button` / `.weak().small()` one-offs left in the
+    /// toolbar.
+    #[test]
+    fn v565_roll_toolbar_matches_main_gui_control_style() {
+        let (mut app, ctx) = v166_open_roll("v565tb");
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (texts, rects) = v565_roll_paint(&mut app, &ctx, vec![]);
+        let from = texts.iter().rposition(|t| t.0.contains("Piano roll")).unwrap_or(0);
+        let t = &texts[from..];
+        let find = |w: &str| t.iter().find(|x| x.0 == w).unwrap_or_else(|| panic!("{w:?} not painted"));
+        // Reference = the roll's own checkbox/selectable/combo row (13 px body,
+        // the main-GUI button text size) and the main header's `Save` button.
+        let body = find("snap");
+        assert_eq!(body.2, 13.0, "reference body size");
+        let combo_h = v565_frame_of(&rects, find("sixteenth note").1).height();
+        for w in ["quantize", "clear", "save", "preview", "preview:"] {
+            let g = find(w);
+            assert_eq!(g.2, body.2, "{w:?} font size {} must be the body size {}", g.2, body.2);
+        }
+        for w in ["quantize", "clear", "save", "preview"] {
+            let h = v565_frame_of(&rects, find(w).1).height();
+            assert_eq!(h, combo_h, "{w:?} button row {h} must equal the combo/selectable row {combo_h}");
+        }
+        // Captions keep the main-GUI caption style (the spectrum panel's
+        // `trace:` is weak + 9 px): same size, weak tone - widening them to
+        // body size overflowed the default window width (v382 budget).
+        let cap = find("draw mode:");
+        assert_eq!(cap.2, 9.0, "draw mode: caption size");
+        assert_eq!(cap.3, ctx.global_style().visuals.weak_text_color(), "draw mode: caption tone = weak");
+        // The collapsed preview-route combo text is the body size too.
+        let route = t.iter().find(|x| x.0.contains("default (piano)")).expect("route combo text");
+        assert_eq!(route.2, body.2, "preview route combo text size");
+        // Source: no small-button / small-weak one-offs left in the roll body.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        let roll = v86_fn_region(prod, "fn roll_body(");
+        let active: Vec<&str> = roll.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+        let has = |n: &str| active.iter().any(|l| l.contains(n));
+        assert!(!has(concat!(".small_", "button(")), "roll toolbar buttons are plain kit buttons");
+        assert!(!has(concat!("selected_text(RichText::new(cur_label)", ".small()")), "route combo text is body size");
+    }
+
+    /// v565 (laws 6/7/8): the roll's hand-painted scrollbars wear the ONE kit
+    /// chrome - palette track + thumb at rest, the hot thumb face on hover
+    /// (the grid/mixer contract; the roll's forked consts had no hover).
+    #[test]
+    fn v565_roll_scrollbars_use_kit_chrome_with_hover() {
+        let (mut app, ctx) = v166_open_roll("v565sb");
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let pal = crate::kit::active_palette();
+        let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas painted");
+        let hbar_y = cv.max.y - 5.0;
+        let in_hbar = |r: &egui::Rect| r.center().y > cv.max.y - 10.0 && r.center().y < cv.max.y && r.width() > 10.0;
+        let (_, rects) = v565_roll_paint(&mut app, &ctx, vec![]);
+        assert!(rects.iter().any(|(r, f)| *f == pal.sb_track && r.width() > 100.0 && r.center().y > cv.max.y - 10.0), "h bar bed paints the kit sb_track");
+        assert!(rects.iter().any(|(r, f)| *f == pal.sb_thumb && in_hbar(r)), "resting h thumb = kit sb_thumb");
+        assert!(!rects.iter().any(|(r, f)| *f == pal.sb_thumb_hi && in_hbar(r)), "no hot face at rest");
+        // Hover the bar: the thumb takes the hot face.
+        let over = egui::pos2(cv.min.x + 80.0, hbar_y);
+        let mut got = false;
+        for _ in 0..3 {
+            let (_, r2) = v565_roll_paint(&mut app, &ctx, vec![moved(over)]);
+            got = r2.iter().any(|(r, f)| *f == pal.sb_thumb_hi && in_hbar(r));
+        }
+        assert!(got, "hovered h thumb paints kit sb_thumb_hi");
+        // Source: the forked roll consts are gone.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        assert!(!prod.contains(concat!("COL_ROLL_SB", "_THUMB")), "forked thumb const retired");
+        assert!(!prod.contains(concat!("COL_ROLL_SB", "_TRACK")), "forked track const retired");
+    }
+
+    /// v565 (laws 6/7/8): ruler bar numbers + the velocity-lane caption read
+    /// kit tokens - the roll's ruler numbers equal the main ruler's style
+    /// (size AND tone), and the lane caption is the palette muted tone.
+    #[test]
+    fn v565_roll_ruler_and_lane_text_use_kit_tokens() {
+        let (mut app, ctx) = v166_open_roll("v565rl");
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (texts, _) = v565_roll_paint(&mut app, &ctx, vec![]);
+        let from = texts.iter().rposition(|t| t.0.contains("Piano roll")).unwrap_or(0);
+        let t = &texts[from..];
+        // The roll's bar numbers: bare digits painted at the ruler band top.
+        let nums: Vec<_> = t
+            .iter()
+            .filter(|x| x.0.chars().all(|c| c.is_ascii_digit()) && !x.0.is_empty() && x.1.min.y < 160.0 && x.1.min.y > 120.0)
+            .collect();
+        assert!(!nums.is_empty(), "roll ruler numbers paint: {t:?}");
+        for n in &nums {
+            assert_eq!(n.2, crate::kit::RULER_NUM_PX, "{:?} ruler number size", n.0);
+            assert_eq!(n.3, crate::kit::RULER_NUM, "{:?} ruler number tone", n.0);
+        }
+        let cap = t.iter().find(|x| x.0.starts_with("velocity")).expect("lane caption");
+        assert_eq!(cap.3, crate::kit::active_palette().muted, "lane caption = palette muted");
+        // WCAG floor (law 8): the shared ruler tone on both beds it sits on.
+        let on_main = crate::kit::contrast_ratio(crate::kit::RULER_NUM, COL_RULER_BG);
+        let band = {
+            let a = crate::kit::SB_TRACK.a() as f32 / 255.0;
+            let c = COL_ROLL_CANVAS;
+            egui::Color32::from_rgb(
+                (c.r() as f32 * (1.0 - a)).round() as u8,
+                (c.g() as f32 * (1.0 - a)).round() as u8,
+                (c.b() as f32 * (1.0 - a)).round() as u8,
+            )
+        };
+        let on_roll = crate::kit::contrast_ratio(crate::kit::RULER_NUM, band);
+        assert!(on_main >= 3.0 && on_roll >= 3.0, "ruler number contrast main {on_main:.2} roll {on_roll:.2}");
+        // Source: both main ruler painters + the roll read the tokens, no GRAY literal.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 3, "main x2 + roll x1 size sites");
+        assert!(!prod.contains(concat!("COL_ROLL_BAR", "_TXT")), "forked roll ruler tone retired");
+        assert!(!prod.contains(concat!("COL_VEL_", "LABEL")), "forked lane caption tone retired");
     }
 
     #[test]
