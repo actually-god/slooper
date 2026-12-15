@@ -81461,8 +81461,8 @@ mod tests {
         let call = concat!("toggle_mixer", "_view()");
         assert_eq!(
             active(call),
-            3,
-            "exactly three call sites: F9 handler + MidiAction dispatch + toolbar toggle"
+            4,
+            "exactly four call sites: F9 handler + MidiAction dispatch + toolbar toggle + focused-roll F9/rebound-key passthrough (v760)"
         );
         // The seam itself exists once.
         assert_eq!(
