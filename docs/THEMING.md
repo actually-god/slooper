@@ -360,7 +360,7 @@ whose function would be unreachable cannot ship. Setting a PROTECTED surface to
 | `topbar.applied_label` | bool | the `applied: N in / M out` I/O suffix (status strip echoes it) |
 | `hints.inline` | bool | parenthetical hints such as `(off: 1 sample)` / `(drag the ruler handles)` |
 | `mixer.strip_readout` | bool | the strip's `0c/1L` clip/lane counter (arrangement lane rows remain) |
-| `fx.preset_label` | bool | the plugin editor's `user preset` caption (combo + Load/Save/Delete remain) |
+| `fx.preset_label` | bool | the plugin editor's `user preset` caption (apply via combo; Save and Delete remain) |
 | `topbar.xruns`, `topbar.status`, `topbar.transport`, `topbar.auto_miss`, `mixer.rows`, `mixer.master` | — | PROTECTED — refuse `false` |
 
 ### `suggest.windows` — explicit apply only
