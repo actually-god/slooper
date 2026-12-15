@@ -90,7 +90,7 @@ fn target_at(app: &App, p: egui::Pos2, from: usize, columns: bool) -> Option<usi
 
 /// (sender, receiver) of a cable pressed on `from`'s OUT or IN half and
 /// dropped on `to`: the OUT side is always the sender.
-pub(super) fn roles(from: usize, from_out: bool, to: usize) -> (usize, usize) {
+fn roles(from: usize, from_out: bool, to: usize) -> (usize, usize) {
     if from_out {
         (from, to)
     } else {

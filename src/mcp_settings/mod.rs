@@ -186,7 +186,9 @@ pub const RESTART: &[&str] = &[
     "track_chain",
     // v272 (card t_caf1b643): the master channel's chain is a slot table
     // like track_chain — config-load at boot, republished through
-    // set_master_fx; no live MCP write path exists for it yet.
+    // set_master_fx. `settings.set` only persists it (applies on restart);
+    // the LIVE write path is `chain.pick` / `chain.remove` with
+    // track:"master" (v313, pin v313_chain_master_roundtrip_list_pick_remove).
     "master_chain",
     "track_vst",
     "track_synth",
@@ -260,7 +262,7 @@ fn meta(name: &str) -> Value {
         "vel_edit_mode" => meta(Some("vel lane 0=bars 1=curve"), Some(0), Some(1), None),
         // v408: automation draw mode — u8 enum (0=continuous, 1=simple).
         "auto_draw_mode" => meta(Some("auto draw 0=cont 1=simple"), Some(0), Some(1), None),
-        "n_tracks" => meta(Some("tracks"), Some(1), Some(16), None), // Config doc
+        "n_tracks" => meta(Some("tracks"), Some(1), Some(16), None), // STALE cap: product allows MAX_LOOPS (128), card t_96056507
         "q_sub" | "snap_sub" | "auto_snap_sub" | "metro_sub" => {
             meta(Some("steps/beat"), None, None, Some(json!(subs)))
         }
