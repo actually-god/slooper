@@ -242,8 +242,9 @@ pub trait StageEntry: Send + Sync {
     /// Read ONCE at open (control thread); the audio thread never calls
     /// plugin code for it. Offline renders compensate it (feed `L` extra
     /// zeros, discard the first `L` output samples) so a lookahead plugin
-    /// lands sample-aligned with the dry path; the live monitor / playback
-    /// path only REPORTS it (docs/LATENCY.md). Default 0 = scripts, mocks.
+    /// lands sample-aligned with the dry path; live clip playback reads the
+    /// track's clips `L` samples ahead (v790, `Proc::pdc_leads`), and only
+    /// the live monitor REPORTS it (docs/LATENCY.md). Default 0 = scripts.
     fn latency_samples(&self) -> u32 {
         0
     }
