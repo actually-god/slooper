@@ -145,6 +145,9 @@ impl Parser<'_> {
         }
     }
     fn unary(&mut self, depth: usize) -> Result<Ex, ExprErr> {
+        if depth > max_depth() {
+            return Err("expression budget exceeded: nested deeper than 16".to_string().into());
+        }
         self.skip();
         if self.s.get(self.i) == Some(&b'-') {
             self.i += 1;
@@ -652,6 +655,22 @@ mod tests {
             let e = run(src).unwrap_err();
             assert!(e.contains(needle), "{src}: {e}");
         }
+    }
+
+    #[test]
+    fn v960_unary_minus_run_is_depth_bounded_on_a_small_stack() {
+        // 5000 `-` is inside MAX_NODES; must Err, not overflow the stack.
+        let src = format!("{}1", "-".repeat(5000));
+        let h = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut b = 100_000usize;
+                parse(&src, &mut b).is_err()
+            })
+            .expect("spawn");
+        assert!(h.join().expect("no stack overflow"), "5000 minuses must be an Err");
+        assert_eq!(run("--3"), Ok(Value::Num(3.0)));
+        assert!(run(&format!("{}1", "-".repeat(16))).is_ok(), "16 minuses stay legal");
     }
 
     #[test]
