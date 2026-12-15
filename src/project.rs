@@ -1105,6 +1105,19 @@ mod tests {
             ("edo_n", (crate::tune::EDO_DEFAULT_N, 69)),
             ("edo_root", (19, crate::tune::EDO_DEFAULT_ROOT)),
         ] {
+            // An explicit root round-trips: the same fixture minus a field
+            // cannot hide an unrelated field behind a skipped test.
+            for root in [0, 69, 60] {
+                let cfg = crate::config::Config { edo_n: 19, edo_root: root, ..Default::default() };
+                let mut pr = sample();
+                (pr.edo_n, pr.edo_root) = (19, root);
+                let cfg: crate::config::Config =
+                    serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+                let pr: Project =
+                    serde_json::from_value(serde_json::to_value(pr).unwrap()).unwrap();
+                assert_eq!((cfg.edo_n, cfg.edo_root), (19, root), "Config root {root}");
+                assert_eq!((pr.edo_n, pr.edo_root), (19, root), "Project root {root}");
+            }
             let cfg = crate::config::Config { edo_n: 19, edo_root: 69, ..Default::default() };
             let mut pr = sample();
             (pr.edo_n, pr.edo_root) = (19, 69);
