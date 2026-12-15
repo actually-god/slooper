@@ -11657,18 +11657,27 @@ impl App {
                     [egui::pos2(rect.min.x, pitch_y), egui::pos2(rect.max.x, pitch_y)],
                     egui::Stroke::new(1.2, COL_SE_PITCH.linear_multiply(0.75)),
                 );
-                p.circle_filled(egui::pos2(rect.max.x - 8.0, pitch_y), 4.0, COL_SE_PITCH);
+                // v592: the pitch dot + readout sit in the centre column just
+                // LEFT of the 4/8 grid caption (the bend dots own the two
+                // edge columns, x +-18), so at the default state (pitch ==
+                // bend == 0, all three on the zero axis) nothing stacks.
+                // The pitch drag is line-wide (se_hit): no hit geometry moves.
+                p.circle_filled(egui::pos2(rect.center().x - 12.0, pitch_y), 4.0, COL_SE_PITCH);
                 if ed.pitch_cents.abs() > 0.5 {
                     p.text(
-                        egui::pos2(rect.min.x + 4.0, pitch_y - 8.0),
+                        egui::pos2(rect.center().x - 4.0, se_label_y(rect, pitch_y)),
                         egui::Align2::LEFT_CENTER,
                         format!("{:+.1} st", ed.pitch_cents / 100.0),
                         egui::FontId::proportional(10.0),
                         COL_SE_PITCH,
                     );
                 }
-                let bend_l = egui::pos2(rect.min.x + 8.0, cents_y(ed.bend_start_cents));
-                let bend_r = egui::pos2(rect.max.x - 8.0, cents_y(ed.bend_end_cents));
+                // v592: the bend dots sit 18 px in from the canvas edge (was 8) so
+                // an extreme bend (top row) never stacks on the fade-in /
+                // fade-out handle that parks in the same corner (10.5 px
+                // combined ring radii, handle clamped 6.5 px in).
+                let bend_l = egui::pos2(rect.min.x + 18.0, cents_y(ed.bend_start_cents));
+                let bend_r = egui::pos2(rect.max.x - 18.0, cents_y(ed.bend_end_cents));
                 p.line_segment(
                     [bend_l, bend_r],
                     egui::Stroke::new(1.2, COL_SE_BEND.linear_multiply(0.75)),
@@ -11677,8 +11686,8 @@ impl App {
                     p.circle_filled(c, 4.0, COL_SE_BEND);
                     if v.abs() > 0.5 {
                         p.text(
-                            egui::pos2(c.x + (if c.x < mid { 6.0 } else { -6.0 }), c.y - 8.0),
-                            if c.x < mid { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER },
+                            egui::pos2(c.x + (if c.x < rect.center().x { 6.0 } else { -6.0 }), se_label_y(rect, c.y)),
+                            if c.x < rect.center().x { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER },
                             format!("{:+.0} ct", v),
                             egui::FontId::proportional(9.0),
                             COL_SE_BEND,
@@ -11693,23 +11702,34 @@ impl App {
                     [egui::pos2(src_x, strip.min.y + 2.0), egui::pos2(src_x, strip.max.y - 2.0)],
                     egui::Stroke::new(1.0, COL_SE_SRC_TICK),
                 );
+                let stretch_x = x_of((out_len as f64).min(domain));
+                // v592: the marker (2 px line + r4.5 dot) is DRAWN inside the
+                // strip even when its x sits on the strip edge; the hit-test
+                // keeps the true `stretch_x`.
+                let marker_x = stretch_x.clamp(strip.min.x + 5.0, strip.max.x - 5.0);
+                // v592: the two strip captions are placed by ONE pure layout
+                // (`se_strip_labels`) so neither can sit under the stretch
+                // marker, run past the window clip, or collide with the other.
+                let readout = format!("{:.2}s  \u{d7}{:.2}", out_len as f64 / sr, ed.stretch);
+                let rd_w = p.layout_no_wrap(readout.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
+                let src_w = p.layout_no_wrap("src".into(), egui::FontId::proportional(9.0), COL_SE_SRC_TXT).size().x;
+                let (rd_r, src_r) = se_strip_labels(strip, src_x, marker_x, rd_w, src_w);
                 p.text(
-                    egui::pos2(src_x + 3.0, strip.center().y),
+                    src_r.left_center(),
                     egui::Align2::LEFT_CENTER,
                     "src",
                     egui::FontId::proportional(9.0),
                     COL_SE_SRC_TXT,
                 );
-                let stretch_x = x_of((out_len as f64).min(domain));
                 p.line_segment(
-                    [egui::pos2(stretch_x, strip.min.y + 1.0), egui::pos2(stretch_x, strip.max.y - 1.0)],
+                    [egui::pos2(marker_x, strip.min.y + 1.0), egui::pos2(marker_x, strip.max.y - 1.0)],
                     egui::Stroke::new(2.0, COL_SE_WAVE),
                 );
-                p.circle_filled(egui::pos2(stretch_x, strip.center().y), 4.5, COL_SE_WAVE);
+                p.circle_filled(egui::pos2(marker_x, strip.center().y), 4.5, COL_SE_WAVE);
                 p.text(
-                    egui::pos2(strip.max.x - 4.0, strip.center().y),
-                    egui::Align2::RIGHT_CENTER,
-                    format!("{:.2}s  \u{d7}{:.2}", out_len as f64 / sr, ed.stretch),
+                    rd_r.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    readout,
                     egui::FontId::proportional(9.0),
                     COL_SE_READOUT,
                 );
@@ -31234,10 +31254,80 @@ fn se_paint_fade(
         egui::pos2(x0, gain_y(1.0))
     };
     let grip = egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)));
-    p.circle_filled(end, 4.5, col);
-    p.circle(end, 6.5, egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, col.linear_multiply(0.5)));
-    p.circle_filled(grip, 3.0, col.linear_multiply(0.9));
+    // v592 (card t_b6920f1f): the handle's 6.5 px ring used to bleed 4.5 px
+    // above the canvas (into the header gap). PAINT it with the ring's top
+    // on the canvas edge - the hit-test (`se_hit`, radius 10) still reads
+    // the true `end`, 4.5 px away at most.
+    let shown = egui::pos2(
+        end.x.clamp(canvas.min.x + 6.5, canvas.max.x - 6.5),
+        end.y.max(canvas.min.y + 6.5),
+    );
+    p.circle_filled(shown, 4.5, col);
+    p.circle(shown, 6.5, egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, col.linear_multiply(0.5)));
+    p.circle_filled(
+        egui::pos2(grip.x.clamp(canvas.min.x + 3.0, canvas.max.x - 3.0), grip.y),
+        3.0,
+        col.linear_multiply(0.9),
+    );
     (end, grip)
+}
+
+/// v592 (card t_b6920f1f): y-centre for a canvas readout that annotates a
+/// handle/line at `y` — normally 8 px above it, flipped BELOW when that would
+/// leave the canvas top, and never into the grid-caption row at the bottom
+/// (`max.y - 13 ..`), so a readout always stays inside the canvas and clear
+/// of the captions whatever the pitch / bend value.
+fn se_label_y(canvas: egui::Rect, y: f32) -> f32 {
+    let up = y - 8.0;
+    let c = if up < canvas.min.y + 7.0 { y + 8.0 } else { up };
+    c.clamp(canvas.min.y + 7.0, canvas.max.y - 19.0)
+}
+
+/// v592: placement of the two stretch-strip captions as `(readout, src)`
+/// rects (10 px tall, centred on the strip). `marker_x` is the DRAWN stretch
+/// marker x (already clamped into the strip). The readout prefers the strip's
+/// right end, else the left; the `src` caption tries right of the tick, left
+/// of the tick, then either side of the marker. A candidate is rejected when
+/// it would cover the marker (+-6 px) or the source tick, leave the strip, or
+/// hit the readout - the marker/tick travel the whole strip, so fixed anchors
+/// always collided (or ran past the window clip) at some stretch value.
+fn se_strip_labels(
+    strip: egui::Rect,
+    src_x: f32,
+    marker_x: f32,
+    rd_w: f32,
+    src_w: f32,
+) -> (egui::Rect, egui::Rect) {
+    let cy = strip.center().y;
+    let mk = |x0: f32, w: f32| egui::Rect::from_min_size(egui::pos2(x0, cy - 5.0), egui::vec2(w, 10.0));
+    let marker = egui::Rect::from_x_y_ranges((marker_x - 6.0)..=(marker_x + 6.0), strip.y_range());
+    let tick = egui::Rect::from_x_y_ranges((src_x - 2.0)..=(src_x + 2.0), strip.y_range());
+    let inside = |r: egui::Rect| r.min.x >= strip.min.x + 1.0 && r.max.x <= strip.max.x - 1.0;
+    let rd_c = [
+        mk(strip.max.x - 4.0 - rd_w, rd_w),
+        mk(strip.min.x + 4.0, rd_w),
+        mk(src_x + 3.0 + src_w + 4.0, rd_w),
+        mk(marker_x - 8.0 - rd_w, rd_w),
+    ];
+    let rd = rd_c
+        .iter()
+        .copied()
+        .find(|r| inside(*r) && !r.intersects(marker) && !r.intersects(tick))
+        .unwrap_or(rd_c[0]);
+    let src_c = [
+        mk(src_x + 3.0, src_w),
+        mk(src_x - 3.0 - src_w, src_w),
+        mk(marker_x - 8.0 - src_w, src_w),
+        mk(marker_x + 8.0, src_w),
+    ];
+    let clear = |r: &egui::Rect| inside(*r) && !r.intersects(marker) && !r.intersects(tick) && !r.intersects(rd.expand(2.0));
+    let src = src_c
+        .iter()
+        .copied()
+        .find(clear)
+        .or_else(|| src_c.iter().copied().find(|r| inside(*r) && !r.intersects(marker)))
+        .unwrap_or(src_c[1]);
+    (rd, src)
 }
 
 /// v63: hit-test the sample canvas handles in priority order — explicit
@@ -80512,6 +80602,356 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         assert_eq!(body.matches(concat!("Edits apply live, are saved", " with the project")).count(), 1, "info line once");
         assert!(body.contains(concat!("ui.horizontal", "_wrapped(|ui| {\n                    if ui\n                        .add_enabled(self.sample_rate")), "audition + info share one wrapped row");
+    }
+
+    /// v592 sweep: (texts, circles, clipped-out texts) painted by the
+    /// Edit-sample window. Circles = (centre, radius) for r >= 3 shapes.
+    #[allow(clippy::type_complexity)]
+    fn v592_items(
+        app: &mut App,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+    ) -> (Vec<(String, egui::Rect, egui::Rect)>, Vec<(egui::Pos2, f32, egui::Rect)>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut texts = Vec::new();
+        let mut circles = Vec::new();
+        for cs in out.shapes.iter() {
+            match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    texts.push((t.galley.text().trim().to_string(), r, cs.clip_rect));
+                }
+                egui::epaint::Shape::Circle(c) if c.radius >= 3.0 => {
+                    circles.push((c.center, c.radius, cs.clip_rect));
+                }
+                _ => {}
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        let i = texts.iter().rposition(|(t, _, _)| t.starts_with("Edit sample \u{2014}")).expect("title");
+        let tr = texts[i].1;
+        let texts: Vec<_> = texts[i..].to_vec();
+        let _ = tr;
+        (texts, circles)
+    }
+
+    /// v592 (card t_b6920f1f, UI sweep sampleedit-overlap): the waveform
+    /// canvas + stretch strip paint text captions, handle dots and rings
+    /// whose positions all depend on the edit values. Audited states x the
+    /// three window sizes: no caption/readout overlaps another caption or a
+    /// handle dot, no handle dots stack, and nothing paints outside its
+    /// canvas / strip or the window clip. Pairs fixed (see card comment):
+    /// pitch dot x bend dots (default state), pitch readout x bend readout,
+    /// pitch readout x fade ring, strip "src" past the window clip, strip
+    /// readout under the stretch marker, fade ring bleeding above the canvas,
+    /// fade ring x bend dot in the corner.
+    #[test]
+    fn v592_sample_edit_canvas_pairs_disjoint() {
+        use crate::sample_edit::SampleEdit as E;
+        let mut cases: Vec<(String, E)> = vec![("identity".to_string(), E::default())];
+        for st in [0.25f32, 0.9, 1.1, 1.5, 4.0] {
+            cases.push((format!("stretch{st}"), E { stretch: st, ..Default::default() }));
+        }
+        for pc in [-2400.0f32, -1200.0, 1200.0, 2400.0] {
+            for (bs, be) in [(0.0f32, 0.0f32), (2400.0, -2400.0), (-2400.0, 2400.0), (pc, pc)] {
+                cases.push((
+                    format!("pitch{pc}_bend{bs}_{be}"),
+                    E { pitch_cents: pc, bend_start_cents: bs, bend_end_cents: be, ..Default::default() },
+                ));
+            }
+        }
+        cases.push(("fades".into(), E { fade_in_ms: 30.0, fade_out_ms: 30.0, ..Default::default() }));
+        cases.push((
+            "fadesbig".into(),
+            E {
+                // (+24 st shortens the 100 ms source to 25 ms: fades must FIT it;
+                // two draggable handles can only meet by DATA coincidence, so
+                // the pin uses fade lengths clear of the bend-dot columns)
+                fade_in_ms: 6.0,
+                fade_out_ms: 6.0,
+                pitch_cents: 2400.0,
+                bend_start_cents: 2400.0,
+                bend_end_cents: -2400.0,
+                ..Default::default()
+            },
+        ));
+        // tiny fades park their handles in the canvas corners, under the extreme bend dots
+        cases.push((
+            "fadecorner".into(),
+            E { fade_in_ms: 1.0, fade_out_ms: 1.0, bend_start_cents: 2400.0, bend_end_cents: 2400.0, ..Default::default() },
+        ));
+        for (label, sz) in [
+            ("default", egui::vec2(1440.0, 853.0)),
+            ("fold853", egui::vec2(853.0, 600.0)),
+            ("min", egui::vec2(560.0, 380.0)),
+        ] {
+            for (name, ed) in &cases {
+                let mut app = headless_app("v592pin");
+                let ctx = egui::Context::default();
+                let key = v63_open_editor(&mut app, &ctx, "v592pin");
+                app.sample_edits.insert(key.clone(), ed.clone());
+                app.se_apply(&key);
+                let mut it = (Vec::new(), Vec::new());
+                for _ in 0..4 {
+                    it = v592_items(&mut app, &ctx, sz);
+                }
+                let g = app.se_geom.expect("canvas geometry recorded");
+                let (cv, st) = (g.rect, g.strip);
+                let (texts, circles) = it;
+                let tag = format!("{label}/{name}");
+                // captions of THIS canvas + strip (header + controls are not in the zone)
+                let zone: Vec<(String, egui::Rect, egui::Rect)> = texts
+                    .iter()
+                    .filter(|(t, r, _)| !t.is_empty() && r.min.y >= cv.min.y - 12.0 && r.max.y <= st.max.y + 2.0)
+                    .cloned()
+                    .collect();
+                assert!(zone.iter().any(|(t, _, _)| t.ends_with('s') && t.contains("0.")), "{tag}: grid captions painted");
+                assert!(zone.iter().any(|(t, _, _)| t == "src"), "{tag}: strip src caption painted");
+                for (t, r, clip) in &zone {
+                    assert!(cv.contains_rect(*r) || st.contains_rect(*r), "{tag}: caption {t:?} {r:?} leaves canvas {cv:?} / strip {st:?}");
+                    assert!(clip.contains_rect(*r), "{tag}: caption {t:?} {r:?} is clipped by the window clip {clip:?}");
+                }
+                for a in 0..zone.len() {
+                    for b in a + 1..zone.len() {
+                        let (ra, rb) = (zone[a].1, zone[b].1);
+                        assert!(ra.intersect(rb).area() <= 1.0, "{tag}: captions {:?} {ra:?} and {:?} {rb:?} overlap", zone[a].0, zone[b].0);
+                    }
+                }
+                // handle dots / rings that belong to the canvas + strip
+                let dots: Vec<(egui::Pos2, f32, egui::Rect)> = circles
+                    .iter()
+                    .filter(|(c, _, _)| c.y > cv.min.y - 10.0 && c.y < st.max.y + 3.0)
+                    .cloned()
+                    .collect();
+                for (c, rad, clip) in &dots {
+                    let r = egui::Rect::from_center_size(*c, egui::vec2(rad * 2.0, rad * 2.0));
+                    assert!(cv.contains_rect(r) || st.contains_rect(r), "{tag}: dot {c:?} r{rad} leaves canvas {cv:?} / strip {st:?}");
+                    assert!(clip.contains_rect(r), "{tag}: dot {c:?} r{rad} clipped by {clip:?}");
+                    for (t, tr, _) in &zone {
+                        assert!(tr.intersect(r).area() <= 1.0, "{tag}: caption {t:?} {tr:?} sits under dot {c:?} r{rad}");
+                    }
+                }
+                for a in 0..dots.len() {
+                    for b in a + 1..dots.len() {
+                        let (pa, ra) = (dots[a].0, dots[a].1);
+                        let (pb, rb) = (dots[b].0, dots[b].1);
+                        // a handle's dot + its own concentric ring share a centre by design
+                        if (pa - pb).length() < 0.01 && (ra - rb).abs() == 2.0 && ra.max(rb) == 6.5 {
+                            continue;
+                        }
+                        assert!((pa - pb).length() >= ra.max(rb), "{tag}: dots {pa:?} r{ra} and {pb:?} r{rb} stack");
+                    }
+                }
+            }
+        }
+    }
+
+    /// v592 per-pair rig: paint the Edit-sample window with `ed` at `sz` and
+    /// return (canvas, strip, captions in the canvas+strip zone, dots).
+    #[allow(clippy::type_complexity)]
+    fn v592_rig(
+        ed: crate::sample_edit::SampleEdit,
+        sz: egui::Vec2,
+    ) -> (
+        egui::Rect,
+        egui::Rect,
+        Vec<(String, egui::Rect, egui::Rect)>,
+        Vec<(egui::Pos2, f32, egui::Rect)>,
+    ) {
+        let mut app = headless_app("v592rig");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v592rig");
+        app.sample_edits.insert(key.clone(), ed);
+        app.se_apply(&key);
+        let mut it = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            it = v592_items(&mut app, &ctx, sz);
+        }
+        let g = app.se_geom.expect("canvas geometry recorded");
+        let (cv, st) = (g.rect, g.strip);
+        let zone = it
+            .0
+            .iter()
+            .filter(|(t, r, _)| !t.is_empty() && r.min.y >= cv.min.y - 12.0 && r.max.y <= st.max.y + 2.0)
+            .cloned()
+            .collect();
+        let dots = it
+            .1
+            .iter()
+            .filter(|(c, _, _)| c.y > cv.min.y - 10.0 && c.y < st.max.y + 3.0)
+            .cloned()
+            .collect();
+        (cv, st, zone, dots)
+    }
+
+    const V592_SIZES: [(&str, f32, f32); 3] = [("default", 1440.0, 853.0), ("fold853", 853.0, 600.0), ("min", 560.0, 380.0)];
+
+    fn v592_cap<'a>(zone: &'a [(String, egui::Rect, egui::Rect)], t: &str) -> &'a (String, egui::Rect, egui::Rect) {
+        zone.iter().find(|(x, _, _)| x == t).unwrap_or_else(|| panic!("caption {t:?} painted"))
+    }
+
+    /// v592 pair 1: pitch dot x bend-end dot (both on the zero axis at the
+    /// default state, formerly the same pixel (681,183)).
+    #[test]
+    fn v592_pair_pitch_dot_vs_bend_dot() {
+        for (l, w, h) in V592_SIZES {
+            let (_, _, _, dots) = v592_rig(crate::sample_edit::SampleEdit::default(), egui::vec2(w, h));
+            let d: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.0).abs() < 0.01).collect();
+            assert!(d.len() >= 3, "{l}: pitch + 2 bend dots painted, got {}", d.len());
+            for a in 0..d.len() {
+                for b in a + 1..d.len() {
+                    assert!((d[a].0 - d[b].0).length() >= 8.0, "{l}: dots {:?} and {:?} stack", d[a].0, d[b].0);
+                }
+            }
+        }
+    }
+
+    /// v592 pair 2: pitch readout x bend readout (same value, same corner).
+    #[test]
+    fn v592_pair_pitch_readout_vs_bend_readout() {
+        for (l, w, h) in V592_SIZES {
+            // pitch == bend at the canvas bottom: the readouts used to share one row
+            let ed = crate::sample_edit::SampleEdit { pitch_cents: -2400.0, bend_start_cents: -2400.0, bend_end_cents: -2400.0, ..Default::default() };
+            let (_, _, zone, _) = v592_rig(ed, egui::vec2(w, h));
+            let p = v592_cap(&zone, "-24.0 st").1;
+            for (t, r, _) in zone.iter().filter(|(t, _, _)| t.ends_with(" ct")) {
+                assert!(p.intersect(*r).area() <= 1.0, "{l}: pitch readout {p:?} overlaps {t:?} {r:?}");
+            }
+        }
+    }
+
+    /// v592 pair 3: pitch readout x fade-in ring (a short fade parks its
+    /// handle in the canvas corner the readout used to occupy).
+    #[test]
+    fn v592_pair_pitch_readout_vs_fade_ring() {
+        for (l, w, h) in V592_SIZES {
+            let ed = crate::sample_edit::SampleEdit { pitch_cents: 2400.0, fade_in_ms: 1.0, fade_out_ms: 1.0, ..Default::default() };
+            let (_, _, zone, dots) = v592_rig(ed, egui::vec2(w, h));
+            let p = v592_cap(&zone, "+24.0 st").1;
+            for (c, rad, _) in &dots {
+                let r = egui::Rect::from_center_size(*c, egui::vec2(rad * 2.0, rad * 2.0));
+                assert!(p.intersect(r).area() <= 1.0, "{l}: pitch readout {p:?} sits under dot {c:?} r{rad}");
+            }
+        }
+    }
+
+    /// v592 pair 4: strip "src" caption x window clip / strip edge.
+    #[test]
+    fn v592_pair_strip_src_vs_window_clip() {
+        for (l, w, h) in V592_SIZES {
+            let (_, st, zone, _) = v592_rig(crate::sample_edit::SampleEdit::default(), egui::vec2(w, h));
+            let (_, r, clip) = v592_cap(&zone, "src");
+            assert!(st.contains_rect(*r), "{l}: src caption {r:?} leaves strip {st:?}");
+            assert!(clip.contains_rect(*r), "{l}: src caption {r:?} clipped by {clip:?}");
+        }
+    }
+
+    /// v592 pair 5: strip readout x stretch marker (stretch 1.1/1.5 put the
+    /// marker under the right-anchored readout).
+    #[test]
+    fn v592_pair_strip_readout_vs_marker() {
+        for (l, w, h) in V592_SIZES {
+            for stv in [0.9f32, 1.1, 1.5] {
+                let ed = crate::sample_edit::SampleEdit { stretch: stv, ..Default::default() };
+                let (_, st, zone, dots) = v592_rig(ed, egui::vec2(w, h));
+                let (t, r, _) = zone.iter().find(|(t, _, _)| t.contains('\u{d7}')).expect("strip readout painted");
+                for (c, rad, _) in dots.iter().filter(|(c, rad, _)| (*rad - 4.5).abs() < 0.01 && st.contains(*c)) {
+                    let m = egui::Rect::from_center_size(*c, egui::vec2(rad * 2.0, rad * 2.0));
+                    assert!(r.intersect(m).area() <= 1.0, "{l} x{stv}: readout {t:?} {r:?} under marker {c:?}");
+                }
+            }
+        }
+    }
+
+    /// v592 pair 6: fade handle ring x canvas top edge / header gap.
+    #[test]
+    fn v592_pair_fade_ring_vs_canvas_top() {
+        for (l, w, h) in V592_SIZES {
+            let ed = crate::sample_edit::SampleEdit { fade_in_ms: 30.0, fade_out_ms: 30.0, ..Default::default() };
+            let (cv, _, _, dots) = v592_rig(ed, egui::vec2(w, h));
+            let rings: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 6.5).abs() < 0.01).collect();
+            assert!(rings.len() >= 2, "{l}: fade-in + fade-out rings painted");
+            for (c, rad, _) in rings {
+                assert!(c.y - rad >= cv.min.y - 0.01, "{l}: fade ring {c:?} r{rad} bleeds above canvas top {}", cv.min.y);
+            }
+        }
+    }
+
+    /// v592 pair 7: fade handle x bend dot (a ~0 ms fade parks the handle in
+    /// the corner under an extreme bend dot).
+    #[test]
+    fn v592_pair_fade_handle_vs_bend_dot() {
+        for (l, w, h) in V592_SIZES {
+            let ed = crate::sample_edit::SampleEdit { fade_in_ms: 1.0, fade_out_ms: 1.0, bend_start_cents: 2400.0, bend_end_cents: 2400.0, ..Default::default() };
+            let (_, _, _, dots) = v592_rig(ed, egui::vec2(w, h));
+            let fade: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.5).abs() < 0.01 || (*r - 6.5).abs() < 0.01).collect();
+            let bend: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.0).abs() < 0.01).collect();
+            for (fc, fr, _) in &fade {
+                for (bc, br, _) in &bend {
+                    assert!((*fc - *bc).length() >= fr + br - 2.0, "{l}: fade handle {fc:?} r{fr} stacks on bend dot {bc:?} r{br}");
+                }
+            }
+        }
+    }
+
+    /// v592 pair 8: fade shape grip x canvas side edge (min-size canvas, a
+    /// 1 ms fade puts the curve midpoint 2.7 px from the side).
+    #[test]
+    fn v592_pair_fade_grip_vs_canvas_side() {
+        for (l, w, h) in V592_SIZES {
+            let ed = crate::sample_edit::SampleEdit { fade_in_ms: 1.0, fade_out_ms: 1.0, ..Default::default() };
+            let (cv, _, _, dots) = v592_rig(ed, egui::vec2(w, h));
+            for (c, rad, _) in dots.iter().filter(|(_, r, _)| (*r - 3.0).abs() < 0.01) {
+                assert!(c.x - rad >= cv.min.x - 0.01 && c.x + rad <= cv.max.x + 0.01, "{l}: fade grip {c:?} leaves canvas sides {cv:?}");
+            }
+        }
+    }
+
+    /// v592: the pure strip-caption layout never lets a caption touch the
+    /// marker, the source tick, the other caption, or leave the strip, for the
+    /// whole marker / tick travel at both a wide and a narrow strip.
+    #[test]
+    fn v592_strip_labels_layout_total() {
+        for w in [666.0f32, 546.0, 300.0] {
+            let strip = egui::Rect::from_min_size(egui::pos2(23.0, 291.0), egui::vec2(w, 18.0));
+            let (rd_w, src_w) = (48.0f32, 11.3f32);
+            let mut x = 0.0;
+            while x <= 1.0 {
+                for y in [0.0f32, 0.1, 0.5, 0.9, 1.0] {
+                    let src_x = strip.min.x + w * x;
+                    let marker_x = (strip.min.x + w * y).clamp(strip.min.x + 5.0, strip.max.x - 5.0);
+                    let (rd, src) = se_strip_labels(strip, src_x, marker_x, rd_w, src_w);
+                    let marker = egui::Rect::from_x_y_ranges((marker_x - 6.0)..=(marker_x + 6.0), strip.y_range());
+                    assert!(strip.contains_rect(rd) && strip.contains_rect(src), "w{w} tick{x} marker{y}: captions inside strip {rd:?} {src:?}");
+                    assert!(!rd.intersects(marker), "w{w} tick{x} marker{y}: readout {rd:?} under marker {marker:?}");
+                    assert!(!src.intersects(marker), "w{w} tick{x} marker{y}: src {src:?} under marker {marker:?}");
+                    assert!(!rd.intersects(src), "w{w} tick{x} marker{y}: captions {rd:?} {src:?} overlap");
+                }
+                x += 0.05;
+            }
+        }
+        // se_label_y: a readout annotating a handle stays inside the canvas and clear of the caption row
+        let cv = egui::Rect::from_min_size(egui::pos2(23.0, 78.0), egui::vec2(666.0, 210.0));
+        let mut y = cv.min.y;
+        while y <= cv.max.y {
+            let c = se_label_y(cv, y);
+            assert!(c >= cv.min.y + 7.0 - 0.01 && c <= cv.max.y - 19.0 + 0.01, "label y {c} for handle y {y} leaves the canvas band");
+            y += 3.0;
+        }
+        // source needles (concat-split): the ONE layout home is used by the painter
+        let prod = v178_prod();
+        let body = v86_fn_region(prod, "fn sample_edit_window(");
+        assert!(body.contains(concat!("se_strip_", "labels(strip, src_x, marker_x")), "strip captions placed by the shared layout");
+        assert!(body.contains(concat!("se_label_", "y(rect, pitch_y)")), "pitch readout clamps via se_label_y");
     }
 
     // ================= v64: roll retarget + note clipboard across tracks ====
