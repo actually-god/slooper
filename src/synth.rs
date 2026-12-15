@@ -4656,27 +4656,53 @@ pub extern "C" fn slooper_synth_info() -> *const SynthInfoV1 { &DESC }
         );
         v490_assert_same_cloud("B scan=0.1 block 256 vs 48000", &s_big, &s_small);
 
-        // (C) documented NON-invariance: the 32-grain pool caps spawns per
-        // block. density 120 + 2 ms grains keep bursts isolated (spacing 400
-        // samples >> len <= 125), so the onset count IS the spawn count:
-        // 256-sample blocks spawn the full 120/s; a 1 s block caps at 32.
-        // Skipped spawns consume NO RNG draws, so the starved block's draw
-        // stream also desyncs (len/amp jitter rides it) — see the granular.rs
-        // contract comment.
+        // (C) v551: the 32-grain pool no longer caps spawns per host block.
+        // density 120 + 2 ms grains keep bursts isolated (spacing 400
+        // samples >> len <= 125), so the onset count IS the spawn count.
+        // Pre-v551 a 1 s block capped at 32 vs 120 in 256-sample blocks;
+        // the dedicated pin v551_granular_long_block_pool_not_starved owns
+        // the full contract (equal counts, identical RNG stream, control).
         let starv = [0.0f32, 0.8, 2.0, 120.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let c_big = v490_render(&reg, &starv, 48_000, 48_000);
         let c_small = v490_render(&reg, &starv, 256, 48_000);
-        eprintln!(
-            "v490 starvation: 1s-block {} grains vs 256-block {} (density 120, pool 32)",
-            c_big.1.len(),
-            c_small.1.len()
-        );
-        assert_eq!(c_small.1.len(), 120, "256-sample blocks must spawn the full 120/s");
-        assert_eq!(c_big.1.len(), 32, "a 1 s block must cap at the 32-grain pool");
-        assert!(
-            c_big.1.len() * 3 < c_small.1.len(),
-            "starvation must be severe (documented contract)"
-        );
+        assert_eq!(c_small.1.len(), 120, "256-sample blocks spawn the full 120/s");
+        assert_eq!(c_big.1.len(), c_small.1.len(), "a 1 s block must spawn as many grains");
+    }
+
+    // v551 (card t_3418e71d): spawn count + RNG stream independent of block
+    // length. Pre-fix: 1 s block -> 32 grains vs 120 (pool starved, skipped
+    // spawns drew no RNG).
+    #[test]
+    fn v551_granular_long_block_pool_not_starved() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = v51_registry();
+        set_host_assets(Arc::new(vec![v490_noise_asset()]), 48_000);
+        // asset, gain, grain ms, density, spray, pitch, scatter, scan, shape
+        let starv = [0.0f32, 0.8, 2.0, 120.0, 5.0, 0.0, 2.0, 0.0, 1.0];
+        let small = v490_render(&reg, &starv, 256, 48_000);
+        assert_eq!(small.1.len(), 120, "reference: 256-sample blocks spawn 120/s");
+        assert!(small.2 > 1e-6, "reference render must sound");
+        // Long blocks, aligned and ragged: equal onset counts.
+        for &blk in &[48_000usize, 24_000, 4096, 777] {
+            let x = v490_render(&reg, &starv, blk, 48_000);
+            assert_eq!(x.1.len(), 120, "block {blk}: onset count {} != 120", x.1.len());
+            let dmax = x.1.iter().zip(&small.1).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(dmax <= 1, "block {blk}: onsets diverge by {dmax} samples");
+        }
+        // Spans are 256-aligned inside a block, so 256-multiples draw the
+        // SAME RNG stream: the render is bit-identical, spray/scatter/len/amp
+        // jitter included (a starved block skipped draws and desynced it).
+        for &blk in &[48_000usize, 1024] {
+            let x = v490_render(&reg, &starv, blk, 48_000);
+            assert!(x.0 == small.0, "block {blk} is not bit-identical to 256-sample blocks");
+        }
+        // Negative control: the counter tracks density (half the density =
+        // half the onsets), so "equal to 120" is not a vacuous count.
+        let half = [0.0f32, 0.8, 2.0, 60.0, 5.0, 0.0, 2.0, 0.0, 1.0];
+        let h = v490_render(&reg, &half, 48_000, 48_000);
+        assert_eq!(h.1.len(), 60, "control: density 60 must count 60 onsets");
     }
 
     // v164 (card t_0c73850c): the script-facing host callback answers at
