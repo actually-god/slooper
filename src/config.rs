@@ -1267,8 +1267,8 @@ pub struct Config {
     /// labels (Settings ▸ Tuning).
     #[serde(default)]
     pub edo_packs: std::collections::BTreeMap<u32, String>,
-    /// Number of tracks the program exposes (clamped 1..=16). Per-track
-    /// levels and bindings are kept for ALL 16 slots regardless, so raising
+    /// Number of tracks the program exposes (clamped 1..=`MAX_LOOPS`, 128).
+    /// Per-track levels and bindings are kept for ALL slots regardless, so raising
     /// the count again restores everything that was configured while a
     /// lower count hid the track.
     #[serde(default = "default_n_tracks")]
