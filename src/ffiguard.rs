@@ -25,9 +25,6 @@
 //! compiles the fallback [`guarded`] (direct call, no shim): that gate must
 //! not require a target C++ toolchain.
 
-/// True when a real catch shim is linked in (unix + Windows MSVC).
-pub const GUARD: bool = cfg!(not(all(windows, target_env = "gnu")));
-
 #[cfg(not(all(windows, target_env = "gnu")))]
 pub fn guarded<R, F: FnOnce() -> R>(f: F) -> Result<R, String> {
     use std::ffi::c_void;
@@ -285,9 +282,8 @@ mod tests {
     fn v790_shim_seam_pinned() {
         let rs = include_str!("ffiguard.rs");
         let b = include_str!("../build.rs");
-        let g = concat!("pub const GUARD: bool = cfg!(not(all(windows, target_env = ", "\"gnu\")));");
+        let g = concat!("#[cfg(not(all(windows, target_env = ", "\"gnu\")))]\npub fn guarded");
         assert!(rs.contains(g));
-        assert!(GUARD == cfg!(not(all(windows, target_env = "gnu"))));
         assert!(b.contains(concat!("flag(\"/EH", "sc\")")), "build.rs must pin /EHsc");
         // ONE build_shim() helper feeds BOTH archives (shim + fixtures).
         assert_eq!(b.matches(concat!("flag(\"/EH", "sc\")")).count(), 1);
