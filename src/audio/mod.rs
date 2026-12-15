@@ -4582,13 +4582,17 @@ fn render_midi_any(
         }
         SynthHandle::Vst(e) => {
             if let Some(pv) = spawn_entry_private(&**e, sr) {
-                render_midi_vst(&*pv, ev, from, len, out, tp);
+                render_midi_vst_aligned(&*pv, ev, from, len, out, tp);
             }
         }
     }
 }
 
-fn render_midi_vst(
+/// v710 (card t_473f1089): latency-compensated VSTi bounce. A VSTi reporting
+/// `lat` samples sounds each note-on `lat` samples late; the offline bounce
+/// renders `lat` extra samples and discards the first `lat`, so notes land
+/// on the grid. `lat == 0` is `render_midi_vst` bit-for-bit.
+fn render_midi_vst_aligned(
     e: &dyn crate::vsthost::StageEntry,
     ev: &[(u64, u8, u8, u8, u8)],
     from: u64,
@@ -4596,21 +4600,18 @@ fn render_midi_vst(
     out: &mut [f32],
     tp: &crate::vsthost::HostTransport,
 ) {
-    // v710 (card t_473f1089): a VSTi reporting `lat` samples sounds each
-    // note-on `lat` samples late. Offline bounces render `lat` extra
-    // samples and discard the first `lat` so the notes land on the grid.
     let lat = e.latency_samples() as usize;
     if lat == 0 {
-        render_midi_vst_raw(e, ev, from, len, out, tp);
+        render_midi_vst(e, ev, from, len, out, tp);
         return;
     }
     let n = out.len();
     let mut tmp = vec![0.0f32; n + lat];
-    render_midi_vst_raw(e, ev, from, len, &mut tmp, tp);
+    render_midi_vst(e, ev, from, len, &mut tmp, tp);
     out.copy_from_slice(&tmp[lat..lat + n]);
 }
 
-fn render_midi_vst_raw(
+fn render_midi_vst(
     e: &dyn crate::vsthost::StageEntry,
     ev: &[(u64, u8, u8, u8, u8)],
     from: u64,
@@ -19540,7 +19541,7 @@ mod v710_tests {
                 due: Default::default(),
             };
             let mut out = vec![0f32; 1024];
-            render_midi_vst(&s, &ev, 0, 1024, &mut out, &tp);
+            render_midi_vst_aligned(&s, &ev, 0, 1024, &mut out, &tp);
             let hits: Vec<usize> = out.iter().enumerate().filter(|(_, x)| **x > 0.5).map(|(i, _)| i).collect();
             assert_eq!(hits, vec![10, 700], "{label}: notes sit on their grid samples");
         }
@@ -19558,7 +19559,7 @@ mod v710_tests {
             chunk.contains(concat!("const SLICE: usize = ", "crate::vsthost::VST_BLOCK * 16")),
             "vst_chunk feeds bounded slices"
         );
-        let midi = super::w4_tests::extract_fn(src, "fn render_midi_vst(");
+        let midi = super::w4_tests::extract_fn(src, "fn render_midi_vst_aligned(");
         assert!(midi.contains(concat!("e.latency", "_samples()")), "VSTi bounce reads the latency");
     }
 }
