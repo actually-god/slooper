@@ -238,7 +238,8 @@ impl MidiInQueue {
     }
 
     /// Events claimed but not yet consumed (approximate; producers are
-    /// live). For UI/test introspection, never for logic.
+    /// live). Test introspection only — no production caller, never for
+    /// logic.
     pub fn pending(&self) -> usize {
         (self
             .write
