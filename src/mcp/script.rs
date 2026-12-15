@@ -5,8 +5,8 @@
 //! steps that drive the SAME surface the MCP exposes. The interpreter is
 //! generic over a [`Transport`]; [`InProcess`] runs it through the real
 //! dispatcher (`rpc::dispatch`) on a live `App` — never around it. The
-//! HTTP transport, the `--run-script` CLI shim, `for`/`poll` loops are the
-//! next slices (script-cli t_68f91f62, script-loops-poll t_3f1c49a6).
+//! HTTP transport and the `--run-script` CLI shim live in `script_cli.rs`
+//! (t_68f91f62); `for`/`poll` loops are parsed here.
 //!
 //! Pipeline: [`parse`] (line numbers kept) → [`plan`] (= full static
 //! validation: tool table, schema, mode, self-protection, variables; also
@@ -14,8 +14,10 @@
 //! flight, ids `1..n`, stop at the first failure). Everything is
 //! deterministic: no clock, RNG, env or filesystem is readable by a
 //! script, and `serde_json` object keys serialize sorted (no
-//! `preserve_order` in the tree), so identical (script, vars) produce a
-//! byte-identical request stream and call log.
+//! `preserve_order` feature anywhere in the tree — `cargo tree -e features -i
+//! serde_json` shows only default+std), so identical (script, vars) produce a
+//! byte-identical request stream and call log (pin
+//! `v405_script_determinism_two_runs_byte_identical_logs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
