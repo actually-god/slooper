@@ -8,6 +8,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Playback through a look-ahead plugin now stays on the beat.** A track whose plugin chain reports latency reads its clips that many samples early, so it lines up with plain tracks while you listen, not just in exports. The live monitor input can't be read ahead and is unchanged; tracks that feed another track or a sidechain keep their old timing.
+
 - **The mixer chain window shows the chain's total plugin latency.** A small "lat 100 smp (2.1 ms)" readout sits on the "Chain (top = first)" header row (hidden when no plugin reports latency, and it drops a bypassed slot's share as soon as you mute it), and the strip's FX chip hover carries the same line.
 - **Exports and bounces through a look-ahead plugin now line up with the dry track.** slooper reads each hosted plugin's reported latency (VST2, VST3 and CLAP) and the offline renders (export, stems, selection, clip and preview bounces, instrument bounces) shift the plugin's output back by that amount, so a limiter or linear-phase EQ no longer lands late. The MCP `chain.list` now shows each slot's `latency_samples`. Live monitoring and playback are not compensated yet.
 
