@@ -54,6 +54,7 @@ pub mod sample_edit;
 pub mod samples808;
 pub mod scriptbuild;
 pub mod synth;
+pub mod hosttransport;
 pub mod tempo;
 pub mod theme;
 /// v164: arbitrary N-EDO tuning (single primitive + live atomics).
@@ -180,6 +181,13 @@ pub fn test_real_home() -> String {
 /// the block must stay byte-identical to its committed golden copy.
 #[cfg(test)]
 mod readme;
+
+/// Per-thread counting allocator for lib-test binaries (v560: shared so a
+/// second module can measure allocations — rustc allows ONE
+/// `#[global_allocator]` per binary; theme/expr.rs v451 was the first
+/// user, audio v560 the second).
+#[cfg(test)]
+mod testing_alloc;
 
 /// Repo-hygiene pins (vNN series). These walk the checkout on disk — keep
 /// them cheap: bounded dirs, nothing inside `target/` or `.git/`.
