@@ -17,7 +17,7 @@ mod tests {
     const BEGIN: &str = "<!-- BEGIN AGENT-LOCKED HUMAN HEADER";
     /// Closing-fence prefix of the END line.
     const END: &str = "<!-- END AGENT-LOCKED HUMAN HEADER";
-    /// Byte-exact copy of README.md lines 1-43: BEGIN at offset 0 through
+    /// Byte-exact copy of README.md lines 1-29: BEGIN at offset 0 through
     /// the END-marker line and its newline. Regenerate ONLY with explicit
     /// maintainer sign-off — never to silence a red pin.
     const GOLDEN: &str = include_str!("readme_human_header.golden.md");

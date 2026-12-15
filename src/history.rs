@@ -17,8 +17,9 @@ use std::collections::VecDeque;
 
 /// Entries kept per stack (oldest evicted first). Each entry is one full
 /// snapshot, so memory is bounded by `HISTORY_CAP × snapshot size` (an
-/// arrangement clip is ~80 bytes: even a 5 000-clip project stays under
-/// ~40 MB at the cap).
+/// arrangement clip is 72 bytes — `size_of::<Clip>()` measured 2026-12-15:
+/// 5 000 clips × 100 entries ≈ 36 MB of clip data at the cap, plus the
+/// snapshot's other fields).
 pub const HISTORY_CAP: usize = 100;
 
 /// A linear undo/redo stack with a "base" = the last committed state.
