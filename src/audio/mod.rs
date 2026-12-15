@@ -655,8 +655,9 @@ pub enum Evt {
         ins: usize,
         outs: usize,
     },
-    /// Transport state changed (the engine auto-stops at the project end
-    /// when the loop toggle is off; the GUI mirrors the flag).
+    /// Transport state changed (sent by the manager on PlayAll / StopAll;
+    /// the GUI mirrors the flag. v474: only STOP ends a run — the engine
+    /// never halts the transport at the project end anymore).
     Transport {
         on: bool,
     },
@@ -1242,7 +1243,8 @@ pub struct Engine {
     // ---- global transport ------------------------------------------------
     /// 1 = running (timeline advances), 0 = stopped (playhead holds).
     transport_on: AtomicU8,
-    /// 1 = wrap the playhead at the project end, 0 = park at the end.
+    /// 1 = wrap the playhead at the loop region, 0 = roll on past the
+    /// project end until STOP (v474).
     loop_tl: AtomicU8,
     /// Loop region (samples): wrap from `loop_start` back to it at
     /// `loop_end`; `loop_end = 0` means "the project end". Set by the GUI
@@ -1258,8 +1260,8 @@ pub struct Engine {
     /// messages never left the recorder.
     mpe: AtomicBool,
     /// v37 R5: any recorder is armed (audio take / MIDI take / write
-    /// automation) — the transport must NOT park or wrap at the project
-    /// end while a take runs. Truncating the take at the content length is
+    /// automation) — the transport must NOT wrap its loop while a take
+    /// runs. Truncating the take at the content length is
     /// what made "record one measure, get one measure" and cut automation
     /// takes short; the recorded window is the take, not the arrangement.
     recording: AtomicBool,
@@ -1285,7 +1287,7 @@ pub struct Engine {
     /// unit). Distinct from the per-slot `FxSlot::bypass`: the chain and
     /// its plugin state stay installed (no reset); the RT crossfades
     /// wet<->dry across one block and, once fully off, stops driving the
-    /// chain. Offline renders mirror it (`Engine::chains_snapshot`).
+    /// chain. Offline renders mirror it (`Engine::chains_effective`).
     chain_on: [AtomicU8; MAX_LOOPS],
     /// Count of currently-soloed tracks (RT reads it once per block:
     /// 0 = the solo filter is off, so the per-track loads are skipped).
@@ -1600,8 +1602,8 @@ impl Engine {
             mpe: AtomicBool::new(false),
             seek: AtomicU64::new(NO_SEEK),
             // Empty project: an idle timeline as long as a take buffer, so
-            // a transport parked on it never wraps/parks on a 1-sample
-            // grid. The GUI replaces this with the real length via
+            // an empty project never presents a 1-sample loop grid. The GUI
+            // replaces this with the real length via
             // Cmd::SetProject on every edit.
             proj_len: AtomicU64::new(LOOP_CAP as u64),
             track_on: core::array::from_fn(|_| AtomicU8::new(1)),
@@ -1854,7 +1856,7 @@ impl Engine {
     /// Stop capturing on track i (state first, so RT releases the buffer)
     /// and clone the take's content. The caller must let one or two audio
     /// cycles elapse between the stop and this read (same discipline the old
-    /// clear/quantize used); `finish_take` on the manager wraps that.
+    /// clear/quantize used); `ship_take` on the manager wraps that.
     pub fn copy_take(&self, i: usize) -> (u64, Arc<[f32]>, bool) {
         self.rec_state[i].store(TR_IDLE, Ordering::Relaxed);
         let n = self.rec_len[i].load(Ordering::Relaxed) as usize;
@@ -2006,8 +2008,8 @@ impl Engine {
 
     /// v37 R5: mirror of "some recorder is armed" (UI publishes whenever
     /// any take/MIDI/automation recorder arms or disarms). While set, the
-    /// RT transport runs STRAIGHT THROUGH: no park/auto-stop at the project
-    /// end, no loop wrap — the take window is whatever the user records.
+    /// RT transport never wraps its loop — the take window is whatever
+    /// the user records.
     pub fn set_recording(&self, on: bool) {
         self.recording.store(on, Ordering::Relaxed);
     }
@@ -2118,9 +2120,8 @@ impl Engine {
     /// placeable ANYWHERE (empty project or not) — bounded only by the
     /// [`SEEK_MAX`] sanity ceiling, never by the project end — so the user
     /// can park it in the tail grid, paste clips there, and arm recording
-    /// beyond the last measure. Playing from past the end still restarts
-    /// from the top (PlayAll guard) and a non-looping run parks at the
-    /// project end (both revisited by the transport-roll card).
+    /// beyond the last measure. v474: playing from there rolls on until
+    /// STOP — nothing clamps or parks the playhead.
     pub fn seek_to(&self, p: u64) {
         let p = p.min(SEEK_MAX);
         self.pos.store(p, Ordering::Relaxed);
@@ -5240,7 +5241,7 @@ pub fn stage_edo_probe(
 /// At the default 12-EDO tuning (`N == 12`, where every residual is exactly
 /// zero for ANY root) this pushes the plain [`midi3_raw`] byte and nothing
 /// else — the pre-v164 stream, byte-identical by pin
-/// (`v164_stage_n12_passthrough`).
+/// (`v164_stage_n12_is_byte_identical`).
 ///
 /// With N ≠ 12 a physical key maps to the NEAREST 12-EDO key
 /// ([`crate::tune::residual`]) — note-ON *and* note-OFF (a note-off that
@@ -6477,7 +6478,9 @@ struct Proc {
     prev_fan: [bool; MAX_LOOPS],
     /// RT-local playhead (the engine atomic is the published copy).
     pos: u64,
-    /// Last transport flag; the falling edge publishes an auto-stop event.
+    /// Last transport flag; the rising edge re-anchors the metronome
+    /// (nothing else consumes an edge — v474 retired the transport
+    /// auto-stop).
     prev_transport: bool,
     /// Metronome flag of the previous block (activation edge, below).
     prev_metro: bool,
@@ -6515,7 +6518,8 @@ struct Proc {
     cin_prev_on: bool,
     cin_midi: Vec<(u32, Vec<u8>)>,
     /// Cached effect-chain table; refreshed from the engine when fx_gen
-    /// moves (rare, user-driven — the only allocation left on this thread).
+    /// moves (rare, user-driven; the steady-state RT path allocates
+    /// NOTHING — measured by `v560_rt_steady_state_alloc_free`).
     fx_cache: Arc<[TrackFx; MAX_LOOPS]>,
     fx_cache_gen: u64,
     /// v272 (card t_caf1b643): the master chain cache + its per-slot RT
@@ -7753,10 +7757,10 @@ impl Proc {
         let transport = self.engine.transport_on() && !self.cin_mode;
         let seek = self.engine.take_seek();
         let proj_len = self.engine.proj_len().max(1);
-        // v37 R5: while ANY recorder is armed the transport runs straight
-        // through: loop wrap AND park/auto-stop at the project end are
-        // suspended, so a take records the whole window the user recorded
-        // (truncating at content length = "MIDI records only 1 bar").
+        // v37 R5: while ANY recorder is armed the transport never
+        // wraps its loop (a LOOP take is the exception — it WANTS the
+        // wraps), so the take window is whatever the user records;
+        // truncating at content length made "MIDI records only 1 bar".
         let rec_open = self.engine.recording();
         // v42: a LOOP take WANTS the timeline to keep wrapping — each wrap
         // commits one pass, so recording must not suspend the loop.
@@ -8165,9 +8169,9 @@ impl Proc {
             self.engine.loop_region().1,
             proj_len,
         );
-        // End handling: looping clips the block at the region end (wrapped
-        // after the sample loop); non-looping clips at the project end and
-        // parks there (auto-stop).
+        // End handling: a looping transport clips the block at the region
+        // end (wrapped after the sample loop); a non-looping one has no end
+        // to clip at.
         // v474 (t_976d90b8): a non-looping transport has NO implicit end —
         // it rolls on past the project end (silence from clips, the
         // metronome keeps clicking) until the user presses STOP.
@@ -8679,7 +8683,7 @@ impl Proc {
         // Mixer gate: while the transport runs, every sounding track's chain
         // processes each sample (so delay/reverb tails keep decaying across
         // silent gaps instead of freezing). With no clips out and no effect
-        // chains there is nothing to run at all. `has_entries` is
+        // chains there is nothing to run at all. `entries` is
         // block-constant: the accumulator only needs refilling when this
         // block actually holds clip windows.
         let mut mixer_live = clip_sound || env_held || has_midi;
@@ -9005,8 +9009,8 @@ impl Proc {
         let mut mon_pre = (0.0f32, 0.0f32);
         let mut pos_now = self.pos;
         for i in 0..n {
-            // Output buffer writes beyond `block_n` (the auto-stop tail of a
-            // non-looping block) still need to emit silence.
+            // Output buffer writes beyond `block_n` (the clip tail of a
+            // loop-wrap block) still need to emit silence.
             let live = i < block_n;
 
             // Dry mix of the connected inputs.
@@ -9023,7 +9027,7 @@ impl Proc {
 
             // Take capture (raw input; independent of the mix and of the
             // transport — an armed track records whenever there is input,
-            // even while the transport is parked at the project end).
+            // even while the transport is stopped).
             // v439: no recorder captures during a count-in sub-block.
             if any_rec && !self.cin_mode {
                 for &ti in &rec_tracks[..nrec] {
@@ -12434,6 +12438,66 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             b += take;
         }
         out
+    }
+
+    /// v560 (card t_fef4eb49): the fx_cache comment claimed the RT thread's
+    /// only allocation was the rare fx_gen refresh. MEASURED, not opinion:
+    /// a steady-state block (transport stopped, nothing armed, empty
+    /// project) allocates ZERO on the calling thread — the v439 count-in
+    /// buffer and the fx_gen refresh are the only allocation sites and
+    /// both are user-driven (outside this window). The v451 expr pin's
+    /// allocator now lives in `crate::testing_alloc` (one global
+    /// allocator per binary).
+    #[test]
+    fn v560_rt_steady_state_alloc_free() {
+        let e = Arc::new(Engine::new());
+        e.set_sample_rate(48000);
+        let mut p = v117_proc(&e);
+        let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
+        let io = V117Io {
+            out: vec![0.0f32; 256],
+        };
+        // Warm-up: first-touch and std-internal init must not ride the
+        // counter; only the measured window does.
+        for _ in 0..4 {
+            p.process_block(256, &mut evs, &io);
+        }
+        let n = crate::testing_alloc::allocs_during(|| {
+            for _ in 0..64 {
+                p.process_block(256, &mut evs, &io);
+            }
+        });
+        assert_eq!(n, 0, "steady-state RT block allocated {n} time(s)");
+    }
+
+    /// v560 (card t_fef4eb49): the production half of this file (up to the
+    /// first `#[cfg(test)]`) must not regress to the retired pre-v474
+    /// contract wording ("park/auto-stop at the project end", the v474
+    /// "PlayAll guard") nor name a removed identifier (`chains_snapshot`,
+    /// `finish_take`, `has_entries`, the renamed v164 pin). Needles are
+    /// concat!-split so the pin cannot pass off its own literals;
+    /// sabotage-proved both polarities.
+    #[test]
+    fn v560_audio1_prod_text_no_stale_park_contract() {
+        let src = include_str!("mod.rs");
+        let prod = &src[..src.find(concat!("#[cfg(", "test)]\nmod tests {")).unwrap()];
+        let stale = [
+            concat!("park at the ", "end"),
+            concat!("park at the project ", "end"),
+            concat!("parks at the project ", "end"),
+            concat!("park or wrap at the ", "project"),
+            concat!("PlayAll ", "guard"),
+            concat!("finish_", "take"),
+            concat!("chains_", "snapshot"),
+            concat!("has_", "entries"),
+            concat!("v164_stage_n12_", "passthrough"),
+        ];
+        for needle in stale {
+            assert!(
+                !prod.contains(needle),
+                "stale comment contract regressed into prod text: {needle:?}"
+            );
+        }
     }
 
     #[test]
