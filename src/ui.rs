@@ -3647,6 +3647,10 @@ pub struct App {
     /// (the `mix_panel_rect` idiom) — the modifier-cursor arbiter keys the
     /// Automation surface on it.
     auto_canvas_rect: Option<egui::Rect>,
+    /// v650: the piano roll BODY was painted this frame (set by `roll_pass`,
+    /// consumed at the top of `ui_root`). A focused roll that was NOT painted
+    /// (docked + collapsed, tab-hidden) must hand the keyboard back.
+    roll_painted: bool,
     /// v0.15: bindings picked as automation-manager record sources
     /// (action slot + bind). While the manager is open these are MUTED in
     /// the main window; with REC armed their raw values draw the curve.
@@ -4602,6 +4606,7 @@ impl App {
             meter_live: false,
             auto_edit: None,
             auto_canvas_rect: None,
+            roll_painted: false,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
             value_menu: None,
@@ -18279,6 +18284,7 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
+        self.roll_painted = true; // v650: the body is on screen this frame
         // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
         // natural size (the window floor is 80x70, far under the toolbar's
         // width and the canvas's 120 px floor) the toolbar's trailing
@@ -28546,6 +28552,19 @@ impl App {
         self.auto_canvas_rect = None;
         // v365: the Delete-key hover target re-registers while painting.
         self.del_hover = None;
+        // v650 (card t_fbac06a8): focus follows PAINT. `roll.focused` is only
+        // ever cleared by a click handled inside `roll_pass`, so a focused
+        // roll that stopped painting (collapsed in its dock, hidden behind a
+        // sibling tab) kept the keyboard for good: `handle_shortcuts`
+        // returned early for it and nothing read the keys — Ctrl+Z, Delete,
+        // Space, … all dead app-wide. One frame of lag (the key is read
+        // before this runs) is invisible to a human.
+        if !self.roll_painted {
+            if let Some(r) = self.piano_roll.as_mut() {
+                r.focused = false;
+            }
+        }
+        self.roll_painted = false;
         // v335: the mix page no longer takes over the center area —
         // BOTH mixer layouts publish `mix_panel_rect` (the window-body
         // wrapper), so the pointer test alone yields shift+wheel over
@@ -125681,6 +125700,9 @@ mod tests {
             "the vertical bar's twin chrome stays retired"
         );
     }
+
+    // v650: undo/redo keys vs a focused-but-unpainted piano roll.
+    include!("ui/v650_undo_focus_tests.rs");
 
     // v600: Delete/Backspace on rack asset / sampler lane / FX chain row.
     include!("ui/v600_delete_key_tests.rs");

@@ -21,6 +21,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Ctrl+Z / Ctrl+Y no longer die after a piano roll is collapsed or tabbed away.** A roll you had clicked in kept the keyboard even when it stopped being drawn, so undo, redo, Delete and Space did nothing until you clicked back into it. The roll now holds the keyboard only while it is on screen.
 - **Delete and Backspace now work on three more selections.** With the
   pointer on the asset rack, the selected asset is removed from the project
   (it asks first if clips use it; the file on disk is never touched); on a
