@@ -13993,7 +13993,7 @@ impl App {
                                     .show(ui, |ui| {
                                         ui.vertical(|ui| {
                                         ui.set_width(PICK_STRIP_W);
-                                        let nr = ui
+                                        ui
                                             .horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(format!("T{}", t + 1))
@@ -14023,21 +14023,10 @@ impl App {
                                                         egui::Stroke::NONE,
                                                     ));
                                                 }
-                                            })
-                                            .response
-                                            .rect;
-                                        // Clicking the strip NAME binds its
-                                        // volume (lane strip only) \u{b7} keeps
-                                        // the strips narrow like the mixer.
-                                        if sel {
-                                            bind_overlay(
-                                                ui,
-                                                nr,
-                                                "track volume \u{b7} strip title",
-                                                crate::automation::TARGET_TRACK_VOL,
-                                                &mut pick,
-                                            );
-                                        }
+                                            });
+                                        // v583: the strip-title click-to-bind overlay is
+                                        // retired - the `vol` fader cell right below binds
+                                        // the SAME TARGET_TRACK_VOL (same `sel` gate).
                                         // volume fader
                                         let fv = target_preview_frac(self, t, crate::automation::TARGET_TRACK_VOL);
                                         bind_fader_cell(
@@ -15492,7 +15481,7 @@ impl App {
         let beat_s = quantize::beat_samples(self.sample_rate.max(1), bpm).max(1.0);
         let bar_s = (beat_s * beats).max(1.0);
         let targets = auto_targets(self, track);
-        let mut action: u8 = 0; // 1=save new, 2=overwrite, 3=cancel
+        let mut action: u8 = 0; // 1=save new, 2=overwrite
         let mut open = true;
         if docked {
             self.auto_inner(
@@ -15542,9 +15531,9 @@ impl App {
         if action == 1 || action == 2 {
             self.auto_commit(&mut ed, track, action == 2);
         }
-        // Save keeps the editor open on the (now-saved) buffer; Close or
-        // the window X discards unsaved edits like the piano roll.
-        self.auto_edit = if action == 3 || !open { None } else { Some(ed) };
+        // Save keeps the editor open on the (now-saved) buffer; the window X
+        // (or the dock header x) discards unsaved edits like the piano roll.
+        self.auto_edit = if !open { None } else { Some(ed) };
     }
 
     /// v35: automation manager body — ONE body shared by the floating
@@ -16348,7 +16337,7 @@ impl App {
                         );
                     } else {
                         self.status =
-                            "automation: the last node always stays \u{b7} use Close to discard"
+                            "automation: the last node always stays \u{b7} close the window to discard"
                                 .to_string();
                     }
                 }
@@ -16453,9 +16442,9 @@ impl App {
             if ed.asset.is_some() && ui.button("Save (overwrite asset)").on_hover_text("bake the edits into the sample file behind this asset").clicked() {
                 *action = 2;
             }
-            if ui.button("Close").on_hover_text("close this editor").clicked() {
-                *action = 3;
-            }
+            // v583: the manager's own Close button is retired — the window's
+            // X (floating) / the dock header x (docked) is its twin: both end
+            // in `auto_edit = None` (auto_pass `!open`, `dyn_set`).
             if ed.changed {
                 ui.label(RichText::new("unsaved").weak().italics()).on_hover_text(
                     "edits live in this window only \u{b7} a Save button writes the asset",
@@ -30416,7 +30405,7 @@ fn auto_delete_node(ed: &mut AutoEdit, idx: usize) -> String {
             id = ed.target
         )
     } else {
-        "automation: the last node always stays \u{b7} use Close to discard".to_string()
+        "automation: the last node always stays \u{b7} close the window to discard".to_string()
     }
 }
 
@@ -65389,36 +65378,11 @@ mod tests {
         // a master row \u{b7} that pattern must be gone)
         let old = galley_at(&mut app, &ctx, "master volume (linear)");
         assert!(old.is_none(), "the endless flat list is gone");
-        // The lane's own strip binds volume (name row and fader do; other
-        // tracks' strips are context only).
-        // EXACT "T1": the arranger's lane heads ("T1 track") would
-        // false-hit a `contains` scan; the picker's strip titles don't.
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let vol = out
-            .shapes
-            .iter()
-            .find_map(|cs| {
-                if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    if t.galley.text() == "T1" {
-                        let r = t.galley.rect;
-                        return Some(egui::Rect::from_center_size(
-                            t.pos + (r.center() - r.min),
-                            r.size(),
-                        ));
-                    }
-                }
-                None
-            })
-            .expect("lane strip name");
-        click_pt(&mut app, &ctx, vol.center());
+        // The lane's own strip binds volume through its `vol` fader cell (v583:
+        // the strip-title overlay was retired as its twin; other tracks'
+        // strips are context only).
+        let vol = v583_t1_vol_cell(&mut app, &ctx);
+        click_pt(&mut app, &ctx, vol);
         frame(&mut app, &ctx, vec![]);
         let ed = app.auto_edit.as_ref().unwrap();
         assert_eq!(ed.target, crate::automation::TARGET_TRACK_VOL);
@@ -98499,14 +98463,14 @@ mod tests {
         v26_manager_open(&mut app, &ctx);
         app.auto_pick_open = true;
         v26_settle(&mut app, &ctx);
-        let strip = *galleys_all(&mut app, &ctx, "T1")
-            .last()
-            .expect("the picker paints its T1 strip");
+        // v583 retarget (law 10 mirror): the strip TITLE no longer binds -
+        // the strip's own `vol` fader cell is the surviving twin.
+        let strip = v583_t1_vol_cell(&mut app, &ctx);
         click_pt(&mut app, &ctx, strip);
         frame(&mut app, &ctx, vec![]);
         assert!(
             app.status.contains("automation now drives")
-                && app.status.contains("track volume")
+                && app.status.contains("vol \u{b7} track strip")
                 && app.status.contains("track.vol"),
             "the pick echo names label AND raw id: {:?}",
             app.status
@@ -98826,8 +98790,84 @@ mod tests {
         }
     }
 
+    /// v583: centre of the T1 strip's `vol` fader cell in the open picker
+    /// (the FIRST exact "vol" galley under the picker's MIXER row: track
+    /// strips paint before the master strip's own `vol`).
+    fn v583_t1_vol_cell(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+        let t1 = *galleys_all(app, ctx, "T1").last().expect("picker T1 strip title");
+        galleys_all(app, ctx, "vol")
+            .into_iter()
+            .filter(|p| p.y > t1.y && (p.x - t1.x).abs() < 120.0)
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("T1 strip paints its vol fader cell")
+    }
+
+    /// v583 (card t_f5e973a9, automation dead/duplicate sweep): the manager's
+    /// own `Close` button and the picker's strip-TITLE bind overlay are
+    /// retired. Surviving twins: the window X / dock header x (`dyn_set` ->
+    /// `auto_edit = None`) and the strip's `vol` fader cell (same
+    /// TARGET_TRACK_VOL). Behaviour + twin still works + source needles.
+    #[test]
+    fn v583_automation_dead_controls_retired_twins_survive() {
+        let mut app = headless_app("v583auto");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        v26_settle(&mut app, &ctx);
+        assert!(
+            galleys_all(&mut app, &ctx, "Close").is_empty(),
+            "the manager's Close button is gone"
+        );
+        for keep in ["Save as new asset + clip", "delete", "Select value\u{2026}"] {
+            assert!(
+                !galleys_all(&mut app, &ctx, keep).is_empty(),
+                "unique control {keep:?} stays"
+            );
+        }
+        // twin 1: the window/dock close path clears the buffer.
+        let idx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Auto)
+            .expect("auto slot")
+            + 4;
+        set_visible(&mut app, idx, false);
+        assert!(app.auto_edit.is_none(), "X / dock close still discards the buffer");
+        // twin 2: the vol fader cell binds track volume; the title does not.
+        v26_manager_open(&mut app, &ctx);
+        app.auto_edit.as_mut().unwrap().target = crate::automation::TARGET_TRACK_PAN.to_string();
+        app.auto_pick_open = true;
+        v26_settle(&mut app, &ctx);
+        let t1 = *galleys_all(&mut app, &ctx, "T1").last().expect("T1 title");
+        click_pt(&mut app, &ctx, t1);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.auto_pick_open, "the strip title no longer binds");
+        assert_eq!(
+            app.auto_edit.as_ref().unwrap().target,
+            crate::automation::TARGET_TRACK_PAN
+        );
+        let vol = v583_t1_vol_cell(&mut app, &ctx);
+        click_pt(&mut app, &ctx, vol);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.auto_pick_open, "vol cell bind closes the picker");
+        assert_eq!(
+            app.auto_edit.as_ref().unwrap().target,
+            crate::automation::TARGET_TRACK_VOL
+        );
+        // source needles (concat-split so this pin cannot satisfy itself)
+        let prod = v178_prod();
+        let inner = v86_fn_region(prod, "fn auto_inner(");
+        assert!(!inner.contains(concat!("button(\"Cl", "ose\")")), "Close button gone");
+        assert!(!inner.contains(concat!("*action = ", "3")), "action 3 (close) gone");
+        let pick = v86_fn_region(prod, "fn auto_pick_window(");
+        assert!(
+            !pick.contains(concat!("strip ", "title")),
+            "strip-title bind overlay gone"
+        );
+        assert!(pick.contains("TARGET_TRACK_VOL"), "vol cell twin stays");
+    }
+
     /// AC4: at the frozen default size every bottom-bar affordance of the
-    /// Automation window is reachable — Save/Close paint, and the node
+    /// Automation window is reachable — Save paints (v583: Close retired), and the node
     /// readout row is on screen (nothing clipped at the window floor).
     #[test]
     fn v179_auto_floor_rows_visible() {
@@ -98836,7 +98876,6 @@ mod tests {
         v26_manager_open(&mut app, &ctx);
         v26_settle(&mut app, &ctx);
         for label in [
-            "Close",
             "Save as new asset + clip",
             "snap",
             "curve",
