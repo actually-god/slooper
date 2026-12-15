@@ -20514,7 +20514,10 @@ impl App {
             // clip-menu conventions); Shift+right-click keeps the v37
             // instant delete so the old muscle memory still works — the
             // menu spells the shortcut on its Delete row.
-            if resp.secondary_clicked() && in_grid(pt) {
+            // v950: the ruler band and the opaque velocity lane own their
+            // pixels — a right-click there never reaches the hidden note
+            // (same zones the Shift+RMB sweep already refuses).
+            if resp.secondary_clicked() && in_grid(pt) && !in_ruler(pt) && !in_vel(pt) {
                 if mods.shift {
                     if in_bend(pt) {
                         // v52 R6: Shift+RMB deletes a glide (same language
@@ -20587,7 +20590,7 @@ impl App {
                             })
                         })
                         .unwrap_or(pt);
-                    roll.menu_anchor = in_grid(press).then_some(press);
+                    roll.menu_anchor = (in_grid(press) && !in_ruler(press) && !in_vel(press)).then_some(press);
                 }
             }
             // ---- press decides the gesture + selection ----
@@ -76354,6 +76357,40 @@ mod tests {
             "menu Delete removed the note"
         );
         assert!(app.status.contains("deleted"), "status: {}", app.status);
+    }
+
+    #[test]
+    fn v950_roll_rmb_never_acts_through_velocity_lane_or_ruler() {
+        // Shift+RMB and plain RMB in the velocity lane / ruler band must not
+        // delete or menu the hidden note beneath; in the grid they still do.
+        for (tag, dy, shift, expect_gone) in [
+            ("lane_sh", -25.0f32, true, false),
+            ("lane_pl", -25.0, false, false),
+            ("ruler_sh", f32::NAN, true, false),
+            ("grid_sh", 0.0, true, true),
+        ] {
+            let mut app = headless_app(&format!("v950{tag}"));
+            let ctx = egui::Context::default();
+            let (mut p, c) = v55_rig_note(&mut app, &ctx, 480, 480);
+            let row_top = c.max.y - 10.0 + 500.0;
+            // pick the note row so its centre sits at the click y
+            let target_y = if dy.is_nan() { c.min.y + 4.0 } else if dy == 0.0 { p.y } else { c.max.y + dy };
+            let n = ((row_top - target_y) / 11.0 - 0.5).round() as u8;
+            app.piano_roll.as_mut().unwrap().pat.notes[0].note = n;
+            frame(&mut app, &ctx, vec![]);
+            p.y = target_y;
+            if shift {
+                frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)]);
+            }
+            frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Secondary, true)]);
+            frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Secondary, false)]);
+            frame(&mut app, &ctx, vec![]);
+            let left = app.piano_roll.as_ref().unwrap().pat.notes.len();
+            assert_eq!(left == 0, expect_gone, "{tag}: notes left {left}");
+            if !expect_gone {
+                assert!(galley_at(&mut app, &ctx, "Delete note").is_none(), "{tag}: no menu");
+            }
+        }
     }
 
     #[test]
