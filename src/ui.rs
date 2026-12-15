@@ -19333,7 +19333,7 @@ impl App {
                 egui::Stroke::NONE,
             ));
         }
-        // ================= gestures ==========
+        // ================= gestures =================
         let grid_top = rect.min.y;
         let grid_bot = rect.max.y - SB;
         let in_grid = |pt: egui::Pos2| {
@@ -125419,7 +125419,7 @@ mod tests {
 
     // v600: Delete/Backspace on rack asset / sampler lane / FX chain row.
     include!("ui/v600_delete_key_tests.rs");
-=======
+
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
     #[allow(clippy::type_complexity)]
