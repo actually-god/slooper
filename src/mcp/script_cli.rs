@@ -66,7 +66,7 @@ fn parse_var(s: &str) -> Result<(String, Value), String> {
 }
 
 /// Parse everything after the program name. `Err` = usage error (exit 2).
-pub fn parse_args(args: &[String]) -> Result<Cli, String> {
+pub(crate) fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli {
         file: String::new(),
         dry_run: false,
@@ -127,7 +127,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
 /// command was never executed). `-32002` means the command is still
 /// queued and WILL run later — never retried (design §4); `-32000` and
 /// everything else are final too.
-pub fn retry_decision(resp: &Value) -> bool {
+pub(crate) fn retry_decision(resp: &Value) -> bool {
     resp.get("error").and_then(|e| e.get("code")).and_then(|c| c.as_i64()) == Some(-32001)
 }
 
@@ -152,7 +152,7 @@ pub fn send_with_retry(
 
 /// The live instance over loopback HTTP. The endpoint file is re-read per
 /// request so an app restart (new token / port) is picked up mid-script.
-pub struct HttpTransport {
+struct HttpTransport {
     pub endpoint: Option<PathBuf>,
 }
 
@@ -338,8 +338,10 @@ fn sinks() -> Sinks {
             .map(|f| Box::new(f) as Box<dyn Write>)
     };
     if out_dead || err_dead {
-        // Failure (no parent console: service, detached) is fine — the
-        // sinks fall back to the std streams, which then swallow output.
+        // Failure (no parent console: service, detached) leaves the std
+        // streams: with an invalid handle std treats the write as a success
+        // (io::stdio `handle_ebadf`, ERROR_INVALID_HANDLE) and drops the
+        // bytes — the `--out` file + `.exit` sidecar is the reliable channel.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
     Sinks {
