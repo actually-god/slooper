@@ -502,5 +502,28 @@ CLAP (`clap.note-expression/tuning`) is a separate follow-up card.
 
 ---
 
+## Host transport reaches hosted plugins (v520)
+
+Every hosted plugin is told the project transport before each processing
+block: tempo of the tempo-map section under the playhead, time signature,
+quarter-note position, bar start/number and the playing flag. Tempo-synced
+LFOs, delays and arps therefore follow the project (before v520 they ran at a
+fixed 120 BPM 4/4).
+
+| Format | Carrier |
+|---|---|
+| VST2 | `audioMasterGetTime` answers a `VstTimeInfo` (tempo, ppq, bar start, signature, playing) |
+| VST3 | `ProcessContext` via the runner's command ring (`set_tempo` / `set_time_signature` / `set_playing` / `set_transport_position`; steady playback pushes nothing) |
+| CLAP | `clap_process.transport` points at a `clap_event_transport` |
+
+The snapshot is `hosttransport::HostTransport`, pushed with
+`StageEntry::set_transport` (track + master chain plugin slots, the live VSTi
+arms, offline exports/bounces/audition renders). A plugin sees no time info
+until the first real push, and the pre-first-block placeholder (tempo 0) is
+never pushed. Pins: `v520_*` (per-format fixtures `tests/fixtures/v520`, the
+w6 VST2 fixture's `getTime` observer, engine seam pins in `audio::v520_tests`).
+
+---
+
 *Machine-specific install lore (what lives on the maintainer's box and its
 workarounds) belongs in [host-notes.md](host-notes.md), not here.*
