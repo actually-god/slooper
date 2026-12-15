@@ -100279,8 +100279,12 @@ mod tests {
         let prod = v178_prod();
         let inner = v86_fn_region(prod, "fn auto_inner(");
         assert!(
-            inner.matches(concat!("kit::", "caption(")).count() >= 9,
-            "every row caption rides kit::caption"
+            // v597: the five leading captions moved to the caption_col twin
+            // (same helper family, fixed leading column) - count both.
+            inner.matches(concat!("kit::", "caption(")).count()
+                + inner.matches(concat!("kit::", "caption_col(")).count()
+                >= 9,
+            "every row caption rides kit::caption / caption_col"
         );
         for dead in [
             concat!("RichText::new(", "\"draw mode:\")"),
@@ -100387,7 +100391,8 @@ mod tests {
                     .unwrap_or_else(|| panic!("{label}: galley not painted"))
             };
             // (caption, first control of its row)
-            let first_ctl: [(&str, Box<dyn Fn(&str) -> bool>); 7] = [
+            type Pred<'a> = Box<dyn Fn(&str) -> bool + 'a>;
+            let first_ctl: [(&str, Pred); 7] = [
                 ("search", Box::new(|t| t == "filter automation target")),
                 ("target", Box::new(|t| t.starts_with("track volume"))),
                 ("name", Box::new(|t| t == name_txt)),
