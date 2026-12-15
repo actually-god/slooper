@@ -669,7 +669,8 @@ mod tests {
             })
             .expect("spawn");
         assert!(h.join().expect("no stack overflow"), "5000 minuses must be an Err");
-        assert_eq!(run("--3").ok().and_then(|v| format!("{v:?}").into()).is_some(), true);
+        assert_eq!(run("--3"), Ok(Value::Num(3.0)));
+        assert!(run(&format!("{}1", "-".repeat(16))).is_ok(), "16 minuses stay legal");
     }
 
     #[test]
