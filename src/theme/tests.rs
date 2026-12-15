@@ -890,7 +890,7 @@ fn entry_invalid(id: &str, msg: &str) -> Entry {
         name: String::new(),
         valid: false,
         theme: None,
-        diags: vec![Diag::err(
+        diags: vec![Diag::new(
             &format!("{id}.theme.jsonc"),
             jsonc::Pos { line: 1, col: 1 },
             msg,
@@ -1391,7 +1391,7 @@ fn v302_theme_echo_contract() {
     assert_eq!(echo(&[]), "themes: 0 found");
     // v323: with no rejection the first WARNING of a valid theme is named.
     let mut w = entry_valid("w");
-    w.diags = vec![Diag::warn("w.theme.jsonc", jsonc::Pos { line: 4, col: 2 }, "unknown key \"x\"")];
+    w.diags = vec![Diag::new("w.theme.jsonc", jsonc::Pos { line: 4, col: 2 }, "unknown key \"x\"")];
     let e = echo(&[entry_valid("a"), w]);
     assert!(e.contains("2 found") && e.contains("1 warning") && e.contains("w.theme.jsonc:4:2"), "{e}");
     let entries = vec![entry_valid("a"), entry_invalid("b", "boom at 1:1")];

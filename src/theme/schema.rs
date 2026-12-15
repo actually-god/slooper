@@ -263,32 +263,19 @@ pub const WINDOW_KEYS: &[&str] = &[
     "show_master",
 ];
 
-/// One diagnostic — the unit of every failure mode in design § 3.3.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Severity {
-    /// Rejects the whole theme; the built-in stays active.
-    Error,
-    /// Rejects one token / surface / key; the theme still loads and that
-    /// value inherits the base variant.
-    Warning,
-}
-
-/// One diagnostic with the author's file position.
+/// One diagnostic with the author's file position. The resolver returns
+/// fatal diagnostics in `Err` and non-fatal ones in `Resolved::warnings`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diag {
     pub file: String,
     pub line: u32,
     pub col: u32,
-    pub severity: Severity,
     pub msg: String,
 }
 
 impl Diag {
-    pub fn err(file: &str, pos: crate::theme::jsonc::Pos, msg: impl Into<String>) -> Diag {
-        Diag { file: file.to_string(), line: pos.line, col: pos.col, severity: Severity::Error, msg: msg.into() }
-    }
-    pub fn warn(file: &str, pos: crate::theme::jsonc::Pos, msg: impl Into<String>) -> Diag {
-        Diag { file: file.to_string(), line: pos.line, col: pos.col, severity: Severity::Warning, msg: msg.into() }
+    pub fn new(file: &str, pos: crate::theme::jsonc::Pos, msg: impl Into<String>) -> Self {
+        Self { file: file.to_string(), line: pos.line, col: pos.col, msg: msg.into() }
     }
     /// The ONE error format of the whole feature (design D7):
     /// `theme "<id>": <file>:<line>:<col>: <message>`.

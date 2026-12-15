@@ -37,11 +37,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
 }
 
 fn diag_row(e: &Entry, d: &theme::schema::Diag) -> Value {
+    // A valid entry carries warnings; a rejected entry carries errors.
     json!({
-        "severity": match d.severity {
-            theme::schema::Severity::Error => "error",
-            theme::schema::Severity::Warning => "warning",
-        },
+        "severity": if e.valid { "warning" } else { "error" },
         "line": d.line,
         "col": d.col,
         "msg": d.msg,

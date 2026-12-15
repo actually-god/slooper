@@ -249,6 +249,102 @@ fn v108_settings_set_rejects_domain() {
     assert_eq!(cfg_text(), before, "file untouched on refusal");
 }
 
+const V987_CUSTOM_PICKS: [&str; 3] = ["snap_custom", "q_custom", "auto_snap_custom"];
+
+fn assert_custom_snap_refused(app: &mut App, name: &str, value: Value) {
+    let before = cfg_text();
+    let status = app.status.clone();
+    let pending = |app: &App| {
+        app.mcp_cfg_pending.borrow().iter()
+            .map(|p| (p.name.clone(), p.prev.clone(), p.new.clone()))
+            .collect::<Vec<_>>()
+    };
+    let old_pending = pending(app);
+    let error = is_error(app, "settings.set", json!({"name": name, "value": value}));
+    assert_eq!(error["error"], "out_of_range", "{name}={value}: {error}");
+    assert!(error["message"].as_str().unwrap().contains(name), "{error}");
+    assert_eq!(cfg_text(), before, "refusal must not rewrite config.json");
+    assert_eq!(pending(app), old_pending, "refusal must not change the restart overlay");
+    assert_eq!(app.status, status, "refusal must not echo a successful change");
+}
+
+#[test]
+fn v987_custom_snap_pick_rejects_out_of_range() {
+    let mut app = headless_app("v987-pick-range");
+    let max = crate::quantize::MAX_DENOMINATOR;
+    for name in V987_CUSTOM_PICKS {
+        assert_custom_snap_refused(&mut app, name, json!(0));
+        assert_custom_snap_refused(&mut app, name, json!(max + 1));
+        let entry = structured(&mut app, "settings.get", json!({"name": name}));
+        assert_eq!(entry["min"], 1);
+        assert_eq!(entry["max"], max);
+    }
+}
+
+#[test]
+fn v987_custom_snap_presets_reject_lossy_values() {
+    let mut app = headless_app("v987-list-domain");
+    let name = "snap_custom_presets";
+    for value in [
+        json!([0]),
+        json!([crate::quantize::MAX_DENOMINATOR + 1]),
+        json!([5, 5]),
+        json!((1..=crate::config::SNAP_CUSTOM_CAP as u32 + 1).collect::<Vec<_>>()),
+    ] {
+        assert_custom_snap_refused(&mut app, name, value);
+    }
+}
+
+#[test]
+fn v987_custom_snap_pick_checks_effective_presets() {
+    drop(headless_app("v987-membership"));
+    let mut cfg = Config::load();
+    cfg.snap_custom_presets = vec![5, 7];
+    cfg.snap_custom = Some(5);
+    cfg.save().unwrap();
+    let mut app = App::new(crate::audio::Backend::start());
+    let list = "snap_custom_presets";
+    // A replacement must not silently invalidate a live pick at next boot.
+    assert_custom_snap_refused(&mut app, list, json!([7]));
+    structured(&mut app, "settings.set", json!({"name": "snap_custom", "value": null}));
+    structured(&mut app, "settings.set", json!({"name": "q_custom", "value": 7}));
+    structured(&mut app, "settings.set", json!({"name": list, "value": [7, 11]}));
+    for name in V987_CUSTOM_PICKS {
+        assert_custom_snap_refused(&mut app, name, json!(5)); // live only
+        structured(&mut app, "settings.set", json!({"name": name, "value": 11}));
+    }
+    assert_custom_snap_refused(&mut app, list, json!([7])); // pending picks
+}
+
+#[test]
+fn v987_custom_snap_settings_survive_restart() {
+    let mut app = headless_app("v987-restart");
+    let list = "snap_custom_presets";
+    let max = crate::quantize::MAX_DENOMINATOR;
+    let mut presets: Vec<_> = (1..crate::config::SNAP_CUSTOM_CAP as u32).collect();
+    presets.push(max);
+    let unsorted: Vec<_> = presets.iter().rev().copied().collect();
+    let ack = structured(&mut app, "settings.set", json!({"name": list, "value": unsorted}));
+    assert_eq!(ack["applied"], "restart");
+    assert_eq!(ack["pending"], json!(presets));
+    assert_eq!(get_value(&mut app, list), json!([]), "restart-only list");
+    for (name, value) in V987_CUSTOM_PICKS.into_iter().zip([json!(1), json!(max), Value::Null]) {
+        let ack = structured(&mut app, "settings.set", json!({"name": name, "value": value}));
+        assert_eq!(ack["pending"], value);
+        assert_eq!(get_value(&mut app, name), Value::Null, "restart-only pick");
+    }
+    structured(&mut app, "settings.set", json!({"name": "snap_on", "value": false}));
+    let cfg = Config::load();
+    assert_eq!(cfg.snap_custom_presets, presets);
+    assert_eq!((cfg.snap_custom, cfg.q_custom, cfg.auto_snap_custom), (Some(1), Some(max), None));
+    drop(app);
+    let mut restarted = App::new(crate::audio::Backend::start());
+    assert_eq!(get_value(&mut restarted, list), json!(presets));
+    for (name, value) in V987_CUSTOM_PICKS.into_iter().zip([json!(1), json!(max), Value::Null]) {
+        assert_eq!(get_value(&mut restarted, name), value, "{name} survived boot");
+    }
+}
+
 #[test]
 fn v108_settings_unknown_field_lists_valid() {
     let mut app = headless_app("v108unk");
