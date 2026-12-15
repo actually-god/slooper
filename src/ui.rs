@@ -18484,7 +18484,7 @@ impl App {
                     // Semantics + persistence untouched (Config nb_draw_mode,
                     // v268); the widget family + echo strings are verbatim
                     // the v268 band's.
-                    ui.label("draw mode:")
+                    ui.label(RichText::new("draw mode:").weak().small())
                         .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
                     for (m, name, tip) in [
                         (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 4 cents, each node carrying its best curvature"),
@@ -18629,7 +18629,7 @@ impl App {
                 let mut t1 = g.t1 as i32;
                 let mut v1 = g.v1;
                 let mut cv = g.curve;
-                ui.label("glide \u{b7}");
+                ui.label(RichText::new("glide \u{b7}").weak().small());
                 if ui
                     .add(egui::DragValue::new(&mut t0).range(0..=1_000_000).suffix(" t0"))
                     .on_hover_text("Glide START (ticks)")
@@ -18697,7 +18697,7 @@ impl App {
                 }
                     } else if let Some(cur) = sel_nb_c {
                         let w = crate::automation::shape_word(cur);
-                        ui.label("curve type:")
+                        ui.label(RichText::new("curve type:").weak().small())
                             .on_hover_text("shape of the segment arriving at the selected curve point");
                         for (name, val) in crate::automation::CURVE_TYPES.iter() {
                             let tip = match *name {
@@ -96943,7 +96943,7 @@ mod tests {
         let body = find("snap");
         assert_eq!(body.2, 13.0, "reference body size");
         let combo_h = v565_frame_of(&rects, find("sixteenth note").1).height();
-        for w in ["quantize", "clear", "save", "preview", "draw mode:", "preview:"] {
+        for w in ["quantize", "clear", "save", "preview", "preview:"] {
             let g = find(w);
             assert_eq!(g.2, body.2, "{w:?} font size {} must be the body size {}", g.2, body.2);
         }
@@ -96951,8 +96951,12 @@ mod tests {
             let h = v565_frame_of(&rects, find(w).1).height();
             assert_eq!(h, combo_h, "{w:?} button row {h} must equal the combo/selectable row {combo_h}");
         }
-        // Caption labels carry the SAME tone as the plain `snap` label.
-        assert_eq!(find("draw mode:").3, body.3, "draw mode: caption tone");
+        // Captions keep the main-GUI caption style (the spectrum panel's
+        // `trace:` is weak + 9 px): same size, weak tone - widening them to
+        // body size overflowed the default window width (v382 budget).
+        let cap = find("draw mode:");
+        assert_eq!(cap.2, 9.0, "draw mode: caption size");
+        assert_eq!(cap.3, ctx.global_style().visuals.weak_text_color(), "draw mode: caption tone = weak");
         // The collapsed preview-route combo text is the body size too.
         let route = t.iter().find(|x| x.0.contains("default (piano)")).expect("route combo text");
         assert_eq!(route.2, body.2, "preview route combo text size");
@@ -96963,7 +96967,6 @@ mod tests {
         let active: Vec<&str> = roll.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
         let has = |n: &str| active.iter().any(|l| l.contains(n));
         assert!(!has(concat!(".small_", "button(")), "roll toolbar buttons are plain kit buttons");
-        assert!(!has(concat!("draw mode:\").weak", ".small()")), "draw mode caption is a body label");
         assert!(!has(concat!("selected_text(RichText::new(cur_label)", ".small()")), "route combo text is body size");
     }
 
