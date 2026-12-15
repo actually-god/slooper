@@ -970,7 +970,7 @@ pub struct Config {
     #[serde(default = "default_metro_num")]
     pub metro_num: u32,
     /// Quantize grid: evenly-spaced steps per beat (index into the UI's
-    /// SUBDIVISIONS table; see `quantize::unit_samples`).
+    /// SUBDIVISIONS table; see `quantize::unit_samples_denom`).
     #[serde(default = "default_grid_sub")]
     pub q_sub: u32,
     /// Drag/drop snap grid: evenly-spaced steps per beat.
