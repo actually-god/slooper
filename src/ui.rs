@@ -125798,6 +125798,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn v982_analog_knob_fill_spans_its_track() {
+        let (mut app, ctx) = open_script_fx_editor("v982knob", "vfilter");
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        v396_analog_on(&mut app, &ctx);
+        let ed = app.fx_editor.as_ref().expect("stock FX editor open");
+        let mix = ed.desc.params.iter().position(|p| p.label == "mix").expect("mix parameter");
+        let inst = ed.inst.clone();
+        let pal = crate::kit::active_palette();
+        let samples = [0.0, 0.05, 0.5, 1.0].map(|value| {
+            inst.set_param(mix, value);
+            kit_clear();
+            let out = v338_frame(&mut app, &ctx, vec![]);
+            let row = *kit_probe("mix").first().expect("mix slider row painted");
+            let rects = v396_rects(&out);
+            let rail = rects.iter().find(|(r, c)| {
+                *c == pal.knob_ring && r.height() == 3.0 && row.contains_rect(*r)
+            }).expect("Analog track painted in the mix slider row").0;
+            let fill = rects.iter().find(|(r, c)| {
+                *c == pal.accent && r.min == rail.min && r.max.y == rail.max.y
+            }).map_or(0.0, |(r, _)| r.width());
+            (value, fill, rail.width())
+        });
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+        assert_eq!(samples[0].1, 0.0, "minimum must paint no accent");
+        assert!(samples.iter().all(|&(value, fill, width)| (fill - value * width).abs() < 0.05),
+            "accent must cover the normalized fraction of the painted rail (value, fill, rail): {samples:?}");
+    }
+
     /// Law 6 SOURCE pin: exactly ONE knob skin seam call in the whole
     /// production tree, inside `fxgui::knob_seam`, which BOTH the shared
     /// `param_row` and the script `tr_slider` call; the call-site seam that
