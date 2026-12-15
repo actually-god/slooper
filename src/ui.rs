@@ -2328,7 +2328,10 @@ pub fn target_search_inline(ui: &mut egui::Ui, placeholder: &str) -> String {
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_default();
     let mut q2 = q.clone();
-    ui.label(egui::RichText::new("search").weak().small());
+    // v597 (law 6/7): the search caption rides the leading-caption column
+    // (kit::caption_col) - it was a raw weak+small label whose baseline sat 2 px
+    // above the row's controls and whose box started 12 px off the other rows.
+    crate::kit::caption_col(ui, "search");
     ui.add(
         egui::TextEdit::singleline(&mut q2)
             .desired_width(170.0)
@@ -16104,7 +16107,7 @@ impl App {
         let shown = filtered_targets(targets, &q);
         ui.horizontal(|ui| {
                     // v588: field captions ride kit::caption (law 6/7).
-                    crate::kit::caption(ui, "target", false);
+                    crate::kit::caption_col(ui, "target");
                     let cur = targets
                         .iter()
                         .find(|(id, _)| id == &ed.target)
@@ -16320,7 +16323,7 @@ impl App {
                 });
         ui.horizontal(|ui| {
                     // v588: caption via kit::caption (law 6/7).
-                    crate::kit::caption(ui, "name", false);
+                    crate::kit::caption_col(ui, "name");
                     if ui
                         .add(egui::TextEdit::singleline(&mut ed.name).desired_width(160.0))
                         .on_hover_text(
@@ -16779,7 +16782,7 @@ impl App {
         ui.horizontal(|ui| {
             if let Some(n) = ed.nodes.get_mut(ed.sel) {
                 // v588: caption via kit::caption (law 6/7).
-                crate::kit::caption(ui, format!("node {}", ed.sel + 1), false);
+                crate::kit::caption_col(ui, format!("node {}", ed.sel + 1));
                 if bars_mode {
                     // v26: bars mode edits BEATS (1 beat = the
                     // metronome's finest whole unit here).
@@ -16909,7 +16912,7 @@ impl App {
         // target and length.
         ui.horizontal_wrapped(|ui| {
             // v588: captions via kit::caption (law 6/7).
-            crate::kit::caption(ui, "presets:", false);
+            crate::kit::caption_col(ui, "presets:");
             if !crate::automation::presets_dir().exists() {
                 crate::automation::seed_factory_presets();
             }
@@ -16965,7 +16968,7 @@ impl App {
                 ui.end_row();
             }
             // v588: caption via kit::caption (law 6/7).
-            crate::kit::caption(ui, "save:", false);
+            crate::kit::caption_col(ui, "save:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.auto_preset_name)
                     .desired_width(110.0)
@@ -100936,8 +100939,12 @@ mod tests {
         let prod = v178_prod();
         let inner = v86_fn_region(prod, "fn auto_inner(");
         assert!(
-            inner.matches(concat!("kit::", "caption(")).count() >= 9,
-            "every row caption rides kit::caption"
+            // v597: the five leading captions moved to the caption_col twin
+            // (same helper family, fixed leading column) - count both.
+            inner.matches(concat!("kit::", "caption(")).count()
+                + inner.matches(concat!("kit::", "caption_col(")).count()
+                >= 9,
+            "every row caption rides kit::caption / caption_col"
         );
         for dead in [
             concat!("RichText::new(", "\"draw mode:\")"),
@@ -100977,6 +100984,137 @@ mod tests {
         // — v588 adopts the token, no forked twin: the freeze follows kit).
         assert_eq!(crate::kit::CLIP_SLIDER_W, 130.0);
         assert_eq!(crate::kit::CLIP_SLIDER_H, 18.0);
+    }
+
+    // ===== v597 (card t_54e76c00, UI sweep automation-align) =====
+    /// (text, min.x, max.x, first-row baseline y) of every galley painted in
+    /// one frame - the baseline is the glyph row's, so a small caption and a
+    /// 13 px control compare on the line the eye reads, not on box centres.
+    fn v597_baselines(
+        app: &mut App,
+        ctx: &egui::Context,
+        scr: egui::Vec2,
+    ) -> Vec<(String, f32, f32, f32)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut v = Vec::new();
+        for cs in &out.shapes {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                let g = &t.galley;
+                let r = g.rect.translate(t.pos.to_vec2());
+                let Some(row) = g.rows.first() else { continue };
+                let Some(gl) = row.glyphs.first() else { continue };
+                v.push((g.text().trim().to_string(), r.min.x, r.max.x, t.pos.y + row.pos.y + gl.pos.y));
+            }
+        }
+        let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.textures_delta.clear();
+        v
+    }
+
+    /// The manager's row groups share ONE caption column and ONE baseline per
+    /// row (<=1 px measured) at the default (seconds + bars), 853-fold and
+    /// minimum window sizes. Row groups (default 685x700 window, before ->
+    /// after; x = left edge of the row's first control galley, y = baseline):
+    ///  * header (search / Select value / draw mode): "search" baseline 173.0
+    ///    vs 175.0 for every control (2.0 px drift) -> 175.0 on all
+    ///  * target / name / node / presets / save rows: captions all start at
+    ///    x 17.0 but the first control started at x 54.0 / 51.4 / 56.7 / 60.9
+    ///    / 48.9 (spread 11.5 px, the caption's own text width) -> the
+    ///    caption column makes every first control start at the same x
+    ///  * row pitch 21.0..21.5 px in both blocks (already inside 1 px; pinned)
+    #[test]
+    fn v597_manager_rows_share_caption_column_and_baseline() {
+        for (label, scr, win, bars) in [
+            ("default-sec", egui::vec2(1440.0, 853.0), [190.0f32, 120.0, 685.0, 700.0], false),
+            ("default-bars", egui::vec2(1440.0, 853.0), [190.0f32, 120.0, 685.0, 700.0], true),
+            ("fold853", egui::vec2(853.0, 853.0), [10.0f32, 120.0, 685.0, 700.0], false),
+            ("min", egui::vec2(1440.0, 853.0), [190.0f32, 120.0, 560.0, 600.0], false),
+        ] {
+            let (mut app, ctx, _) = v585_rig("v597", scr, win, (0.5, 0.5), bars);
+            for _ in 0..3 {
+                let _ = v597_baselines(&mut app, &ctx, scr);
+            }
+            let g = v597_baselines(&mut app, &ctx, scr);
+            let name_txt = app.auto_edit.as_ref().unwrap().name.clone();
+            // last match = the window paints last; y > 150 = below its title bar.
+            let find = |pred: &dyn Fn(&str) -> bool| -> (String, f32, f32, f32) {
+                g.iter()
+                    .rev()
+                    .find(|(t, x, _, y)| pred(t) && *y > 150.0 && *x >= win[0] - 1.0 && *x < win[0] + win[2])
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{label}: galley not painted"))
+            };
+            // (caption, first control of its row)
+            type Pred<'a> = Box<dyn Fn(&str) -> bool + 'a>;
+            let first_ctl: [(&str, Pred); 7] = [
+                ("search", Box::new(|t| t == "filter automation target")),
+                ("target", Box::new(|t| t.starts_with("track volume"))),
+                ("name", Box::new(|t| t == name_txt)),
+                ("node 1", Box::new(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()) && t.len() <= 5)),
+                ("presets:", Box::new(|t| t == "ease down")),
+                ("save:", Box::new(|t| t == "new preset name")),
+                ("draw mode:", Box::new(|t| t == "continuous")),
+            ];
+            // (a) every leading caption shares ONE left edge...
+            let lead = ["search", "target", "name", "node 1", "presets:", "save:"];
+            let xs: Vec<f32> = lead.iter().map(|c| find(&|t| t == *c).1).collect();
+            let mn = xs.iter().cloned().fold(f32::MAX, f32::min);
+            let mx = xs.iter().cloned().fold(f32::MIN, f32::max);
+            assert!(mx - mn <= 1.0, "{label}: caption left edges {xs:?}");
+            // (b) ...and each caption's baseline sits on its row's control baseline.
+            for (cap, pred) in &first_ctl {
+                let c = find(&|t| t == *cap);
+                let k = find(pred.as_ref());
+                assert!(
+                    (c.3 - k.3).abs() <= 1.0,
+                    "{label}: {cap:?} baseline {} vs control {:?} baseline {}",
+                    c.3, k.0, k.3
+                );
+            }
+            // (c) the first control of every caption row starts at ONE x
+            // (search box / target combo / name box / node cell / first preset
+            // / preset-name box).
+            let cx: Vec<f32> = [
+                "filter automation target",
+                "ease down",
+                "new preset name",
+            ]
+            .iter()
+            .map(|n| find(&|t| t == *n).1)
+            .chain([
+                find(&|t| t.starts_with("track volume")).1,
+                find(&|t| t == name_txt).1,
+            ])
+            .collect();
+            let cmn = cx.iter().cloned().fold(f32::MAX, f32::min);
+            let cmx = cx.iter().cloned().fold(f32::MIN, f32::max);
+            // text galleys carry the widgets' 2 px inner pad; the combo /
+            // button galleys the same pad - one column within 2 px
+            assert!(cmx - cmn <= 2.5, "{label}: first controls start at {cx:?}");
+            // (d) consistent row pitch inside each block (<=1 px spread).
+            let by = |c: &str| find(&|t| t == c).3;
+            for blk in [["search", "target", "name"], ["node 1", "presets:", "save:"]] {
+                let p1 = by(blk[1]) - by(blk[0]);
+                let p2 = by(blk[2]) - by(blk[1]);
+                assert!((p1 - p2).abs() <= 1.0, "{label}: row pitch {p1} vs {p2} in {blk:?}");
+                assert!((20.0..=23.0).contains(&p1) && (20.0..=23.0).contains(&p2), "{label}: pitch {p1}/{p2}");
+            }
+        }
+        // source needles (concat-split): the leading captions ride the ONE
+        // caption-column helper; the raw search label twin is gone.
+        let prod = v178_prod();
+        let inner = v86_fn_region(prod, "fn auto_inner(");
+        assert!(inner.matches(concat!("kit::caption_", "col(")).count() >= 5, "five leading captions ride caption_col");
+        let srch = v86_fn_region(prod, "pub fn target_search_inline(");
+        assert!(srch.contains(concat!("kit::caption_", "col(ui, \"search\")")), "search caption rides the column");
+        assert!(!srch.contains(concat!("RichText::new(\"search\")", ".weak()")), "raw search twin retired");
+        assert_eq!(crate::kit::CAPTION_COL_W, 40.0);
     }
 
     /// v585 pair: the picker window's bind-cell VALUE readout (trim `+6.0`,
