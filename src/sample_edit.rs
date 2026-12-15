@@ -768,6 +768,37 @@ mod tests {
         }
     }
 
+    /// v720: the same clip must stretch the same way at ANY level. The v63
+    /// tie-break penalty was absolute while the continuity error scales with
+    /// gain^2, so quiet material lost the tie-break (longer output, different
+    /// frame alignment). Measured pre-fix: 220 Hz tone + noise, factor 0.86,
+    /// 48000 -> 41984 samples at unit gain, 42304 at gain <= 0.3.
+    #[test]
+    fn v720_wsola_length_and_alignment_independent_of_gain() {
+        let mut st = 777u32;
+        let base: Vec<f32> = (0..48_000)
+            .map(|i| {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = (st >> 8) as f32 / 8_388_608.0 - 1.0;
+                0.3 * n + 0.5 * (i as f32 * 2.0 * std::f32::consts::PI * 220.0 / 48_000.0).sin()
+            })
+            .collect();
+        let edit = |f: f32| SampleEdit { stretch: f, preserve_pitch: true, ..Default::default() };
+        for factor in [0.86f32, 0.6, 1.3] {
+            let r1 = render(&base, 48_000, &edit(factor));
+            let ratio = r1.len() as f64 / base.len() as f64;
+            assert!((ratio - factor as f64).abs() < 0.08, "unit-gain ratio {factor}: {ratio}");
+            let peak = r1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for g in [0.3f32, 0.03, 1e-3] {
+                let xs: Vec<f32> = base.iter().map(|v| v * g).collect();
+                let rg = render(&xs, 48_000, &edit(factor));
+                assert_eq!(rg.len(), r1.len(), "factor {factor} gain {g}: length differs with level");
+                let worst = rg.iter().zip(&r1).fold(0.0f32, |m, (a, b)| m.max((a - g * b).abs()));
+                assert!(worst < 1e-2 * g * peak.max(1e-3), "factor {factor} gain {g}: alignment differs, worst {worst}");
+            }
+        }
+    }
+
     #[test]
     fn v63_wsola_short_oneshot_hits_target() {
         // The v50 stall class: a 100 ms one-shot (4800 samples) cannot
