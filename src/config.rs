@@ -1721,6 +1721,33 @@ fn default_true() -> bool {
     true
 }
 
+/// Sibling tmp path for [`write_atomic`]: `<name>.tmp-<pid>` beside the target.
+fn write_atomic_tmp_path(target: &std::path::Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    target.with_file_name(name)
+}
+
+/// Atomic replace: write a tmp sibling, flush it to disk, then `rename` over
+/// the target (`std::fs::rename` replaces an existing target on both OSes).
+/// A reader — or a crash — sees either the old bytes or the new bytes, never
+/// a truncated file. Same idiom as `instances::write_entry`.
+pub fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = write_atomic_tmp_path(target);
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 impl Config {
     /// `paths::config_dir()/config.json` — `$XDG_CONFIG_HOME/slooper/`
     /// (or `~/.config/...`) on Linux, `%APPDATA%\slooper\` on Windows
@@ -1795,28 +1822,35 @@ impl Config {
 
     /// Load the config, falling back to defaults on any error.
     pub fn load() -> Self {
-        let raw = std::fs::read_to_string(Self::path());
-        let mut cfg: Self = match &raw {
-            Ok(s) => match serde_json::from_str(s) {
-                Ok(c) => c,
-                Err(e) => {
-                    // A torn/invalid file is not silently discarded: keep ONE
-                    // quarantined copy next to the config for recovery (a
-                    // second corruption replaces the first `.corrupt` — rename
-                    // overwrites, measured 2026-12-15 — and a failed rename is
-                    // ignored), then start fresh.
-                    let _ = std::fs::rename(Self::path(), Self::path().with_extension("corrupt"));
-                    eprintln!(
-                        "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
-                    );
-                    return Self::default();
-                }
-            },
-            Err(_) => return Self::default(),
+        let path = Self::path();
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
         };
-        if let Ok(s) = &raw {
-            cfg.migrate_legacy_rec_loop(s);
-        }
+        // Strip one UTF-8 BOM, then validate all remaining bytes. A decoding
+        // failure is corrupt content, not a failed filesystem read.
+        let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+        let decoded = std::str::from_utf8(json).map_err(|e| e.to_string()).and_then(|raw| {
+            serde_json::from_str::<Self>(raw)
+                .map(|cfg| (cfg, raw))
+                .map_err(|e| e.to_string())
+        });
+        let (mut cfg, raw) = match decoded {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                // Preserve the original bytes for recovery, using the existing
+                // single backup slot for both encoding and JSON errors.
+                match std::fs::rename(&path, path.with_extension("corrupt")) {
+                    Ok(()) => eprintln!(
+                        "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
+                    ),
+                    Err(err) => eprintln!(
+                        "[slooper] config invalid ({e}) — could not save config.corrupt ({err}), using defaults"
+                    ),
+                }
+                return Self::default();
+            }
+        };
+        cfg.migrate_legacy_rec_loop(raw);
         if !cfg.vol_scale_v2 {
             // Pre-0.3 config: volumes were MIDI-linear (127 = 0 dB).
             cfg.master_vol = vol_midi_from_legacy(cfg.master_vol);
@@ -1848,7 +1882,10 @@ impl Config {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&p, s).map_err(|e| e.to_string())
+        // Atomic replace: a kill / power loss / ENOSPC mid-write must leave
+        // the previous config intact, never a torn file (which the next boot
+        // would quarantine, resetting every setting to defaults).
+        write_atomic(&p, s.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Where `.slooper` files live: the configured folder, or the
@@ -1899,6 +1936,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write-side pin for the atomic config save. A killed / failed write
+    /// must never leave a torn file where the old config was.
+    #[test]
+    fn v950_config_write_atomic_replaces_and_survives_failed_rename() {
+        let dir = std::env::temp_dir().join(format!("sp-cfg-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.json");
+        std::fs::write(&target, b"OLD-GOOD-CONFIG").unwrap();
+
+        // Success path: new bytes fully replace the old ones, no tmp left behind.
+        write_atomic(&target, b"{\"new\":1}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"new\":1}");
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "tmp file must be renamed away, not left behind");
+
+        // Failure path: a tmp write that cannot be created (the target
+        // directory's tmp name is occupied by a DIRECTORY) must fail and
+        // leave the previous bytes intact — the old truncate-then-write
+        // would have destroyed them.
+        let tmp = write_atomic_tmp_path(&target);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(write_atomic(&target, b"{\"torn\":").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"new\":1}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn legacy_volume_faders_migrate_to_db_scale() {
@@ -2059,6 +2124,38 @@ mod tests {
             std::env::remove_var("SLOOPER_CONFIG_DIR");
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn v961_config_load_accepts_utf8_bom() {
+        let _sandbox = ConfigSandbox::new("v961-bom");
+        let path = Config::path();
+        let original = "\u{feff}{\"master_vol\":73,\"vol_scale_v2\":true,\"project_dir\":\"café\",\"rec_loop\":[false,true]}";
+        std::fs::write(&path, original).unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 73, "BOM must not reset settings");
+        assert_eq!(cfg.project_dir, "café");
+        assert!(cfg.rec_loop_all, "legacy migration must see BOM-free JSON");
+        assert!(!path.with_extension("corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn v961_config_load_preserves_invalid_utf8_before_next_save() {
+        let _sandbox = ConfigSandbox::new("v961-invalid-utf8");
+        let path = Config::path();
+        let backup = path.with_extension("corrupt");
+        let original = b"{\"master_vol\":73,\"project_dir\":\"caf\xe9\"}";
+        std::fs::write(&path, original).unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert_eq!(std::fs::read(&backup).expect("encoding failure must preserve the file"), original);
+        assert!(!path.exists(), "invalid file should have been moved aside");
+        cfg.save().unwrap();
+        assert!(path.is_file());
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
     }
 
     #[test]

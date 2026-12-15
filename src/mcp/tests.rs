@@ -1170,6 +1170,24 @@ fn v400_scripting_design_anchors_exist() {
     assert!(t.iter().any(|d| d.read) && t.iter().any(|d| !d.read && d.destructive));
 }
 
+#[test]
+fn v840_gen_token_is_os_csprng_hex_and_distinct() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..1000 {
+        let t = super::gen_token();
+        assert_eq!(t.len(), 32);
+        assert!(t.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "{t}");
+        assert!(seen.insert(t));
+    }
+    // Pure seam: exact byte->hex mapping.
+    assert_eq!(super::token_from([0, 1, 15, 16, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 171]),
+               "00010f10ff00000000000000000000ab");
+    // Second 8 bytes are NOT a function of the first 8 (old SplitMix chain was).
+    let t = super::gen_token();
+    let u = super::gen_token();
+    assert_ne!(t[16..], u[16..]);
+    }
+
 // ── v810 (card t_7f9a3e8e): comment-sweep measurements ──────────────────
 
 /// v810: `McpServer::stop_now` documents the accept-thread detach as
