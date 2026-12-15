@@ -1067,6 +1067,24 @@ fn v302_theme_tokens_table_in_schema_file() {
     }
 }
 
+#[test]
+fn v984_theme_tokens_resolve_without_mapping_metadata() {
+    let spec = schema::token("spacing.indent").expect("indent token is still registered");
+    let &schema::Token { key, kind } = spec;
+    assert_eq!(key, "spacing.indent");
+    assert_eq!(kind, schema::Kind::Num("px", 0.0, 24.0));
+
+    let good = ok(r#"{"slooper-theme":1,"spacing":{"indent":24},"visuals":{"striped":true}}"#);
+    assert!(good.warnings.is_empty(), "warnings: {:?}", warns(&good));
+    assert_eq!(good.tokens.get(key), Some(&TokenValue::Num(24.0)));
+    assert_eq!(good.tokens.get("visuals.striped"), Some(&TokenValue::Bool(true)));
+
+    let bad = ok(r#"{"slooper-theme":1,"spacing":{"indent":25}}"#);
+    assert!(!bad.tokens.contains_key(key), "out-of-range indent must inherit the base");
+    assert_eq!(bad.warnings.len(), 1, "warnings: {:?}", warns(&bad));
+    assert!(bad.warnings[0].msg.contains("spacing.indent 25 outside"));
+}
+
 /// v327 (card t_ef7c20a4): the `layout.scale_interactables` opt-in token —
 /// a bool lands in the resolved token map (the read side + the UI pins ride
 /// it); a NON-bool is the validate-fall-back contract: one warning diag
