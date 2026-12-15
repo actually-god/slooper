@@ -4353,33 +4353,33 @@ unsafe impl Send for ClipEntry {}
 fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: &[f32]) {
     if let Some(e) = e {
         let lat = e.latency_samples() as usize;
-        if lat == 0 {
-            let src = chunk.to_vec();
-            e.process_with_sc(&src, sc, chunk);
-        } else {
-            // v710 (card t_473f1089): plugin-delay compensation for the
-            // OFFLINE passes. A plugin reporting `lat` samples of latency
-            // emits input[k] at output[k + lat]: feed `lat` extra zeros
-            // after the span and DISCARD the first `lat` output samples,
-            // so the rendered span stays sample-aligned with the dry path
-            // (the live monitor/playback path only reports the figure).
-            // The side-chain feed is padded with silence over the flush.
-            let n = chunk.len();
-            let mut src = Vec::with_capacity(n + lat);
-            src.extend_from_slice(chunk);
-            src.resize(n + lat, 0.0);
-            let mut sc_p: Vec<f32> = Vec::new();
-            let scf: &[f32] = if sc.is_empty() {
-                sc
-            } else {
-                sc_p.extend_from_slice(sc);
-                sc_p.resize(n + lat, 0.0);
-                &sc_p
-            };
-            let mut out = vec![0.0f32; n + lat];
-            e.process_with_sc(&src, scf, &mut out);
-            chunk.copy_from_slice(&out[lat..lat + n]);
+        // v710: bounded slices — the entry's input ring holds 64 Ki samples
+        // and ONE longer call silently drops the OLDEST input (a 300k-sample
+        // render came back ~235k samples early: every export longer than
+        // ~1.4 s through a hosted plugin was misaligned). VST_BLOCK
+        // multiples keep the plugin's internal block grid unchanged.
+        const SLICE: usize = crate::vsthost::VST_BLOCK * 16;
+        // v710 (card t_473f1089): plugin-delay compensation for the OFFLINE
+        // passes. A plugin reporting `lat` samples of latency emits
+        // input[k] at output[k + lat]: feed `lat` extra zeros after the
+        // span and DISCARD the first `lat` output samples, so the rendered
+        // span stays sample-aligned with the dry path (the live
+        // monitor/playback path only reports the figure). lat == 0 is the
+        // historic pass bit-for-bit. The side-chain feed keeps the SAME
+        // absolute window as the input slice (short feed = silence tail).
+        let n = chunk.len();
+        let mut src = Vec::with_capacity(n + lat);
+        src.extend_from_slice(chunk);
+        src.resize(n + lat, 0.0);
+        let mut out = vec![0.0f32; n + lat];
+        let mut at = 0usize;
+        while at < src.len() {
+            let end = (at + SLICE).min(src.len());
+            let scs: &[f32] = if at < sc.len() { &sc[at..end.min(sc.len())] } else { &[] };
+            e.process_with_sc(&src[at..end], scs, &mut out[at..end]);
+            at = end;
         }
+        chunk.copy_from_slice(&out[lat..lat + n]);
     }
 }
 
@@ -19554,6 +19554,10 @@ mod v710_tests {
         let chunk = super::w4_tests::extract_fn(src, "fn vst_chunk(");
         assert!(chunk.contains(concat!("e.latency", "_samples()")), "vst_chunk reads the latency");
         assert!(chunk.contains(concat!("&out[lat", "..lat + n]")), "vst_chunk discards the pre-roll");
+        assert!(
+            chunk.contains(concat!("const SLICE: usize = ", "crate::vsthost::VST_BLOCK * 16")),
+            "vst_chunk feeds bounded slices"
+        );
         let midi = super::w4_tests::extract_fn(src, "fn render_midi_vst(");
         assert!(midi.contains(concat!("e.latency", "_samples()")), "VSTi bounce reads the latency");
     }
