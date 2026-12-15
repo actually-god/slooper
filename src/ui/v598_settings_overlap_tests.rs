@@ -1,16 +1,30 @@
-// v598 (card t_0fcaecd0, UI sweep settings-overlap): pairwise galley-overlap
-// sweep over the SETTINGS / MIDI BINDINGS / MIDI MONITOR surfaces at
-// default (1440x853) / 853 fold / 560x380 min, scrolled to each extreme,
-// plus narrow-window cases for the two floats. Reports every intersecting
-// galley pair and every galley clipped past the surface's right edge.
+// v598 (card t_0fcaecd0, UI sweep settings-overlap): pairwise overlap sweep
+// over the SETTINGS / MIDI BINDINGS / MIDI MONITOR surfaces at default
+// (1440x853) / 853 fold / 560x380 min, scrolled to each extreme, plus
+// narrow-window cases for the two floats.
+//
+// Measurement law (learned the hard way in this sweep): the overlap test
+// compares PAINTED GLYPH MESHES (galley.mesh_bounds translated to absolute
+// coords), NOT galley.rect. A Label inside a wrapping horizontal layout is
+// allocated from the ROW's left edge with a `leading_space` indentation
+// (egui 0.36 label.rs:201 `first_row_indentation = available_width -
+// available_size_before_wrap().x`) so its wrapped continuation rows start at
+// the left edge; galley.rect then spans the empty indentation and "overlaps"
+// earlier widgets in the row while NOTHING painted overlaps (the settings
+// theme row is exactly this — its response rect excludes the leading space).
+//
+// Surface ownership: a galley belongs to the surface iff its clip_rect lies
+// INSIDE the surface's outer rect. Background main-GUI galleys (top bar,
+// transport, meters) paint UNDER a floating window (correct z-order) but
+// their clip is the central panel, never inside the window rect.
 
-/// One painted frame -> every text galley (trimmed string, absolute rect).
-fn v598_texts(
+/// One painted frame -> (trimmed text, absolute painted-glyph mesh, clip).
+fn v598_meshes(
     app: &mut App,
     ctx: &egui::Context,
     screen: egui::Vec2,
     events: Vec<egui::Event>,
-) -> Vec<(String, egui::Rect)> {
+) -> Vec<(String, egui::Rect, egui::Rect)> {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
         time: Some(test_time()),
@@ -19,15 +33,20 @@ fn v598_texts(
     };
     ctx.global_style_mut(|s| s.animation_time = 0.0);
     let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-    let v: Vec<(String, egui::Rect)> = out
+    let v: Vec<(String, egui::Rect, egui::Rect)> = out
         .shapes
         .iter()
         .filter_map(|cs| match &cs.shape {
             egui::epaint::Shape::Text(t) => {
-                let g = t.galley.rect;
-                let r =
-                    egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
-                Some((t.galley.text().trim().to_string(), r))
+                let mb = t.galley.mesh_bounds;
+                if mb.is_negative() || (mb.max.x - mb.min.x) < 0.5 {
+                    return None; // invisible text (empty hint etc.)
+                }
+                let r = egui::Rect::from_min_max(
+                    t.pos + mb.min.to_vec2(),
+                    t.pos + mb.max.to_vec2(),
+                );
+                Some((t.galley.text().trim().to_string(), r, cs.clip_rect))
             }
             _ => None,
         })
@@ -42,10 +61,10 @@ fn v598_settle(
     app: &mut App,
     ctx: &egui::Context,
     sz: egui::Vec2,
-) -> Vec<(String, egui::Rect)> {
-    let mut t = v598_texts(app, ctx, sz, vec![]);
+) -> Vec<(String, egui::Rect, egui::Rect)> {
+    let mut t = v598_meshes(app, ctx, sz, vec![]);
     for _ in 0..3 {
-        t = v598_texts(app, ctx, sz, vec![]);
+        t = v598_meshes(app, ctx, sz, vec![]);
     }
     t
 }
@@ -56,37 +75,66 @@ fn v598_wheel(p: egui::Pos2, dy: f32) -> Vec<egui::Event> {
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Line,
             delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
             modifiers: egui::Modifiers::NONE,
         },
     ]
 }
 
-/// Report every intersecting galley pair + right-edge clips inside `region`.
-fn v598_report(tag: &str, region: egui::Rect, t: &[(String, egui::Rect)]) {
-    let inr: Vec<&(String, egui::Rect)> = t
+/// Report every intersecting painted-glyph pair + every glyph clipped outside
+/// its own clip_rect, over the galleys owned by `outer`.
+fn v598_report(tag: &str, outer: egui::Rect, t: &[(String, egui::Rect, egui::Rect)]) {
+    let owned: Vec<&(String, egui::Rect, egui::Rect)> = t
         .iter()
-        .filter(|(_, r)| region.intersects(*r))
+        .filter(|(_, _, clip)| outer.contains_rect(*clip))
         .collect();
     let mut pairs = 0;
-    for i in 0..inr.len() {
-        for j in (i + 1)..inr.len() {
-            let (sa, ra) = inr[i];
-            let (sb, rb) = inr[j];
-            if ra.shrink(1.5).intersects(rb.shrink(1.5)) {
+    for i in 0..owned.len() {
+        for j in (i + 1)..owned.len() {
+            let (sa, ra, _) = owned[i];
+            let (sb, rb, _) = owned[j];
+            if ra.shrink(0.5).intersects(rb.shrink(0.5)) {
                 pairs += 1;
                 eprintln!("v598 OVERLAP {tag}: {sa:?} {ra:?}  <>  {sb:?} {rb:?}");
             }
         }
     }
-    for (s, r) in &inr {
-        if r.max.x > region.max.x - 1.0 && r.min.x < region.max.x - 1.0 {
-            eprintln!("v598 CLIP-R {tag}: {s:?} right {:.1} > {:.1} rect {r:?}", r.max.x, region.max.x);
+    // Clipped content: painted glyphs outside their own clip. Group by clip so
+    // a ScrollArea clip (scrollable = fine) is told apart from the window body
+    // (content lost = bug).
+    let mut clipped: Vec<(String, egui::Rect)> = Vec::new();
+    for (s, r, clip) in &owned {
+        if !clip.contains_rect(*r) {
+            clipped.push((s.clone(), *clip));
         }
     }
-    eprintln!("v598 {tag}: {} galleys in region, {pairs} overlap pairs", inr.len());
+    if !clipped.is_empty() {
+        let mut by_clip: std::collections::BTreeMap<egui::Rect, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (s, c) in &clipped {
+            by_clip.entry(*c).or_default().push(s.clone());
+        }
+        for (c, ss) in &by_clip {
+            eprintln!(
+                "v598 CLIPPED {tag}: clip {c:?} holds {} glyph(s): {:?}",
+                ss.len(),
+                &ss[..ss.len().min(6)]
+            );
+        }
+    }
+    eprintln!(
+        "v598 {tag}: {} owned galleys, {pairs} overlap pairs, {} clipped",
+        owned.len(),
+        clipped.len()
+    );
 }
 
 fn v598_seed_binds(app: &mut App) {
+    // Isolate the surface: sibling windows default open and would paint under
+    // the float (cross-window show-through is a separate, shipped family).
+    app.show_rack = false;
+    app.show_midi = false;
+    app.show_mixer = false;
     let mk = |target: &str, ty: u8, d1: u8, kind: u8| crate::config::ValueBind {
         target: target.into(),
         track: 0,
@@ -104,6 +152,9 @@ fn v598_seed_binds(app: &mut App) {
 }
 
 fn v598_seed_monitor(app: &mut App) {
+    app.show_rack = false;
+    app.show_binds = false;
+    app.show_mixer = false;
     app.last_midi = Some(MidiLine {
         ts: "12:34:56".into(),
         type_name: "Note On".into(),
@@ -114,7 +165,11 @@ fn v598_seed_monitor(app: &mut App) {
     for i in 0..14 {
         app.midi_log.push_front(MidiLine {
             ts: format!("12:3{:02}", i % 60),
-            type_name: if i % 3 == 0 { "Control Change".into() } else { "Note On".into() },
+            type_name: if i % 3 == 0 {
+                "Control Change".into()
+            } else {
+                "Note On".into()
+            },
             describe: if i % 3 == 0 {
                 format!("CC {} val {} ch {}", i, 100 - i, i % 16)
             } else {
@@ -136,27 +191,22 @@ fn v598_diag_settings() {
         let mut app = headless_app("v598set");
         let ctx = egui::Context::default();
         app.show_settings = true;
+        app.show_rack = false;
+        app.show_binds = false;
+        app.show_midi = false;
+        app.show_mixer = false;
+        // The docked left panel: 410 px wide (default_size), from under the
+        // top bar to the screen bottom.
+        let outer = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(412.0, sz.y));
         let t = v598_settle(&mut app, &ctx, sz);
-        let title = t
-            .iter()
-            .find(|(s, _)| s == "SETTINGS")
-            .map(|(_, r)| *r)
-            .expect("SETTINGS title");
-        let region = egui::Rect::from_min_max(
-            egui::pos2(0.0, title.min.y - 6.0),
-            egui::pos2(412.0, sz.y),
-        );
-        v598_report(&format!("settings-{label}-top"), region, &t);
-        // scroll to the very bottom
+        v598_report(&format!("settings-{label}-top"), outer, &t);
         let mid = egui::pos2(200.0, sz.y * 0.5);
         for _ in 0..40 {
             let ev = v598_wheel(mid, -60.0);
-            let t2 = v598_texts(&mut app, &ctx, sz, ev);
-            // keep the last frame as the state
-            let _ = t2;
+            v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("settings-{label}-bottom"), region, &t);
+        v598_report(&format!("settings-{label}-bottom"), outer, &t);
     }
 }
 
@@ -177,15 +227,16 @@ fn v598_diag_binds() {
         float_out(&mut app, 1);
         app.side_wins.binds = rect;
         v598_seed_binds(&mut app);
-        let region = egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
+        let outer =
+            egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("binds-{label}-top"), region, &t);
+        v598_report(&format!("binds-{label}-top"), outer, &t);
         for _ in 0..30 {
-            let ev = v598_wheel(region.center(), -60.0);
-            v598_texts(&mut app, &ctx, sz, ev);
+            let ev = v598_wheel(outer.center(), -60.0);
+            v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("binds-{label}-bottom"), region, &t);
+        v598_report(&format!("binds-{label}-bottom"), outer, &t);
     }
 }
 
@@ -206,14 +257,15 @@ fn v598_diag_monitor() {
         float_out(&mut app, 2);
         app.side_wins.monitor = rect;
         v598_seed_monitor(&mut app);
-        let region = egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
+        let outer =
+            egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("monitor-{label}-top"), region, &t);
+        v598_report(&format!("monitor-{label}-top"), outer, &t);
         for _ in 0..30 {
-            let ev = v598_wheel(region.center(), -60.0);
-            v598_texts(&mut app, &ctx, sz, ev);
+            let ev = v598_wheel(outer.center(), -60.0);
+            v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("monitor-{label}-bottom"), region, &t);
+        v598_report(&format!("monitor-{label}-bottom"), outer, &t);
     }
 }
