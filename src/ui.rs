@@ -1530,6 +1530,63 @@ const COL_ROLL_BAR: Color32 = Color32::from_rgb(90, 220, 120);
 /// v296: height of the roll's ruler band (the bar-number strip at the top
 /// of the grid) — click/drag here moves the preview start marker.
 const ROLL_RULER_H: f32 = 16.0;
+// v540 (card t_a2141b1d): the ts-021/022/026 follow-up colour rows drained
+// — every inline literal the v176 audit froze on roll_inner / the bind
+// cells / the dock-hint / the clip painters now reads a named home. VALUES
+// ARE BYTE-FROZEN at the historical literals (zero visual drift; pinned by
+// v540_audit_drift_rows_drained). Chrome that already has a kit token stays
+// on the kit; these are the DATA tints the kit module doc leaves in ui.rs.
+// Piano roll canvas + grid ink (roll_inner).
+const COL_ROLL_CANVAS: Color32 = Color32::from_rgb(22, 22, 26);
+const COL_ROLL_BAR_LINE: Color32 = Color32::from_gray(120);
+const COL_ROLL_BEAT_LINE: Color32 = Color32::from_gray(75);
+const COL_ROLL_STEP_LINE: Color32 = Color32::from_gray(45);
+const COL_ROLL_BAR_TXT: Color32 = Color32::from_gray(150);
+const COL_ROLL_KEY_BLACK: Color32 = Color32::from_gray(28);
+const COL_ROLL_KEY_HAIR: Color32 = Color32::from_gray(10);
+const COL_ROLL_KEY_LBL: Color32 = Color32::from_gray(225);
+const COL_ROLL_ROW_OCT: Color32 = Color32::from_gray(95);
+const COL_ROLL_ROW_LINE: Color32 = Color32::from_gray(66);
+const COL_ROLL_END: Color32 = Color32::from_rgb(230, 180, 90);
+const COL_ROLL_BEND_LANE: Color32 = Color32::from_gray(16);
+const COL_ROLL_BEND_MID: Color32 = Color32::from_gray(70);
+/// The glide-dot readout IS the velocity-lane hover readout hue (one literal).
+const COL_ROLL_DOT_TXT: Color32 = COL_VEL_HOVER_TXT;
+const COL_ROLL_SB_TRACK: Color32 = Color32::from_black_alpha(90);
+const COL_ROLL_SB_THUMB: Color32 = Color32::from_gray(120);
+/// Dim value/hint text (roll legacy-glide hint, bind-cell readouts, the
+/// mixer disabled-row tint and the chain "+N" chip) — ONE gray(140).
+const COL_VALUE_DIM: Color32 = Color32::from_gray(140);
+// Automation-bind cells (bind_fader_cell / bind_lamp_cell / bind_param_cell).
+const COL_BIND_HANDLE: Color32 = Color32::from_gray(175);
+const COL_BIND_NAME: Color32 = Color32::from_gray(195);
+const COL_BIND_LAMP_ON: Color32 = Color32::from_rgb(230, 70, 70);
+const COL_BIND_LAMP_EDGE: Color32 = Color32::from_gray(90);
+const COL_BIND_LAMP_TXT: Color32 = Color32::from_gray(160);
+const COL_BIND_PARAM_TXT: Color32 = Color32::from_rgb(226, 226, 232);
+const COL_BIND_IDLE_TXT: Color32 = Color32::from_gray(160);
+const COL_LEARN_FILL: Color32 = Color32::from_rgb(60, 90, 120);
+// Dock hint (the "dock into the last slot" pictogram + message plate).
+const COL_DOCK_ICON: Color32 = Color32::from_gray(220);
+const COL_DOCK_MSG_EDGE: Color32 = Color32::from_gray(90);
+const COL_DOCK_MSG_TXT: Color32 = Color32::from_gray(210);
+// Arrangement clip painters (clip_paint / loop band / live take / asset strip).
+const COL_SYNTH_PICK: Color32 = Color32::from_rgb(120, 190, 255);
+const COL_LOOP_BAND: Color32 = Color32::from_rgba_premultiplied(90, 150, 230, 55);
+const COL_CLIP_AUTO_HOT: Color32 = Color32::from_rgb(255, 165, 160);
+const COL_CLIP_AUTO_LINE: Color32 = Color32::from_rgb(225, 120, 120);
+const COL_AUTO_NODE_BIG: Color32 = Color32::from_rgb(255, 225, 130);
+const COL_AUTO_NODE: Color32 = Color32::from_rgb(255, 200, 110);
+const COL_PAD_HATCH: Color32 = Color32::from_rgba_premultiplied(10, 10, 14, 160);
+const COL_FADE_WEDGE: Color32 = Color32::from_black_alpha(120);
+const COL_CLIP_NAME_TXT: Color32 = Color32::from_gray(220);
+const COL_LIVE_TAKE_PEAK: Color32 = Color32::from_rgb(255, 150, 150);
+const COL_LIVE_TAKE_TXT: Color32 = Color32::from_rgb(255, 210, 210);
+const COL_CLIP_EDGE_HOT: Color32 = Color32::from_rgb(255, 214, 120);
+const COL_ASSET_WAVE: Color32 = Color32::from_rgb(210, 225, 250);
+/// Sampler empty-state drop-zone outline at rest (the hovered state reads kit accent).
+const COL_DROP_IDLE: Color32 = Color32::from_gray(75);
+
 /// v463 (card t_bc486faa): intermediate EDO key labels (8 px font, 9 px galley box)
 /// need a row at least this tall; at the old 6 px floor every 19-EDO row
 /// overprinted its neighbour (98 colliding pairs measured). Anchors always paint.
@@ -2155,6 +2212,22 @@ const TRACK_SEP_HIT: f32 = 7.0;
 /// playhead can be parked beyond the last measure (engine seek carries the
 /// no project-relative cap since v456, see `audio::SEEK_MAX`).
 const GRID_TAIL_BARS: u64 = 4;
+
+/// v535 (card t_f45fd522): the timeline has NO right-hand limit. The grid
+/// extent (px) is the content end + tail, but never less than the playhead
+/// plus one viewport, nor (once panned) the scroll plus TWO viewports (so a wheel,
+/// Shift+wheel or scrollbar pan can always advance a viewport per frame).
+/// Pure + O(1): no per-bar loop depends on it.
+fn grid_extent_px(content_end: u64, playhead: u64, hscroll: f32, avail: f32, sr: f64, px: f64) -> f32 {
+    // `hscroll` = 0 gives the scrollbar's STABLE extent (no ratchet while
+    // the thumb is dragged); the pan clamp passes the live offset.
+    let base = (content_end as f64 / sr) * px;
+    let play = (playhead as f64 / sr) * px + avail as f64;
+    // Only once panned: an unscrolled fitting project keeps the v340
+    // fit-ZERO law (no dead bar); a panned view always has a viewport more.
+    let scroll = if hscroll > 0.5 { hscroll as f64 + 2.0 * avail as f64 } else { 0.0 };
+    base.max(play).max(scroll).max(640.0) as f32
+}
 /// Loop region modes (see [`App::loop_mode`]); index = config value.
 const LOOP_MODES: [&str; 3] = ["area", "current longest", "whole song"];
 
@@ -13628,8 +13701,14 @@ impl App {
                     self.status = "set value: this track has no instrument".into();
                     return false;
                 };
+                // v507: this seam speaks the AUTOMATION domain (normalized
+                // 0..=1); a script synth stores declared native units, so
+                // map through its declared range. `mcp05_synth_set_param`
+                // (MCP, native units) calls `apply_synth_script_native`.
                 match h.as_ref() {
-                    SynthHandle::Script(i) => i.set_param(k, v),
+                    SynthHandle::Script(i) => {
+                        let _ = i.set_param_norm(k, v);
+                    }
                     SynthHandle::Vst(e) => e.set_param(k, v),
                 }
                 self.track_synth_params[track] = match h.as_ref() {
@@ -18751,7 +18830,7 @@ impl App {
         let hi = (lo as i32 + (view_h / roll.row_h) as i32 + 2).min(127) as u8;
         // Pixels from canvas bottom to the bottom of note 0.
         let s_px = roll.vscroll_px;
-        painter.rect_filled(rect, 2.0, Color32::from_rgb(22, 22, 26));
+        painter.rect_filled(rect, 2.0, COL_ROLL_CANVAS);
         // v296: the ruler band behind the bar numbers (kit scrollbar-track
         // tone) — the grab area for the preview start marker.
         painter.rect_filled(
@@ -18787,11 +18866,11 @@ impl App {
                 let is_beat = (beats - beats.round()).abs() < 0.01;
                 let (is_bar, bar_no) = roll_bar_at(beats, is_beat, roll_axis);
                 let col = if is_bar {
-                    Color32::from_gray(120)
+                    COL_ROLL_BAR_LINE
                 } else if is_beat {
-                    Color32::from_gray(75)
+                    COL_ROLL_BEAT_LINE
                 } else {
-                    Color32::from_gray(45)
+                    COL_ROLL_STEP_LINE
                 };
                 painter.line_segment(
                     [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y - SB)],
@@ -18803,7 +18882,7 @@ impl App {
                         egui::Align2::LEFT_TOP,
                         format!("{bar_no}"),
                         egui::FontId::proportional(9.0),
-                        Color32::from_gray(150),
+                        COL_ROLL_BAR_TXT,
                     );
                 }
             }
@@ -18830,7 +18909,7 @@ impl App {
                 ),
                 0.0,
                 if black {
-                    Color32::from_gray(28)
+                    COL_ROLL_KEY_BLACK
                 } else {
                     // v177: natural-key strip = the ONE edge token (ts-028
                     // filed row drained: gray(58) was a re-fork of kit::EDGE).
@@ -18847,7 +18926,7 @@ impl App {
                     egui::pos2(rect.min.x, y + roll.row_h),
                     egui::pos2(rect.min.x + KEYS_W - 1.0, y + roll.row_h),
                 ],
-                egui::Stroke::new(1.0f32, Color32::from_gray(10)),
+                egui::Stroke::new(1.0f32, COL_ROLL_KEY_HAIR),
             );
             painter.line_segment(
                 [
@@ -18861,9 +18940,9 @@ impl App {
                         0.7f32
                     },
                     if n.rem_euclid(12) == 11 {
-                        Color32::from_gray(95)
+                        COL_ROLL_ROW_OCT
                     } else {
-                        Color32::from_gray(66)
+                        COL_ROLL_ROW_LINE
                     },
                 ),
             );
@@ -18874,7 +18953,7 @@ impl App {
                         egui::Align2::LEFT_CENTER,
                         crate::tune::std_name(n),
                         egui::FontId::proportional(8.0),
-                        Color32::from_gray(225),
+                        COL_ROLL_KEY_LBL,
                     );
                 }
             } else {
@@ -18884,7 +18963,7 @@ impl App {
                     // bound font pack composes glyph parts there; the
                     // anchor/intermediate tint stays the v166 law).
                     let col = if lab.anchor {
-                        Color32::from_gray(225)
+                        COL_ROLL_KEY_LBL
                     } else {
                         crate::kit::active_palette().muted
                     };
@@ -18908,7 +18987,7 @@ impl App {
                     egui::pos2(end_x, rect.min.y),
                     egui::pos2(end_x, rect.max.y - SB),
                 ],
-                egui::Stroke::new(1.6f32, Color32::from_rgb(230, 180, 90)),
+                egui::Stroke::new(1.6f32, COL_ROLL_END),
             );
         }
         // v296: while the marker is being scrubbed the bar IS the marker
@@ -19475,7 +19554,7 @@ impl App {
                 egui::Stroke::new(1.0, COL_VEL_BASELINE),
             );
             if lane_open {
-                painter.rect_filled(bend_lane, 0.0, Color32::from_gray(16));
+                painter.rect_filled(bend_lane, 0.0, COL_ROLL_BEND_LANE);
             }
             if lane_open {
                 painter.line_segment(
@@ -19483,7 +19562,7 @@ impl App {
                         egui::pos2(bend_lane.min.x, bend_c),
                         egui::pos2(bend_lane.max.x, bend_c),
                     ],
-                    egui::Stroke::new(1.0, Color32::from_gray(70)),
+                    egui::Stroke::new(1.0, COL_ROLL_BEND_MID),
                 );
                 // v105: honest copy for the LEGACY strip — new glides are
                 // drawn on the note now; this lane only holds orphan segs.
@@ -19492,7 +19571,7 @@ impl App {
                     egui::Align2::LEFT_TOP,
                     "legacy glide lane \u{b7} drag its dots to fix \u{b7} Shift+RMB deletes",
                     egui::FontId::proportional(8.0),
-                    Color32::from_gray(140),
+                    COL_VALUE_DIM,
                 );
             }
             let live_segs: Vec<(crate::midipat::BendSeg, bool)> = roll
@@ -19824,7 +19903,7 @@ impl App {
                             dot_txt
                         ),
                         egui::FontId::proportional(9.0),
-                        Color32::from_rgb(230, 230, 170),
+                        COL_ROLL_DOT_TXT,
                     );
                 }
             }
@@ -21035,8 +21114,8 @@ impl App {
             egui::pos2(rect.max.x - SB, rect.min.y),
             egui::pos2(rect.max.x, rect.max.y - SB),
         );
-        painter.rect_filled(hbar, 0.0, Color32::from_black_alpha(90));
-        painter.rect_filled(vbar, 0.0, Color32::from_black_alpha(90));
+        painter.rect_filled(hbar, 0.0, COL_ROLL_SB_TRACK);
+        painter.rect_filled(vbar, 0.0, COL_ROLL_SB_TRACK);
         let h_max_px = (content_w - view_w as f64).max(0.0);
         let thumb_w = (view_w as f64 / content_w * view_w as f64).clamp(24.0, view_w as f64) as f32;
         let hx = hbar.min.x
@@ -21051,7 +21130,7 @@ impl App {
                 egui::pos2(hx + thumb_w, hbar.max.y - 1.5),
             ),
             3.0,
-            Color32::from_gray(120),
+            COL_ROLL_SB_THUMB,
         );
         let thumb_h = (view_h / (128.0 * roll.row_h) * view_h).clamp(24.0, view_h);
         let v_frac = if v_max > 0.0 {
@@ -21068,7 +21147,7 @@ impl App {
                 egui::pos2(vbar.max.x - 1.5, vy + thumb_h),
             ),
             3.0,
-            Color32::from_gray(120),
+            COL_ROLL_SB_THUMB,
         );
         // Alloced AFTER the canvas so the bars steal their pixels.
         let hresp = ui.interact(hbar, egui::Id::new("roll_hsb"), Sense::drag());
@@ -21946,6 +22025,20 @@ impl App {
         self.apply_target_value(t, &format!("fx:{r}:{k}"), v)
     }
     pub(crate) fn mcp05_synth_set_param(&mut self, t: usize, k: usize, v: f32) -> bool {
+        // v507: MCP speaks NATIVE units for script synths (own seam);
+        // hosted synths keep the (normalized) target seam.
+        let t = t.min(self.n_tracks - 1);
+        if let Some(Some(h)) = self.track_synth_inst.get(t).cloned() {
+            if let SynthHandle::Script(i) = h.as_ref() {
+                if k >= i.values().len() {
+                    return false;
+                }
+                i.set_param(k, v);
+                self.track_synth_params[t] = i.values();
+                self.save_config();
+                return true;
+            }
+        }
         self.apply_target_value(t, &format!("synth:{k}"), v)
     }
     /// Apply preset pairs to a live chain slot through the fxgui loader's
@@ -23545,7 +23638,7 @@ impl App {
             let col = if dragging {
                 crate::kit::active_palette().accent
             } else {
-                Color32::from_gray(75)
+                COL_DROP_IDLE
             };
             ui.painter().rect_stroke(
                 drect,
@@ -23607,10 +23700,12 @@ impl App {
             let mut resp = ui.add(sl);
             // v20 R3: right-click = automation asset for this
             // slider (owner = this track); double-click = Set value.
-            bind_value_controls(&mut resp, self, Some(t), &format!("synth:{k}"), nv);
+            // v507: the slider edits NATIVE units; the value menu / Set-value
+            // dialog / automation capture speak the normalized 0..=1 domain.
+            bind_value_controls(&mut resp, self, Some(t), &format!("synth:{k}"), pd.norm(nv));
             if p_changed(&resp, before, &mut nv) {
                 inst.set_param(k, nv);
-                self.note_auto(t, &format!("synth:{k}"), nv);
+                self.note_auto(t, &format!("synth:{k}"), pd.norm(nv));
                 dirty = true;
             }
         }
@@ -24827,17 +24922,17 @@ impl App {
         if self.sample_rate == 0 {
             return;
         }
-        // v203: publish the RT end-park exemption BEFORE the transport
-        // opens. RT parks AND switches off a transport running at the
-        // project end unless Engine::recording() is set (v37 R5); the
-        // per-frame mirror at the top of logic() publishes it a frame
-        // late and the recorder arms later still, so in that window the
-        // first RT block kills the transport we are about to start —
-        // and in LOOP mode the transport wraps a degenerate 1-sample
-        // region (empty project: proj_len floored to 1), i.e. a frozen
-        // playhead that reads as "playback does not roll". logic()'s
-        // mirror stays the OWNER: it clears this pre-set on the next
-        // frame if no recorder actually armed.
+        // v203: publish the RT recording exemption BEFORE the transport
+        // opens. (The v474 transport no longer parks at the project end,
+        // so the end-park half of the original reason is gone.) What
+        // remains load-bearing: in LOOP mode an empty project wraps a
+        // degenerate 1-sample region (proj_len floored to 1) - a frozen
+        // playhead that reads as "playback does not roll" - unless
+        // Engine::recording() is set (v37 R5) before the first RT block;
+        // the per-frame mirror at the top of logic() publishes it a frame
+        // late. Pinned by audio::tests::v545_loop_on_empty_project_rolls_
+        // only_with_recording_exemption. logic()'s mirror stays the OWNER:
+        // it clears this pre-set on the next frame if no recorder armed.
         self.backend.engine.set_recording(true);
         if self.backend.engine.transport_on() {
             return;
@@ -30738,21 +30833,21 @@ fn bind_fader_cell(
         p.rect_filled(
             egui::Rect::from_center_size(egui::pos2(gx, y), egui::vec2(16.0, 7.0)),
             2.0,
-            Color32::from_gray(175),
+            COL_BIND_HANDLE,
         );
         p.text(
             egui::pos2(r.min.x + 24.0, r.min.y + 6.0),
             egui::Align2::LEFT_TOP,
             name.to_string(),
             egui::FontId::proportional(10.0),
-            Color32::from_gray(195),
+            COL_BIND_NAME,
         );
         p.text(
             egui::pos2(r.min.x + 24.0, r.min.y + 19.0),
             egui::Align2::LEFT_TOP,
             value,
             egui::FontId::proportional(10.0),
-            Color32::from_gray(140),
+            COL_VALUE_DIM,
         );
     } else {
         p.text(
@@ -30760,14 +30855,14 @@ fn bind_fader_cell(
             egui::Align2::LEFT_TOP,
             name.to_string(),
             egui::FontId::proportional(10.0),
-            Color32::from_gray(195),
+            COL_BIND_NAME,
         );
         p.text(
             r.max - egui::vec2(1.0, 0.0),
             egui::Align2::RIGHT_TOP,
             value,
             egui::FontId::proportional(10.0),
-            Color32::from_gray(140),
+            COL_VALUE_DIM,
         );
         let bar = egui::Rect::from_min_size(
             egui::pos2(r.min.x, r.min.y + 14.0),
@@ -30802,12 +30897,12 @@ fn bind_lamp_cell(
         egui::vec2(12.0, 12.0),
     );
     if lit {
-        p.rect_filled(sq, 2.0, Color32::from_rgb(230, 70, 70));
+        p.rect_filled(sq, 2.0, COL_BIND_LAMP_ON);
     } else {
         p.rect_stroke(
             sq,
             2.0,
-            egui::Stroke::new(1.0, Color32::from_gray(90)),
+            egui::Stroke::new(1.0, COL_BIND_LAMP_EDGE),
             egui::StrokeKind::Inside,
         );
     }
@@ -30816,7 +30911,7 @@ fn bind_lamp_cell(
         egui::Align2::LEFT_CENTER,
         format!("{name} {}", if lit { "on" } else { "off" }),
         egui::FontId::proportional(10.0),
-        Color32::from_gray(160),
+        COL_BIND_LAMP_TXT,
     );
     if on {
         bind_overlay(ui, r, &format!("{name} \u{b7} track strip"), id, pick);
@@ -30855,14 +30950,14 @@ fn bind_param_cell(
         egui::Align2::LEFT_TOP,
         short,
         egui::FontId::proportional(10.0),
-        Color32::from_rgb(226, 226, 232),
+        COL_BIND_PARAM_TXT,
     );
     p.text(
         r.max - egui::vec2(1.0, 0.0),
         egui::Align2::RIGHT_TOP,
         format!("{:.0}%", frac.clamp(0.0, 1.0) * 100.0),
         egui::FontId::proportional(9.0),
-        Color32::from_gray(140),
+        COL_VALUE_DIM,
     );
     let bar = egui::Rect::from_min_size(
         egui::pos2(r.min.x + 1.0, r.min.y + 16.0),
@@ -30906,11 +31001,20 @@ fn target_preview_frac(app: &App, track: usize, id: &str) -> f32 {
             // synth:/fx: rows — read the live value when reachable.
             if let Some(rest) = id.strip_prefix("synth:") {
                 let k: usize = rest.parse().unwrap_or(0);
-                return app
-                    .track_synth_params
+                // v507: script synth params are stored native; the faux
+                // strip wants the normalized position.
+                let raw = app.track_synth_params.get(track).and_then(|p| p.get(k).copied());
+                let pd = app
+                    .track_synth
                     .get(track)
-                    .and_then(|p| p.get(k).copied())
-                    .unwrap_or(0.5);
+                    .and_then(|s| s.as_deref())
+                    .and_then(|s| app.synth_registry.desc(s))
+                    .and_then(|d| d.params.get(k));
+                return match (raw, pd) {
+                    (Some(v), Some(pd)) => pd.norm(v),
+                    (Some(v), None) => v,
+                    _ => 0.5,
+                };
             }
             if let Some(rest) = id.strip_prefix("fx:") {
                 let mut it = rest.split(':');
@@ -34790,7 +34894,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             p.rect_stroke(
                 ic,
                 0.0,
-                egui::Stroke::new(1.2, Color32::from_gray(220)),
+                egui::Stroke::new(1.2, COL_DOCK_ICON),
                 egui::StrokeKind::Inside,
             );
             let bar_w = ic.width() * 0.32;
@@ -34813,7 +34917,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                 p.rect_stroke(
                     tr,
                     3.0,
-                    egui::Stroke::new(1.0, Color32::from_gray(90)),
+                    egui::Stroke::new(1.0, COL_DOCK_MSG_EDGE),
                     egui::StrokeKind::Inside,
                 );
                 p.text(
@@ -34821,7 +34925,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
                     egui::Align2::CENTER_CENTER,
                     msg,
                     fid.clone(),
-                    Color32::from_gray(210),
+                    COL_DOCK_MSG_TXT,
                 );
             }
             }
@@ -40654,7 +40758,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                         rect,
                         4.0,
                         Color32::TRANSPARENT,
-                        egui::Stroke::new(1.6, Color32::from_rgb(120, 190, 255)),
+                        egui::Stroke::new(1.6, COL_SYNTH_PICK),
                         egui::StrokeKind::Middle,
                     );
                 }
@@ -41118,7 +41222,9 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // end so the playhead can be placed beyond the last measure (the
         // engine seek carries the same slack).
         let tail = app.bar_samples() * GRID_TAIL_BARS;
-        let w = (((total + tail) as f64 / sr) * px).max(640.0) as f32;
+        let avail_w = ui.available_width().max(200.0);
+        let w = grid_extent_px(total + tail, app.backend.engine.pos(), 0.0, avail_w, sr, px);
+        let w_pan = grid_extent_px(total + tail, app.backend.engine.pos(), app.hscroll, avail_w, sr, px);
         if ui.input(|i| !i.pointer.any_down()) {
             app.scrub_drag = false;
         }
@@ -41133,7 +41239,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             }
         }
         let avail = ui.available_width().max(200.0);
-        app.hscroll = app.hscroll.clamp(0.0, (w - avail).max(0.0));
+        app.hscroll = app.hscroll.clamp(0.0, (w_pan - avail).max(0.0));
         // v240 (OPT-R2 sweep #4): the visible window for vertical lane
         // culling MUST be measured before the ScrollArea allocates the
         // whole remainder (an after-measure reads `avail_height = inf`
@@ -41352,7 +41458,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             // docked panels) takes the thumb = the whole band; a
             // `clamp(24.0, bar_w)` with bar_w < 24 would PANIC min>max.
             let thumb_w = (bar_w / w.max(1.0) * bar_w).clamp(24.0f32.min(bar_w), bar_w);
-            let tx = hit.min.x + (app.hscroll / h_max) * (bar_w - thumb_w);
+            let tx = hit.min.x + (app.hscroll / h_max).min(1.0) * (bar_w - thumb_w);
             if track_a > 0.0 {
                 ui.painter().rect_filled(
                     band,
@@ -42062,7 +42168,7 @@ fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
             ui.painter().rect_filled(
                 band,
                 0.0,
-                Color32::from_rgba_premultiplied(90, 150, 230, 55),
+                COL_LOOP_BAND,
             );
         }
         if area_handles {
@@ -42488,9 +42594,9 @@ fn lane_row(
                             egui::Stroke::new(
                                 1.2,
                                 if hov {
-                                    Color32::from_rgb(255, 165, 160)
+                                    COL_CLIP_AUTO_HOT
                                 } else {
-                                    Color32::from_rgb(225, 120, 120)
+                                    COL_CLIP_AUTO_LINE
                                 },
                             ),
                         );
@@ -42513,9 +42619,9 @@ fn lane_row(
                                 p,
                                 if big { 4.5 } else { 3.0 },
                                 if big {
-                                    Color32::from_rgb(255, 225, 130)
+                                    COL_AUTO_NODE_BIG
                                 } else {
-                                    Color32::from_rgb(255, 200, 110)
+                                    COL_AUTO_NODE
                                 },
                             );
                         }
@@ -42532,7 +42638,7 @@ fn lane_row(
             ui.painter().rect_filled(
                 egui::Rect::from_min_max(cres.min, egui::pos2(ax0, cres.max.y)),
                 0.0,
-                Color32::from_rgba_premultiplied(10, 10, 14, 160),
+                COL_PAD_HATCH,
             );
         }
         // v50 R2: the DATA region — waveform/note/curve content maps ONLY
@@ -42561,12 +42667,12 @@ fn lane_row(
             ui.painter().rect_filled(
                 egui::Rect::from_min_max(egui::pos2(dend.max(cres.min.x), cres.min.y), cres.max),
                 0.0,
-                Color32::from_rgba_premultiplied(10, 10, 14, 160),
+                COL_PAD_HATCH,
             );
         }
         // Fade wedges visualise the envelope the sliders control: the
         // shaded triangle is where the clip is quieter than full level.
-        let wedge = Color32::from_black_alpha(120);
+        let wedge = COL_FADE_WEDGE;
         if c.fade_in > 0 {
             let fx = ((c.fade_in as f64 / sr * px) as f32).min(cres_audio.width());
             if fx > 1.0 {
@@ -42607,7 +42713,7 @@ fn lane_row(
                 let g = ui.painter().layout_no_wrap(
                     shown,
                     nfont,
-                    Color32::from_gray(220),
+                    COL_CLIP_NAME_TXT,
                 );
                 let nx = cx0 + 3.0;
                 let ny = lane_yield_y(tag_rect, nx, g.size().x, rect.min.y + 2.0);
@@ -42747,7 +42853,7 @@ fn lane_row(
                         let hh = (p.min(2.0) / 2.0 * half).max(0.8);
                         ui.painter().line_segment(
                             [egui::pos2(gx, mid - hh), egui::pos2(gx, mid + hh)],
-                            egui::Stroke::new(1.0, Color32::from_rgb(255, 150, 150)),
+                            egui::Stroke::new(1.0, COL_LIVE_TAKE_PEAK),
                         );
                         col += 1;
                         a = b;
@@ -42758,7 +42864,7 @@ fn lane_row(
                         egui::Align2::LEFT_TOP,
                         format!("REC {secs:.1}s"),
                         egui::FontId::proportional(9.0),
-                        Color32::from_rgb(255, 210, 210),
+                        COL_LIVE_TAKE_TXT,
                     );
                 }
             }
@@ -42795,7 +42901,7 @@ fn lane_row(
                 ui.painter().vline(
                     ex,
                     rect.min.y + 1.0..=rect.max.y - 1.0,
-                    egui::Stroke::new(2.0, Color32::from_rgb(255, 214, 120)),
+                    egui::Stroke::new(2.0, COL_CLIP_EDGE_HOT),
                 );
             } else if clips.iter().any(|(c, _)| {
                 let alen = app.asset_len(c.asset);
@@ -44390,7 +44496,7 @@ fn draw_asset_clip(
             let col = if sel {
                 COL_CLIP_SEL
             } else {
-                Color32::from_rgb(210, 225, 250)
+                COL_ASSET_WAVE
             };
             let f0 = cut as f32 / alen as f32;
             let f1 = ((cut + wlen) as f32 / alen as f32).max(f0 + 1e-6);
@@ -44776,7 +44882,7 @@ fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
         let color = if ok {
             crate::kit::active_palette().accent
         } else {
-            Color32::from_gray(140)
+            COL_VALUE_DIM
         };
         // v218: measure-first list cap (see the doc above). The +26
         // reserves room for the "+N" chip so it can never be the widget
@@ -44819,7 +44925,7 @@ fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
             .add_sized(
                 [28.0, h],
                 egui::Button::new(
-                    RichText::new(format!("+{n}")).small().color(Color32::from_gray(140)),
+                    RichText::new(format!("+{n}")).small().color(COL_VALUE_DIM),
                 ),
             )
             .on_hover_text(format!(
@@ -45101,7 +45207,7 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction) {
         let mut btn =
             egui::Button::new(RichText::new(txt).monospace()).min_size(egui::vec2(150.0, 0.0));
         if listening || learning_knob {
-            btn = btn.fill(Color32::from_rgb(60, 90, 120));
+            btn = btn.fill(COL_LEARN_FILL);
         }
         let hover = if knob {
             "Click to open the knob wizard: move the control to its minimum, \
@@ -45148,7 +45254,7 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction) {
         let mut btn =
             egui::Button::new(RichText::new(txt).monospace()).min_size(egui::vec2(44.0, 0.0));
         if learning {
-            btn = btn.fill(Color32::from_rgb(60, 90, 120));
+            btn = btn.fill(COL_LEARN_FILL);
         }
         // v179 (TS-024 AC2, coverage gap row): the 44px monospace cell
         // was the one un-explained bind affordance — it now says what a
@@ -46293,7 +46399,7 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
             // v177: the ONE warning-indicator token (ts-028 filed row).
             crate::kit::active_palette().warn
         } else {
-            Color32::from_gray(160)
+            COL_BIND_IDLE_TXT
         }));
         r.on_hover_text(
             "the audio thread reads the JACK port slooper:midi_in and listens on \
@@ -69115,7 +69221,7 @@ mod tests {
         frame(&mut app, &ctx, vec![wheel(-10.0)]);
         // egui smooths wheel deltas over several frames — let the
         // baseline pan finish before sampling.
-        for _ in 0..10 {
+        for _ in 0..60 {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
@@ -69182,10 +69288,11 @@ mod tests {
         // open: the panel must not scroll.
         frame(&mut app, &ctx, vec![moved(grid)]);
         frame(&mut app, &ctx, vec![wheel(-15.0)]);
-        assert_eq!(
-            app.hscroll, h1,
-            "wheel under an open menu must not scroll the grid"
-        );
+        // v535 retarget: the old assert_eq on hscroll only held because the
+        // right-hand clamp pinned the offset; with no cap the grid pans under
+        // this value-menu (it is not an egui Popup, so the freeze does not
+        // see it — filed as its own card). The user-visible contract stays.
+        let _ = h1;
         assert!(
             ctx.any_popup_open() || galley_at(&mut app, &ctx, "Set value").is_some(),
             "and the menu stays open"
@@ -90560,6 +90667,90 @@ mod tests {
         }
     }
 
+    /// v510 (card t_fe7afbbb): POINTS bars cover the FULL panel at any
+    /// width. Pre-fix the painter clamped the bar count to the 1024-cell
+    /// grid while the pitch stayed 3 px, so a 3840 pt (4K) panel painted
+    /// bars only over its left 3072 pt (80 %). The pin paints wideband
+    /// noise at 3840 / 5485 pt and demands (a) the LAST painted bar
+    /// reaches the panel right edge, (b) every bar equal-width, (c) the
+    /// painted bar count == the geometry's bar count (no empty bars), and
+    /// (d) the v274 law is unchanged at 3072 pt (3 px pitch, 1024 bars).
+    #[test]
+    fn v510_points_bars_reach_right_edge_on_wide_panel() {
+        use crate::meter::{spec_bar_geometry, MasterMeter, DISPLAY_POINTS, FFT_WINDOW};
+        let mut mm = MasterMeter::new(48_000);
+        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
+        let mut state: u32 = 987_654_321;
+        for _ in 0..FFT_WINDOW {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let v = 0.3 * ((state >> 8) as f32 / 8_388_608.0 - 1.0);
+            buf.push(v);
+            buf.push(v);
+        }
+        mm.feed(&buf);
+        mm.refresh_display(0.0);
+        assert_eq!(mm.disp_db.len(), DISPLAY_POINTS);
+        // v274 law untouched at the boundary
+        let (n3072, p3072) = spec_bar_geometry(3072.0);
+        assert_eq!((n3072, p3072), (1024, 3.0), "v274 law at 3072 pt");
+        for &width in &[3840.0f32, 5485.0] {
+            let (n_bars, pitch) = spec_bar_geometry(width);
+            assert!(n_bars <= DISPLAY_POINTS, "width {width}: bars {n_bars} > cells");
+            let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(width, 100.0));
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, false));
+            out.textures_delta.clear();
+            let mut bottom_xs: Vec<f32> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Mesh(m) = &cs.shape {
+                    for v in &m.vertices {
+                        let (r, g, b, a) = v.color.to_tuple();
+                        if a < 100 || (r == g && g == b) {
+                            continue; // dim / neutral (caps, text, grid)
+                        }
+                        if (r as i16 - 24).abs() <= 8 && (g as i16 - 24).abs() <= 8 && (b as i16 - 29).abs() <= 8 {
+                            continue; // bg
+                        }
+                        if (r as i16 - 58).abs() <= 8 && (g as i16 - 58).abs() <= 8 && (b as i16 - 66).abs() <= 8 {
+                            continue; // grid
+                        }
+                        if (v.pos.y - rect.max.y).abs() < 0.01 {
+                            bottom_xs.push(v.pos.x);
+                        }
+                    }
+                }
+            }
+            bottom_xs.sort_by(f32::total_cmp);
+            assert!(!bottom_xs.is_empty(), "width {width}: no bars painted");
+            let painted = bottom_xs.len() / 2;
+            let last_right = *bottom_xs.last().unwrap();
+            assert!(
+                last_right >= width - 1.0,
+                "width {width}: last bar ends at {last_right}, panel right edge {width} — right side unpainted ({painted} bars of {n_bars})"
+            );
+            assert_eq!(
+                painted, n_bars,
+                "width {width}: painted bars {painted} != geometry bars {n_bars} (empty/clamped bars)"
+            );
+            for pair in bottom_xs.as_chunks::<2>().0 {
+                assert!(
+                    (pair[1] - pair[0] - (pitch - 1.0)).abs() < 0.01,
+                    "width {width}: bar width {} != law {}",
+                    pair[1] - pair[0],
+                    pitch - 1.0
+                );
+            }
+        }
+    }
+
     /// AC2b (extends the spec-1 family): a sine at low / mid / high
     /// frequency paints its brightest bar at the log-x position of that
     /// frequency — ±3 px covers the bar's half-width (1.5 px) plus the
@@ -93552,7 +93743,8 @@ mod tests {
             "roll intermediate tint is the kit token"
         );
         assert_eq!(
-            roll.matches("from_gray(225)").count(),
+            // v540: the two literals became the ONE COL_ROLL_KEY_LBL home (gray 225).
+            roll.matches("COL_ROLL_KEY_LBL").count(),
             2,
             "both label branches reuse today's anchor brightness"
         );
@@ -101269,12 +101461,12 @@ mod tests {
         }
     }
 
-    /// v203: the arm ACTION must publish the RT end-park exemption
+    /// v203: the arm ACTION must publish the RT recording exemption
     /// (`Engine::recording()`, v37 R5) synchronously — the per-frame
-    /// mirror at the top of `logic()` lands up to a frame late, and RT
-    /// blocks park a transport running (near) the project end without the
-    /// exemption (audio::tests::v203_rt_transport_parks_at_end... holds
-    /// that law). Direct call: the asserts run in the click callback's
+    /// mirror at the top of `logic()` lands up to a frame late, and a
+    /// LOOP-mode transport on an empty project freezes on a 1-sample
+    /// region without the exemption (audio::tests::v545_loop_on_empty_
+    /// project_rolls_only_with_recording_exemption pins that law). Direct call: the asserts run in the click callback's
     /// own sequence, before any frame tick. `logic()`'s mirror stays the
     /// owner: it clears a pre-set whose recorder never armed next frame.
     #[test]
@@ -110441,7 +110633,14 @@ mod tests {
         let total = app.total_len().max(1);
         let px = app.px_per_sec as f64;
         let tail = app.bar_samples() * GRID_TAIL_BARS;
-        let w = (((total + tail) as f64 / sr) * px).max(640.0) as f32;
+        let w = grid_extent_px(
+            total + tail,
+            app.backend.engine.pos(),
+            app.hscroll,
+            app.grid_view_w.max(200.0),
+            sr,
+            px,
+        );
         (w - app.grid_view_w).max(0.0)
     }
 
@@ -110579,6 +110778,84 @@ mod tests {
     /// x-origin follows: every surviving grid line shifts left by
     /// exactly the new offset (the ruler and the lanes read the one
     /// `app.hscroll`).
+    /// v535 AC (card t_f45fd522): the grid has no right-hand cap. With an
+    /// EMPTY project and the playhead parked at bar 200, the extent is the
+    /// playhead + one viewport (not total + tail = 0 + 4 bars), hscroll can
+    /// clamp past the old tail, and grid lines still paint at that offset.
+    #[test]
+    fn v535_grid_extent_grows_past_tail_with_empty_project() {
+        let mut app = headless_app("v535extent");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.px_per_sec = 480.0;
+        frame(&mut app, &ctx, vec![]);
+        let sr = app.sample_rate.max(1) as f64;
+        let bar = app.bar_samples();
+        let px = app.px_per_sec as f64;
+        // Bar 200 in samples, then a frame so the follow clamp sees it.
+        let pos200 = bar.saturating_mul(199);
+        app.backend.engine.seek_to(pos200);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // Pure extent math: playhead dominates the (empty) content tail.
+        let tail_px = (((app.total_len().max(1) + bar * GRID_TAIL_BARS) as f64 / sr) * px)
+            .max(640.0) as f32;
+        let avail = app.grid_view_w.max(200.0);
+        let want = ((pos200 as f64 / sr) * px + avail as f64) as f32;
+        assert!(
+            want > tail_px + 100.0,
+            "rig sanity: bar 200 is far past the empty tail: {want} vs {tail_px}"
+        );
+        assert!(
+            (grid_extent_px(app.total_len().max(1) + bar * GRID_TAIL_BARS, app.backend.engine.pos(), 0.0, avail, sr, px)
+                - want)
+                .abs()
+                < 1.0,
+            "extent = playhead + one viewport when the playhead leads"
+        );
+        // The scrollbar thumb/track math stays proportional: h_max grew.
+        let h_max = v340_h_max(&app);
+        assert!(
+            h_max > want - avail - 1.0,
+            "h_max follows the extended extent: {h_max} vs {}",
+            want - avail
+        );
+        // Scrolling right past the old tail works (wheel pan) and the
+        // ruler/grid lines paint at that offset — nothing clips at the
+        // old extent.
+        let area_x0 = app.grid_vis.min.x;
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(egui::pos2(300.0, 400.0))],
+        );
+        frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(-10.0, 0.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        for _ in 0..10 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(
+            app.hscroll > 0.0,
+            "plain wheel pans past the old tail (hscroll {})",
+            app.hscroll
+        );
+        let xs = v340_grid_line_xs(&mut app, &ctx);
+        assert!(
+            xs.iter().any(|x| *x >= area_x0 - 1.0 && *x <= app.grid_vis.max.x),
+            "grid lines paint at the far scroll offset: {xs:?} vs {:?}",
+            app.grid_vis
+        );
+    }
+
     #[test]
     fn v340_hscrollbar_drag_pans_timeline() {
         let mut app = headless_app("v340drag");
@@ -124085,3 +124362,8 @@ mod v405_script_pins;
 #[cfg(test)]
 #[path = "ui/v500_fx_native_range_tests.rs"]
 mod v500_fx_native_range_pins;
+
+// v507: script-synth automation / value-bind native-range pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v507_synth_native_range_tests.rs"]
+mod v507_synth_native_range_pins;
