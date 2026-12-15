@@ -38,12 +38,17 @@
 //!   callback thread) is tolerated for [`MidiInQueue::STALL_SKIP`]
 //!   consecutive drain cycles and then skipped (tombstoned, counted as a
 //!   drop), so the bus can never wedge the audio thread.
-//! * Known theoretical race (accepted for MIDI): a producer stalled for a
-//!   skip, then revived, stamps an already-passed generation with its old
-//!   value; it could overwrite a FUTURE generation's bytes only if it
-//!   wakes within exactly one wrap of that generation's window. A
-//!   single stale event, no memory unsafety (slot access stays inside the
-//!   protocol), cost of a full epoch queue not justified.
+//! * OPEN DEFECT (measured 2026-12-15, card t_d3bc59ad; follow-up card filed
+//!   for the ring protocol): a producer stalled past a skip and then revived
+//!   still runs the tail of [`MidiInQueue::push`] — it overwrites the slot
+//!   cell and stores `stamp = i + 1` for its OLD generation. If the ring has
+//!   since wrapped onto that slot, the revived write clobbers the LIVE event
+//!   of generation `i + CAP` (the live event is lost, the stale one is
+//!   delivered `STALL_SKIP` cycles later, `drops()` counts both) and the cell
+//!   write races the consumer's `take()` — a data race on the slot, i.e. NOT
+//!   merely "one stale event". Probability is tiny (needs a callback thread
+//!   frozen for >= `STALL_SKIP` blocks AND `CAP` events later), which is why
+//!   it has not bitten; it is not impossible.
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -189,7 +194,8 @@ impl MidiInQueue {
     }
 
     /// Events claimed but not yet consumed (approximate; producers are
-    /// live). For UI/test introspection, never for logic.
+    /// live). Test introspection only — no production caller, never for
+    /// logic.
     pub fn pending(&self) -> usize {
         (self
             .write

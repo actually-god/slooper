@@ -24,6 +24,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Ctrl+Z / Ctrl+Y no longer die after a piano roll is collapsed or tabbed away.** A roll you had clicked in kept the keyboard even when it stopped being drawn, so undo, redo, Delete and Space did nothing until you clicked back into it. The roll now holds the keyboard only while it is on screen.
+- **Delete and Backspace now work on three more selections.** With the
+  pointer on the asset rack, the selected asset is removed from the project
+  (it asks first if clips use it; the file on disk is never touched); on a
+  sampler-map window the selected lane is dropped; on an FX-chain row that
+  row is removed. Neither key acts while a text field has focus.
+- **Alternative-tuning note names no longer flip at exact half-steps in 88-note-per-octave tuning.** With the root between A4 and C6 (MIDI 69-84), 16 keys were labelled as the upper note minus 50 cents instead of the lower note plus 50 cents. Every tuning, root and key now follows the same lower-note rule, checked against exact arithmetic.
+- **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you
   stop it, whether the project is empty or not. The timeline grid grows
