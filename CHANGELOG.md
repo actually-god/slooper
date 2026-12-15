@@ -21,6 +21,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Space, Home and End no longer act behind an open dialog, and Home / End work while the piano roll has focus.** The Save, Load, Load-options, Track templates, Export, Rename, New folder and Set value boxes and the drum "commit" notice now hold the keyboard like the confirm dialogs do, so a stray Space can't start playback behind them. Home and End used to do nothing while the piano roll was focused; they now move the playhead (Space stays the roll's preview key). A button reached with Tab no longer also starts playback when you press Space on it.
+
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you
   stop it, whether the project is empty or not. The timeline grid grows
