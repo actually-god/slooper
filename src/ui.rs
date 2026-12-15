@@ -651,17 +651,12 @@ impl AutoEdit {
     /// the custom pick when set, else the SUBDIVISIONS row's `4 * steps`
     /// (the `App::snap_denom` law).
     fn snap_denom(&self) -> u32 {
-        self.snap_custom.unwrap_or_else(|| {
-            quantize::denom_of_steps(SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].0)
-        })
+        grid_denom(self.snap_sub, self.snap_custom)
     }
 
     /// v394: display name of the window's snap grid (custom = `1/N`).
     fn snap_label(&self) -> String {
-        match self.snap_custom {
-            Some(n) => format!("1/{n}"),
-            None => SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].1.to_string(),
-        }
+        grid_label(self.snap_sub, self.snap_custom)
     }
 }
 
@@ -1151,6 +1146,26 @@ pub(crate) const SUBDIVISIONS: [(u32, &str); 6] = [
     (6, "triplet eighths"),
     (8, "thirty-second note"),
 ];
+
+/// v880: the ONE clamped row lookup for a `*_sub` selector index (a stale
+/// index can never panic; the load path already rejects bad steps).
+pub(crate) fn sub_row(sub: usize) -> (u32, &'static str) {
+    SUBDIVISIONS[sub.min(SUBDIVISIONS.len() - 1)]
+}
+
+/// v880: effective whole-note denominator (`1/N`) of a snap/quantize
+/// selector — the custom pick when set, else the row's `4 * steps`.
+pub(crate) fn grid_denom(sub: usize, custom: Option<u32>) -> u32 {
+    custom.unwrap_or_else(|| quantize::denom_of_steps(sub_row(sub).0))
+}
+
+/// v880: display name of a snap/quantize selector (custom = `1/N`).
+pub(crate) fn grid_label(sub: usize, custom: Option<u32>) -> String {
+    match custom {
+        Some(n) => format!("1/{n}"),
+        None => sub_row(sub).1.to_string(),
+    }
+}
 
 /// v108/MCP-02: steps-per-beat → SUBDIVISIONS index (inverse of the
 /// `SUBDIVISIONS[i].0` translation save_config does). domain_check has
@@ -8622,16 +8637,12 @@ impl App {
     /// v389: the snap grid as a whole-note denominator (`1/N`) — the user's
     /// custom fraction when set, else the SUBDIVISIONS row's `4 * steps`.
     fn snap_denom(&self) -> u32 {
-        self.snap_custom.unwrap_or_else(|| {
-            quantize::denom_of_steps(SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].0)
-        })
+        grid_denom(self.snap_sub, self.snap_custom)
     }
 
     /// v389: the quantize-button grid as a whole-note denominator.
     fn q_denom(&self) -> u32 {
-        self.q_custom.unwrap_or_else(|| {
-            quantize::denom_of_steps(SUBDIVISIONS[self.q_sub.min(SUBDIVISIONS.len() - 1)].0)
-        })
+        grid_denom(self.q_sub, self.q_custom)
     }
 
     /// v395: delete saved fraction `1/n` from the ONE shared list. Every
@@ -8657,7 +8668,7 @@ impl App {
             self.auto_snap_custom = None;
             back.push(format!(
                 "automation snap back to {}",
-                SUBDIVISIONS[self.auto_snap_sub.min(SUBDIVISIONS.len() - 1)].1
+                sub_row(self.auto_snap_sub).1
             ));
         }
         self.status = if back.is_empty() {
@@ -8670,18 +8681,12 @@ impl App {
 
     /// v393: display name of the active quantize grid (custom = `1/N`).
     fn q_label(&self) -> String {
-        match self.q_custom {
-            Some(n) => format!("1/{n}"),
-            None => SUBDIVISIONS[self.q_sub.min(SUBDIVISIONS.len() - 1)].1.to_string(),
-        }
+        grid_label(self.q_sub, self.q_custom)
     }
 
     /// v389: display name of the active snap grid (custom = `1/N`).
     fn snap_label(&self) -> String {
-        match self.snap_custom {
-            Some(n) => format!("1/{n}"),
-            None => SUBDIVISIONS[self.snap_sub.min(SUBDIVISIONS.len() - 1)].1.to_string(),
-        }
+        grid_label(self.snap_sub, self.snap_custom)
     }
 
     /// v34 R8: directory a named picker should open at (if remembered
@@ -10287,7 +10292,7 @@ impl App {
         self.backend.cmd(Cmd::SetMetro {
             on: self.metro_on,
             bpm,
-            sub: SUBDIVISIONS[self.metro_sub.min(SUBDIVISIONS.len() - 1)].0,
+            sub: sub_row(self.metro_sub).0,
             num: self.metro_num_parsed(),
         });
         self.publish_tempo();
@@ -10345,7 +10350,7 @@ impl App {
             self.metro_bpm_parsed(),
             self.metro_num_parsed(),
             den,
-            SUBDIVISIONS[self.metro_sub.min(SUBDIVISIONS.len() - 1)].0,
+            sub_row(self.metro_sub).0,
         );
         m
     }
@@ -10780,7 +10785,7 @@ impl App {
             trk_color: self.trk_color.to_vec(),
             trk_h: self.trk_height.clone(),
             metro_bpm: self.bpm(),
-            metro_sub: SUBDIVISIONS[self.metro_sub.min(SUBDIVISIONS.len() - 1)].0,
+            metro_sub: sub_row(self.metro_sub).0,
             metro_num: self.beats(),
             q_sub: SUBDIVISIONS[self.q_sub].0,
             snap_sub: SUBDIVISIONS[self.snap_sub].0,
@@ -42751,7 +42756,7 @@ fn grid_snap_tier_denom(app: &App) -> Option<u32> {
     match app.snap_custom {
         Some(n) => Some(n),
         None => {
-            let steps = SUBDIVISIONS[app.snap_sub].0;
+            let steps = sub_row(app.snap_sub).0;
             (steps > 1).then(|| quantize::denom_of_steps(steps))
         }
     }
@@ -127688,6 +127693,32 @@ mod v500_fx_native_range_pins;
 #[path = "ui/v507_synth_native_range_tests.rs"]
 mod v507_synth_native_range_pins;
 
+#[cfg(test)]
+mod v880_grid_resolver_tests {
+    use super::tests::headless_app;
+    use super::*;
+
+    /// v880: the three snap/quantize selectors resolve through ONE pair of
+    /// helpers — out-of-range index clamps (no panic), custom wins, and the
+    /// result equals the config law for every in-table row.
+    #[test]
+    fn v880_grid_resolver_single_home() {
+        let last = SUBDIVISIONS.len() - 1;
+        assert_eq!(grid_denom(999, None), quantize::denom_of_steps(SUBDIVISIONS[last].0));
+        assert_eq!(grid_label(999, None), SUBDIVISIONS[last].1);
+        assert_eq!(grid_denom(0, Some(7)), 7);
+        assert_eq!(grid_label(0, Some(7)), "1/7");
+        for (i, (steps, name)) in SUBDIVISIONS.iter().enumerate() {
+            assert_eq!(grid_denom(i, None), crate::config::resolve_snap_denom(*steps, None, &[]));
+            assert_eq!(grid_label(i, None), *name);
+        }
+        let mut app = headless_app("v880");
+        app.snap_sub = 999;
+        app.q_sub = 999;
+        assert_eq!(app.snap_denom(), grid_denom(last, None));
+        assert_eq!(app.q_label(), SUBDIVISIONS[last].1);
+    }
+}
 // v711: chain-window latency readout pins (private App fields + frame()).
 #[cfg(test)]
 #[path = "ui/v711_chain_latency_tests.rs"]
