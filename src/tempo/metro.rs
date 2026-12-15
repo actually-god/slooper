@@ -198,7 +198,7 @@ impl<'a> MetroGrid<'a> {
     }
 
     /// The first click whose first audible sample is at or after `p`
-    /// (design `next_click_at_or_after`). Across a section end that is the
+    /// (design name `next_click_at_or_after`). Across a section end that is the
     /// next section's downbeat. The count-in card reuses this to lay its
     /// lead-in grid.
     pub fn next_click(&self, p: f64) -> Click {
