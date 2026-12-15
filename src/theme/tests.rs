@@ -2902,3 +2902,59 @@ fn v801_theme_color_conversion_single_home() {
     let (r, g, b) = (10u8, 20u8, 30u8);
     assert_eq!(expr::to_color32([r, g, b, 255]), egui::Color32::from_rgb(r, g, b));
 }
+
+/// v960 (card t_c5949f96): a theme PNG (`image` primitive / `chrome.src`)
+/// must SURVIVE past the frame that uploaded it. `decode_asset` used to
+/// return only the bare `TextureId` and drop the owning `TextureHandle`, so
+/// egui freed the texture at the end of the very frame that created it (the
+/// image painted once, then "Failed to find texture"). The cache now keeps
+/// the handle; this pin loads a real PNG from a sandboxed theme folder, runs
+/// frames, and asserts the texture is still registered after the upload frame.
+#[test]
+fn v960_theme_png_texture_outlives_its_upload_frame() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v960png");
+    let theme = "v960img";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(tdir.join("dot.png"), &png).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    // Frame 1 uploads (the consumer calls load_asset mid-frame, exactly as
+    // Prim::Image / Chrome::Image do).
+    let mut tex = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        tex = overlay::load_asset(&ctx, "dot.png");
+    })
+    .textures_delta
+    .clear();
+    let id = tex.expect("a legal PNG decodes to a texture");
+    // Frame 2: still registered (before the fix `free(id)` ran at the end
+    // of frame 1, so the meta was gone here).
+    ctx.run_ui(Default::default(), |_ui| {}).textures_delta.clear();
+    assert!(
+        ctx.tex_manager().read().meta(id).is_some(),
+        "the theme texture must outlive its upload frame"
+    );
+    // The cache serves the SAME id on later frames (no re-upload churn).
+    ctx.run_ui(Default::default(), |_ui| {
+        assert_eq!(overlay::load_asset(&ctx, "dot.png"), Some(id));
+    })
+    .textures_delta
+    .clear();
+    assert!(ctx.tex_manager().read().meta(id).is_some());
+    crate::theme::set_active_theme(None);
+}
