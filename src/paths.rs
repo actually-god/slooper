@@ -712,6 +712,41 @@ mod tests {
         );
     }
 
+    /// v840 (code sweep, card t_7e332940): three tooling comments excused or
+    /// misdescribed live behavior — the VST3 fixtures called the Linux-only
+    /// ModuleEntry/ModuleExit exports "harmless" on Windows (the Windows
+    /// loader never looks them up), ci.yml still called the CLAP evidence step
+    /// continue-on-error after v870 made it blocking, and release.yml said the
+    /// gnullvm target "cannot embed" the icon while build.rs embeds it when a
+    /// windres sits beside the cross linker. Needles are concat!-split so this
+    /// file does not match its own assertions.
+    #[test]
+    fn v840_tooling_comments_state_current_contracts() {
+        for rel in [
+            "scripts/porting/v66_vst3_fixture.c",
+            "scripts/porting/v78_multi_fixture.c",
+            "scripts/porting/v270_slow_vst3_fixture.c",
+            "scripts/porting/v401_vst3_fixture.c",
+        ] {
+            let src = w11_repo_file(rel);
+            assert!(
+                !src.contains(concat!("the rest ", "harmless")),
+                "{rel}: the Windows loader invariant must be stated, not waved off"
+            );
+            assert!(src.contains("never looked up"), "{rel}: loader invariant missing");
+        }
+        let ci = w11_repo_file(".github/workflows/ci.yml");
+        assert!(
+            !ci.contains(concat!("(win job, continue-on-", "error)")),
+            "ci.yml must not call the blocking CLAP evidence step continue-on-error"
+        );
+        let rel = w11_repo_file(".github/workflows/release.yml");
+        assert!(
+            !rel.contains(concat!("it ", "cannot embed the")),
+            "release.yml must not claim gnullvm can never embed the icon"
+        );
+    }
+
     // ---- GPL-2 sample-blob compliance (t_2d1da517): the embedded piano
     // blob derives from the GPL-2 TimGM6mb soundfont, so EVERY release
     // medium must carry the notice + full license text on-media — the
