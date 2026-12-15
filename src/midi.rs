@@ -509,8 +509,11 @@ impl MidiAction {
     /// v255 note below.)
     ///
     /// v0.2 reshaped this table when overdub/import/dependent/undo/redo were
-    /// removed; the old positional tables (length 140 / 25 / 9) are remapped
-    /// on load (see `ui::migrate_shortcuts`). New actions must be APPENDED.
+    /// removed; the old positional tables (widths 25 / 137 / 138 / 140 / 152
+    /// and the v255..v377 widths 104 / 108) are remapped on load by
+    /// [`migrate_shortcuts`] below; any other width (e.g. the first
+    /// release's 9-slot table) is unrecognized and the caller starts from
+    /// the defaults. New actions must be APPENDED.
     /// v255 (card t_56670810): the bindings sweep REMOVED the per-track
     /// knob trio (VolLoop/GainLoop occupied old slots 73..=104 interleaved,
     /// PanLoop 105..=120), shrinking the table 152 → 104. This is the ONE
@@ -666,12 +669,14 @@ pub fn migrate_axis_slot(slot: usize, shortcuts_len: usize) -> Option<usize> {
 /// shifts) and the tail shifted by −48; the 48 retired knob slots simply
 /// disappear (their keys could never fire anyway — continuous actions are
 /// keyless).
-/// Width **152** is the v210..v254 layout, **140** the v35..v209 CURRENT
-/// layout, **137** (v32) and **138** (v34) map forward the same way. Width
-/// **25** (early v0.0.x, the 1-4-loop era) predates the knob region
-/// entirely — its few globals all live below 73, so its remap table is
-/// unchanged. Any other width cannot be trusted — the caller starts from the
-/// new defaults instead.
+/// Width **152** is the v210..v254 layout, **140** the v35..v209 layout,
+/// **137** (v32) and **138** (v34) map forward the same way. Widths
+/// **104** (v255..v362) and **108** (v363..v376) are prefixes of the current
+/// table (identical slots, the new tail starts unbound). Width **25**
+/// (early v0.0.x, the 1-4-loop era) predates the knob region entirely — its
+/// few globals all live below 73, so its remap table is unchanged. Any other
+/// width cannot be trusted — the caller starts from the new defaults
+/// instead.
 ///
 /// Returns exactly `N_ACTIONS` entries.
 pub fn migrate_shortcuts(old: &[Option<egui::Key>]) -> Vec<Option<egui::Key>> {
