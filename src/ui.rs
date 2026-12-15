@@ -95286,7 +95286,9 @@ mod tests {
         let midi_src = include_str!("midi.rs");
         // The CONSTRUCTION law covers the PRODUCTION span only (the tune
         // test module legitimately matches the enum in its own pins).
-        let tune_prod = &tune_src[..tune_src.find("#[cfg(test)]").expect("test mod marker")];
+        let tune_prod = &tune_src[..tune_src
+            .find(concat!("\n#[cfg(", "test)]\nmod tests"))
+            .expect("test mod marker")];
         let seam = concat!("paint_edo_", "label(");
         assert_eq!(
             ui_src.matches(seam).count(),
@@ -95614,7 +95616,9 @@ mod tests {
         // The memo's invalidation law lives in the publications: BOTH
         // setters bump the epoch, and the label wrapper stamps each table
         // with the epoch it read (prod span only — the v172 slice idiom).
-        let prod = &tune_src[..tune_src.find("#[cfg(test)]").expect("test mod marker")];
+        let prod = &tune_src[..tune_src
+            .find(concat!("\n#[cfg(", "test)]\nmod tests"))
+            .expect("test mod marker")];
         assert_eq!(
             prod.matches(concat!("PACKS_GEN.fetch_add", "(1,")).count(),
             2,
