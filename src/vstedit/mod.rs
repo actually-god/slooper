@@ -267,6 +267,87 @@ pub fn embed_scroll_offset_px(offset: (f32, f32), max: (f32, f32), ppp: f32) -> 
     (c(offset.0, max.0), c(offset.1, max.1))
 }
 
+// --------------------------------------- v750 shared VST2/VST3 twin helpers
+//
+// Byte-identical in both twins before v750 (the v364 hoist missed them):
+// `edit_rect`/`ERect`/`edit_rect_locked` (VST2 `effEditGetRect` — pure
+// `Vst2Handle::dispatch`, no OS call) and `id_cell_index`/
+// `route_param_edits3` (VST3 id -> cell routing — plugin logic, no window
+// logic). One home; the twins import them.
+
+/// VST2 `effEditGetRect` opcode (aeff.h).
+const EFF_EDIT_GET_RECT: i32 = 13;
+
+/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct ERect {
+    top: i16,
+    left: i16,
+    bottom: i16,
+    right: i16,
+}
+
+/// Query the plugin's preferred editor size via `effEditGetRect`.
+pub(crate) fn edit_rect(handle: &crate::vsthost::Vst2Handle) -> Option<(i32, i32)> {
+    let mut rect: *mut ERect = std::ptr::null_mut();
+    handle.dispatch(
+        EFF_EDIT_GET_RECT,
+        0,
+        0,
+        &mut rect as *mut *mut ERect as *mut std::ffi::c_void,
+        0.0,
+    );
+    if rect.is_null() {
+        return None;
+    }
+    let r = unsafe { *rect };
+    let w = (r.right as i32 - r.left as i32).max(0);
+    let h = (r.bottom as i32 - r.top as i32).max(0);
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// `edit_rect` under the loader lock (every GUI-thread AEffect call
+/// serializes with instantiation through it).
+pub(crate) fn edit_rect_locked(handle: &crate::vsthost::Vst2Handle) -> Option<(i32, i32)> {
+    let _loader = crate::vsthost::vst_loader_lock();
+    edit_rect(handle)
+}
+
+/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
+/// consults. Build ONCE per editor — `ids` never changes. Duplicate ids
+/// keep `Vec::position` semantics (FIRST occurrence wins) so a buggy
+/// plugin's repeated id never re-targets a later cell.
+pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
+    let mut m = std::collections::HashMap::with_capacity(ids.len());
+    for (cell, &id) in ids.iter().enumerate() {
+        m.entry(id).or_insert(cell);
+    }
+    m
+}
+
+/// The host half of VST3 editor→sound sync: an edit reported as
+/// (parameter id, normalized value) lands in the `VstParams` CELL with
+/// that id; unknown ids are dropped. Ids and cells are separate spaces —
+/// the plugin speaks ids, automation and sliders speak cell indices.
+/// `id_cells` is the [`id_cell_index`] of the editor's `ids`: whole-model
+/// edit dumps (the vendor-UI norm) route in O(batch), not O(batch×N).
+pub(crate) fn route_param_edits3(
+    changes: Vec<(u32, f64)>,
+    id_cells: &std::collections::HashMap<u32, usize>,
+    params: &crate::vsthost::VstParams,
+) {
+    for (id, value) in changes {
+        if let Some(&cell) = id_cells.get(&id) {
+            params.set(cell, value as f32);
+        }
+    }
+}
+
 // ------------------------------------------------------ v221 harvest gate
 //
 use std::time::{Duration, Instant};
@@ -488,14 +569,12 @@ mod seam_tests {
             "set_probe_mode",
             "container_is_viewable",
             "request_wm_delete",
-            "edit_rect",
             "EditorWindow",
             "open_editor",
             "pump_editors",
             "open_vst3_editor",
             "inject_shadow_edit",
             "mutate_shadow_model",
-            "route_param_edits3",
             "x11_available",
             "probe_child",
             // W8b embed seam (win32 = machinery, x11 = documented inert).
