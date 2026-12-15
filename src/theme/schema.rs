@@ -25,89 +25,83 @@ pub struct Token {
     /// The full dotted key, e.g. `chrome.accent`, `visuals.panel_fill`.
     pub key: &'static str,
     pub kind: Kind,
-    /// The `kit::` const or egui field this maps to (doc/audit text).
-    pub maps: &'static str,
 }
 
 /// T1 tokens (design § 3.1). Order is stable; new rows are additive
 /// (ABI-minor) and must never shrink the table.
 pub const TOKENS: &[Token] = &[
     // —— chrome.* (kit::Palette) ——————————————————————————————
-    Token { key: "chrome.accent", kind: Kind::Color, maps: "kit::ACCENT (+ Kit.accent)" },
-    Token { key: "chrome.text", kind: Kind::Color, maps: "kit::TEXT, noninteractive fg_stroke" },
-    Token { key: "chrome.muted", kind: Kind::Color, maps: "kit::MUTED, weak_text_color" },
-    Token { key: "chrome.danger", kind: Kind::Color, maps: "kit::DANGER" },
-    Token { key: "chrome.destroy", kind: Kind::Color, maps: "kit::DESTROY" },
-    Token { key: "chrome.warn", kind: Kind::Color, maps: "kit::WARN" },
-    Token { key: "chrome.rec_on", kind: Kind::Color, maps: "kit::REC_ON" },
-    Token { key: "chrome.auto", kind: Kind::Color, maps: "kit::AUTO" },
-    Token { key: "chrome.caption", kind: Kind::Color, maps: "kit::CAPTION" },
-    Token { key: "chrome.readout", kind: Kind::Color, maps: "kit::READOUT" },
-    Token { key: "chrome.sep", kind: Kind::Color, maps: "kit::SEP (decorative, exempt)" },
-    Token { key: "chrome.sep_soft", kind: Kind::Color, maps: "kit::SEP_SOFT (decorative, exempt)" },
-    Token { key: "chrome.edge", kind: Kind::Color, maps: "kit::EDGE (decorative, exempt)" },
-    Token { key: "chrome.sb_track", kind: Kind::Color, maps: "kit::SB_TRACK" },
-    Token { key: "chrome.sb_thumb", kind: Kind::Color, maps: "kit::SB_THUMB" },
-    Token { key: "chrome.sb_thumb_hi", kind: Kind::Color, maps: "kit::SB_THUMB_HI" },
-    Token { key: "chrome.knob_fill", kind: Kind::Color, maps: "Kit.knob_fill" },
-    Token { key: "chrome.knob_fill_hover", kind: Kind::Color, maps: "Kit.knob_fill_hover" },
-    Token { key: "chrome.knob_ring", kind: Kind::Color, maps: "Kit.ring" },
-    Token { key: "chrome.knob_ring_hover", kind: Kind::Color, maps: "Kit.ring_hover" },
+    Token { key: "chrome.accent", kind: Kind::Color },
+    Token { key: "chrome.text", kind: Kind::Color },
+    Token { key: "chrome.muted", kind: Kind::Color },
+    Token { key: "chrome.danger", kind: Kind::Color },
+    Token { key: "chrome.destroy", kind: Kind::Color },
+    Token { key: "chrome.warn", kind: Kind::Color },
+    Token { key: "chrome.rec_on", kind: Kind::Color },
+    Token { key: "chrome.auto", kind: Kind::Color },
+    Token { key: "chrome.caption", kind: Kind::Color },
+    Token { key: "chrome.readout", kind: Kind::Color },
+    Token { key: "chrome.sep", kind: Kind::Color },
+    Token { key: "chrome.sep_soft", kind: Kind::Color },
+    Token { key: "chrome.edge", kind: Kind::Color },
+    Token { key: "chrome.sb_track", kind: Kind::Color },
+    Token { key: "chrome.sb_thumb", kind: Kind::Color },
+    Token { key: "chrome.sb_thumb_hi", kind: Kind::Color },
+    Token { key: "chrome.knob_fill", kind: Kind::Color },
+    Token { key: "chrome.knob_fill_hover", kind: Kind::Color },
+    Token { key: "chrome.knob_ring", kind: Kind::Color },
+    Token { key: "chrome.knob_ring_hover", kind: Kind::Color },
     // —— data.* (kit::Palette — v390, analog-overhaul S6) ——————————————
     // The MASTER OUT spectrum + meter TONES. Geometry / mappings / band
     // thresholds stay engine-owned; the resolver enforces § 3.2 (3:1 floors,
     // luminance-monotone ramp, trace != hold).
-    Token { key: "data.spec_bed", kind: Kind::Color, maps: "kit::SPEC_BG (spectrum bed)" },
-    Token { key: "data.spec_grid", kind: Kind::Color, maps: "kit::SPEC_GRID (decorative, exempt)" },
-    Token { key: "data.spec_txt", kind: Kind::Color, maps: "kit::SPEC_TXT (axis text)" },
-    Token { key: "data.spec_lo", kind: Kind::Color, maps: "kit::SPEC_RAMP_LO (ramp, quiet)" },
-    Token { key: "data.spec_mid", kind: Kind::Color, maps: "kit::SPEC_RAMP_MID (ramp)" },
-    Token { key: "data.spec_hi", kind: Kind::Color, maps: "kit::SPEC_RAMP_HI (ramp, loud)" },
-    Token { key: "data.spec_trace", kind: Kind::Color, maps: "kit::SPEC_TRACE (peak caps / cursor)" },
-    Token { key: "data.spec_hold", kind: Kind::Color, maps: "kit::SPEC_PK_HOLD (keep-peaks hold trace)" },
-    Token { key: "data.meter_bed", kind: Kind::Color, maps: "kit::METER_BG (decorative, exempt)" },
-    Token { key: "data.meter_track", kind: Kind::Color, maps: "kit::METER_TRACK (L/R letters + track, exempt)" },
-    Token { key: "data.meter_ok", kind: Kind::Color, maps: "kit::METER_GREEN (band below -12 dB)" },
-    Token { key: "data.meter_warn", kind: Kind::Color, maps: "kit::METER_YELLOW (band -12..-3 dB)" },
-    Token { key: "data.meter_hot", kind: Kind::Color, maps: "kit::METER_HOT (band above -3 dB)" },
-    Token { key: "data.meter_hold", kind: Kind::Color, maps: "kit::METER_HOLD (dB scale ticks + numbers)" },
-    Token { key: "data.meter_peak", kind: Kind::Color, maps: "kit::METER_PEAK (peak-hold line)" },
+    Token { key: "data.spec_bed", kind: Kind::Color },
+    Token { key: "data.spec_grid", kind: Kind::Color },
+    Token { key: "data.spec_txt", kind: Kind::Color },
+    Token { key: "data.spec_lo", kind: Kind::Color },
+    Token { key: "data.spec_mid", kind: Kind::Color },
+    Token { key: "data.spec_hi", kind: Kind::Color },
+    Token { key: "data.spec_trace", kind: Kind::Color },
+    Token { key: "data.spec_hold", kind: Kind::Color },
+    Token { key: "data.meter_bed", kind: Kind::Color },
+    Token { key: "data.meter_track", kind: Kind::Color },
+    Token { key: "data.meter_ok", kind: Kind::Color },
+    Token { key: "data.meter_warn", kind: Kind::Color },
+    Token { key: "data.meter_hot", kind: Kind::Color },
+    Token { key: "data.meter_hold", kind: Kind::Color },
+    Token { key: "data.meter_peak", kind: Kind::Color },
     // —— visuals.* (egui Visuals) ——————————————————————————————
-    Token { key: "visuals.panel_fill", kind: Kind::Color, maps: "Visuals.panel_fill" },
-    Token { key: "visuals.window_fill", kind: Kind::Color, maps: "Visuals.window_fill" },
-    Token { key: "visuals.faint_bg", kind: Kind::Color, maps: "Visuals.faint_bg_color" },
-    Token { key: "visuals.extreme_bg", kind: Kind::Color, maps: "Visuals.extreme_bg_color" },
-    Token { key: "visuals.selection_bg", kind: Kind::Color, maps: "Visuals.selection.bg_fill" },
-    Token { key: "visuals.selection_stroke", kind: Kind::Color, maps: "Visuals.selection.stroke.color" },
-    Token { key: "visuals.widget_inactive_bg", kind: Kind::Color, maps: "widgets.inactive bg_fill" },
-    Token { key: "visuals.widget_hover_bg", kind: Kind::Color, maps: "widgets.hovered bg_fill" },
-    Token { key: "visuals.widget_active_bg", kind: Kind::Color, maps: "widgets.active bg_fill" },
+    Token { key: "visuals.panel_fill", kind: Kind::Color },
+    Token { key: "visuals.window_fill", kind: Kind::Color },
+    Token { key: "visuals.faint_bg", kind: Kind::Color },
+    Token { key: "visuals.extreme_bg", kind: Kind::Color },
+    Token { key: "visuals.selection_bg", kind: Kind::Color },
+    Token { key: "visuals.selection_stroke", kind: Kind::Color },
+    Token { key: "visuals.widget_inactive_bg", kind: Kind::Color },
+    Token { key: "visuals.widget_hover_bg", kind: Kind::Color },
+    Token { key: "visuals.widget_active_bg", kind: Kind::Color },
     Token {
         key: "visuals.widget_stroke",
         kind: Kind::Num("px", 0.0, 2.5),
-        maps: "widgets.*.bg_stroke.width",
     },
-    Token { key: "visuals.button_frame", kind: Kind::Bool, maps: "Visuals.button_frame" },
-    Token { key: "visuals.striped", kind: Kind::Bool, maps: "Visuals.striped" },
-    Token { key: "visuals.window_stroke", kind: Kind::Color, maps: "Visuals.window_stroke.color" },
+    Token { key: "visuals.button_frame", kind: Kind::Bool },
+    Token { key: "visuals.striped", kind: Kind::Bool },
+    Token { key: "visuals.window_stroke", kind: Kind::Color },
     // v307 (THEME-4, ABI-minor additive): the egui separator / noninteractive
     // outline colour — every `ui.separator()` in the app. Decorative hairline,
     // exempt from the contrast floor exactly like chrome.sep (design § 3.1).
-    Token { key: "visuals.separator", kind: Kind::Color, maps: "widgets.noninteractive.bg_stroke.color (ui.separator)" },
+    Token { key: "visuals.separator", kind: Kind::Color },
     Token {
         key: "visuals.window_corner_radius",
         kind: Kind::Num("px", 0.0, 12.0),
-        maps: "Visuals.window_corner_radius",
     },
     Token {
         key: "visuals.menu_corner_radius",
         kind: Kind::Num("px", 0.0, 12.0),
-        maps: "Visuals.menu_corner_radius",
     },
     Token {
         key: "visuals.widget_corner_radius",
         kind: Kind::Num("px", 0.0, 12.0),
-        maps: "Visuals.widgets.*.corner_radius",
     },
     // —— spacing.* (egui Style.spacing) —————————————————————————
     // v304 (THEME-3 wire): FINAL clamp numbers — the layout-extremes pin
@@ -119,36 +113,30 @@ pub const TOKENS: &[Token] = &[
     Token {
         key: "spacing.item_spacing",
         kind: Kind::Vec2("px", 2.0, 4.0),
-        maps: "Style.spacing.item_spacing",
     },
     Token {
         key: "spacing.button_padding",
         kind: Kind::Vec2("px", 2.0, 3.0),
-        maps: "Style.spacing.button_padding",
     },
     Token {
         key: "spacing.window_margin",
         kind: Kind::Num("px", 0.0, 12.0),
-        maps: "Style.spacing.window_margin",
     },
     Token {
         key: "spacing.menu_margin",
         kind: Kind::Num("px", 0.0, 12.0),
-        maps: "Style.spacing.menu_margin",
     },
-    Token { key: "spacing.indent", kind: Kind::Num("px", 0.0, 24.0), maps: "Style.spacing.indent" },
+    Token { key: "spacing.indent", kind: Kind::Num("px", 0.0, 24.0) },
     // —— text.* / animation ————————————————————————————————————
     Token {
         key: "text.scale",
         kind: Kind::Num("x", 0.9, 1.05),
-        maps: "Style.text_styles sizes × k",
     },
     Token {
         key: "text.mono_scale",
         kind: Kind::Num("x", 0.9, 1.05),
-        maps: "Style.text_styles[Monospace] size × k",
     },
-    Token { key: "animation_time", kind: Kind::Num("s", 0.0, 0.5), maps: "Style.animation_time" },
+    Token { key: "animation_time", kind: Kind::Num("s", 0.0, 0.5) },
     // v327 (card t_ef7c20a4, ABI-minor additive): the ONE themable layout
     // flag — the FIXED-INTERACTABLES opt-in. false (default: built-in AND
     // bundled minimal) keeps every mixer control a constant size at a
@@ -158,7 +146,6 @@ pub const TOKENS: &[Token] = &[
     Token {
         key: "layout.scale_interactables",
         kind: Kind::Bool,
-        maps: "v327 fixed-interactables law (ui.rs mixer_strip / mix_column / level_row / fx_buttons)",
     },
     // v330 (card t_61687f01, ABI-minor additive): the ONE themable track-tint
     // scalar — an EXPLICIT base-wash alpha for a colored track's whole-track
@@ -171,7 +158,6 @@ pub const TOKENS: &[Token] = &[
     Token {
         key: "tint.track_alpha",
         kind: Kind::Num("x", 0.0, 0.30),
-        maps: "v330 track tint (ui.rs track_tint)",
     },
 ];
 
