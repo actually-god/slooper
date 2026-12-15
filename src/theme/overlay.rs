@@ -565,7 +565,7 @@ fn resolve_overlay_block(
     diags: &mut Vec<Diag>,
 ) -> Option<OverlayDoc> {
     let jsonc::Val::Obj(members) = &m.node.val else {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             m.node.pos,
             format!("overlay must be an object, got {} — ignored", m.node.kind()),
@@ -573,11 +573,11 @@ fn resolve_overlay_block(
         return None;
     };
     let Some(elements_node) = members.iter().find(|e| e.key == "elements") else {
-        diags.push(Diag::warn(file, m.node.pos, "overlay needs an \"elements\" array — ignored"));
+        diags.push(Diag::new(file, m.node.pos, "overlay needs an \"elements\" array — ignored"));
         return None;
     };
     let jsonc::Val::Arr(elements) = &elements_node.node.val else {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             elements_node.node.pos,
             format!(
@@ -588,7 +588,7 @@ fn resolve_overlay_block(
         return None;
     };
     if elements.len() > MAX_ELEMENTS {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             elements_node.node.pos,
             format!(
@@ -609,7 +609,7 @@ fn resolve_overlay_block(
         }
     }
     if total_prims > MAX_PRIMS_TOTAL {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             elements_node.node.pos,
             format!(
@@ -798,7 +798,7 @@ fn resolve_element(
     };
     if prims.len() > MAX_PRIMS_PER_ELEMENT {
         // Row 16: a per-element budget violation rejects the BLOCK.
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             prims_node.pos,
             format!(
@@ -850,7 +850,7 @@ fn resolve_anchor(file: &str, a: &jsonc::Node, id: &str, diags: &mut Vec<Diag>) 
     // The row's diag text carries NO element wrapper (the table is exact).
     if let Some(sur) = schema::surface(name) {
         if sur.protect {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 surface.pos,
                 format!("overlay anchored to protected surface \"{name}\""),
@@ -992,7 +992,7 @@ fn parse_binding(
                     // A BUDGET violation is row 16 (block-level); a plain
                     // parse error drops the element (row-17 shape).
                     if msg.contains("budget exceeded") {
-                        diags.push(Diag::warn(file, n.pos, msg));
+                        diags.push(Diag::new(file, n.pos, msg));
                         return Err(());
                     }
                     bind_diag(file, n.pos, id, what, diags, &msg);
@@ -1230,7 +1230,7 @@ fn resolve_prim(
                 {
                     if ratio < super::FLOOR_RATIO {
                         // The row's diag text carries NO element wrapper.
-                        diags.push(Diag::warn(
+                        diags.push(Diag::new(
                             file,
                             p.pos,
                             format!(
@@ -1326,7 +1326,7 @@ fn valid_image_name(s: &str) -> bool {
 // block survives — rows 17/19/21 shape) --------------------------------------
 
 fn elem_diag(file: &str, pos: jsonc::Pos, diags: &mut Vec<Diag>, id: &str, msg: &str) {
-    diags.push(Diag::warn(file, pos, format!("overlay element \"{id}\": {msg}")));
+    diags.push(Diag::new(file, pos, format!("overlay element \"{id}\": {msg}")));
 }
 
 fn anchor_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg: &str) {
@@ -1334,7 +1334,7 @@ fn anchor_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg
 }
 
 fn bind_diag(file: &str, pos: jsonc::Pos, id: &str, what: &str, diags: &mut Vec<Diag>, msg: &str) {
-    diags.push(Diag::warn(file, pos, format!("overlay element \"{id}\": {what}: {msg}")));
+    diags.push(Diag::new(file, pos, format!("overlay element \"{id}\": {what}: {msg}")));
 }
 
 fn prim_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg: &str) {
@@ -1350,7 +1350,7 @@ fn resolve_skins_block(
     diags: &mut Vec<Diag>,
 ) -> Option<SkinsDoc> {
     let jsonc::Val::Obj(members) = &m.node.val else {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             m.node.pos,
             format!("skins must be an object, got {} — ignored", m.node.kind()),
@@ -1360,7 +1360,7 @@ fn resolve_skins_block(
     let mut doc = SkinsDoc::default();
     for km in members {
         if !SKIN_KINDS.contains(&km.key.as_str()) {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 km.key_pos,
                 format!("unknown skin \"{}\" — ignored", km.key),
@@ -1411,7 +1411,7 @@ fn resolve_skin(
     diags: &mut Vec<Diag>,
 ) -> Result<Option<Skin>, ()> {
     let jsonc::Val::Obj(members) = &km.node.val else {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             km.node.pos,
             format!("skin \"{kind}\" must be an object, got {} — ignored", km.node.kind()),
@@ -1420,7 +1420,7 @@ fn resolve_skin(
     };
     let get = |k: &str| members.iter().find(|m| m.key == k).map(|m| &m.node);
     let warn = |diags: &mut Vec<Diag>, pos: jsonc::Pos, msg: String| {
-        diags.push(Diag::warn(file, pos, format!("skin \"{kind}\": {msg}")));
+        diags.push(Diag::new(file, pos, format!("skin \"{kind}\": {msg}")));
     };
     let mut chrome = None;
     if let Some(c) = get("chrome") {
