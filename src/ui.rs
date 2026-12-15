@@ -3009,7 +3009,7 @@ pub struct App {
     track_sel: Vec<usize>,
     /// v94: the Shift-run anchor = last plain/Ctrl click.
     track_sel_anchor: usize,
-    /// Tracks the program EXPOSES (Settings → DAW, 1..=16). Levels and
+    /// Tracks the program EXPOSES (Settings → DAW, 1..=MAX_LOOPS). Levels and
     /// bindings of hidden tracks survive: raising the count back restores
     /// them, so lowering tracks can never destroy a binding.
     n_tracks: usize,
@@ -10721,7 +10721,7 @@ impl App {
                 crate::tune::set_pack_bindings(self.edo_packs.clone());
             }
             "n_tracks" => {
-                self.n_tracks = cfg.n_tracks.clamp(1, 16);
+                self.n_tracks = cfg.n_tracks.clamp(1, MAX_LOOPS);
                 // The documented Settings seam (v94): selection/preview
                 // sets re-seat to the new count.
                 self.clamp_track_sel();
