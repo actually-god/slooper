@@ -122111,41 +122111,43 @@ mod tests {
     /// Bound-control row: Delete (and Backspace) with the pointer on a row
     /// removes THAT row through the × body; elsewhere it does nothing.
     #[test]
-    fn v365_delete_key_unbinds_hovered_value_bind_row() {
-        let mut app = headless_app("v365vb");
+    fn v981_bindings_delete_key_unbinds_hovered_row() {
+        let mut app = headless_app("v981vb");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         app.value_binds
             .push(v124_vb(crate::automation::TARGET_TRACK_VOL, 20));
         app.value_binds
             .push(v124_vb(crate::automation::TARGET_TRACK_PAN, 21));
-        app.open_auto_editor(None);
+        // Test Bindings on its own: a floating Automation editor can cover
+        // the docked rows (and should block hover on the covered controls).
+        app.show_binds = true;
         frame(&mut app, &ctx, vec![]);
-        let first = galley_at(&mut app, &ctx, "> T1").expect("bound row painted");
         // Pointer NOT on a row: the key must leave both binds alone.
         let away = egui::pos2(2.0, 2.0);
         frame(&mut app, &ctx, vec![moved(away)]);
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
         assert_eq!(app.value_binds.len(), 2, "no hover target = no delete");
-        // Hover the FIRST row (vol) and press Delete: that row goes, the
-        // other (pan) rides through.
-        let at = first.center();
-        frame(&mut app, &ctx, vec![moved(at)]);
-        frame(&mut app, &ctx, vec![moved(at)]);
+        // Find the bound volume row, not the picker that offers volume.
+        let volume = galley_at(&mut app, &ctx, "> T1 track volume")
+            .expect("bound volume row painted")
+            .center();
+        frame(&mut app, &ctx, vec![moved(volume)]);
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
-        assert_eq!(app.value_binds.len(), 1, "hovered row removed");
+        assert_eq!(app.value_binds.len(), 1, "hovered volume row removed at {volume:?}");
         assert_eq!(
             app.value_binds[0].target,
             crate::automation::TARGET_TRACK_PAN,
             "the OTHER row rides through"
         );
         assert!(app.status.starts_with("unbound: "), "x voice: {}", app.status);
-        // Backspace is the same verb on the remaining row (now first).
-        frame(&mut app, &ctx, vec![moved(away)]);
-        frame(&mut app, &ctx, vec![moved(at)]);
-        frame(&mut app, &ctx, vec![moved(at)]);
+        // Removing a row reflows the list. Locate the remaining row anew.
+        let pan = galley_at(&mut app, &ctx, "> T1 track pan")
+            .expect("bound pan row painted")
+            .center();
+        frame(&mut app, &ctx, vec![moved(pan)]);
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Backspace));
-        assert!(app.value_binds.is_empty(), "Backspace unbinds too");
+        assert!(app.value_binds.is_empty(), "Backspace unbinds the pan row at {pan:?}");
     }
 
     /// Drum step: Delete over a lit step turns it off (the click body);
