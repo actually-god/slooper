@@ -121739,6 +121739,54 @@ mod tests {
         done();
     }
 
+    /// v890 (card t_2c9710cf): the drag-patch chooser is a NON-memory
+    /// `open_bool` Popup, so `Popup::is_any_open` is false while it is up —
+    /// the v383 "a cable never sits on an open menu" yield must still hold:
+    /// no shape on the canvas layer intersects the chooser's area; closing
+    /// it (Esc) brings the cables back over that very rect (control).
+    #[test]
+    fn v890_open_cable_chooser_yields_cables_and_labels() {
+        for columns in [false, true] {
+            let (mut app, ctx) = rig(if columns { "v890c" } else { "v890s" }, columns);
+            let v = vis(&app, columns);
+            let (a, b) = (v[0], v[1]);
+            let (out_a, _) = halves(&app, columns, a);
+            let (_, in_b) = halves(&app, columns, b);
+            // cables near the drop point: the rig's route + sc, plus an edge a -> b
+            app.set_track_route(a, 1u128 << b, true);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            drag(&mut app, &ctx, out_a, in_b, true);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            assert!(app.cable_choose.is_some(), "columns={columns}: chooser open");
+            assert!(!egui::Popup::is_any_open(&ctx), "the premise: the chooser is NOT memory-tracked");
+            let rect = ctx
+                .memory(|m| m.area_rect(egui::Id::new("cable_chooser")))
+                .expect("chooser area exists");
+            let inside = |bs: &[egui::Rect]| bs.iter().filter(|r| r.intersects(rect)).count();
+            let open = v421_l2_bounds(&mut app, &ctx);
+            assert_eq!(inside(&open), 0, "columns={columns}: no cable/plug/label on the open chooser {rect:?}");
+            // control: Esc closes the chooser and the cables paint over that rect again
+            frame(&mut app, &ctx, vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            assert!(app.cable_choose.is_none());
+            let closed = v421_l2_bounds(&mut app, &ctx);
+            assert!(inside(&closed) > 0, "columns={columns}: control — the same rect carries cables once closed");
+            done();
+        }
+    }
+
     #[test]
     fn v387_gesture_exists_only_where_jack_plates_are_drawn() {
         let (mut app, ctx) = rig("v387bi", false);

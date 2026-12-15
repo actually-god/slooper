@@ -2402,15 +2402,18 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
 /// Foreground layer — the theme's own L2 layer has no Area state and the
 /// tooltip order is separate, so neither lands here).
 fn open_popup_rects(ctx: &Context) -> Vec<Rect> {
-    if !egui::Popup::is_any_open(ctx) {
-        return Vec::new();
-    }
+    // v890: the drag-patch cable chooser is an `open_bool` Popup — NOT
+    // memory-tracked, so `is_any_open` stays false while it is up. It is a
+    // visible Foreground area like any menu: collect it regardless.
+    let any_open = egui::Popup::is_any_open(ctx);
     let l2 = Id::new("slooper-theme-l2");
+    let chooser = Id::new("cable_chooser");
     ctx.memory(|m| {
         m.areas()
             .visible_layer_ids()
             .into_iter()
             .filter(|l| l.order == Order::Foreground && l.id != l2)
+            .filter(|l| any_open || l.id == chooser)
             .filter_map(|l| m.area_rect(l.id))
             .filter(|r| r.is_finite() && r.width() > 1.0 && r.height() > 1.0)
             .collect()
