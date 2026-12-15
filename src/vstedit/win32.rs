@@ -84,7 +84,6 @@ use crate::vsthost::Vst2Handle;
 
 /// VST2 editor opcodes (aeff.h / vestige.h, cross-checked against the
 /// vendored vst2 crate's OpCode enum).
-const EFF_EDIT_GET_RECT: i32 = 13;
 const EFF_EDIT_OPEN: i32 = 14;
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_EDIT_IDLE: i32 = 19;
@@ -92,16 +91,6 @@ const EFF_EDIT_IDLE: i32 = 19;
 // VST2.4 editor resize negotiation (aeff.h).
 const EFF_EDIT_CAN_SIZE: i32 = 79;
 const EFF_EDIT_SIZE: i32 = 80;
-
-/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ERect {
-    top: i16,
-    left: i16,
-    bottom: i16,
-    right: i16,
-}
 
 /// Distinctive container background (COLORREF 0x00BBGGRR of RGB(42,22,180)
 /// — the X twin's `0x2A16B4`). The "did the plugin paint?" probe compares
@@ -1025,36 +1014,6 @@ fn lock_wm_size(win: HWND, size: Option<(i32, i32)>) {
 
 // ----------------------------------------------------------------- VST2 core
 
-/// Query the plugin's preferred editor size via `effEditGetRect`.
-pub fn edit_rect(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let mut rect: *mut ERect = ptr::null_mut();
-    handle.dispatch(
-        EFF_EDIT_GET_RECT,
-        0,
-        0,
-        &mut rect as *mut *mut ERect as *mut c_void,
-        0.0,
-    );
-    if rect.is_null() {
-        return None;
-    }
-    let r = unsafe { *rect };
-    let w = (r.right as i32 - r.left as i32).max(0);
-    let h = (r.bottom as i32 - r.top as i32).max(0);
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
-/// `edit_rect` under the loader lock (every GUI-thread AEffect call
-/// serializes with instantiation through it).
-fn edit_rect_locked(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let _loader = crate::vsthost::vst_loader_lock();
-    edit_rect(handle)
-}
-
 /// Shared state between an `EditorWindow` handle and its `Editor` running
 /// on the VST GUI thread.
 #[derive(Clone)]
@@ -1076,6 +1035,7 @@ struct Shared {
 }
 
 use super::SharedPatch;
+use super::{edit_rect_locked, id_cell_index, route_param_edits3};
 
 impl Shared {
     fn new() -> Self {
@@ -1766,32 +1726,6 @@ pub fn mutate_shadow_model(hwnd: u64, cell: usize, v: f32) {
             }
         });
     })
-}
-
-/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
-/// consults. Build ONCE per editor; duplicate ids keep `Vec::position`
-/// semantics (FIRST occurrence wins). Identical to the X twin.
-pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
-    let mut m = std::collections::HashMap::with_capacity(ids.len());
-    for (cell, &id) in ids.iter().enumerate() {
-        m.entry(id).or_insert(cell);
-    }
-    m
-}
-
-/// The host half of VST3 editor→sound sync (identical to the X twin —
-/// this is plugin logic, not window logic). `id_cells` is the
-/// [`id_cell_index`] of the editor's `ids`.
-pub(crate) fn route_param_edits3(
-    changes: Vec<(u32, f64)>,
-    id_cells: &std::collections::HashMap<u32, usize>,
-    params: &crate::vsthost::VstParams,
-) {
-    for (id, value) in changes {
-        if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
-        }
-    }
 }
 
 /// Advance every open VST3 editor one step; called by `pump_editors` on

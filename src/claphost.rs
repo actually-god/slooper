@@ -42,9 +42,10 @@
 //!   editor" doctrine no longer governs.
 //! - Floating-only gui (`is_floating` support without any embed api) is
 //!   not hosted: such plugins keep the parameter-window fallback.
-//! - Output events (plugin→host param echo, NOTE_END voice tracking) land in
-//!   a lossy 256-slot ring that NOTHING reads (`OutBuf`); the editor pump
-//!   instead POLLS `params.get_value` on its housekeeping beat (main-thread,
+//! - Output events (plugin→host param echo, NOTE_END voice tracking) are
+//!   ACCEPTED AND DROPPED (`cb_out_try_push` stores nothing: the v610 sweep
+//!   found the 16 KiB per-entry ring behind it had no reader; v750 removed
+//!   it); the editor pump instead POLLS `params.get_value` on its housekeeping beat (main-thread,
 //!   spec-legal: the clap-gui owner thread IS the plugin main thread; the RT
 //!   path never calls it).
 //! - NO plugin-delay compensation: the plugin's reported latency
@@ -882,7 +883,7 @@ fn host_cb_guard<T: Default, F: FnOnce() -> T>(f: F) -> T {
 /// pin can prove the plugin's re-entry COMPLETED (trap hit exactly N times)
 /// rather than merely that the process is still up.
 #[cfg(test)]
-pub(crate) static V117_TRAP_HITS: std::sync::atomic::AtomicU64 =
+static V117_TRAP_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
 // The process-wide `clap_host_t` template handed to every plugin (each entry
@@ -899,13 +900,9 @@ struct HostGlobals {
     // The `clap_host_t` itself is PER ENTRY since v67 (host_data routes
     // plugin-side preset-load reports back to their entry); these
     // strings are shared by all entries.
-    #[allow(dead_code)]
     name: CString,
-    #[allow(dead_code)]
     vendor: CString,
-    #[allow(dead_code)]
     url: CString,
-    #[allow(dead_code)]
     version: CString,
 }
 
@@ -1843,18 +1840,6 @@ struct InBuf {
     ptrs: Vec<*const ffi::ClapEventHeader>,
 }
 
-/// Data behind `ClapOutputEvents::ctx`: a small lossy ring of received
-/// events. WRITE-ONLY: nothing reads `slots`/`count`/`received` (NOTE_END and
-/// param echo are dropped on the floor; the debt card owns removal-or-use).
-struct OutBuf {
-    slots: Vec<EvSlot>,
-    head: usize,
-    count: usize,
-    received: u64,
-}
-
-const OUT_RING: usize = 256;
-
 unsafe extern "C-unwind" fn cb_in_size(list: *const ffi::ClapInputEvents) -> u32 {
     host_cb_guard(|| {
         let b = unsafe { &*((*list).ctx as *const InBuf) };
@@ -1875,25 +1860,17 @@ unsafe extern "C-unwind" fn cb_in_get(
     })
 }
 
+/// Plugin -> host event list. Output events (param echo, NOTE_END) are
+/// consumed by nothing in the host, so this stores nothing: it only keeps
+/// the historic accept/refuse answer (a zero-size header or one larger than
+/// an event slot is refused; everything else is accepted and dropped).
 unsafe extern "C-unwind" fn cb_out_try_push(
-    list: *const ffi::ClapOutputEvents,
+    _list: *const ffi::ClapOutputEvents,
     event: *const ffi::ClapEventHeader,
 ) -> bool {
     host_cb_guard(|| {
-        let b = unsafe { &mut *((*list).ctx as *mut OutBuf) };
-        b.received += 1;
         let n = unsafe { (*event).size as usize };
-        if n == 0 || n > ffi::EVENT_SLOT {
-            return false;
-        }
-        let dst = &mut b.slots[b.head];
-        // Overwrite the oldest slot when full (nothing consumes the ring).
-        unsafe {
-            std::ptr::copy_nonoverlapping(event as *const u8, dst.0.as_mut_ptr(), n);
-        }
-        b.head = (b.head + 1) % OUT_RING;
-        b.count = (b.count + 1).min(OUT_RING);
-        true
+        n != 0 && n <= ffi::EVENT_SLOT
     })
 }
 
@@ -1931,7 +1908,6 @@ struct RtState {
     ev_count: usize,
     inbuf_data: InBuf,
     in_list: ffi::ClapInputEvents,
-    outbuf_data: OutBuf,
     out_list: ffi::ClapOutputEvents,
     /// Pending MIDI (raw 3-byte messages + absolute fed-sample position).
     /// v242 (card t_48ccb303): the SHARED `vsthost::QueuedMidi` (the local
@@ -1981,6 +1957,9 @@ struct RtState {
 
 const RING_CAP: usize = 64 * 1024;
 const EV_POOL_CAP: usize = 2 * 1024;
+/// v750: initial capacity of the queued/due MIDI vectors (RT-alloc-free
+/// first event block; same watermark as the VST twin's `MIDI_PREALLOC`).
+const CLAP_MIDI_PREALLOC: usize = 256;
 
 // =========================================================== the entry ====
 
@@ -3392,13 +3371,6 @@ fn open_inner(
 
     let mut ev_pool = Vec::new();
     ev_pool.resize_with(EV_POOL_CAP, EvSlot::default);
-    let mut outbuf_data = OutBuf {
-        slots: Vec::new(),
-        head: 0,
-        count: 0,
-        received: 0,
-    };
-    outbuf_data.slots.resize_with(OUT_RING, EvSlot::default);
 
     let bend_range = std::sync::Arc::new(AtomicU8::new(crate::vsthost::DEFAULT_BEND_RANGE));
     let st = RtState {
@@ -3438,19 +3410,22 @@ fn open_inner(
         },
         ev_pool,
         ev_count: 0,
-        inbuf_data: InBuf { ptrs: Vec::new() },
+        // v750: sized to the pool, which bounds it (`ev_count < EV_POOL_CAP`):
+        // the staged-pointer list can never grow on the RT thread.
+        inbuf_data: InBuf { ptrs: Vec::with_capacity(EV_POOL_CAP) },
         in_list: ffi::ClapInputEvents {
             ctx: std::ptr::null_mut(),
             size: cb_in_size,
             get: cb_in_get,
         },
-        outbuf_data,
         out_list: ffi::ClapOutputEvents {
             ctx: std::ptr::null_mut(),
             try_push: cb_out_try_push,
         },
-        pending: Vec::new(),
-        deliver: Vec::new(),
+        // v750: warm to the typical burst; a block queuing more than
+        // CLAP_MIDI_PREALLOC messages still grows once (then stays grown).
+        pending: Vec::with_capacity(CLAP_MIDI_PREALLOC),
+        deliver: Vec::with_capacity(CLAP_MIDI_PREALLOC),
         abs_fed: 0,
         abs_processed: 0,
         tp: None,
@@ -3516,7 +3491,6 @@ fn open_inner(
             s.out_buf.data32 = s.out_chans.as_mut_ptr();
         }
         s.in_list.ctx = &mut s.inbuf_data as *mut InBuf as *mut c_void;
-        s.out_list.ctx = &mut s.outbuf_data as *mut OutBuf as *mut c_void;
     }
     // NOTE: all self-referential pointers were written AFTER the RtState
     // reached its final home inside the Arc; the UnsafeCell contents never
@@ -3528,7 +3502,7 @@ fn open_inner(
 /// parameter spanning `min..=max`; the picker cap is 64 CHOICES (must
 /// match `sample_step_labels`' accepted range) and both bounds must be
 /// whole numbers, otherwise treat it as continuous (0).
-pub(crate) fn clap_enum_steps(min: f64, max: f64) -> u32 {
+fn clap_enum_steps(min: f64, max: f64) -> u32 {
     let span = max - min;
     if !(1.0..=63.0).contains(&span) {
         return 0;
@@ -3632,7 +3606,7 @@ thread_local! {
 }
 
 /// True on the clap-gui thread.
-pub(crate) fn on_clap_owner() -> bool {
+fn on_clap_owner() -> bool {
     CLAP_OWNER.with(|c| c.get())
 }
 
@@ -5947,6 +5921,72 @@ pub(crate) mod tests {
     /// the three files in scope. Needles are concat-split so this pin cannot
     /// satisfy itself, and the source is read at RUN time (a comment edit that
     /// re-asserts the old state fails here, not on a reviewer's memory).
+    /// v750 (card t_287c370c): the FIRST event-carrying block of a fresh
+    /// CLAP entry allocates nothing on the RT thread. MEASURED before the
+    /// fix (this same pin, asserting nothing): first event block 9 allocs,
+    /// second 0, event-free 0 — `pending`/`deliver`/`inbuf_data.ptrs` were
+    /// `Vec::new()` and grew lazily inside `process` (the VST twin's v595
+    /// class).
+    #[test]
+    fn v750_first_event_block_is_alloc_free() {
+        let e = fixture_entry("sine");
+        let inp = vec![0.0f32; VST_BLOCK];
+        let mut outp = vec![0.0f32; VST_BLOCK];
+        let evs = [(8usize, [0x90u8, 60, 100]), (16, [0xB0, 7, 99]), (24, [0x80, 60, 0])];
+        let n1 = crate::testing_alloc::allocs_during(|| e.process_with_midi(&inp, &mut outp, &evs));
+        let n2 = crate::testing_alloc::allocs_during(|| e.process_with_midi(&inp, &mut outp, &evs));
+        assert_eq!(n1, 0, "first event block allocated {n1} time(s) on the RT thread");
+        assert_eq!(n2, 0, "steady-state event block allocated {n2} time(s)");
+    }
+
+    /// v750: the output-event list keeps its historic accept/refuse answer
+    /// after the write-only ring behind it was removed (a refused event is
+    /// the plugin's only feedback channel here), and tolerates a NULL ctx.
+    #[test]
+    fn v750_out_try_push_accept_refuse_contract() {
+        let list = ffi::ClapOutputEvents { ctx: std::ptr::null_mut(), try_push: cb_out_try_push };
+        let mut raw = [0u8; ffi::EVENT_SLOT + 8];
+        let hdr = raw.as_mut_ptr() as *mut ffi::ClapEventHeader;
+        let push = |size: u32| unsafe {
+            (*hdr).size = size;
+            cb_out_try_push(&list, hdr as *const ffi::ClapEventHeader)
+        };
+        assert!(!push(0), "a zero-size header is refused");
+        assert!(push(std::mem::size_of::<ffi::ClapEventHeader>() as u32), "a header-only event is accepted");
+        assert!(push(ffi::EVENT_SLOT as u32), "exactly one slot is accepted");
+        assert!(!push(ffi::EVENT_SLOT as u32 + 1), "larger than a slot is refused");
+    }
+
+    /// v750: single-home / retired-item source pin. Source-scan with the
+    /// needles assembled at run time (the pin's own text never contains
+    /// them whole). Each polarity is sabotage-proven by hand-edit.
+    #[test]
+    fn v750_debt_sweep_items_stay_retired() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let rd = |f: &str| {
+            let s = std::fs::read_to_string(format!("{root}/{f}")).unwrap_or_else(|e| panic!("read {f}: {e}"));
+            // Whole file: vstedit/mod.rs carries an EARLIER #[cfg(test)] module,
+            // so a first-cfg(test) tail cut would hide the new helper block.
+            s.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+        };
+        // 1. the write-only output ring is gone
+        let c = rd("src/claphost.rs");
+        for n in [["struct ", "OutBuf"].concat(), ["const ", "OUT_RING"].concat(), ["outbuf", "_data"].concat()] {
+            assert!(!c.contains(&n), "retired output ring {n:?} is back in claphost.rs");
+        }
+        // 2. the VST2/VST3 twin helpers have exactly ONE home (vstedit/mod.rs)
+        let m = rd("src/vstedit/mod.rs");
+        for n in ["fn edit_rect(", "fn edit_rect_locked(", "fn id_cell_index(", "fn route_param_edits3(", "struct ERect"] {
+            assert_eq!(m.matches(n).count(), 1, "{n} must have exactly one home in vstedit/mod.rs");
+            for twin in ["src/vstedit/x11.rs", "src/vstedit/win32.rs"] {
+                assert!(!rd(twin).contains(n), "{twin} re-forked {n}");
+            }
+        }
+        // 3. ffiguard::GUARD (zero readers) stays gone
+        let g = rd("src/ffiguard.rs");
+        assert!(!g.contains(&["pub const ", "GUARD"].concat()), "ffiguard::GUARD is back");
+    }
+
     #[test]
     fn v610_retired_comment_claims_stay_out() {
         let root = env!("CARGO_MANIFEST_DIR");
