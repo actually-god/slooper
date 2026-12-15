@@ -1620,6 +1620,8 @@ struct Editor3 {
     /// The shadow instance, owned by the GUI thread. `Option` so
     /// teardown can retire it under the loader lock exactly once.
     plugin: Option<vst3_host::Plugin>,
+    /// A refused seed permits parameter edits, but never a replacement chunk.
+    state_untrusted: bool,
     /// v36: `Some(size)` while the frame is pinned.
     fixed: Option<(i32, i32)>,
     /// VST3 parameter ids in `VstParams`-cell order.
@@ -1839,18 +1841,8 @@ unsafe fn make_editor3(
             }
         }
     };
-    // v20: restore the live instance's state chunk FIRST when it has one,
-    // then layer the cell mirror on top. A refused chunk degrades to
-    // cell-only priming.
-    if let Some(bytes) = &state {
-        if let Err(e) = plugin.load_state(bytes) {
-            if dbg {
-                eprintln!(
-                    "[vstedit3] {title}: shadow load_state refused ({e}) — cell priming only"
-                );
-            }
-        }
-    }
+    // Restore the sounding chunk first, then layer the live cells on top.
+    let state_untrusted = super::restore_shadow_state(&mut plugin, state.as_deref(), &title);
     // Prime from the sounding instance BEFORE the view exists, so the
     // editor paints its real current state, and adopt the preferred size.
     for (id, v) in &initial {
@@ -1907,6 +1899,7 @@ unsafe fn make_editor3(
     let id_cells = id_cell_index(&ids);
     Some(Editor3 {
         plugin: Some(plugin),
+        state_untrusted,
         fixed: None,
         ids,
         id_cells,
@@ -2094,7 +2087,7 @@ impl Editor3 {
                         // beat (the sticky gate serialized MB-sized
                         // states forever after one touch; the X twin
                         // carries the full comment).
-                        if self.harvest.due() {
+                        if !self.state_untrusted && self.harvest.due() {
                             if let Ok(bytes) = plugin.save_state() {
                                 if let Ok(mut cell) = self.shared.state.lock() {
                                     *cell = Some(bytes);
@@ -2149,17 +2142,14 @@ impl Editor3 {
         let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     }
 
-    /// v20/v22: serialize a shadow's component state into `shared.state`
-    /// — silent-block flush first, then `save_state` (the full PROBE FACT
-    /// rationale lives on the X twin; identical reasoning, OS-independent).
-    fn harvest3(
+    /// Flush trusted state through silent audio before saving (v20): some
+    /// plugins do not include host-set parameter values until processing.
+    fn save_harvest_chunk(
         p: &mut vst3_host::Plugin,
         sr: u32,
         dbg: bool,
         title: &str,
-        shared: &Shared,
-        edited: &std::collections::HashSet<u32>,
-    ) {
+    ) -> Option<Vec<u8>> {
         if let Err(e) = p.start_processing() {
             if dbg {
                 eprintln!("[vstedit3] {title}: state-flush start failed: {e}");
@@ -2180,38 +2170,33 @@ impl Editor3 {
             let _ = p.stop_processing();
         }
         match p.save_state() {
-            Ok(bytes) => {
-                let all = p
-                    .get_parameters()
-                    .ok()
-                    .map(|v| v.into_iter().map(|x| (x.id, x.value)));
-                super::commit_harvest(&shared.state, &shared.params, bytes, all, edited);
-            }
+            Ok(bytes) => Some(bytes),
             Err(e) => {
                 if dbg {
                     eprintln!("[vstedit3] {title}: save_state failed: {e}");
                 }
+                None
             }
         }
     }
 
-    /// v20/v22: harvest the shadow's chunk (see [`Self::harvest3`]).
-    /// v221: the STICKY gate half (`is_changed`) — periodic saves commit
-    /// only the pending half (X twin: the flush + param snapshot here is
-    /// the only path that lands host-set values in the chunk, v20).
+    /// Harvest on close even if the live snapshot already ran (v221).
+    /// A refused shadow can hand off edited parameters, never its chunk.
     fn harvest(&mut self) {
         if !self.harvest.is_changed() {
             return;
         }
         if let Some(p) = self.plugin.as_mut() {
-            Self::harvest3(
-                p,
-                self.sr,
-                self.dbg,
-                &self.title,
-                &self.shared,
-                &self.edited,
-            );
+            let bytes = if self.state_untrusted {
+                None
+            } else {
+                Self::save_harvest_chunk(p, self.sr, self.dbg, &self.title)
+            };
+            if bytes.is_none() && !self.state_untrusted {
+                return; // preserve the last live snapshot if a trusted save fails
+            }
+            let all = p.get_parameters().ok().map(|v| v.into_iter().map(|x| (x.id, x.value)));
+            super::commit_harvest(&self.shared.state, &self.shared.params, bytes, all, &self.edited);
         }
     }
 
