@@ -28692,7 +28692,10 @@ impl App {
             // Popup, so any_popup_open() is false while it is up — cover it
             // via its own state, and keep the wheel live over its layer.
             let mini_menu = self.value_menu.is_some();
-            if ctx.any_popup_open() || mini_menu {
+            // v930: the Popup::menu family (Windows menu, snap/quantize combos,
+            // context menus) registers in egui::Popup, which the legacy
+            // `any_popup_open()` memory query does not see — ask both.
+            if ctx.any_popup_open() || egui::Popup::is_any_open(&ctx) || mini_menu {
                 let hover = ctx.input(|i| i.pointer.hover_pos());
                 let over_popup = hover.is_some_and(|p| {
                     ctx.layer_id_at(p)
@@ -28706,6 +28709,19 @@ impl App {
                 if !over_popup {
                     ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
                 }
+                // v930 (card t_48c48433): the freeze above only zeroed the
+                // SMOOTHED delta; the custom wheel routers (timeline
+                // ctrl-zoom / shift-pan pre-pass, roll router, drum step,
+                // node bend) read RAW `MouseWheel` events, so ctrl/shift
+                // wheel over the menu itself zoomed/panned the grid behind
+                // it and a plain wheel off the menu still scrolled the roll.
+                // While a menu is open NO custom consumer owns the wheel:
+                // drop the raw events (popup bodies — ScrollArea — read the
+                // smoothed delta, which stays live over the popup).
+                ctx.input_mut(|i| {
+                    i.events
+                        .retain(|e| !matches!(e, egui::Event::MouseWheel { .. }))
+                });
             }
         }
         // v34 R13: capture a body-click RELEASE once per frame, HERE at
@@ -126076,6 +126092,70 @@ mod tests {
                 assert_eq!(app.hscroll, h0, "{label} docked={docked}: timeline pan untouched");
             }
         }
+    }
+
+    /// v930 (card t_48c48433): an OPEN menu owns the wheel for EVERY custom
+    /// consumer, not just the smoothed-scroll freeze v39 zeroed. Windows
+    /// menu open over the roll: ctrl/shift wheel over the menu itself must
+    /// not zoom/pan the timeline, and plain/ctrl/shift wheel over the roll
+    /// canvas off the menu must not scroll/zoom the roll. Positive control:
+    /// the same gestures with the menu closed DO move the roll.
+    #[test]
+    fn v930_open_menu_owns_the_wheel_for_raw_event_routers() {
+        let mut app = headless_app("v930wheel");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        let canvas = open_roll_headless(&mut app, &ctx);
+        app.hscroll = 300.0;
+        app.piano_roll.as_mut().unwrap().vscroll_px = 500.0;
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let w = galley_at_last(&mut app, &ctx, "Windows").expect("the Windows button paints");
+        click_pt(&mut app, &ctx, w.center());
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(egui::Popup::is_any_open(&ctx), "the Windows menu is open");
+        let pr = v383_popup_rects(&ctx)
+            .into_iter()
+            .next()
+            .expect("a foreground popup layer");
+        let on_popup = pr.center();
+        assert_eq!(
+            ctx.layer_id_at(on_popup).map(|l| l.order),
+            Some(egui::Order::Foreground),
+            "probe point sits on the popup layer"
+        );
+        let off_popup = if canvas.contains(canvas.center()) && !pr.contains(canvas.center()) {
+            canvas.center()
+        } else {
+            egui::pos2(canvas.left() + 40.0, canvas.bottom() - 40.0)
+        };
+        assert!(!pr.contains(off_popup) && canvas.contains(off_popup));
+        let snap = |a: &App| v385_snap(a);
+        let s0 = (snap(&app), app.hscroll);
+        for (label, m) in [("ctrl", v580_ctrl()), ("shift", shift), ("plain", egui::Modifiers::NONE)] {
+            for (where_, p) in [("over popup", on_popup), ("off popup", off_popup)] {
+                v580_notch(&mut app, &ctx, m, p, 1.0);
+                if !egui::Popup::is_any_open(&ctx) {
+                    // a plain wheel over the menu may legitimately end nothing,
+                    // but must never close it either
+                    panic!("{label} wheel {where_}: the menu closed");
+                }
+                assert_eq!((snap(&app), app.hscroll), s0, "{label} wheel {where_} moved a router behind the open menu");
+            }
+        }
+        // positive control: menu closed, ctrl+wheel over the roll zooms it.
+        egui::Popup::close_all(&ctx);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(!egui::Popup::is_any_open(&ctx));
+        v580_notch(&mut app, &ctx, v580_ctrl(), off_popup, 1.0);
+        assert!(
+            snap(&app).1 > s0.0 .1,
+            "control: ctrl+wheel over the roll zooms it once the menu is closed"
+        );
     }
 
     /// v541 helper: press-drag the published bar `rect` to its far end
