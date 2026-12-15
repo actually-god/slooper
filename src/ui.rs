@@ -100313,9 +100313,10 @@ mod tests {
             "the preset delete slot wears the DESTROY token"
         );
         // --- the kit tokens are frozen at the clip-props family values
-        // (v513's CLIP_SLIDER_* — v588 adopts, no forked twin).
+        // (v513 introduced CLIP_SLIDER_*; v514 owns the current 18 px height
+        // — v588 adopts the token, no forked twin: the freeze follows kit).
         assert_eq!(crate::kit::CLIP_SLIDER_W, 130.0);
-        assert_eq!(crate::kit::CLIP_SLIDER_H, 16.0);
+        assert_eq!(crate::kit::CLIP_SLIDER_H, 18.0);
     }
 
     /// v585 pair: the picker window's bind-cell VALUE readout (trim `+6.0`,
