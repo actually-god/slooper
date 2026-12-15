@@ -172,6 +172,13 @@ pub fn registry() -> Vec<Entry> {
     ENTRIES.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Borrow one published entry by id under the read guard: no registry
+/// deep-clone (each Entry carries whole overlay/skin trees).
+pub fn with_entry<R>(id: &str, f: impl FnOnce(&Entry) -> R) -> Option<R> {
+    let g = ENTRIES.read().unwrap_or_else(|p| p.into_inner());
+    g.iter().find(|e| e.id == id).map(f)
+}
+
 pub fn generation() -> u64 {
     *GEN.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -1563,7 +1570,7 @@ impl ThemeState {
             ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
             return None;
         }
-        let entry = crate::theme::registry().into_iter().find(|e| e.id == id);
+        let entry = crate::theme::with_entry(id, Entry::clone);
         match entry {
             Some(e) if e.valid => {
                 let theme = e.theme.clone().expect("valid entry has a theme");
@@ -1645,11 +1652,11 @@ impl ThemeState {
                 return false;
             }
         }
-        let entry = crate::theme::registry().into_iter().find(|e| e.id == id);
-        let Some(e) = entry else { return false };
-        let stamp = crate::theme::stamp_of_path(std::path::Path::new(&e.file));
+        let entry = crate::theme::with_entry(&id, |e| (e.file.clone(), e.stamp));
+        let Some((file, e_stamp)) = entry else { return false };
+        let stamp = crate::theme::stamp_of_path(std::path::Path::new(&file));
         self.last_poll = Some((now, stamp));
-        if stamp != e.stamp {
+        if stamp != e_stamp {
             crate::theme::rescan(&crate::theme::default_dir());
             return true;
         }
