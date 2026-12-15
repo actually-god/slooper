@@ -28213,14 +28213,20 @@ impl App {
         // submenus must scroll inside themselves.
         {
             let ctx = ui.ctx().clone();
-            if ctx.any_popup_open() {
-                let over_popup = ctx.input(|i| {
-                    i.pointer.hover_pos().is_some_and(|p| {
-                        ctx.layer_id_at(p)
-                            // egui 0.36 has no Popup order; menus/popups own the
-                            // Foreground layer (tooltips are Tooltip).
-                            .is_some_and(|l| l.order == egui::Order::Foreground)
-                    })
+            // v541: the mini 'Set value' menu is a plain egui Window, not a
+            // Popup, so any_popup_open() is false while it is up — cover it
+            // via its own state, and keep the wheel live over its layer.
+            let mini_menu = self.value_menu.is_some();
+            if ctx.any_popup_open() || mini_menu {
+                let hover = ctx.input(|i| i.pointer.hover_pos());
+                let over_popup = hover.is_some_and(|p| {
+                    ctx.layer_id_at(p)
+                        // egui 0.36 has no Popup order; menus/popups own the
+                        // Foreground layer (tooltips are Tooltip).
+                        .is_some_and(|l| {
+                            l.order == egui::Order::Foreground
+                                || (mini_menu && l.id == egui::Id::new("value_menu"))
+                        })
                 });
                 if !over_popup {
                     ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
@@ -69290,16 +69296,24 @@ mod tests {
             "right-click on the slider opened the value menu (status: {})",
             app.status
         );
+        // v541: the mini menu is a Window, not a Popup — pin the real state.
+        assert!(app.value_menu.is_some(), "value menu state is open");
         let h1 = app.hscroll;
         // Wheel over the GRID (pointer NOT over the popup) with the menu
         // open: the panel must not scroll.
         frame(&mut app, &ctx, vec![moved(grid)]);
+        // v535 removed the right-hand cap, so a -delta wheel really pans
+        // here when unfrozen (no clamp vacuity).
+        assert!(h1 > 0.0, "baseline offset is off the left edge");
         frame(&mut app, &ctx, vec![wheel(-15.0)]);
-        // v535 retarget: the old assert_eq on hscroll only held because the
-        // right-hand clamp pinned the offset; with no cap the grid pans under
-        // this value-menu (it is not an egui Popup, so the freeze does not
-        // see it — filed as its own card). The user-visible contract stays.
-        let _ = h1;
+        assert_eq!(
+            app.hscroll, h1,
+            "wheel under an open menu must not scroll the grid"
+        );
+        for _ in 0..10 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.hscroll, h1, "smoothed wheel tail must not pan either");
         assert!(
             ctx.any_popup_open() || galley_at(&mut app, &ctx, "Set value").is_some(),
             "and the menu stays open"
