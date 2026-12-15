@@ -16,8 +16,9 @@
 //!   visible sized child OR non-sentinel pixels on the container),
 //!   `WM_CLOSE` as the close-button protocol, a Win32 message pump run on
 //!   the shared vst2-gui thread — never the UI thread. W8b adds EMBED mode
-//!   (`SLOOPER_WIN_EMBED`): the container is a `WS_CHILD` under the winit
-//!   HWND with slooper-drawn chrome; the X11 twin carries the inert seam.
+//!   (Settings switch `win_editor_embed` or the `SLOOPER_WIN_EMBED` force-
+//!   override): the container is a `WS_CHILD` under the winit HWND with
+//!   slooper-drawn chrome; the X11 twin carries the inert seam.
 //!
 //! Everything the rest of the tree touches (`EditorWindow`, `open_editor`,
 //! `pump_editors`, `probe_child`, the shadow-edit test hooks, …) resolves
@@ -233,6 +234,25 @@ pub fn editor_slot_points(size_px: (i32, i32), ppp: f32) -> (f32, f32) {
     (size_px.0.max(8) as f32 / ppp, size_px.1.max(8) as f32 / ppp)
 }
 
+/// v710: the VST3 content scale a window DPI maps to — `dpi / 96`, the
+/// Windows convention (96 dpi = 1.0, 144 = 1.5, 192 = 2.0), handed to a
+/// view's `IPlugViewContentScaleSupport`. A degenerate DPI (0 — the
+/// `GetDpiForWindow` failure value — or anything absurd) degrades to
+/// 1.0 / the clamp edges instead of an invalid factor the host library
+/// would refuse outright.
+pub fn dpi_scale_factor(dpi: u32) -> f32 {
+    if dpi == 0 {
+        return 1.0;
+    }
+    (dpi as f32 / 96.0).clamp(0.5, 8.0)
+}
+
+/// v710: the NEW DPI a `WM_DPICHANGED` carries — the X-axis DPI in the
+/// LOW word of `wParam` (the Y word equals it for every real monitor).
+pub fn dpi_from_wparam(wparam: usize) -> u32 {
+    (wparam & 0xFFFF) as u32
+}
+
 /// v456: scroll geometry for a hosted editor whose plugin-owned area is
 /// larger than the slot the chrome can offer. A native child cannot be
 /// clipped by an egui ScrollArea, so the chrome scrolls the VIEWPORT:
@@ -264,6 +284,87 @@ pub fn embed_scroll_offset_px(offset: (f32, f32), max: (f32, f32), ppp: f32) -> 
         }
     };
     (c(offset.0, max.0), c(offset.1, max.1))
+}
+
+// --------------------------------------- v750 shared VST2/VST3 twin helpers
+//
+// Byte-identical in both twins before v750 (the v364 hoist missed them):
+// `edit_rect`/`ERect`/`edit_rect_locked` (VST2 `effEditGetRect` — pure
+// `Vst2Handle::dispatch`, no OS call) and `id_cell_index`/
+// `route_param_edits3` (VST3 id -> cell routing — plugin logic, no window
+// logic). One home; the twins import them.
+
+/// VST2 `effEditGetRect` opcode (aeff.h).
+const EFF_EDIT_GET_RECT: i32 = 13;
+
+/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct ERect {
+    top: i16,
+    left: i16,
+    bottom: i16,
+    right: i16,
+}
+
+/// Query the plugin's preferred editor size via `effEditGetRect`.
+pub(crate) fn edit_rect(handle: &crate::vsthost::Vst2Handle) -> Option<(i32, i32)> {
+    let mut rect: *mut ERect = std::ptr::null_mut();
+    handle.dispatch(
+        EFF_EDIT_GET_RECT,
+        0,
+        0,
+        &mut rect as *mut *mut ERect as *mut std::ffi::c_void,
+        0.0,
+    );
+    if rect.is_null() {
+        return None;
+    }
+    let r = unsafe { *rect };
+    let w = (r.right as i32 - r.left as i32).max(0);
+    let h = (r.bottom as i32 - r.top as i32).max(0);
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// `edit_rect` under the loader lock (every GUI-thread AEffect call
+/// serializes with instantiation through it).
+pub(crate) fn edit_rect_locked(handle: &crate::vsthost::Vst2Handle) -> Option<(i32, i32)> {
+    let _loader = crate::vsthost::vst_loader_lock();
+    edit_rect(handle)
+}
+
+/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
+/// consults. Build ONCE per editor — `ids` never changes. Duplicate ids
+/// keep `Vec::position` semantics (FIRST occurrence wins) so a buggy
+/// plugin's repeated id never re-targets a later cell.
+pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
+    let mut m = std::collections::HashMap::with_capacity(ids.len());
+    for (cell, &id) in ids.iter().enumerate() {
+        m.entry(id).or_insert(cell);
+    }
+    m
+}
+
+/// The host half of VST3 editor→sound sync: an edit reported as
+/// (parameter id, normalized value) lands in the `VstParams` CELL with
+/// that id; unknown ids are dropped. Ids and cells are separate spaces —
+/// the plugin speaks ids, automation and sliders speak cell indices.
+/// `id_cells` is the [`id_cell_index`] of the editor's `ids`: whole-model
+/// edit dumps (the vendor-UI norm) route in O(batch), not O(batch×N).
+pub(crate) fn route_param_edits3(
+    changes: Vec<(u32, f64)>,
+    id_cells: &std::collections::HashMap<u32, usize>,
+    params: &crate::vsthost::VstParams,
+) {
+    for (id, value) in changes {
+        if let Some(&cell) = id_cells.get(&id) {
+            params.set(cell, value as f32);
+        }
+    }
 }
 
 // ------------------------------------------------------ v221 harvest gate
@@ -487,14 +588,12 @@ mod seam_tests {
             "set_probe_mode",
             "container_is_viewable",
             "request_wm_delete",
-            "edit_rect",
             "EditorWindow",
             "open_editor",
             "pump_editors",
             "open_vst3_editor",
             "inject_shadow_edit",
             "mutate_shadow_model",
-            "route_param_edits3",
             "x11_available",
             "probe_child",
             // W8b embed seam (win32 = machinery, x11 = documented inert).
@@ -1162,11 +1261,12 @@ mod seam_tests {
     /// v259 (card t_de9809a4) AC1 evidence pin, CROSS-OS: opens a REAL
     /// gui-bearing CLAP through the shipped flow and proves the
     /// create/parent/show/verify path paints on the OS running the test.
-    /// Path from SLOOPER_CLAP_REAL_TEST (CI windows step); default
-    /// ~/.clap/CHOWTapeModel.clap (the FOSS JUCE plugin, acquisition
-    /// recorded on the card). Skips silently when the file is absent —
-    /// the Linux lane runs it via the ignored slow-tier invocation, the
-    /// windows CI step downloads it and runs it with the env set.
+    /// Path from SLOOPER_CLAP_REAL_TEST ONLY (no default path; the windows CI
+    /// step downloads Surge XT.clap and sets it, the Linux evidence run
+    /// points it at e.g. ~/.clap/CHOWTapeModel.clap). Skips silently when the
+    /// env is unset or the file is absent — only the ignored slow-tier
+    /// invocation with the env set is evidence (the CI step greps its
+    /// `evidence: painted` line).
     #[test]
     #[ignore = "slow-tier: dlopen+desktop"]
     fn v259_real_clap_editor_paints_any_os() {
@@ -1600,5 +1700,97 @@ mod v456_embed_scroll_tests {
         let needle_b = concat!("crate::vstedit::set_container", "_scroll(");
         assert_eq!(prod.matches(needle_a).count(), 2); // offered-slot + live-viewport re-derive
         assert_eq!(prod.matches(needle_b).count(), 2);
+    }
+}
+
+// v710: VST3 content scale (IPlugViewContentScaleSupport) on Windows.
+#[cfg(test)]
+mod v710_dpi_scale_tests {
+    use super::{dpi_from_wparam, dpi_scale_factor};
+
+    /// Active (non-comment) production lines of the win32 twin, cut at
+    /// the first test module so this pin's own needles cannot satisfy it.
+    fn win32_code() -> String {
+        let path = format!("{}/src/vstedit/win32.rs", env!("CARGO_MANIFEST_DIR"));
+        let src = std::fs::read_to_string(&path).expect("read win32.rs");
+        // win32.rs's test module is `#[cfg(all(test, windows))]`.
+        let body = src.split("\n#[cfg(all(test").next().unwrap_or("");
+        body.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn v710_dpi_maps_to_the_windows_scale_convention() {
+        assert_eq!(dpi_scale_factor(96), 1.0);
+        assert_eq!(dpi_scale_factor(120), 1.25);
+        assert_eq!(dpi_scale_factor(144), 1.5);
+        assert_eq!(dpi_scale_factor(192), 2.0);
+        assert_eq!(dpi_scale_factor(384), 4.0);
+    }
+
+    #[test]
+    fn v710_degenerate_dpi_never_yields_an_invalid_factor() {
+        // GetDpiForWindow returns 0 on failure -> neutral 1.0.
+        assert_eq!(dpi_scale_factor(0), 1.0);
+        // Absurd values clamp inside the range vst3-host accepts (> 0, finite).
+        assert_eq!(dpi_scale_factor(1), 0.5);
+        assert_eq!(dpi_scale_factor(u32::MAX), 8.0);
+        for d in [0u32, 1, 95, 96, 97, 4000, u32::MAX] {
+            let f = dpi_scale_factor(d);
+            assert!(f.is_finite() && f > 0.0, "dpi {d} -> {f}");
+        }
+    }
+
+    #[test]
+    fn v710_wm_dpichanged_wparam_low_word_is_the_new_dpi() {
+        // wParam = MAKELONG(dpiX, dpiY); only the X word is read.
+        assert_eq!(dpi_from_wparam((144usize << 16) | 144), 144);
+        assert_eq!(dpi_from_wparam((96usize << 16) | 192), 192);
+        assert_eq!(dpi_from_wparam(0), 0);
+    }
+
+    #[test]
+    fn v710_win32_vst3_attach_offers_the_scale_before_the_view_attaches() {
+        let code = win32_code();
+        let mk = code.find("unsafe fn make_editor3(").expect("make_editor3");
+        let body = &code[mk..];
+        let offer = body
+            .find(concat!("offer_content_scale(&mut ", "plugin, win"))
+            .expect("make_editor3 must offer the container DPI to the VST3 view");
+        let open = body
+            .find(concat!("plugin.open_", "editor("))
+            .expect("open_editor call");
+        assert!(offer < open, "scale is offered BEFORE the view attaches");
+        // The offer goes through the pure helper + the host-library setter.
+        assert_eq!(code.matches(concat!("super::dpi_scale_", "factor(dpi)")).count(), 1);
+        assert_eq!(code.matches(concat!("plugin.set_editor_scale_", "factor(factor)")).count(), 1);
+        assert_eq!(code.matches(concat!("GetDpiFor", "Window(win)")).count(), 1);
+    }
+
+    #[test]
+    fn v710_win32_dpichanged_reoffers_the_scale_on_the_editor_pump() {
+        let code = win32_code();
+        // The window procedure only RECORDS (never calls into the plugin)...
+        let proc_at = code.find("WM_DPICHANGED => {").expect("WM_DPICHANGED arm");
+        let arm = &code[proc_at..proc_at + 600];
+        assert!(arm.contains(concat!("note_dpi(win, super::dpi_from_", "wparam(wparam.0))")));
+        assert!(!arm.contains("offer_content_scale"), "never call the plugin from the wndproc");
+        // ...and the VST3 Live pump consumes it exactly once.
+        assert_eq!(code.matches(concat!("take_dpi_", "change(self.win)")).count(), 1);
+        assert_eq!(code.matches(concat!("offer_content_scale_", "dpi(plugin, dpi, self.dbg")).count(), 1);
+    }
+
+    #[test]
+    fn v710_vst2_and_x11_paths_are_untouched() {
+        let x = std::fs::read_to_string(format!(
+            "{}/src/vstedit/x11.rs",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        assert!(!x.contains(concat!("set_editor_scale_", "factor")));
+        // Exactly ONE offer site in the win32 twin: the VST3 shadow editor.
+        assert_eq!(win32_code().matches(concat!("set_editor_scale_", "factor(")).count(), 1);
     }
 }

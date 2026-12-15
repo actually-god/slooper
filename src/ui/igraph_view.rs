@@ -870,8 +870,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// The columns are slooper instances ONLY (externals are stub labels),
-    /// default = connected slots only, MIDI rows appear with the toggle.
+    /// `columns()` is slooper instances ONLY (an external never gets an
+    /// instance column; externals appear as device columns via
+    /// `device_columns`, or as stub labels when they own no column). Pinned
+    /// by `v301_igraph_columns_model` + `v437_route_all_ui_device_columns_model`.
+    /// Default = connected slots only, MIDI rows appear with the toggle.
     #[test]
     fn v301_igraph_columns_model() {
         let snap = mock_snapshot();
@@ -894,8 +897,38 @@ pub(crate) mod tests {
         assert_eq!(peer_count(&snap), 1);
     }
 
+    /// v820 (card t_b12f0fb0): an external that owns a device column is drawn
+    /// as a node, so its wire is a CURVE, not a stub. Pins the rule the
+    /// corrected `layout` doc names, against the real `layout()` output.
+    #[test]
+    fn v820_igraph_device_external_wire_is_curve_not_stub() {
+        let mut snap = mock_snapshot();
+        // Give the external `carla` (node 2) an audio input so it owns a device column.
+        snap.nodes[2].ports = vec![crate::igraph::NodePort {
+            short: "in_1".into(),
+            is_output: false,
+            kind: crate::igraph::PortKind::Audio,
+            physical: true,
+        }];
+        let mut cols = columns(&snap, false, false);
+        cols.extend(device_columns(&snap, false));
+        let (_, geos, _) = layout(&snap, cols, false);
+        let carla_wire = geos
+            .iter()
+            .find(|g| matches!(&g.geo, Geo::Curve(_)) && !g.midi)
+            .map(|_| true);
+        assert!(carla_wire.is_some(), "carla owns a device column: its wire must be a curve");
+        assert!(
+            !geos.iter().any(|g| matches!(&g.geo, Geo::Stub { label, .. } if label.starts_with("carla:"))),
+            "no stub is drawn for an external that owns a device column"
+        );
+    }
+
     /// Edge geometry: curves anchor on the rows' outer edges at the row's
-    /// centre; an external wire is a stub with its own gutter + label.
+    /// centre. A wire to an external is a stub (own gutter + label) ONLY
+    /// when that external owns no device column; an external with a device
+    /// column is drawn as a node and its wires are curves (v437 rule, see
+    /// `layout`'s `dev_nodes`).
     #[test]
     fn v301_igraph_layout_geometry_and_edges_anchor_on_rows() {
         let snap = mock_snapshot();

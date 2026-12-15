@@ -312,8 +312,22 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
             // ~zero error and the strict-less scan picked the EARLIEST
             // (lo = base - search/2) every frame, so the analysis cursor
             // crept backwards and a "compressed" stretch came out LONGER
-            // than the source. The penalty is negligible against real
-            // signal errors (hundreds) and only decides exact ties.
+            // than the source. The penalty only decides near-exact ties.
+            // v720: it is scaled by the reference window's MEAN SQUARE
+            // (`err` scales with gain^2, so the old absolute 1e-6 vanished
+            // on quiet clips: 220 Hz tone + noise at factor 0.86, 48000 ->
+            // 41984 samples at unit gain but 42304 at gain <= 0.3, with a
+            // different frame alignment). Now the same clip stretches
+            // identically at any level; the floor keeps digital silence
+            // (all-zero err) tie-broken toward the target too.
+            let ms = (0..(h / 2))
+                .map(|u| {
+                    let v = x[a - h / 2 + u] as f64;
+                    v * v
+                })
+                .sum::<f64>()
+                / (h / 2) as f64;
+            let pen = 1e-6 * ms.max(1e-30);
             let mut best_score = f64::MAX;
             for cand in (lo..=hi).step_by(2) {
                 let mut err = 0.0f64;
@@ -322,7 +336,7 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
                     err += d * d;
                 }
                 let dev = cand.abs_diff(base) as f64;
-                let score = err + dev * dev * 1e-6;
+                let score = err + dev * dev * pen;
                 if score < best_score {
                     best_score = score;
                     best = cand;
@@ -765,6 +779,37 @@ mod tests {
             }
             let (f0, f) = (zc_freq(&s, 48_000), zc_freq(&o, 48_000));
             assert!((f - f0).abs() < 0.08 * f0, "pitch kept: {f0} -> {f}");
+        }
+    }
+
+    /// v720: the same clip must stretch the same way at ANY level. The v63
+    /// tie-break penalty was absolute while the continuity error scales with
+    /// gain^2, so quiet material lost the tie-break (longer output, different
+    /// frame alignment). Measured pre-fix: 220 Hz tone + noise, factor 0.86,
+    /// 48000 -> 41984 samples at unit gain, 42304 at gain <= 0.3.
+    #[test]
+    fn v720_wsola_length_and_alignment_independent_of_gain() {
+        let mut st = 777u32;
+        let base: Vec<f32> = (0..48_000)
+            .map(|i| {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = (st >> 8) as f32 / 8_388_608.0 - 1.0;
+                0.3 * n + 0.5 * (i as f32 * 2.0 * std::f32::consts::PI * 220.0 / 48_000.0).sin()
+            })
+            .collect();
+        let edit = |f: f32| SampleEdit { stretch: f, preserve_pitch: true, ..Default::default() };
+        for factor in [0.86f32, 0.6, 1.3] {
+            let r1 = render(&base, 48_000, &edit(factor));
+            let ratio = r1.len() as f64 / base.len() as f64;
+            assert!((ratio - factor as f64).abs() < 0.08, "unit-gain ratio {factor}: {ratio}");
+            let peak = r1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for g in [0.3f32, 0.03, 1e-3] {
+                let xs: Vec<f32> = base.iter().map(|v| v * g).collect();
+                let rg = render(&xs, 48_000, &edit(factor));
+                assert_eq!(rg.len(), r1.len(), "factor {factor} gain {g}: length differs with level");
+                let worst = rg.iter().zip(&r1).fold(0.0f32, |m, (a, b)| m.max((a - g * b).abs()));
+                assert!(worst < 1e-2 * g * peak.max(1e-3), "factor {factor} gain {g}: alignment differs, worst {worst}");
+            }
         }
     }
 
