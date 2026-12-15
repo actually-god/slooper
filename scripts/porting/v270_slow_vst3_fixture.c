@@ -559,7 +559,8 @@ static const void* VT_FAC[7] = {
 static Slot g_factory = { VT_FAC, 0 };
 
 /* ---- module exports (Linux: ModuleEntry/ModuleExit REQUIRED by the
- * host loader; Windows: GetPluginFactory REQUIRED, the rest harmless) ---- */
+ * host loader; Windows: GetPluginFactory REQUIRED; InitDll/ExitDll are optional there and
+ * ModuleEntry/ModuleExit are never looked up, see vst3-host module_loader) ---- */
 FX_API int ModuleEntry(void* handle) { (void)handle; return 1; }
 FX_API void ModuleExit(void) {}
 FX_API void* GetPluginFactory(void) { return (void*)&g_factory; }
