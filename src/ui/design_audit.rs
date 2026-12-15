@@ -347,7 +347,6 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_VEL_TICK_BAR: Color32 = Color32::from_gray(52);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
     ("ui.rs", "const COL_VEL_REF_LINE: Color32 = Color32::from_rgba_premultiplied(28, 34, 42, 90);", 1), // v232 velocity-lane palette home (card t_7f07b51a; ppp/mf/fff lines y-pinned by v232_vel_lane_furniture_paints)
     ("ui.rs", "const COL_VEL_REF_TXT: Color32 = Color32::from_rgba_premultiplied(94, 104, 119, 160);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
-    ("ui.rs", "const COL_VEL_LABEL: Color32 = Color32::from_gray(110);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
     ("ui.rs", "const COL_VEL_EDGE: Color32 = Color32::from_rgb(165, 210, 255);", 1), // v232 velocity-lane palette home (card t_7f07b51a; law-pixel cap pinned by v232_vel_bars_alpha_and_top_edge_scale_with_velocity)
     ("ui.rs", "const COL_VEL_EDGE_SEL: Color32 = Color32::from_rgb(255, 236, 140);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
     ("ui.rs", "const COL_VEL_BASELINE: Color32 = Color32::from_gray(85);", 1), // v232 velocity-lane palette home (card t_7f07b51a; rail y-pinned by v232_vel_lane_furniture_paints)
@@ -398,7 +397,6 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_LOOP_BAND: Color32 = Color32::from_rgba_premultiplied(90, 150, 230, 55);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_PAD_HATCH: Color32 = Color32::from_rgba_premultiplied(10, 10, 14, 160);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_BAR_LINE: Color32 = Color32::from_gray(120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
-    ("ui.rs", "const COL_ROLL_BAR_TXT: Color32 = Color32::from_gray(150);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_BEAT_LINE: Color32 = Color32::from_gray(75);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_BEND_LANE: Color32 = Color32::from_gray(16);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_BEND_MID: Color32 = Color32::from_gray(70);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
@@ -409,8 +407,6 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_ROLL_KEY_LBL: Color32 = Color32::from_gray(225);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_ROW_LINE: Color32 = Color32::from_gray(66);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_ROW_OCT: Color32 = Color32::from_gray(95);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
-    ("ui.rs", "const COL_ROLL_SB_THUMB: Color32 = Color32::from_gray(120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
-    ("ui.rs", "const COL_ROLL_SB_TRACK: Color32 = Color32::from_black_alpha(90);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_STEP_LINE: Color32 = Color32::from_gray(45);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_SYNTH_PICK: Color32 = Color32::from_rgb(120, 190, 255);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_VALUE_DIM: Color32 = Color32::from_gray(140);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
@@ -910,7 +906,6 @@ fn v540_audit_drift_rows_drained() {
         ("COL_LOOP_BAND", "Color32::from_rgba_premultiplied(90, 150, 230, 55)"),
         ("COL_PAD_HATCH", "Color32::from_rgba_premultiplied(10, 10, 14, 160)"),
         ("COL_ROLL_BAR_LINE", "Color32::from_gray(120)"),
-        ("COL_ROLL_BAR_TXT", "Color32::from_gray(150)"),
         ("COL_ROLL_BEAT_LINE", "Color32::from_gray(75)"),
         ("COL_ROLL_BEND_LANE", "Color32::from_gray(16)"),
         ("COL_ROLL_BEND_MID", "Color32::from_gray(70)"),
@@ -921,8 +916,6 @@ fn v540_audit_drift_rows_drained() {
         ("COL_ROLL_KEY_LBL", "Color32::from_gray(225)"),
         ("COL_ROLL_ROW_LINE", "Color32::from_gray(66)"),
         ("COL_ROLL_ROW_OCT", "Color32::from_gray(95)"),
-        ("COL_ROLL_SB_THUMB", "Color32::from_gray(120)"),
-        ("COL_ROLL_SB_TRACK", "Color32::from_black_alpha(90)"),
         ("COL_ROLL_STEP_LINE", "Color32::from_gray(45)"),
         ("COL_SYNTH_PICK", "Color32::from_rgb(120, 190, 255)"),
         ("COL_VALUE_DIM", "Color32::from_gray(140)"),
