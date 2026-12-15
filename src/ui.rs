@@ -58987,18 +58987,6 @@ mod tests {
             }
         }
         let p = cp.expect("click empty canvas adds a node");
-        // v588-DIAG (temporary): the caption rows grew ~13 px above the
-        // canvas; confirm where the first add-click landed vs the node.
-        eprintln!(
-            "v588-DIAG p={p:?} nodes={:?}",
-            app.auto_edit
-                .as_ref()
-                .unwrap()
-                .nodes
-                .iter()
-                .map(|n| (n.t, n.v))
-                .collect::<Vec<_>>()
-        );
         // Right-click the NEW node (it sits exactly under p): it vanishes.
         rmb(&mut app, &ctx, p);
         frame(&mut app, &ctx, vec![]);
