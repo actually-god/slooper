@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 use crate::tempo::{TempoEditError, TempoMap};
 
+use super::mcp_transport::{opt_u64, ranged};
 use super::{App, SUBDIVISIONS};
 
 /// Highest 1-based bar a section may start on (keeps sample math sane).
@@ -114,27 +115,10 @@ pub fn register(v: &mut Vec<ToolDef>) {
     });
 }
 
-// ── argument helpers ──────────────────────────────────────────────────────
-
-fn opt_int(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
-    match args.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
-            ToolError::invalid(format!("{key} must be a non-negative integer, got {v}"))
-        }),
-    }
-}
+// ── argument helpers (opt_u64 / ranged: ONE home in mcp_transport) ───────
 
 fn req_int(args: &Value, key: &str) -> Result<u64, ToolError> {
-    opt_int(args, key)?.ok_or_else(|| ToolError::invalid(format!("{key} is required")))
-}
-
-fn ranged(args: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u32>, ToolError> {
-    match opt_int(args, key)? {
-        None => Ok(None),
-        Some(n) if (lo..=hi).contains(&n) => Ok(Some(n as u32)),
-        Some(n) => Err(ToolError::out_of_range(format!("{key} must be {lo}..={hi}, got {n}"))),
-    }
+    opt_u64(args, key)?.ok_or_else(|| ToolError::invalid(format!("{key} is required")))
 }
 
 /// The four sectional fields, validated (None = not given).
@@ -146,7 +130,7 @@ struct Fields {
 }
 
 fn fields(args: &Value) -> Result<Fields, ToolError> {
-    let den = match opt_int(args, "den")? {
+    let den = match opt_u64(args, "den")? {
         None => None,
         Some(d) if DENS.contains(&(d.min(u32::MAX as u64) as u32)) => Some(d as u32),
         Some(d) => {
@@ -165,7 +149,7 @@ fn fields(args: &Value) -> Result<Fields, ToolError> {
 
 /// 1-based `bar` -> 0-based start bar.
 fn bar_arg(args: &Value, key: &str, min: u64) -> Result<Option<u32>, ToolError> {
-    match opt_int(args, key)? {
+    match opt_u64(args, key)? {
         None => Ok(None),
         Some(b) if (min..=MAX_BAR).contains(&b) => Ok(Some((b - 1) as u32)),
         Some(b) if b == 1 && min > 1 => Err(ToolError::invalid(
