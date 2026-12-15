@@ -95,6 +95,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_Security",
+    # v840: BCryptGenRandom for the MCP endpoint token (src/mcp/mod.rs).
+    "Win32_Security_Cryptography",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",
     "Win32_Graphics_Gdi",
