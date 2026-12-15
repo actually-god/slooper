@@ -336,9 +336,8 @@ pub fn palette_from_chrome(chrome: &std::collections::BTreeMap<&'static str, [u8
 }
 
 /// The palette painters read: the active theme's, else `BUILTIN`.
-/// THEME-3 migrates the ~150 themable painter sites onto this reader;
-/// until then it has no in-tree caller (the engine lands the read side).
-#[allow(dead_code)]
+/// The themable painter sites (ui.rs, ui/igraph_view.rs, fxgui.rs, ...)
+/// read it; only [`set_active_palette`] writes it.
 pub fn active_palette() -> Palette {
     ACTIVE.with(|a| a.borrow().as_ref().map_or(Palette::BUILTIN, |x| x.palette))
 }
