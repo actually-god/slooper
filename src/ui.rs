@@ -8683,6 +8683,11 @@ impl App {
             self.snap_custom = None;
             back.push(format!("snap back to {}", self.snap_label()));
         }
+        // Header and roll deletions can run while the automation editor
+        // holds its own live pick, separate from the saved App mirror.
+        if let Some(ed) = self.auto_edit.as_mut().filter(|ed| ed.snap_custom == Some(n)) {
+            ed.snap_custom = None;
+        }
         if self.auto_snap_custom == Some(n) {
             self.auto_snap_custom = None;
             back.push(format!(
@@ -16274,6 +16279,7 @@ impl App {
                              snap selector)",
                         );
                     if let Some(n) = a_del {
+                        // auto_pass has taken the editor out of App for this paint.
                         if ed.snap_custom == Some(n) {
                             ed.snap_custom = None;
                         }
@@ -125770,6 +125776,51 @@ mod tests {
         assert_eq!(snap.snap_custom_presets, vec![9], "gone from Config");
         assert_eq!((snap.snap_custom, snap.q_custom, snap.auto_snap_custom), (None, None, None));
         assert!(galley_centers(&mut app, &ctx, "1/7", true).is_empty(), "row gone next frame");
+    }
+
+    #[test]
+    fn v989_header_delete_updates_open_automation_grid() {
+        for (pick, remaining) in [(7, None), (9, Some(9))] {
+            let mut app = headless_app("v989autodel");
+            let ctx = egui::Context::default();
+            app.snap_on = true;
+            app.snap_sub = 2;
+            app.q_sub = 1;
+            app.snap_custom_presets = vec![7, 9];
+            app.auto_snap_sub = 3;
+            app.auto_snap_custom = Some(pick);
+            clear_canvas(&mut app);
+            frame(&mut app, &ctx, vec![]);
+            for w in 0..win_count(&app) {
+                set_visible(&mut app, w, false);
+            }
+            v26_manager_open(&mut app, &ctx);
+            v26_settle(&mut app, &ctx);
+            let saved_label = format!("1/{pick}");
+            assert_eq!(app.auto_edit.as_ref().unwrap().snap_denom(), pick);
+            assert_eq!(galleys_all(&mut app, &ctx, &saved_label).len(), 1);
+
+            // The header's label is distinct from the dock's custom pick.
+            // Unlike v393_open, don't hide the automation window.
+            let snap_label = app.snap_label();
+            let snap = galleys_all(&mut app, &ctx, &snap_label);
+            let header = snap.iter().find(|p| p.y < 100.0).expect("header snap combo");
+            click_pt(&mut app, &ctx, *header);
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            let buttons = galleys_all(&mut app, &ctx, "\u{d7}");
+            assert_eq!(buttons.len(), 2, "one delete button per preset: {buttons:?}");
+            click_pt(&mut app, &ctx, buttons[0]); // sorted 1/7 row
+            frame(&mut app, &ctx, vec![]);
+
+            assert_eq!(app.snap_custom_presets, vec![9]);
+            assert_eq!(app.auto_snap_custom, remaining);
+            let ed = app.auto_edit.as_ref().expect("automation stays open");
+            assert_eq!(ed.snap_sub, 3, "fallback subdivision is retained");
+            assert_eq!(ed.snap_denom(), grid_denom(3, remaining), "open dock grid after deletion");
+            assert_eq!(ed.snap_custom, remaining);
+            assert!(galleys_all(&mut app, &ctx, "1/7").is_empty(), "deleted fraction no longer paints");
+        }
     }
 
     /// AC2 per selector: deleting a fraction picked ONLY by one selector
