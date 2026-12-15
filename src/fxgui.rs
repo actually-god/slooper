@@ -513,9 +513,9 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
 /// thickness`) at the left end of that rect — no layout change. When the
 /// skin `replace`s, the slider handle is transparent (the
 /// `skin_scope_readout` scope) and the 3 px value track runs from the zone
-/// to the slider's right end in the theme's ring/accent tokens, the fill
-/// riding the TRUE handle position (the drag mapping is unchanged). No skin
-/// = an early return: nothing runs, built-in is byte-identical.
+/// to the slider's right end in the theme's ring/accent tokens. The accent
+/// fills the normalized fraction of that visible track; the hidden handle's
+/// travel and drag mapping are unchanged. No skin = no extra paint.
 fn knob_seam(ui: &Ui, row: Rect, norm: f32, resp: &egui::Response) -> bool {
     if crate::theme::active_skins().is_none() {
         return false;
@@ -543,10 +543,8 @@ fn knob_seam(ui: &Ui, row: Rect, norm: f32, resp: &egui::Response) -> bool {
             let p = ui.painter();
             let track = Rect::from_min_max(Pos2::new(left, y - 1.5), Pos2::new(sl.max.x, y + 1.5));
             p.rect_filled(track, 1.5, pal.knob_ring);
-            let hr = sl.height() / 2.5;
-            let x = sl.min.x + hr + norm * (sl.width() - 2.0 * hr).max(0.0);
-            if x > left + 0.5 {
-                let x = x.min(sl.max.x);
+            let x = egui::lerp(track.x_range(), norm);
+            if x > track.min.x {
                 p.rect_filled(Rect::from_min_max(track.min, Pos2::new(x, track.max.y)), 1.5, pal.accent);
             }
         }
