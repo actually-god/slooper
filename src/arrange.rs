@@ -35,8 +35,8 @@ pub struct Clip {
     /// Source samples skipped at the start (left trim).
     pub cut: u64,
     /// v34 R14: silent samples PREPENDED at the clip start — dragging the
-    /// LEFT edge past the beginning of the source no longer stops; it
-    /// pads with silence and delays the audio (mirrors how `play_len`
+    /// LEFT edge past the beginning of the source does not stop at the
+    /// source start: it pads with silence and delays the audio (mirrors how `play_len`
     /// past the source pads on the right). Always 0 for MIDI/automation
     /// clips, whose content has no left source edge.
     pub pre_pad: u64,
@@ -57,8 +57,9 @@ pub struct Clip {
     /// audio, MIDI and automation alike.
     pub color: Option<u8>,
     /// v422 (docs/TEMPO-MAP-DESIGN.md D7): tempo-section behavior —
-    /// preserve time (default, today's) or preserve rhythm. Model only
-    /// until the tm-toggle engine cards read it.
+    /// preserve time (default, today's) or preserve rhythm. The engine
+    /// reads it: a tempo-map edit re-warps every `Rhythm` audio clip
+    /// (`audio/mod.rs`, `set_tempo_map` / the v431 re-warp pass).
     pub follow: crate::tempo::Follow,
 }
 
@@ -105,8 +106,12 @@ impl Clip {
     /// span) into the left/right halves. `None` when `at` is not a valid
     /// cut point. Works identically for audio and MIDI clips: the right
     /// half keeps playing the same asset from the matching source offset.
-    /// Fades stay whole on the LEFT half (fading a fragment that no longer
-    /// ends where the fade lived would move it silently).
+    /// Each fade stays on the half where it lived: `fade_in` on the LEFT
+    /// half, `fade_out` on the RIGHT half; the new cut edge gets NO fade
+    /// (a fade is never re-anchored to a fragment edge it did not live
+    /// on — that would move it silently). A cut inside the left pad
+    /// leaves the silent stub fade-free. Pinned by
+    /// `v640_split_keeps_each_fade_on_its_own_half`.
     pub fn split_at(&self, at: u64, alen: u64) -> Option<(Clip, Clip)> {
         if at <= self.pos || at >= self.end(alen) {
             return None;
@@ -595,6 +600,33 @@ mod tests {
     /// Every test asset is 1000 samples long.
     fn alen(_asset: u32) -> u64 {
         1000
+    }
+
+    /// v640 (card t_a481f729): the `split_at` doc used to say "fades stay
+    /// whole on the LEFT half", which the code never did — fade_in stays
+    /// left, fade_out goes right, the cut edge gets none.
+    #[test]
+    fn v640_split_keeps_each_fade_on_its_own_half() {
+        let alen = 5000;
+        let c = Clip {
+            fade_in: 100,
+            fade_out: 200,
+            ..Clip::new(3, 1000)
+        };
+        let (l, r) = c.split_at(3000, alen).unwrap();
+        assert_eq!((l.fade_in, l.fade_out), (100, 0), "left keeps the fade-in only");
+        assert_eq!((r.fade_in, r.fade_out), (0, 200), "right keeps the fade-out only");
+        // Cut inside the left pad: the silent stub carries no fade, the
+        // right half keeps the fade-out.
+        let p = Clip {
+            pre_pad: 800,
+            fade_in: 100,
+            fade_out: 200,
+            ..Clip::new(3, 1000)
+        };
+        let (l, r) = p.split_at(1300, alen).unwrap();
+        assert_eq!((l.fade_in, l.fade_out), (0, 0), "silent stub is fade-free");
+        assert_eq!((r.fade_in, r.fade_out), (0, 200), "right keeps the fade-out");
     }
 
     #[test]
