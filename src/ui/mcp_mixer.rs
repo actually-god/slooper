@@ -274,7 +274,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
 
 // ── shared arg helpers ────────────────────────────────────────────────────
 
-fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
+pub(super) fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
     let t = args
         .get("track")
         .and_then(|t| t.as_u64())
