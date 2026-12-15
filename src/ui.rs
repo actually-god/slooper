@@ -5984,10 +5984,10 @@ impl App {
     }
 
     /// v363: automation-manager nudge — the SELECTED curve node. Left/Right
-    /// move its time one snap unit of the manager's own selector (snap off:
-    /// a beat in bars mode, 10 ms in seconds mode; Shift = a bar), Up/Down
-    /// its value 1 % of the target range (Shift = 10 %). Clamped between the
-    /// neighbouring nodes and the target range exactly like a drag.
+    /// move its time by the manager's snap unit (custom 1/N walks its grid
+    /// lines; snap off: a beat in bars mode, 10 ms in seconds mode; Shift =
+    /// a bar). Up/Down move its value 1 % of the range (Shift = 10 %).
+    /// Clamped between the neighbouring nodes and the target range like a drag.
     fn auto_nudge(&mut self, dx: i32, dy: i32, coarse: bool) {
         let sr = self.sample_rate.max(1);
         let bpm = self.bpm();
@@ -6014,9 +6014,24 @@ impl App {
             } else {
                 sr as f64 / 100.0
             };
-            let step = unit.round().max(1.0) as i64;
             let old = ed.nodes[idx].t;
-            let new = (old + dx as i64 * step).clamp(lo.min(hi), hi.max(lo));
+            let target = if !coarse && ed.snap_on && ed.snap_custom.is_some() {
+                // Find the nearest line before storage rounding. If that
+                // line's sample is not strictly ahead, take the adjacent one.
+                // With at least one sample per line, neither can be skipped.
+                let pitch = unit.max(1.0);
+                let k = (old as f64 / pitch).round();
+                let line = (k * pitch).round() as i64;
+                if (dx > 0 && line > old) || (dx < 0 && line < old) {
+                    line
+                } else {
+                    ((k + dx.signum() as f64) * pitch).round() as i64
+                }
+            } else {
+                let step = unit.round().max(1.0) as i64;
+                old + dx as i64 * step
+            };
+            let new = target.clamp(lo.min(hi), hi.max(lo));
             if new == old {
                 self.status = "nudge: node is against its neighbour / the curve end".into();
                 return;
@@ -16410,9 +16425,14 @@ impl App {
         let y_of = |v: f32| {
             rect.max.y - ((v - rmin) / (rmax - rmin).max(1e-9)).clamp(0.0, 1.0) * rect.height()
         };
+        let custom_snap = ed.snap_on && ed.snap_custom.is_some();
         let t_of = |x: f32| {
             let raw = ((x - rect.min.x) / rect.width()) as f64 * len as f64;
-            let q = if snap_beat {
+            let q = if snap_beat && custom_snap {
+                // Match custom arrow-nudge: round the line, not its pitch.
+                let pitch = snap_u.max(1.0);
+                ((raw / pitch).round() * pitch).round()
+            } else if snap_beat {
                 (raw / snap_u).round() * snap_u
             } else {
                 raw.round()
@@ -122907,6 +122927,72 @@ mod tests {
         assert_eq!(node(&app).t, t, "off-canvas arrows never move the curve");
     }
 
+    #[test]
+    fn v996_automation_arrow_nudge_walks_custom_sample_grid() {
+        let (mut app, ctx, c) = v406_rig("v996-auto-nudge", true, "volume");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        let unit = 60.0 * 44_100.0 * 4.0 / (121.0 * 7.0);
+        let line = |k: i32| (k as f64 * unit).round() as i64;
+        let neighbour = line(8) + 10; // line 9 lies past this neighbour
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_custom = Some(7);
+            ed.len_samples = 200_000;
+            ed.nodes[1].t = neighbour;
+        }
+        frame_keys(&mut app, &ctx, vec![moved(c.center())]);
+        let time = |app: &App| app.auto_edit.as_ref().unwrap().nodes[0].t;
+        let right = |app: &mut App| v363_key(app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        let left = |app: &mut App| v363_key(app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+
+        for k in 1..=7 {
+            right(&mut app);
+            assert_eq!(time(&app), line(k), "ArrowRight to grid line {k}");
+        }
+        for k in (0..7).rev() {
+            left(&mut app);
+            assert_eq!(time(&app), line(k), "ArrowLeft to grid line {k}");
+        }
+        let blocked = "nudge: node is against its neighbour / the curve end";
+        left(&mut app);
+        assert_eq!(time(&app), 0);
+        assert_eq!(app.status, blocked);
+
+        // A freehand position just short of a line must not skip that line.
+        app.auto_edit.as_mut().unwrap().nodes[0].t = line(8) - 1;
+        right(&mut app);
+        assert_eq!(time(&app), line(8));
+        right(&mut app);
+        assert_eq!(time(&app), neighbour - 1);
+        right(&mut app);
+        assert_eq!(time(&app), neighbour - 1);
+        assert_eq!(app.status, blocked);
+        left(&mut app);
+        assert_eq!(time(&app), line(8), "step left from the off-grid clamp");
+    }
+
+    #[test]
+    fn v996_automation_canvas_snap_shares_nudge_lines() {
+        let (mut app, ctx, _) = v406_rig("v996-auto-canvas", true, "volume");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        let len = 48_000;
+        app.auto_edit.as_mut().unwrap().snap_custom = Some(7);
+        frame(&mut app, &ctx, vec![]);
+        let rect = app.auto_canvas_rect.expect("canvas registered");
+        let point = egui::pos2(rect.min.x + rect.width() * 12_496.0 / len as f32, rect.center().y);
+        click_pt(&mut app, &ctx, point);
+        frame_keys(&mut app, &ctx, vec![moved(point)]);
+        let selected_time = |app: &App| {
+            let ed = app.auto_edit.as_ref().unwrap();
+            ed.nodes[ed.sel].t
+        };
+        assert_eq!(selected_time(&app), 12_496, "canvas snap rounds line 1 to its nearest sample");
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(selected_time(&app), 24_992, "the first arrow reaches line 2");
+    }
+
     // ---- v406 (card t_cc79bf38): automation Z+drag freehand curve ----
     fn v406_rig(tag: &str, snap_on: bool, target: &str) -> (App, egui::Context, egui::Rect) {
         let mut app = headless_app(tag);
@@ -125801,7 +125887,7 @@ mod tests {
         assert_eq!(app.auto_edit.as_ref().unwrap().snap_custom, Some(5), "re-opened dock inherits");
     }
 
-    /// The dock's node nudge resolves the custom unit (1/5 whole note).
+    /// The dock's node nudge resolves the custom grid (1/5 whole note).
     #[test]
     fn v394_automation_unit_is_the_fraction_unit() {
         let mut app = headless_app("v394autounit");
@@ -125836,7 +125922,7 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(c)]);
         v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
         let t = app.auto_edit.as_ref().unwrap().nodes[1].t;
-        assert_eq!(t, 24_000 + 19_200, "one 1/5-whole-note step (not the sixteenth's 6_000)");
+        assert_eq!(t, 38_400, "next 1/5 grid line from an off-grid start (not 24,000 + 19,200)");
         assert_eq!(app.auto_edit.as_ref().unwrap().snap_label(), "1/5");
     }
 
