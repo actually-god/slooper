@@ -22,6 +22,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Fixed
 
 - **On Windows, a stalled MIDI callback can no longer overwrite a live MIDI event.** If a MIDI device's callback thread froze mid-event, was skipped, and woke up after the input queue had wrapped around, its stale message could replace a note you had just played, and the live note was never heard. The queue now lets only one side own each slot, so the late message is simply discarded.
+- **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you
   stop it, whether the project is empty or not. The timeline grid grows
