@@ -5112,6 +5112,17 @@ impl App {
             // clip clipboard must not clobber while the user is typing.
             return;
         }
+        // v680 (card t_a8643b2c): a non-confirm DIALOG is modal for the
+        // keyboard too. Only `kit::confirm` was (v356); the save prompt,
+        // load browser, load-options chooser, track templates, export,
+        // rename / new-folder / set-value boxes and the drum-commit notice
+        // let Space start the transport, Home/End seek and Delete wipe the
+        // selection BEHIND them whenever no text field of theirs held focus
+        // (the save prompt never grabs focus at all). Same swallow-all
+        // idiom as the confirm gate; Ctrl+S / Ctrl+K already ran above.
+        if self.key_modal_open() {
+            return;
+        }
         if ccopy || ccut || cpaste {
             // While the piano roll owns the keyboard these keys belong to
             // the ROLL (handled in `piano_roll_window`) — never clips.
@@ -5164,6 +5175,42 @@ impl App {
         // the transport mid-edit was the user complaint). The roll reads
         // its own Ctrl+C/V/A/Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            // v680 (card t_a8643b2c): the playhead go-to pair is the ONE
+            // transport pair the roll has no key of its own for (Space is
+            // its preview transport) — Home / End used to be DEAD while the
+            // roll was focused. They only move the playhead (nothing
+            // destructive behind the roll), so they pass through, honouring
+            // the rebindable slots and every learn-mode swallow below.
+            if self.learning_slot.is_none()
+                && self.midi_learning_slot.is_none()
+                && self.knob_learn.is_none()
+                && self.value_learning.is_none()
+            {
+                let (gs, ge) = (
+                    self.short_keys[MidiAction::idx(MidiAction::GotoStart)],
+                    self.short_keys[MidiAction::idx(MidiAction::GotoEnd)],
+                );
+                let hit = ctx.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                            if !modifiers.command && !modifiers.ctrl && !modifiers.alt =>
+                        {
+                            if Some(*key) == gs {
+                                Some(true)
+                            } else if Some(*key) == ge {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(to_start) = hit {
+                    self.goto_edge(to_start);
+                }
+            }
+
             // v670 (card t_f1f702e9): Escape lets go of the roll's selection
             // (notes + glide + bend point) — the mirror of its Ctrl+A. Lives
             // HERE (not in the roll window body) so the confirm-dialog /
@@ -5437,6 +5484,15 @@ impl App {
                 })
                 .collect()
         });
+        // v680 (card t_a8643b2c): a Tab-focused widget (button, checkbox,
+        // slider) activates on Space / Enter inside egui itself — the same
+        // press must not ALSO fire a bound transport / edit slot (one key,
+        // two actions: the button's click AND play/stop).
+        let widget_focus = ctx.memory(|m| m.focused().is_some());
+        let pressed_keys: Vec<egui::Key> = pressed_keys
+            .into_iter()
+            .filter(|k| !(widget_focus && matches!(k, egui::Key::Space | egui::Key::Enter)))
+            .collect();
 
         // v25: GUI zoom on the keyboard — Ctrl/Cmd +/− steps 10 %,
         // Ctrl/Cmd+0 snaps back to 100 %. The Settings ▸ GUI slider's keys;
@@ -5557,6 +5613,23 @@ impl App {
         }
     }
 
+    /// v680 (card t_a8643b2c): is a keyboard-modal DIALOG open (everything
+    /// except `kit::confirm`, which has its own `pending_confirm` gate)?
+    /// While true the global shortcut router, the arrow nudge and the
+    /// focused roll's key block all stand down — see `handle_shortcuts`.
+    fn key_modal_open(&self) -> bool {
+        self.palette.is_some()
+            || self.show_save_prompt
+            || self.show_load
+            || self.show_load_opts
+            || self.show_tpl
+            || self.show_export
+            || self.rack_rename.is_some()
+            || self.rack_newsub.is_some()
+            || self.value_dialog.is_some()
+            || self.drum_commit_note.is_some()
+    }
+
     /// v363 (card t_07fb45bd): this frame's nudge key presses as
     /// `(dx, dy, coarse)` — slot order Left/Right/Up/Down, Shift = coarse.
     /// Unlike the bare-binding list this KEEPS auto-repeat (hold an arrow
@@ -5567,6 +5640,7 @@ impl App {
     /// automation) and the piano-roll key block.
     fn nudge_presses(&self, ctx: &egui::Context) -> Vec<(i32, i32, bool)> {
         if self.palette.is_some()
+            || self.key_modal_open()
             || self.pending_confirm.is_some()
             || self.learning_slot.is_some()
             || self.midi_learning_slot.is_some()
@@ -15826,7 +15900,7 @@ impl App {
         let mut action: u8 = 0; // 1=save new, 2=overwrite
         let mut open = true;
         if docked {
-            self.auto_inner(
+            self.auto_scrolled(
                 ui,
                 &mut ed,
                 &targets,
@@ -15855,7 +15929,7 @@ impl App {
                 },
                 true,
                 |app, ui| {
-                    app.auto_inner(
+                    app.auto_scrolled(
                         ui,
                         &mut ed,
                         &targets,
@@ -15876,6 +15950,49 @@ impl App {
         // Save keeps the editor open on the (now-saved) buffer; the window X
         // (or the dock header x) discards unsaved edits like the piano roll.
         self.auto_edit = if !open { None } else { Some(ed) };
+    }
+
+    /// v587 (card t_d142be9d, UI sweep automation-scroll): the manager body's
+    /// scroll frame. Below the content's natural size (the window floor is
+    /// 80x70; the canvas alone is 596x240 and the v44 `body_clipped` floor
+    /// silently CLIPPED the preset / Save rows) the body now rides the shared
+    /// `kit::solid_scroll` (law 6, the roll's v505 idiom): bars paint only on
+    /// overflow, none when it fits. Rows keep wrapping at the VIEWPORT width
+    /// (`set_max_width`) - only the canvas / unbreakable rows widen the
+    /// content into the horizontal bar. Unbounded region (auto-sized float):
+    /// no frame to scroll inside, paint straight through.
+    #[allow(clippy::too_many_arguments)]
+    fn auto_scrolled(
+        &mut self,
+        ui: &mut egui::Ui,
+        ed: &mut AutoEdit,
+        targets: &[(String, String)],
+        sr: f64,
+        bpm: u32,
+        beats: f64,
+        beat_s: f64,
+        bar_s: f64,
+        action: &mut u8,
+    ) {
+        if !ui.available_size().is_finite() {
+            return self.auto_inner(ui, ed, targets, sr, bpm, beats, beat_s, bar_s, action);
+        }
+        let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt("auto_body_scroll").auto_shrink([false, false]),
+            |ui| {
+                ui.set_max_width(w);
+                self.auto_inner(ui, ed, targets, sr, bpm, beats, beat_s, bar_s, action)
+            },
+        );
+        // Published for the v587 pin: (content size, viewport size).
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(AUTO_SCROLL_EXTENT),
+                (out.content_size, out.inner_rect.size()),
+            )
+        });
     }
 
     /// v35: automation manager body — ONE body shared by the floating
@@ -17975,7 +18092,11 @@ impl App {
         // v356: the roll's own key block honours the same confirm-modal
         // swallow (a focused roll owns Delete/Space/Ctrl+C even though
         // `handle_shortcuts` returned early for it).
-        if roll.focused && !ui.ctx().text_edit_focused() && self.pending_confirm.is_none() {
+        if roll.focused
+            && !ui.ctx().text_edit_focused()
+            && self.pending_confirm.is_none()
+            && !self.key_modal_open()
+        {
             // v22: same real-event path as `handle_shortcuts` — egui-winit
             // delivers Ctrl+C/V as Event::Copy / Event::Paste and swallows
             // the key; accept both signals here too.
@@ -32370,6 +32491,7 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 const ROLL_WIN_ID: &str = "piano_roll_win";
 /// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
 const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
+const AUTO_SCROLL_EXTENT: &str = "auto_scroll_extent";
 /// v512: (content, viewport) of the main toolbar scroll, read by the pin.
 const TOOLBAR_SCROLL_EXTENT: &str = "toolbar_scroll_extent";
 /// v512: the grid toolbar's natural single-row width (measured 1254.8 off
@@ -100022,6 +100144,28 @@ mod tests {
         (app, ctx, aidx)
     }
 
+    /// v587 (card t_d142be9d): the automation manager's body scrolls instead
+    /// of clipping. At the 80x70 floor the published scroll extent must cover
+    /// the whole natural content (canvas + preset/Save rows) and exceed the
+    /// viewport on BOTH axes; in a roomy window it must fit (no bar paints).
+    #[test]
+    fn v587_automation_body_scrolls_when_it_cannot_fit() {
+        let run = |win: [f32; 4], scr: egui::Vec2| {
+            let (mut app, ctx, _) = v585_rig("v587", scr, win, (0.5, 0.5), false);
+            for _ in 0..3 {
+                let _ = v585_galleys(&mut app, &ctx, scr);
+            }
+            ctx.data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(egui::Id::new(AUTO_SCROLL_EXTENT)))
+                .expect("auto scroll extent published")
+        };
+        let (c, v) = run([190.0, 320.0, 80.0, 70.0], egui::vec2(1440.0, 853.0));
+        assert!(c.x >= AUTO_CANVAS_W - 1.0, "content covers the canvas width: {c:?}");
+        assert!(c.y >= AUTO_CANVAS_H + 90.0, "content covers canvas + preset/Save rows: {c:?}");
+        assert!(c.x > v.x + 1.0 && c.y > v.y + 1.0, "min window overflows both axes: {c:?} vs {v:?}");
+        let (c, v) = run([20.0, 20.0, 760.0, 800.0], egui::vec2(1440.0, 853.0));
+        assert!(c.x <= v.x + 1.0 && c.y <= v.y + 1.0, "roomy window fits, no bar: {c:?} vs {v:?}");
+    }
+
     /// v585 pair: the picker window's bind-cell VALUE readout (trim `+6.0`,
     /// pan hint `R1`, tempo, plugin-param `NN%`) vs the NEXT cell's name /
     /// readout. The readout was anchored at the cell's bottom-right corner
@@ -126978,7 +127122,8 @@ mod tests {
             "strip FX chip rides kit::chip"
         );
     }
-
+    // v680: transport keys (Space / Home / End) vs dialogs, roll focus, widget focus.
+    include!("ui/v680_transport_keys_tests.rs");
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
