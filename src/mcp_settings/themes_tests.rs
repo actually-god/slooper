@@ -125,6 +125,30 @@ fn v472_reload_themes_explains_rejection() {
     assert!(has_choice(&r, "broken"));
 }
 
+#[test]
+fn v986_reload_themes_preserves_diagnostics() {
+    let sb = ThemeSandbox::new("v986-diags");
+    let mut app = headless_app("v986diags");
+    sb.write("warned", "{\n  \"slooper-theme\": 1,\n  \"mystery\": true\n}");
+    sb.write("rejected", "{\n  \"slooper-theme\": 2\n}");
+    let r = structured(&mut app, "settings.reload_themes", json!({}));
+    assert_eq!(r["rejected"], json!(1));
+    for (id, valid, severity, line, col, msg) in [
+        ("warned", true, "warning", 3, 3, "unknown key \"mystery\""),
+        ("rejected", false, "error", 2, 20, "needs slooper-theme ABI 2, this build supports 1"),
+    ] {
+        let row = per_entry(&r, id);
+        assert_eq!(row["valid"], json!(valid));
+        let file = sb.dir.join(format!("{id}.theme.jsonc"));
+        let rendered = format!("theme \"{id}\": {}:{line}:{col}: {msg}", file.display());
+        assert_eq!(row["diags"], json!([{ "severity": severity, "line": line, "col": col,
+            "msg": msg, "rendered": rendered }]));
+        if !valid {
+            assert_eq!(r["first_error"], json!(rendered));
+        }
+    }
+}
+
 /// Removing a file then reloading drops it from the choices (a stale entry
 /// would let `settings.set` pick a theme that no longer exists).
 #[test]
