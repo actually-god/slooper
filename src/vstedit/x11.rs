@@ -181,11 +181,12 @@ fn install_x_error_handler() {
 /// exist, idle-cost-zero while none do).
 static EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// v259: CLAP editors are pumped on the MAIN thread (App::update); the
-/// UI needs to know when to keep frames coming even with no animation.
+/// v259/v266: CLAP editors live on the clap-gui OWNER thread (`App::update`
+/// no longer pumps them); the UI needs to know when to keep frames coming
+/// even with no animation.
 static CLAP_EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// How many CLAP editor windows the main thread is pumping right now.
+/// How many CLAP editor windows the clap-gui owner thread is pumping right now.
 pub(crate) fn clap_editors_active() -> usize {
     CLAP_EDITORS_ACTIVE.load(Ordering::Relaxed)
 }
@@ -292,20 +293,9 @@ unsafe fn lock_wm_size(d: *mut Display, win: XWindow, size: Option<(i32, i32)>) 
 
 // VST2 editor opcodes (aeff.h / vestige.h, cross-checked against the
 // vendored vst2 crate's OpCode enum).
-const EFF_EDIT_GET_RECT: i32 = 13;
 const EFF_EDIT_OPEN: i32 = 14;
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_EDIT_IDLE: i32 = 19;
-
-/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ERect {
-    top: i16,
-    left: i16,
-    bottom: i16,
-    right: i16,
-}
 
 /// Opaque XImage handle (ZPixmap snapshot of the editor container).
 #[repr(C)]
@@ -331,7 +321,7 @@ extern "C" {
 
 /// `XWindowAttributes` (X11/X.h) treated as an opaque 136-byte buffer on
 /// x86_64: we read only two fields, `width` (offset 8) and `map_state`
-/// (offset 92), whose layout is pinned by the `v102_xattr_offsets_pinned`
+/// (offset 92), whose layout is pinned by the `v102_xattr_map_state_pin`
 /// test against the live X server. Declaring the real field types instead
 /// would depend on a 40-year-old header layout staying frozen.
 #[repr(C, align(8))]
@@ -629,29 +619,6 @@ unsafe fn content_pixels(d: *mut Display, win: XWindow, w: u32, h: u32) -> u64 {
     content
 }
 
-/// Query the plugin's preferred editor size via `effEditGetRect`.
-pub fn edit_rect(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let mut rect: *mut ERect = ptr::null_mut();
-    handle.dispatch(
-        EFF_EDIT_GET_RECT,
-        0,
-        0,
-        &mut rect as *mut *mut ERect as *mut c_void,
-        0.0,
-    );
-    if rect.is_null() {
-        return None;
-    }
-    let r = unsafe { *rect };
-    let w = (r.right as i32 - r.left as i32).max(0);
-    let h = (r.bottom as i32 - r.top as i32).max(0);
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
 /// Shared state between an `EditorWindow` handle and its `Editor` running
 /// on the VST GUI thread.
 #[derive(Clone)]
@@ -678,6 +645,7 @@ struct Shared {
 }
 
 use super::SharedPatch;
+use super::{edit_rect, edit_rect_locked, id_cell_index, route_param_edits3};
 
 impl Shared {
     fn new() -> Self {
@@ -1043,13 +1011,6 @@ unsafe fn make_editor(
         house: Instant::now(),
         dead_ticks: 0,
     })
-}
-
-/// `edit_rect` under the loader lock (every GUI-thread AEffect call
-/// serializes with instantiation through it).
-fn edit_rect_locked(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let _loader = crate::vsthost::vst_loader_lock();
-    edit_rect(handle)
 }
 
 impl Editor {
@@ -1589,36 +1550,6 @@ pub fn mutate_shadow_model(xid: u64, cell: usize, v: f32) {
     })
 }
 
-/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
-/// consults. Build ONCE per editor — `ids` never changes. Duplicate ids
-/// keep `Vec::position` semantics (FIRST occurrence wins) so a buggy
-/// plugin's repeated id never re-targets a later cell.
-pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
-    let mut m = std::collections::HashMap::with_capacity(ids.len());
-    for (cell, &id) in ids.iter().enumerate() {
-        m.entry(id).or_insert(cell);
-    }
-    m
-}
-
-/// The host half of VST3 editor→sound sync: an edit reported as
-/// (parameter id, normalized value) lands in the `VstParams` CELL with
-/// that id; unknown ids are dropped. Ids and cells are separate spaces —
-/// the plugin speaks ids, automation and sliders speak cell indices.
-/// `id_cells` is the [`id_cell_index`] of the editor's `ids`: whole-model
-/// edit dumps (the vendor-UI norm) route in O(batch), not O(batch×N).
-pub(crate) fn route_param_edits3(
-    changes: Vec<(u32, f64)>,
-    id_cells: &std::collections::HashMap<u32, usize>,
-    params: &crate::vsthost::VstParams,
-) {
-    for (id, value) in changes {
-        if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
-        }
-    }
-}
-
 /// Advance every open VST3 editor one step; called by `pump_editors` on
 /// the shared GUI-thread cadence — `service_run_loop` IS the VST3 editor's
 /// idle pump (timers + X fds registered with the host frame).
@@ -1695,7 +1626,9 @@ unsafe fn make_editor3(
     // (the instance was (re)opened from a harvested preset), then layer the
     // cell mirror on top: cells hold everything the user moved since, and
     // both come from the SAME instance the previous editor kept in sync.
-    // A refused chunk (vendor quirks) degrades to cell-only priming.
+    // A refused chunk degrades to cell-only priming — SILENT unless
+    // SLOOPER_VSTEDIT_DEBUG is set, and the shadow's own (default-based) chunk
+    // is still harvested on edit. Not reproduced yet (card t_b62210ff).
     if let Some(bytes) = &state {
         if let Err(e) = plugin.load_state(bytes) {
             if std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some() {
@@ -2704,9 +2637,11 @@ thread_local! {
     static REG4: std::cell::RefCell<Vec<EditorClap>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Pump the CLAP editor state machines. CALL EVERY FRAME from the main
-/// thread (`App::update`) — these editors live and die there (main-thread
-/// gui requirement, see [`open_clap_editor`]). Free no-op when none exist.
+/// Pump the CLAP editor state machines. Called on the clap-gui OWNER thread
+/// (claphost `clap_owner_tx` loop, v266) — these editors live and die there
+/// (main-thread gui requirement, see [`open_clap_editor`]); probe children
+/// and headless pins call it inline on their own thread. Free no-op when
+/// none exist.
 pub(crate) fn pump_clap_editors() {
     // v287 (card t_ac31c384): the host event-loop services (timer-support /
     // posix-fd / request_callback) run on the SAME thread as the editor
@@ -2896,8 +2831,9 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
-    // v259: CLAP editors are MAIN-thread state machines — the probe
-    // child's sleep loop must pump them itself (no egui loop here).
+    // v259/v266: CLAP editors are single-owner state machines — in a probe
+    // child `clap_inline` makes THIS thread the owner, so its sleep loop must
+    // pump them itself (no clap-gui thread, no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pump_clap_editors();

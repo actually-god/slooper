@@ -3,7 +3,9 @@
 //!
 //! Stored as JSON at `$XDG_CONFIG_HOME/slooper/config.json` (falling back to
 //! `~/.config/slooper/config.json`). A missing or corrupt file yields
-//! defaults; saving is best-effort (UI keeps working if the write fails).
+//! defaults; saving is best-effort (UI keeps working if the write fails) —
+//! best-effort today means the write TRUNCATES in place (open defect
+//! t_d42f52c8) and a failure is only logged to stderr (t_2fc37f4b).
 //! Unknown fields are ignored and removed fields (root loops, the old
 //! metronome-quantize toggle) simply drop out, so configs from any older
 //! build load cleanly.
@@ -1056,7 +1058,9 @@ pub struct Config {
     #[serde(default)]
     pub q_custom: Option<u32>,
     /// v391: the automation dock's custom pick (same law, for
-    /// `auto_snap_sub`). Inert until the automation selector UI wires it.
+    /// `auto_snap_sub`). Wired: `App::auto_snap_custom` is seeded from it
+    /// at boot, written back by `config_snapshot`, and edited by the
+    /// automation window's selector.
     #[serde(default)]
     pub auto_snap_custom: Option<u32>,
     /// v52 R6: one wheel tick over a note trims its velocity by this
@@ -1177,8 +1181,10 @@ pub struct Config {
     /// package). The folder is created and seeded on first use.
     #[serde(default)]
     pub fx_dir: String,
-    /// Per-track effect chains (legacy format, pre-VST-in-chain).
-    /// only when `track_chain` is absent; saves write `track_chain` only.
+    /// Per-track effect chains (legacy format, pre-VST-in-chain). Read
+    /// only when `track_chain` is absent (`Config::chain`); the session
+    /// save always writes an empty `track_fx` (the chain goes to
+    /// `track_chain`).
     #[serde(default)]
     pub track_fx: Vec<Vec<TrackFxSave>>,
     /// Per-track mixer chains: index = track, entries = chain slots in
@@ -1383,7 +1389,9 @@ pub struct Config {
     /// W8b (Windows): open plugin editors INSIDE the main window (child
     /// HWND under the winit window, slooper-drawn chrome) instead of as
     /// free top-level windows. Ignored on Linux — editors there are always
-    /// their own windows (`x11::embed_requested` is permanently false).
+    /// their own windows (`x11::embed_requested` is permanently false and
+    /// `x11::main_thread_hwnd` is None, so `App::embed_hwnd` never fills even
+    /// when a Windows-written config carries `true`).
     /// `SLOOPER_WIN_EMBED` still forces it on without touching the config
     /// (power users / CI).
     #[serde(default)]
@@ -1645,7 +1653,8 @@ fn default_roll_vel_step() -> u8 {
 
 /// v271: the pre-v271 velocity-lane height — mirrors the `ui::VEL_LANE_H`
 /// home (config.rs owns its literal like every other default; the
-/// v271_config_vel_lane_h_serde pin freezes the pair in step).
+/// `v271_config_vel_lane_h_serde_defaults` pin + `ui::tests::
+/// v271_vel_lane_default_geometry_unchanged` freeze the pair in step).
 fn default_vel_lane_h() -> f32 {
     30.0
 }
@@ -1791,8 +1800,11 @@ impl Config {
             Ok(s) => match serde_json::from_str(s) {
                 Ok(c) => c,
                 Err(e) => {
-                    // A torn/invalid write must never be silently replaced:
-                    // keep it next to the config for recovery, start fresh.
+                    // A torn/invalid file is not silently discarded: keep ONE
+                    // quarantined copy next to the config for recovery (a
+                    // second corruption replaces the first `.corrupt` — rename
+                    // overwrites, measured 2026-12-15 — and a failed rename is
+                    // ignored), then start fresh.
                     let _ = std::fs::rename(Self::path(), Self::path().with_extension("corrupt"));
                     eprintln!(
                         "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
@@ -1849,14 +1861,6 @@ impl Config {
         }
     }
 
-    /// MIDI binding for `action`, if any.
-    pub fn midi_bind(&self, a: MidiAction) -> Option<MidiBind> {
-        self.midi
-            .iter()
-            .find(|b| b.action == a)
-            .and_then(|b| b.bind)
-    }
-
     /// W12d (WINDOWS-PORT): drop every user path whose syntax belongs to
     /// the *other* OS — see [`crate::paths::path_is_foreign`] for why such
     /// strings are legal junk on the receiving OS. `Config::load` calls
@@ -1871,7 +1875,7 @@ impl Config {
     /// are deliberately NOT touched — their stale keys can never hit and
     /// dropping them would break the round trip back to the owning OS.
     /// Returns the number of dropped/blanked entries.
-    pub fn drop_foreign_paths(&mut self) -> usize {
+    fn drop_foreign_paths(&mut self) -> usize {
         let mut n = 0usize;
         for f in [&mut self.project_dir, &mut self.fx_dir] {
             if crate::paths::path_is_foreign(f) {
@@ -2470,9 +2474,6 @@ mod tests {
         assert_eq!(cfg.n_tracks, Config::default().n_tracks);
     }
 
-    /// v22 pin: plugin state chunks ride base64 through the JSON saves —
-    /// xattr storage vanished silently on vfat/external drives, which is
-    /// how plugin edits "went back to default" after closing the GUI.
     /// v51: sampler key maps ride the config session and survive old
     /// files (missing field = empty, legacy rules).
     #[test]
@@ -2496,6 +2497,9 @@ mod tests {
         assert_eq!(m.slots[0].asset, "/x/kick.wav");
     }
 
+    /// v22 pin: plugin state chunks ride base64 through the JSON saves —
+    /// xattr storage vanished silently on vfat/external drives, which is
+    /// how plugin edits "went back to default" after closing the GUI.
     #[test]
     fn v22_b64_state_roundtrip() {
         let raw: Vec<u8> = (0..=255u8).cycle().take(1000).collect();

@@ -136,13 +136,13 @@ pub fn round_up_to(pos: u64, bar: u64) -> u64 {
 pub const TRIM_FLOOR_DB: f32 = -60.0;
 
 /// dB -> linear amplitude.
-pub fn db_to_amp(db: f32) -> f32 {
+pub(crate) fn db_to_amp(db: f32) -> f32 {
     10f32.powf(db / 20.0)
 }
 
 /// First and last non-silent sample window `[start, end)` over `thr`.
 /// `None` when the buffer is pure silence.
-pub fn trim_bounds(buf: &[f32], thr: f32) -> Option<(usize, usize)> {
+pub(crate) fn trim_bounds(buf: &[f32], thr: f32) -> Option<(usize, usize)> {
     let mut start = None;
     let mut end = 0usize;
     for (i, &v) in buf.iter().enumerate() {
@@ -300,7 +300,8 @@ mod tests {
     #[test]
     fn v389_denominator_fits_one_sample_rule() {
         assert!(denominator_fits(48_000, 120, MAX_DENOMINATOR));
-        // 20 bpm @ 8 kHz is slow (fits); an absurdly low rate cannot hold 1/1024.
+        // 999 bpm @ 8 kHz: a 1/1024 note is 1.875 samples (fits); at 1 kHz it
+        // is 0.23 samples, so only the coarser 1/16 still fits.
         assert!(denominator_fits(8_000, 999, MAX_DENOMINATOR)); // 1.875 samples
         assert!(!denominator_fits(1_000, 999, MAX_DENOMINATOR));
         assert!(denominator_fits(1_000, 999, 16));
