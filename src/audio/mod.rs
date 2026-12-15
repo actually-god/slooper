@@ -1715,7 +1715,7 @@ impl Engine {
         unsafe { self.rec_bufs[i].add(off as usize).write(v) };
     }
 
-    #[allow(dead_code)] // latency-take pin readback only (v345: was pub)
+    #[cfg(test)] // v585: latency-take pin readback only (was allow(dead_code))
     #[inline]
     fn rec_read(&self, i: usize, off: u32) -> f32 {
         unsafe { *self.rec_bufs[i].add(off as usize) }
@@ -1792,13 +1792,16 @@ impl Engine {
     }
 
     /// v42: armed (not yet snapshotted) preview / loop flags — headless
-    /// tests and status hints read these; the RT reads only the snapshots.
+    /// pins read these (v585: no production reader); the RT reads only the
+    /// snapshots.
+    #[cfg(test)] // v585: in-crate pins only (zero production callers)
     pub fn rec_preview_armed(&self, i: usize) -> bool {
         self.rec_preview
             .get(i)
             .is_some_and(|a| a.load(Ordering::Relaxed))
     }
 
+    #[cfg(test)] // v585: in-crate pins only (zero production callers)
     pub fn rec_loop_armed(&self, i: usize) -> bool {
         self.rec_loop
             .get(i)
@@ -2000,12 +2003,6 @@ impl Engine {
         self.count_in_remaining() != 0 || self.count_in_request() != 0
     }
 
-    /// v439 test seam (NULL_AUDIO never runs the RT): publish a lead-in
-    /// remainder exactly the way the RT does.
-    pub fn publish_count_in_left(&self, samples: u64) {
-        self.count_in_left.store(samples, Ordering::Relaxed);
-    }
-
     /// v37 R5: mirror of "some recorder is armed" (UI publishes whenever
     /// any take/MIDI/automation recorder arms or disarms). While set, the
     /// RT transport never wraps its loop — the take window is whatever
@@ -2097,7 +2094,7 @@ impl Engine {
     /// track's amp when monitoring is on, hard zero when off. The RT mix
     /// gates through the same atomic — pinned by
     /// `monitoring_toggle_gates_live_input`.
-    #[allow(dead_code)] // observation API of that pin only (v345: was pub)
+    #[cfg(test)] // v585: observation API of that pin only (was allow(dead_code))
     fn monitor_amp(&self, sel_amp: f32) -> f32 {
         if self.monitor_on.load(Ordering::Relaxed) {
             sel_amp
@@ -2306,6 +2303,7 @@ impl Engine {
     /// v189 (MIX-SC-1): per-consumer sidechain source mask of chain slot
     /// `k` on track `t` (0 = the slot consumes the track-level feed).
     /// Out-of-range track/slot reads 0.
+    #[cfg(test)] // v585: pin readback (the UI reads its own rows; zero production callers)
     pub fn sc_slot_src(&self, t: usize, k: usize) -> u128 {
         let tbl = self.fx.lock().unwrap();
         tbl.get(t)
@@ -2369,6 +2367,7 @@ impl Engine {
     /// a track-level send OR some slot's own source list. The mixer
     /// `(SC)` tag must read through this (docs/MIXER-ROUTING.md § 9:
     /// the tag reads ONLY the SC tables, never routing).
+    #[cfg(test)] // v585: pin readback (the mixer (SC) tag reads app.sc_send + its rows)
     pub fn sc_has_incoming(&self, t: usize) -> bool {
         if self.sc_send(t) != 0 {
             return true;
@@ -2417,8 +2416,10 @@ impl Engine {
     }
 
     /// v186: true while EVERY track routes to {MASTER} only — today's
-    /// untouched (bit-exact) mix path. Cheap scan, used by tests and export;
-    /// the RT derives the same verdict from its own snapshot.
+    /// untouched (bit-exact) mix path. Cheap scan, used by pins only (v585:
+    /// no production caller); the RT derives the same verdict from its own
+    /// snapshot.
+    #[cfg(test)]
     pub fn routes_all_master(&self) -> bool {
         (0..MAX_LOOPS).all(|t| self.track_route(t) == 0 && self.track_route_master(t))
     }
@@ -2583,8 +2584,10 @@ impl Engine {
         self.clip_xf.lock().unwrap().clone()
     }
 
-    /// Readback for the UI / pins: track `t`'s (id, nodes) — default when
-    /// the table is somehow shorter than MAX_LOOPS.
+    /// Readback for pins (v585: the UI keeps its own copy): track `t`'s
+    /// (id, nodes) — default when the table is somehow shorter than
+    /// MAX_LOOPS.
+    #[cfg(test)]
     pub fn clip_xf_at(&self, t: usize) -> ClipXfCfg {
         self.clip_xf_cfg().get(t).cloned().unwrap_or_default()
     }
@@ -3034,7 +3037,8 @@ impl Engine {
         self.audio_activity.load(Ordering::Relaxed)
     }
 
-    /// Simulate one audible block (the RT tick path; test/diagnostic seam).
+    /// Simulate one audible block (the RT tick path; test seam).
+    #[cfg(test)] // v585: pins only (zero production callers)
     pub fn bump_audio_activity(&self) {
         self.audio_activity.fetch_add(1, Ordering::Relaxed);
     }
@@ -11943,7 +11947,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 "#;
 
     /// Load a test effect script into a private registry (temp dir).
-    fn v48_reg(tag: &str, file: &str, src: &str) -> (crate::fx::Registry, std::path::PathBuf) {
+    pub(super) fn v48_reg(tag: &str, file: &str, src: &str) -> (crate::fx::Registry, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("slooper-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -12407,21 +12411,8 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     /// (mask_out_l=1, mask_out_r=1), so the core routes it through the
     /// mono-fold path v_m = (v_l + v_r)/sqrt2: a centre-panned click
     /// keeps unity exactly like the v48/v95 mirror asserts absorb.
-    fn v117_proc(e: &Arc<Engine>) -> Proc {
-        let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
-        let tx = EvtTx(h);
-        new_proc(
-            tx,
-            Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
-            Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            Arc::new(crate::meter::MeterRing::new()),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            e.clone(),
-            48000,
-        )
+    pub(super) fn v117_proc(e: &Arc<Engine>) -> Proc {
+        v281_proc(e, 0)
     }
 
     fn v117_run_blocks(p: &mut Proc, len: usize, n: usize) -> Vec<f32> {
@@ -12689,8 +12680,8 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         }
     }
 
-    /// v281: the v117 RT-harness proc with an explicit input mask
-    /// (v117_proc hard-codes mask_in = 0 — no input side).
+    /// The RT-harness proc body with an explicit input mask (single home;
+    /// `v117_proc` is the mask_in = 0 — no input side — case).
     fn v281_proc(e: &Arc<Engine>, mask_in: u64) -> Proc {
         let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
         let tx = EvtTx(h);
@@ -14353,9 +14344,10 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 
     // ==== v402 (card t_baf9fa60): per-track WHOLE-CHAIN enable ============
 
-    /// Deterministic quarter-gain script (negative control: ON must move
+    /// Deterministic quarter-gain script, shared by the v402 whole-chain
+    /// pins and the v80 offline-bypass pin (negative control: ON must move
     /// the signal, else the OFF identity proves nothing).
-    const V402_QUARTER_SRC: &str = r#"include!("effect_api.rs");
+    pub(super) const QUARTER_SRC: &str = r#"include!("effect_api.rs");
 
 extern "C" fn create(_sr: f64) -> *mut core::ffi::c_void {
     Box::into_raw(Box::new(0usize)) as *mut core::ffi::c_void
@@ -14370,7 +14362,7 @@ extern "C" fn process(_s: *mut core::ffi::c_void, input: f32, _p: *const f32) ->
 static PARAMS: [EffectParamV1; 0] = [];
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
 abi: SLOOPER_EFFECT_ABI,
-name: c"V402 Quarter".as_ptr(),
+name: c"Quarter".as_ptr(),
 author: core::ptr::null(),
 description: core::ptr::null(),
 n_params: 0,
@@ -14413,7 +14405,7 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         if !crate::fx::rustc_available() {
             return;
         }
-        let (reg, dir) = v48_reg("v402off", "v402quarter", V402_QUARTER_SRC);
+        let (reg, dir) = v48_reg("v402off", "v402quarter", QUARTER_SRC);
         let e = v402_engine(&reg, true);
         let dry = v402_engine(&reg, false);
         assert!(e.chain_enabled(0), "default: every chain enabled");
@@ -14466,7 +14458,7 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         if !crate::fx::rustc_available() {
             return;
         }
-        let (reg, dir) = v48_reg("v402rt", "v402quarter", V402_QUARTER_SRC);
+        let (reg, dir) = v48_reg("v402rt", "v402quarter", QUARTER_SRC);
         let n = 256usize;
         let run = |_e: &Arc<Engine>, p: &mut Proc, blocks: usize| -> Vec<f32> {
             v117_run_blocks(p, blocks * n, n)
@@ -15159,6 +15151,25 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         // and the helper itself; the four track legs fold via chain_fold_into.
         assert_eq!(active(concat!("chain_fold_into", "(")), 5, "def + 4 export legs");
     }
+
+    /// v570 (debt sweep t_ec142056): test-helper single homes. The comment-
+    /// stripping source scanner, the quarter-gain effect script and the
+    /// RT-harness proc each have ONE definition — a copy pasted back into a
+    /// sibling module (they were byte-identical x3 / x2 / x3) fails here.
+    /// Needles are concat!-split so this pin never matches its own literal.
+    #[test]
+    fn v570_test_helpers_have_single_homes() {
+        let src = include_str!("mod.rs").replace("\r\n", "\n");
+        let count = |needle: &str| src.matches(needle).count();
+        assert_eq!(count(concat!("fn code(", "src: &str) -> String {")), 1, "code() scanner copy");
+        assert_eq!(count(concat!("const QUARTER", "_SRC: &str")), 1, "quarter-gain script copy");
+        // Test-tail `new_proc(` construction sites: v281_proc's body and the
+        // v439 rig; v117_proc and v261 delegate to v281_proc.
+        let tail = &src[src.find(concat!("#[cfg(test)]\n", "mod tests {")).unwrap()..];
+        let calls = tail.matches(concat!("= new_", "proc(")).count()
+            + tail.matches(concat!("        new_", "proc(\n")).count();
+        assert_eq!(calls, 2, "RT-harness proc construction sites");
+    }
 }
 
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
@@ -15168,6 +15179,19 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 /// Windows CI, and they went red under a sabotage of each seam.
 #[cfg(test)]
 mod w4_tests {
+    /// Source for scanning (single home for the w5/w12f/w12g scans): line
+    /// comments stripped (prose may legitimately name the symbols the pins
+    /// ban) and the test tail dropped (the pins themselves contain the
+    /// literals — counting them would be self-referential).
+    pub(super) fn code(src: &str) -> String {
+        let cut = src.find("\n#[cfg(test)]").unwrap_or(src.len());
+        src[..cut]
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Extract one indented `fn` body: from `needle` to the first line that
     /// is exactly `    }` (the fn's closing brace — body lines are >= 8).
     pub(super) fn extract_fn(src: &str, needle: &str) -> String {
@@ -15270,17 +15294,7 @@ mod w5_tests {
         include_str!("../../Cargo.toml")
     }
 
-    /// Source for scanning: line comments stripped (prose may legitimately
-    /// name the symbols the pins ban) and the test tail dropped (the pins
-    /// themselves contain the literals — counting them would be self-referential).
-    fn code(src: &str) -> String {
-        let cut = src.find("\n#[cfg(test)]").unwrap_or(src.len());
-        src[..cut]
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
+    use super::w4_tests::code;
 
     #[test]
     fn w5_backend_deps_are_cfg_gated() {
@@ -16041,14 +16055,7 @@ mod v118_tests {
 /// dispatch shapes (same style as the w5 family).
 #[cfg(test)]
 mod w12f_tests {
-    fn code(src: &str) -> String {
-        let cut = src.find("\n#[cfg(test)]").unwrap_or(src.len());
-        src[..cut]
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
+    use super::w4_tests::code;
 
     #[test]
     fn w12f_resolve_backend_matrix() {
@@ -16271,15 +16278,8 @@ mod w12f_tests {
 #[cfg(test)]
 mod w12g_tests {
     use super::*;
-
-    fn code(src: &str) -> String {
-        let cut = src.find("\n#[cfg(test)]").unwrap_or(src.len());
-        src[..cut]
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
+    use super::w4_tests::code;
+    use super::tests::{v117_proc, v48_reg, QUARTER_SRC};
 
     /// The park verdict comes back with its payload. OS-neutral proof of
     /// the Windows hot-swap's receiving end: a parked loop (NullSession)
@@ -16497,45 +16497,10 @@ mod w12g_tests {
     /// rule) — and the mute flag rides the published fx table.
     #[test]
     fn v80_offline_bypass_identity_and_table() {
-        // Deterministic quarter-gain script (negative control: an
-        // UN-muted render must visibly move, else identity proves nothing).
-        const V80_QUARTER_SRC: &str = r#"include!("effect_api.rs");
-
-extern "C" fn create(_sr: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(0usize)) as *mut core::ffi::c_void
-}
-extern "C" fn destroy(_s: *mut core::ffi::c_void) {
-    if !_s.is_null() { drop(unsafe { Box::from_raw(_s as *mut usize) }); }
-}
-extern "C" fn process(_s: *mut core::ffi::c_void, input: f32, _p: *const f32) -> f32 {
-    input * 0.25
-}
-
-static PARAMS: [EffectParamV1; 0] = [];
-pub static DESC: EffectInfoV1 = EffectInfoV1 {
-abi: SLOOPER_EFFECT_ABI,
-name: c"V80 Quarter".as_ptr(),
-author: core::ptr::null(),
-description: core::ptr::null(),
-n_params: 0,
-params: PARAMS.as_ptr(),
-create,
-destroy,
-process,
-};
-#[no_mangle]
-pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
-"#;
-// Self-contained registry (the v48_reg helper lives in another
-// test module — same recipe, 4 lines, keep this pin standalone).
-let dir = std::env::temp_dir().join(format!("slooper-v80quarter-{}", std::process::id()));
-let _ = std::fs::remove_dir_all(&dir);
-std::fs::create_dir_all(&dir).unwrap();
-std::fs::write(dir.join("v80quarter.rs"), V80_QUARTER_SRC).unwrap();
-let mut reg = crate::fx::Registry::open(dir.clone());
-reg.rescan();
-assert!(reg.desc("v80quarter").is_some(), "test effect must load");
-let desc = reg.desc("v80quarter").unwrap().clone();
+        // QUARTER_SRC is the negative control: an UN-muted render must
+        // visibly move, else the identity proves nothing.
+        let (reg, dir) = v48_reg("v80quarter", "v80quarter", QUARTER_SRC);
+        let desc = reg.desc("v80quarter").unwrap().clone();
         let mk_slot = |bypass: bool| {
             FxSlot::scripted(
                 reg.create_instance("v80quarter", 48000.0, &[]).unwrap(),
@@ -16919,19 +16884,7 @@ let desc = reg.desc("v80quarter").unwrap().clone();
                 ]),
             },
         );
-        let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
-        let mut p = new_proc(
-            EvtTx(h),
-            Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
-            Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            Arc::new(crate::meter::MeterRing::new()),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            e.clone(),
-            48000,
-        );
+        let mut p = v117_proc(&e);
         let n = 8usize;
         let track_sc = vec![0.5f32; n];
         // srows are SLOT-indexed (run_chain_block's contract): slot 1
@@ -18244,6 +18197,46 @@ let desc = reg.desc("v80quarter").unwrap().clone();
             "the false monitor_on doc claim must stay retired (v345)"
         );
     }
+
+    /// v585 (card t_292dca01) debt sweep: engine accessors with ZERO
+    /// production callers (pin readbacks only) are `#[cfg(test)]`-gated so
+    /// release builds carry no dead surface, and the unused v439
+    /// `publish_count_in_left` seam is gone (the RT stores `count_in_left`
+    /// directly; no pin or caller used the wrapper). Needles are
+    /// concat!-split (vacuity doctrine); the scan covers ONLY the
+    /// production half (everything before this module).
+    #[test]
+    fn v585_zero_caller_engine_accessors_test_gated() {
+        let src = include_str!("mod.rs");
+        let split = concat!("#[cfg(test)]\n", "mod tests {");
+        let prod = &src[..src.find(split).expect("tests module marker")];
+        let lines: Vec<&str> = prod.lines().collect();
+        for name in [
+            "rec_read",
+            "monitor_amp",
+            "rec_preview_armed",
+            "rec_loop_armed",
+            "sc_slot_src",
+            "sc_has_incoming",
+            "routes_all_master",
+            "clip_xf_at",
+            "bump_audio_activity",
+        ] {
+            let needle = format!("fn {name}(&self");
+            let at = lines
+                .iter()
+                .position(|l| l.contains(&needle) && !l.trim_start().starts_with("//"))
+                .unwrap_or_else(|| panic!("{name} declaration missing"));
+            let gated = lines[at.saturating_sub(4)..at]
+                .iter()
+                .any(|l| l.trim_start().starts_with(concat!("#[cfg(", "test)]")));
+            assert!(gated, "{name}: zero production callers => must be cfg(test) (v585)");
+        }
+        assert!(
+            !src.contains(concat!("fn publish_count_in", "_left")),
+            "the unused v439 publish seam must stay retired (v585)"
+        );
+    }
 }
 
 
@@ -19131,19 +19124,8 @@ mod v520_tests {
     }
 
     fn proc_for(e: &Arc<Engine>) -> Proc {
-        let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
-        new_proc(
-            EvtTx(h),
-            Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
-            Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            Arc::new(crate::meter::MeterRing::new()),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            e.clone(),
-            SR,
-        )
+        // v570: single RT-harness proc home (mask_in 0, 48 kHz == SR here).
+        super::tests::v117_proc(e)
     }
 
     /// Run one chain block with the engine's current transport and return

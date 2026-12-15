@@ -15,7 +15,8 @@
 //! theme. The plugin canvas fill (`KIT_BG`) deliberately stays dark in
 //! both themes: script canvas colors are dark-authored RGBA floats handed
 //! to the host verbatim, so a light canvas would silently hide them
-//! (documented for script authors in effect_api).
+//! (contributor docs: AGENT-GUIDE + THEMING-DESIGN; the script-author
+//! docs do NOT say it yet — card t_054474bf).
 
 use egui::{
     Color32, FontId, Key, Painter, PointerButton, Rect, Response, Shape, Stroke, StrokeKind,
@@ -36,6 +37,15 @@ pub(crate) const EDGE: Color32 = Color32::from_gray(58);
 pub(crate) const SEP: Color32 = Color32::from_gray(64);
 /// v174 (TS-020): the dimmer inner rule (strip-row dividers under the band).
 pub(crate) const SEP_SOFT: Color32 = Color32::from_gray(48);
+/// v565 (card t_380a6329, UI sweep roll-style): the ONE ruler bar-number
+/// style. The main grid ruler (`paint_grid*`) and the piano-roll ruler
+/// band both painted a numeral per bar, at different sizes and tones
+/// (roll 9 px gray150 vs main 10 px GRAY); both now read these two
+/// tokens. Value = the main ruler's long-standing look (egui GRAY =
+/// 160): 6.05:1 on the ruler bed (34,34,40) and 7.37:1 on the roll's
+/// ruler band (the canvas under `SB_TRACK`) - both clear the 3:1 floor.
+pub(crate) const RULER_NUM: Color32 = Color32::GRAY;
+pub(crate) const RULER_NUM_PX: f32 = 10.0;
 /// v254 (card t_2408681d): the ONE manual-scrollbar chrome family — track
 /// bed + thumb. Frozen at the piano roll's manual-bar values (the only
 /// other hand-painted bars in the app), so a hand-painted bar looks the
@@ -336,9 +346,8 @@ pub fn palette_from_chrome(chrome: &std::collections::BTreeMap<&'static str, [u8
 }
 
 /// The palette painters read: the active theme's, else `BUILTIN`.
-/// THEME-3 migrates the ~150 themable painter sites onto this reader;
-/// until then it has no in-tree caller (the engine lands the read side).
-#[allow(dead_code)]
+/// The themable painter sites (ui.rs, ui/igraph_view.rs, fxgui.rs, ...)
+/// read it; only [`set_active_palette`] writes it.
 pub fn active_palette() -> Palette {
     ACTIVE.with(|a| a.borrow().as_ref().map_or(Palette::BUILTIN, |x| x.palette))
 }
@@ -1097,9 +1106,11 @@ pub enum ModSurface {
 /// mapping. `None` = the modifier does nothing on this surface (the arbiter
 /// then leaves the cursor alone: the negative controls fall out of this).
 /// Mirrors the real handlers' modifier tests: the wheel routers use
-/// `(modifiers.command || modifiers.ctrl)` (ui.rs 26136/16056), the mix laws
-/// use `modifiers.shift` (34504/35052), the curve editor uses `!modifiers.alt`
-/// (14232).
+/// `(modifiers.command || modifiers.ctrl)` (`ui_root`'s wheel router and
+/// `roll_pass`'s wheel loop), the mix laws use `modifiers.shift`
+/// (`mixer_body` / `mix_page` wheel readers), and the automation canvas'
+/// snap bypass is `modifiers.alt` (`auto_inner`'s `snap_beat`). No line
+/// numbers are cited (ui.rs moves); the pins are the `v334_*` family.
 pub fn modifier_cursor(
     surface: ModSurface,
     modifiers: egui::Modifiers,
@@ -1108,18 +1119,18 @@ pub fn modifier_cursor(
     match surface {
         ModSurface::Arrangement => {
             if modifiers.command || modifiers.ctrl {
-                Some(C::ZoomIn) // wheel = timeline time zoom (26136)
+                Some(C::ZoomIn) // wheel = timeline time zoom (ui_root router)
             } else if modifiers.shift {
-                Some(C::AllScroll) // wheel = horizontal pan (26143/37034)
+                Some(C::AllScroll) // wheel = horizontal pan (ui_root router)
             } else {
                 None
             }
         }
         ModSurface::PianoRoll => {
             if modifiers.command || modifiers.ctrl {
-                Some(C::ZoomIn) // wheel = time zoom (16056, v305-anchored)
+                Some(C::ZoomIn) // wheel = time zoom (roll_pass, v305 pointer-anchored)
             } else if modifiers.alt {
-                // wheel = row zoom (16053) — one glyph for both zoom axes;
+                // wheel = row zoom (roll_pass) — one glyph for both zoom axes;
                 // egui's gap, documented above (not faked).
                 Some(C::ZoomIn)
             } else {
@@ -1128,14 +1139,14 @@ pub fn modifier_cursor(
         }
         ModSurface::Mixer | ModSurface::MixPage => {
             if modifiers.shift {
-                Some(C::AllScroll) // wheel = horizontal scroll (34504/35052)
+                Some(C::AllScroll) // wheel = horizontal scroll (mixer_body / mix_page)
             } else {
                 None
             }
         }
         ModSurface::Automation => {
             if modifiers.alt {
-                Some(C::Crosshair) // snap bypass = fine placement (14232)
+                Some(C::Crosshair) // snap bypass = fine placement (auto_inner snap_beat)
             } else {
                 None
             }
@@ -1181,7 +1192,8 @@ mod tests {
     fn v174_kit_signal_tokens_frozen() {
         // v174 (TS-020): the trio's indicator + console chrome tokens are
         // frozen at the pre-v174 literals (zero visual drift); v174's
-        // ui.rs scans pin the old local literals out of the surfaces.
+        // ui.rs scans (v174_surface_kit_only_scan) pin the old local literals
+        // out of the surfaces.
         assert_eq!(REC_ON, Color32::from_rgb(255, 90, 90));
         assert_eq!(WARN, Color32::from_rgb(220, 180, 120));
         assert_eq!(CLIP_LED, Color32::from_rgb(235, 60, 50));

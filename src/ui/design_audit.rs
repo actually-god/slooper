@@ -12,10 +12,14 @@
 //! count ONLY when the argument list is purely numeric — computed colors
 //! (`from_rgba_unmultiplied(c(r), ..)`) are conversions, not literals.
 //!
-//! The baseline was generated from the post-v176 tree; regenerating it is
+//! The baseline was generated from the post-v176 tree and has been edited
+//! per card since (each row's reason names its card). Regenerating it is
 //! ONLY legitimate together with a card comment justifying every added
 //! row (the audit exists so drift needs a decision, never silence).
-//! Frozen-site reasons live as comments on each row.
+//! Frozen-site reasons live as comments on each row. The `frozen drift`
+//! rows (literals whose surface pass closed without tokenizing them) were
+//! retired by card t_a2141b1d / v540: every remaining row is a named home,
+//! a data palette, or a deliberate single-site exemption with its reason.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -305,7 +309,7 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_SMAP_SEL: egui::Color32 = egui::Color32::from_rgb(46, 52, 72);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SMAP_SEL_TXT: egui::Color32 = egui::Color32::from_gray(150);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SMAP_ZONE: egui::Color32 = egui::Color32::from_gray(70);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
-    ("ui.rs", ".fill(Color32::from_rgba_premultiplied(255, 120, 120, 24))", 1), // destructive-red alpha wash; DESTROY-with-alpha adoption is the surface owner's call (audit report)
+    ("ui.rs", ".fill(Color32::from_rgba_premultiplied(255, 120, 120, 24))", 1), // destructive-red alpha wash (one site, bind_overlay); DESTROY-with-alpha token adoption deferred — t_a2141b1d
     ("ui.rs", "2 => Color32::from_rgb(255, 120, 120),", 1), // rack kind data palette single home (v176)
     ("ui.rs", "3 => Color32::from_rgb(190, 150, 255),", 1), // rack kind data palette single home (v176)
     ("ui.rs", "Color32::from_rgb(112, 122, 238),", 1), // track-hue data palette (kit.rs module doc)
@@ -347,7 +351,6 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_VEL_TICK_BAR: Color32 = Color32::from_gray(52);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
     ("ui.rs", "const COL_VEL_REF_LINE: Color32 = Color32::from_rgba_premultiplied(28, 34, 42, 90);", 1), // v232 velocity-lane palette home (card t_7f07b51a; ppp/mf/fff lines y-pinned by v232_vel_lane_furniture_paints)
     ("ui.rs", "const COL_VEL_REF_TXT: Color32 = Color32::from_rgba_premultiplied(94, 104, 119, 160);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
-    ("ui.rs", "const COL_VEL_LABEL: Color32 = Color32::from_gray(110);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
     ("ui.rs", "const COL_VEL_EDGE: Color32 = Color32::from_rgb(165, 210, 255);", 1), // v232 velocity-lane palette home (card t_7f07b51a; law-pixel cap pinned by v232_vel_bars_alpha_and_top_edge_scale_with_velocity)
     ("ui.rs", "const COL_VEL_EDGE_SEL: Color32 = Color32::from_rgb(255, 236, 140);", 1), // v232 velocity-lane palette home (card t_7f07b51a)
     ("ui.rs", "const COL_VEL_BASELINE: Color32 = Color32::from_gray(85);", 1), // v232 velocity-lane palette home (card t_7f07b51a; rail y-pinned by v232_vel_lane_furniture_paints)
@@ -398,7 +401,6 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_LOOP_BAND: Color32 = Color32::from_rgba_premultiplied(90, 150, 230, 55);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_PAD_HATCH: Color32 = Color32::from_rgba_premultiplied(10, 10, 14, 160);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_BAR_LINE: Color32 = Color32::from_gray(120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
-    ("ui.rs", "const COL_ROLL_BAR_TXT: Color32 = Color32::from_gray(150);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_BEAT_LINE: Color32 = Color32::from_gray(75);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_BEND_LANE: Color32 = Color32::from_gray(16);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_BEND_MID: Color32 = Color32::from_gray(70);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
@@ -409,8 +411,6 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_ROLL_KEY_LBL: Color32 = Color32::from_gray(225);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_ROW_LINE: Color32 = Color32::from_gray(66);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_ROW_OCT: Color32 = Color32::from_gray(95);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
-    ("ui.rs", "const COL_ROLL_SB_THUMB: Color32 = Color32::from_gray(120);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
-    ("ui.rs", "const COL_ROLL_SB_TRACK: Color32 = Color32::from_black_alpha(90);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_ROLL_STEP_LINE: Color32 = Color32::from_gray(45);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_SYNTH_PICK: Color32 = Color32::from_rgb(120, 190, 255);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
     ("ui.rs", "const COL_VALUE_DIM: Color32 = Color32::from_gray(140);", 1), // v540 named palette home (card t_a2141b1d; value frozen)
@@ -562,7 +562,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui/mcp_windows.rs", "const MIN_W: f32 = 120.0;", 1), // non-UI file ui/mcp_windows.rs: ABI/plumbing const
     ("ui.rs", "const MIX_COL_GAP: f32 = 8.0;", 1), // geometry single-home declaration
     ("ui.rs", "const MIX_COL_W: f32 = 130.0;", 1), // geometry single-home declaration
-    ("ui.rs", "const MIX_JACK_PLATE_W: f32 = 14.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): the plate's short side (vertical strip plate 14 x 30 / column plate turned 90 deg); single home read by both recorders.
+    ("ui.rs", "const MIX_JACK_PLATE_W: f32 = 14.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): the plate's short side (vertical strip plate 14 x 30 / column plate turned 90 deg); single home read by mix_page + mixer_body (the strip and column jack paints).
     ("ui.rs", "const MIX_JACK_PLATE_H: f32 = 30.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): the plate's long side; two 3.5 pt jack sockets + 8 pt spacing fit it.
     ("ui.rs", "const MIX_STRIP_JACK_X: f32 = 278.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): strip plate x from the strip's LEFT edge: right of the controls' measured 272 pt worst-case extent (probe: header row ends 272) and inside MIX_STRIP_CONTENT_W (296), so it never sits on a control and a narrow dock still reaches it by the v184 scroll.
     ("ui.rs", "const MIX_COL_JACK_Y: f32 = 328.0;", 1), // v358 ANALOG-2 (card t_4fd7b076) patch-cable jack plate geometry — PAINT-ONLY anchors the analog theme's cables ride (no widget lives there, law 1): column plate y from the column TOP: below the control stack (Route/SC row ends ~305 pt) and inside the MIX_COL_MIN_H (362) content floor.
@@ -686,7 +686,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("quantize.rs", "pub const BEATS_PER_WHOLE: u32 = 4;", 1), // v389 (t_fff2e221): non-UI grid math const, 1/N whole-note denominators
     ("quantize.rs", "pub const MAX_DENOMINATOR: u32 = 1024;", 1), // v389 (t_fff2e221): non-UI parse bound for custom 1/N
     ("project.rs", "pub const VERSION: u32 = 4;", 1), // non-UI file project.rs: ABI/plumbing const
-    ("project.rs", "pub const BASE_VERSION: u32 = 3;", 1), // v407 (card t_f9fc30c5): the version a single-section project still WRITES — format constant (zero geometry), single home read by Project::file_version
+    ("project.rs", "pub const BASE_VERSION: u32 = 3;", 1), // v407 (card t_f9fc30c5): the version a single-section project still WRITES — format constant (zero geometry), single home read by Project::file_version and every single-section writer (Project::save, ui.rs build_project)
     ("vsthost.rs", "pub const VST_BLOCK: usize = 512;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub const VST_MAX_PARAMS: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "pub(crate) const MIDI_QUEUE_CAP: usize = 8192;", 1), // non-UI file vsthost.rs: ABI/plumbing const
@@ -706,7 +706,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const GRID_HSB_W_DORMANT: f32 = 2.0;", 1), // v340 (card t_7915a9b0): the grid bar's DORMANT thickness — invisible until pointer-near, hit band stays the full GRID_HSB_W (egui floating-bar law); card comment on t_7915a9b0
     ("ui.rs", "const AUTO_FIT_SCALE: f32 = 100.0;", 1), // v406 (card t_cc79bf38): automation freehand stroke -> fit_pitch_stroke unit lift (canvas y fraction x100 = percent of range) — fit-law const (zero geometry), read only by auto_commit_stroke; mirrors the NB_FIT_EPS row
     ("ui.rs", "const AUTO_FIT_EPS: f32 = 1.0;", 1), // v406 (card t_cc79bf38): automation freehand fit tolerance = 1 % of the target range — fit-law const (zero geometry), single home in auto_commit_stroke; pinned by v406_z_drag_draws_a_simplified_curve_and_undo_removes_it_in_one_step
-    ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by fit_pitch_stroke + the SIMPLE commit branch; tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
+    ("ui.rs", "const NB_FIT_EPS: f32 = 4.0;", 1), // v268 (card t_91a42416): pitch-curve SMART FIT tolerance in cents — fit-law const (zero geometry), single home read only by the CONTINUOUS commit branch of roll_inner (its fit_pitch_stroke call; the SIMPLE branch uses fit_best_segment and never reads eps); tolerance contract pinned by v268_fit_dome_fewer_nodes_than_rdp_within_band + docs/SAMPLER-PITCH.md § 4 (v268_fit_contract_doc_is_the_spec); card comment on t_2076e182
     ("meter.rs", "pub const SPEC_BAR_PITCH_PX: f32 = 3.0;", 1), // v274 (card t_eeed80df): THE bar-width law home — fixed pixel pitch (2 px bar + 1 px gap) of the master spectrum's equal-width bars; single home, mirrored by the parametric EQ analyser const (pinned equal by v274_eq_bars_mirror_width_law), tiling law pinned by v274_bar_geometry_equal_width; card comment on t_2076e182
     ("assets.rs", "pub const RACK_SCAN_BATCH: usize = 256;", 1), // v286 (card t_8fc836c2): files per streamed rack-index batch — throughput const (zero geometry), single home read only by scan_into's flush; progressive-count contract pinned by v286_rack_folder_import_never_blocks_the_frame_loop (the cfg(test) permit gate is one-permit-per-batch); card comment on t_2076e182
     ("theme/mod.rs", "pub const ABI_MAJOR: i64 = 1;", 1), // THEME-2 (card t_f90cff4d): the theme-file ABI major this build implements — loader contract const (zero geometry), single home read only by the resolver's ABI check; non-UI file theme/mod.rs: loader budget const
@@ -717,14 +717,14 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("theme/mod.rs", "pub const FLOOR_RATIO: f32 = 3.0;", 1), // THEME-2 (card t_f90cff4d): law 8 contrast floor — policy const (zero geometry), single home read only by the resolver's floor check; non-UI file theme/mod.rs: loader budget const
     ("theme/mod.rs", "pub const ID_MAX: usize = 32;", 1), // THEME-2 (card t_f90cff4d): theme-id length cap — loader budget const (zero geometry), single home read only by valid_id; non-UI file theme/mod.rs: loader budget const
     ("ui.rs", "const MSG_BUDGET: usize = 16;", 1), // v286 (card t_8fc836c2): index messages drained per job per frame by poll_rack_index — frame-budget const (zero geometry), single home inside the landing fn (bounded-drain law pinned by v286_rack_folder_import_never_blocks_the_frame_loop); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const COL_GAP: f32 = 72.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const COL_W: f32 = 168.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const COL_GAP: f32 = 72.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const COL_W: f32 = 168.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("ui/igraph_view.rs", "const DEV_W: f32 = 200.0;", 1), // v437 (card t_01ef5755): routing-graph DEVICE column width — ONE home in ui/igraph_view.rs read only by layout() (wider than COL_W for hardware port names); pinned by v437_route_all_ui_no_overlap_at_60_plus_ports; card comment on t_01ef5755
-    ("ui/igraph_view.rs", "const EXT_W: f32 = 150.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const HEAD_H: f32 = 38.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const PAD: f32 = 12.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const ROW_H: f32 = 20.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
-    ("ui/igraph_view.rs", "const STUB_LEN: f32 = 24.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout()/canvas() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const EXT_W: f32 = 150.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const HEAD_H: f32 = 38.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read by layout() / canvas() / anchor() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const PAD: f32 = 12.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const ROW_H: f32 = 20.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read by layout() / canvas() / anchor() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
+    ("ui/igraph_view.rs", "const STUB_LEN: f32 = 24.0;", 1), // v301 (card t_96fc12ea): routing-graph window canvas geometry — ONE home in ui/igraph_view.rs read only by layout() (column/row/gutter pitch of the pure layout; pinned by v301_igraph_columns_model + v301_igraph_layout_geometry_and_edges_anchor_on_rows); card comment on t_2076e182
     ("tune.rs", "pub const BUNDLED_PACK_EDO: u32 = 24;", 1), // v336 (card t_76bb6854): NOT geometry — the bundled 24-EDO pack's default-binding EDO number, caught by the mechanical const scan; ONE home for the default binding (tune::ensure_bundled_default); pinned by v336_default_binding_law; card comment on t_2076e182
     ("mcp/script.rs", "const MAX_STEPS: usize = 10_000;", 1), // v405 (card t_187e5ab5): .slscript whole-script step cap — a DoS bound on parsed script text (zero geometry), single home read only by script::parse; card comment on t_187e5ab5
     ("mcp/script_cli.rs", "const BUSY_RETRIES: usize = 5;", 1), // v410 (card t_68f91f62): -32001 retry cap, a transport pacing bound (zero geometry), single home read only by send_with_retry; design §4
@@ -736,7 +736,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("config.rs", "pub const DOCK_HIST_MAX_PX: f32 = 16384.0;", 1), // v337 (card t_5c1e5f9c): hostile-input clamp ceiling for a hand-edited history rect — persistence bound (not layout geometry), single home read by DockGeomRec::new + the restore lookup; card comment on t_5c1e5f9c
     ("config.rs", "pub const SNAP_CUSTOM_CAP: usize = 32;", 1), // v391 (card t_d0a73f9f): cap on the shared custom snap-preset list — persistence bound (zero geometry), single home read by normalize_snap_presets + pinned in v391_normalize_dedupe_sort_cap; card comment on t_d0a73f9f
     ("tempo.rs", "pub const MAX_SECTIONS: usize = 64;", 1), // v407 (card t_f9fc30c5): cap on tempo-map sections — persistence/lookup bound (zero geometry), single home read by TempoMap edit fns + from_sections; pinned in v407_tempo_edit_ops_and_repair
-    ("ui.rs", "const SNAP_SAVED_BAND_H: f32 = 150.0;", 1), // v393 (card t_d91d2384): max height of the saved-fractions list inside a snap selector POPUP (scroll band keeps the entry row on screen at SNAP_CUSTOM_CAP entries) — popup-internal, single home read only by snap_selector_body; card comment on t_d91d2384
+    ("ui.rs", "const SNAP_SAVED_BAND_H: f32 = 150.0;", 1), // v393 (card t_d91d2384): max height of the saved-fractions list inside a snap selector POPUP (scroll band keeps the entry row on screen at SNAP_CUSTOM_CAP entries) — popup-internal, single home read by snap_selector_body + snap_popup_h; card comment on t_d91d2384
     ("audio/mod.rs", "pub(crate) const EDO_VOICES: usize = 24;", 1), // v416 (card t_12453b40): NOT geometry - capacity of the per-track EDO voice table (hosted-note rotation bookkeeping), caught by the mechanical const scan; single home read only by EdoRes; pinned by v416_exhaustion_degrades_to_shared_channel_never_drops_a_note
     ("audio/mod.rs", "const EDO_RES_EPS: f32 = 1e-4;", 1), // v416 (card t_12453b40): NOT geometry - two EDO residuals closer than 0.01 cent are one pitch (may share a channel wheel); single home read only by EdoRes::pick_wire; pinned by v416_mono_and_in_tune_chords_stay_on_the_source_channel
     ("synth.rs", "pub const ENV_MAX_MS: f32 = 5000.0;", 1), // v442 (card t_64880107): NOT geometry - upper clamp (ms) of the per-recording sampler envelope times, caught by the mechanical const scan; single home read only by synth::env_params
@@ -915,7 +915,6 @@ fn v540_audit_drift_rows_drained() {
         ("COL_LOOP_BAND", "Color32::from_rgba_premultiplied(90, 150, 230, 55)"),
         ("COL_PAD_HATCH", "Color32::from_rgba_premultiplied(10, 10, 14, 160)"),
         ("COL_ROLL_BAR_LINE", "Color32::from_gray(120)"),
-        ("COL_ROLL_BAR_TXT", "Color32::from_gray(150)"),
         ("COL_ROLL_BEAT_LINE", "Color32::from_gray(75)"),
         ("COL_ROLL_BEND_LANE", "Color32::from_gray(16)"),
         ("COL_ROLL_BEND_MID", "Color32::from_gray(70)"),
@@ -926,8 +925,6 @@ fn v540_audit_drift_rows_drained() {
         ("COL_ROLL_KEY_LBL", "Color32::from_gray(225)"),
         ("COL_ROLL_ROW_LINE", "Color32::from_gray(66)"),
         ("COL_ROLL_ROW_OCT", "Color32::from_gray(95)"),
-        ("COL_ROLL_SB_THUMB", "Color32::from_gray(120)"),
-        ("COL_ROLL_SB_TRACK", "Color32::from_black_alpha(90)"),
         ("COL_ROLL_STEP_LINE", "Color32::from_gray(45)"),
         ("COL_SYNTH_PICK", "Color32::from_rgb(120, 190, 255)"),
         ("COL_VALUE_DIM", "Color32::from_gray(140)"),
