@@ -18848,6 +18848,8 @@ impl App {
         let view_w = (rect.max.x - SB - grid_x0).max(40.0);
         let view_h = (rect.height() - SB).max(40.0);
         let px_per_sec = roll.px_per_beat as f64 / sec_per_beat;
+        // v780: drawn grid step (pixel-density gate; snap math keeps step_sec).
+        let grid_step_sec = roll_grid_step_sec(step_sec, sec_per_beat, px_per_sec);
 
         // Keyboard range visible: derived from the vertical scroll.
         let v_max = (128.0 * roll.row_h - view_h).max(0.0);
@@ -18884,8 +18886,8 @@ impl App {
 
         // vertical grid: snap steps faint, beats medium, bars strong
         let visible = view_w as f64 / px_per_sec;
-        let mut tt = (roll.scroll_sec / step_sec).floor() * step_sec;
-        while tt < roll.scroll_sec + visible + step_sec {
+        let mut tt = (roll.scroll_sec / grid_step_sec).floor() * grid_step_sec;
+        while tt < roll.scroll_sec + visible + grid_step_sec {
             let x = x_of(tt);
             if x > grid_x0 {
                 let beats = tt / sec_per_beat;
@@ -18914,7 +18916,7 @@ impl App {
                     );
                 }
             }
-            tt += step_sec;
+            tt += grid_step_sec;
         }
         // keyboard strip + row lines (only rows intersecting view)
         // edo-2 (card t_cdca60c1): key labels come from the single label
@@ -19453,8 +19455,8 @@ impl App {
             // Rhythm structure inside the lane: the grid's line hierarchy
             // dimmed one step (bars read 16ths without competing).
             {
-                let mut tt = (roll.scroll_sec / step_sec).floor() * step_sec;
-                while tt < roll.scroll_sec + visible + step_sec {
+                let mut tt = (roll.scroll_sec / grid_step_sec).floor() * grid_step_sec;
+                while tt < roll.scroll_sec + visible + grid_step_sec {
                     let x = x_of(tt);
                     if x > grid_x0 && x < vel_lane.max.x {
                         let beats = tt / sec_per_beat;
@@ -19477,7 +19479,7 @@ impl App {
                             ),
                         );
                     }
-                    tt += step_sec;
+                    tt += grid_step_sec;
                 }
             }
             // Dynamic reference lines (GM velocity landmarks) + labels:
@@ -42090,6 +42092,34 @@ fn grid_snap_tier_denom(app: &App) -> Option<u32> {
             (steps > 1).then(|| quantize::denom_of_steps(steps))
         }
     }
+}
+
+/// v780 (card t_1628eb56): the piano-roll's DRAWN vertical-grid step. The
+/// snap step (`step_sec`: one sample with snap OFF, or 1/N up to 1/1024)
+/// keeps driving snapping/placement math, but painting a line per step put
+/// up to 2M LineSegments/frame on screen (sub-pixel lines carry no
+/// information). Same 4 px law as `paint_grid`: a step at least 4 px wide
+/// is drawn as is; a finer one coarsens to the finest power-of-two
+/// subdivision of the beat that still clears 4 px (the beat itself, or a
+/// multiple of it when even a beat is narrower). Beat-anchored, so beat and
+/// bar lines keep landing on grid positions.
+fn roll_grid_step_sec(step_sec: f64, sec_per_beat: f64, px_per_sec: f64) -> f64 {
+    // the paint_grid / tempo-map 4 px law (a local, not a new geometry home)
+    let min_px = 4.0;
+    if !(step_sec > 0.0) || !(px_per_sec > 0.0) || step_sec * px_per_sec >= min_px {
+        return step_sec;
+    }
+    let mut u = sec_per_beat;
+    if !(u > 0.0) {
+        return step_sec;
+    }
+    while u * px_per_sec < min_px && u < 1.0e9 {
+        u *= 2.0;
+    }
+    while u * 0.5 * px_per_sec >= min_px && u * 0.5 >= step_sec {
+        u *= 0.5;
+    }
+    u
 }
 
 /// v443 (tm-roll-axis): is the roll line at `beats` (quarter beats from the
@@ -117084,6 +117114,98 @@ mod tests {
         assert!(few > 0 && few % 2 == 0, "a normal selection keeps two caps per note (got {few})");
         app.piano_roll.as_mut().unwrap().sel_notes = (0..10_000usize).collect();
         assert_eq!(caps(&mut app, &ctx), 0, "dense select-all drops the per-note caps");
+    }
+
+    /// v780 (card t_1628eb56) rig: one roll frame at (snap_on, snap_custom,
+    /// ppb) on an EMPTY pattern; returns (ms/frame median-ish mean, number of
+    /// LineSegments painted). Tessellates like a real frame.
+    fn v780_roll_grid_frame(tag: &str, snap_on: bool, custom: Option<u32>, ppb: f32) -> (f64, usize) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        let _c = v52_roll_rig(&mut app, &ctx);
+        app.snap_on = snap_on;
+        app.snap_custom = custom;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bpm = 120;
+            r.px_per_beat = ppb;
+            r.scroll_sec = 0.0;
+        }
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let n = 3;
+        let mut segs = 0usize;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            segs = out
+                .shapes
+                .iter()
+                .filter(|cs| matches!(&cs.shape, egui::epaint::Shape::LineSegment { .. }))
+                .count();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+        }
+        (t.elapsed().as_secs_f64() * 1000.0 / n as f64, segs)
+    }
+
+    /// v780 AC1/AC2: snap OFF (1-sample step) and a 1/1024 custom step keep
+    /// the roll's painted line count bounded and the frame cheap (pre-fix:
+    /// ~2,071,156 segments / 446 ms snap OFF @ ppb 30). RED when the
+    /// `roll_grid_step_sec` gate is removed from either grid loop.
+    #[test]
+    fn v780_roll_grid_dense_steps_stay_bounded() {
+        for (tag, on, custom, ppb) in [
+            ("v780off30", false, None, 30.0f32),
+            ("v780off90", false, None, 90.0),
+            ("v780off400", false, None, 400.0),
+            ("v780c1024", true, Some(1024u32), 30.0),
+        ] {
+            let (ms, segs) = v780_roll_grid_frame(tag, on, custom, ppb);
+            eprintln!("V780 {tag}: {ms:.1} ms/frame, {segs} LineSegments");
+            assert!(segs < 5000, "{tag}: {segs} LineSegments painted (cap 5000)");
+            assert!(ms < 250.0, "{tag}: {ms:.1} ms/frame");
+        }
+    }
+
+    /// v780 AC3: the gate leaves a readable grid alone (builtin 1/16 @ ppb
+    /// 30 keeps every snap line: step 7.5 px >= 4) and the helper coarsens
+    /// ONLY sub-4px steps, to a beat-anchored power-of-two division whose
+    /// spacing clears 4 px.
+    #[test]
+    fn v780_roll_grid_step_helper_law() {
+        let spb = 0.5;
+        // readable: untouched
+        assert_eq!(roll_grid_step_sec(spb / 4.0, spb, 60.0), spb / 4.0);
+        // snap OFF (1 sample @ 48k), ppb 30 => pps 60: coarsens to 1/8 beat
+        // (7.5 px), never below 4 px, always a beat-power-of-two.
+        let g = roll_grid_step_sec(1.0 / 48000.0, spb, 60.0);
+        assert!(g * 60.0 >= 4.0 && g * 60.0 < 16.0, "drawn step {} px", g * 60.0);
+        assert!(((spb / g).log2() - (spb / g).log2().round()).abs() < 1e-9, "beat-anchored: {g}");
+        // never FINER than the snap step it replaces
+        assert!(roll_grid_step_sec(0.01, spb, 100.0) >= 0.01);
+        // degenerate inputs fall back to the raw step
+        assert_eq!(roll_grid_step_sec(0.0, spb, 60.0), 0.0);
+        assert_eq!(roll_grid_step_sec(0.001, spb, 0.0), 0.001);
+    }
+
+    /// v780 AC4 (source law): BOTH grid loops (main grid + velocity lane)
+    /// advance by the gated step, and no `tt += step_sec` remains.
+    #[test]
+    fn v780_roll_grid_loops_use_the_gated_step() {
+        let src = include_str!("ui.rs");
+        let active = |needle: &str| -> usize {
+            src.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle)).count()
+        };
+        assert_eq!(active(concat!("tt += grid_", "step_sec;")), 2, "both loops step by the gated value");
+        assert_eq!(active(concat!("tt += ", "step_sec;")), 0, "no loop may step by the raw snap step");
     }
 
     // ==== v330 (card t_61687f01): TRACK COLOR PROMINENCE — the whole-track
