@@ -124335,7 +124335,6 @@ mod tests {
                 r = run(&mut app, &ctx, sz);
             }
             let ((content, view), bars) = r;
-            eprintln!("V512DIAG {label} ruler {:?}", app.ruler_rect);
             if over {
                 assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow {view:?}");
                 assert!(bars.iter().any(|b| b.width() >= view.x - 2.0), "{label}: a scrollbar paints: {bars:?}");
