@@ -14592,7 +14592,7 @@ impl App {
                     if ui
                         .add_sized(
                             egui::vec2(74.0, 18.0),
-                            egui::Button::new(RichText::new(fx_lbl).small()),
+                            egui::Button::new(crate::kit::chip(fx_lbl)),
                         )
                         .on_hover_text(
                             "The MASTER channel's chain: the sum of every track \
@@ -39095,8 +39095,12 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // `paint` pins the negative.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        // v555 (card t_1d9ec2bf): the column's FX / synth entries wear the
+        // strip's chip style (kit::chip, the strip's reserved cell widths) -
+        // they were 13 px small_buttons, a full text step above the strip
+        // twins and the master FX chip.
         if ui
-            .small_button("FX")
+            .add_sized([MIX_STRIP_FX_W, 18.0], egui::Button::new(crate::kit::chip("FX")))
             .on_hover_text(
                 "This track's mixer chain: effects scripts and VST plugins \
                  in one ordered list",
@@ -39107,7 +39111,10 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         }
         chain_toggle_chip(ui, app, t, 18.0);
         if ui
-            .small_button(RichText::new("\u{266a} synth"))
+            .add_sized(
+                [MIX_STRIP_SYNTH_W, 18.0],
+                egui::Button::new(crate::kit::chip("\u{266a} synth")),
+            )
             .on_hover_text("This track's synthesizer \u{b7} opens the synth picker")
             .clicked()
         {
@@ -40702,7 +40709,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
 /// slot chips carry the "+N" overflow cap — see `fx_buttons`).
 fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     if ui
-        .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(RichText::new("FX").small()))
+        .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(crate::kit::chip("FX")))
         .on_hover_text(
             "This track's mixer chain: effects scripts and VST plugins in one ordered list",
         )
@@ -44885,7 +44892,10 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
                     .color(if automated {
                         crate::kit::active_palette().auto
                     } else {
-                        egui::Visuals::dark().noninteractive().text_color()
+                        // v555: the theme's own caption tone (the mix columns'
+                        // twin already reads ui.visuals()); `Visuals::dark()`
+                        // pinned this label dark-grey on a light theme.
+                        ui.visuals().noninteractive().text_color()
                     }),
             )
             .selectable(false),
@@ -125103,6 +125113,144 @@ mod tests {
         assert!(
             !prod.contains(concat!("egui::Id::new(\"mix_sb_bar", "_hover\")")),
             "the vertical bar's twin chrome stays retired"
+        );
+    }
+
+    /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
+    /// every text (string, size, colour) + the smallest filled rect under it.
+    #[allow(clippy::type_complexity)]
+    fn v555_paint(
+        app: &mut App,
+        ctx: &egui::Context,
+    ) -> Vec<(String, f32, egui::Color32, Option<egui::Rect>)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let rects: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) if r.fill != egui::Color32::TRANSPARENT => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let mut v = Vec::new();
+        for cs in out.shapes.iter() {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                let g = t.galley.rect;
+                let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                let f = &t.galley.job.sections[0].format;
+                let fr = rects
+                    .iter()
+                    .filter(|q| q.contains(r.center()) && q.width() < 120.0)
+                    .min_by(|x, y| x.area().total_cmp(&y.area()))
+                    .copied();
+                v.push((t.galley.text().trim().to_string(), f.font_id.size, f.color, fr));
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    /// v555 (laws 6/7): the mix COLUMN's FX / synth entry buttons are the
+    /// strip's 9 px chips (`kit::chip`), not 13 px `small_button`s - same
+    /// widget kind, same text step as the strip twins and the master FX chip,
+    /// in the strip's reserved cell widths. Negative control: the strip's own
+    /// chips read the same size.
+    #[test]
+    fn v555_mixer_entry_chips_share_one_text_step() {
+        let small = {
+            let ctx = egui::Context::default();
+            ctx.global_style().text_styles[&egui::TextStyle::Small].size
+        };
+        // strip view
+        let (mut strip, sctx) = v541_strip_rig("v555s", 373.0, 2);
+        for _ in 0..3 {
+            frame(&mut strip, &sctx, vec![]);
+        }
+        let st = v555_paint(&mut strip, &sctx);
+        let sfx = st.iter().find(|t| t.0 == "FX").expect("strip FX chip");
+        let sroute = st.iter().find(|t| t.0 == "Route").expect("strip Route chip");
+        assert_eq!(sfx.1, small, "strip FX chip = the Small text step");
+        assert_eq!(sroute.1, small, "strip Route chip = the Small text step");
+        let ssynth = st.iter().find(|t| t.0.starts_with('\u{266a}')).expect("strip synth chip");
+        assert_eq!(ssynth.1, small, "strip synth chip = the Small text step");
+        // columns view (+ master panel)
+        let mut app = headless_app("v555col");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = true;
+        app.n_tracks = 2;
+        v335_float_columns(&mut app, [300.0, 60.0, 700.0, 700.0]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let ct = v555_paint(&mut app, &ctx);
+        let fx: Vec<_> = ct.iter().filter(|t| t.0 == "FX").collect();
+        assert!(fx.len() >= 3, "master FX chip + one column FX per channel: {}", fx.len());
+        for t in &fx {
+            assert_eq!(t.1, small, "every FX chip (columns + master) is the Small step, got {}", t.1);
+        }
+        let synth = ct.iter().find(|t| t.0.starts_with('\u{266a}')).expect("column synth chip");
+        assert_eq!(synth.1, ssynth.1, "column synth chip text size = strip synth chip");
+        let col_fx = ct
+            .iter()
+            .find(|t| t.0 == "FX" && t.3.is_some_and(|r| (r.width() - MIX_STRIP_FX_W).abs() < 0.6))
+            .expect("column FX rides the strip's reserved FX cell width");
+        assert_eq!(col_fx.1, small);
+        assert!(
+            (synth.3.expect("synth frame").width() - MIX_STRIP_SYNTH_W).abs() < 0.6,
+            "column synth chip rides MIX_STRIP_SYNTH_W: {:?}",
+            synth.3
+        );
+        // Strip fader captions keep the theme's own caption tone (dark theme
+        // = egui's noninteractive gray, byte-identical to the old literal).
+        let want = sctx.global_style().visuals.noninteractive().text_color();
+        for cap in ["vol", "gain", "pan"] {
+            let c = st.iter().find(|t| t.0 == cap).unwrap_or_else(|| panic!("{cap} caption"));
+            assert_eq!(c.2, want, "{cap} caption tone = the theme caption tone");
+        }
+    }
+
+    /// v555 completeness audit (source scan, concat-split needles): no mixer
+    /// column control re-forks the chip as a `small_button`, and the strip
+    /// level row reads the LIVE theme visuals (it pinned `Visuals::dark()`,
+    /// so a light theme painted dark-gray captions).
+    #[test]
+    fn v555_mixer_style_completeness_audit() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let active = |r: &str| -> String {
+            r.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+        };
+        let level = active(v86_fn_region(prod, "fn level_row("));
+        assert!(
+            !level.contains(concat!("Visuals::", "dark()")),
+            "level_row caption tone must come from ui.visuals()"
+        );
+        let col = active(v86_fn_region(prod, "fn mix_column("));
+        for twin in [
+            concat!(".small_", "button(\"FX\")"),
+            concat!(".small_", "button(RichText::new(\"\\u{266a} synth\"))"),
+        ] {
+            assert!(!col.contains(twin), "mix_column FX/synth entry re-forked: {twin}");
+        }
+        assert_eq!(
+            col.matches(concat!("crate::kit::", "chip(")).count(),
+            2,
+            "column FX + synth entries ride kit::chip"
+        );
+        let strip = active(v86_fn_region(prod, "fn strip_fx_row("));
+        assert!(
+            strip.contains(concat!("crate::kit::", "chip(\"FX\")")),
+            "strip FX chip rides kit::chip"
         );
     }
 
