@@ -119,13 +119,30 @@ fn v598_report(tag: &str, owned: Vec<&(String, egui::Rect, egui::Rect)>) {
 /// SETTINGS ownership: every content galley shares the ScrollArea clip, which
 /// equals the "SETTINGS" title's clip. Panel width is content/remembering
 /// dependent (~515 px, NOT the 410 default_size), so key off the title clip.
-fn v598_owned_settings(t: &[(String, egui::Rect, egui::Rect)]) -> Vec<&(String, egui::Rect, egui::Rect)> {
-    let title_clip = t
-        .iter()
+/// The clip is captured ONCE (top scroll) and reused for the bottom report —
+/// after scrolling, the title galley itself leaves the shape list.
+fn v598_settings_title_clip(t: &[(String, egui::Rect, egui::Rect)]) -> egui::Rect {
+    t.iter()
         .find(|(s, _, _)| s == "SETTINGS")
         .map(|(_, _, c)| *c)
-        .expect("SETTINGS title galley");
-    t.iter().filter(|(_, _, c)| *c == title_clip).collect()
+        .expect("SETTINGS title galley")
+}
+
+fn v598_owned_clip(
+    t: &[(String, egui::Rect, egui::Rect)],
+    clip: egui::Rect,
+) -> Vec<&(String, egui::Rect, egui::Rect)> {
+    t.iter().filter(|(_, _, c)| *c == clip).collect()
+}
+
+/// Float ownership: galleys whose clip lies inside the float's outer rect.
+fn v598_owned_in<'a>(
+    t: &'a [(String, egui::Rect, egui::Rect)],
+    outer: egui::Rect,
+) -> Vec<&'a (String, egui::Rect, egui::Rect)> {
+    t.iter()
+        .filter(|(_, _, clip)| outer.contains_rect(*clip))
+        .collect()
 }
 
 fn v598_seed_binds(app: &mut App) {
@@ -220,15 +237,20 @@ fn v598_diag_settings() {
         app.show_mixer = false;
         // The docked left panel: content shares the ScrollArea clip (panel
         // width is ~515 px content-driven, not the 410 default_size).
+        // The title clip is captured ONCE at the top: after scrolling to
+        // the bottom the title itself leaves the shape list, so re-finding
+        // it by text would panic — the ownership key must stay stable.
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("settings-{label}-top"), v598_owned_settings(&t));
+        let title_clip = v598_settings_title_clip(&t);
+        v598_report(&format!("settings-{label}-top"), v598_owned_clip(&t, title_clip));
         let mid = egui::pos2(200.0, sz.y * 0.5);
         for _ in 0..40 {
             let ev = v598_wheel(mid, -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("settings-{label}-bottom"), v598_owned_settings(&t));
+        eprintln!("v598 settings-{label}: {} galleys after bottom scroll", t.len());
+        v598_report(&format!("settings-{label}-bottom"), v598_owned_clip(&t, title_clip));
     }
 }
 
@@ -251,17 +273,14 @@ fn v598_diag_binds() {
         v598_seed_binds(&mut app);
         let outer =
             egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
-        let owned = |t: &Vec<(String, egui::Rect, egui::Rect)>| -> Vec<&(String, egui::Rect, egui::Rect)> {
-            t.iter().filter(|(_, _, clip)| outer.contains_rect(*clip)).collect()
-        };
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("binds-{label}-top"), owned(&t));
+        v598_report(&format!("binds-{label}-top"), v598_owned_in(&t, outer));
         for _ in 0..30 {
             let ev = v598_wheel(outer.center(), -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("binds-{label}-bottom"), owned(&t));
+        v598_report(&format!("binds-{label}-bottom"), v598_owned_in(&t, outer));
     }
 }
 
@@ -284,16 +303,13 @@ fn v598_diag_monitor() {
         v598_seed_monitor(&mut app);
         let outer =
             egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
-        let owned = |t: &Vec<(String, egui::Rect, egui::Rect)>| -> Vec<&(String, egui::Rect, egui::Rect)> {
-            t.iter().filter(|(_, _, clip)| outer.contains_rect(*clip)).collect()
-        };
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("monitor-{label}-top"), owned(&t));
+        v598_report(&format!("monitor-{label}-top"), v598_owned_in(&t, outer));
         for _ in 0..30 {
             let ev = v598_wheel(outer.center(), -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("monitor-{label}-bottom"), outer, &t);
+        v598_report(&format!("monitor-{label}-bottom"), v598_owned_in(&t, outer));
     }
 }
