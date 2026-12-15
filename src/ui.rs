@@ -98933,7 +98933,7 @@ mod tests {
             for _ in 0..3 {
                 (texts, cv) = v584_auto_texts(&mut app, &ctx, sz);
             }
-            let find = |n: &str| texts.iter().filter(|(t, _)| t == n).map(|(_, r)| *r).last();
+            let find = |n: &str| texts.iter().filter(|(t, _)| t == n).map(|(_, r)| *r).next_back();
             let search = find("search").unwrap_or_else(|| panic!("{label}: search paints"));
             // header controls = the manager's own captions (the docked mixer
             // and other windows paint their own galleys beside it).
@@ -98943,7 +98943,7 @@ mod tests {
                     .iter()
                     .filter(|(t, r)| t == cap && r.min.x >= search.min.x - 6.0 && r.max.x <= cv.max.x + 4.0 && r.max.y <= cv.min.y + 0.5)
                     .map(|(_, r)| *r)
-                    .last()
+                    .next_back()
                 {
                     if !bands.iter().any(|b| (b - r.center().y).abs() < 8.0) {
                         bands.push(r.center().y);
