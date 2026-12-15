@@ -5767,8 +5767,9 @@ impl App {
         }
     }
 
-    /// v363: piano-roll nudge — Left/Right move the selected notes one
-    /// snap step (Shift = a beat) earlier/later, Up/Down one semitone
+    /// v363: piano-roll nudge — Left/Right move the selected notes to the
+    /// next/previous GRID line of the snap step (Shift = a beat)
+    /// earlier/later, Up/Down one semitone
     /// (Shift = an octave, the PageUp/Down amount). The group clamps AS A
     /// GROUP at tick 0 and at the keybed, so chords keep their shape, and
     /// the v308 same-pitch overlap seam runs afterwards (a nudged note
@@ -5787,16 +5788,29 @@ impl App {
             self.status = "nudge: select notes first \u{b7} arrows move them (Shift = coarse)".into();
             return;
         }
-        let step_ticks: i64 = if self.snap_on {
-            quantize::denom_ticks(PPQ as u32, self.snap_denom()) as i64
-        } else {
-            1
-        };
         let (mut dt, mut dn) = (0i64, 0i64);
         if dx != 0 {
-            let step = if coarse { PPQ as i64 } else { step_ticks };
             let min_start = ids.iter().map(|i| roll.pat.notes[*i].start as i64).min().unwrap_or(0);
-            dt = (dx as i64 * step).max(-min_start);
+            if coarse {
+                // Shift = a beat: an exact integer step, no grid rounding.
+                dt = (dx as i64 * PPQ as i64).max(-min_start);
+            } else if self.snap_on {
+                // v992 (card t_7d0940f3): nudge to the next/previous GRID
+                // LINE, never an additive rounded step. The old
+                // `denom_ticks` integer step (1/7 -> 274, true 1920/7 =
+                // 274.29) accumulated: seven nudges walked to 1918, off
+                // every line the float snap/draw grid uses (line 7 = 1920).
+                // Stepping from the group's earliest note with ONE uniform
+                // dt self-heals off-grid notes and keeps chord/selection
+                // spacing; built-in fractions have integer line widths, so
+                // they move exactly as before.
+                let step_f = quantize::denom_step_f(PPQ as u32, self.snap_denom());
+                let target = quantize::step_to_grid_line(min_start, step_f, dx);
+                dt = (target - min_start).max(-min_start);
+            } else {
+                // Snap off: one tick, exact (the roll's free step).
+                dt = (dx as i64).max(-min_start);
+            }
         }
         if dy != 0 {
             let step = if coarse { 12 } else { 1 };
@@ -125008,13 +125022,16 @@ mod tests {
         }
     }
 
-    /// AC1 (roll_nudge): arrow nudge steps by the custom 1/7 tick step.
+    /// AC1 (roll_nudge): arrow nudge lands on the custom 1/7 grid lines.
+    /// v992 retarget (card t_7d0940f3): the nudge now steps line-to-line
+    /// (lines at round(k*1920/7): 0 274 549 823 ...) instead of adding the
+    /// rounded 274-tick step, which drifted off the drawn grid.
     #[test]
     fn v389_roll_nudge_steps_by_custom_denominator() {
         let mut app = headless_app("v389nudge");
         let ctx = egui::Context::default();
         app.snap_on = true;
-        app.snap_custom = Some(7); // 1920 / 7 = 274.28 -> 274 ticks
+        app.snap_custom = Some(7); // 1920 / 7 = 274.28 -> lines at round(k*274.28)
         let _c = v52_roll_rig(&mut app, &ctx);
         {
             let r = app.piano_roll.as_mut().unwrap();
@@ -125036,14 +125053,94 @@ mod tests {
             frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
             frame(app, ctx, vec![]);
         };
+        // v992: 480 is OFF the 1/7 grid — right heals onto line 2 (549),
+        // back lands on line 1 (274); nudging never returns to an
+        // off-grid tick, it walks the drawn lines.
         k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480 + 274, "one 1/7 step later");
+        assert_eq!(start(&app), 549, "healed onto 1/7 line 2");
         k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480);
+        assert_eq!(start(&app), 274, "back to 1/7 line 1");
         app.snap_custom = None;
         app.snap_sub = 3;
         k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480 + 120, "back to the sixteenth built-in");
+        assert_eq!(start(&app), 360, "1/16 line 3 past the healed 274");
+    }
+
+    /// v992 (card t_7d0940f3): the roll nudge walks the DRAWN grid — seven
+    /// custom 1/7 nudges from tick 0 land on line 7 = 1920 (a whole note),
+    /// not the old additive-integer-step 1918; the group keeps its spacing
+    /// (one uniform dt from the earliest note); the tick-0 clamp echo is
+    /// unchanged. Built-ins move exactly as before (integer line widths).
+    #[test]
+    fn v992_roll_nudge_custom_seventh_lands_on_grid_lines() {
+        let mut app = headless_app("v992nudge");
+        let ctx = egui::Context::default();
+        app.snap_on = true;
+        app.snap_custom = Some(7); // lines at round(k*1920/7): 0 274 549 823 ...
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 100,
+                press: 0,
+                start: 0,
+                len: 120,
+                bend: None,
+            });
+            r.sel_notes = vec![0];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        let k = |app: &mut App, ctx: &egui::Context, key, m| {
+            frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
+            frame(app, ctx, vec![]);
+        };
+        let starts = |app: &App| -> Vec<u32> {
+            app.piano_roll
+                .as_ref()
+                .unwrap()
+                .pat
+                .notes
+                .iter()
+                .map(|n| n.start)
+                .collect()
+        };
+        // AC1: every nudge lands on the next drawn line; the 7th closes 1920.
+        for (n, want) in [(1u32, 274u32), (2, 549), (3, 823), (4, 1097), (5, 1371), (6, 1646), (7, 1920)] {
+            k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+            assert_eq!(starts(&app), vec![want], "nudge {n} lands on line {n}");
+        }
+        // AC4: the group clamps at tick 0 with the v363 echo (unchanged).
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
+        assert_eq!(starts(&app), vec![1920 - 480], "Shift = a beat, exact");
+        app.piano_roll.as_mut().unwrap().pat.notes[0].start = 0;
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![0], "clamped at the pattern start");
+        assert!(app.status.contains("already at the pattern start"), "echo: {}", app.status);
+        // AC4: a selection keeps its spacing — one uniform dt from the
+        // earliest note (240-tick gap survives the 274-tick line step).
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            for (note, at) in [(60u8, 0u32), (67, 240)] {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note,
+                    vel: 100,
+                    press: 0,
+                    start: at,
+                    len: 120,
+                    bend: None,
+                });
+            }
+            r.sel_notes = vec![0, 1];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![274, 514], "group shape kept (anchor on line 1)");
     }
 
     /// AC1 (roll step_sec) + the retired-call-site guard: the roll's grid
@@ -125062,7 +125159,7 @@ mod tests {
                 .count()
         };
         assert_eq!(hits(concat!("sec_per_beat * quantize::BEATS_PER_WHOLE as f64 / self.", "snap_denom() as f64")), 1, "roll step_sec");
-        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
+        assert_eq!(hits(concat!("quantize::denom_step_f(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
         assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "snap_denom())")), 1, "snap_unit");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "q_denom())")), 1, "q_unit");
@@ -125752,8 +125849,10 @@ mod tests {
         app.piano_roll.as_mut().unwrap().focused = true;
         frame(&mut app, &ctx, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::NONE), key_up(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
         frame(&mut app, &ctx, vec![]);
-        let want = 480 + quantize::denom_ticks(PPQ as u32, 7);
-        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].start, want, "nudge by 1/7");
+        // v992 retarget: the nudge lands on the next 1/7 GRID LINE past 480
+        // (line 2 = round(2*1920/7) = 549), not an additive rounded step.
+        let want = quantize::grid_line(2, quantize::denom_step_f(PPQ as u32, 7));
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].start as i64, want, "nudge by 1/7 onto line 2");
         assert_eq!(app.snap_denom(), 7, "the header's unit is the same fraction");
     }
 
