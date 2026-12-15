@@ -103,6 +103,15 @@ pub(crate) const DESTROY: Color32 = Color32::from_rgb(255, 120, 120);
 pub(crate) const REC_ON: Color32 = Color32::from_rgb(255, 90, 90);
 pub(crate) const WARN: Color32 = Color32::from_rgb(220, 180, 120);
 pub(crate) const CLIP_LED: Color32 = Color32::from_rgb(235, 60, 50);
+/// v555 (card t_1d9ec2bf, UI sweep mixer-style): the ONE small-chip label -
+/// the 9 px (`TextStyle::Small`) text every width-budgeted mixer entry
+/// button wears (strip FX / Route / SC / lane +-, master FX chip). The mix
+/// COLUMN's FX and synth entries were 13 px `small_button`s - a twin of the
+/// strip's chips that drifted a full text step; both now read this one
+/// constructor (law 6/7). Tone = the widget's own (no colour here).
+pub(crate) fn chip(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).small()
+}
 /// v174: dim caption / bright readout header chrome of the MASTER OUT panel.
 pub(crate) const CAPTION: Color32 = Color32::from_rgb(150, 150, 158);
 pub(crate) const READOUT: Color32 = Color32::from_rgb(178, 178, 186);
