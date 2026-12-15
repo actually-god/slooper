@@ -1715,7 +1715,7 @@ impl Engine {
         unsafe { self.rec_bufs[i].add(off as usize).write(v) };
     }
 
-    #[allow(dead_code)] // latency-take pin readback only (v345: was pub)
+    #[cfg(test)] // v585: latency-take pin readback only (was allow(dead_code))
     #[inline]
     fn rec_read(&self, i: usize, off: u32) -> f32 {
         unsafe { *self.rec_bufs[i].add(off as usize) }
@@ -1792,13 +1792,16 @@ impl Engine {
     }
 
     /// v42: armed (not yet snapshotted) preview / loop flags — headless
-    /// tests and status hints read these; the RT reads only the snapshots.
+    /// pins read these (v585: no production reader); the RT reads only the
+    /// snapshots.
+    #[cfg(test)] // v585: in-crate pins only (zero production callers)
     pub fn rec_preview_armed(&self, i: usize) -> bool {
         self.rec_preview
             .get(i)
             .is_some_and(|a| a.load(Ordering::Relaxed))
     }
 
+    #[cfg(test)] // v585: in-crate pins only (zero production callers)
     pub fn rec_loop_armed(&self, i: usize) -> bool {
         self.rec_loop
             .get(i)
@@ -2000,12 +2003,6 @@ impl Engine {
         self.count_in_remaining() != 0 || self.count_in_request() != 0
     }
 
-    /// v439 test seam (NULL_AUDIO never runs the RT): publish a lead-in
-    /// remainder exactly the way the RT does.
-    pub fn publish_count_in_left(&self, samples: u64) {
-        self.count_in_left.store(samples, Ordering::Relaxed);
-    }
-
     /// v37 R5: mirror of "some recorder is armed" (UI publishes whenever
     /// any take/MIDI/automation recorder arms or disarms). While set, the
     /// RT transport never wraps its loop — the take window is whatever
@@ -2097,7 +2094,7 @@ impl Engine {
     /// track's amp when monitoring is on, hard zero when off. The RT mix
     /// gates through the same atomic — pinned by
     /// `monitoring_toggle_gates_live_input`.
-    #[allow(dead_code)] // observation API of that pin only (v345: was pub)
+    #[cfg(test)] // v585: observation API of that pin only (was allow(dead_code))
     fn monitor_amp(&self, sel_amp: f32) -> f32 {
         if self.monitor_on.load(Ordering::Relaxed) {
             sel_amp
@@ -2306,6 +2303,7 @@ impl Engine {
     /// v189 (MIX-SC-1): per-consumer sidechain source mask of chain slot
     /// `k` on track `t` (0 = the slot consumes the track-level feed).
     /// Out-of-range track/slot reads 0.
+    #[cfg(test)] // v585: pin readback (the UI reads its own rows; zero production callers)
     pub fn sc_slot_src(&self, t: usize, k: usize) -> u128 {
         let tbl = self.fx.lock().unwrap();
         tbl.get(t)
@@ -2369,6 +2367,7 @@ impl Engine {
     /// a track-level send OR some slot's own source list. The mixer
     /// `(SC)` tag must read through this (docs/MIXER-ROUTING.md § 9:
     /// the tag reads ONLY the SC tables, never routing).
+    #[cfg(test)] // v585: pin readback (the mixer (SC) tag reads app.sc_send + its rows)
     pub fn sc_has_incoming(&self, t: usize) -> bool {
         if self.sc_send(t) != 0 {
             return true;
@@ -2417,8 +2416,10 @@ impl Engine {
     }
 
     /// v186: true while EVERY track routes to {MASTER} only — today's
-    /// untouched (bit-exact) mix path. Cheap scan, used by tests and export;
-    /// the RT derives the same verdict from its own snapshot.
+    /// untouched (bit-exact) mix path. Cheap scan, used by pins only (v585:
+    /// no production caller); the RT derives the same verdict from its own
+    /// snapshot.
+    #[cfg(test)]
     pub fn routes_all_master(&self) -> bool {
         (0..MAX_LOOPS).all(|t| self.track_route(t) == 0 && self.track_route_master(t))
     }
@@ -2583,8 +2584,10 @@ impl Engine {
         self.clip_xf.lock().unwrap().clone()
     }
 
-    /// Readback for the UI / pins: track `t`'s (id, nodes) — default when
-    /// the table is somehow shorter than MAX_LOOPS.
+    /// Readback for pins (v585: the UI keeps its own copy): track `t`'s
+    /// (id, nodes) — default when the table is somehow shorter than
+    /// MAX_LOOPS.
+    #[cfg(test)]
     pub fn clip_xf_at(&self, t: usize) -> ClipXfCfg {
         self.clip_xf_cfg().get(t).cloned().unwrap_or_default()
     }
@@ -3034,7 +3037,8 @@ impl Engine {
         self.audio_activity.load(Ordering::Relaxed)
     }
 
-    /// Simulate one audible block (the RT tick path; test/diagnostic seam).
+    /// Simulate one audible block (the RT tick path; test seam).
+    #[cfg(test)] // v585: pins only (zero production callers)
     pub fn bump_audio_activity(&self) {
         self.audio_activity.fetch_add(1, Ordering::Relaxed);
     }
@@ -18191,6 +18195,46 @@ mod w12g_tests {
         assert!(
             !src.contains(concat!("Gate on the RT thread ", "via")),
             "the false monitor_on doc claim must stay retired (v345)"
+        );
+    }
+
+    /// v585 (card t_292dca01) debt sweep: engine accessors with ZERO
+    /// production callers (pin readbacks only) are `#[cfg(test)]`-gated so
+    /// release builds carry no dead surface, and the unused v439
+    /// `publish_count_in_left` seam is gone (the RT stores `count_in_left`
+    /// directly; no pin or caller used the wrapper). Needles are
+    /// concat!-split (vacuity doctrine); the scan covers ONLY the
+    /// production half (everything before this module).
+    #[test]
+    fn v585_zero_caller_engine_accessors_test_gated() {
+        let src = include_str!("mod.rs");
+        let split = concat!("#[cfg(test)]\n", "mod tests {");
+        let prod = &src[..src.find(split).expect("tests module marker")];
+        let lines: Vec<&str> = prod.lines().collect();
+        for name in [
+            "rec_read",
+            "monitor_amp",
+            "rec_preview_armed",
+            "rec_loop_armed",
+            "sc_slot_src",
+            "sc_has_incoming",
+            "routes_all_master",
+            "clip_xf_at",
+            "bump_audio_activity",
+        ] {
+            let needle = format!("fn {name}(&self");
+            let at = lines
+                .iter()
+                .position(|l| l.contains(&needle) && !l.trim_start().starts_with("//"))
+                .unwrap_or_else(|| panic!("{name} declaration missing"));
+            let gated = lines[at.saturating_sub(4)..at]
+                .iter()
+                .any(|l| l.trim_start().starts_with(concat!("#[cfg(", "test)]")));
+            assert!(gated, "{name}: zero production callers => must be cfg(test) (v585)");
+        }
+        assert!(
+            !src.contains(concat!("fn publish_count_in", "_left")),
+            "the unused v439 publish seam must stay retired (v585)"
         );
     }
 }
