@@ -8,6 +8,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Playback through a look-ahead plugin now stays on the beat.** A track whose plugin chain reports latency reads its clips that many samples early, so it lines up with plain tracks while you listen, not just in exports. The live monitor input can't be read ahead and is unchanged; tracks that feed another track or a sidechain keep their old timing.
+
 - **Exports and bounces through a look-ahead plugin now line up with the dry track.** slooper reads each hosted plugin's reported latency (VST2, VST3 and CLAP) and the offline renders (export, stems, selection, clip and preview bounces, instrument bounces) shift the plugin's output back by that amount, so a limiter or linear-phase EQ no longer lands late. The MCP `chain.list` now shows each slot's `latency_samples`. Live monitoring and playback are not compensated yet.
 
 - **On Windows, the Routing Graph window now lists every device Windows reports.** Playback and capture endpoints (with channel counts) and MIDI inputs and outputs are listed in four groups, with "none reported" for an empty group. Wires between devices cannot be observed under WASAPI, so none are drawn, and the window says so. The list is read only while the window is open.

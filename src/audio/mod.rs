@@ -7513,10 +7513,11 @@ impl Proc {
         n: usize,
         hold_mask: u128,
         sc_src_mask: u128,
-        lead: &[u32; MAX_LOOPS],
-        wrap: (u64, u64),
+        look: (&[u32; MAX_LOOPS], (u64, u64)),
         entries: &mut Vec<ClipEntry>,
     ) {
+        // v790: (per-track look-ahead, looping-transport wrap region).
+        let (lead, wrap) = look;
         entries.clear();
         for (t, track) in self.arr.tracks.iter().enumerate() {
             // v32 R7: a just-muted track keeps its window while its release
@@ -8353,7 +8354,7 @@ impl Proc {
             // latency, for tracks whose pre-chain sum nobody else taps.
             let lead = self.pdc_leads(sc_src_any);
             let wrap = if advance && looping { (ls, le) } else { (0, 0) };
-            self.collect_clips(p0, block_n, env_mask, sc_src_any, &lead, wrap, &mut entries);
+            self.collect_clips(p0, block_n, env_mask, sc_src_any, (&lead, wrap), &mut entries);
         }
         // MIDI pattern clips of this block, rendered per track through the
         // track's synth into `midi_scratch` (mixed in the sample loop).
@@ -19787,6 +19788,34 @@ mod v790_tests {
         let mut p = super::tests::v117_proc(&e);
         let o = super::tests::v117_run_blocks(&mut p, 6144, 1024);
         assert_eq!(hits(&o), vec![2048 + 20, 4096 + 20], "passes 2+ land on the loop grid: {:?}", hits(&o));
+    }
+
+    /// Fades evaluate at the SOURCE timeline position: a latent track's
+    /// fade-in must match the dry track's sample-for-sample once the plugin
+    /// is primed (the shifted read must not shift the envelope).
+    #[test]
+    fn v790_fade_follows_the_source_timeline() {
+        let go = |latent: bool| {
+            let e = Arc::new(Engine::new());
+            e.set_sample_rate(SR);
+            let mut arr = Arrangement::new();
+            let mut c = Clip::new(0, 0);
+            c.fade_in = 1500;
+            arr.insert(0, 0, c);
+            e.set_project(Arc::new(vec![Arc::from(vec![0.25f32; 4096])]), Arc::new(arr), 4096);
+            if latent {
+                e.set_track_fx(0, TrackFx { slots: Arc::new(vec![FxSlot::vst(lat_entry())]) });
+            }
+            e.set_transport(true);
+            let mut p = super::tests::v117_proc(&e);
+            super::tests::v117_run_blocks(&mut p, 2048, 1024)
+        };
+        let (dry, lat) = (go(false), go(true));
+        assert!(dry[700] > 0.01 && dry[700] < dry[1400], "dry fade ramps up");
+        // Skip the cold-start window (the plugin's first LAT samples).
+        for i in 4 * LAT..2048 {
+            assert!((dry[i] - lat[i]).abs() < 1e-5, "sample {i}: dry {} vs latent {}", dry[i], lat[i]);
+        }
     }
 
     /// Source pins (active-line scan): the RT path uses the look-ahead
