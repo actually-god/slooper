@@ -578,12 +578,14 @@ data, bounded (≤ 512 edges, truncated-with-diagnostic above that).
 
 `skins.fader|knob|toggle|led` each accept
 `{ "chrome": { "fill" | "src" | "stroke" | "stroke_width" | "radius", "fit" },
-"indicator": "cap" | "pointer", "hide_base_indicator": bool,
+"indicator": "cap" | "pointer",
 "paint": [ …primitives… ], "replace": bool }`.
 (`skins.spectrum|meter` take a narrower shape — see *Data-surface skins* below.)
 A skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
-text, keyboard/MIDI-learn behavior and cursor. `hide_base_indicator`
-requires an indicator AND a chrome (a rejection otherwise — never a hole).
+text, keyboard/MIDI-learn behavior and cursor. To cover the base widget
+use `"replace": true` (below). The old `hide_base_indicator` key (v331) never
+had a painter after v392 — it is still ACCEPTED so old themes load, but it is
+ignored and logs one deprecation diagnostic.
 
 **`paint` + `replace` (v392).** `paint` is a list of the SAME primitives an
 overlay element takes (`rect circle line arc bezier polyline text image`),
@@ -631,8 +633,8 @@ rides on top of the bars) and two engine toggles: `"mask": "ladder"` (on
 (`SPEC_BAR_PITCH_PX`) **inside each lit bar's own x-extent** so the bars read as
 stacked LED segments, and `"trace": "phosphor"` (on `spectrum` only) adds ONE
 wide dim stroke (4 px, 25 % alpha) under the LINE-mode curve — POINTS mode never
-gets a stroke. Both toggles default off. A `chrome`, `indicator`,
-`hide_base_indicator` or `replace` on these two kinds is rejected with a stated
+gets a stroke. Both toggles default off. A `chrome`, `indicator`
+or `replace` on these two kinds is rejected with a stated
 warning (a chrome would cover the bars; there is no base widget to replace), and
 a bad `mask` / `trace` value drops that skin, the rest of the block lives. Paint
 only: bar rects, the dB / frequency mapping, the −12 / −3 dB band edges, hit
