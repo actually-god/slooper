@@ -10280,7 +10280,9 @@ impl App {
     }
 
     /// True when a timeline position falls inside the horizontal view.
-    pub fn hscroll_visible(&self, pos: u64) -> bool {
+    /// Test-only seam: production never asks (the scroll pins own the view).
+    #[cfg(test)]
+    fn hscroll_visible(&self, pos: u64) -> bool {
         let sr = self.sample_rate.max(1) as f64;
         let x = (pos as f64 / sr * self.px_per_sec as f64) as f32;
         x >= self.hscroll - 1.0 && x <= self.hscroll + self.grid_view_w + 1.0
