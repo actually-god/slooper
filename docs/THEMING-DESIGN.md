@@ -623,8 +623,9 @@ catalogue strings match the engine's, README/AGENT-GUIDE rows exist.
 **THEME-2 — engine (`t_f90cff4d`, feature-creator):** headless, no `ui.rs`
 integration.
 1. `src/theme/{mod,jsonc,expr,schema,registry}.rs`: JSONC blanker + path index
-   (BOM/CRLF), expression evaluator with the § 4 budgets, `Diag{file,line,col,
-   severity,msg}`, `Resolved`.
+   (BOM/CRLF), expression evaluator with the § 4 budgets, `Diag{file,line,col,msg}`,
+   `Resolved`. The resolver returns errors in `Err` and warnings in
+   `Resolved::warnings`; the MCP reload response labels them by entry validity.
 2. `theme::TOKENS` / `theme::SURFACES` tables (§ 3.1/§ 3.2) as the single
    source; clamps and floor pairs as data.
 3. `kit::Palette` + `BUILTIN` + `kit::contrast_ratio`; `Kit::of` unchanged for
