@@ -37,6 +37,15 @@ pub(crate) const EDGE: Color32 = Color32::from_gray(58);
 pub(crate) const SEP: Color32 = Color32::from_gray(64);
 /// v174 (TS-020): the dimmer inner rule (strip-row dividers under the band).
 pub(crate) const SEP_SOFT: Color32 = Color32::from_gray(48);
+/// v565 (card t_380a6329, UI sweep roll-style): the ONE ruler bar-number
+/// style. The main grid ruler (`paint_grid*`) and the piano-roll ruler
+/// band both painted a numeral per bar, at different sizes and tones
+/// (roll 9 px gray150 vs main 10 px GRAY); both now read these two
+/// tokens. Value = the main ruler's long-standing look (egui GRAY =
+/// 160): 6.05:1 on the ruler bed (34,34,40) and 7.37:1 on the roll's
+/// ruler band (the canvas under `SB_TRACK`) - both clear the 3:1 floor.
+pub(crate) const RULER_NUM: Color32 = Color32::GRAY;
+pub(crate) const RULER_NUM_PX: f32 = 10.0;
 /// v254 (card t_2408681d): the ONE manual-scrollbar chrome family — track
 /// bed + thumb. Frozen at the piano roll's manual-bar values (the only
 /// other hand-painted bars in the app), so a hand-painted bar looks the
@@ -337,9 +346,8 @@ pub fn palette_from_chrome(chrome: &std::collections::BTreeMap<&'static str, [u8
 }
 
 /// The palette painters read: the active theme's, else `BUILTIN`.
-/// THEME-3 (v304) migrated the themable painter sites onto this reader —
-/// the callers are fxgui / presetbar / theme overlay / the ui.rs painters;
-/// only `ThemeState::sync` writes it ([`set_active_palette`]).
+/// The themable painter sites (ui.rs, ui/igraph_view.rs, fxgui.rs, ...)
+/// read it; only [`set_active_palette`] writes it.
 pub fn active_palette() -> Palette {
     ACTIVE.with(|a| a.borrow().as_ref().map_or(Palette::BUILTIN, |x| x.palette))
 }
