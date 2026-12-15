@@ -50,7 +50,7 @@ fn v513_style_tokens_frozen() {
     assert_eq!(crate::kit::TB_TOGGLE_W, 58.0);
     assert_eq!(crate::kit::TB_TOGGLE_WIDE_W, 84.0);
     assert_eq!(crate::kit::TB_PICK_W, 24.0);
-    assert_eq!((crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H), (130.0, 16.0));
+    assert_eq!((crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H), (130.0, 18.0));
     assert_eq!(crate::kit::LANE_CAPTION_PX, 9.0);
 }
 

@@ -1068,7 +1068,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (the focused piano roll clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
 | `Ctrl+C` | copy the selection (or the selected rack asset) |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |
-| `Ctrl+D` | duplicate the selection at the playhead |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` with the pointer on the **automation curve canvas** | copy / cut / paste the selected **node** (paste lands at the pointer; the last node never leaves via cut). They never touch the grid clips behind the window |
+| `Ctrl+D` | duplicate the selection at the playhead (piano roll: the selected notes, placed right after the selection; automation canvas: the selected node, one snap unit later) |
 | `Ctrl+M` | merge the selected clips (one kind) into one new asset |
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
@@ -1079,13 +1080,17 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 While the **piano roll has focus**, `Ctrl + A/C/X/V` and `Delete` edit notes
 instead — `Ctrl+X` cuts the selected notes (copy, then delete; an empty selection
 answers in the status line) — and `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note
-edits (the roll keeps its own history, separate from the project's). Transport keys
-stay quiet until focus leaves the roll.
+edits (the roll keeps its own history, separate from the project's). `Space` stays
+the roll's own preview play/stop until focus leaves the roll; `Home` / `End` still
+move the playhead.
 
 **Confirm dialogs block the keyboard.** While a "are you sure?" dialog is open
 (for example *Remove child track?* or *Delete asset?*), Space, Delete, Backspace
 and the clipboard keys do nothing to the window behind it. `Escape` answers No, and
-the dialog's own buttons still work.
+the dialog's own buttons still work. The same holds for the Save, Load, Load-options,
+Track templates, Export, Rename, New folder and Set value boxes and the drum "commit"
+notice: Space, Home and End don't reach the transport until you close them. A button
+you reached with Tab uses `Space` / `Enter` for itself and does not also start playback.
 
 ## MIDI control
 
