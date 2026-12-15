@@ -22,6 +22,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Fixed
 
 - **Space, Home and End no longer act behind an open dialog, and Home / End work while the piano roll has focus.** The Save, Load, Load-options, Track templates, Export, Rename, New folder and Set value boxes and the drum "commit" notice now hold the keyboard like the confirm dialogs do, so a stray Space can't start playback behind them. Home and End used to do nothing while the piano roll was focused; they now move the playhead (Space stays the roll's preview key). A button reached with Tab no longer also starts playback when you press Space on it.
+- **Alternative-tuning note names no longer flip at exact half-steps in 88-note-per-octave tuning.** With the root between A4 and C6 (MIDI 69-84), 16 keys were labelled as the upper note minus 50 cents instead of the lower note plus 50 cents. Every tuning, root and key now follows the same lower-note rule, checked against exact arithmetic.
 - **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you

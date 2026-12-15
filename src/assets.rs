@@ -7,9 +7,11 @@
 //! engine — the realtime path only ever reads those Arcs.
 //!
 //! The rack scans *rack folders* (the first entry is the primary folder that
-//! recordings are written to). Scanning is cheap — it only lists candidate
-//! files; decoding happens once per file the first time it is needed and the
-//! data is then cached in the asset list.
+//! recordings are written to). Scanning only lists candidate files (no
+//! decode) but is NOT free: measured 2026-12-15, `scan_folder` over the
+//! 16.7k-file `~/.local/share/slooper/samples` tree takes ~260 ms cold /
+//! ~85 ms warm. Decoding happens once per file the first time it is needed
+//! and the data is then cached in the asset list.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -201,7 +203,7 @@ const MAX_DEPTH: usize = 4;
 /// silently disappearing — the folder may simply not exist right now.
 /// Unreadable SUB-folders are skipped quietly (one broken branch must not
 /// blank the whole folder's list).
-pub fn scan_folder(dir: &Path) -> Result<Vec<RackFile>, String> {
+pub(crate) fn scan_folder(dir: &Path) -> Result<Vec<RackFile>, String> {
     let mut files: Vec<RackFile> = Vec::new();
     let mut batch: Vec<RackFile> = Vec::new();
     scan_into(dir, "", 0, &mut files, &mut batch, None)?;
