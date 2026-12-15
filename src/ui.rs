@@ -98507,8 +98507,7 @@ mod tests {
         );
         // Survivors really commit (the twin that stays): the combo path
         // writes the same field the grip does.
-        let mut ed = SampleEdit::default();
-        ed.fade_in = SeCurve::Log;
+        let ed = SampleEdit { fade_in: SeCurve::Log, ..SampleEdit::default() };
         assert_ne!(ed, SampleEdit::default(), "a combo-picked curve is a real edit");
     }
 
