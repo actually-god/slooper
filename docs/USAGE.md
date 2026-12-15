@@ -321,6 +321,14 @@ the main timeline (a floating window covering the pointer blocks its
 Ctrl/Shift+wheel gestures), and raising a window (clicking its title)
 hands the wheel over to it on the next frame.
 
+**Shift+wheel pans sideways wherever the surface scrolls sideways.** Over
+the arrangement timeline it pans the timeline; over the piano roll canvas
+(floating or docked) it pans the roll's time axis; over the mixer it
+scrolls the strips; over the drum machine, the parameter / sampler-map
+panes and hosted editor frames it scrolls that pane. Docked windows own the
+gesture over their own body — it never pans the timeline behind them — and
+a Shift+wheel over a drum step no longer changes the step's velocity.
+
 ## The asset rack
 
 A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled
