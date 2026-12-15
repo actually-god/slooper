@@ -99617,6 +99617,36 @@ mod tests {
         assert_ne!(app.drum.grid[pp][ss], 60, "the bare wheel still paints the step (positive control)");
     }
 
+    /// v575 matrix cell: a DOCKED drum machine owns shift+wheel over its
+    /// body (its grid ScrollArea pans natively) — the global pre-pass must
+    /// not steal the notch for the arrangement timeline behind it.
+    #[test]
+    fn v575_docked_drums_shift_wheel_does_not_pan_timeline() {
+        let mut app = headless_app("v575dd");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_drums = true;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        dock_at(&mut app, 4, 1, egui::pos2(1380.0, 300.0));
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(is_docked(&app, 4) && app.dock_rects[4][2] > 8.0, "drums docked + painted");
+        let r = app.dock_rects[4];
+        let p = egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        app.hscroll = 300.0;
+        let g0 = app.hscroll;
+        v575_shift_wheel(&mut app, &ctx, p, -3.0);
+        assert!(
+            (app.hscroll - g0).abs() < 0.01,
+            "shift+wheel over a docked drum machine must not pan the timeline ({g0} -> {})",
+            app.hscroll
+        );
+    }
+
     /// R1/router: shift+wheel is the mixer's sideways scroller over the
     /// mix page (the global router must YIELD, not claim it for timeline
     /// pan) — and still pans the timeline everywhere else.
