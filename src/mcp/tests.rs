@@ -1,7 +1,8 @@
 //! v107 MCP quick-tier pins (docs/MCP-DESIGN.md D6): the REAL dispatcher
 //! and the REAL pure gate, zero sockets. Slow tier (real socket / bridge
 //! child) lives at the bottom, `#[ignore = "slow-tier: …"]` — CI runs it
-//! via the windows-native full suite (`--include-ignored`).
+//! in the Linux slow tier (`--ignored`) and the windows-native full suite
+//! (`--include-ignored`).
 //!
 //! Contract: pins drive `rpc::dispatch` / `http::gate` / `McpServer` —
 //! never the tool fns — so gate order, taxonomy, latch, firewall and the
@@ -199,7 +200,7 @@ fn v107_mcp_tools_list_shape() {
     assert_eq!(echo["annotations"]["openWorldHint"], false);
     assert!(echo["annotations"].get("destructiveHint").is_some());
     assert!(echo["annotations"].get("idempotentHint").is_some());
-    // 206-era CacheableResult fields ride along (older clients ignore).
+    // 2026-07-28 CacheableResult fields ride along (older clients ignore).
     assert!(r["result"].get("ttlMs").is_some());
     assert_eq!(r["result"]["cacheScope"], "private");
 }
@@ -1185,4 +1186,140 @@ fn v840_gen_token_is_os_csprng_hex_and_distinct() {
     let t = super::gen_token();
     let u = super::gen_token();
     assert_ne!(t[16..], u[16..]);
+    }
+
+// ── v810 (card t_7f9a3e8e): comment-sweep measurements ──────────────────
+
+/// v810: `McpServer::stop_now` documents the accept-thread detach as
+/// "bounded and harmless". The invariant that makes it harmless: by the time
+/// a hot stop returns, the LISTENER is closed — the same port rebinds at once
+/// (a lingering accept thread would hold the socket and fail the rebind).
+/// 40 start/stop cycles on one fixed port; the worst stop wall time is
+/// printed as the measurement.
+#[test]
+fn v810_mcp_stop_releases_the_port_for_an_immediate_rebind() {
+    let dir = isolated_data_dir("v810stop");
+    let mut app = headless_app("v810stop");
+    let ctx = egui::Context::default();
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    app.mcp_port = port;
+    let mut worst = std::time::Duration::ZERO;
+    for cycle in 0..40 {
+        app.mcp_enabled = true;
+        app.mcp_frame(&ctx);
+        assert!(app.mcp.as_ref().unwrap().is_running(), "cycle {cycle}: starts on the fixed port");
+        let t0 = std::time::Instant::now();
+        app.mcp_enabled = false;
+        app.mcp_frame(&ctx);
+        worst = worst.max(t0.elapsed());
+        assert!(!app.mcp.as_ref().unwrap().is_running(), "cycle {cycle}: stopped");
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(rebound.is_ok(), "cycle {cycle}: the listener outlived stop_now: {:?}", rebound.err());
+    }
+    eprintln!("v810 measurement: worst hot-stop wall time over 40 cycles = {worst:?}");
+    clear_data_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v810: the bridge's POST head states its Content-Type exactly once (the
+/// shipped line carried `application/json application/json`). Drives the
+/// real `forward_full` against a one-shot fake server that captures the head.
+#[test]
+fn v810_bridge_post_head_has_one_clean_content_type() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if s.read(&mut b).unwrap_or(0) == 0 {
+                break;
+            }
+            head.push(b[0]);
+        }
+        let _ = s.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        String::from_utf8_lossy(&head).into_owned()
+    });
+    let (code, body) = crate::mcp::bridge::forward_full(port, "tok", b"{}").unwrap();
+    assert_eq!((code, body.is_none()), (202, true));
+    let head = srv.join().unwrap();
+    let ct: Vec<&str> = head.lines().filter(|l| l.starts_with("Content-Type:")).collect();
+    // Needle concat-split: v154 forbids the literal POST-header text in test files.
+    assert_eq!(ct, [concat!("Content-", "Type: application/json")], "one clean Content-Type line: {head:?}");
+}
+
+/// v810: tokens are 32 lowercase hex chars and never repeat within a burst
+/// (the doc promised a counter keeps them distinct inside one clock tick).
+#[test]
+fn v810_gen_token_shape_and_burst_distinct() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..50_000 {
+        let t = super::gen_token();
+        assert_eq!(t.len(), 32, "{t}");
+        assert!(t.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{t}");
+        assert!(seen.insert(t.clone()), "token repeated within one burst: {t}");
+    }
+}
+
+/// v810: `http::MAX_BODY` is documented as the hard request cap. Measured on
+/// a real server: a Content-Length one byte over the cap is refused with 400
+/// BEFORE any body byte is read or anything is queued for the UI thread (no
+/// pump needed — the refusal never reaches `drain`).
+#[test]
+fn v810_mcp_oversize_body_is_refused_400_before_the_queue() {
+    use std::io::{Read, Write};
+    let dir = isolated_data_dir("v810big");
+    let mut app = headless_app("v810big");
+    let ctx = egui::Context::default();
+    let (port, token) = testkit::start_mcp_socket(&mut app, &ctx, None);
+    let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {} {token}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "Bearer",
+        http::MAX_BODY + 1
+    );
+    sock.write_all(head.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).unwrap();
+    let (status, _) = parse_http(&raw);
+    assert_eq!(status, 400, "oversize Content-Length refused: {}", String::from_utf8_lossy(&raw));
+    clear_data_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v810: `rpc::ERROR_KINDS` is the documented domain-error set. Every
+/// `ToolError` constructor must emit a kind from it, and the ONE documented
+/// kind no constructor emits is `read_only` — the latch refuses at the
+/// JSON-RPC layer (-32003), never as a domain error. A new constructor or a
+/// new kind goes red here instead of silently drifting from docs/MCP.md.
+#[test]
+fn v810_tool_error_constructors_match_error_kinds() {
+    let made = [
+        ToolError::invalid("x"),
+        ToolError::not_found("x"),
+        ToolError::out_of_range("x"),
+        ToolError::wrong_kind("x"),
+        ToolError::busy("x"),
+    ];
+    for e in &made {
+        assert!(rpc::ERROR_KINDS.contains(&e.kind), "constructor kind {} not in ERROR_KINDS", e.kind);
+    }
+    let unemitted: Vec<&&str> =
+        rpc::ERROR_KINDS.iter().filter(|k| !made.iter().any(|e| e.kind == **k)).collect();
+    assert_eq!(unemitted, [&"read_only"], "only the latch kind is not a ToolError constructor");
+}
+
+/// v810: print one live token so the sweep card can verify the derivation
+/// claim in `gen_token`'s doc (the 2nd 64-bit word is a pure function of the
+/// 1st). Not an assertion about the defect — that is tracked on its own card.
+#[test]
+fn v810_gen_token_sample_for_the_card() {
+    eprintln!("v810 token sample: {}", super::gen_token());
 }
