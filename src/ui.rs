@@ -3652,6 +3652,10 @@ pub struct App {
     /// (the `mix_panel_rect` idiom) — the modifier-cursor arbiter keys the
     /// Automation surface on it.
     auto_canvas_rect: Option<egui::Rect>,
+    /// v650: the piano roll BODY was painted this frame (set by `roll_pass`,
+    /// consumed at the top of `ui_root`). A focused roll that was NOT painted
+    /// (docked + collapsed, tab-hidden) must hand the keyboard back.
+    roll_painted: bool,
     /// v0.15: bindings picked as automation-manager record sources
     /// (action slot + bind). While the manager is open these are MUTED in
     /// the main window; with REC armed their raw values draw the curve.
@@ -4608,6 +4612,7 @@ impl App {
             meter_live: false,
             auto_edit: None,
             auto_canvas_rect: None,
+            roll_painted: false,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
             value_menu: None,
@@ -5154,12 +5159,49 @@ impl App {
         // the transport mid-edit was the user complaint). The roll reads
         // its own Ctrl+C/V/A/Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            // v670 (card t_f1f702e9): Escape lets go of the roll's selection
+            // (notes + glide + bend point) — the mirror of its Ctrl+A. Lives
+            // HERE (not in the roll window body) so the confirm-dialog /
+            // learn-mode swallows above decide who owns the key BEFORE the
+            // dialog consumes its own Escape later in the frame. A popup /
+            // palette / mid-flight gesture keeps its Escape.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                && !ctx.any_popup_open()
+                && !ctx.input(|i| i.pointer.any_down())
+                && self.learning_slot.is_none()
+                && self.midi_learning_slot.is_none()
+                && self.knob_learn.is_none()
+                && self.value_learning.is_none()
+                && self.palette.is_none()
+                && self.value_menu.is_none()
+                && self.win_menu.is_none()
+            {
+                if let Some(r) = self.piano_roll.as_mut() {
+                    if matches!(r.gesture, RollGesture::None)
+                        && (!r.sel_notes.is_empty() || r.sel_bend.is_some() || r.sel_nb_pt.is_some())
+                    {
+                        let n = r.sel_notes.len();
+                        r.sel_notes.clear();
+                        r.sel_anchor = None;
+                        r.sel_bend = None;
+                        r.sel_nb_pt = None;
+                        self.status = format!("deselected {n} note(s)");
+                    }
+                }
+            }
             return;
         }
 
         let call = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A));
         if call {
-            self.select_all_clips();
+            // v670 (card t_f1f702e9): over the MIXER the selection that
+            // Ctrl+A widens is the TRACK set (the Ctrl/Shift-click set of
+            // `select_track_click`), not the clips parked behind it.
+            if self.pointer_over_mixer(ctx) {
+                self.select_all_tracks();
+            } else {
+                self.select_all_clips();
+            }
             return;
         }
 
@@ -5431,6 +5473,19 @@ impl App {
         // handler returns first.
         if pressed_keys.contains(&egui::Key::F9) {
             self.toggle_mixer_view();
+            return; // swallow the key
+        }
+
+        // v670 (card t_f1f702e9): a bare Escape CLEARS the selection under
+        // the pointer's surface (the rest of the keyboard vocabulary — Ctrl+A
+        // selects, Delete removes, Escape lets go). Popups / dialogs / the
+        // palette / learn modes / text fields all own Escape FIRST (they
+        // returned above or are still open and dismiss themselves later this
+        // frame), a held button means a gesture is mid-flight, and the roll's
+        // own block clears ITS notes while it owns the keyboard.
+        if pressed_keys.contains(&egui::Key::Escape)
+            && self.escape_clear_selection(ctx)
+        {
             return; // swallow the key
         }
 
@@ -9155,6 +9210,72 @@ impl App {
         self.status = format!("selected {} clip(s)", ids.len());
         self.sel_anchor = ids.first().copied();
         self.sel_clips = ids;
+    }
+
+    /// v670: is the pointer resting on the mixer panel (either layout)?
+    fn pointer_over_mixer(&self, ctx: &egui::Context) -> bool {
+        ctx.pointer_hover_pos()
+            .is_some_and(|p| self.mix_panel_rect.contains(p))
+    }
+
+    /// v670: Ctrl+A over the mixer — every configured track joins the
+    /// track selection. The active track and the Shift anchor stay put (the
+    /// `select_track_click` invariant: `selected` is always a member).
+    fn select_all_tracks(&mut self) {
+        let n = self.n_tracks;
+        if n == 0 {
+            return;
+        }
+        self.track_sel = (0..n).collect();
+        // `selected` is already < n_tracks (App invariant) and a member.
+        self.status = format!("selected all {n} track(s)");
+    }
+
+    /// v670: the Escape verb of the selection vocabulary. Returns true when
+    /// it consumed the key (it had something to let go of). Resolution
+    /// order mirrors Delete's: the surface the pointer rests on first (rack
+    /// asset / sampler lane / mixer tracks), then the grid's clip selection.
+    fn escape_clear_selection(&mut self, ctx: &egui::Context) -> bool {
+        // Something else owns this Escape: an open popup/menu/dialog
+        // dismisses itself later in the frame; a held button = a gesture.
+        if ctx.any_popup_open()
+            || self.value_menu.is_some()
+            || self.win_menu.is_some()
+            || self.palette.is_some()
+            || self.rack_rename.is_some()
+            || self.rack_newsub.is_some()
+            || self.value_dialog.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            return false;
+        }
+        match self.del_hover {
+            Some(DelHover::RackAsset(_)) if self.sel_asset.is_some() => {
+                self.sel_asset = None;
+                self.status = "asset selection cleared".into();
+                return true;
+            }
+            Some(DelHover::SmapLane(_)) if self.smap_sel.is_some() => {
+                self.smap_sel = None;
+                self.status = "sampler lane selection cleared".into();
+                return true;
+            }
+            _ => {}
+        }
+        if self.pointer_over_mixer(ctx) && self.track_sel.len() > 1 {
+            let keep = self.selected;
+            self.select_track_plain(keep);
+            self.status = format!("track selection cleared \u{b7} track {} stays active", keep + 1);
+            return true;
+        }
+        if !self.sel_clips.is_empty() {
+            let n = self.sel_clips.len();
+            self.sel_clips.clear();
+            self.sel_anchor = None;
+            self.status = format!("deselected {n} clip(s)");
+            return true;
+        }
+        false
     }
 
     /// True when the `(track, lane, clip)` id is in the selection.
@@ -18457,6 +18578,7 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
+        self.roll_painted = true; // v650: the body is on screen this frame
         // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
         // natural size (the window floor is 80x70, far under the toolbar's
         // width and the canvas's 120 px floor) the toolbar's trailing
@@ -28752,6 +28874,19 @@ impl App {
         self.auto_canvas_rect = None;
         // v365: the Delete-key hover target re-registers while painting.
         self.del_hover = None;
+        // v650 (card t_fbac06a8): focus follows PAINT. `roll.focused` is only
+        // ever cleared by a click handled inside `roll_pass`, so a focused
+        // roll that stopped painting (collapsed in its dock, hidden behind a
+        // sibling tab) kept the keyboard for good: `handle_shortcuts`
+        // returned early for it and nothing read the keys — Ctrl+Z, Delete,
+        // Space, … all dead app-wide. One frame of lag (the key is read
+        // before this runs) is invisible to a human.
+        if !self.roll_painted {
+            if let Some(r) = self.piano_roll.as_mut() {
+                r.focused = false;
+            }
+        }
+        self.roll_painted = false;
         // v335: the mix page no longer takes over the center area —
         // BOTH mixer layouts publish `mix_panel_rect` (the window-body
         // wrapper), so the pointer test alone yields shift+wheel over
@@ -30029,7 +30164,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     }
                 }
                 if xruns > 0 && !fold {
-                    ui.label(RichText::new(format!("xruns: {}", xruns)).color(Color32::YELLOW));
+                    ui.label(RichText::new(format!("xruns: {}", xruns)).color(crate::kit::legible(
+                        ui.visuals(),
+                        crate::kit::active_palette().warn,
+                    )));
                 }
                 // v115: automation targets dead-drifted by chain edits (RT
                 // raised the sticky flag; a remap scan clears it again).
@@ -30037,7 +30175,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // v182: the side label only paints at the full tier; the
                     // strip echo below carries the message at every tier.
                     if !fold {
-                        ui.label(RichText::new("automation target lost").color(Color32::ORANGE))
+                        ui.label(RichText::new("automation target lost").color(crate::kit::legible(
+                            ui.visuals(),
+                            crate::kit::active_palette().warn,
+                        )))
                             .on_hover_text(
                                 "An automation curve aims at a chain slot that no \
                                  longer exists (the plugin was removed or moved). \
@@ -30103,12 +30244,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // click runs, like the transport button next to it.
                 let metro_btn = ui
                     .add_sized(
-                        [58.0, 20.0],
+                        [crate::kit::TB_TOGGLE_W, crate::kit::TB_BTN_H],
                         egui::Button::selectable(
                             app.metro_on,
-                            RichText::new(if app.metro_on { "STOP" } else { "METRO" })
-                                .strong()
-                                .small(),
+                            crate::kit::tb_toggle(if app.metro_on { "STOP" } else { "METRO" }),
                         ),
                     )
                     .on_hover_text(
@@ -30426,8 +30565,8 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
     let on = app.count_in_bars > 0;
     let tog = ui
         .add_sized(
-            [58.0, 20.0],
-            egui::Button::selectable(on, RichText::new("COUNT-IN").strong().small()),
+            [crate::kit::TB_TOGGLE_W, crate::kit::TB_BTN_H],
+            egui::Button::selectable(on, crate::kit::tb_toggle("COUNT-IN")),
         )
         .on_hover_text(
             "Count-in: when on, REC on a stopped transport first plays the chosen \
@@ -30444,7 +30583,7 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
         for n in crate::config::COUNT_IN_CHOICES.into_iter().filter(|n| *n > 0) {
             if ui
                 .add_sized(
-                    [22.0, 20.0],
+                    [crate::kit::TB_PICK_W, crate::kit::TB_BTN_H],
                     egui::Button::selectable(on && app.count_in_bars == n, n.to_string()),
                 )
                 .on_hover_text(format!("Count-in length: {}", bar_s(n)))
@@ -30457,7 +30596,7 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
     }
     let pick = ui
         .add_sized(
-            [24.0, 20.0],
+            [crate::kit::TB_PICK_W, crate::kit::TB_BTN_H],
             egui::Button::new(RichText::new(shown.to_string()).small()),
         )
         .on_hover_text(format!(
@@ -30482,11 +30621,8 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
 fn loop_rec_button(ui: &mut egui::Ui, app: &mut App) {
     let btn = ui
         .add_sized(
-            [58.0, 20.0],
-            egui::Button::selectable(
-                app.loop_rec_all,
-                RichText::new("LOOP REC").strong().small(),
-            ),
+            [crate::kit::TB_TOGGLE_W, crate::kit::TB_BTN_H],
+            egui::Button::selectable(app.loop_rec_all, crate::kit::tb_toggle("LOOP REC")),
         )
         .on_hover_text(
             "Loop record (all tracks): while on, every record-armed audio track \
@@ -30563,7 +30699,7 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
             .strong()
             .small(),
     )
-    .min_size(egui::vec2(84.0, 0.0));
+    .min_size(egui::vec2(crate::kit::TB_TOGGLE_WIDE_W, 0.0));
     ui.add_enabled_ui(!mem.is_empty(), |ui| {
         let g_resp = ui
             .add(g_btn)
@@ -42135,7 +42271,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         // windows dock by default) the tail widgets vanished entirely.
         let before_g = db;
         let r = ui.add_sized(
-            [135.0, 16.0],
+            [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
             Slider::new(&mut db, -60.0..=12.0)
                 .text("gain")
                 .step_by(0.5)
@@ -42161,7 +42297,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
-                [130.0, 16.0],
+                [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
                 Slider::new(&mut ms, 0.0..=5000.0)
                     .text(label)
                     .step_by(5.0)
@@ -43122,7 +43258,7 @@ fn lane_row(
     // it when a clip starts under / ends near the strip's left edge.
     let tag_g = ui.painter().layout_no_wrap(
         format!("T{} {}", t + 1, if k == 0 { "track" } else { "child" }),
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
         crate::kit::active_palette().muted,
     );
     let tag_pos = rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0);
@@ -43342,7 +43478,7 @@ fn lane_row(
                 egui::pos2(dend - 3.0, cres.max.y - 11.0),
                 egui::Align2::RIGHT_BOTTOM,
                 "original",
-                egui::FontId::proportional(8.0),
+                egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
                 COL_ORIG_LEN,
             );
         }
@@ -43456,7 +43592,7 @@ fn lane_row(
                         gres.min + egui::vec2(3.0, 1.0),
                         egui::Align2::LEFT_TOP,
                         format!("REC {secs:.1}s"),
-                        egui::FontId::proportional(9.0),
+                        egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
                         COL_LIVE_TAKE_TXT,
                     );
                 }
@@ -88083,7 +88219,8 @@ mod tests {
         // Programmatic selects (drum commit, MIDI Select/Next/Prev, load)
         // route through the plain helper: drum(1) + fire(3) + load(1) +
         // the click seam's own plain branch(1).
-        assert_eq!(active(".select_track_plain("), 6);
+        // v670: + Escape-over-mixer collapse(1).
+        assert_eq!(active(".select_track_plain("), 7);
         // Settings shrink AND the MCP settings.set n_tracks live arm call
         // the clamp (v108: settings.set routes through the same seams —
         // needle re-targeted 1->2; a THIRD site outside these two is still
@@ -126098,8 +126235,14 @@ mod tests {
         assert!(app.status.contains("duplicated 1 note(s)"), "{}", app.status);
     }
 
+    // v650: undo/redo keys vs a focused-but-unpainted piano roll.
+    include!("ui/v650_undo_focus_tests.rs");
+
     // v600: Delete/Backspace on rack asset / sampler lane / FX chain row.
     include!("ui/v600_delete_key_tests.rs");
+
+    // v670: Ctrl+A / Escape select matrix.
+    include!("ui/v670_select_keys_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
@@ -126255,3 +126398,8 @@ mod v500_fx_native_range_pins;
 #[cfg(test)]
 #[path = "ui/v507_synth_native_range_tests.rs"]
 mod v507_synth_native_range_pins;
+
+// v513: main-GUI control-style token pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v513_main_style_tests.rs"]
+mod v513_main_style_pins;

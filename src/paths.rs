@@ -81,7 +81,7 @@ pub fn write_atomic_with(
 /// Env var: full replacement for [`data_dir`] (wins over XDG).
 pub const DATA_DIR_ENV: &str = "SLOOPER_DATA_DIR";
 /// Env var: full replacement for [`config_dir`] (wins over XDG).
-pub const CONFIG_DIR_ENV: &str = "SLOOPER_CONFIG_DIR";
+const CONFIG_DIR_ENV: &str = "SLOOPER_CONFIG_DIR";
 
 /// A set, non-empty environment variable as a path. Empty means unset.
 fn env_path(var: &str) -> Option<PathBuf> {
@@ -94,7 +94,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
 /// The user's home folder: `HOME` on Unix; `USERPROFILE` (then `HOME`) on
 /// Windows; `.` when nothing is set (matches the pre-W2 fallbacks —
 /// relative paths are preferable to panicking in a headless test).
-pub fn home_dir() -> PathBuf {
+fn home_dir() -> PathBuf {
     #[cfg(windows)]
     {
         env_path("USERPROFILE")
@@ -168,6 +168,7 @@ pub fn config_dir() -> PathBuf {
 /// `<data_dir>/impulses` — the convolver IR drop-folder (the bundled
 /// convolver effect script re-implements this resolution standalone; keep
 /// the two in sync — see `effects/convolver.rs`).
+#[cfg(test)] // v730: test-only pin of the drop-folder path law (zero prod callers)
 pub fn impulses_dir() -> PathBuf {
     data_dir().join("impulses")
 }
