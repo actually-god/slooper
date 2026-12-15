@@ -23,6 +23,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Setting the quantize or snap grid from MCP (or opening a project) now takes effect even when a custom 1/N fraction is picked.** `settings.set q_sub / snap_sub / auto_snap_sub` and project load used to be swallowed by the custom pick. A project now also remembers its custom quantize/snap fraction and brings it back on any machine.
+
 - **Ctrl+Z / Ctrl+Y no longer die after a piano roll is collapsed or tabbed away.** A roll you had clicked in kept the keyboard even when it stopped being drawn, so undo, redo, Delete and Space did nothing until you clicked back into it. The roll now holds the keyboard only while it is on screen.
 - **Delete and Backspace now work on three more selections.** With the
   pointer on the asset rack, the selected asset is removed from the project
