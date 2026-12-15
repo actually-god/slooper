@@ -467,12 +467,6 @@ pub enum Chrome {
 pub struct Skin {
     pub chrome: Option<Chrome>,
     pub indicator: Option<Indicator>,
-    /// Suppresses the base fill/handle ONLY when an indicator is present
-    /// (§ 11.4) — achieved with the opaque chrome over the widget rect;
-    /// the base widget's SEPARATE readouts live outside every skin clip
-    /// and are never suppressible. A skin that hides without chrome is
-    /// rejected at resolve (nothing could do the hiding).
-    pub hide_base_indicator: bool,
     /// v392 (ANALOG-S3): the skin's primitive list — the SAME closed grammar
     /// as overlay elements, evaluated against the seam vars + `$rect.*`,
     /// painted after the chrome and before the indicator. Capped at
@@ -1501,31 +1495,16 @@ fn resolve_skin(
             }
         },
     };
-    let hide = match get("hide_base_indicator") {
-        None => false,
-        Some(n) => match &n.val {
-            jsonc::Val::Bool(b) => *b,
-            _ => {
-                warn(diags, n.pos, "hide_base_indicator expects a boolean".into());
-                return Ok(None);
-            }
-        },
-    };
-    // § 11.4: hide_base_indicator only means something WITH an indicator —
-    // and with a chrome that can actually do the hiding (an opaque recipe
-    // over the widget rect). Anything else is a rejection, never a
-    // silent hole.
-    if hide && indicator.is_none() {
-        warn(diags, km.node.pos, "hide_base_indicator needs an indicator — ignored".into());
-        return Ok(None);
-    }
-    if hide && chrome.is_none() {
+    // v900: `hide_base_indicator` was retired by v392 `replace` — no painter
+    // ever read it (the opaque chrome covers the base incidentally). Old
+    // themes keep loading: the key is accepted for ANY value, ignored, and
+    // answered with one deprecation diag. The skin itself is never dropped.
+    if let Some(n) = get("hide_base_indicator") {
         warn(
             diags,
-            km.node.pos,
-            "hide_base_indicator needs a chrome (nothing could hide the base) — ignored".into(),
+            n.pos,
+            "hide_base_indicator is deprecated and ignored — use \"replace\": true to cover the base widget".into(),
         );
-        return Ok(None);
     }
     // v392 (ANALOG-S3): `paint` — the overlay primitive grammar, capped.
     // Over the cap the SKIN dies (stated), the block lives (the row-16
@@ -1565,14 +1544,14 @@ fn resolve_skin(
     };
     // v397 (ANALOG-S7): the data-surface kinds (spectrum / meter) take only
     // paint[] + the engine toggles. A chrome would cover the bars, an
-    // indicator / replace / hide has no base widget to act on — each is a
+    // indicator / replace has no base widget to act on — each is a
     // stated rejection of THAT skin (never a silent hole; the block lives).
     let is_data = DATA_SKIN_KINDS.contains(&kind);
-    if is_data && (chrome.is_some() || indicator.is_some() || hide || replace) {
+    if is_data && (chrome.is_some() || indicator.is_some() || replace) {
         warn(
             diags,
             km.node.pos,
-            "spectrum/meter skins take only paint, mask and trace (no chrome, indicator, hide_base_indicator or replace) — ignored"
+            "spectrum/meter skins take only paint, mask and trace (no chrome, indicator or replace) — ignored"
                 .into(),
         );
         return Ok(None);
@@ -1620,7 +1599,6 @@ fn resolve_skin(
     Ok(Some(Skin {
         chrome,
         indicator,
-        hide_base_indicator: hide,
         paint,
         replace,
         mask_ladder,
