@@ -273,7 +273,7 @@ No arguments.
 No arguments.
 
 #### `chain.list`
-*read.* One track's live effect chain: every slot with kind, name, id, status (loading | ready | failed | dead), bypass and editor_open. track:"master" addresses the MASTER OUT chain (script effects only). Read-only.
+*read.* One track's live effect chain: every slot with kind, name, id, status (loading | ready | failed | dead), bypass, latency_samples (the plugin's reported latency; 0 for scripts and loading rows) and editor_open. track:"master" addresses the MASTER OUT chain (script effects only). Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
