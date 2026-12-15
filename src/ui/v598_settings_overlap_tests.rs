@@ -151,10 +151,10 @@ fn v598_owned_clip(
 }
 
 /// Float ownership: galleys whose clip lies inside the float's outer rect.
-fn v598_owned_in<'a>(
-    t: &'a [(String, egui::Rect, egui::Rect)],
+fn v598_owned_in(
+    t: &[(String, egui::Rect, egui::Rect)],
     outer: egui::Rect,
-) -> Vec<&'a (String, egui::Rect, egui::Rect)> {
+) -> Vec<&(String, egui::Rect, egui::Rect)> {
     t.iter()
         .filter(|(_, _, clip)| outer.contains_rect(*clip))
         .collect()
@@ -188,7 +188,7 @@ fn v598_seed_monitor(app: &mut App) {
     app.show_mixer = false;
     app.last_midi = Some(MidiLine {
         ts: "12:34:56".into(),
-        type_name: "Note On".into(),
+        type_name: "Note On",
         describe: "C4 vel 100 ch 0".into(),
         raw_hex: "90 3C 64".into(),
     });
@@ -197,9 +197,9 @@ fn v598_seed_monitor(app: &mut App) {
         app.midi_log.push_front(MidiLine {
             ts: format!("12:3{:02}", i % 60),
             type_name: if i % 3 == 0 {
-                "Control Change".into()
+                "Control Change"
             } else {
-                "Note On".into()
+                "Note On"
             },
             describe: if i % 3 == 0 {
                 format!("CC {} val {} ch {}", i, 100 - i, i % 16)
@@ -214,11 +214,10 @@ fn v598_seed_monitor(app: &mut App) {
 /// v598 ACCEPTANCE PIN (card t_0fcaecd0, "none found" branch): the pairwise
 /// overlap sweep over SETTINGS / MIDI BINDINGS / MIDI MONITOR at the three
 /// card sizes (default 1440x853, 853 fold, minimum 560x380), scrolled to each
-/// extreme. Asserts:
-///   1. ownership is alive (a floor of owned galleys per config — a silently
-///      empty filter can never pass vacuously),
-///   2. ZERO overlapping painted-glyph pairs (the disjoint-rect contract for
-///      every checked pair — there were none to fix at the card's sizes).
+/// extreme. It asserts that ownership is alive (a floor of owned galleys per
+/// config — a silently empty filter can never pass vacuously) and that ZERO
+/// painted-glyph pairs overlap (the disjoint-rect contract for every checked
+/// pair — there were none to fix at the card's sizes).
 /// Fold-clipped galleys are evidence-only (printed): a row half-visible at a
 /// ScrollArea fold is normal scroll behavior, not an overlap defect.
 #[test]
