@@ -85,7 +85,6 @@ use crate::vsthost::Vst2Handle;
 
 /// VST2 editor opcodes (aeff.h / vestige.h, cross-checked against the
 /// vendored vst2 crate's OpCode enum).
-const EFF_EDIT_GET_RECT: i32 = 13;
 const EFF_EDIT_OPEN: i32 = 14;
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_EDIT_IDLE: i32 = 19;
@@ -93,16 +92,6 @@ const EFF_EDIT_IDLE: i32 = 19;
 // VST2.4 editor resize negotiation (aeff.h).
 const EFF_EDIT_CAN_SIZE: i32 = 79;
 const EFF_EDIT_SIZE: i32 = 80;
-
-/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ERect {
-    top: i16,
-    left: i16,
-    bottom: i16,
-    right: i16,
-}
 
 /// Distinctive container background (COLORREF 0x00BBGGRR of RGB(42,22,180)
 /// — the X twin's `0x2A16B4`). The "did the plugin paint?" probe compares
@@ -169,7 +158,8 @@ pub fn set_probe_mode(v: bool) -> bool {
 // ordered around the call) and carry it into the job
 // ([`create_container_at`]). The frozen `x11.rs` twin keeps its exact
 // signatures. Probe children never set a parent; embed mode is opt-in
-// via `SLOOPER_WIN_EMBED` until the v47 dock integration (W8b p2) ships.
+// via the Settings switch `win_editor_embed` (W8b p2, shipped) or the
+// `SLOOPER_WIN_EMBED` force-override.
 
 static EMBED_PARENT: AtomicUsize = AtomicUsize::new(0);
 
@@ -184,8 +174,9 @@ pub fn set_embed_parent(handle: u64) {
     EMBED_PARENT.store(handle as usize, Ordering::SeqCst);
 }
 
-/// Is in-window embedding wanted? Live env read (the suite's env-swap
-/// discipline, same rule as `SLOOPER_SCAN_INLINE`), default OFF.
+/// Is the `SLOOPER_WIN_EMBED` force-override set? Live env read (the suite's
+/// env-swap discipline, same rule as `SLOOPER_SCAN_INLINE`), default OFF; the
+/// UI ORs it with the Settings switch (`ui.rs` `embed_wanted`).
 pub fn embed_requested() -> bool {
     std::env::var_os("SLOOPER_WIN_EMBED").is_some_and(|v| !v.is_empty())
 }
@@ -1052,36 +1043,6 @@ fn lock_wm_size(win: HWND, size: Option<(i32, i32)>) {
 
 // ----------------------------------------------------------------- VST2 core
 
-/// Query the plugin's preferred editor size via `effEditGetRect`.
-pub fn edit_rect(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let mut rect: *mut ERect = ptr::null_mut();
-    handle.dispatch(
-        EFF_EDIT_GET_RECT,
-        0,
-        0,
-        &mut rect as *mut *mut ERect as *mut c_void,
-        0.0,
-    );
-    if rect.is_null() {
-        return None;
-    }
-    let r = unsafe { *rect };
-    let w = (r.right as i32 - r.left as i32).max(0);
-    let h = (r.bottom as i32 - r.top as i32).max(0);
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
-/// `edit_rect` under the loader lock (every GUI-thread AEffect call
-/// serializes with instantiation through it).
-fn edit_rect_locked(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let _loader = crate::vsthost::vst_loader_lock();
-    edit_rect(handle)
-}
-
 /// Shared state between an `EditorWindow` handle and its `Editor` running
 /// on the VST GUI thread.
 #[derive(Clone)]
@@ -1103,6 +1064,7 @@ struct Shared {
 }
 
 use super::SharedPatch;
+use super::{edit_rect_locked, id_cell_index, route_param_edits3};
 
 impl Shared {
     fn new() -> Self {
@@ -1795,32 +1757,6 @@ pub fn mutate_shadow_model(hwnd: u64, cell: usize, v: f32) {
     })
 }
 
-/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
-/// consults. Build ONCE per editor; duplicate ids keep `Vec::position`
-/// semantics (FIRST occurrence wins). Identical to the X twin.
-pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
-    let mut m = std::collections::HashMap::with_capacity(ids.len());
-    for (cell, &id) in ids.iter().enumerate() {
-        m.entry(id).or_insert(cell);
-    }
-    m
-}
-
-/// The host half of VST3 editor→sound sync (identical to the X twin —
-/// this is plugin logic, not window logic). `id_cells` is the
-/// [`id_cell_index`] of the editor's `ids`.
-pub(crate) fn route_param_edits3(
-    changes: Vec<(u32, f64)>,
-    id_cells: &std::collections::HashMap<u32, usize>,
-    params: &crate::vsthost::VstParams,
-) {
-    for (id, value) in changes {
-        if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
-        }
-    }
-}
-
 /// Advance every open VST3 editor one step; called by `pump_editors` on
 /// the shared GUI-thread cadence.
 fn pump_vst3_editors() {
@@ -2382,10 +2318,10 @@ fn probe_exit(code: u32) -> ! {
 // Verbatim architecture twin of the X11 `EditorClap` (read that first —
 // the phases, the drain protocol, the PullBudget beat, the v36 blue-
 // sentinel pin and the closed(was_destroyed) double-destroy law are
-// identical; only the windowing verbs differ). MAIN-THREAD OWNERSHIP
-// likewise: the CLAP gui calls run on the thread that opened the editor
-// (the UI thread / probe-child top level) — the JUCE MessageManagerLock
-// deadlock class is OS-independent, and `clap_window_api = "win32"`
+// identical; only the windowing verbs differ). OWNER-THREAD OWNERSHIP
+// likewise (v266): the CLAP gui calls run on the clap-gui owner thread (a
+// probe child / headless pin runs them inline on its own thread) — the JUCE
+// MessageManagerLock deadlock class is OS-independent, and `clap_window_api = "win32"`
 // means the plugin creates its OWN child HWND inside our container
 // (plain Win32 reparenting semantics — no XEmbed step).
 
@@ -2711,7 +2647,8 @@ thread_local! {
 }
 
 /// Drive every live CLAP editor once (see the X twin for the full
-/// contract). MAIN THREAD ONLY — REG4 is main-thread owned there too.
+/// contract). OWNER THREAD ONLY (clap-gui, or the inline caller) — REG4 is
+/// owner-thread owned there too.
 pub(crate) fn pump_clap_editors() {
     // v287 (card t_ac31c384): the host event-loop services (timer-support /
     // posix-fd / request_callback) run on the SAME thread as the editor
@@ -2837,8 +2774,9 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
-    // v259: CLAP editors are MAIN-thread state machines — the probe
-    // child's sleep loop must pump them itself (no egui loop here).
+    // v259/v266: CLAP editors are single-owner state machines — in a probe
+    // child `clap_inline` makes THIS thread the owner, so its sleep loop must
+    // pump them itself (no clap-gui thread, no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pump_clap_editors();

@@ -26,7 +26,7 @@
 use std::path::PathBuf;
 
 /// Folder name (under the app data dir) the pack is seeded into.
-pub const PACK_DIRNAME: &str = "808";
+pub(crate) const PACK_DIRNAME: &str = "808";
 
 /// Every pack file: (file name, embedded 16-bit / 44.1 kHz / mono WAV).
 pub const FILES: &[(&str, &[u8])] = &[
@@ -212,7 +212,7 @@ const STOCK_KIT_PADS: &[(&str, &str)] = &[
 /// seeded pack folder, built scan-form (chained single-component joins —
 /// the Windows PathEq trap, WINDOWS-PORT), so they match rack-scan paths
 /// byte-for-byte and re-link when the kit is loaded.
-pub fn stock_kit() -> crate::config::DrumKitSave {
+pub(crate) fn stock_kit() -> crate::config::DrumKitSave {
     crate::config::DrumKitSave {
         name: STOCK_KIT_NAME.to_string(),
         pads: STOCK_KIT_PADS

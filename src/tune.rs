@@ -183,7 +183,7 @@ pub enum PackPart {
 /// 2), NOT every n — the naive `1200·s % n` test is wrong (n=16 would call
 /// every step an anchor).
 #[inline]
-pub fn is_anchor(n: u32, root: u8, k: u8) -> bool {
+pub(crate) fn is_anchor(n: u32, root: u8, k: u8) -> bool {
     ((k as i64 - root as i64) * 12) % n as i64 == 0
 }
 
@@ -309,13 +309,13 @@ pub fn label_text_live(k: u8) -> String {
 /// by 0 cents is byte-identical to [`label`] (`v168_label_pitch_grid_
 /// matches_label`).
 #[inline]
-pub fn label_pitch(n: u32, root: u8, k: i32, cents_off: f32) -> NoteLabel {
+pub(crate) fn label_pitch(n: u32, root: u8, k: i32, cents_off: f32) -> NoteLabel {
     nearest_row_label(n, key(n, root, k) + f64::from(cents_off) / 100.0)
 }
 
 /// [`label_pitch`] at the live tuning (the packed atomic).
 #[inline]
-pub fn label_pitch_live(k: i32, cents_off: f32) -> NoteLabel {
+pub(crate) fn label_pitch_live(k: i32, cents_off: f32) -> NoteLabel {
     let (n, r) = get();
     label_pitch(n, r, k, cents_off)
 }
@@ -445,7 +445,9 @@ pub fn set_pack_bindings(map: BTreeMap<u32, String>) {
     PACKS_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The live bindings (UI list, settings echo, pins).
+#[cfg(test)]
+/// The live bindings (test-only snapshot for the PackGuard + UI pins; no
+/// production reader — the scan/label paths read `PACK_BINDINGS` directly).
 pub fn pack_bindings() -> BTreeMap<u32, String> {
     rd(&PACK_BINDINGS).clone()
 }
@@ -518,7 +520,7 @@ pub fn scan_packs() -> PackScan {
 /// without touching env). A pack = `<root>/<name>/` with a font file +
 /// optional [`PACK_MANIFEST`], or a loose `<root>/<stem>.<ext>` font file
 /// (stem = name, whole-family mode). Hidden entries are ignored.
-pub fn scan_packs_at(root: &Path) -> PackScan {
+pub(crate) fn scan_packs_at(root: &Path) -> PackScan {
     let mut scan = PackScan::default();
     let mut map: BTreeMap<String, PackInfo> = BTreeMap::new();
     let entries = match std::fs::read_dir(root) {
@@ -783,7 +785,7 @@ pub fn seed_bundled_pack() {
 ///   difference ([`write_if_diff`] keeps steady boots write-free);
 /// * anything else — a manifest without the stamp, or a folder whose
 ///   manifest cannot be read — is the user's: NEVER write into it.
-pub fn seed_bundled_pack_at(root: &Path) {
+pub(crate) fn seed_bundled_pack_at(root: &Path) {
     let dir = root.join(BUNDLED_PACK_NAME);
     let mp = dir.join(PACK_MANIFEST);
     match std::fs::read_to_string(&mp) {
@@ -1743,5 +1745,23 @@ mod tests {
             "cents_per_step must stay private (v345)"
         );
         assert!(src.contains(concat!("fn ", "cents_per_step(n: u32)")));
+    }
+
+    /// v700: `pack_bindings()` has no production caller (only the PackGuard
+    /// snapshot + ui pins read it), so it stays cfg(test)-gated.
+    #[test]
+    fn v700_tune_pack_bindings_is_test_only() {
+        let src = include_str!("tune.rs");
+        let cut = src.find(concat!("\n#[cfg(", "test)]\nmod tests")).expect("tests mod");
+        let prod: Vec<&str> = src[..cut].lines().collect();
+        let i = prod
+            .iter()
+            .position(|l| l.contains(concat!("pub fn pack_", "bindings(")))
+            .expect("def present");
+        let mut j = i;
+        while prod[j - 1].trim_start().starts_with("///") {
+            j -= 1;
+        }
+        assert_eq!(prod[j - 1].trim(), concat!("#[cfg(", "test)]"));
     }
 }
