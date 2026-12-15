@@ -431,7 +431,7 @@ pub fn save(path: &Path, pr: &Project) -> Result<(), String> {
         serde_json::to_string_pretty(&fixed)
     }
     .map_err(|e| e.to_string())?;
-    std::fs::write(path, s).map_err(|e| format!("{}: {e}", path.display()))
+    crate::paths::write_atomic(path, s.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn load(path: &Path) -> Result<Project, String> {
@@ -495,6 +495,34 @@ pub fn resolve_asset(file: &str, extra_dirs: &[PathBuf]) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use crate::config::SamplerMapSave;
+
+    #[test]
+    fn v740_project_save_replaces_and_loads() {
+        let dir = std::env::temp_dir().join(format!("slooper-v740-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.slooper");
+        std::fs::write(&path, b"old content").unwrap();
+        save(&path, &sample()).unwrap();
+        assert_eq!(load(&path).unwrap().name, "demo");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v740_project_save_injected_failure_preserves_previous_file() {
+        let dir = std::env::temp_dir().join(format!("slooper-v740-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("existing.slooper");
+        let original = b"previous project bytes";
+        std::fs::write(&path, original).unwrap();
+        let err = crate::paths::write_atomic_with(&path, b"new bytes", || {
+            Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "injected ENOSPC"))
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "tmp must be cleaned up");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sample() -> Project {
         Project {
