@@ -26,13 +26,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 /// File-name suffix of the instance files.
-pub const ENTRY_EXT: &str = "json";
+const ENTRY_EXT: &str = "json";
 /// Tolerance (ms) between the recorded start time and the freshly read
 /// `/proc` starttime before an entry is judged stale (PID reuse). The
 /// recorded value IS the process starttime read at write time, so a live
-/// entry always matches within clock rounding; a reused pid lands
-/// minutes-to-hours later (pid-space wrap), hence the wide margin.
-pub const START_TOLERANCE_MS: u64 = 60_000;
+/// entry always matches within clock rounding; a reused pid normally
+/// lands minutes-to-hours later (pid-space wrap), hence the wide margin.
+/// Residual (measured 2026-12-15: ~4.8k serial forks/s here, so a
+/// 4194304-pid space wraps in ~14 min, a 32768-pid distro default in
+/// ~7 s under a fork storm): an instance that died < 60 s after start,
+/// its pid reissued inside that window, reads ALIVE until a later sweep —
+/// one stale registry row, never a wrongful delete of a live entry.
+/// Boundary pinned by `v318_start_matches_is_the_one_reuse_verdict`.
+const START_TOLERANCE_MS: u64 = 60_000;
 
 /// One registry entry (`instances/<pid>.json`, Law 5.2's format).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +62,7 @@ pub fn instances_dir() -> PathBuf {
 }
 
 /// The registry file for `pid`.
+#[cfg(test)] // v730: test-only (prod builds paths inline via ENTRY_EXT)
 pub fn entry_path(pid: u32) -> PathBuf {
     instances_dir().join(format!("{pid}.{ENTRY_EXT}"))
 }
@@ -72,7 +79,7 @@ pub fn now_ms() -> u64 {
 /// field 22 + boot time; Windows: `GetProcessTimes` creation time), or
 /// None when unreadable. Recorded INTO entries so the liveness probe is an
 /// exact comparison, not a guess.
-pub fn self_start_ms() -> Option<u64> {
+fn self_start_ms() -> Option<u64> {
     proc_start_ms(std::process::id())
 }
 
@@ -81,7 +88,7 @@ pub fn self_start_ms() -> Option<u64> {
 /// agrees with the recorded one within [`START_TOLERANCE_MS`] (the
 /// PID-reuse guard). An unreadable start time is ALIVE: never crash the UI
 /// over a probe.
-pub fn start_matches(actual: Option<u64>, recorded: u64) -> bool {
+fn start_matches(actual: Option<u64>, recorded: u64) -> bool {
     match actual {
         Some(t) => t.abs_diff(recorded) <= START_TOLERANCE_MS,
         None => true,
@@ -89,7 +96,7 @@ pub fn start_matches(actual: Option<u64>, recorded: u64) -> bool {
 }
 
 /// 100-ns ticks between 1601-01-01 (FILETIME epoch) and 1970-01-01.
-const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+pub const FILETIME_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
 
 /// A Windows FILETIME (100-ns ticks since 1601) as unix wall-clock millis;
 /// 0 for a value before the unix epoch (never a panic). Pure + cfg-free so
@@ -100,7 +107,7 @@ pub fn filetime_to_unix_ms(ticks: u64) -> u64 {
 
 /// Parse one entry file's body. Malformed / foreign files are `None`
 /// (swept — Law 5.5: the graph shows what IS).
-pub fn parse_entry(text: &str) -> Option<InstanceEntry> {
+fn parse_entry(text: &str) -> Option<InstanceEntry> {
     let e: InstanceEntry = serde_json::from_str(text).ok()?;
     if e.pid == 0 {
         return None;
@@ -274,7 +281,7 @@ pub fn announce(backend: &str, name: Option<String>) -> InstanceEntry {
 }
 
 /// [`announce`] against an explicit dir (pins use a scratch dir).
-pub fn announce_in(dir: &Path, entry: &InstanceEntry) {
+fn announce_in(dir: &Path, entry: &InstanceEntry) {
     if let Err(e) = write_entry(dir, entry) {
         eprintln!("[slooper] instance registry write failed: {e}");
     }
@@ -377,10 +384,11 @@ mod tests {
         // guard (±60 s) rightly rejects a "started just now" claim for a
         // test process that has been running for minutes (CI: 800 s).
         me.started_at_ms = self_start_ms().expect("self starttime readable");
-        // A pid that can never be alive: near the top of the pid space,
-        // 2^31-2 is never a live pid in practice. v318: the Windows probe
-        // is real (OpenProcess -> invalid-parameter => dead), so the
-        // dead-pid half of this pin runs on BOTH OSes.
+        // A pid that cannot be alive: Linux caps pids at 2^22 (kernel
+        // PID_MAX_LIMIT; pid_max measured 4194304) so 2^31-2 is out of
+        // range. v318: the Windows probe is real (OpenProcess ->
+        // invalid-parameter => dead), so the dead-pid half of this pin
+        // runs on BOTH OSes.
         let dead_pid = 0x7FFF_FFFE_u32;
         write_entry(&d, &me).unwrap();
         assert!(!pid_alive(dead_pid, now_ms()));
@@ -535,4 +543,60 @@ mod tests {
         assert!(!w[a.saturating_sub(300)..a + 200].to_lowercase().contains("jack_"));
     }
 
+    /// v730 (card t_9daebdd8) core-data dead-pub-surface pin: items with
+    /// ZERO callers outside their own file stay crate-private (a `pub` on
+    /// them is the invisible-surface mechanism that hid dead code), the
+    /// dead `Config::midi_bind` accessor stays deleted (the ui binds by
+    /// slot, `App::midi_bind_at`), and the four test-only seams stay
+    /// `cfg(test)`-gated. Needles are concat-split so this literal never
+    /// matches itself; each polarity is checked on its own file.
+    #[test]
+    fn v730_core_data_dead_pub_surface_stays_closed() {
+        let ports = include_str!("ports.rs");
+        let paths = include_str!("paths.rs");
+        let inst = include_str!("instances.rs");
+        let ft = include_str!("frametime.rs");
+        let auto = include_str!("automation.rs");
+        let cfg = include_str!("config.rs");
+        let proj = include_str!("project.rs");
+        let wake = include_str!("wake.rs");
+        let not_pub = |src: &str, kind: &str, name: &str| {
+            let needle = format!("{}{} {}", "pub ", kind, name);
+            assert!(!src.contains(&needle), "{needle} must stay crate-private (v730)");
+            let own = format!("{} {}", kind, name);
+            assert!(src.contains(&own), "{kind} {name} must still exist");
+        };
+        for n in [
+            "compute_hidden(", "enabled_cards(", "parse_pactl_cards(", "pw_devices(",
+            "parse_pw_devices(", "pw_nodes(", "parse_pw_nodes(", "card_key_from_node(",
+            "disabled_cards(", "enable_argv(",
+        ] {
+            not_pub(ports, "fn", n);
+        }
+        for n in ["self_start_ms(", "start_matches(", "parse_entry(", "announce_in("] {
+            not_pub(inst, "fn", n);
+        }
+        not_pub(inst, "const", "ENTRY_EXT");
+        not_pub(inst, "const", "START_TOLERANCE_MS");
+        not_pub(paths, "const", "CONFIG_DIR_ENV");
+        not_pub(paths, "fn", "home_dir(");
+        not_pub(ft, "fn", "ui_mark(");
+        not_pub(ft, "fn", "ui_mark_out(");
+        not_pub(auto, "const", "PRESET_DIR");
+        not_pub(auto, "fn", "preset_path(");
+        not_pub(cfg, "fn", "drop_foreign_paths(");
+        // Deleted (zero callers anywhere): the Config accessor.
+        assert!(!cfg.contains(&format!("{}{}", "pub fn midi_", "bind(&self")), "dead accessor back");
+        // Test-only seams stay gated.
+        let gated = |src: &str, sig: &str| {
+            let i = src.find(sig).unwrap_or_else(|| panic!("{sig} missing"));
+            let head = &src[..i];
+            let prev: Vec<&str> = head.lines().rev().take(3).collect();
+            assert!(prev.iter().any(|l| l.contains("cfg(test)")), "{sig} lost its cfg(test) gate");
+        };
+        gated(proj, &format!("{}{}", "pub fn set_follow_", "default("));
+        gated(paths, &format!("{}{}", "pub fn impulses_", "dir("));
+        gated(inst, &format!("{}{}", "pub fn entry_", "path("));
+        gated(wake, &format!("{}{}", "pub fn pi", "ngs("));
+    }
 }

@@ -100,6 +100,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
+    # v710: GetDpiForWindow -> VST3 content scale (vstedit/win32.rs).
+    "Win32_UI_HiDpi",
     # W12e crash story: MiniDumpWriteDump (its cfg gate also needs Kernel +
     # FileSystem + Memory) and the unhandled-exception filter, in src/crash.rs.
     "Win32_System_Diagnostics_Debug",

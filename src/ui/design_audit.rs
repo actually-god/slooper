@@ -574,6 +574,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOPBAR_FOLD_AVAIL: f32 = 1168.0;", 1), // v182 ts-026: topbar fold-tier single home; v444: 1138->1168 = TAIL_FULL 1072 + the 96 status floor, so the grown full row (COUNT-IN toggle + bars picker) never squeezes the status strip below its floor; the 1440 default pin tier stays full
     ("ui.rs", "const TOPBAR_STATUS_MAX_W: f32 = 300.0;", 1), // v182 ts-026: status-strip width home
     ("ui.rs", "const TOPBAR_STATUS_MIN_W: f32 = 96.0;", 1), // v182 ts-026: status-strip width home
+    ("ui.rs", "const TOOLBAR_NATURAL_W: f32 = 1256.0;", 1), // v512 t_ffd1fbaf: grid-toolbar single home - natural row width (pinned >= measured content by v512), below it the row scrolls on kit::solid_scroll
+    ("ui.rs", "const TOOLBAR_ROW_H: f32 = 19.0;", 1), // v512 t_ffd1fbaf: grid-toolbar single home - one row height (pinned by v512), the scroll slot's constant height
     ("ui.rs", "const TOPBAR_TAIL_COMPACT: f32 = 346.0;", 1), // v182 ts-026: topbar fold-tier single home
     ("ui.rs", "const TOPBAR_TAIL_FOLD: f32 = 600.0;", 1), // v182 ts-026: topbar fold-tier single home
     ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 1072.0;", 1), // v444: 972->1072 = +the COUNT-IN toggle (58px) + bars picker (24px) + gaps; v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row; v424: 920->972 = +the '+ time' add-time-section button + gap
@@ -581,6 +583,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("vsthost.rs", "const RING_CAP: usize = 1 << 16;", 1), // non-UI file vsthost.rs: ABI/plumbing const
+    ("vsthost.rs", "const MIDI_PREALLOC: usize = 256;", 1), // v595 (card t_43745ce4): NOT geometry - open-time capacity of the RT MIDI staging (deliver/ev_pool/ev_batch), non-UI file vsthost.rs
     ("claphost.rs", "const RING_CAP: usize = 64 * 1024;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("ui.rs", "const RULER_HANDLE_HIT: f32 = 8.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("lib.rs", "const SIGTRAP: i32 = 5;", 1), // non-UI file lib.rs: ABI/plumbing const

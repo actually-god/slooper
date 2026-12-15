@@ -273,7 +273,7 @@ No arguments.
 No arguments.
 
 #### `chain.list`
-*read.* One track's live effect chain: every slot with kind, name, id, status (loading | ready | failed | dead), bypass and editor_open. track:"master" addresses the MASTER OUT chain (script effects only). Read-only.
+*read.* One track's live effect chain: every slot with kind, name, id, status (loading | ready | failed | dead), bypass, latency_samples (the plugin's reported latency; 0 for scripts and loading rows) and editor_open. track:"master" addresses the MASTER OUT chain (script effects only). Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -570,12 +570,12 @@ No arguments.
 ### transport.* — play, stop, seek, tempo
 
 #### `transport.get`
-*read.* The live transport: playing, recording (+ which tracks are record-armed), playhead position (samples, seconds, 1-based bar.beat), project length, loop on/region, grid tempo (bpm) and beats per measure, metronome on/off, engine sample rate. Read-only.
+*read.* The live transport: playing, recording (+ which tracks are record-armed), playhead position (samples, seconds, 1-based bar.beat), project length (the CONTENT length - end of the last clip/asset; the playhead is not capped there), loop on/region, grid tempo (bpm) and beats per measure, metronome on/off, engine sample rate. Read-only.
 
 No arguments.
 
 #### `transport.set`
-*write.* Write any subset of the transport through the GUI's own seams (PLAY/STOP button, playhead seek, loop checkbox, METRO button, the bpm/beat boxes). Every field is optional but at least one is required; all are validated BEFORE any is applied, and applied in the order tempo, loop, metronome, position, playing (so a seek + play starts from the new position). `playing:true` at/past the project end restarts from the top (the PLAY button's rule). Position is ONE of `position` (engine samples), `seconds` or `bar` (1-based bar number, seeks to its start). Echoes the observed post-change transport.
+*write.* Write any subset of the transport through the GUI's own seams (PLAY/STOP button, playhead seek, loop checkbox, METRO button, the bpm/beat boxes). Every field is optional but at least one is required; all are validated BEFORE any is applied, and applied in the order tempo, loop, metronome, position, playing (so a seek + play starts from the new position). `playing:true` starts AT the playhead and rolls on past the project end until STOP (v474: no restart at the top; loop still wraps at the loop region). Position is ONE of `position` (engine samples), `seconds` or `bar` (1-based bar number, seeks to its start). Echoes the observed post-change transport.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -585,7 +585,7 @@ No arguments.
 | `loop` | boolean | no | loop checkbox: the playhead wraps at the loop region end |
 | `metronome` | boolean | no | metronome click on/off |
 | `playing` | boolean | no | true = PLAY (from the playhead), false = STOP (the playhead holds) |
-| `position` | integer | no | playhead in engine samples (>= 0; clamped a little past the project end) |
+| `position` | integer | no | playhead in engine samples (>= 0; no project-end cap - only the SEEK_MAX sanity bound applies (v456/v561)) |
 | `seconds` | number | no | playhead in seconds (alternative to position) |
 
 ### project.* — save, list, load
