@@ -36,7 +36,7 @@
     "fader": {
       "chrome": { "fill": "#2a2c33", "stroke": "#000000", "stroke_width": 1, "radius": 3 },
       "indicator": "cap",
-      "hide_base_indicator": true
+      "replace": true
     }
   }
 }

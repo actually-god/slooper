@@ -3,10 +3,11 @@
 //!
 //! A script is DATA (JSON Lines): a header + `call` / `set` / `assert`
 //! steps that drive the SAME surface the MCP exposes. The interpreter is
-//! generic over a [`Transport`]; [`InProcess`] runs it through the real
-//! dispatcher (`rpc::dispatch`) on a live `App` — never around it. The
-//! HTTP transport, the `--run-script` CLI shim, `for`/`poll` loops are the
-//! next slices (script-cli t_68f91f62, script-loops-poll t_3f1c49a6).
+//! generic over a [`Transport`]; the in-process test transport (`InProcess`, in
+//! `script/tests.rs`) runs it through the real dispatcher (`rpc::dispatch`) on a
+//! live `App` — never around it. The
+//! HTTP transport and the `--run-script` CLI shim live in `script_cli.rs`
+//! (t_68f91f62); `for`/`poll` loops are parsed here.
 //!
 //! Pipeline: [`parse`] (line numbers kept) → [`plan`] (= full static
 //! validation: tool table, schema, mode, self-protection, variables; also
@@ -14,16 +15,16 @@
 //! flight, ids `1..n`, stop at the first failure). Everything is
 //! deterministic: no clock, RNG, env or filesystem is readable by a
 //! script, and `serde_json` object keys serialize sorted (no
-//! `preserve_order` in the tree), so identical (script, vars) produce a
-//! byte-identical request stream and call log.
+//! `preserve_order` feature anywhere in the tree — `cargo tree -e features -i
+//! serde_json` shows only default+std), so identical (script, vars) produce a
+//! byte-identical request stream and call log (pin
+//! `v405_script_determinism_two_runs_byte_identical_logs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
-use super::rpc;
 use super::tools::ToolDef;
-use crate::ui::App;
 
 /// Whole-script cap on steps (design §3).
 const MAX_STEPS: usize = 10_000;
@@ -66,7 +67,7 @@ impl Mode {
         }
     }
     /// The mode a tool needs, from its DECLARED flags (never its name).
-    pub fn of_tool(t: &ToolDef) -> Mode {
+    fn of_tool(t: &ToolDef) -> Mode {
         if t.destructive {
             Mode::Destructive
         } else if t.read {
@@ -844,7 +845,7 @@ impl Plan {
 
 /// Header vars with `--var` overrides applied (an override must name a
 /// declared var — a typo is a usage error, never a silent no-op).
-pub fn effective_vars(script: &Script, overrides: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, ScriptError> {
+fn effective_vars(script: &Script, overrides: &BTreeMap<String, Value>) -> Result<BTreeMap<String, Value>, ScriptError> {
     let mut vars = script.header.vars.clone();
     for (k, v) in overrides {
         if !vars.contains_key(k) {
@@ -975,15 +976,6 @@ pub enum TransportError {
 /// never touches `App` directly.
 pub trait Transport {
     fn send(&mut self, req: &Value) -> Result<Value, TransportError>;
-}
-
-/// The in-process transport: the REAL dispatcher on a live `App`.
-pub struct InProcess<'a>(pub &'a mut App);
-
-impl Transport for InProcess<'_> {
-    fn send(&mut self, req: &Value) -> Result<Value, TransportError> {
-        rpc::dispatch(req, self.0).ok_or_else(|| TransportError::Failed("the dispatcher returned no reply".into()))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1131,13 +1123,13 @@ fn classify(resp: &Value) -> Result<Value, (ExitCode, Value)> {
 /// The runner's ONLY use of the clock (pacing between poll attempts; design
 /// §4). Injected so the interpreter stays clock-free: the CLI supplies a
 /// real sleeper, tests a recording one, and [`run`] a [`NoSleep`].
-pub trait Sleeper {
+pub(crate) trait Sleeper {
     fn sleep_ms(&mut self, ms: u64);
 }
 
 /// Does not wait: attempts follow each other immediately (headless pins,
 /// the in-process transport where nothing can change between attempts).
-pub struct NoSleep;
+struct NoSleep;
 
 impl Sleeper for NoSleep {
     fn sleep_ms(&mut self, _ms: u64) {}
@@ -1158,7 +1150,7 @@ pub fn run(
 }
 
 /// [`run`] with an injected [`Sleeper`] for `poll` pacing.
-pub fn run_with_sleeper(
+pub(crate) fn run_with_sleeper(
     script: &Script,
     tools: &[ToolDef],
     overrides: &BTreeMap<String, Value>,
