@@ -658,19 +658,17 @@ mod tests {
     }
 
     #[test]
-    fn v960_unary_minus_run_is_depth_bounded_on_a_small_stack() {
-        // 5000 `-` is inside MAX_NODES; must Err, not overflow the stack.
-        let src = format!("{}1", "-".repeat(5000));
-        let h = std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let mut b = 100_000usize;
-                parse(&src, &mut b).is_err()
-            })
-            .expect("spawn");
-        assert!(h.join().expect("no stack overflow"), "5000 minuses must be an Err");
+    fn v960_theme_unary_minus_obeys_expression_depth_limit() {
+        let at_limit = format!("{}1", "-".repeat(16));
+        assert_eq!(run(&at_limit), Ok(Value::Num(1.0)));
         assert_eq!(run("--3"), Ok(Value::Num(3.0)));
-        assert!(run(&format!("{}1", "-".repeat(16))).is_ok(), "16 minuses stay legal");
+
+        // Unary signs share the remaining depth with groups and call arguments.
+        for src in [format!("-{at_limit}"), format!("({at_limit})"), format!("abs({at_limit})")] {
+            let mut budget = super::super::MAX_NODES;
+            let err = parse(&src, &mut budget).expect_err("must reject at depth 17");
+            assert!(matches!(err, ExprErr::Msg(ref msg) if msg.contains("nested deeper")), "{err:?}");
+        }
     }
 
     #[test]
