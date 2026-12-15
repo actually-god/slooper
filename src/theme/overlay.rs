@@ -2594,24 +2594,34 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
     // v338: Per::Tracks joins the iteration families — one iteration per
     // VM track (the per-track decoration family; an anchor's `"=$track"`
     // track binding rides the same index).
-    let iterations: Vec<IterBind> = match el.per {
-        Per::Once => vec![(None, None)],
-        Per::Edges => frame
-            .vm
-            .edges
-            .iter()
-            .map(|e| (Some((e.src, e.dst, e.kind)), None))
-            .collect(),
-        Per::Cables => frame
-            .vm
-            .edges
-            .iter()
-            .filter(|e| e.kind != EDGE_KIND_MASTER || e.dst != EDGE_MASTER)
-            .map(|e| (Some((e.src, e.dst, e.kind)), None))
-            .collect(),
-        Per::Tracks => (0..frame.vm.tracks.len())
-            .map(|t| (None, Some(t as u16)))
-            .collect(),
+    // v910: `Per::Once` borrows a stack slot — no per-element Vec.
+    let once: [IterBind; 1] = [(None, None)];
+    let owned: Vec<IterBind>;
+    let iterations: &[IterBind] = match el.per {
+        Per::Once => &once,
+        Per::Edges => {
+            owned = frame
+                .vm
+                .edges
+                .iter()
+                .map(|e| (Some((e.src, e.dst, e.kind)), None))
+                .collect();
+            &owned
+        }
+        Per::Cables => {
+            owned = frame
+                .vm
+                .edges
+                .iter()
+                .filter(|e| e.kind != EDGE_KIND_MASTER || e.dst != EDGE_MASTER)
+                .map(|e| (Some((e.src, e.dst, e.kind)), None))
+                .collect();
+            &owned
+        }
+        Per::Tracks => {
+            owned = (0..frame.vm.tracks.len()).map(|t| (None, Some(t as u16))).collect();
+            &owned
+        }
     };
     // v358: `clip: "mixer.view"` swaps the clip for the recorded mixer
     // panel rect (a slack loop bulges outside its jack rects).
@@ -2630,7 +2640,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             }
         }
     };
-    for (iter, track_idx) in iterations {
+    for &(iter, track_idx) in iterations {
         let mut ctx = BindCtx {
             vm: frame.vm,
             iter,
@@ -2653,7 +2663,9 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             }
         }
         // anchors → points + the clip rect
-        let mut rects: Vec<Rect> = Vec::new();
+        // anchors are capped at 2 (see BindCtx.anchors): fixed array, no Vec.
+        let mut rects_a: [Rect; 2] = [Rect::NOTHING; 2];
+        let mut n_rects = 0usize;
         let mut failed = false;
         for (i, a) in el.anchors.iter().enumerate() {
             let track = match &a.track {
@@ -2708,11 +2720,15 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             if i == 0 {
                 ctx.anchor_track = track;
             }
-            rects.push(r);
+            if n_rects < 2 {
+                rects_a[n_rects] = r;
+                n_rects += 1;
+            }
         }
         if failed {
             continue;
         }
+        let rects = &rects_a[..n_rects];
         // Clip: L1 = the first anchor's surface rect; L2 = the union, and
         // an element whose union overlaps a protected rect is DROPPED
         // (reserved: `frame.protected` is empty in the app today).
