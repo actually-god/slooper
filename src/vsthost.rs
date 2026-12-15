@@ -236,6 +236,18 @@ pub trait StageEntry: Send + Sync {
     fn has_sc_bus(&self) -> bool {
         false
     }
+    /// v710 (card t_473f1089): the plugin's REPORTED processing latency in
+    /// samples at the open sample rate — VST2 `AEffect.initialDelay`, VST3
+    /// `IAudioProcessor::getLatencySamples`, CLAP `clap_plugin_latency.get`.
+    /// Read ONCE at open (control thread); the audio thread never calls
+    /// plugin code for it. Offline renders compensate it (feed `L` extra
+    /// zeros, discard the first `L` output samples) so a lookahead plugin
+    /// lands sample-aligned with the dry path; live clip playback reads the
+    /// track's clips `L` samples ahead (v790, `Proc::pdc_leads`), and only
+    /// the live monitor REPORTS it (docs/LATENCY.md). Default 0 = scripts.
+    fn latency_samples(&self) -> u32 {
+        0
+    }
     fn set_param(&self, index: usize, value: f32);
     fn set_param_rt(&self, index: usize, value: f32);
     /// v60: factory program ("patch") names in plugin order. Snapshot
@@ -861,6 +873,9 @@ impl StageEntry for RtStageEntry {
     }
     fn has_editor(&self) -> bool {
         RtStageEntry::has_editor(self)
+    }
+    fn latency_samples(&self) -> u32 {
+        self.latency
     }
     fn set_param(&self, index: usize, value: f32) {
         RtStageEntry::set_param(self, index, value)
@@ -3073,6 +3088,8 @@ pub struct RtStageEntry {
     /// v401 (card t_8497ae2e): the plugin advertises VST3 `kTuningTypeID`
     /// note expression (detected once at open) — see [`StageEntry::note_tuning`].
     note_tuning: bool,
+    /// v710: reported processing latency (samples) — read once at open.
+    latency: u32,
 }
 
 /// Raw editor-dispatch handle for a loaded VST2 plugin: just the
@@ -3834,6 +3851,9 @@ struct RtParts {
     note_tuning: bool,
     /// v520: VST2 only — the cell the loader's StubHost answers `getTime` from.
     v2_time: Option<Arc<V2Time>>,
+    /// v710: reported processing latency in samples (see
+    /// `StageEntry::latency_samples`).
+    latency: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3899,6 +3919,7 @@ fn assemble(
         errors: 0,
     };
     let sc_bus = parts.sc_channels > 0;
+    let latency = parts.latency;
     RtStageEntry {
         state: UnsafeCell::new(state),
         control: Mutex::new(parts.control),
@@ -3917,6 +3938,7 @@ fn assemble(
         bend_range,
         bend_cell,
         note_tuning: parts.note_tuning,
+        latency,
         dead: AtomicBool::new(false),
     }
 }
@@ -4226,6 +4248,9 @@ fn open_v3(
         })
         .unwrap_or(false)
         && probe_note_tuning(&mut plugin, out_ch, sc_ch, sample_rate as f64);
+    // v710: IAudioProcessor::getLatencySamples, read ONCE on the control
+    // thread before the runner takes the plugin.
+    let latency = plugin.latency_samples();
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
@@ -4248,6 +4273,7 @@ fn open_v3(
                 .and_then(|pid| descs.iter().position(|d| d.id == pid)),
             note_tuning,
             v2_time: None,
+            latency,
         },
         params,
         descs,
@@ -4505,6 +4531,8 @@ fn open_v2(
             program_param: None,
             note_tuning: false,
             v2_time: Some(v2_time),
+            // v710: AEffect.initialDelay (the VST2 latency report).
+            latency: info.initial_delay.max(0) as u32,
         },
         params,
         descs,
