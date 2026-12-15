@@ -105,6 +105,33 @@ pub(crate) fn solid_scroll<R>(
     out
 }
 
+/// v513 (card t_44e4f08a, UI sweep main-style): the main GUI's shared
+/// control-style tokens. Reference = the top bar's METRO toggle (the
+/// bar's lit-while-on button): the three sibling toggles (LOOP REC,
+/// COUNT-IN, REC GROUP) re-spelled its 58x20 / strong+small recipe as
+/// four literals, and the count-in bars picker carried a 22 / 24 px twin
+/// pair. Frozen at the historical values (zero visual drift): one text
+/// constructor + one height + the narrow/wide/pick widths.
+pub(crate) const TB_BTN_H: f32 = 20.0;
+pub(crate) const TB_TOGGLE_W: f32 = 58.0;
+/// REC GROUP's label ("STOP GROUP") is the longest in the family.
+pub(crate) const TB_TOGGLE_WIDE_W: f32 = 84.0;
+/// The 1 / 2 / 4 bars pick buttons (inline picker AND the More... twin).
+pub(crate) const TB_PICK_W: f32 = 24.0;
+/// The ONE top-bar toggle label: 9 px (`TextStyle::Small`) bold caps.
+pub(crate) fn tb_toggle(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong().small()
+}
+/// v513: the clip-properties strip's slider cell (gain / fade in / fade
+/// out). gain was 135 px and the fades 130 px - three twins of one slider
+/// kind, five pixels apart; all three read this size now.
+pub(crate) const CLIP_SLIDER_W: f32 = 130.0;
+pub(crate) const CLIP_SLIDER_H: f32 = 16.0;
+/// v513: the timeline lane captions ("T1 track" tag, the REC take readout,
+/// the "original" length mark) were 9 / 9 / 8 px literals - one caption
+/// size. (Clip names stay 10 px, the ruler tempo tag reads `RULER_NUM_PX`.)
+pub(crate) const LANE_CAPTION_PX: f32 = 9.0;
+
 /// Bridge caption text (dark theme). Light mode resolves through `Kit`.
 pub(crate) const TEXT: Color32 = Color32::from_gray(170);
 pub(crate) const MUTED: Color32 = Color32::from_gray(110);

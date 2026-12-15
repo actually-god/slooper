@@ -336,10 +336,13 @@ plugins without a SC input behave exactly as before (no bus, no key).
   side-chain feed as an extra NON-MAIN input port
   (`CLAP_AUDIO_PORT_IS_MAIN` absent; main is port 0), and
   `clap_process.audio_inputs` is an ARRAY of per-port buffers mapped
-  by port index. The host scans input ports at instantiate, keeps the
-  first non-main port as the SC port, and grows its input buffer array
-  to feed `audio_inputs[1]` from the same slot rows (mono key
-  duplicated across the port's channels).
+  by port index. The host scans input ports at instantiate and feeds
+  input port 1 as the SC port when the plugin declares EXACTLY two input
+  ports and port 0 is main (`audio_inputs[1]`, from the same slot rows,
+  mono key duplicated across the port's channels); any other topology
+  stays unfed. Known gap (measured v610): the process call's
+  `audio_inputs_count` is then still 1-2, not the declared port count
+  (card t_ce8d56d8).
 * **Row law.** The SC buffer fed to a plugin slot is chosen exactly like
   a scripted slot's: `sc_srcs != 0` → the per-slot row; `0` → the track
   row. The offline export mirror feeds the identical rows (export-

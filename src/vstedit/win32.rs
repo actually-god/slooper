@@ -169,7 +169,8 @@ pub fn set_probe_mode(v: bool) -> bool {
 // ordered around the call) and carry it into the job
 // ([`create_container_at`]). The frozen `x11.rs` twin keeps its exact
 // signatures. Probe children never set a parent; embed mode is opt-in
-// via `SLOOPER_WIN_EMBED` until the v47 dock integration (W8b p2) ships.
+// via the Settings switch `win_editor_embed` (W8b p2, shipped) or the
+// `SLOOPER_WIN_EMBED` force-override.
 
 static EMBED_PARENT: AtomicUsize = AtomicUsize::new(0);
 
@@ -184,8 +185,9 @@ pub fn set_embed_parent(handle: u64) {
     EMBED_PARENT.store(handle as usize, Ordering::SeqCst);
 }
 
-/// Is in-window embedding wanted? Live env read (the suite's env-swap
-/// discipline, same rule as `SLOOPER_SCAN_INLINE`), default OFF.
+/// Is the `SLOOPER_WIN_EMBED` force-override set? Live env read (the suite's
+/// env-swap discipline, same rule as `SLOOPER_SCAN_INLINE`), default OFF; the
+/// UI ORs it with the Settings switch (`ui.rs` `embed_wanted`).
 pub fn embed_requested() -> bool {
     std::env::var_os("SLOOPER_WIN_EMBED").is_some_and(|v| !v.is_empty())
 }
@@ -2382,10 +2384,10 @@ fn probe_exit(code: u32) -> ! {
 // Verbatim architecture twin of the X11 `EditorClap` (read that first —
 // the phases, the drain protocol, the PullBudget beat, the v36 blue-
 // sentinel pin and the closed(was_destroyed) double-destroy law are
-// identical; only the windowing verbs differ). MAIN-THREAD OWNERSHIP
-// likewise: the CLAP gui calls run on the thread that opened the editor
-// (the UI thread / probe-child top level) — the JUCE MessageManagerLock
-// deadlock class is OS-independent, and `clap_window_api = "win32"`
+// identical; only the windowing verbs differ). OWNER-THREAD OWNERSHIP
+// likewise (v266): the CLAP gui calls run on the clap-gui owner thread (a
+// probe child / headless pin runs them inline on its own thread) — the JUCE
+// MessageManagerLock deadlock class is OS-independent, and `clap_window_api = "win32"`
 // means the plugin creates its OWN child HWND inside our container
 // (plain Win32 reparenting semantics — no XEmbed step).
 
@@ -2711,7 +2713,8 @@ thread_local! {
 }
 
 /// Drive every live CLAP editor once (see the X twin for the full
-/// contract). MAIN THREAD ONLY — REG4 is main-thread owned there too.
+/// contract). OWNER THREAD ONLY (clap-gui, or the inline caller) — REG4 is
+/// owner-thread owned there too.
 pub(crate) fn pump_clap_editors() {
     // v287 (card t_ac31c384): the host event-loop services (timer-support /
     // posix-fd / request_callback) run on the SAME thread as the editor
@@ -2837,8 +2840,9 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
-    // v259: CLAP editors are MAIN-thread state machines — the probe
-    // child's sleep loop must pump them itself (no egui loop here).
+    // v259/v266: CLAP editors are single-owner state machines — in a probe
+    // child `clap_inline` makes THIS thread the owner, so its sleep loop must
+    // pump them itself (no clap-gui thread, no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pump_clap_editors();
