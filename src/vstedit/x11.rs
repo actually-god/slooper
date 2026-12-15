@@ -181,11 +181,12 @@ fn install_x_error_handler() {
 /// exist, idle-cost-zero while none do).
 static EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// v259: CLAP editors are pumped on the MAIN thread (App::update); the
-/// UI needs to know when to keep frames coming even with no animation.
+/// v259/v266: CLAP editors live on the clap-gui OWNER thread (`App::update`
+/// no longer pumps them); the UI needs to know when to keep frames coming
+/// even with no animation.
 static CLAP_EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// How many CLAP editor windows the main thread is pumping right now.
+/// How many CLAP editor windows the clap-gui owner thread is pumping right now.
 pub(crate) fn clap_editors_active() -> usize {
     CLAP_EDITORS_ACTIVE.load(Ordering::Relaxed)
 }
@@ -331,7 +332,7 @@ extern "C" {
 
 /// `XWindowAttributes` (X11/X.h) treated as an opaque 136-byte buffer on
 /// x86_64: we read only two fields, `width` (offset 8) and `map_state`
-/// (offset 92), whose layout is pinned by the `v102_xattr_offsets_pinned`
+/// (offset 92), whose layout is pinned by the `v102_xattr_map_state_pin`
 /// test against the live X server. Declaring the real field types instead
 /// would depend on a 40-year-old header layout staying frozen.
 #[repr(C, align(8))]
@@ -1695,7 +1696,9 @@ unsafe fn make_editor3(
     // (the instance was (re)opened from a harvested preset), then layer the
     // cell mirror on top: cells hold everything the user moved since, and
     // both come from the SAME instance the previous editor kept in sync.
-    // A refused chunk (vendor quirks) degrades to cell-only priming.
+    // A refused chunk degrades to cell-only priming — SILENT unless
+    // SLOOPER_VSTEDIT_DEBUG is set, and the shadow's own (default-based) chunk
+    // is still harvested on edit. Not reproduced yet (card t_b62210ff).
     if let Some(bytes) = &state {
         if let Err(e) = plugin.load_state(bytes) {
             if std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some() {
@@ -2704,9 +2707,11 @@ thread_local! {
     static REG4: std::cell::RefCell<Vec<EditorClap>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Pump the CLAP editor state machines. CALL EVERY FRAME from the main
-/// thread (`App::update`) — these editors live and die there (main-thread
-/// gui requirement, see [`open_clap_editor`]). Free no-op when none exist.
+/// Pump the CLAP editor state machines. Called on the clap-gui OWNER thread
+/// (claphost `clap_owner_tx` loop, v266) — these editors live and die there
+/// (main-thread gui requirement, see [`open_clap_editor`]); probe children
+/// and headless pins call it inline on their own thread. Free no-op when
+/// none exist.
 pub(crate) fn pump_clap_editors() {
     // v287 (card t_ac31c384): the host event-loop services (timer-support /
     // posix-fd / request_callback) run on the SAME thread as the editor
@@ -2896,8 +2901,9 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
-    // v259: CLAP editors are MAIN-thread state machines — the probe
-    // child's sleep loop must pump them itself (no egui loop here).
+    // v259/v266: CLAP editors are single-owner state machines — in a probe
+    // child `clap_inline` makes THIS thread the owner, so its sleep loop must
+    // pump them itself (no clap-gui thread, no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pump_clap_editors();
