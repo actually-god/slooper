@@ -26,24 +26,33 @@
 //! per event stays exactly one `Vec`, like the JACK shim, just paid off the
 //! RT thread.
 //!
-//! Lock discipline (Vyukov-style sequence-stamped MPMC ring):
+//! Lock discipline (Vyukov-style sequence-stamped MPMC ring, with a
+//! per-generation ownership handshake on every slot):
 //! * Claims are taken with a CAS loop on the write counter and only cover
-//!   slots the consumer has provably vacated; a claim of index `i` is
-//!   followed by exactly one slot write + `stamp = i + 1` release-store.
-//!   A refused claim (ring full) never touches the counter at all, so the
-//!   consumer never waits on a phantom and the oldest unread event is never
-//!   clobbered (overflow drops the NEWEST, always the freshest data).
-//! * The consumer advances `read` only over slots whose stamp says this
-//!   generation landed. A producer stalled between claim and stamp (killed
-//!   callback thread) is tolerated for [`MidiInQueue::STALL_SKIP`]
-//!   consecutive drain cycles and then skipped (tombstoned, counted as a
-//!   drop), so the bus can never wedge the audio thread.
-//! * Known theoretical race (accepted for MIDI): a producer stalled for a
-//!   skip, then revived, stamps an already-passed generation with its old
-//!   value; it could overwrite a FUTURE generation's bytes only if it
-//!   wakes within exactly one wrap of that generation's window. A
-//!   single stale event, no memory unsafety (slot access stays inside the
-//!   protocol), cost of a full epoch queue not justified.
+//!   slots the consumer has provably vacated. A refused claim (ring full)
+//!   never touches the counter at all, so the consumer never waits on a
+//!   phantom and the oldest unread event is never clobbered (overflow
+//!   drops the NEWEST, always the freshest data).
+//! * Slot `s` walks a strictly increasing state word per generation `g`
+//!   (`g % CAP == s`): `prev(g)` (the previous generation's DONE, or 0)
+//!   -> `WRITING(g) = 2g + 1` -> `DONE(g) = 2g + 2`. The producer must WIN
+//!   the CAS `prev(g) -> WRITING(g)` before it touches the slot cell, then
+//!   writes the cell and stores `DONE(g)` (release). The consumer's only
+//!   way to give up on a generation is the CAS `prev(g) -> DONE(g)`
+//!   (tombstone, cell untouched). Exactly one of the two CASes can win, so
+//!   the cell has one owner per generation: a producer revived after its
+//!   generation was tombstoned (or after the ring wrapped past it) loses
+//!   the CAS, never reads or writes the cell, drops its private event and
+//!   `push` returns `false`. No data race with the consumer's `take()`, no
+//!   stale event delivered a wrap later, no live slot overwritten.
+//! * The consumer advances `read` only over slots whose state is
+//!   `DONE(r)`. A producer stalled between claim and CAS (killed callback
+//!   thread) is tolerated for [`MidiInQueue::STALL_SKIP`] consecutive
+//!   drain cycles and then skipped (tombstoned, counted as a drop), so the
+//!   bus can never wedge the audio thread. A producer already INSIDE
+//!   `WRITING` is committed (alloc happened before the CAS; what remains is
+//!   a few plain stores) and is waited for, never skipped — skipping it
+//!   would reintroduce the cell race.
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -61,7 +70,8 @@ struct Slot {
     /// clock microseconds from the callback (0 = driver supplied none).
     /// `None` = tombstone (overflow/skip).
     data: UnsafeCell<Option<(u64, Box<[u8]>)>>,
-    /// `i + 1` once claim `i` has fully written slot `i % CAP`.
+    /// Per-generation state word (see the module doc): `prev(g)` ->
+    /// `2g + 1` (WRITING) -> `2g + 2` (DONE: landed or tombstoned).
     stamp: AtomicU64,
 }
 
@@ -130,13 +140,32 @@ impl MidiInQueue {
                 Err(cur) => i = cur,
             }
         }
+        self.publish(i, stamp_us, Box::from(bytes))
+    }
+
+    /// Tail of [`Self::push`]: land the already-allocated event in claimed
+    /// generation `i`. Returns `false` (event dropped, cell untouched) when
+    /// the consumer tombstoned this generation first — i.e. this producer
+    /// stalled past [`Self::STALL_SKIP`] drains and the slot may by now
+    /// belong to a later generation.
+    fn publish(&self, i: u64, stamp_us: u64, ev: Box<[u8]>) -> bool {
         let slot = &self.slots[i as usize & MASK];
-        // SAFETY: the CAS gave this call the unique claim on generation `i`;
-        // the fits-check above proved the consumer has already passed
-        // generation `i - CAP`, so this slot is free.
+        if slot
+            .stamp
+            .compare_exchange(prev_state(i), 2 * i + 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        // SAFETY: winning the CAS made this call the cell's only owner for
+        // generation `i` (the consumer tombstones through the SAME word, so
+        // it can no longer skip us, and no later generation can claim the
+        // slot before we store DONE); the fits-check in `push` proved the
+        // consumer already passed `i - CAP` (its `take()` happens-before
+        // via the `read` release/acquire pair).
         let cell = unsafe { &mut *slot.data.get() };
-        *cell = Some((stamp_us, Box::from(bytes)));
-        slot.stamp.store(i + 1, Ordering::Release);
+        *cell = Some((stamp_us, ev));
+        slot.stamp.store(2 * i + 2, Ordering::Release);
         true
     }
 
@@ -154,18 +183,38 @@ impl MidiInQueue {
         let mut n = 0usize;
         while r < w {
             let slot = &self.slots[r as usize & MASK];
-            let want = r + 1;
+            let want = 2 * r + 2;
             let stamped = slot.stamp.load(Ordering::Acquire) == want;
             if !stamped {
                 if r == self.stall_idx.load(Ordering::Relaxed) {
                     if self.stalled.fetch_add(1, Ordering::Relaxed) + 1 < Self::STALL_SKIP {
                         break;
                     }
-                    // Dead producer: tombstone this generation and move on.
-                    self.stalled.store(0, Ordering::Relaxed);
-                    self.stall_idx.store(0, Ordering::Relaxed);
-                    self.drops.fetch_add(1, Ordering::Relaxed);
-                    slot.stamp.store(want, Ordering::Release);
+                    // Dead producer: tombstone this generation through the
+                    // ownership CAS (the producer's revived tail then fails
+                    // it and never touches the cell). Losing the CAS means
+                    // the producer got in first: either already DONE
+                    // (deliver below) or committed mid-write (wait).
+                    match slot.stamp.compare_exchange(
+                        prev_state(r),
+                        want,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            self.stalled.store(0, Ordering::Relaxed);
+                            self.stall_idx.store(0, Ordering::Relaxed);
+                            self.drops.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(cur) if cur == want => {
+                            self.stalled.store(0, Ordering::Relaxed);
+                        }
+                        Err(_) => {
+                            // Mid-write: re-try the CAS next cycle.
+                            self.stalled.store(Self::STALL_SKIP - 1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
                 } else {
                     self.stall_idx.store(r, Ordering::Relaxed);
                     self.stalled.store(1, Ordering::Relaxed);
@@ -208,6 +257,23 @@ impl MidiInQueue {
     #[cfg(test)]
     pub(crate) fn debug_claim_stalled(&self) -> u64 {
         self.write.fetch_add(1, Ordering::AcqRel)
+    }
+
+    /// Test hook: run the REAL tail of `push` for a claim taken earlier by
+    /// [`Self::debug_claim_stalled`] — the producer "waking up".
+    #[cfg(test)]
+    pub(crate) fn debug_finish_claim(&self, i: u64, bytes: &[u8], stamp_us: u64) -> bool {
+        self.publish(i, stamp_us, Box::from(bytes))
+    }
+}
+
+/// State word a slot holds before generation `g` claims it: the previous
+/// generation's DONE (`2(g - CAP) + 2`), or the initial 0 on the first lap.
+#[inline]
+fn prev_state(g: u64) -> u64 {
+    match g.checked_sub(CAP as u64) {
+        Some(p) => 2 * p + 2,
+        None => 0,
     }
 }
 
@@ -602,5 +668,93 @@ mod tests {
             vec![0, 0, 96],
             "anchor = first REAL stamp; earlier unknowns stay at the block start"
         );
+    }
+
+    /// v690 (card t_83598697): the probe sequence — claim gen 0 frozen, push
+    /// gen 1, skip gen 0 after STALL_SKIP drains, wrap the ring with live
+    /// traffic, push live gen 1024 into slot 0 (unread), THEN revive the
+    /// stale producer. HEAD overwrote slot 0 with the stale CC, lost the
+    /// live note and delivered the CC 255 cycles later.
+    #[test]
+    fn v690_midiin_revived_producer_cannot_clobber_live_slot() {
+        let q = MidiInQueue::new();
+        let mut evs = Vec::new();
+        let mut ts = Vec::new();
+        let dead = q.debug_claim_stalled();
+        assert_eq!(dead, 0);
+        assert!(q.push(&[0x90, 60, 1], 0)); // gen 1
+        for _ in 0..MidiInQueue::STALL_SKIP {
+            q.drain_into(&mut evs, &mut ts);
+        }
+        assert_eq!(q.drops(), 1, "gen 0 tombstoned once");
+        assert_eq!(evs.len(), 1, "gen 1 delivered behind the skip");
+        // One full wrap of live traffic (gens 2..1023), drained as it goes.
+        for k in 2..CAP as u64 {
+            assert!(q.push(&[0x90, (k % 100) as u8, 1], 0));
+        }
+        evs.clear();
+        ts.clear();
+        q.drain_into(&mut evs, &mut ts);
+        assert_eq!(evs.len(), CAP - 2);
+        // Live gen 1024 lands in slot 0, still unread.
+        assert!(q.push(&[0x90, 99, 100], 0));
+        // The stale producer wakes up and finishes its push() tail.
+        assert!(
+            !q.debug_finish_claim(dead, &[0xB0, 1, 2], 0),
+            "a revived producer whose generation was tombstoned must be refused"
+        );
+        evs.clear();
+        ts.clear();
+        assert_eq!(q.drain_into(&mut evs, &mut ts), 1, "the live event lands");
+        assert_eq!(evs[0].1, vec![0x90u8, 99, 100], "live bytes, not the stale CC");
+        for _ in 0..MidiInQueue::STALL_SKIP + 2 {
+            assert_eq!(
+                q.drain_into(&mut evs, &mut ts),
+                0,
+                "the stale CC is never delivered later"
+            );
+        }
+        assert_eq!(q.drops(), 1, "only the consumer's tombstone counts");
+        assert_eq!(q.pending(), 0);
+    }
+
+    /// v690: a producer that wakes BEFORE the consumer gave up still
+    /// delivers — the fix must not turn patience into loss.
+    #[test]
+    fn v690_midiin_late_producer_before_skip_still_delivers() {
+        let q = MidiInQueue::new();
+        let mut evs = Vec::new();
+        let mut ts = Vec::new();
+        let slow = q.debug_claim_stalled();
+        assert!(q.push(&[0x80, 60, 0], 0));
+        for _ in 0..MidiInQueue::STALL_SKIP - 2 {
+            assert_eq!(q.drain_into(&mut evs, &mut ts), 0);
+        }
+        assert!(q.debug_finish_claim(slow, &[0xB0, 7, 9], 5));
+        assert_eq!(q.drain_into(&mut evs, &mut ts), 2);
+        assert_eq!(evs[0].1, vec![0xB0u8, 7, 9], "claim order kept");
+        assert_eq!(ts[0], 5);
+        assert_eq!(q.drops(), 0);
+    }
+
+    /// v690: revival right after the tombstone (before any wrap) is refused
+    /// too, and the bus keeps flowing through the same slot a lap later.
+    #[test]
+    fn v690_midiin_revived_after_skip_is_refused_and_slot_reusable() {
+        let q = MidiInQueue::new();
+        let mut evs = Vec::new();
+        let mut ts = Vec::new();
+        let dead = q.debug_claim_stalled();
+        for _ in 0..MidiInQueue::STALL_SKIP {
+            q.drain_into(&mut evs, &mut ts);
+        }
+        // The skip fired with nothing behind it (drops == 1); a later push
+        // is gen 1 and flows through normally.
+        assert!(q.push(&[0x90, 1, 1], 0));
+        q.drain_into(&mut evs, &mut ts);
+        assert!(!q.debug_finish_claim(dead, &[0xB0, 1, 2], 0));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].1, vec![0x90u8, 1, 1]);
+        assert_eq!(q.drops(), 1);
     }
 }
