@@ -1861,14 +1861,6 @@ impl Config {
         }
     }
 
-    /// MIDI binding for `action`, if any.
-    pub fn midi_bind(&self, a: MidiAction) -> Option<MidiBind> {
-        self.midi
-            .iter()
-            .find(|b| b.action == a)
-            .and_then(|b| b.bind)
-    }
-
     /// W12d (WINDOWS-PORT): drop every user path whose syntax belongs to
     /// the *other* OS — see [`crate::paths::path_is_foreign`] for why such
     /// strings are legal junk on the receiving OS. `Config::load` calls
@@ -1883,7 +1875,7 @@ impl Config {
     /// are deliberately NOT touched — their stale keys can never hit and
     /// dropping them would break the round trip back to the owning OS.
     /// Returns the number of dropped/blanked entries.
-    pub fn drop_foreign_paths(&mut self) -> usize {
+    fn drop_foreign_paths(&mut self) -> usize {
         let mut n = 0usize;
         for f in [&mut self.project_dir, &mut self.fx_dir] {
             if crate::paths::path_is_foreign(f) {

@@ -186,7 +186,9 @@ pub const RESTART: &[&str] = &[
     "track_chain",
     // v272 (card t_caf1b643): the master channel's chain is a slot table
     // like track_chain — config-load at boot, republished through
-    // set_master_fx; no live MCP write path exists for it yet.
+    // set_master_fx. `settings.set` only persists it (applies on restart);
+    // the LIVE write path is `chain.pick` / `chain.remove` with
+    // track:"master" (v313, pin v313_chain_master_roundtrip_list_pick_remove).
     "master_chain",
     "track_vst",
     "track_synth",
