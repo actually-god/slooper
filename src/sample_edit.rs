@@ -312,8 +312,22 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
             // ~zero error and the strict-less scan picked the EARLIEST
             // (lo = base - search/2) every frame, so the analysis cursor
             // crept backwards and a "compressed" stretch came out LONGER
-            // than the source. The penalty is negligible against real
-            // signal errors (hundreds) and only decides exact ties.
+            // than the source. The penalty only decides near-exact ties.
+            // v720: it is scaled by the reference window's MEAN SQUARE
+            // (`err` scales with gain^2, so the old absolute 1e-6 vanished
+            // on quiet clips: 220 Hz tone + noise at factor 0.86, 48000 ->
+            // 41984 samples at unit gain but 42304 at gain <= 0.3, with a
+            // different frame alignment). Now the same clip stretches
+            // identically at any level; the floor keeps digital silence
+            // (all-zero err) tie-broken toward the target too.
+            let ms = (0..(h / 2))
+                .map(|u| {
+                    let v = x[a - h / 2 + u] as f64;
+                    v * v
+                })
+                .sum::<f64>()
+                / (h / 2) as f64;
+            let pen = 1e-6 * ms.max(1e-30);
             let mut best_score = f64::MAX;
             for cand in (lo..=hi).step_by(2) {
                 let mut err = 0.0f64;
@@ -322,7 +336,7 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
                     err += d * d;
                 }
                 let dev = cand.abs_diff(base) as f64;
-                let score = err + dev * dev * 1e-6;
+                let score = err + dev * dev * pen;
                 if score < best_score {
                     best_score = score;
                     best = cand;
