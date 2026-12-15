@@ -1230,10 +1230,7 @@ fn resolve_prim(
                 if let Some(ratio) = floors
                     .iter()
                     .map(|bg| {
-                        crate::kit::contrast_ratio(
-                            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
-                            *bg,
-                        )
+                        crate::kit::contrast_ratio(expr::to_color32(*c), *bg)
                     })
                     .reduce(f32::min)
                 {
@@ -1847,8 +1844,6 @@ pub struct OverlayVm {
     pub dense: bool,
     pub params: Vec<VmParam>,
     pub master: VmMaster,
-    /// Bumped once per build — the "built once per frame" pin asserts it.
-    pub gen: u64,
 }
 
 /// One track's six recorded rects (the builder input, § 11.2).
@@ -1878,15 +1873,6 @@ impl Default for TrackRects {
 /// The VM builder input — plain data, no App/Engine references (theme/
 /// stays decoupled; ui.rs collects the inputs).
 pub struct VmInput<'a> {
-    pub n_tracks: usize,
-    /// Per-track color as already painted (unmultiplied RGBA).
-    pub colors: &'a [[u8; 4]],
-    /// Per-track flags (VmTrack::F_* bits).
-    pub flags: &'a [u8],
-    /// Per-track (fader, gain, pan) normalized 0..1.
-    pub norms: &'a [(f32, f32, f32)],
-    /// Per-track recorded rects.
-    pub rects: &'a [TrackRects],
     /// Per-track sidechain send masks (Engine::sc_send).
     pub sc: &'a [u128],
     /// Per-track route destination masks + master flags (Engine::
@@ -1896,7 +1882,6 @@ pub struct VmInput<'a> {
     /// v358: per-track OR of the per-effect SC pick masks (the slot-level
     /// sidechain listeners — what `sc_slot_listeners` reads).
     pub slot_sc: &'a [u128],
-    pub master: VmMaster,
 }
 
 /// Build the edge list from the REAL routing topology (§ 11.3): SC sends
@@ -2221,10 +2206,6 @@ fn eval_bool(ex: &expr::Ex, ctx: &BindCtx) -> Result<bool, String> {
         expr::Value::Bool(b) => Ok(b),
         o => Err(format!("needs a boolean, got {}", o.type_name())),
     }
-}
-
-fn col32(c: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
 // ---------------------------------------------------------------------------
@@ -2848,7 +2829,7 @@ fn paint_prim(
     stats: &mut PaintStats,
 ) -> bool {
     let n = |ex: &expr::Ex| eval_num(ex, ctx);
-    let c = |ex: &expr::Ex| eval_col(ex, ctx).map(col32);
+    let c = |ex: &expr::Ex| eval_col(ex, ctx).map(expr::to_color32);
     match prim {
         Prim::Rect { x, y, w, h, radius, fill, stroke_w, stroke } => {
             // v419: size first (`sel($is_slot, 8*kc, 0.0)` zero-width plugs
@@ -3347,7 +3328,7 @@ pub fn skin_paint(
                     p.add(Shape::rect_filled(
                         rect,
                         CornerRadius::same((*radius).clamp(0.0, 32.0) as u8),
-                        col32(fc),
+                        expr::to_color32(fc),
                     ));
                 }
                 if let (Some(s), true) = (stroke, *width > 0.0) {
@@ -3355,7 +3336,7 @@ pub fn skin_paint(
                         p.add(Shape::rect_stroke(
                             rect,
                             CornerRadius::same((*radius).clamp(0.0, 32.0) as u8),
-                            Stroke::new(*width, col32(sc)),
+                            Stroke::new(*width, expr::to_color32(sc)),
                             egui::StrokeKind::Inside,
                         ));
                     }
