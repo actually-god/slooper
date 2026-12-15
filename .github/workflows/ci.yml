@@ -79,7 +79,7 @@ jobs:
       #   - "Compile lib tests" (--no-run): compiles only, no `test result:`
       #     line can exist — the guard's missing-summary rule would
       #     FALSE-FAIL it. Not a suite run.
-      #   - the v259 CLAP-evidence step (win job, continue-on-error): its
+      #   - the v259 CLAP-evidence step (win job, blocking since v870): its
       #     evidence-line verdict is STRONGER than the guard's — "evidence:
       #     painted" prints only after both paint/size asserts, ruling out
       #     skip-paths AND filtered-out vacuity at once (a guard-wrapped
