@@ -15619,7 +15619,10 @@ impl App {
             }
         });
         let shown = filtered_targets(targets, &q);
-        ui.horizontal(|ui| {
+        // v585 (card t_b954d1be): wrapped, not clipped - in BARS mode the length
+        // DragValue and its "= s @ bpm" reading ran past the window's right
+        // edge at the default size (cut mid-glyph / lost).
+        ui.horizontal_wrapped(|ui| {
                     ui.label("target");
                     let cur = targets
                         .iter()
@@ -15814,7 +15817,9 @@ impl App {
                         }
                     }
                 });
-        ui.horizontal(|ui| {
+        // v585: the 530 px gesture hint wraps under the name box instead of
+        // being cut at the window edge.
+        ui.horizontal_wrapped(|ui| {
                     ui.label("name");
                     if ui
                         .add(egui::TextEdit::singleline(&mut ed.name).desired_width(160.0))
@@ -16012,32 +16017,40 @@ impl App {
         }
         // nodes
         self.auto_edit_pts.clear();
+        // v585 (card t_b954d1be): dots/rings paint through the canvas clip (the
+        // Z+drag stroke preview's own idiom): a node on the 0/1 edge used to
+        // spill its 8 px selection ring over the header's name row above and
+        // the node row below.
+        let np = ui.painter().with_clip_rect(rect);
         for (idx, n) in ed.nodes.iter().enumerate() {
             let c = egui::pos2(x_of(n.t), y_of(n.v));
             // v264: hand this dot to the global wheel router (consumed
-            // at the start of the NEXT frame — same last-frame pattern
+            // at the start of the NEXT frame - same last-frame pattern
             // as the arranger clip dots).
             self.auto_edit_pts.push((idx, c));
             let sel = idx == ed.sel;
-            ui.painter().circle_filled(
+            np.circle_filled(
                 c,
                 if sel { 5.0 } else { 3.5 },
                 if sel { COL_AUTO_SEL } else { COL_AUTO_LINE },
             );
             if sel {
-                ui.painter().circle(
+                np.circle(
                     c,
                     8.0,
                     Color32::TRANSPARENT,
                     egui::Stroke::new(1.0, COL_AUTO_SEL),
                 );
-                ui.painter().text(
-                    egui::pos2(c.x + 10.0, c.y - 10.0),
-                    egui::Align2::LEFT_BOTTOM,
+                // v585: the readout stays INSIDE the canvas and clear of the
+                // painted axis labels (left value column, bottom time band):
+                // see `auto_readout_pos`.
+                let g = ui.painter().layout_no_wrap(
                     format!("{:.3} @ {}", n.v, pos_label(n.t)),
                     egui::FontId::proportional(10.0),
                     COL_AUTO_NODE_TXT,
                 );
+                let at = auto_readout_pos(rect, c, g.size());
+                np.galley(at, g, COL_AUTO_NODE_TXT);
             }
         }
         // v406 (card t_cc79bf38): Z+drag = FREEHAND CURVE — the pitch tool's
@@ -16418,6 +16431,12 @@ impl App {
                 });
             }
             ui.separator();
+            // v585: the save box would clamp to the row's remaining width, so
+            // at the row end its hint ("new preset name") was cut by the
+            // window edge - fold the save group to the next row instead.
+            if ui.available_width() < 230.0 {
+                ui.end_row();
+            }
             ui.label(RichText::new("save:").weak());
             ui.add(
                 egui::TextEdit::singleline(&mut self.auto_preset_name)
@@ -30428,6 +30447,27 @@ fn auto_delete_node(ed: &mut AutoEdit, idx: usize) -> String {
 const AUTO_FIT_SCALE: f32 = 100.0;
 const AUTO_FIT_EPS: f32 = 1.0;
 
+/// v585 (card t_b954d1be): top-left of the selected node's `value @ time`
+/// readout. Preferred spot = above-right of the dot; it flips left when it
+/// would leave the canvas on the right, below when it would leave on the top,
+/// and is clamped OFF the painted axis labels (value column on the left edge,
+/// time-label band on the bottom edge) - those are the only painted texts it
+/// can meet, so the pair stays disjoint at every node position and size.
+fn auto_readout_pos(rect: egui::Rect, c: egui::Pos2, size: egui::Vec2) -> egui::Pos2 {
+    let (left_col, bottom_band) = (34.0, 16.0);
+    let mut x = c.x + 10.0;
+    if x + size.x > rect.max.x - 2.0 {
+        x = c.x - 10.0 - size.x;
+    }
+    let mut y = c.y - 10.0 - size.y;
+    if y < rect.min.y + 1.0 {
+        y = c.y + 10.0;
+    }
+    let x = x.clamp(rect.min.x + left_col, (rect.max.x - 2.0 - size.x).max(rect.min.x + left_col));
+    let y = y.clamp(rect.min.y + 1.0, (rect.max.y - bottom_band - size.y).max(rect.min.y + 1.0));
+    egui::pos2(x, y)
+}
+
 /// v406: pointer -> canvas fractions `(x 0..1 left to right, y 0..1 bottom
 /// to top)`, clamped onto the canvas (a stroke that leaves it rides the edge).
 fn auto_stroke_frac(rect: egui::Rect, pos: egui::Pos2) -> (f32, f32) {
@@ -30921,8 +30961,12 @@ fn bind_fader_cell(
             egui::FontId::proportional(10.0),
             COL_BIND_NAME,
         );
+        // v585 (card t_b954d1be): the reading rides the cell's TOP-right (the
+        // name's own line). It was anchored at `r.max` - the cell's BOTTOM
+        // corner - so it painted into the NEXT cell's top row (trim/pan/
+        // tempo values over the pan hint / mute lamp below them).
         p.text(
-            r.max - egui::vec2(1.0, 0.0),
+            r.right_top() - egui::vec2(1.0, 0.0),
             egui::Align2::RIGHT_TOP,
             value,
             egui::FontId::proportional(10.0),
@@ -31016,8 +31060,10 @@ fn bind_param_cell(
         egui::FontId::proportional(10.0),
         COL_BIND_PARAM_TXT,
     );
+    // v585: top-right of the cell (was `r.max`, the bottom corner: the % of
+    // one parameter painted over the NEXT wrapped row's names).
     p.text(
-        r.max - egui::vec2(1.0, 0.0),
+        r.right_top() - egui::vec2(1.0, 0.0),
         egui::Align2::RIGHT_TOP,
         format!("{:.0}%", frac.clamp(0.0, 1.0) * 100.0),
         egui::FontId::proportional(9.0),
@@ -98983,6 +99029,97 @@ mod tests {
         let inner = v86_fn_region(prod, "fn auto_inner(");
         assert_eq!(inner.matches(concat!("target_search_", "inline(")).count(), 1, "search rides the shared row");
         assert!(!inner.contains(concat!("target_search_", "box(")), "no own search row");
+    }
+
+    // ===== v585 (card t_b954d1be, UI sweep automation-overlap) =====
+    /// All painted galleys of one frame as (text, rect clipped to its own
+    /// clip rect); fully-clipped galleys are dropped (clipped != overlapping).
+    fn v585_galleys(
+        app: &mut App,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+    ) -> Vec<(String, egui::Rect, egui::Rect)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let v: Vec<(String, egui::Rect, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    // glyph extents (wrapped-label galleys carry the row's
+                    // leading indentation inside galley.rect).
+                    let mut r = egui::Rect::NOTHING;
+                    for row in &t.galley.rows {
+                        for g in &row.glyphs {
+                            let gr = egui::Rect::from_min_size(
+                                t.pos + g.pos.to_vec2() - egui::vec2(0.0, 0.0),
+                                egui::vec2(g.advance_width, row.row.size.y),
+                            );
+                            r = r.union(gr);
+                        }
+                    }
+                    if !r.is_positive() {
+                        return None;
+                    }
+                    let vis = r.intersect(cs.clip_rect);
+                    if vis.width() <= 0.5 || vis.height() <= 0.5 {
+                        return None;
+                    }
+                    Some((t.galley.text().trim().to_string(), vis, cs.clip_rect))
+                }
+                _ => None,
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    #[test]
+    #[ignore]
+    fn v585_probe_explore() {
+        use crate::automation::Node;
+        for bars in [false, true] {
+        for (label, scr, win) in [
+            ("default", egui::vec2(1440.0, 853.0), [190.0f32, 320.0, 685.0, 460.0]),
+            ("scr853", egui::vec2(853.0, 600.0), [10.0, 120.0, 685.0, 460.0]),
+        ] {
+            let mut app = headless_app("v585probe");
+            let ctx = egui::Context::default();
+            v26_manager_open(&mut app, &ctx);
+            v26_settle(&mut app, &ctx);
+            let aidx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Auto).unwrap();
+            *win_rect_mut(&mut app, aidx) = win;
+            app.request_float_rect(aidx, win);
+            let len = app.auto_edit.as_ref().unwrap().len_samples;
+            app.auto_edit.as_mut().unwrap().nodes = vec![Node { t: len / 2, v: 0.5, c: 0.0 }];
+            app.auto_edit.as_mut().unwrap().len_bars = bars;
+            for _ in 0..4 { let _ = v585_galleys(&mut app, &ctx, scr); }
+            // unclipped galleys
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)), time: Some(test_time()), ..Default::default() };
+            let out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let wr = win_rect(&app, aidx);
+            let win_r = egui::Rect::from_min_size(egui::pos2(wr[0], wr[1]), egui::vec2(wr[2], wr[3]));
+            let cv = app.auto_canvas_rect.unwrap();
+            eprintln!("v585 CLIP bars={bars} {label}: win {win_r:?} canvas {cv:?}");
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    if !win_r.expand(2.0).contains_rect(cs.clip_rect) || cs.clip_rect.width() < 100.0 { continue; }
+                    if cs.clip_rect.min.y < win_r.min.y + 20.0 { continue; }
+                    let vis = r.intersect(cs.clip_rect);
+                    let clipped = vis.width() + 0.5 < r.width() || vis.height() + 0.5 < r.height();
+                    if clipped && r.min.y < cv.max.y + 90.0 { eprintln!("  CLIPPED {:?} full {:?} clip {:?}", t.galley.text(), r, cs.clip_rect); }
+                }
+            }
+        }}
     }
 
     /// AC4: at the frozen default size every bottom-bar affordance of the
