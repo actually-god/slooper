@@ -489,10 +489,10 @@ pub fn build_snapshot(obs: &ObsGraph) -> GraphSnapshot {
 
 /// Node-name prefixes of the four endpoint classes (a render and a capture
 /// endpoint can share one friendly name, node names must stay unique).
-pub const EP_PLAYBACK: &str = "Out: ";
-pub const EP_CAPTURE: &str = "In: ";
-pub const EP_MIDI_IN: &str = "MIDI in: ";
-pub const EP_MIDI_OUT: &str = "MIDI out: ";
+pub(crate) const EP_PLAYBACK: &str = "Out: ";
+pub(crate) const EP_CAPTURE: &str = "In: ";
+pub(crate) const EP_MIDI_IN: &str = "MIDI in: ";
+pub(crate) const EP_MIDI_OUT: &str = "MIDI out: ";
 
 /// Port short names of one endpoint: mono -> `["ch1"]`, stereo ->
 /// `["L","R"]` (the labels the AUDIO PORTS list uses), wider -> `ch1..chN`.
