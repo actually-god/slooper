@@ -54,7 +54,7 @@
     "topbar.version_row": false
   },
 
-  // Window suggestions: a STARTING point only — Settings ▸ Windows runs
+  // Window suggestions: a STARTING point only — Settings ▸ GUI ▸ apply theme windows runs
   // them through the normal toggles; a theme never moves your panels.
   "suggest": {
     "windows": {
