@@ -191,8 +191,12 @@ fn v331_overlay_backcompat_identical() {
         // v447 (card t_1b6068af) RE-CAPTURED again (law 10 retarget): the ONLY
         // delta is the retired `roll.zoom_buttons` surface row leaving the
         // bundled minimal theme's `surfaces` map (the roll's -/+ pair is gone).
-        ("minimal", "f38b8316e606d9c873010f3fcdc0528c6e70a28f322c7a296ac53939b8d81ce7"),
-        ("hello", "550b4747c1731021fdfd376c05ce18952c1bd8c4141320c32769bb86e2d7629d"),
+        // v801 (card t_0a9de6a7) RE-CAPTURED (law 10 retarget): the ONLY delta
+        // for BOTH themes is the dead `Resolved.pos` map leaving the Debug
+        // digest (never read after resolve; the floor diags use a
+        // resolver-local map). Token/chrome/surface content is unchanged.
+        ("minimal", "f0f491729ae2cbe7dfd074ee5613051c1c9e9c01cd7064e25e752aa4e3985fc2"),
+        ("hello", "b016fc196ae3536b684373fa8c2117d174615b7ae20dc5407ae2a94b7ee9d26e"),
     ];
     for (id, src) in [
         ("minimal", crate::theme::BUNDLED[0].1),
@@ -543,14 +547,42 @@ fn v331_overlay_text_floor() {
     assert_eq!(r3.overlay.unwrap().elements.len(), 1, "a bound color passes the resolve floor");
 }
 
+/// v800 (comment sweep, measured 2026-12-15): the row-21 floor binds every
+/// CONSTANT text color — a literal AND a constant-folded `=#hex` (both read
+/// 1.51:1 vs the built-in panel and drop the element) — while a binding that
+/// reads runtime state (`$hover`) is NOT floored at resolve time (the author
+/// wraps it in `ensure_contrast`). This is the invariant the overlay.rs
+/// row-21 comment states; the v331 pin above only covered the literal.
+#[test]
+fn v800_theme_text_floor_constant_vs_bound() {
+    let doc = |color: &str| {
+        format!(
+            r##"{{ "slooper-theme": 1,
+              "overlay": {{ "elements": [ {{ "id": "t", "layer": "surface",
+                "anchors": [ {{ "surface": "mixer.head", "track": 0 }} ],
+                "primitives": [ {{ "kind": "text", "x": 0, "y": 0, "text": "hi",
+                                  "color": {color} }} ] }} ] }} }}"##
+        )
+    };
+    for (label, color) in [("literal", r##""#3a3a3a""##), ("constant-folded", r##""=#3a3a3a""##)] {
+        let r = ok(&doc(color));
+        assert_eq!(r.overlay.as_ref().expect("block survives").elements.len(), 0, "{label}: dropped");
+        assert!(warns(&r).iter().any(|m| m.contains("overlay text ratio")), "{label}: {:?}", warns(&r));
+    }
+    let r = ok(&doc(r##""=sel($hover, #3a3a3a, #3b3b3b)""##));
+    assert_eq!(r.overlay.as_ref().unwrap().elements.len(), 1, "a state-reading binding is the author's job");
+    assert!(warns(&r).is_empty(), "{:?}", warns(&r));
+}
+
 /// The skins block validation: unknown kinds warn+ignore (the unchanged
-/// policy); hide_base_indicator needs an indicator AND a chrome.
+/// policy). v900: `hide_base_indicator` is a retired no-op — accepted for any
+/// value, ignored, one deprecation diag, the skin is never dropped for it.
 #[test]
 fn v331_skin_schema_validation() {
     let src = r##"{
       "slooper-theme": 1,
       "skins": {
-        "fader": { "chrome": { "fill": "#171310" }, "indicator": "cap", "hide_base_indicator": true },
+        "fader": { "chrome": { "fill": "#171310" }, "indicator": "cap" },
         "knob":  { "indicator": "pointer" },
         "nope":  { "indicator": "cap" }
       }
@@ -559,24 +591,35 @@ fn v331_skin_schema_validation() {
     let w = warns(&r);
     let doc = r.skins.expect("skins resolved");
     assert!(doc.fader.is_some() && doc.knob.is_some());
-    assert!(doc.fader.as_ref().unwrap().hide_base_indicator);
     assert!(
         w.iter().any(|m| m.contains("unknown skin \"nope\"")),
         "{:?}",
         w
     );
-    // hide without an indicator → rejected (nothing to ride).
-    let r2 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"hide_base_indicator":true},"knob":{"indicator":"pointer"}}}"##);
-    assert!(r2.skins.as_ref().unwrap().fader.is_none(), "hide without indicator drops the skin");
-    assert!(warns(&r2).iter().any(|m| m.contains("hide_base_indicator needs an indicator")), "{:?}", warns(&r2));
-    // hide without a chrome → rejected (nothing could hide the base).
-    let r3 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"indicator":"cap","hide_base_indicator":true},"knob":{"indicator":"pointer"}}}"##);
-    assert!(r3.skins.as_ref().unwrap().fader.is_none());
-    assert!(warns(&r3).iter().any(|m| m.contains("needs a chrome")), "{:?}", warns(&r3));
-    // A non-bool hide value warns (the validate-fall-back contract).
-    let r4 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":"yes"},"knob":{"indicator":"pointer"}}}"##);
-    assert!(r4.skins.as_ref().unwrap().fader.is_none());
-    assert!(warns(&r4).iter().any(|m| m.contains("expects a boolean")), "{:?}", warns(&r4));
+    assert!(!w.iter().any(|m| m.contains("hide_base_indicator")), "no key, no diag: {:?}", w);
+}
+
+/// v900: the retired `hide_base_indicator` key — every shape an old theme
+/// could carry (true with chrome+indicator, true alone, non-bool) still
+/// resolves the skin and yields exactly one deprecation diag naming `replace`.
+#[test]
+fn v900_hide_base_indicator_deprecated_noop() {
+    for (tag, skin) in [
+        ("full", r##"{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":true}"##),
+        ("no-chrome", r##"{"indicator":"cap","hide_base_indicator":true}"##),
+        ("no-indicator", r##"{"chrome":{"fill":"#111"},"hide_base_indicator":true}"##),
+        ("non-bool", r##"{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":"yes"}"##),
+        ("false", r##"{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":false}"##),
+    ] {
+        let r = ok(&format!(
+            r##"{{"slooper-theme":1,"skins":{{"fader":{skin},"knob":{{"indicator":"pointer"}}}}}}"##
+        ));
+        let w = warns(&r);
+        assert!(r.skins.as_ref().unwrap().fader.is_some(), "{tag}: skin must survive the retired key");
+        let hits: Vec<_> = w.iter().filter(|m| m.contains("hide_base_indicator")).collect();
+        assert_eq!(hits.len(), 1, "{tag}: exactly one diag: {w:?}");
+        assert!(hits[0].contains("deprecated") && hits[0].contains("replace"), "{tag}: {hits:?}");
+    }
 }
 
 /// v392 (ANALOG-S3): `paint` + `replace` resolver contract. `replace`
@@ -626,21 +669,11 @@ fn v331_vm_edges_follow_engine() {
     let sc = [1u128 << 2, 0, 1u128 << 0 | 1u128 << 1, 0]; // t0←2, t2←{0,1}
     let routes = [0u128; 4];
     let route_master = [true, false, true, false];
-    let colors = [[0u8; 4]; 4];
-    let flags = [0u8; 4];
-    let norms = [(0f32, 0f32, 0f32); 4];
-    let rects = [TrackRects::default(); 4];
     let input = VmInput {
-        n_tracks: n,
-        colors: &colors,
-        flags: &flags,
-        norms: &norms,
-        rects: &rects,
         sc: &sc,
         routes: &routes,
         route_master: &route_master,
         slot_sc: &[],
-        master: VmMaster::default(),
     };
     let (edges, truncated) = build_edges(&input, n);
     assert!(!truncated);
@@ -666,21 +699,11 @@ fn v331_vm_edges_follow_engine() {
     .collect();
     let routes_big = vec![0u128; big_n];
     let rm_big = vec![false; big_n];
-    let colors_big = vec![[0u8; 4]; big_n];
-    let flags_big = vec![0u8; big_n];
-    let norms_big = vec![(0f32, 0f32, 0f32); big_n];
-    let rects_big = vec![TrackRects::default(); big_n];
     let input = VmInput {
-        n_tracks: big_n,
-        colors: &colors_big,
-        flags: &flags_big,
-        norms: &norms_big,
-        rects: &rects_big,
         sc: &sc_big,
         routes: &routes_big,
         route_master: &rm_big,
         slot_sc: &[],
-        master: VmMaster::default(),
     };
     let (edges, truncated) = build_edges(&input, big_n);
     assert_eq!(edges.len(), MAX_EDGES, "the edge list is capped");
@@ -724,7 +747,7 @@ fn v331_overlay_needs_vm_flags() {
 }
 
 /// AC5 tripwire: the overlay pass stays under the STATED per-frame budget
-/// (FRAME_BUDGET_MS) at the max load — 64 tracks, the full element budget
+/// (FRAME_BUDGET_MS) at the max load — MAX_LOOPS (128) tracks, the full element budget
 /// (256 elements × 4 prims = 1024 prims, the total cap), every element
 /// anchored to a real recorded rect. The synthetic doc bypasses the
 /// resolver on purpose: this measures PAINT cost, not validation.
@@ -764,7 +787,7 @@ fn v331_overlay_frame_budget() {
         elements: els,
         needs_vm: false,
     };
-    // 64 tracks of recorded rects (the head vecs carry real geometry).
+    // MAX_LOOPS tracks of recorded rects (the head vecs carry real geometry).
     let rects: Vec<TrackRects> = (0..n)
         .map(|t| TrackRects {
             head: egui::Rect::from_min_size(
@@ -782,7 +805,6 @@ fn v331_overlay_frame_budget() {
         dense: false,
         params: Vec::new(),
         master: VmMaster::default(),
-        gen: 0,
     };
     let ctx = egui::Context::default();
     let geom = AnchorGeom {
@@ -854,7 +876,6 @@ fn entry_valid(id: &str) -> Entry {
         file: format!("{id}.theme.jsonc"),
         stamp: (0, 0),
         name: id.into(),
-        base: Base::Dark,
         valid: true,
         theme: None,
         diags: vec![],
@@ -867,7 +888,6 @@ fn entry_invalid(id: &str, msg: &str) -> Entry {
         file: format!("{id}.theme.jsonc"),
         stamp: (0, 0),
         name: String::new(),
-        base: Base::Dark,
         valid: false,
         theme: None,
         diags: vec![Diag::err(
@@ -889,7 +909,6 @@ fn empty_resolved() -> Resolved {
         base: Base::Dark,
         chrome: BTreeMap::new(),
         tokens: BTreeMap::new(),
-        pos: BTreeMap::new(),
         surfaces: BTreeMap::new(),
         windows: BTreeMap::new(),
         warnings: vec![],
@@ -1636,7 +1655,7 @@ fn v338_tracks_iteration_resolve() {
     );
 }
 
-/// v338 AC4: the analog theme's overlay pass at max load (64 tracks —
+/// v338 AC4: the analog theme's overlay pass at max load (MAX_LOOPS = 128 tracks —
 /// every per-track element iterating, the master needle riding its face)
 /// stays under the engine's stated budget. The v331 rig, the REAL bundled
 /// doc, the real binding shapes.
@@ -1650,7 +1669,7 @@ fn v338_analog_frame_budget() {
     let theme = e.theme.expect("valid");
     let doc = theme.overlay.expect("overlay");
     let n = crate::audio::MAX_LOOPS;
-    // 64 tracks of recorded geometry — every surface the analog elements
+    // MAX_LOOPS tracks of recorded geometry — every surface the analog elements
     // anchor to is real (strip/head/column/fader/gain + the master face).
     let rect = |t: usize, w: f32, h: f32| {
         egui::Rect::from_min_size(egui::pos2(8.0 + t as f32 * 40.0, 100.0), egui::vec2(w, h))
@@ -1687,7 +1706,6 @@ fn v338_analog_frame_budget() {
             peak: 0.5,
             fader: 0.5,
         },
-        gen: 0,
     };
     let ctx = egui::Context::default();
     let geom = AnchorGeom {
@@ -1819,7 +1837,6 @@ fn v358_cables_density_fallback_and_budget() {
             dense,
             params: Vec::new(),
             master: VmMaster::default(),
-            gen: 0,
         };
         let ctx = egui::Context::default();
         // v383: edge labels lay out text — fonts install on the first run.
@@ -1849,7 +1866,7 @@ fn v358_cables_density_fallback_and_budget() {
         // (early exit, up to 15 batches) - a REAL per-frame regression
         // raises the MINIMUM too, so every batch exceeds it and the tripwire
         // keeps its teeth at the unchanged product budget. The deterministic
-        // work counts live in v433_cables_work_budget_is_deterministic.
+        // work counts are asserted below: zero drops, bounded `drawn`.
         let mut stats = PaintStats::default();
         let (ms, _ran) = v433_best_batch(
             || {
@@ -1897,7 +1914,7 @@ fn v358_normalled_master_routes_draw_no_cable_and_drop_nothing() {
     let edges: Vec<VmEdge> = (0..n)
         .map(|t| VmEdge { src: t as u16, dst: EDGE_MASTER, kind: EDGE_KIND_MASTER })
         .collect();
-    let vm = OverlayVm { tracks, edges, dense: false, params: Vec::new(), master: VmMaster::default(), gen: 0 };
+    let vm = OverlayVm { tracks, edges, dense: false, params: Vec::new(), master: VmMaster::default() };
     let ctx = egui::Context::default();
     let geom = AnchorGeom {
         column: &empty, head: &empty, fader: &empty, gain: &empty, pan: &empty, strip: &empty,
@@ -2213,7 +2230,6 @@ mod v383 {
             edges,
             params: Vec::new(),
             master: VmMaster::default(),
-            gen: 0,
         };
         let ctx = egui::Context::default();
         let labels: Vec<String> = Vec::new();
@@ -2836,3 +2852,20 @@ fn v397_data_skin_schema() {
     assert_eq!(crate::theme::data_fx("meter"), overlay::DataFx::default());
 }
 
+
+/// v801 (theme debt sweep): the `[u8; 4]` → `Color32` conversion has ONE home
+/// (`expr::to_color32`); mod.rs and overlay.rs each carried a byte-identical
+/// private twin (`c32` / `col32`) plus an inline copy. The needle is split
+/// with `concat!` so this file's own literal never satisfies the scan, and
+/// the positive half proves the single home still holds the one body.
+#[test]
+fn v801_theme_color_conversion_single_home() {
+    let needle = concat!("Color32::from_rgba", "_unmultiplied(");
+    let count = |src: &str| src.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle)).count();
+    assert_eq!(count(include_str!("mod.rs")), 0, "mod.rs converts through expr::to_color32");
+    assert_eq!(count(include_str!("overlay.rs")), 0, "overlay.rs converts through expr::to_color32");
+    assert_eq!(count(include_str!("expr.rs")), 1, "expr::to_color32 is the one conversion body");
+    // Behavior: the shared helper is unmultiplied-RGBA -> Color32.
+    let (r, g, b) = (10u8, 20u8, 30u8);
+    assert_eq!(expr::to_color32([r, g, b, 255]), egui::Color32::from_rgb(r, g, b));
+}
