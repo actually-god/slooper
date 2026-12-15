@@ -18,9 +18,6 @@
 //! native Windows plugin's escaping C++/SEH exception does through that
 //! fallback is UNMEASURED (card t_a1ecf124); every throw pin is unix-only.
 
-/// True when a real catch shim is linked in (unix).
-pub const GUARD: bool = cfg!(not(windows));
-
 #[cfg(not(windows))]
 pub fn guarded<R, F: FnOnce() -> R>(f: F) -> Result<R, String> {
     use std::ffi::c_void;
