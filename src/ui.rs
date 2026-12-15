@@ -40665,11 +40665,21 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
 /// FX-chain row of a mixer strip (v218: the conditional chain row; its
 /// slot chips carry the "+N" overflow cap — see `fx_buttons`).
 fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
+    // v711: the chip's hover also carries the chain's total plugin latency
+    // (absent at 0 — no extra row, no extra height).
+    let mut tip = String::from(
+        "This track's mixer chain: effects scripts and VST plugins in one ordered list",
+    );
+    if let Some(l) = chain_latency_text(
+        chain_rows_latency(&app.fx_rows[t]),
+        app.backend.engine.sample_rate(),
+    ) {
+        tip.push('\n');
+        tip.push_str(&l);
+    }
     if ui
         .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(RichText::new("FX").small()))
-        .on_hover_text(
-            "This track's mixer chain: effects scripts and VST plugins in one ordered list",
-        )
+        .on_hover_text(tip)
         .clicked()
     {
         app.fx_window = Some(t);
@@ -45715,9 +45725,36 @@ fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
 
 /// v35 R5: MIXER CHAIN body — ONE body shared by the floating window and
 /// the docked panel, so the two can never drift apart.
+/// v711 (card t_882954a5): total reported plugin latency of a chain's rows
+/// in samples — the row-table twin of `TrackFx::latency_samples` (every
+/// non-bypassed, non-dead hosted plugin summed; scripts and still-loading
+/// rows report 0), so it follows bypass toggles the frame they happen.
+fn chain_rows_latency(rows: &[ChainRow]) -> u64 {
+    rows.iter()
+        .map(|r| match r {
+            ChainRow::Vst { bypass: false, entry: Some(e), .. } if !e.is_dead() => {
+                e.latency_samples() as u64
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+/// v711: "lat N smp (x.x ms)" — `None` at 0 samples (readout hidden); the
+/// ms part is dropped while the engine rate is unknown.
+fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
+    if samples == 0 {
+        return None;
+    }
+    Some(if sample_rate == 0 {
+        format!("lat {samples} smp")
+    } else {
+        format!("lat {samples} smp ({:.1} ms)", samples as f64 * 1000.0 / sample_rate as f64)
+    })
+}
+
 fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // --- chain (audio order, top first) ---------------------------
-    ui.label(RichText::new("Chain (top = first):").strong());
     let mut act: Option<(u8, usize)> = None; // 0 open, 1 up, 2 down, 3 remove, 4 bypass
     // v272: FX_MASTER reads the master row table (script-only bus).
     let rows = if loop_i == FX_MASTER {
@@ -45725,6 +45762,19 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     } else {
         app.fx_rows[loop_i].clone()
     };
+    // v711: the latency readout SHARES the header row (zero added height).
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Chain (top = first):").strong());
+        if let Some(t) = chain_latency_text(
+            chain_rows_latency(&rows),
+            app.backend.engine.sample_rate(),
+        ) {
+            ui.label(RichText::new(t).small().weak()).on_hover_text(
+                "Total reported latency of this chain's non-bypassed plugins \
+                 (VST2 initialDelay / VST3 / CLAP). Offline renders compensate it.",
+            );
+        }
+    });
     let n_rows = rows.len();
     egui::ScrollArea::vertical()
         .max_height(210.0)
@@ -48861,7 +48911,7 @@ mod tests {
     /// gesture pins.
     static TEST_CLOCK_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-    fn test_time() -> f64 {
+    pub(in crate::ui) fn test_time() -> f64 {
         // v22: egui 0.36.2 coarsens fed times to f32 precision internally;
         // a /60.0 tick is not exactly representable, so the rounded store
         // can sit ABOVE the next raw f64 and emath::History debug-asserts
@@ -48870,7 +48920,7 @@ mod tests {
         TEST_CLOCK_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64 * 0.015625
     }
 
-    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+    pub(in crate::ui) fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -124968,3 +125018,8 @@ mod v500_fx_native_range_pins;
 #[cfg(test)]
 #[path = "ui/v507_synth_native_range_tests.rs"]
 mod v507_synth_native_range_pins;
+
+// v711: chain-window latency readout pins (private App fields + frame()).
+#[cfg(test)]
+#[path = "ui/v711_chain_latency_tests.rs"]
+mod v711_chain_latency_pins;
