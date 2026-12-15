@@ -280,12 +280,23 @@ mod tests {
                 })
                 .unwrap_or(0);
             let code = status.and_then(|s| s.code());
-            eprintln!(
-                "V770-VERDICT case={case} exit={} hung={} reached_after_marker={after} minidumps={dumps} out={:?}",
+            // Direct stderr write: libtest's capture only intercepts the
+            // print macros, so a PASSING test still shows this in the log.
+            let line = format!(
+                "V770-VERDICT case={case} exit={} hung={} reached_after_marker={after} minidumps={dumps} out={:?}\n",
                 code.map_or("none".into(), |c| format!("0x{:08x}", c as u32)),
                 status.is_none(),
                 out.lines().filter(|l| l.starts_with("V770-")).collect::<Vec<_>>()
             );
+            {
+                use std::io::Write;
+                let _ = std::io::stderr().write_all(line.as_bytes());
+                if let Some(p) = std::env::var_os("GITHUB_STEP_SUMMARY") {
+                    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(p) {
+                        let _ = f.write_all(line.as_bytes());
+                    }
+                }
+            }
             survived.insert(*case, after && code == Some(0));
         }
         // The established facts (candidate twins survive; everything else is
