@@ -26,6 +26,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   (it asks first if clips use it; the file on disk is never touched); on a
   sampler-map window the selected lane is dropped; on an FX-chain row that
   row is removed. Neither key acts while a text field has focus.
+- **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you
   stop it, whether the project is empty or not. The timeline grid grows
