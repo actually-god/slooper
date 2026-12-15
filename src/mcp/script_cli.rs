@@ -66,7 +66,7 @@ fn parse_var(s: &str) -> Result<(String, Value), String> {
 }
 
 /// Parse everything after the program name. `Err` = usage error (exit 2).
-pub fn parse_args(args: &[String]) -> Result<Cli, String> {
+pub(crate) fn parse_args(args: &[String]) -> Result<Cli, String> {
     let mut cli = Cli {
         file: String::new(),
         dry_run: false,
@@ -127,7 +127,7 @@ pub fn parse_args(args: &[String]) -> Result<Cli, String> {
 /// command was never executed). `-32002` means the command is still
 /// queued and WILL run later — never retried (design §4); `-32000` and
 /// everything else are final too.
-pub fn retry_decision(resp: &Value) -> bool {
+pub(crate) fn retry_decision(resp: &Value) -> bool {
     resp.get("error").and_then(|e| e.get("code")).and_then(|c| c.as_i64()) == Some(-32001)
 }
 
@@ -152,7 +152,7 @@ pub fn send_with_retry(
 
 /// The live instance over loopback HTTP. The endpoint file is re-read per
 /// request so an app restart (new token / port) is picked up mid-script.
-pub struct HttpTransport {
+struct HttpTransport {
     pub endpoint: Option<PathBuf>,
 }
 
