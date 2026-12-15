@@ -15900,7 +15900,7 @@ impl App {
         let mut action: u8 = 0; // 1=save new, 2=overwrite
         let mut open = true;
         if docked {
-            self.auto_inner(
+            self.auto_scrolled(
                 ui,
                 &mut ed,
                 &targets,
@@ -15929,7 +15929,7 @@ impl App {
                 },
                 true,
                 |app, ui| {
-                    app.auto_inner(
+                    app.auto_scrolled(
                         ui,
                         &mut ed,
                         &targets,
@@ -15950,6 +15950,49 @@ impl App {
         // Save keeps the editor open on the (now-saved) buffer; the window X
         // (or the dock header x) discards unsaved edits like the piano roll.
         self.auto_edit = if !open { None } else { Some(ed) };
+    }
+
+    /// v587 (card t_d142be9d, UI sweep automation-scroll): the manager body's
+    /// scroll frame. Below the content's natural size (the window floor is
+    /// 80x70; the canvas alone is 596x240 and the v44 `body_clipped` floor
+    /// silently CLIPPED the preset / Save rows) the body now rides the shared
+    /// `kit::solid_scroll` (law 6, the roll's v505 idiom): bars paint only on
+    /// overflow, none when it fits. Rows keep wrapping at the VIEWPORT width
+    /// (`set_max_width`) - only the canvas / unbreakable rows widen the
+    /// content into the horizontal bar. Unbounded region (auto-sized float):
+    /// no frame to scroll inside, paint straight through.
+    #[allow(clippy::too_many_arguments)]
+    fn auto_scrolled(
+        &mut self,
+        ui: &mut egui::Ui,
+        ed: &mut AutoEdit,
+        targets: &[(String, String)],
+        sr: f64,
+        bpm: u32,
+        beats: f64,
+        beat_s: f64,
+        bar_s: f64,
+        action: &mut u8,
+    ) {
+        if !ui.available_size().is_finite() {
+            return self.auto_inner(ui, ed, targets, sr, bpm, beats, beat_s, bar_s, action);
+        }
+        let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt("auto_body_scroll").auto_shrink([false, false]),
+            |ui| {
+                ui.set_max_width(w);
+                self.auto_inner(ui, ed, targets, sr, bpm, beats, beat_s, bar_s, action)
+            },
+        );
+        // Published for the v587 pin: (content size, viewport size).
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(AUTO_SCROLL_EXTENT),
+                (out.content_size, out.inner_rect.size()),
+            )
+        });
     }
 
     /// v35: automation manager body — ONE body shared by the floating
@@ -32448,6 +32491,7 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 const ROLL_WIN_ID: &str = "piano_roll_win";
 /// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
 const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
+const AUTO_SCROLL_EXTENT: &str = "auto_scroll_extent";
 /// v512: (content, viewport) of the main toolbar scroll, read by the pin.
 const TOOLBAR_SCROLL_EXTENT: &str = "toolbar_scroll_extent";
 /// v512: the grid toolbar's natural single-row width (measured 1254.8 off
@@ -100098,6 +100142,28 @@ mod tests {
             let _ = v585_galleys(&mut app, &ctx, scr);
         }
         (app, ctx, aidx)
+    }
+
+    /// v587 (card t_d142be9d): the automation manager's body scrolls instead
+    /// of clipping. At the 80x70 floor the published scroll extent must cover
+    /// the whole natural content (canvas + preset/Save rows) and exceed the
+    /// viewport on BOTH axes; in a roomy window it must fit (no bar paints).
+    #[test]
+    fn v587_automation_body_scrolls_when_it_cannot_fit() {
+        let run = |win: [f32; 4], scr: egui::Vec2| {
+            let (mut app, ctx, _) = v585_rig("v587", scr, win, (0.5, 0.5), false);
+            for _ in 0..3 {
+                let _ = v585_galleys(&mut app, &ctx, scr);
+            }
+            ctx.data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(egui::Id::new(AUTO_SCROLL_EXTENT)))
+                .expect("auto scroll extent published")
+        };
+        let (c, v) = run([190.0, 320.0, 80.0, 70.0], egui::vec2(1440.0, 853.0));
+        assert!(c.x >= AUTO_CANVAS_W - 1.0, "content covers the canvas width: {c:?}");
+        assert!(c.y >= AUTO_CANVAS_H + 90.0, "content covers canvas + preset/Save rows: {c:?}");
+        assert!(c.x > v.x + 1.0 && c.y > v.y + 1.0, "min window overflows both axes: {c:?} vs {v:?}");
+        let (c, v) = run([20.0, 20.0, 760.0, 800.0], egui::vec2(1440.0, 853.0));
+        assert!(c.x <= v.x + 1.0 && c.y <= v.y + 1.0, "roomy window fits, no bar: {c:?} vs {v:?}");
     }
 
     /// v585 pair: the picker window's bind-cell VALUE readout (trim `+6.0`,
