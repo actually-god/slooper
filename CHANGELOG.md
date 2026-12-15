@@ -15,8 +15,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 - **On Windows, the Routing Graph window now lists every device Windows reports.** Playback and capture endpoints (with channel counts) and MIDI inputs and outputs are listed in four groups, with "none reported" for an empty group. Wires between devices cannot be observed under WASAPI, so none are drawn, and the window says so. The list is read only while the window is open.
 
+### Fixed
+
+- **Letting go of Shift mid-stroke now pauses the piano-roll Paint and Sweep tools.** Previously, lifting Shift to steer around notes during a Shift+right-drag sweep deleted every note the pointer had crossed once Shift was pressed again, and a Shift+drag paint back-filled the whole gap. Now the stroke resumes from where the pointer is when Shift goes back down.
+
 ### Changed
 
+- **The full test script now runs the live-audio slow-tier test.** `scripts/test-full.sh` gained an e2e slow-tier step, so the live-JACK routing test (`e2e_v186_rt_fanout_live_mix`) is no longer skipped by every gate. It runs when an audio server is up, and the step says plainly when it was skipped because none was.
 - **Overdrive and Pitch Shifter use less CPU.** Overdrive runs about 20% faster and Pitch Shifter about 5% faster (measured per sample); their sound is bit-for-bit unchanged. Dead code and redundant `unsafe` blocks were also removed from the bundled effect scripts.
 - **New clips follow the project's tempo-follow default.** Recorded takes,
   dropped files, drum steps and automation clips now start in the project's
@@ -26,7 +31,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The Analog theme's jack plates no longer show through windows dragged over the mixer.** With the Analog theme, a window floated over the mixer (or the master section or a parameters window) used to have the mixer's jack-plate sockets, meters and fader dressing painted on top of it. That dressing now sits in its own window's layer, so windows above it cover it and windows below it do not hide it.
 - **Space, Home and End no longer act behind an open dialog, and Home / End work while the piano roll has focus.** The Save, Load, Load-options, Track templates, Export, Rename, New folder and Set value boxes and the drum "commit" notice now hold the keyboard like the confirm dialogs do, so a stray Space can't start playback behind them. Home and End used to do nothing while the piano roll was focused; they now move the playhead (Space stays the roll's preview key). A button reached with Tab no longer also starts playback when you press Space on it.
+- **`settings.set n_tracks` accepts the full track range.** The MCP settings tools capped the track count at 16 (refusing 17–128 as out of range, and a track count above 16 set in the GUI listed with a maximum of 16), although the app allows up to 128 tracks. Both now use the same 1–128 range.
 - **On Windows, a stalled MIDI callback can no longer overwrite a live MIDI event.** If a MIDI device's callback thread froze mid-event, was skipped, and woke up after the input queue had wrapped around, its stale message could replace a note you had just played, and the live note was never heard. The queue now lets only one side own each slot, so the late message is simply discarded.
 - **Ctrl+Z / Ctrl+Y no longer die after a piano roll is collapsed or tabbed away.** A roll you had clicked in kept the keyboard even when it stopped being drawn, so undo, redo, Delete and Space did nothing until you clicked back into it. The roll now holds the keyboard only while it is on screen.
 - **Delete and Backspace now work on three more selections.** With the
