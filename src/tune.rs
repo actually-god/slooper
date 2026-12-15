@@ -254,10 +254,15 @@ fn label_direct(n: u32, root: u8, k: u8) -> NoteLabel {
 /// the plain anchor name. Shared by [`label`]'s intermediate path and the
 /// v168 continuous-pitch labelers — ONE tie law in the repo.
 fn nearest_row_label(n: u32, tk: f64) -> NoteLabel {
-    // f64 equality is safe here: a true tie is a binary-exact .5, and no
-    // true non-tie is within 1e-12 of one for n ≤ 128 (and mouse-derived
-    // curve cents are never expected to fabricate an exact .5).
-    let nearest = if tk - tk.floor() == 0.5 {
+    // A true tie is NOT binary-exact for every (n, root, k): at N=88 the
+    // product `(k − root)·(12.0/88)` carries rounding error, so `tk` lands a
+    // few ulp below the exact half (e.g. −7.499999999999999 for exact −7.5)
+    // and an `== 0.5` test round-tripped those ties to the UPPER row (16 of
+    // the 0..=127 keys at root 69..=84, 97 over the bent range; pin
+    // `v640_tune_tie_law_matches_exact_arithmetic`). Compare with a 1e-9
+    // tolerance instead: the nearest true non-tie sits ≥ 1/254 (~0.0039)
+    // from a half for every n ≤ 128, so the window cannot swallow a non-tie.
+    let nearest = if ((tk - tk.floor()) - 0.5).abs() < 1e-9 {
         tk.floor()
     } else {
         tk.round()
@@ -1691,6 +1696,40 @@ mod tests {
         for k in 0..=127u8 {
             assert!(label(12, 60, k).pack.is_none(), "N=12 k={k}");
         }
+    }
+
+    /// v640 (card t_d3bc59ad, comment sweep): the half-semitone TIE law holds
+    /// for EVERY (N, root, key), judged against EXACT integer arithmetic —
+    /// not against the f64 the labeler itself computes. The tie test used to
+    /// be `tk - tk.floor() == 0.5`, which missed the ties whose f64 product
+    /// lands a few ulp below the half (N=88, roots 69..=84: 16 keys read
+    /// `<upper>-50c` instead of `<lower>+50c`). RED on the pre-fix code.
+    #[test]
+    fn v640_tune_tie_law_matches_exact_arithmetic() {
+        let mut ties = 0usize;
+        for n in 1..=EDO_MAX {
+            for root in 0..=127u8 {
+                for k in 0..=127u8 {
+                    // tune_key = ((k-root)*12 + (root-69)*n) / n, exactly.
+                    let num = (k as i64 - root as i64) * 12 + (root as i64 - 69) * n as i64;
+                    let is_tie = (2 * num).rem_euclid(2 * n as i64) == n as i64;
+                    if !is_tie {
+                        continue;
+                    }
+                    ties += 1;
+                    let l = label(n, root, k);
+                    assert!(
+                        !l.anchor && l.text.ends_with("+50c"),
+                        "exact tie N={n} root={root} k={k} must read <lower>+50c, got {:?}",
+                        l.text
+                    );
+                    // The continuous-pitch labeler shares the one tie law.
+                    let p = label_pitch(n, root, k as i32, 0.0);
+                    assert_eq!(p.text, l.text, "label_pitch tie N={n} root={root} k={k}");
+                }
+            }
+        }
+        assert!(ties > 40_000, "the sweep must actually exercise ties, saw {ties}");
     }
 
     /// v345 (card t_096e194e) dead-pub-surface pin: `cents_per_step` (the
