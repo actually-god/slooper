@@ -1060,7 +1060,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl+A` | select all clips |
 | `Ctrl+C` | copy the selection (or the selected rack asset) |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |
-| `Ctrl+D` | duplicate the selection at the playhead |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` with the pointer on the **automation curve canvas** | copy / cut / paste the selected **node** (paste lands at the pointer; the last node never leaves via cut). They never touch the grid clips behind the window |
+| `Ctrl+D` | duplicate the selection at the playhead (piano roll: the selected notes, placed right after the selection; automation canvas: the selected node, one snap unit later) |
 | `Ctrl+M` | merge the selected clips (one kind) into one new asset |
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
