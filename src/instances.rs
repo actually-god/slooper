@@ -30,8 +30,14 @@ pub const ENTRY_EXT: &str = "json";
 /// Tolerance (ms) between the recorded start time and the freshly read
 /// `/proc` starttime before an entry is judged stale (PID reuse). The
 /// recorded value IS the process starttime read at write time, so a live
-/// entry always matches within clock rounding; a reused pid lands
-/// minutes-to-hours later (pid-space wrap), hence the wide margin.
+/// entry always matches within clock rounding; a reused pid normally
+/// lands minutes-to-hours later (pid-space wrap), hence the wide margin.
+/// Residual (measured 2026-12-15: ~4.8k serial forks/s here, so a
+/// 4194304-pid space wraps in ~14 min, a 32768-pid distro default in
+/// ~7 s under a fork storm): an instance that died < 60 s after start,
+/// its pid reissued inside that window, reads ALIVE until a later sweep —
+/// one stale registry row, never a wrongful delete of a live entry.
+/// Boundary pinned by `v318_start_matches_is_the_one_reuse_verdict`.
 pub const START_TOLERANCE_MS: u64 = 60_000;
 
 /// One registry entry (`instances/<pid>.json`, Law 5.2's format).
@@ -377,10 +383,11 @@ mod tests {
         // guard (±60 s) rightly rejects a "started just now" claim for a
         // test process that has been running for minutes (CI: 800 s).
         me.started_at_ms = self_start_ms().expect("self starttime readable");
-        // A pid that can never be alive: near the top of the pid space,
-        // 2^31-2 is never a live pid in practice. v318: the Windows probe
-        // is real (OpenProcess -> invalid-parameter => dead), so the
-        // dead-pid half of this pin runs on BOTH OSes.
+        // A pid that cannot be alive: Linux caps pids at 2^22 (kernel
+        // PID_MAX_LIMIT; pid_max measured 4194304) so 2^31-2 is out of
+        // range. v318: the Windows probe is real (OpenProcess ->
+        // invalid-parameter => dead), so the dead-pid half of this pin
+        // runs on BOTH OSes.
         let dead_pid = 0x7FFF_FFFE_u32;
         write_entry(&d, &me).unwrap();
         assert!(!pid_alive(dead_pid, now_ms()));
