@@ -3049,6 +3049,9 @@ pub struct App {
     /// binding asks for it" pin asserts it stays 0 for overlay-free
     /// themes).
     theme_vm_builds: u64,
+    /// v910: cached "Track N" overlay label copies, rebuilt only when the
+    /// track count changes (was rebuilt every frame).
+    theme_labels: Vec<String>,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
     /// below) vs. park at the project end.
     loop_tl: bool,
@@ -4388,6 +4391,7 @@ impl App {
             track_sel_anchor: 0,
             n_tracks: cfg.n_tracks.clamp(1, MAX_LOOPS),
             theme_vm_builds: 0,
+            theme_labels: Vec::new(),
             loop_tl: cfg.loop_tl,
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
@@ -30040,9 +30044,11 @@ impl App {
             };
             let empty = crate::theme::overlay::OverlayVm::default();
             let vm = built.as_ref().unwrap_or(&empty);
-            let labels: Vec<String> = (0..self.n_tracks.min(crate::audio::MAX_LOOPS))
-                .map(|t| format!("Track {}", t + 1))
-                .collect();
+            let n_lab = self.n_tracks.min(crate::audio::MAX_LOOPS);
+            if self.theme_labels.len() != n_lab {
+                self.theme_labels = (0..n_lab).map(|t| format!("Track {}", t + 1)).collect();
+            }
+            let labels = &self.theme_labels;
             // v383: the per-effect SC cables' label copies — (src, dst,
             // effect name) per listening slot, the SAME `sc_slot_listeners`
             // read the SC badge/hover use (paint-time copy; names never
@@ -30078,7 +30084,7 @@ impl App {
                     master_fader: self.mix_geom.master_fader,
                     params: &vm.params,
                 },
-                labels: Some(&labels),
+                labels: Some(labels),
                 edge_slots: &edge_slots,
                 // v421: the mixer's own float window layer (see `covering_window_rects`).
                 mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
@@ -61860,6 +61866,45 @@ mod tests {
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v910: the overlay's "Track N" label copies are cached on the App
+    /// (built once per track-count change, not per frame) and the per-element
+    /// pass no longer allocates a Vec for `Per::Once` / the anchor rects.
+    #[test]
+    fn v910_overlay_labels_cached_and_no_once_vec() {
+        let dir = std::env::temp_dir().join(format!("sp-v910-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cap.theme.jsonc"), v331_overlay_theme()).unwrap();
+        let saved = std::env::var(crate::theme::THEMES_DIR_ENV).ok();
+        std::env::set_var(crate::theme::THEMES_DIR_ENV, &dir);
+        let mut app = headless_app("v910labels");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.ui_theme = "cap".to_string();
+        v335_float_columns(&mut app, [700.0, 80.0, 700.0, 700.0]);
+        app.show_mixer = true;
+        let _ = v331_overlay_frame(&mut app, &ctx);
+        let n = app.n_tracks.min(crate::audio::MAX_LOOPS);
+        assert_eq!(app.theme_labels.len(), n, "labels built for the track count");
+        let ptr = app.theme_labels.as_ptr();
+        for _ in 0..3 {
+            let _ = v331_overlay_frame(&mut app, &ctx);
+        }
+        assert_eq!(app.theme_labels.as_ptr(), ptr, "labels reused across frames");
+        assert_eq!(app.theme_labels[0], "Track 1");
+        match saved {
+            Some(v) => std::env::set_var(crate::theme::THEMES_DIR_ENV, v),
+            None => std::env::remove_var(crate::theme::THEMES_DIR_ENV),
+        }
+        crate::theme::set_active_theme(None);
+        let _ = std::fs::remove_dir_all(&dir);
+        // source pins (split needles so this literal cannot self-satisfy)
+        let ov = include_str!("theme/overlay.rs");
+        assert!(!ov.contains(concat!("Per::Once => ", "vec!")), "Once must not allocate");
+        assert!(!ov.contains(concat!("let mut rects: ", "Vec<Rect>")), "rects must be a fixed array");
     }
 
     /// AC2: the snapshot is built ONLY when a binding asks for it — an
