@@ -36,10 +36,52 @@
 
 use std::path::{Path, PathBuf};
 
+/// Replace a file only after all bytes have been written and synced to a
+/// unique sibling. Failure leaves the old destination untouched.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, || Ok(()))
+}
+
+/// [`write_atomic`] with a seam: `before_rename` runs after the temp file
+/// is fully written and synced; an Err there models a fault (ENOSPC, kill)
+/// at the commit point and must leave the destination byte-identical.
+pub fn write_atomic_with(
+    path: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or_else(|| std::io::Error::new(
+        std::io::ErrorKind::InvalidInput, "destination has no filename"))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let (tmp, mut file) = loop {
+        let mut tmp_name = name.to_os_string();
+        tmp_name.push(format!(".tmp-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = parent.join(tmp_name);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| before_rename());
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Env var: full replacement for [`data_dir`] (wins over XDG).
 pub const DATA_DIR_ENV: &str = "SLOOPER_DATA_DIR";
 /// Env var: full replacement for [`config_dir`] (wins over XDG).
-pub const CONFIG_DIR_ENV: &str = "SLOOPER_CONFIG_DIR";
+const CONFIG_DIR_ENV: &str = "SLOOPER_CONFIG_DIR";
 
 /// A set, non-empty environment variable as a path. Empty means unset.
 fn env_path(var: &str) -> Option<PathBuf> {
@@ -52,7 +94,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
 /// The user's home folder: `HOME` on Unix; `USERPROFILE` (then `HOME`) on
 /// Windows; `.` when nothing is set (matches the pre-W2 fallbacks —
 /// relative paths are preferable to panicking in a headless test).
-pub fn home_dir() -> PathBuf {
+fn home_dir() -> PathBuf {
     #[cfg(windows)]
     {
         env_path("USERPROFILE")
@@ -126,6 +168,7 @@ pub fn config_dir() -> PathBuf {
 /// `<data_dir>/impulses` — the convolver IR drop-folder (the bundled
 /// convolver effect script re-implements this resolution standalone; keep
 /// the two in sync — see `effects/convolver.rs`).
+#[cfg(test)] // v730: test-only pin of the drop-folder path law (zero prod callers)
 pub fn impulses_dir() -> PathBuf {
     data_dir().join("impulses")
 }
@@ -167,8 +210,10 @@ pub fn dylib_ext() -> &'static str {
 ///   followed by `/` or `\` — or the UNC prefix `\\`. Backslashes inside
 ///   an otherwise relative name are legal POSIX filename characters and
 ///   stay untouched; drive-relative `C:foo` is deliberately NOT matched
-///   (no picker ever writes it, and on Linux it is only a weird relative
-///   name — harmless if it survives).
+///   (no picker ever writes it, and on Linux it is a legal relative file
+///   name — `mkdir 'C:foo'` succeeds, measured 2026-12-15 — so a consumer
+///   that keeps it just treats it as relative to the cwd; pinned by
+///   `config::tests::w12d_path_shape_foreign_rules`).
 pub fn path_is_foreign(s: &str) -> bool {
     let s = s.trim();
     if cfg!(windows) {
