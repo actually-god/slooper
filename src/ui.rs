@@ -11276,8 +11276,21 @@ impl App {
         egui::Window::new(format!("Edit sample \u{2014} {aname}"))
             .id(egui::Id::new(("sewin", key.clone())))
             .open(&mut open)
-            .default_width(680.0)
+            // v596: explicit natural size - see SE_WIN_W/SE_WIN_H.
+            .default_size(egui::vec2(SE_WIN_W, SE_WIN_H))
             .show(ui.ctx(), |ui| {
+                // v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): below the
+                // natural content height - a resize drag (egui clamps only the
+                // WIDTH against the content min) or the screen clamp at the
+                // 780x480 app floor - the loop / fade / save-as rows were
+                // silently CLIPPED with no scrollbar. The whole body now rides
+                // the shared `kit::solid_scroll` (law 6, the v505/v587 idiom):
+                // bars paint ONLY on overflow, none when it fits. Rows keep
+                // wrapping at the VIEWPORT width (`set_max_width`, minus the
+                // SOLID bar band the wrapper installs); an unbounded region
+                // (auto-sized float) has no frame to scroll inside and paints
+                // straight through.
+                let mut body = |ui: &mut egui::Ui| {
                 // v589 (card t_c52f63da): header rows 2 -> 1 - the info line
                 // and the audition button share ONE wrapped row (the v584
                 // family idiom: folds at narrow widths, never clips).
@@ -11740,6 +11753,27 @@ impl App {
                     {
                         reset = true;
                     }
+                });
+                };
+                if !ui.available_size().is_finite() {
+                    body(ui);
+                    return;
+                }
+                let w = (ui.available_width() - egui::style::ScrollStyle::solid().allocated_width()).max(40.0);
+                let out = crate::kit::solid_scroll(
+                    ui,
+                    |a| a.id_salt("se_body_scroll").auto_shrink([false, false]),
+                    |ui| {
+                        ui.set_max_width(w);
+                        body(ui)
+                    },
+                );
+                // Published for the v596 pin: (content size, viewport size).
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        egui::Id::new(SE_SCROLL_EXTENT),
+                        (out.content_size, out.inner_rect.size()),
+                    )
                 });
             });
         if !open {
@@ -32194,6 +32228,20 @@ const TOOLBAR_SCROLL_EXTENT: &str = "toolbar_scroll_extent";
 /// the painter, +margin) and row height; below the width it scrolls.
 const TOOLBAR_NATURAL_W: f32 = 1256.0;
 const TOOLBAR_ROW_H: f32 = 19.0;
+/// v596: ctx temp-data key of the sample-editor body scroll extent (content, viewport).
+const SE_SCROLL_EXTENT: &str = "se_scroll_extent";
+/// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
+/// window's natural OUTER size. The body's scroll wrapper replaces the
+/// content-min auto-expand a plain auto-sized `egui::Window` relied on
+/// (a ScrollArea only contributes its viewport to the parent min), so the
+/// open size is this constant - the v512 TOOLBAR_NATURAL_W precedent: the
+/// v596 pin measures the laid-out content and demands it FITS (no bar at
+/// the default open). Measured on the painter: content 656x483 (canvas+
+/// strip 231, the six control rows, the save-as row), window chrome
+/// (title+frame) 48, +25 px platform-metric margin. 680 keeps the
+/// historical default width.
+const SE_WIN_W: f32 = 680.0;
+const SE_WIN_H: f32 = 556.0;
 /// v385: the automation manager's floating-window id (same law).
 const AUTO_WIN_ID: &str = "dynwin-auto";
 
@@ -80414,6 +80462,142 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         assert!(body.contains(concat!("se_strip_", "labels(strip, src_x, marker_x")), "strip captions placed by the shared layout");
         assert!(body.contains(concat!("se_label_", "y(rect, pitch_y)")), "pitch readout clamps via se_label_y");
+    }
+
+    /// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
+    /// window's body scrolls instead of clipping. Below the natural content
+    /// height - the screen clamp at the 780x480 app floor (a resize drag
+    /// clamps only the WIDTH) - the published extent must cover the whole
+    /// content (measured at the default open, where the last row is fully
+    /// visible), the viewport must overflow vertically and paint a bar;
+    /// wheeling to the end must bring the save-as row INTO the scroll
+    /// viewport (the v505 reachability idiom - a fully clipped control
+    /// emits NO galley, so `!shown` IS the unreachable premise). At the
+    /// default open the content fits and NO bar paints. Source polarity:
+    /// the body rides the shared kit::solid_scroll.
+    #[test]
+    fn v596_sample_edit_body_scrolls_when_it_cannot_fit() {
+        // Run the editor open at `scr`, optionally wheeling down over the
+        // window from frame 2. Returns (extent, bar-track rects, texts).
+        #[allow(clippy::type_complexity)]
+        let run = |scr: egui::Vec2, wheel: bool| -> ((egui::Vec2, egui::Vec2), Vec<egui::Rect>, Vec<(String, egui::Rect, egui::Rect)>) {
+            let mut app = headless_app("v596se");
+            let ctx = egui::Context::default();
+            let _key = v63_open_editor(&mut app, &ctx, "v596se");
+            let mut e = (egui::Vec2::ZERO, egui::Vec2::ZERO);
+            let mut bars = Vec::new();
+            let mut texts = Vec::new();
+            // Wheel anchor: the info-row galley (top of the body - always
+            // visible; only the BOTTOM overflows), captured on frame 0
+            // before any wheel. A plain label, never a widget that could
+            // eat the wheel, and position-independent: egui centers/clamps
+            // a new window, so the pin must not assume where it lands.
+            let mut anchor = egui::pos2(scr.x * 0.5, 150.0);
+            for f in 0..8 {
+                ctx.global_style_mut(|s| s.animation_time = 0.0);
+                let mut ev = Vec::new();
+                if wheel && f >= 2 {
+                    // negative delta = down; Point units are the v505-
+                    // proven reachability recipe (one 2000 px flick ends
+                    // the ~50 px overflow in a single frame).
+                    ev.push(moved(anchor));
+                    ev.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -2000.0),
+                        phase: egui::TouchPhase::Move,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
+                    time: Some(test_time()),
+                    events: ev,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+                bars.clear();
+                texts.clear();
+                for cs in out.shapes.iter() {
+                    match &cs.shape {
+                        egui::epaint::Shape::Rect(r) => bars.push(r.rect),
+                        egui::epaint::Shape::Text(t) => {
+                            let g = t.galley.rect;
+                            let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                            texts.push((t.galley.text().trim().to_string(), r, cs.clip_rect));
+                        }
+                        _ => {}
+                    }
+                }
+                let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                drop(prims);
+                out.textures_delta.clear();
+                if f == 0 {
+                    if let Some((_, g, _)) = texts.iter().find(|(t, _, _)| t.starts_with("Edits apply live")) {
+                        anchor = egui::pos2(g.center().x, g.center().y);
+                    }
+                }
+                e = ctx
+                    .data(|d| d.get_temp(egui::Id::new(SE_SCROLL_EXTENT)))
+                    .expect("se scroll extent published");
+            }
+            // The vertical bar TRACK spans the viewport height (the v505
+            // filter, flipped); the mystery narrow shapes are far shorter.
+            let v = e.1;
+            let bars: Vec<egui::Rect> = bars
+                .into_iter()
+                .filter(|b| b.height() >= v.y - 2.0 && b.width() <= 20.0)
+                .collect();
+            (e, bars, texts)
+        };
+        // Default open (1440x853): the natural-size constant must cover the
+        // content - it fits, so NO bar paints. The save-as row is FULLY
+        // visible here at scroll offset 0, so its galley bottom in window
+        // coords IS the natural content bottom (content coords = window
+        // coords - clip.min.y) - the pin's reachability yardstick.
+        let ((c, v), bars, texts) = run(egui::vec2(1440.0, 853.0), false);
+        assert!(c.y <= v.y + 1.0 && c.x <= v.x + 1.0, "default open fits: {c:?} vs {v:?}");
+        assert!(c.y <= SE_WIN_H, "content {c:?} within the natural-size budget {SE_WIN_H}");
+        assert!(bars.is_empty(), "no bar when it fits: {bars:?}");
+        let save0 = texts
+            .iter()
+            .find(|(t, _, _)| t == "save as new asset")
+            .expect("save-as row paints at the default open");
+        let natural_bottom = save0.1.max.y - save0.2.min.y;
+        // The v505 reachability idiom: "shown" = the galley exists AND sits
+        // fully inside its clip rect. A FULLY clipped control emits no
+        // galley at all (verified: the 780x480 dump stops at the tail-cut
+        // row), so `!shown` covers absent-or-clipped - the unreachable
+        // state - without demanding a clipped galley into the paint output.
+        let shown = |texts: &[(String, egui::Rect, egui::Rect)]| {
+            texts.iter().any(|(t, g, c)| {
+                t == "save as new asset"
+                    && g.min.x >= c.min.x - 0.5
+                    && g.max.x <= c.max.x + 0.5
+                    && g.min.y >= c.min.y - 0.5
+                    && g.max.y <= c.max.y + 0.5
+            })
+        };
+        // App-floor screen (780x480): the window is screen-clamped under the
+        // content - vertical overflow, a painted bar, the extent covering
+        // the full natural content (the scroll range = content - viewport
+        // then reaches EVERY row above the save-as row), and the save-as
+        // row NOT shown (the fix's whole point - it used to be unreachable).
+        let ((c, v), bars, texts) = run(egui::vec2(780.0, 480.0), false);
+        assert!(c.y > v.y + 1.0, "clamped window overflows vertically: {c:?} vs {v:?}");
+        assert!(!bars.is_empty(), "an overflowing body paints a scrollbar: {bars:?}");
+        assert!(
+            c.y >= natural_bottom - 2.0,
+            "extent {c:?} covers the full natural content (save-as bottom {natural_bottom})"
+        );
+        assert!(!shown(&texts), "premise: the save-as row is clipped at the app floor");
+        // Wheeled to the end: the save-as row is INSIDE the scroll viewport.
+        let ((_, _), _bars2, texts2) = run(egui::vec2(780.0, 480.0), true);
+        assert!(shown(&texts2), "wheel-to-end brings the save-as row into the viewport");
+        // Source polarity (split needles): the body rides the shared helper.
+        let prod = v178_prod();
+        let body = v86_fn_region(prod, "fn sample_edit_window(");
+        assert!(body.contains(concat!("kit::solid_", "scroll(")), "body uses the shared helper");
+        assert!(body.contains(concat!("se_body_", "scroll")), "the ONE scroll id_salt");
     }
 
     // ================= v64: roll retarget + note clipboard across tracks ====
