@@ -2118,9 +2118,10 @@ impl Engine {
     /// placeable ANYWHERE (empty project or not) — bounded only by the
     /// [`SEEK_MAX`] sanity ceiling, never by the project end — so the user
     /// can park it in the tail grid, paste clips there, and arm recording
-    /// beyond the last measure. Playing from past the end still restarts
-    /// from the top (PlayAll guard) and a non-looping run parks at the
-    /// project end (both revisited by the transport-roll card).
+    /// beyond the last measure. v474: playing starts AT the playhead (the
+    /// PlayAll restart-at-top guard is gone) and a non-looping run rolls on
+    /// past the project end until STOP; loop mode still wraps at the loop
+    /// region.
     pub fn seek_to(&self, p: u64) {
         let p = p.min(SEEK_MAX);
         self.pos.store(p, Ordering::Relaxed);

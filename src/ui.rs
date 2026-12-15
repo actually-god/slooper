@@ -24911,8 +24911,9 @@ impl App {
     }
 
     /// v169: start the transport straight from the GUI thread, exactly
-    /// mirroring `Cmd::PlayAll`'s engine semantics (play at/past the end
-    /// restarts at the top; auditions clear before a real take). The engine
+    /// mirroring `Cmd::PlayAll`'s engine semantics (play starts at the
+    /// playhead and rolls past the project end until STOP - v474; auditions
+    /// clear before a real take). The engine
     /// atomics are the single transport truth the GUI mirrors, so a direct
     /// poke needs no manager round trip — the record buttons arm synchronously
     /// (v29 doctrine) and the take's `rec_at` snapshot lands on the running
