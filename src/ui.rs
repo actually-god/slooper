@@ -30038,14 +30038,9 @@ impl App {
                             d.2 = false;
                         }
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").on_hover_text("rename the file on disk").clicked() {
-                            apply = true;
-                        }
-                        if ui.button("Cancel").on_hover_text("keep the old name").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    if ui.button("Apply").on_hover_text("rename the file on disk").clicked() {
+                        apply = true;
+                    }
                     if let Some(d) = self.rack_rename.as_mut() {
                         d.1 = draft.clone();
                     }
@@ -30085,9 +30080,6 @@ impl App {
                     re.request_focus();
                     if ui.button("Create").on_hover_text("create the sub-folder").clicked() {
                         create = true;
-                    }
-                    if ui.button("Cancel").on_hover_text("close without creating").clicked() {
-                        cancel = true;
                     }
                     if re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         create = true;
@@ -30143,14 +30135,9 @@ impl App {
                         re.request_focus();
                         self.value_dialog_focus = false;
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").on_hover_text("commit the typed value").clicked() {
-                            apply = true;
-                        }
-                        if ui.button("Cancel").on_hover_text("keep the current value").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    if ui.button("Apply").on_hover_text("commit the typed value").clicked() {
+                        apply = true;
+                    }
                     // Persist the LIVE edit buffer: egui writes the in-progress
                     // text back into `txt` every frame, and the next frame
                     // clones it fresh from self.value_dialog — without storing
@@ -100789,6 +100776,71 @@ mod tests {
             app.status
         );
         assert!(app.value_dialog.is_none(), "apply closes the dialog");
+    }
+
+    #[test]
+    fn v602_small_dialog_dismissal_completeness() {
+        let mut app = headless_app("v602-dialogs");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let samples = std::env::temp_dir().join("sp-uity-v602-dialogs").join("samples");
+        let source = samples.join("original.wav");
+        v28_wav(&samples, "original.wav");
+        app.rack[0].path = samples.to_string_lossy().into_owned();
+        let edited_file = samples.join("renamed.wav");
+        let new_folder = samples.join("new-folder");
+        let old_value = app.trk_vol[0];
+        let new_value = if old_value == 100 { "50" } else { "100" };
+
+        // Scan the actual dialogs, then exercise both surviving dismissal
+        // paths. Seed drafts directly to isolate cancellation from launchers.
+        for (title, id, submit) in [
+            ("Rename asset", "rack_rename_win", "Apply"),
+            ("New sub-folder", "rack_newsub_win", "Create"),
+            ("Set value", "value_dialog", "Apply"),
+        ] {
+            for via_x in [true, false] {
+                match id {
+                    "rack_rename_win" => {
+                        app.rack_rename = Some((source.to_string_lossy().into_owned(), "renamed".into(), true));
+                    }
+                    "rack_newsub_win" => app.rack_newsub = Some((0, "new-folder".into())),
+                    "value_dialog" => {
+                        app.value_dialog = Some((0, "track.vol".into(), new_value.into()));
+                        app.value_dialog_focus = true;
+                    }
+                    _ => unreachable!(),
+                }
+                frame(&mut app, &ctx, vec![]);
+                assert!(!galleys_all(&mut app, &ctx, submit).is_empty(), "{title} still offers {submit}");
+                assert!(galleys_all(&mut app, &ctx, "Cancel").is_empty(), "{title} still paints Cancel");
+                let title_center = galley_at_last(&mut app, &ctx, title).expect("dialog title").center();
+                if via_x {
+                    let layer = ctx.layer_id_at(title_center).expect("dialog title layer");
+                    assert_eq!(layer.id, egui::Id::new(id));
+                    let window = ctx.memory(|m| m.area_rect(layer.id)).expect("dialog frame");
+                    // egui's title X is a vector, in the last heading-sized slot.
+                    let style = ctx.global_style();
+                    let heading = egui::TextStyle::Heading.resolve(&style);
+                    let slot = ctx.fonts_mut(|f| f.row_height(&heading));
+                    let margin = egui::Frame::window(&style).total_margin().right;
+                    click_pt(&mut app, &ctx, egui::pos2(window.right() - margin - slot * 0.5, title_center.y));
+                } else {
+                    let esc = egui::Key::Escape;
+                    let mods = egui::Modifiers::NONE;
+                    frame_keys(&mut app, &ctx, vec![key_ev(esc, mods), key_up(esc, mods)]);
+                }
+                assert!(app.rack_rename.is_none() && app.rack_newsub.is_none() && app.value_dialog.is_none(),
+                    "{title} must close via {}", if via_x { "X" } else { "Escape" });
+                assert!(source.is_file() && !edited_file.exists() && !new_folder.exists(), "dismissal writes nothing");
+                assert_eq!(app.trk_vol[0], old_value, "dismissal keeps the current value");
+            }
+        }
+
+        app.rack_newsub = Some((0, "new-folder".into()));
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Create");
+        assert!(new_folder.is_dir() && app.rack_newsub.is_none(), "Create still commits");
     }
 
     /// Palette home (ts-028 ask): every automation-curve / picker color
