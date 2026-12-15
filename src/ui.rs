@@ -11550,8 +11550,11 @@ impl App {
                 // family idiom: folds at narrow widths, never clips).
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(self.sample_rate > 0, egui::Button::new(if playing { "stop" } else { "play" }))
+                        .add_enabled(self.sample_rate > 0, egui::Button::new(
+                            crate::kit::transport_label(if playing { "stop" } else { "play" }),
+                        ))
                         .on_hover_text("audition this sample at the master output (click again to stop)")
+                        .on_disabled_hover_text("Audio engine is not ready to audition this sample")
                         .clicked()
                     {
                         audition = true;
@@ -11599,8 +11602,8 @@ impl App {
                         egui::pos2(gx + 2.0, rect.max.y - 8.0),
                         egui::Align2::LEFT_CENTER,
                         format!("{:.2}s", domain * gi as f64 / 8.0 / sr),
-                        egui::FontId::proportional(9.0),
-                        COL_SE_TIME_TXT,
+                        egui::FontId::proportional(crate::kit::RULER_NUM_PX),
+                        crate::kit::legible(ui.visuals(), crate::kit::RULER_NUM),
                     );
                 }
                 // waveform: min/max column per pixel, peak-normalized like the
@@ -11834,7 +11837,7 @@ impl App {
                         .on_hover_text("play forward, then the mirror, back-to-back");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("pitch");
+                    crate::kit::caption(ui, "pitch", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.pitch_cents)
                             .range(-2400.0..=2400.0)
@@ -11842,12 +11845,14 @@ impl App {
                             .suffix(" ct"),
                     )
                         .on_hover_text("coarse+fine pitch in cents (same as dragging the mint line)");
-                    ui.label("stretch");
-                    ui.add(
+                    crate::kit::caption(ui, "stretch", false);
+                    ui.add_sized(
+                        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
                         egui::Slider::new(&mut ed.stretch, 0.25..=4.0)
                             .logarithmic(true)
                             .text("\u{d7}")
-                            .custom_formatter(|v, _| format!("{v:.2}")),
+                            .custom_formatter(|v, _| format!("{v:.2}"))
+                            .trailing_fill(true),
                     )
                         // v178 (TS-023): the strip marker mirrors this
                         // slider — the hover ties them together.
@@ -11856,7 +11861,7 @@ impl App {
                         .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("bend start");
+                    crate::kit::caption(ui, "bend start", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.bend_start_cents)
                             .range(-2400.0..=2400.0)
@@ -11866,7 +11871,7 @@ impl App {
                         // v178 (TS-023): same gesture, other end — pair
                         // the two hovers (the 'end' one already explained).
                         .on_hover_text("pitch sweep start (left end of the amber line; same as dragging its dot)");
-                    ui.label("end");
+                    crate::kit::caption(ui, "end", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.bend_end_cents)
                             .range(-2400.0..=2400.0)
@@ -11878,7 +11883,7 @@ impl App {
                 ui.separator();
                 let fade_ui = |ui: &mut egui::Ui, label: &str, ms: &mut f32, c: &mut SeCurve| {
                     ui.horizontal(|ui| {
-                        ui.label(label);
+                        crate::kit::caption(ui, label, false);
                         ui.add(
                             egui::DragValue::new(ms)
                                 .range(0.0..=60_000.0)
@@ -11896,7 +11901,9 @@ impl App {
                                         *c = k;
                                     }
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text("fade curve shape: how the gain ramps");
                     });
                 };
                 fade_ui(ui, "fade in", &mut ed.fade_in_ms, &mut ed.fade_in);
@@ -11916,7 +11923,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut ed.loop_on, "loop")
                         .on_hover_text("loop this sample while a sampler voice lives (sampler playback only \u{b7} clips keep playing one-shot); the looped region is everything between the attack skip and the tail cut below");
-                    ui.label(RichText::new("seam curve \u{b7}").weak().small());
+                    crate::kit::caption(ui, "seam curve \u{b7}", false);
                     let mut picked_seam: Option<crate::xfcurve::XfCurve> = None;
                     egui::ComboBox::from_id_salt("se_loop_xfcurve")
                         .selected_text(crate::xfcurve::XfCurve::from_id(ed.loop_xf_curve).label())
@@ -11961,7 +11968,7 @@ impl App {
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("attack skip");
+                    crate::kit::caption(ui, "attack skip", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.attack_offset_ms)
                             .range(0.0..=60_000.0)
@@ -11969,7 +11976,7 @@ impl App {
                             .suffix(" ms"),
                     )
                     .on_hover_text("skip leading silence or click: sampler voices START here, and the loop region can never begin earlier; clips are unaffected");
-                    ui.label("tail cut");
+                    crate::kit::caption(ui, "tail cut", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.tail_cut_ms)
                             .range(0.0..=60_000.0)
@@ -11987,7 +11994,7 @@ impl App {
                     ed.pitch_cents
                 ));
                 ui.horizontal(|ui| {
-                    ui.label("save as");
+                    crate::kit::caption(ui, "save as", false);
                     ui.add(egui::TextEdit::singleline(&mut self.se_name).desired_width(140.0))
                         // v178 (TS-023): leave it empty for the auto
                         // "<name> (edit)" stem — the box never said so.
@@ -30483,7 +30490,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 ui.separator();
                 let on = app.backend.engine.transport_on();
                 let play = if on { "STOP" } else { "PLAY" };
-                let play_btn = ui.button(RichText::new(play).strong()).on_hover_text(
+                let play_btn = ui.button(crate::kit::transport_label(play)).on_hover_text(
                     "Global transport (Space): all sounding tracks play together \
                  from the playhead. Stop holds the position.",
                 );
@@ -31292,7 +31299,6 @@ const COL_SE_CANVAS: egui::Color32 = egui::Color32::from_rgb(14, 16, 22);
 const COL_SMAP_ROOT: egui::Color32 = egui::Color32::from_rgb(255, 190, 60);
 const COL_SE_CANVAS_EDGE: egui::Color32 = egui::Color32::from_gray(55);
 const COL_SE_GRID_LINE: egui::Color32 = egui::Color32::from_gray(30);
-const COL_SE_TIME_TXT: egui::Color32 = egui::Color32::from_gray(105);
 const COL_SE_STRIP_BG: egui::Color32 = egui::Color32::from_rgb(22, 25, 32);
 const COL_SE_SRC_TICK: egui::Color32 = egui::Color32::from_gray(120);
 const COL_SE_SRC_TXT: egui::Color32 = egui::Color32::from_gray(130);
@@ -81238,6 +81244,126 @@ mod tests {
         assert!(body.contains(concat!("se_label_", "y(rect, pitch_y)")), "pitch readout clamps via se_label_y");
     }
 
+    /// Sample-editor style audit: the real window paints the same font and
+    /// chrome as the reference control families, not local approximations.
+    #[test]
+    fn v599_sample_edit_shared_control_style() {
+        let mut app = headless_app("v599style");
+        let ctx = egui::Context::default();
+        let _key = v63_open_editor(&mut app, &ctx, "v599style");
+        app.sample_rate = 48_000;
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![moved(egui::pos2(1.0, 1.0))]);
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let canvas = app.se_geom.expect("sample canvas paints").rect;
+        let style = ctx.style_of(ctx.theme());
+        let mut texts = Vec::new();
+        let mut fills = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::Shape::Text(t) => {
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    if let Some(s) = t.galley.job.sections.first().filter(|_| cs.clip_rect.contains(r.center())) {
+                        texts.push((t.galley.text().to_owned(), r, s.format.clone()));
+                    }
+                }
+                egui::Shape::Rect(r) if r.fill == style.visuals.selection.bg_fill => {
+                    fills.push(r.rect);
+                }
+                _ => {}
+            }
+        }
+        drop(ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point));
+        out.textures_delta.clear();
+
+        let get = |text: &str| {
+            texts.iter().rev().find(|(s, _, _)| s == text)
+                .unwrap_or_else(|| panic!("missing painted sample-editor control {text:?}"))
+        };
+        let play = &get("play").2;
+        let transport = &get("PLAY").2;
+        assert_eq!(play.font_id, transport.font_id, "audition matches transport type");
+        assert_eq!(play.color, transport.color, "audition matches transport emphasis");
+        for name in ["pitch", "stretch", "bend start", "end", "fade in", "fade out",
+                     "seam curve \u{b7}", "attack skip", "tail cut", "save as"] {
+            let format = &get(name).2;
+            assert_eq!(format.font_id, egui::TextStyle::Small.resolve(&style), "{name} is a kit caption");
+            assert_eq!(format.color, style.visuals.weak_text_color(), "{name} uses the theme caption tone");
+        }
+        let ticks: Vec<_> = texts.iter().filter(|(s, r, _)| {
+            s.ends_with('s') && canvas.contains(r.center())
+        }).collect();
+        assert_eq!(ticks.len(), 7, "seven seconds-ruler marks paint");
+        for (_, _, f) in ticks {
+            assert_eq!(f.font_id, egui::FontId::proportional(crate::kit::RULER_NUM_PX));
+            assert_eq!(f.color, crate::kit::legible(&style.visuals, crate::kit::RULER_NUM));
+        }
+        for v in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let tone = crate::kit::legible(&v, crate::kit::RULER_NUM);
+            for bg in [COL_SE_CANVAS, v.panel_fill, v.window_fill] {
+                let ratio = crate::kit::contrast_ratio(tone, bg);
+                assert!(ratio >= 3.0, "sample ruler contrast on {bg:?}: {ratio:.2}:1");
+            }
+        }
+        let (_, caption, _) = get("stretch");
+        let (_, check, _) = get("keep pitch");
+        assert!(fills.iter().any(|r| {
+            r.min.x >= caption.max.x && r.max.x <= check.min.x && r.y_range().contains(caption.center().y)
+        }), "stretch paints the parameter slider's themed trailing fill");
+        assert_eq!(get("reset").2, get("save as new asset").2, "ordinary action buttons use plain chrome");
+
+        let prod = v178_prod();
+        let body = v86_fn_region(prod, "fn sample_edit_window(");
+        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 9, "ten captions, including the shared fade row");
+        assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
+        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
+        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
+        app.preview_playing = app.sample_edit_win.clone();
+        assert!(galley_at_last(&mut app, &ctx, "stop").is_some(), "the styled audition button still paints Stop when playing");
+
+        app.preview_playing = None;
+        app.sample_rate = 0;
+        let play = galley_at_last(&mut app, &ctx, "play").expect("disabled audition still paints").center();
+        let hint = "Audio engine is not ready to audition";
+        let tip = hover_until_tip(&mut app, &ctx, play, &[hint]);
+        assert!(tip.iter().any(|s| s.contains(hint)), "disabled audition explains why it cannot play");
+    }
+
+    #[test]
+    fn v599_sample_edit_closed_fade_combos_explain_their_control() {
+        let mut app = headless_app("v599curve");
+        let ctx = egui::Context::default();
+        let _key = v63_open_editor(&mut app, &ctx, "v599curve");
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let name = SampleEdit::default().fade_in.name();
+        let rows = v589_se_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        let seam_y = rows.iter().find(|(text, _)| text == "seam curve \u{b7}")
+            .expect("loop seam caption paints below the fade rows").1.min.y;
+        let strip_y = app.se_geom.expect("sample canvas paints").strip.max.y;
+        let centers: Vec<_> = rows.iter().filter(|(text, r)| {
+            text == name && r.min.y > strip_y && r.max.y <= seam_y
+        }).map(|(_, r)| r.center()).collect();
+        assert_eq!(centers.len(), 2, "both fade curve combos paint their selected label");
+        for pos in centers {
+            let tip = hover_until_tip(&mut app, &ctx, pos, &["fade curve shape: how the gain ramps"]);
+            assert!(tip.iter().any(|s| s.contains("fade curve shape: how the gain ramps")),
+                "the closed fade curve combo at {pos:?} explains what it controls");
+            frame(&mut app, &ctx, vec![moved(egui::pos2(1.0, 1.0))]);
+        }
+    }
+
     /// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
     /// window's body scrolls instead of clipping. Below the natural content
     /// height - the screen clamp at the 780x480 app floor (a resize drag
@@ -99271,7 +99397,7 @@ mod tests {
         // Source: both main ruler painters + the roll read the tokens, no GRAY literal.
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
-        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 3, "main x2 + roll x1 size sites");
+        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 4, "main x2 + roll x1 + sample editor x1 size sites");
         assert!(!prod.contains(concat!("COL_ROLL_BAR", "_TXT")), "forked roll ruler tone retired");
         assert!(!prod.contains(concat!("COL_VEL_", "LABEL")), "forked lane caption tone retired");
     }
@@ -100048,7 +100174,6 @@ mod tests {
         assert_eq!(COL_SE_CANVAS, egui::Color32::from_rgb(14, 16, 22));
         assert_eq!(COL_SE_CANVAS_EDGE, egui::Color32::from_gray(55));
         assert_eq!(COL_SE_GRID_LINE, egui::Color32::from_gray(30));
-        assert_eq!(COL_SE_TIME_TXT, egui::Color32::from_gray(105));
         assert_eq!(COL_SE_STRIP_BG, egui::Color32::from_rgb(22, 25, 32));
         assert_eq!(COL_SE_SRC_TICK, egui::Color32::from_gray(120));
         assert_eq!(COL_SE_SRC_TXT, egui::Color32::from_gray(130));
