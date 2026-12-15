@@ -51,7 +51,9 @@ pub const MAX_PRIMS_PER_ELEMENT: usize = 64;
 pub const MAX_BIND_NODES: usize = 256;
 /// Total primitives in the overlay block (§ 11.5).
 pub const MAX_PRIMS_TOTAL: usize = 1024;
-/// View-model edge cap — truncation is a warning, never silent (§ 11.3).
+/// View-model edge cap (§ 11.3). [`build_edges`] FLAGS truncation, but the
+/// only production caller (`App::overlay_vm_at`) discards the flag, so a
+/// truncated frame loses its later cables without an echo.
 pub const MAX_EDGES: usize = 512;
 /// v358 (ANALOG-2): cables drawn at full density. Above it `$dense` is
 /// true and the bundled analog theme falls back to hot-only cables. 32 =
@@ -67,16 +69,19 @@ pub const MAX_IMAGE_PX: u32 = 2048;
 pub const MAX_THEME_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// v392 (ANALOG-S3): the cap on `skins.<kind>.paint` primitives per skin
 /// kind — the skin's own budget (a skin paints once per control, so the
-/// worst frame is 64 strips x 6 controls x this cap; the v392 budget pin
-/// measures exactly that against [`FRAME_BUDGET_MS`]).
+/// worst frame is `MAX_LOOPS` strips x 6 controls x this cap, though only
+/// on-screen controls evaluate; the v392 budget pin measures that against
+/// [`FRAME_BUDGET_MS`]).
 pub const SKIN_PRIM_CAP: usize = 12;
-/// Per-frame cost budget at 64 tracks (§ 11.5; the frame-budget pin
-/// tripwires it — the spike measured ~75× headroom, § 11.9).
+/// Per-frame cost budget (§ 11.5): 2 ms at the track ceiling (`MAX_LOOPS`
+/// = 128; the v331/v338 pins run the full ceiling, the v358 cable pins run
+/// 64 tracks — also measured at 128 on 2026-12-15: 0.77 ms full-density /
+/// 1.69 ms dense-128). The spike measured ~75× headroom at 64 tracks, § 11.9.
 pub const FRAME_BUDGET_MS: f32 = 2.0;
 /// Bezier/arc tessellation steps per curve — the FLOOR of the polyline
 /// paint form (the spike's 24-step cable measured +0.027 ms/frame at 64
 /// tracks — 8 keeps the sampled curve sub-pixel at fader-scale geometry).
-/// v383: a bezier no longer uses this flat count — see [`cubic_steps`]
+/// v383: a bezier no longer uses this flat count — see `cubic_steps`
 /// (length/curvature-adaptive: a cable across 20+ tracks showed facets at
 /// a fixed 8). Arcs keep it.
 pub const CURVE_SUBDIV: usize = 8;
@@ -99,7 +104,8 @@ pub const EDGE_MASTER: u16 = u16::MAX;
 // ---------------------------------------------------------------------------
 
 /// The v1 anchor surfaces. `param.row` resolves to the FIRST recorded param
-/// row of the track (v1: host rows carry no track index — see [`VmParam`]).
+/// row whose `VmParam.track` equals the element's track — today every
+/// recorded row carries track 0 (see [`VmParam`]; follow-up t_269d6fcd).
 pub const ANCHOR_SURFACES: &[&str] = &[
     "mixer.column",
     "mixer.head",
@@ -310,7 +316,7 @@ pub enum TextSource {
     Anchor,
     /// v383: the cable's own label, composed at paint time from the
     /// iteration's `(src, dst, kind)` + the paint-time slot-name copies
-    /// (`OverlayFrame::edge_names`) — `SC T3 -> T5`, `T2 -> T4`,
+    /// (`OverlayFrame::edge_slots`) — `SC T3 -> T5`, `T2 -> T4`,
     /// `SC <effect> T3 -> T5`. Names NEVER enter the VM (§ 11.3 label
     /// rule); only valid inside a `for: \"cables\"` / `\"edges\"` element
     /// (anywhere else the prim drops, the row-18 shape).
@@ -325,7 +331,7 @@ pub enum Layer {
     Surface,
     /// The Foreground-layer canvas (patch cables): clip = union of anchor
     /// rects; an element whose union overlaps a protected rect is dropped
-    /// (the conservative v1 form of "minus every protected rect").
+    /// (see [`OverlayFrame::protected`] — empty in the app today).
     Canvas,
 }
 
@@ -1212,20 +1218,19 @@ fn resolve_prim(
                 }
             }
             let color = req_col!("color", [230, 230, 230, 255])?;
-            // Row 21: the law-8 floor for LITERAL text colors against the
-            // theme's FINAL resolved surfaces (the same machinery the token
-            // floor uses). Bound colors cannot be floored at resolve time —
-            // authors use `ensure_contrast` inside the binding (the token
-            // machinery's own answer); the "never the sole carrier of
-            // meaning" rule (§ 11.5) keeps the exempt decoration honest.
+            // Row 21: the law-8 floor for CONSTANT text colors (a literal or
+            // a constant-folded `=#hex`) against the theme's FINAL resolved
+            // surfaces (the same machinery the token floor uses). A binding
+            // that reads runtime state (`$hover`, `$vm.*`, a var) is not
+            // floored at resolve time — authors wrap it in `ensure_contrast`
+            // (the token machinery's own answer); the "never the sole carrier
+            // of meaning" rule (§ 11.5) keeps the exempt decoration honest.
+            // Pinned both ways by `v800_theme_text_floor_constant_vs_bound`.
             if let expr::Ex::Color(c) = &color {
                 if let Some(ratio) = floors
                     .iter()
                     .map(|bg| {
-                        crate::kit::contrast_ratio(
-                            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
-                            *bg,
-                        )
+                        crate::kit::contrast_ratio(expr::to_color32(*c), *bg)
                     })
                     .reduce(f32::min)
                 {
@@ -1782,9 +1787,10 @@ impl VmTrack {
     }
 }
 
-/// Edge kinds (§ 11.3): master-bound route, track-level sidechain, (slot
-/// edges are deferred — the per-track slot-count getter does not exist in
-/// v1; recorded as a § 11.3 amendment).
+/// Edge kinds (§ 11.3): master-bound route, track-level sidechain, per-effect
+/// (slot) sidechain listener (built from `VmInput::slot_sc`, v358; pinned by
+/// `v383_labels_name_every_cable_declutter_hot_first_and_never_overprint`),
+/// and track→track route (below).
 pub const EDGE_KIND_MASTER: u8 = 0;
 pub const EDGE_KIND_SC: u8 = 1;
 pub const EDGE_KIND_SLOT: u8 = 2;
@@ -1803,11 +1809,12 @@ pub struct VmEdge {
     pub kind: u8,
 }
 
-/// One recorded painted param row (§ 11.3). v1: host rows carry no track
-/// index (`track == u16::MAX`) — param_row's callers are FX editors, which
-/// are not track-scoped (master chains exist); kind: 0 = slider, 1 = picker
-/// (param_row draws those two; knob/toggle/meter row kinds do not exist in
-/// v1 param painting — recorded as a § 11.3 amendment).
+/// One recorded painted param row (§ 11.3). As built by `App::overlay_vm_at`
+/// from `MixGeom::param_rows` (rects only) the row is a PLACEHOLDER: `track`
+/// is always 0, `kind` is the row's index in the frame (not slider/picker),
+/// `norm` is always 0.0 (measured 2026-12-15 on the hosted PARAMETERS window,
+/// two rows: track 0/0, kind 0/1, norm 0/0). Only `rect` is real. The design
+/// (§ 11.3: track idx, kind slider/picker, norm) is follow-up t_269d6fcd.
 #[derive(Clone, Copy, Debug)]
 pub struct VmParam {
     pub track: u16,
@@ -1837,8 +1844,6 @@ pub struct OverlayVm {
     pub dense: bool,
     pub params: Vec<VmParam>,
     pub master: VmMaster,
-    /// Bumped once per build — the "built once per frame" pin asserts it.
-    pub gen: u64,
 }
 
 /// One track's six recorded rects (the builder input, § 11.2).
@@ -1868,15 +1873,6 @@ impl Default for TrackRects {
 /// The VM builder input — plain data, no App/Engine references (theme/
 /// stays decoupled; ui.rs collects the inputs).
 pub struct VmInput<'a> {
-    pub n_tracks: usize,
-    /// Per-track color as already painted (unmultiplied RGBA).
-    pub colors: &'a [[u8; 4]],
-    /// Per-track flags (VmTrack::F_* bits).
-    pub flags: &'a [u8],
-    /// Per-track (fader, gain, pan) normalized 0..1.
-    pub norms: &'a [(f32, f32, f32)],
-    /// Per-track recorded rects.
-    pub rects: &'a [TrackRects],
     /// Per-track sidechain send masks (Engine::sc_send).
     pub sc: &'a [u128],
     /// Per-track route destination masks + master flags (Engine::
@@ -1886,13 +1882,12 @@ pub struct VmInput<'a> {
     /// v358: per-track OR of the per-effect SC pick masks (the slot-level
     /// sidechain listeners — what `sc_slot_listeners` reads).
     pub slot_sc: &'a [u128],
-    pub master: VmMaster,
 }
 
 /// Build the edge list from the REAL routing topology (§ 11.3): SC sends
 /// (src → dst, kind Sc) + master-bound routes (src → EDGE_MASTER, kind
-/// Master). Capped at [`MAX_EDGES`]; `truncated` reports the cap hit (the
-/// caller echoes a warning — never silent).
+/// Master). Capped at [`MAX_EDGES`]; `truncated` reports the cap hit (pin
+/// `v331_vm_edges_follow_engine`). The production caller does not echo it yet.
 pub fn build_edges(input: &VmInput, n: usize) -> (Vec<VmEdge>, bool) {
     let mut out: Vec<VmEdge> = Vec::new();
     let mut truncated = false;
@@ -2213,10 +2208,6 @@ fn eval_bool(ex: &expr::Ex, ctx: &BindCtx) -> Result<bool, String> {
     }
 }
 
-fn col32(c: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
-}
-
 // ---------------------------------------------------------------------------
 // The paint pass (§ 11.2 layers; § 11.5 clip contract).
 // ---------------------------------------------------------------------------
@@ -2251,7 +2242,9 @@ pub struct OverlayFrame<'a> {
     /// only); None = those prims drop (row-18 shape).
     pub labels: Option<&'a [String]>,
     /// Protected rects — an element whose L2 anchor union overlaps one is
-    /// dropped (the conservative v1 form of the clip contract).
+    /// dropped. The app passes `&[]` (no registry records them yet): the
+    /// resolve-time protected-anchor rejection (row 19, pin
+    /// `v331_overlay_protected_anchor_rejected`) is the live contract.
     pub protected: &'a [Rect],
     /// v383: paint-time slot-name copies for per-effect SC cable labels:
     /// `(src track, dst track, effect name)` — one row per script slot of
@@ -2741,7 +2734,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
         }
         // Clip: L1 = the first anchor's surface rect; L2 = the union, and
         // an element whose union overlaps a protected rect is DROPPED
-        // (conservative v1 form of "minus every protected rect").
+        // (reserved: `frame.protected` is empty in the app today).
         let clip = if el.layer == Layer::Surface {
             panel_clip.unwrap_or(rects[0])
         } else {
@@ -2861,7 +2854,7 @@ fn paint_prim(
     stats: &mut PaintStats,
 ) -> bool {
     let n = |ex: &expr::Ex| eval_num(ex, ctx);
-    let c = |ex: &expr::Ex| eval_col(ex, ctx).map(col32);
+    let c = |ex: &expr::Ex| eval_col(ex, ctx).map(expr::to_color32);
     match prim {
         Prim::Rect { x, y, w, h, radius, fill, stroke_w, stroke } => {
             // v419: size first (`sel($is_slot, 8*kc, 0.0)` zero-width plugs
@@ -3360,7 +3353,7 @@ pub fn skin_paint(
                     p.add(Shape::rect_filled(
                         rect,
                         CornerRadius::same((*radius).clamp(0.0, 32.0) as u8),
-                        col32(fc),
+                        expr::to_color32(fc),
                     ));
                 }
                 if let (Some(s), true) = (stroke, *width > 0.0) {
@@ -3368,7 +3361,7 @@ pub fn skin_paint(
                         p.add(Shape::rect_stroke(
                             rect,
                             CornerRadius::same((*radius).clamp(0.0, 32.0) as u8),
-                            Stroke::new(*width, col32(sc)),
+                            Stroke::new(*width, expr::to_color32(sc)),
                             egui::StrokeKind::Inside,
                         ));
                     }
