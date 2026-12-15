@@ -573,6 +573,15 @@ enum DelHover {
     ValueBind(usize),
     /// A drum-machine step cell (pad, step).
     DrumStep(usize, usize),
+    /// v600: the ASSET RACK panel with a selected asset — Delete runs the
+    /// toolbar's gated "Remove" (the FILE on disk is never touched).
+    RackAsset(usize),
+    /// v600: the sampler-map window of track `t` — Delete drops the
+    /// SELECTED lane through the row × body.
+    SmapLane(usize),
+    /// v600: an FX-chain row (loop, row) under the pointer — Delete runs
+    /// the row's × body.
+    FxRow(usize, usize),
 }
 
 /// v0.11 R5: the automation manager window's editing state.
@@ -2287,6 +2296,16 @@ pub fn filtered_targets(targets: &[(String, String)], q: &str) -> Vec<(String, S
 /// egui temp data under a fixed id, so both pickers (the checkbox list
 /// and the inline row menu) stay in sync.
 pub fn target_search_box(ui: &mut egui::Ui, placeholder: &str) -> String {
+    let mut out = String::new();
+    ui.horizontal(|ui| out = target_search_inline(ui, placeholder));
+    out
+}
+
+/// v584 (card t_5c35b3de): the search box's row-LESS body - the same
+/// widgets `target_search_box` wraps in its own `ui.horizontal`, so a
+/// caller can share ONE header row (the automation manager's search +
+/// Select value + draw mode row) instead of stacking a row per control.
+pub fn target_search_inline(ui: &mut egui::Ui, placeholder: &str) -> String {
     // The placeholder doubles as the identity: two search boxes can be
     // open at once (manager + bindings rack) and must not share text.
     let id = egui::Id::new(("slooper_target_search", placeholder));
@@ -2295,17 +2314,15 @@ pub fn target_search_box(ui: &mut egui::Ui, placeholder: &str) -> String {
         .data(|d| d.get_temp::<String>(id))
         .unwrap_or_default();
     let mut q2 = q.clone();
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("search").weak().small());
-        ui.add(
-            egui::TextEdit::singleline(&mut q2)
-                .desired_width(170.0)
-                .hint_text(placeholder),
-        );
-        if !q2.is_empty() && ui.small_button("×").clicked() {
-            q2.clear();
-        }
-    });
+    ui.label(egui::RichText::new("search").weak().small());
+    ui.add(
+        egui::TextEdit::singleline(&mut q2)
+            .desired_width(170.0)
+            .hint_text(placeholder),
+    );
+    if !q2.is_empty() && ui.small_button("×").clicked() {
+        q2.clear();
+    }
     if q2 != q {
         ui.ctx().data_mut(|d| d.insert_temp(id, q2.clone()));
     }
@@ -3630,6 +3647,10 @@ pub struct App {
     /// (the `mix_panel_rect` idiom) — the modifier-cursor arbiter keys the
     /// Automation surface on it.
     auto_canvas_rect: Option<egui::Rect>,
+    /// v650: the piano roll BODY was painted this frame (set by `roll_pass`,
+    /// consumed at the top of `ui_root`). A focused roll that was NOT painted
+    /// (docked + collapsed, tab-hidden) must hand the keyboard back.
+    roll_painted: bool,
     /// v0.15: bindings picked as automation-manager record sources
     /// (action slot + bind). While the manager is open these are MUTED in
     /// the main window; with REC armed their raw values draw the curve.
@@ -4585,6 +4606,7 @@ impl App {
             meter_live: false,
             auto_edit: None,
             auto_canvas_rect: None,
+            roll_painted: false,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
             value_menu: None,
@@ -5111,12 +5133,49 @@ impl App {
         // the transport mid-edit was the user complaint). The roll reads
         // its own Ctrl+C/V/A/Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            // v670 (card t_f1f702e9): Escape lets go of the roll's selection
+            // (notes + glide + bend point) — the mirror of its Ctrl+A. Lives
+            // HERE (not in the roll window body) so the confirm-dialog /
+            // learn-mode swallows above decide who owns the key BEFORE the
+            // dialog consumes its own Escape later in the frame. A popup /
+            // palette / mid-flight gesture keeps its Escape.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                && !ctx.any_popup_open()
+                && !ctx.input(|i| i.pointer.any_down())
+                && self.learning_slot.is_none()
+                && self.midi_learning_slot.is_none()
+                && self.knob_learn.is_none()
+                && self.value_learning.is_none()
+                && self.palette.is_none()
+                && self.value_menu.is_none()
+                && self.win_menu.is_none()
+            {
+                if let Some(r) = self.piano_roll.as_mut() {
+                    if matches!(r.gesture, RollGesture::None)
+                        && (!r.sel_notes.is_empty() || r.sel_bend.is_some() || r.sel_nb_pt.is_some())
+                    {
+                        let n = r.sel_notes.len();
+                        r.sel_notes.clear();
+                        r.sel_anchor = None;
+                        r.sel_bend = None;
+                        r.sel_nb_pt = None;
+                        self.status = format!("deselected {n} note(s)");
+                    }
+                }
+            }
             return;
         }
 
         let call = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A));
         if call {
-            self.select_all_clips();
+            // v670 (card t_f1f702e9): over the MIXER the selection that
+            // Ctrl+A widens is the TRACK set (the Ctrl/Shift-click set of
+            // `select_track_click`), not the clips parked behind it.
+            if self.pointer_over_mixer(ctx) {
+                self.select_all_tracks();
+            } else {
+                self.select_all_clips();
+            }
             return;
         }
 
@@ -5383,13 +5442,28 @@ impl App {
             return; // swallow the key
         }
 
+        // v670 (card t_f1f702e9): a bare Escape CLEARS the selection under
+        // the pointer's surface (the rest of the keyboard vocabulary — Ctrl+A
+        // selects, Delete removes, Escape lets go). Popups / dialogs / the
+        // palette / learn modes / text fields all own Escape FIRST (they
+        // returned above or are still open and dismiss themselves later this
+        // frame), a held button means a gesture is mid-flight, and the roll's
+        // own block clears ITS notes while it owns the keyboard.
+        if pressed_keys.contains(&egui::Key::Escape)
+            && self.escape_clear_selection(ctx)
+        {
+            return; // swallow the key
+        }
+
         // v365 (card t_7cc00c74): Delete/Backspace over the surfaces that
         // own a pointer-resolved target (bound-control row, automation
         // canvas node, drum step) acts on THAT target through the same
         // body its button/RMB uses — BEFORE the clip branch, so a clip
         // selection parked behind an open window never eats the key the
-        // user aimed at the window. Rack rows stay key-less on purpose
-        // (confirmed file removal — the operator's doctrine call).
+        // user aimed at the window. v600: the rack's SELECTED asset joins
+        // (the toolbar's gated Remove body — the file on disk is never
+        // touched; a clips-die asset still asks first), as do the sampler
+        // map's selected lane and the hovered FX-chain row.
         if pressed_keys
             .iter()
             .any(|k| matches!(k, egui::Key::Delete | egui::Key::Backspace))
@@ -8965,6 +9039,72 @@ impl App {
         self.status = format!("selected {} clip(s)", ids.len());
         self.sel_anchor = ids.first().copied();
         self.sel_clips = ids;
+    }
+
+    /// v670: is the pointer resting on the mixer panel (either layout)?
+    fn pointer_over_mixer(&self, ctx: &egui::Context) -> bool {
+        ctx.pointer_hover_pos()
+            .is_some_and(|p| self.mix_panel_rect.contains(p))
+    }
+
+    /// v670: Ctrl+A over the mixer — every configured track joins the
+    /// track selection. The active track and the Shift anchor stay put (the
+    /// `select_track_click` invariant: `selected` is always a member).
+    fn select_all_tracks(&mut self) {
+        let n = self.n_tracks;
+        if n == 0 {
+            return;
+        }
+        self.track_sel = (0..n).collect();
+        // `selected` is already < n_tracks (App invariant) and a member.
+        self.status = format!("selected all {n} track(s)");
+    }
+
+    /// v670: the Escape verb of the selection vocabulary. Returns true when
+    /// it consumed the key (it had something to let go of). Resolution
+    /// order mirrors Delete's: the surface the pointer rests on first (rack
+    /// asset / sampler lane / mixer tracks), then the grid's clip selection.
+    fn escape_clear_selection(&mut self, ctx: &egui::Context) -> bool {
+        // Something else owns this Escape: an open popup/menu/dialog
+        // dismisses itself later in the frame; a held button = a gesture.
+        if ctx.any_popup_open()
+            || self.value_menu.is_some()
+            || self.win_menu.is_some()
+            || self.palette.is_some()
+            || self.rack_rename.is_some()
+            || self.rack_newsub.is_some()
+            || self.value_dialog.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            return false;
+        }
+        match self.del_hover {
+            Some(DelHover::RackAsset(_)) if self.sel_asset.is_some() => {
+                self.sel_asset = None;
+                self.status = "asset selection cleared".into();
+                return true;
+            }
+            Some(DelHover::SmapLane(_)) if self.smap_sel.is_some() => {
+                self.smap_sel = None;
+                self.status = "sampler lane selection cleared".into();
+                return true;
+            }
+            _ => {}
+        }
+        if self.pointer_over_mixer(ctx) && self.track_sel.len() > 1 {
+            let keep = self.selected;
+            self.select_track_plain(keep);
+            self.status = format!("track selection cleared \u{b7} track {} stays active", keep + 1);
+            return true;
+        }
+        if !self.sel_clips.is_empty() {
+            let n = self.sel_clips.len();
+            self.sel_clips.clear();
+            self.sel_anchor = None;
+            self.status = format!("deselected {n} clip(s)");
+            return true;
+        }
+        false
     }
 
     /// True when the `(track, lane, clip)` id is in the selection.
@@ -13993,7 +14133,7 @@ impl App {
                                     .show(ui, |ui| {
                                         ui.vertical(|ui| {
                                         ui.set_width(PICK_STRIP_W);
-                                        let nr = ui
+                                        ui
                                             .horizontal(|ui| {
                                                 ui.label(
                                                     RichText::new(format!("T{}", t + 1))
@@ -14023,21 +14163,10 @@ impl App {
                                                         egui::Stroke::NONE,
                                                     ));
                                                 }
-                                            })
-                                            .response
-                                            .rect;
-                                        // Clicking the strip NAME binds its
-                                        // volume (lane strip only) \u{b7} keeps
-                                        // the strips narrow like the mixer.
-                                        if sel {
-                                            bind_overlay(
-                                                ui,
-                                                nr,
-                                                "track volume \u{b7} strip title",
-                                                crate::automation::TARGET_TRACK_VOL,
-                                                &mut pick,
-                                            );
-                                        }
+                                            });
+                                        // v583: the strip-title click-to-bind overlay is
+                                        // retired - the `vol` fader cell right below binds
+                                        // the SAME TARGET_TRACK_VOL (same `sel` gate).
                                         // volume fader
                                         let fv = target_preview_frac(self, t, crate::automation::TARGET_TRACK_VOL);
                                         bind_fader_cell(
@@ -14592,7 +14721,7 @@ impl App {
                     if ui
                         .add_sized(
                             egui::vec2(74.0, 18.0),
-                            egui::Button::new(RichText::new(fx_lbl).small()),
+                            egui::Button::new(crate::kit::chip(fx_lbl)),
                         )
                         .on_hover_text(
                             "The MASTER channel's chain: the sum of every track \
@@ -15391,6 +15520,32 @@ impl App {
                 }
                 true
             }
+            Some(DelHover::RackAsset(k)) => {
+                // The toolbar "Remove" body: unused asset leaves with an
+                // echo, an asset whose clips would die asks first.
+                self.request_asset_removal(k);
+                true
+            }
+            Some(DelHover::SmapLane(t)) => {
+                let n = self
+                    .sampler_maps
+                    .get(t)
+                    .and_then(|o| o.as_ref())
+                    .map_or(0, |m| m.slots.len());
+                match self.smap_sel.filter(|i| *i < n) {
+                    Some(i) => {
+                        self.smap_remove_lane(t, i);
+                        true
+                    }
+                    // No lane selected: leave the key to the other
+                    // branches (a parked clip selection, etc.).
+                    None => false,
+                }
+            }
+            Some(DelHover::FxRow(i, k)) => {
+                self.remove_fx_row(i, k);
+                true
+            }
             None => false,
         }
     }
@@ -15492,7 +15647,7 @@ impl App {
         let beat_s = quantize::beat_samples(self.sample_rate.max(1), bpm).max(1.0);
         let bar_s = (beat_s * beats).max(1.0);
         let targets = auto_targets(self, track);
-        let mut action: u8 = 0; // 1=save new, 2=overwrite, 3=cancel
+        let mut action: u8 = 0; // 1=save new, 2=overwrite
         let mut open = true;
         if docked {
             self.auto_inner(
@@ -15542,9 +15697,9 @@ impl App {
         if action == 1 || action == 2 {
             self.auto_commit(&mut ed, track, action == 2);
         }
-        // Save keeps the editor open on the (now-saved) buffer; Close or
-        // the window X discards unsaved edits like the piano roll.
-        self.auto_edit = if action == 3 || !open { None } else { Some(ed) };
+        // Save keeps the editor open on the (now-saved) buffer; the window X
+        // (or the dock header x) discards unsaved edits like the piano roll.
+        self.auto_edit = if !open { None } else { Some(ed) };
     }
 
     /// v35: automation manager body — ONE body shared by the floating
@@ -15575,7 +15730,52 @@ impl App {
         }
         // v23: target list can be thousands deep (plugin params)
         // — search box drives the combo's contents.
-        let q = target_search_box(ui, "filter automation target");
+        // v584 (card t_5c35b3de): header rows 4 -> 3 (the lone Select-value +
+        // draw-mode row merged into the search row; wrapped so a narrow
+        // dock folds instead of clipping). Law 3: the draw-mode selector
+        // stays in the TOP config rows.
+        let mut q = String::new();
+        ui.horizontal_wrapped(|ui| {
+            q = target_search_inline(ui, "filter automation target");
+            if ui
+                .button("Select value\u{2026}")
+                .on_hover_text(
+                    "choose which value this curve drives: the mixer strips, the \
+                             master, and a static 1:1 panel per plugin showing every \
+                             parameter at its current value \u{b7} click one to bind",
+                )
+                .clicked()
+            {
+                self.auto_pick_open = true;
+            }
+            // v408 (card t_63650ba8): the freehand DRAW-MODE selector —
+            // the roll's v273 pair (law 3: the manager's TOP config rows,
+            // flow layout above the canvas, so it cannot overlap it at any
+            // window size). Same widget family + wording as the roll's;
+            // persisted in Config `auto_draw_mode` (its own switch).
+            ui.label(RichText::new("draw mode:").weak().small())
+                .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
+            for (m, name, tip) in [
+                (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 1% of the range, each node carrying its best curvature"),
+                (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to end with the best-fit curvature"),
+            ] {
+                let active = self.auto_draw_mode == m;
+                if ui
+                    .selectable_label(active, name)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && !active
+                {
+                    self.auto_draw_mode = m;
+                    self.save_config();
+                    self.status = if m == 1 {
+                        "automation draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
+                    } else {
+                        "automation draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
+                    };
+                }
+            }
+        });
         let shown = filtered_targets(targets, &q);
         ui.horizontal(|ui| {
                     ui.label("target");
@@ -15791,47 +15991,6 @@ impl App {
                             .italics(),
                     );
                 });
-
-        ui.horizontal(|ui| {
-            if ui
-                .button("Select value\u{2026}")
-                .on_hover_text(
-                    "choose which value this curve drives: the mixer strips, the \
-                             master, and a static 1:1 panel per plugin showing every \
-                             parameter at its current value \u{b7} click one to bind",
-                )
-                .clicked()
-            {
-                self.auto_pick_open = true;
-            }
-            // v408 (card t_63650ba8): the freehand DRAW-MODE selector —
-            // the roll's v273 pair (law 3: the manager's TOP config rows,
-            // flow layout above the canvas, so it cannot overlap it at any
-            // window size). Same widget family + wording as the roll's;
-            // persisted in Config `auto_draw_mode` (its own switch).
-            ui.label(RichText::new("draw mode:").weak().small())
-                .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
-            for (m, name, tip) in [
-                (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 1% of the range, each node carrying its best curvature"),
-                (1u8, "simple", "exactly ONE curve point: the stroke becomes a single segment from start to end with the best-fit curvature"),
-            ] {
-                let active = self.auto_draw_mode == m;
-                if ui
-                    .selectable_label(active, name)
-                    .on_hover_text(tip)
-                    .clicked()
-                    && !active
-                {
-                    self.auto_draw_mode = m;
-                    self.save_config();
-                    self.status = if m == 1 {
-                        "automation draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
-                    } else {
-                        "automation draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
-                    };
-                }
-            }
-        });
 
         // ---- the curve canvas ------------------------------------
         let (rect, resp) =
@@ -16348,7 +16507,7 @@ impl App {
                         );
                     } else {
                         self.status =
-                            "automation: the last node always stays \u{b7} use Close to discard"
+                            "automation: the last node always stays \u{b7} close the window to discard"
                                 .to_string();
                     }
                 }
@@ -16453,9 +16612,9 @@ impl App {
             if ed.asset.is_some() && ui.button("Save (overwrite asset)").on_hover_text("bake the edits into the sample file behind this asset").clicked() {
                 *action = 2;
             }
-            if ui.button("Close").on_hover_text("close this editor").clicked() {
-                *action = 3;
-            }
+            // v583: the manager's own Close button is retired — the window's
+            // X (floating) / the dock header x (docked) is its twin: both end
+            // in `auto_edit = None` (auto_pass `!open`, `dyn_set`).
             if ed.changed {
                 ui.label(RichText::new("unsaved").weak().italics()).on_hover_text(
                     "edits live in this window only \u{b7} a Save button writes the asset",
@@ -18241,6 +18400,7 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
+        self.roll_painted = true; // v650: the body is on screen this frame
         // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
         // natural size (the window floor is 80x70, far under the toolbar's
         // width and the canvas's 120 px floor) the toolbar's trailing
@@ -18432,8 +18592,13 @@ impl App {
                     // hunting for the header. step_sec above re-derives
                     // every frame, so a flip lands on the next drag.
                     ui.label("snap");
+                    // v582 (card t_0346d1f4, UI sweep roll-align): icon-only
+                    // widget - `checkbox(.., "")` carried an empty text atom whose
+                    // icon_spacing pushed the box to the cell's left edge (snap label
+                    // -> box 8 px, box -> combo 12 px); without the atom the box is
+                    // CENTRED in its cell: 10 px each side.
                     if ui
-                        .checkbox(&mut self.snap_on, "")
+                        .add(egui::Checkbox::without_text(&mut self.snap_on))
                         .on_hover_text(
                             "Note snap on/off \u{b7} the SAME switch as the grid header \
                              \u{b7} off = note drags land on any SAMPLE",
@@ -18485,7 +18650,7 @@ impl App {
                         );
                     });
                     if !self.snap_on && crate::theme::surface_bool("hints.inline", true) {
-                        ui.label(RichText::new("(off: 1 sample)").weak().small());
+                        crate::kit::caption(ui, "(off: 1 sample)", false);
                     }
                     // v447 (card t_1b6068af, UI sweep roll-dead): the roll's
                     // `\u{2212}` / `+` zoom pair is RETIRED — its twins on this
@@ -18516,7 +18681,7 @@ impl App {
                     // Semantics + persistence untouched (Config nb_draw_mode,
                     // v268); the widget family + echo strings are verbatim
                     // the v268 band's.
-                    ui.label(RichText::new("draw mode:").weak().small())
+                    crate::kit::caption(ui, "draw mode:", false)
                         .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
                     for (m, name, tip) in [
                         (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 4 cents, each node carrying its best curvature"),
@@ -18661,7 +18826,7 @@ impl App {
                 let mut t1 = g.t1 as i32;
                 let mut v1 = g.v1;
                 let mut cv = g.curve;
-                ui.label(RichText::new("glide \u{b7}").weak().small());
+                crate::kit::caption(ui, "glide \u{b7}", false);
                 if ui
                     .add(egui::DragValue::new(&mut t0).range(0..=1_000_000).suffix(" t0"))
                     .on_hover_text("Glide START (ticks)")
@@ -18729,7 +18894,7 @@ impl App {
                 }
                     } else if let Some(cur) = sel_nb_c {
                         let w = crate::automation::shape_word(cur);
-                        ui.label(RichText::new("curve type:").weak().small())
+                        crate::kit::caption(ui, "curve type:", false)
                             .on_hover_text("shape of the segment arriving at the selected curve point");
                         for (name, val) in crate::automation::CURVE_TYPES.iter() {
                             let tip = match *name {
@@ -18747,18 +18912,18 @@ impl App {
                                 nb_picked = Some((*name, *val));
                             }
                         }
-                        ui.label(RichText::new(format!("amount {:+.2}", cur)).weak().small())
+                        crate::kit::caption(ui, format!("amount {:+.2}", cur), false)
                             .on_hover_text("curvature of the segment arriving at this point");
                     } else {
-                    ui.label(
-                        RichText::new(format!(
+                    crate::kit::caption(
+                        ui,
+                        format!(
                             "{} notes \u{b7} {}s \u{b7} {} bpm \u{b7} Z+drag a note = pitch curve",
                             roll.pat.notes.len(),
                             roll.pat.len_samples(sr) as f64 / sr.max(1) as f64,
                             roll.pat.bpm
-                        ))
-                        .weak()
-                        .small(),
+                        ),
+                        false,
                     );
                     }
                 });
@@ -19597,7 +19762,8 @@ impl App {
                 // v105: honest copy for the LEGACY strip — new glides are
                 // drawn on the note now; this lane only holds orphan segs.
                 painter.text(
-                    egui::pos2(bend_lane.min.x + 3.0, bend_lane.min.y + 8.0),
+                    // v582: the SAME +3 caption inset as the velocity lane's.
+                    egui::pos2(bend_lane.min.x + 3.0, bend_lane.min.y + 3.0),
                     egui::Align2::LEFT_TOP,
                     "legacy glide lane \u{b7} drag its dots to fix \u{b7} Shift+RMB deletes",
                     egui::FontId::proportional(8.0),
@@ -21222,36 +21388,66 @@ impl App {
 
         ui.separator();
         ui.horizontal(|ui| {
+                    // v582 (card t_0346d1f4, UI sweep roll-align): the three
+                    // slider groups tile on ONE pitch - each sits in a cell as wide
+                    // as the widest group (rail + value box + the longest label),
+                    // so rails, value boxes and labels land in the same columns
+                    // (was: each group as wide as its own label = 180.7 / 225.5 px
+                    // pitch). Derived from the live spacing + font, no new const.
+                    let cell_w = {
+                        let sp = ui.spacing();
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let lab = ["vel", "zoom time", "zoom rows"]
+                            .iter()
+                            .map(|t| ui.painter().layout_no_wrap(t.to_string(), font.clone(), egui::Color32::WHITE).size().x)
+                            .fold(0.0f32, f32::max);
+                        sp.slider_width + sp.interact_size.x + 2.0 * sp.item_spacing.x + lab
+                    };
+                    let cell_h = ui.spacing().interact_size.y;
+                    let cell = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(cell_w, cell_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(cell_w, cell_h));
+                                add(ui);
+                            },
+                        );
+                    };
                     let bv0 = roll.new_vel;
-                    let rs = ui
-                        .add(Slider::new(&mut roll.new_vel, 1..=127).text("vel"))
-                        .on_hover_text("Velocity of newly drawn notes");
-                    let _ = p_changed(&rs, bv0, &mut roll.new_vel);
+                    cell(ui, &mut |ui| {
+                        let rs = ui
+                            .add(Slider::new(&mut roll.new_vel, 1..=127).text("vel"))
+                            .on_hover_text("Velocity of newly drawn notes");
+                        let _ = p_changed(&rs, bv0, &mut roll.new_vel);
+                    });
                     // The old "px/beat"/"row px" units were engineering
                     // labels, not what the sliders do: they are the two
                     // zoom controls (user complaint: "mislabeled").
                     let bz0 = roll.px_per_beat;
-                    let rz = ui.add(
-                        Slider::new(&mut roll.px_per_beat, 30.0..=400.0).text("zoom time"),
-                    )
-                    .on_hover_text("Horizontal zoom (pixels per beat) \u{b7} ctrl+wheel over the grid does this too");
-                    let _ = p_changed(&rz, bz0, &mut roll.px_per_beat);
+                    cell(ui, &mut |ui| {
+                        let rz = ui.add(
+                            Slider::new(&mut roll.px_per_beat, 30.0..=400.0).text("zoom time"),
+                        )
+                        .on_hover_text("Horizontal zoom (pixels per beat) \u{b7} ctrl+wheel over the grid does this too");
+                        let _ = p_changed(&rz, bz0, &mut roll.px_per_beat);
+                    });
                     let br0 = roll.row_h;
-                    let rr = ui.add(
-                        Slider::new(&mut roll.row_h, 6.0..=22.0).text("zoom rows"),
-                    )
-                    .on_hover_text("Vertical zoom (pixels per semitone row) \u{b7} alt+wheel over the grid does this too");
-                    let _ = p_changed(&rr, br0, &mut roll.row_h);
+                    cell(ui, &mut |ui| {
+                        let rr = ui.add(
+                            Slider::new(&mut roll.row_h, 6.0..=22.0).text("zoom rows"),
+                        )
+                        .on_hover_text("Vertical zoom (pixels per semitone row) \u{b7} alt+wheel over the grid does this too");
+                        let _ = p_changed(&rr, br0, &mut roll.row_h);
+                    });
                     // v463 (card t_bc486faa): the hint TRUNCATES in flow (full text
                     // stays in the hover) - at 827 px wide it ran 90 px past the
                     // window's right edge at the default size.
-                    ui.add(egui::Label::new(
-                        RichText::new(
-                            "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} Ctrl+drag = box select \u{b7} Shift+drag = paint a row of notes \u{b7} right-click = menu \u{b7} Shift+RMB (drag) = sweep delete \u{b7} Z+drag in the velocity lane = curve",
-                        )
-                        .weak()
-                        .small(),
-                    ).truncate())
+                    crate::kit::caption(
+                        ui,
+                        "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} Ctrl+drag = box select \u{b7} Shift+drag = paint a row of notes \u{b7} right-click = menu \u{b7} Shift+RMB (drag) = sweep delete \u{b7} Z+drag in the velocity lane = curve",
+                        true,
+                    )
                     .on_hover_text(
                         "Shift+drag PAINTS a line of notes along the row you pressed (one per snap step) \
                          \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away \
@@ -22688,6 +22884,43 @@ impl App {
         v
     }
 
+    /// v600: THE sampler-map lane-removal body — the row × and the
+    /// Delete/Backspace key (selected lane) both land here (law 6).
+    fn smap_remove_lane(&mut self, t: usize, i: usize) {
+        let nm = match self
+            .sampler_maps
+            .get(t)
+            .and_then(|o| o.as_ref())
+            .and_then(|m| m.slots.get(i))
+        {
+            Some(s) => self
+                .assets
+                .iter()
+                .find(|a| a.path.to_string_lossy() == s.asset)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| {
+                    std::path::Path::new(&s.asset)
+                        .file_stem()
+                        .map(|x| x.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "?".into())
+                }),
+            None => return,
+        };
+        if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
+            // v178 (TS-023): name what vanished (the lanes below also
+            // shift, so the echo carries the remaining count).
+            m.slots.remove(i);
+            let n = m.slots.len();
+            self.smap_sel = None;
+            self.push_sampler_map(t);
+            self.save_config();
+            self.status = format!(
+                "sampler map: \u{201c}{nm}\u{201d} removed \u{b7} {} mapped",
+                n
+            );
+        }
+    }
+
     /// The key-map window's body: header (mode/add/presets) + one lane
     /// row per slot + the piano keyboard strip. v56: the strip spans the
     /// full MIDI range (same limits as the main piano roll) and lays out
@@ -22699,6 +22932,11 @@ impl App {
         // including the first one after a restart — warm the table (cheap
         // no-op once warm; a gone file hits only the poison memo).
         self.warm_sampler_map(t);
+        // v600: the map window is the Delete-key target for its SELECTED
+        // lane while the pointer rests on it.
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            self.del_hover = Some(DelHover::SmapLane(t));
+        }
         let roll_w = SMAP_ROLL_W;
         // v178 (TS-023): sampler-map data palette, named and homed next to
         // its painter (kit.rs module doc: data palettes live with their
@@ -23246,24 +23484,7 @@ impl App {
         // persist) lands before the frame ends; next frame repaints
         // short one lane.
         if let Some(i) = del_row {
-            if let Some(Some(m)) = self.sampler_maps.get_mut(t) {
-                if i < m.slots.len() {
-                    // v178 (TS-023): name what vanished (the lanes below
-                    // also shift, so the echo carries the remaining count).
-                    // (count hoisted before the self-calls: the m borrow
-                    // must end before push/save.)
-                    let nm = infos[i].0.clone();
-                    m.slots.remove(i);
-                    let n = m.slots.len();
-                    self.smap_sel = None;
-                    self.push_sampler_map(t);
-                    self.save_config();
-                    self.status = format!(
-                        "sampler map: \u{201c}{nm}\u{201d} removed \u{b7} {} mapped",
-                        n
-                    );
-                }
-            }
+            self.smap_remove_lane(t, i);
         }
         if n == 0 {
             let lbl = ui.label(
@@ -28447,6 +28668,19 @@ impl App {
         self.auto_canvas_rect = None;
         // v365: the Delete-key hover target re-registers while painting.
         self.del_hover = None;
+        // v650 (card t_fbac06a8): focus follows PAINT. `roll.focused` is only
+        // ever cleared by a click handled inside `roll_pass`, so a focused
+        // roll that stopped painting (collapsed in its dock, hidden behind a
+        // sibling tab) kept the keyboard for good: `handle_shortcuts`
+        // returned early for it and nothing read the keys — Ctrl+Z, Delete,
+        // Space, … all dead app-wide. One frame of lag (the key is read
+        // before this runs) is invisible to a human.
+        if !self.roll_painted {
+            if let Some(r) = self.piano_roll.as_mut() {
+                r.focused = false;
+            }
+        }
+        self.roll_painted = false;
         // v335: the mix page no longer takes over the center area —
         // BOTH mixer layouts publish `mix_panel_rect` (the window-body
         // wrapper), so the pointer test alone yields shift+wheel over
@@ -29724,7 +29958,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     }
                 }
                 if xruns > 0 && !fold {
-                    ui.label(RichText::new(format!("xruns: {}", xruns)).color(Color32::YELLOW));
+                    ui.label(RichText::new(format!("xruns: {}", xruns)).color(crate::kit::legible(
+                        ui.visuals(),
+                        crate::kit::active_palette().warn,
+                    )));
                 }
                 // v115: automation targets dead-drifted by chain edits (RT
                 // raised the sticky flag; a remap scan clears it again).
@@ -29732,7 +29969,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // v182: the side label only paints at the full tier; the
                     // strip echo below carries the message at every tier.
                     if !fold {
-                        ui.label(RichText::new("automation target lost").color(Color32::ORANGE))
+                        ui.label(RichText::new("automation target lost").color(crate::kit::legible(
+                            ui.visuals(),
+                            crate::kit::active_palette().warn,
+                        )))
                             .on_hover_text(
                                 "An automation curve aims at a chain slot that no \
                                  longer exists (the plugin was removed or moved). \
@@ -29798,12 +30038,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // click runs, like the transport button next to it.
                 let metro_btn = ui
                     .add_sized(
-                        [58.0, 20.0],
+                        [crate::kit::TB_TOGGLE_W, crate::kit::TB_BTN_H],
                         egui::Button::selectable(
                             app.metro_on,
-                            RichText::new(if app.metro_on { "STOP" } else { "METRO" })
-                                .strong()
-                                .small(),
+                            crate::kit::tb_toggle(if app.metro_on { "STOP" } else { "METRO" }),
                         ),
                     )
                     .on_hover_text(
@@ -30121,8 +30359,8 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
     let on = app.count_in_bars > 0;
     let tog = ui
         .add_sized(
-            [58.0, 20.0],
-            egui::Button::selectable(on, RichText::new("COUNT-IN").strong().small()),
+            [crate::kit::TB_TOGGLE_W, crate::kit::TB_BTN_H],
+            egui::Button::selectable(on, crate::kit::tb_toggle("COUNT-IN")),
         )
         .on_hover_text(
             "Count-in: when on, REC on a stopped transport first plays the chosen \
@@ -30139,7 +30377,7 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
         for n in crate::config::COUNT_IN_CHOICES.into_iter().filter(|n| *n > 0) {
             if ui
                 .add_sized(
-                    [22.0, 20.0],
+                    [crate::kit::TB_PICK_W, crate::kit::TB_BTN_H],
                     egui::Button::selectable(on && app.count_in_bars == n, n.to_string()),
                 )
                 .on_hover_text(format!("Count-in length: {}", bar_s(n)))
@@ -30152,7 +30390,7 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
     }
     let pick = ui
         .add_sized(
-            [24.0, 20.0],
+            [crate::kit::TB_PICK_W, crate::kit::TB_BTN_H],
             egui::Button::new(RichText::new(shown.to_string()).small()),
         )
         .on_hover_text(format!(
@@ -30177,11 +30415,8 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
 fn loop_rec_button(ui: &mut egui::Ui, app: &mut App) {
     let btn = ui
         .add_sized(
-            [58.0, 20.0],
-            egui::Button::selectable(
-                app.loop_rec_all,
-                RichText::new("LOOP REC").strong().small(),
-            ),
+            [crate::kit::TB_TOGGLE_W, crate::kit::TB_BTN_H],
+            egui::Button::selectable(app.loop_rec_all, crate::kit::tb_toggle("LOOP REC")),
         )
         .on_hover_text(
             "Loop record (all tracks): while on, every record-armed audio track \
@@ -30258,7 +30493,7 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
             .strong()
             .small(),
     )
-    .min_size(egui::vec2(84.0, 0.0));
+    .min_size(egui::vec2(crate::kit::TB_TOGGLE_WIDE_W, 0.0));
     ui.add_enabled_ui(!mem.is_empty(), |ui| {
         let g_resp = ui
             .add(g_btn)
@@ -30435,7 +30670,7 @@ fn auto_delete_node(ed: &mut AutoEdit, idx: usize) -> String {
             id = ed.target
         )
     } else {
-        "automation: the last node always stays \u{b7} use Close to discard".to_string()
+        "automation: the last node always stays \u{b7} close the window to discard".to_string()
     }
 }
 
@@ -31860,6 +32095,12 @@ pub(crate) fn win_id_hints(app: &App) -> String {
 const ROLL_WIN_ID: &str = "piano_roll_win";
 /// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
 const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
+/// v512: (content, viewport) of the main toolbar scroll, read by the pin.
+const TOOLBAR_SCROLL_EXTENT: &str = "toolbar_scroll_extent";
+/// v512: the grid toolbar's natural single-row width (measured 1254.8 off
+/// the painter, +margin) and row height; below the width it scrolls.
+const TOOLBAR_NATURAL_W: f32 = 1256.0;
+const TOOLBAR_ROW_H: f32 = 19.0;
 /// v385: the automation manager's floating-window id (same law).
 const AUTO_WIN_ID: &str = "dynwin-auto";
 
@@ -36222,6 +36463,15 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     // session) appear in the rack WITHOUT hunting for the scan button.
     // Costs nothing while the rack is not painted.
     app.rack_live_tick(ui.ctx());
+    // v600: the rack panel is the Delete-key target for its SELECTED asset
+    // while the pointer rests anywhere on it (rows, toolbar, gaps) — the
+    // body is the toolbar's gated "Remove" (clips-die confirm; the file on
+    // disk is never touched, the v365 doctrine call stays intact).
+    if let Some(k) = app.sel_asset.filter(|k| *k < app.assets.len()) {
+        if ui.rect_contains_pointer(ui.max_rect()) {
+            app.del_hover = Some(DelHover::RackAsset(k));
+        }
+    }
     ui.horizontal(|ui| {
         if ui
             .button("+ folder")
@@ -39095,8 +39345,12 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // `paint` pins the negative.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        // v555 (card t_1d9ec2bf): the column's FX / synth entries wear the
+        // strip's chip style (kit::chip, the strip's reserved cell widths) -
+        // they were 13 px small_buttons, a full text step above the strip
+        // twins and the master FX chip.
         if ui
-            .small_button("FX")
+            .add_sized([MIX_STRIP_FX_W, 18.0], egui::Button::new(crate::kit::chip("FX")))
             .on_hover_text(
                 "This track's mixer chain: effects scripts and VST plugins \
                  in one ordered list",
@@ -39107,7 +39361,10 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         }
         chain_toggle_chip(ui, app, t, 18.0);
         if ui
-            .small_button(RichText::new("\u{266a} synth"))
+            .add_sized(
+                [MIX_STRIP_SYNTH_W, 18.0],
+                egui::Button::new(crate::kit::chip("\u{266a} synth")),
+            )
             .on_hover_text("This track's synthesizer \u{b7} opens the synth picker")
             .clicked()
         {
@@ -40702,7 +40959,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
 /// slot chips carry the "+N" overflow cap — see `fx_buttons`).
 fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     if ui
-        .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(RichText::new("FX").small()))
+        .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(crate::kit::chip("FX")))
         .on_hover_text(
             "This track's mixer chain: effects scripts and VST plugins in one ordered list",
         )
@@ -41439,9 +41696,40 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         let fence = ui.max_rect();
         let start = ui.cursor().min;
         let rect = egui::Rect::from_min_max(start, fence.max);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            grid_toolbar(ui, app);
-        });
+        // v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar
+        // row is wider than the docked canvas / the 780 px window floor
+        // ("loop" / "current longest" sat off-screen). It rides the shared
+        // `kit::solid_scroll` horizontally: the bar paints ONLY while the
+        // row overflows. `TOOLBAR_SCROLL_EXTENT` = (content, viewport).
+        // The scroll wrapper engages by the CONSTANT natural width
+        // (`TOOLBAR_NATURAL_W`, pinned against the measured content) so the
+        // layout is stable from frame 1 - a measured-last-frame switch
+        // shifted every row below mid-gesture. While the row fits, layout
+        // is byte-identical to the pre-scroll toolbar.
+        let tb_wrap = rect.width() < TOOLBAR_NATURAL_W;
+        let ext = if tb_wrap {
+            // Constant height from frame 1: one row + the SOLID bar band,
+            // allocated exactly (an unfenced horizontal-only area claims
+            // the whole canvas height; a content-sized one resizes when
+            // the bar appears and shifts every row below).
+            let band = egui::style::ScrollStyle::solid().allocated_width();
+            let h = (TOOLBAR_ROW_H + band).min(rect.height());
+            let (slot, _) = ui.allocate_exact_size(egui::vec2(rect.width(), h), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+            let o = crate::kit::solid_scroll(
+                &mut child,
+                |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
+                |ui| grid_toolbar(ui, app),
+            );
+            (o.content_size, o.inner_rect.size())
+        } else {
+            let o = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                grid_toolbar(ui, app);
+            });
+            (o.response.rect.size(), rect.size())
+        };
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), ext));
         let start2 = ui.cursor().min;
         let rect2 = egui::Rect::from_min_max(start2, fence.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
@@ -41777,7 +42065,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         // windows dock by default) the tail widgets vanished entirely.
         let before_g = db;
         let r = ui.add_sized(
-            [135.0, 16.0],
+            [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
             Slider::new(&mut db, -60.0..=12.0)
                 .text("gain")
                 .step_by(0.5)
@@ -41803,7 +42091,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
-                [130.0, 16.0],
+                [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
                 Slider::new(&mut ms, 0.0..=5000.0)
                     .text(label)
                     .step_by(5.0)
@@ -42764,7 +43052,7 @@ fn lane_row(
     // it when a clip starts under / ends near the strip's left edge.
     let tag_g = ui.painter().layout_no_wrap(
         format!("T{} {}", t + 1, if k == 0 { "track" } else { "child" }),
-        egui::FontId::proportional(9.0),
+        egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
         crate::kit::active_palette().muted,
     );
     let tag_pos = rect.min + egui::vec2(if chip.is_some() { 14.0 } else { 4.0 }, 1.0);
@@ -42984,7 +43272,7 @@ fn lane_row(
                 egui::pos2(dend - 3.0, cres.max.y - 11.0),
                 egui::Align2::RIGHT_BOTTOM,
                 "original",
-                egui::FontId::proportional(8.0),
+                egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
                 COL_ORIG_LEN,
             );
         }
@@ -43098,7 +43386,7 @@ fn lane_row(
                         gres.min + egui::vec2(3.0, 1.0),
                         egui::Align2::LEFT_TOP,
                         format!("REC {secs:.1}s"),
-                        egui::FontId::proportional(9.0),
+                        egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
                         COL_LIVE_TAKE_TXT,
                     );
                 }
@@ -44885,7 +45173,10 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
                     .color(if automated {
                         crate::kit::active_palette().auto
                     } else {
-                        egui::Visuals::dark().noninteractive().text_color()
+                        // v555: the theme's own caption tone (the mix columns'
+                        // twin already reads ui.visuals()); `Visuals::dark()`
+                        // pinned this label dark-grey on a light theme.
+                        ui.visuals().noninteractive().text_color()
                     }),
             )
             .selectable(false),
@@ -45812,7 +46103,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                         .is_some_and(|w| !w.is_closed()),
                 };
                 let inert = dead || !loaded; // v80: dead never looks live
-                ui.horizontal(|ui| {
+                let row_hr = ui.horizontal(|ui| {
                     ui.monospace(format!("[{tag}]"));
                     let txt = if loaded && !dead && !bypassed {
                         RichText::new(&label).strong()
@@ -45931,6 +46222,11 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                         }
                     });
                 });
+                // v600: the row under the pointer is the Delete-key target
+                // (the row's × body); a text field / dialog still wins.
+                if ui.rect_contains_pointer(row_hr.response.rect) {
+                    app.del_hover = Some(DelHover::FxRow(loop_i, k));
+                }
             }
             if rows.is_empty() {
                 ui.label(
@@ -65425,36 +65721,11 @@ mod tests {
         // a master row \u{b7} that pattern must be gone)
         let old = galley_at(&mut app, &ctx, "master volume (linear)");
         assert!(old.is_none(), "the endless flat list is gone");
-        // The lane's own strip binds volume (name row and fader do; other
-        // tracks' strips are context only).
-        // EXACT "T1": the arranger's lane heads ("T1 track") would
-        // false-hit a `contains` scan; the picker's strip titles don't.
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let vol = out
-            .shapes
-            .iter()
-            .find_map(|cs| {
-                if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    if t.galley.text() == "T1" {
-                        let r = t.galley.rect;
-                        return Some(egui::Rect::from_center_size(
-                            t.pos + (r.center() - r.min),
-                            r.size(),
-                        ));
-                    }
-                }
-                None
-            })
-            .expect("lane strip name");
-        click_pt(&mut app, &ctx, vol.center());
+        // The lane's own strip binds volume through its `vol` fader cell (v583:
+        // the strip-title overlay was retired as its twin; other tracks'
+        // strips are context only).
+        let vol = v583_t1_vol_cell(&mut app, &ctx);
+        click_pt(&mut app, &ctx, vol);
         frame(&mut app, &ctx, vec![]);
         let ed = app.auto_edit.as_ref().unwrap();
         assert_eq!(ed.target, crate::automation::TARGET_TRACK_VOL);
@@ -67076,6 +67347,11 @@ mod tests {
             app.backend.engine.tempo_map().is_some(),
             "the engine received the map"
         );
+        // v512: the ruler now honours the real panel width (the toolbar
+        // scrolls instead of widening the ui), so bar 4 sits right of the
+        // viewport at hscroll 0 - scroll it into view first.
+        app.hscroll = 800.0;
+        frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
         let rr = app.ruler_rect.expect("ruler painted");
         let tag = galley_at(&mut app, &ctx, "120 4/4").expect("ruler marker tag painted");
@@ -87721,7 +87997,8 @@ mod tests {
         // Programmatic selects (drum commit, MIDI Select/Next/Prev, load)
         // route through the plain helper: drum(1) + fire(3) + load(1) +
         // the click seam's own plain branch(1).
-        assert_eq!(active(".select_track_plain("), 6);
+        // v670: + Escape-over-mixer collapse(1).
+        assert_eq!(active(".select_track_plain("), 7);
         // Settings shrink AND the MCP settings.set n_tracks live arm call
         // the clamp (v108: settings.set routes through the same seams —
         // needle re-targeted 1->2; a THIRD site outside these two is still
@@ -95322,7 +95599,9 @@ mod tests {
         let midi_src = include_str!("midi.rs");
         // The CONSTRUCTION law covers the PRODUCTION span only (the tune
         // test module legitimately matches the enum in its own pins).
-        let tune_prod = &tune_src[..tune_src.find("#[cfg(test)]").expect("test mod marker")];
+        let tune_prod = &tune_src[..tune_src
+            .find(concat!("\n#[cfg(", "test)]\nmod tests"))
+            .expect("test mod marker")];
         let seam = concat!("paint_edo_", "label(");
         assert_eq!(
             ui_src.matches(seam).count(),
@@ -95650,7 +95929,9 @@ mod tests {
         // The memo's invalidation law lives in the publications: BOTH
         // setters bump the epoch, and the label wrapper stamps each table
         // with the epoch it read (prod span only — the v172 slice idiom).
-        let prod = &tune_src[..tune_src.find("#[cfg(test)]").expect("test mod marker")];
+        let prod = &tune_src[..tune_src
+            .find(concat!("\n#[cfg(", "test)]\nmod tests"))
+            .expect("test mod marker")];
         assert_eq!(
             prod.matches(concat!("PACKS_GEN.fetch_add", "(1,")).count(),
             2,
@@ -97104,6 +97385,195 @@ mod tests {
         assert!(hdr_none <= 70.0, "roll header regrew: {hdr_none}px");
     }
 
+    /// v582 (card t_0346d1f4, UI sweep roll-align) probe: one painted frame of the
+    /// open roll at `screen` -> (win, canvas, texts, filled rects). Each text =
+    /// (string, galley rect, first-glyph BASELINE y, font size). Texts whose first
+    /// glyph is non-ASCII (the combo's `♪`, the title's `♫`) come from a fallback
+    /// font whose glyph y is offset - their baseline is reported as NaN.
+    #[allow(clippy::type_complexity)]
+    fn v582_roll_measure(
+        tag: &str,
+        screen: egui::Vec2,
+        glide: bool,
+    ) -> (egui::Rect, egui::Rect, Vec<(String, egui::Rect, f32, f32)>, Vec<(egui::Rect, egui::Color32)>) {
+        let (mut app, ctx) = v166_open_roll(tag);
+        if glide {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bend_segs.push(crate::midipat::BendSeg { t0: 480, v0: 0.0, t1: 1440, v1: 3.0, curve: 0.0 });
+            r.pat.bake_bends();
+            r.sel_bend = Some(0);
+        }
+        let run = |app: &mut App| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut texts = Vec::new();
+            let mut rects = Vec::new();
+            for cs in out.shapes.iter() {
+                match &cs.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        let g = t.galley.rect;
+                        let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                        let txt = t.galley.text().trim().to_string();
+                        let base = match t.galley.rows.first().and_then(|row| row.glyphs.first().map(|gl| (row, gl))) {
+                            Some((row, gl)) if txt.chars().next().is_some_and(|c| c.is_ascii()) => t.pos.y + row.pos.y + gl.pos.y,
+                            _ => f32::NAN,
+                        };
+                        texts.push((txt, r, base, t.galley.job.sections[0].format.font_id.size));
+                    }
+                    egui::epaint::Shape::Rect(r) => rects.push((r.rect, r.fill)),
+                    _ => {}
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            (texts, rects)
+        };
+        for _ in 0..4 {
+            run(&mut app);
+        }
+        let (texts, rects) = run(&mut app);
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas painted");
+        let from = texts.iter().rposition(|t| t.0.contains("Piano roll")).unwrap_or(0);
+        (wr, cv, texts[from..].to_vec(), rects)
+    }
+
+    /// v582: the roll's toolbar row - EVERY label, caption, button and value
+    /// text shares ONE baseline (<=1 px; was: the 9 px captions sat 1.5 px above
+    /// the 13 px controls), at the default, the 853 px and a glide-selected
+    /// layout, and no two toolbar texts overlap.
+    #[test]
+    fn v582_roll_toolbar_texts_share_one_baseline() {
+        for (tag, w, glide) in [("v582tb1", 1440.0f32, false), ("v582tb2", 853.0, false), ("v582tb3", 1440.0, true)] {
+            let (wr, cv, texts, _) = v582_roll_measure(tag, egui::vec2(w, 853.0), glide);
+            let row: Vec<_> = texts
+                .iter()
+                .filter(|t| t.1.center().y > wr.min.y + 30.0 && t.1.center().y < cv.min.y && !t.0.is_empty() && t.3 < 17.0)
+                .collect();
+            let q = row.iter().find(|t| t.0 == "quantize").expect("quantize paints");
+            eprintln!("v582 DIAG {tag} toolbar ref baseline {:.2}", q.2);
+            let mut n = 0;
+            for t in &row {
+                if t.2.is_nan() || t.1.min.x > wr.max.x {
+                    continue;
+                }
+                n += 1;
+                assert!(
+                    (t.2 - q.2).abs() <= 1.0,
+                    "{tag}: {:?} baseline {:.2} vs the control baseline {:.2} (size {})",
+                    t.0, t.2, q.2, t.3
+                );
+            }
+            assert!(n >= 10, "{tag}: the row was measured ({n} texts)");
+            for (i, a) in row.iter().enumerate() {
+                for b in row.iter().skip(i + 1) {
+                    if a.1.width() < 1.0 || b.1.width() < 1.0 || a.1.min.x > wr.max.x || b.1.min.x > wr.max.x {
+                        continue;
+                    }
+                    // strict overlap: a DragValue's number + suffix galleys TOUCH edge to edge
+                    let ov = a.1.intersect(b.1);
+                    assert!(!(ov.width() > 0.5 && ov.height() > 0.5), "{tag}: toolbar texts overlap: {:?} {:?} / {:?} {:?}", a.0, a.1, b.0, b.1);
+                }
+            }
+        }
+    }
+
+    /// v582: the snap checkbox is icon-only - its box is CENTRED between the
+    /// `snap` label and the snap combo (10 px each side, <=1 px; was 8 / 12: the
+    /// empty-label `checkbox(.., "")` left a dead text atom that pushed the box
+    /// to the cell's left edge).
+    #[test]
+    fn v582_roll_snap_checkbox_is_centred_between_label_and_combo() {
+        let (wr, cv, texts, rects) = v582_roll_measure("v582cb", egui::vec2(1440.0, 853.0), false);
+        let snap = texts.iter().find(|t| t.0 == "snap").expect("snap label");
+        let combo = texts.iter().find(|t| t.0 == "sixteenth note").expect("snap combo text");
+        let frame = v565_frame_of(&rects, combo.1);
+        let bx = rects
+            .iter()
+            .filter(|(r, f)| {
+                *f != egui::Color32::TRANSPARENT
+                    && (r.width() - 14.0).abs() < 0.5
+                    && (r.height() - 14.0).abs() < 0.5
+                    && r.min.x > snap.1.max.x
+                    && r.max.x < frame.min.x
+                    && r.center().y > wr.min.y
+                    && r.center().y < cv.min.y
+            })
+            .map(|(r, _)| *r)
+            .next()
+            .expect("snap checkbox box paints between the label and the combo");
+        let (gl, gr) = (bx.min.x - snap.1.max.x, frame.min.x - bx.max.x);
+        eprintln!("v582 DIAG snap box {bx:?} combo frame {frame:?} gaps {gl} / {gr}");
+        assert!((gl - gr).abs() <= 1.0, "snap box must sit centred between label and combo: {gl} vs {gr}");
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        let roll = v86_fn_region(prod, "fn roll_body(");
+        assert!(!roll.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(concat!("checkbox(&mut self.snap_on", ", \"\")"))), "roll snap box is icon-only");
+    }
+
+    /// v582: the footer's three slider groups tile on ONE pitch - rails, labels
+    /// and value boxes land in the same columns (cell pitch equal, label offset
+    /// from its rail equal, <=1 px; was a 180.7 / 225.5 px uneven pitch) - and
+    /// every footer text shares one baseline and the hint never overlaps a label.
+    #[test]
+    fn v582_roll_footer_sliders_share_columns_and_baseline() {
+        for (tag, w) in [("v582ft1", 1440.0f32), ("v582ft2", 853.0)] {
+            let (_, cv, texts, rects) = v582_roll_measure(tag, egui::vec2(w, 853.0), false);
+            let foot: Vec<_> = texts.iter().filter(|t| t.1.center().y > cv.max.y && !t.0.is_empty() && t.3 < 17.0).collect();
+            let lab = |w: &str| foot.iter().find(|t| t.0 == w).unwrap_or_else(|| panic!("{tag}: {w:?} not painted"));
+            let (v, zt, zr) = (lab("vel"), lab("zoom time"), lab("zoom rows"));
+            let rails: Vec<f32> = {
+                let mut r: Vec<f32> = rects
+                    .iter()
+                    .filter(|(r, f)| *f != egui::Color32::TRANSPARENT && (r.height() - 8.0).abs() < 0.5 && r.center().y > cv.max.y && r.width() > 50.0)
+                    .map(|(r, _)| r.min.x)
+                    .collect();
+                r.sort_by(f32::total_cmp);
+                r
+            };
+            assert_eq!(rails.len(), 3, "{tag}: three slider rails: {rails:?}");
+            let (p1, p2) = (rails[1] - rails[0], rails[2] - rails[1]);
+            eprintln!("v582 DIAG {tag} rails {rails:?} pitch {p1} {p2} label offs {} {} {}", v.1.min.x - rails[0], zt.1.min.x - rails[1], zr.1.min.x - rails[2]);
+            assert!((p1 - p2).abs() <= 1.0, "{tag}: slider pitch uneven {p1} vs {p2}");
+            let o: Vec<f32> = vec![v.1.min.x - rails[0], zt.1.min.x - rails[1], zr.1.min.x - rails[2]];
+            assert!(o.iter().all(|x| (x - o[0]).abs() <= 1.0), "{tag}: label offsets from their rails differ: {o:?}");
+            for t in ["100", "90", "11.0"] {
+                let t = lab(t);
+                assert!((t.2 - v.2).abs() <= 1.0, "{tag}: {:?} baseline {:.2} vs {:.2}", t.0, t.2, v.2);
+            }
+            assert!((zt.2 - v.2).abs() <= 1.0 && (zr.2 - v.2).abs() <= 1.0, "{tag}: slider labels share a baseline");
+            let hint = foot.iter().find(|t| t.0.starts_with("drag empty")).expect("footer hint");
+            assert!((hint.2 - v.2).abs() <= 1.0, "{tag}: hint baseline {:.2} vs controls {:.2}", hint.2, v.2);
+            assert!(hint.1.min.x >= zr.1.max.x, "{tag}: hint overlaps the last slider label");
+            assert!(zt.1.min.x > v.1.max.x && zr.1.min.x > zt.1.max.x, "{tag}: slider groups overlap");
+        }
+    }
+
+    /// v582: the lane captions share ONE inset - the velocity lane and the legacy
+    /// glide lane both anchor their caption +3 px from the lane's left AND top
+    /// (the legacy one sat 8 px down).
+    #[test]
+    fn v582_roll_lane_captions_share_one_inset() {
+        let (_, cv, texts, _) = v582_roll_measure("v582ln", egui::vec2(1440.0, 853.0), true);
+        let vel = texts.iter().find(|t| t.0.starts_with("velocity")).expect("velocity caption");
+        let leg = texts.iter().find(|t| t.0.starts_with("legacy glide lane")).expect("legacy lane caption");
+        let grid_x0 = cv.min.x + 58.0;
+        let lane_bot = cv.max.y - 10.0;
+        let bend_top = lane_bot - 46.0;
+        let vel_top = bend_top - 30.0;
+        eprintln!("v582 DIAG lane captions vel {:?} leg {:?} vel_top {vel_top} bend_top {bend_top}", vel.1, leg.1);
+        assert!((vel.1.min.x - grid_x0 - (leg.1.min.x - grid_x0)).abs() <= 1.0, "captions share a left edge");
+        assert!((vel.1.min.x - grid_x0 - 3.0).abs() <= 1.0, "inset is 3 px from the lane's left");
+        let (dv, dl) = (vel.1.min.y - vel_top, leg.1.min.y - bend_top);
+        assert!((dv - dl).abs() <= 1.0, "captions share a top inset: velocity {dv} vs legacy {dl}");
+    }
+
     /// v463 probe helper: every painted text galley at a given screen size,
     /// as (text, galley rect, clip rect).
     fn v463_roll_texts(
@@ -98535,14 +99005,14 @@ mod tests {
         v26_manager_open(&mut app, &ctx);
         app.auto_pick_open = true;
         v26_settle(&mut app, &ctx);
-        let strip = *galleys_all(&mut app, &ctx, "T1")
-            .last()
-            .expect("the picker paints its T1 strip");
+        // v583 retarget (law 10 mirror): the strip TITLE no longer binds -
+        // the strip's own `vol` fader cell is the surviving twin.
+        let strip = v583_t1_vol_cell(&mut app, &ctx);
         click_pt(&mut app, &ctx, strip);
         frame(&mut app, &ctx, vec![]);
         assert!(
             app.status.contains("automation now drives")
-                && app.status.contains("track volume")
+                && app.status.contains("vol \u{b7} track strip")
                 && app.status.contains("track.vol"),
             "the pick echo names label AND raw id: {:?}",
             app.status
@@ -98862,8 +99332,191 @@ mod tests {
         }
     }
 
+    /// v583: centre of the T1 strip's `vol` fader cell in the open picker
+    /// (the FIRST exact "vol" galley under the picker's MIXER row: track
+    /// strips paint before the master strip's own `vol`).
+    fn v583_t1_vol_cell(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+        let t1 = *galleys_all(app, ctx, "T1").last().expect("picker T1 strip title");
+        galleys_all(app, ctx, "vol")
+            .into_iter()
+            .filter(|p| p.y > t1.y && (p.x - t1.x).abs() < 120.0)
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .expect("T1 strip paints its vol fader cell")
+    }
+
+    /// v583 (card t_f5e973a9, automation dead/duplicate sweep): the manager's
+    /// own `Close` button and the picker's strip-TITLE bind overlay are
+    /// retired. Surviving twins: the window X / dock header x (`dyn_set` ->
+    /// `auto_edit = None`) and the strip's `vol` fader cell (same
+    /// TARGET_TRACK_VOL). Behaviour + twin still works + source needles.
+    #[test]
+    fn v583_automation_dead_controls_retired_twins_survive() {
+        let mut app = headless_app("v583auto");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        v26_settle(&mut app, &ctx);
+        assert!(
+            galleys_all(&mut app, &ctx, "Close").is_empty(),
+            "the manager's Close button is gone"
+        );
+        for keep in ["Save as new asset + clip", "delete", "Select value\u{2026}"] {
+            assert!(
+                !galleys_all(&mut app, &ctx, keep).is_empty(),
+                "unique control {keep:?} stays"
+            );
+        }
+        // twin 1: the window/dock close path clears the buffer.
+        let idx = app
+            .dyn_wins
+            .iter()
+            .position(|w| w.kind == DynKind::Auto)
+            .expect("auto slot")
+            + 4;
+        set_visible(&mut app, idx, false);
+        assert!(app.auto_edit.is_none(), "X / dock close still discards the buffer");
+        // twin 2: the vol fader cell binds track volume; the title does not.
+        v26_manager_open(&mut app, &ctx);
+        app.auto_edit.as_mut().unwrap().target = crate::automation::TARGET_TRACK_PAN.to_string();
+        app.auto_pick_open = true;
+        v26_settle(&mut app, &ctx);
+        let t1 = *galleys_all(&mut app, &ctx, "T1").last().expect("T1 title");
+        click_pt(&mut app, &ctx, t1);
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.auto_pick_open, "the strip title no longer binds");
+        assert_eq!(
+            app.auto_edit.as_ref().unwrap().target,
+            crate::automation::TARGET_TRACK_PAN
+        );
+        let vol = v583_t1_vol_cell(&mut app, &ctx);
+        click_pt(&mut app, &ctx, vol);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!app.auto_pick_open, "vol cell bind closes the picker");
+        assert_eq!(
+            app.auto_edit.as_ref().unwrap().target,
+            crate::automation::TARGET_TRACK_VOL
+        );
+        // source needles (concat-split so this pin cannot satisfy itself)
+        let prod = v178_prod();
+        let inner = v86_fn_region(prod, "fn auto_inner(");
+        assert!(!inner.contains(concat!("button(\"Cl", "ose\")")), "Close button gone");
+        assert!(!inner.contains(concat!("*action = ", "3")), "action 3 (close) gone");
+        let pick = v86_fn_region(prod, "fn auto_pick_window(");
+        assert!(
+            !pick.contains(concat!("strip ", "title")),
+            "strip-title bind overlay gone"
+        );
+        assert!(pick.contains("TARGET_TRACK_VOL"), "vol cell twin stays");
+    }
+
+    /// v584 (card t_5c35b3de, UI sweep automation-header): one painted frame
+    /// of the open automation manager at `screen` -> (text, galley rect)
+    /// for every galley, plus the registered curve-canvas rect.
+    fn v584_auto_texts(
+        app: &mut App,
+        ctx: &egui::Context,
+        screen: egui::Vec2,
+    ) -> (Vec<(String, egui::Rect)>, egui::Rect) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let v: Vec<(String, egui::Rect)> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Text(t) => {
+                    let g = t.galley.rect;
+                    let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                    Some((t.galley.text().trim().to_string(), r))
+                }
+                _ => None,
+            })
+            .collect();
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        (v, app.auto_canvas_rect.expect("auto canvas rect registered"))
+    }
+
+    /// v584: the manager's header ROWS (everything above the curve canvas
+    /// inside the window body) are three, not four: row 1 = search +
+    /// Select value + draw mode, row 2 = target + snap + length, row 3 =
+    /// name + gesture hint. Row count = distinct galley centre-y bands;
+    /// height = search galley top -> canvas top. Every control stays
+    /// painted at the default size; at the fold/min sizes no header galley
+    /// paints into the canvas.
+    #[test]
+    fn v584_automation_header_rows_consolidated() {
+        for (label, sz) in [
+            ("default", egui::vec2(1440.0, 853.0)),
+            ("fold853", egui::vec2(853.0, 600.0)),
+            ("min", egui::vec2(560.0, 380.0)),
+        ] {
+            let mut app = headless_app("v584hdr");
+            let ctx = egui::Context::default();
+            v26_manager_open(&mut app, &ctx);
+            v26_settle(&mut app, &ctx);
+            let (mut texts, mut cv) = v584_auto_texts(&mut app, &ctx, sz);
+            for _ in 0..3 {
+                (texts, cv) = v584_auto_texts(&mut app, &ctx, sz);
+            }
+            let find = |n: &str| texts.iter().filter(|(t, _)| t == n).map(|(_, r)| *r).next_back();
+            let search = find("search").unwrap_or_else(|| panic!("{label}: search paints"));
+            // header controls = the manager's own captions (the docked mixer
+            // and other windows paint their own galleys beside it).
+            let mut bands: Vec<f32> = Vec::new();
+            for cap in ["search", "target", "snap", "length", "name", "Select value\u{2026}", "draw mode:"] {
+                if let Some(r) = texts
+                    .iter()
+                    .filter(|(t, r)| t == cap && r.min.x >= search.min.x - 6.0 && r.max.x <= cv.max.x + 4.0 && r.max.y <= cv.min.y + 0.5)
+                    .map(|(_, r)| *r)
+                    .next_back()
+                {
+                    if !bands.iter().any(|b| (b - r.center().y).abs() < 8.0) {
+                        bands.push(r.center().y);
+                    }
+                }
+            }
+            let h = cv.min.y - search.min.y;
+            eprintln!("v584 {label}: header rows {} height {h:.1} bands {bands:?}", bands.len());
+            if label == "default" {
+                assert_eq!(bands.len(), 3, "default: exactly 3 stacked header rows, got {bands:?}");
+                let sel = find("Select value\u{2026}").expect("default: Select value paints");
+                assert!((sel.center().y - search.center().y).abs() < 4.0, "Select value rides the search row");
+                for n in ["target", "name", "draw mode:", "continuous", "simple", "snap", "length"] {
+                    assert!(find(n).is_some(), "default: {n:?} stays reachable");
+                }
+                assert!(
+                    (find("draw mode:").unwrap().center().y - search.center().y).abs() < 4.0,
+                    "draw mode rides row 1"
+                );
+                assert!(h <= 100.0, "default header height {h} regrew past 3 rows");
+            }
+            // overlap: every header-band galley (centre within the three
+            // rows) ends above the canvas; other panels' galleys are not ours.
+            let last_band = bands.iter().cloned().fold(f32::MIN, f32::max);
+            for (t, r) in &texts {
+                if r.center().y >= search.min.y - 6.0
+                    && r.center().y <= last_band + 4.0
+                    && r.min.x >= search.min.x - 6.0
+                    && r.max.x <= cv.max.x + 4.0
+                {
+                    assert!(r.max.y <= cv.min.y + 1.0, "{label}: header galley {t:?} {r:?} overlaps canvas {cv:?}");
+                }
+            }
+        }
+        // source needles (concat-split): the lone Select-value + draw-mode row is gone.
+        let prod = v178_prod();
+        let inner = v86_fn_region(prod, "fn auto_inner(");
+        assert_eq!(inner.matches(concat!("target_search_", "inline(")).count(), 1, "search rides the shared row");
+        assert!(!inner.contains(concat!("target_search_", "box(")), "no own search row");
+    }
+
     /// AC4: at the frozen default size every bottom-bar affordance of the
-    /// Automation window is reachable — Save/Close paint, and the node
+    /// Automation window is reachable — Save paints (v583: Close retired), and the node
     /// readout row is on screen (nothing clipped at the window floor).
     #[test]
     fn v179_auto_floor_rows_visible() {
@@ -98872,7 +99525,6 @@ mod tests {
         v26_manager_open(&mut app, &ctx);
         v26_settle(&mut app, &ctx);
         for label in [
-            "Close",
             "Save as new asset + clip",
             "snap",
             "curve",
@@ -123799,6 +124451,9 @@ mod tests {
         m.set(i, 90, 3, 4, 1).expect("90 bpm 3/4");
         app.set_tempo_map(m);
         frame(&mut app, &ctx, vec![]);
+        // v512: the toolbar scroll area learns its content height on its
+        // first frame, so the ruler settles one frame later - settle first.
+        frame(&mut app, &ctx, vec![]);
         (app, ctx)
     }
 
@@ -124848,6 +125503,64 @@ mod tests {
         assert_eq!(lane_yield_y(tag, 3.0, 17.0, 20.0), 20.0, "already below -> stays");
     }
 
+    /// v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar row
+    /// outgrows narrow windows; it scrolls horizontally on the shared
+    /// `kit::solid_scroll` and paints NO bar while it fits. At 780x480 the
+    /// scroll content must be wider than the viewport, the whole content is
+    /// reachable (hit-tested via max offset), and a bar paints; at 1440 the
+    /// row fits and nothing paints.
+    #[test]
+    fn v512_main_toolbar_scrolls_when_it_cannot_fit() {
+        fn run(app: &mut App, ctx: &egui::Context, size: egui::Vec2) -> ((egui::Vec2, egui::Vec2), Vec<egui::Rect>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let bars = out
+                .shapes
+                .iter()
+                .filter_map(|cs| match &cs.shape {
+                    egui::epaint::Shape::Rect(r) if r.rect.height() <= 14.0 && r.rect.width() > 200.0 && r.rect.min.y < 110.0 => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            let e = ctx.data(|d| d.get_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT))).expect("toolbar extent");
+            (e, bars)
+        }
+        for (label, sz, over) in [("default", egui::vec2(1440.0, 853.0), false), ("min", egui::vec2(780.0, 480.0), true)] {
+            let mut app = headless_app("v512tb");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            frame(&mut app, &ctx, vec![]);
+            for w in 0..win_count(&app) {
+                set_visible(&mut app, w, false);
+            }
+            let mut r = run(&mut app, &ctx, sz);
+            for _ in 0..4 {
+                r = run(&mut app, &ctx, sz);
+            }
+            let ((content, view), bars) = r;
+            if over {
+                assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow {view:?}");
+                assert!(content.x <= TOOLBAR_NATURAL_W && content.y <= TOOLBAR_ROW_H + 0.5, "{label}: natural-size consts cover the measured row {content:?}");
+                assert!(bars.iter().any(|b| b.width() >= view.x - 2.0), "{label}: a scrollbar paints: {bars:?}");
+            } else {
+                assert!(content.x <= view.x + 1.0, "{label}: fits ({content:?} vs {view:?})");
+                assert!(!bars.iter().any(|b| b.width() >= view.x - 2.0), "{label}: no bar when it fits: {bars:?}");
+            }
+        }
+        // Source polarity (split needles): the toolbar rides the shared helper.
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
+        let cp = &prod[prod.find(concat!("fn central_", "panels(")).unwrap()..];
+        assert!(cp.contains(concat!("kit::solid_", "scroll(")), "toolbar uses the shared helper");
+    }
+
 
     // ---- v580 PROBE (temporary) ----
     fn v580_frame(app: &mut App, ctx: &egui::Context, m: egui::Modifiers, events: Vec<egui::Event>) {
@@ -125106,6 +125819,153 @@ mod tests {
         );
     }
 
+    // v650: undo/redo keys vs a focused-but-unpainted piano roll.
+    include!("ui/v650_undo_focus_tests.rs");
+
+    // v600: Delete/Backspace on rack asset / sampler lane / FX chain row.
+    include!("ui/v600_delete_key_tests.rs");
+
+    // v670: Ctrl+A / Escape select matrix.
+    include!("ui/v670_select_keys_tests.rs");
+
+    /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
+    /// every text (string, size, colour) + the smallest filled rect under it.
+    #[allow(clippy::type_complexity)]
+    fn v555_paint(
+        app: &mut App,
+        ctx: &egui::Context,
+    ) -> Vec<(String, f32, egui::Color32, Option<egui::Rect>)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let rects: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) if r.fill != egui::Color32::TRANSPARENT => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let mut v = Vec::new();
+        for cs in out.shapes.iter() {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                let g = t.galley.rect;
+                let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                let f = &t.galley.job.sections[0].format;
+                let fr = rects
+                    .iter()
+                    .filter(|q| q.contains(r.center()) && q.width() < 120.0)
+                    .min_by(|x, y| x.area().total_cmp(&y.area()))
+                    .copied();
+                v.push((t.galley.text().trim().to_string(), f.font_id.size, f.color, fr));
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    /// v555 (laws 6/7): the mix COLUMN's FX / synth entry buttons are the
+    /// strip's 9 px chips (`kit::chip`), not 13 px `small_button`s - same
+    /// widget kind, same text step as the strip twins and the master FX chip,
+    /// in the strip's reserved cell widths. Negative control: the strip's own
+    /// chips read the same size.
+    #[test]
+    fn v555_mixer_entry_chips_share_one_text_step() {
+        let small = {
+            let ctx = egui::Context::default();
+            ctx.global_style().text_styles[&egui::TextStyle::Small].size
+        };
+        // strip view
+        let (mut strip, sctx) = v541_strip_rig("v555s", 373.0, 2);
+        for _ in 0..3 {
+            frame(&mut strip, &sctx, vec![]);
+        }
+        let st = v555_paint(&mut strip, &sctx);
+        let sfx = st.iter().find(|t| t.0 == "FX").expect("strip FX chip");
+        let sroute = st.iter().find(|t| t.0 == "Route").expect("strip Route chip");
+        assert_eq!(sfx.1, small, "strip FX chip = the Small text step");
+        assert_eq!(sroute.1, small, "strip Route chip = the Small text step");
+        let ssynth = st.iter().find(|t| t.0.starts_with('\u{266a}')).expect("strip synth chip");
+        assert_eq!(ssynth.1, small, "strip synth chip = the Small text step");
+        // columns view (+ master panel)
+        let mut app = headless_app("v555col");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = true;
+        app.n_tracks = 2;
+        v335_float_columns(&mut app, [300.0, 60.0, 700.0, 700.0]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let ct = v555_paint(&mut app, &ctx);
+        let fx: Vec<_> = ct.iter().filter(|t| t.0 == "FX").collect();
+        assert!(fx.len() >= 3, "master FX chip + one column FX per channel: {}", fx.len());
+        for t in &fx {
+            assert_eq!(t.1, small, "every FX chip (columns + master) is the Small step, got {}", t.1);
+        }
+        let synth = ct.iter().find(|t| t.0.starts_with('\u{266a}')).expect("column synth chip");
+        assert_eq!(synth.1, ssynth.1, "column synth chip text size = strip synth chip");
+        let col_fx = ct
+            .iter()
+            .find(|t| t.0 == "FX" && t.3.is_some_and(|r| (r.width() - MIX_STRIP_FX_W).abs() < 0.6))
+            .expect("column FX rides the strip's reserved FX cell width");
+        assert_eq!(col_fx.1, small);
+        assert!(
+            (synth.3.expect("synth frame").width() - MIX_STRIP_SYNTH_W).abs() < 0.6,
+            "column synth chip rides MIX_STRIP_SYNTH_W: {:?}",
+            synth.3
+        );
+        // Strip fader captions keep the theme's own caption tone (dark theme
+        // = egui's noninteractive gray, byte-identical to the old literal).
+        let want = sctx.global_style().visuals.noninteractive().text_color();
+        for cap in ["vol", "gain", "pan"] {
+            let c = st.iter().find(|t| t.0 == cap).unwrap_or_else(|| panic!("{cap} caption"));
+            assert_eq!(c.2, want, "{cap} caption tone = the theme caption tone");
+        }
+    }
+
+    /// v555 completeness audit (source scan, concat-split needles): no mixer
+    /// column control re-forks the chip as a `small_button`, and the strip
+    /// level row reads the LIVE theme visuals (it pinned `Visuals::dark()`,
+    /// so a light theme painted dark-gray captions).
+    #[test]
+    fn v555_mixer_style_completeness_audit() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let active = |r: &str| -> String {
+            r.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+        };
+        let level = active(v86_fn_region(prod, "fn level_row("));
+        assert!(
+            !level.contains(concat!("Visuals::", "dark()")),
+            "level_row caption tone must come from ui.visuals()"
+        );
+        let col = active(v86_fn_region(prod, "fn mix_column("));
+        for twin in [
+            concat!(".small_", "button(\"FX\")"),
+            concat!(".small_", "button(RichText::new(\"\\u{266a} synth\"))"),
+        ] {
+            assert!(!col.contains(twin), "mix_column FX/synth entry re-forked: {twin}");
+        }
+        assert_eq!(
+            col.matches(concat!("crate::kit::", "chip(")).count(),
+            2,
+            "column FX + synth entries ride kit::chip"
+        );
+        let strip = active(v86_fn_region(prod, "fn strip_fx_row("));
+        assert!(
+            strip.contains(concat!("crate::kit::", "chip(\"FX\")")),
+            "strip FX chip rides kit::chip"
+        );
+    }
+
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
@@ -125122,3 +125982,8 @@ mod v500_fx_native_range_pins;
 #[cfg(test)]
 #[path = "ui/v507_synth_native_range_tests.rs"]
 mod v507_synth_native_range_pins;
+
+// v513: main-GUI control-style token pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v513_main_style_tests.rs"]
+mod v513_main_style_pins;
