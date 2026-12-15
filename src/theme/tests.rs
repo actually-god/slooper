@@ -191,8 +191,12 @@ fn v331_overlay_backcompat_identical() {
         // v447 (card t_1b6068af) RE-CAPTURED again (law 10 retarget): the ONLY
         // delta is the retired `roll.zoom_buttons` surface row leaving the
         // bundled minimal theme's `surfaces` map (the roll's -/+ pair is gone).
-        ("minimal", "f38b8316e606d9c873010f3fcdc0528c6e70a28f322c7a296ac53939b8d81ce7"),
-        ("hello", "550b4747c1731021fdfd376c05ce18952c1bd8c4141320c32769bb86e2d7629d"),
+        // v801 (card t_0a9de6a7) RE-CAPTURED (law 10 retarget): the ONLY delta
+        // for BOTH themes is the dead `Resolved.pos` map leaving the Debug
+        // digest (never read after resolve; the floor diags use a
+        // resolver-local map). Token/chrome/surface content is unchanged.
+        ("minimal", "f0f491729ae2cbe7dfd074ee5613051c1c9e9c01cd7064e25e752aa4e3985fc2"),
+        ("hello", "b016fc196ae3536b684373fa8c2117d174615b7ae20dc5407ae2a94b7ee9d26e"),
     ];
     for (id, src) in [
         ("minimal", crate::theme::BUNDLED[0].1),
@@ -2850,5 +2854,6 @@ fn v801_theme_color_conversion_single_home() {
     assert_eq!(count(include_str!("overlay.rs")), 0, "overlay.rs converts through expr::to_color32");
     assert_eq!(count(include_str!("expr.rs")), 1, "expr::to_color32 is the one conversion body");
     // Behavior: the shared helper is unmultiplied-RGBA -> Color32.
-    assert_eq!(expr::to_color32([10, 20, 30, 255]), egui::Color32::from_rgb(10, 20, 30));
+    let (r, g, b) = (10u8, 20u8, 30u8);
+    assert_eq!(expr::to_color32([r, g, b, 255]), egui::Color32::from_rgb(r, g, b));
 }
