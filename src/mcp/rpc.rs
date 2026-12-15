@@ -138,6 +138,9 @@ fn tools_call(app: &mut App, id: &Value, params: &Value) -> Value {
         Some(_) => return err_resp(id, -32602, "tools/call params.arguments must be an object"),
     };
     // Panic firewall (v23 doctrine): an MCP bug must never take the DAW down.
+    // CAVEAT (card t_8e8e689e): main.rs's panic hook aborts at panic START
+    // unless a theme guard is active, so in the shipped binary a tool panic
+    // aborts before this catch can run; the catch is live under test harnesses.
     let r = catch_unwind(AssertUnwindSafe(|| execute(app, &args)));
     match r {
         Ok(Ok(structured)) => ok_resp(id, tool_ok(structured)),
@@ -146,7 +149,9 @@ fn tools_call(app: &mut App, id: &Value, params: &Value) -> Value {
     }
 }
 
-/// Kept so the taxonomy's error-kind set has one source of truth
-/// (pins + domain cards build ToolErrors through the constructors).
+/// The documented domain-error kinds (docs/MCP.md). Referenced only by pins:
+/// `v810_tool_error_constructors_match_error_kinds` keeps it equal to the
+/// `ToolError` constructors plus `read_only`, which the latch reports as
+/// JSON-RPC -32003 instead.
 pub const ERROR_KINDS: [&str; 6] =
     ["invalid_params", "not_found", "out_of_range", "wrong_kind", "read_only", "busy"];
