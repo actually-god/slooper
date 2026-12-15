@@ -183,6 +183,24 @@ struct Bridge<'a> {
     dbl_out: &'a mut Option<(usize, f32)>,
 }
 
+/// Label -> param index (see `Bridge::param_by_label`). v550: the decorated
+/// fallback tests `label` against each param with `strip_prefix` instead of
+/// `format!("{} ", p.label)`, which heap-allocated once per param per
+/// lookup (two lookups per painted knob per frame).
+fn label_param_index(params: &[ParamDesc], label: &str) -> Option<usize> {
+    if label.is_empty() {
+        return None;
+    }
+    params.iter().position(|p| p.label == label).or_else(|| {
+        params.iter().position(|p| {
+            !p.label.is_empty()
+                && label
+                    .strip_prefix(p.label.as_str())
+                    .is_some_and(|rest| rest.starts_with(' '))
+        })
+    })
+}
+
 impl Bridge<'_> {
     #[inline]
     fn pos(&self, x: f32, y: f32) -> Pos2 {
@@ -201,17 +219,7 @@ impl Bridge<'_> {
     /// which is how stock scripts render live values into knob captions.
     /// Unknown or abbreviated captions request nothing.
     fn param_by_label(&self, label: &str) -> Option<usize> {
-        if label.is_empty() {
-            return None;
-        }
-        self.params
-            .iter()
-            .position(|p| p.label == label)
-            .or_else(|| {
-                self.params.iter().position(|p| {
-                    !p.label.is_empty() && label.starts_with(&format!("{} ", p.label))
-                })
-            })
+        label_param_index(self.params, label)
     }
     fn note_ctx(&mut self, label: &str, v: f32, at: Pos2) {
         if let Some(k) = self.param_by_label(label) {
@@ -1625,5 +1633,60 @@ mod preset_name_tests {
         // Mapped libs outlive the process (never dlclosed); removal is
         // best-effort, same policy as the fx.rs compile tests.
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod v550_tests {
+    use super::*;
+
+    fn pd(label: &str) -> ParamDesc {
+        ParamDesc {
+            label: label.into(),
+            min: 0.0,
+            max: 1.0,
+            default: 0.0,
+            unit: 0,
+            step: 0.0,
+            labels: vec![],
+        }
+    }
+
+    /// The pre-v550 allocating form, kept here as the behavior oracle.
+    fn old_form(params: &[ParamDesc], label: &str) -> Option<usize> {
+        if label.is_empty() {
+            return None;
+        }
+        params
+            .iter()
+            .position(|p| p.label == label)
+            .or_else(|| {
+                params.iter().position(|p| {
+                    !p.label.is_empty() && label.starts_with(&format!("{} ", p.label))
+                })
+            })
+    }
+
+    /// v550: the alloc-free label router answers exactly like the
+    /// `format!`-per-param form for exact / decorated / near-miss labels.
+    #[test]
+    fn v550_label_param_index_matches_alloc_form() {
+        let params: Vec<ParamDesc> = ["time", "feedback", "", "tone", "time2", "B1 Q"]
+            .iter()
+            .map(|l| pd(l))
+            .collect();
+        for label in [
+            "time", "time 240ms", "time  x", "timex", "tim", "", " ", "feedback 0.5", "feedbac",
+            "tone ", "tone", "time2", "time2 9", "B1 Q 0.7", "B1", "B1 ", "zzz", "time\t1",
+        ] {
+            assert_eq!(
+                label_param_index(&params, label),
+                old_form(&params, label),
+                "label {label:?}"
+            );
+        }
+        assert_eq!(label_param_index(&params, "time 240ms"), Some(0));
+        assert_eq!(label_param_index(&params, "time2 9"), Some(4));
+        assert_eq!(label_param_index(&params, "timex"), None);
     }
 }
