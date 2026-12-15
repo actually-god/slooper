@@ -321,6 +321,13 @@ the main timeline (a floating window covering the pointer blocks its
 Ctrl/Shift+wheel gestures), and raising a window (clicking its title)
 hands the wheel over to it on the next frame.
 
+**Ctrl/Cmd + wheel zooms the surface under the pointer.** Over the arrangement
+grid or its ruler it zooms the timeline; over the piano roll canvas (floating
+or docked) it zooms the roll's time axis. Over any DOCKED window (rack,
+bindings, MIDI monitor, mixer, drums, master, automation, effect chain,
+synth picker) it does nothing to the timeline behind it. The gesture never
+changes the interface size (that is Ctrl/Cmd + plus/minus).
+
 **Shift+wheel pans sideways wherever the surface scrolls sideways.** Over
 the arrangement timeline it pans the timeline; over the piano roll canvas
 (floating or docked) it pans the roll's time axis; over the mixer it
@@ -1054,7 +1061,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `End` | playhead to the end of the selection (loop / project end when nothing is selected) |
 | `Ctrl+S` | save project (name prompt on first save) |
 | `Ctrl+Shift+S` | save under a new name |
-| `Delete` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. Asset rack rows are not Delete targets (use their menu) |
+| `Delete` | remove all selected clips. With no clip selection, it acts on what the pointer rests on: a bound-control row (unbinds it), an automation node (removes it; the last node stays), or a drum step (turns it off). In the piano roll with no notes selected, it removes the selected glide. With the pointer on the asset rack and an asset selected it removes that asset from the project (same confirmation as the rack's *Remove* button when clips use it; the file on disk is never touched); on a sampler-map window it drops the selected lane; on an FX-chain row it removes that row. Backspace does the same, and neither key acts while a text field has focus |
 | `Ctrl` + `Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl` + `Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips |
