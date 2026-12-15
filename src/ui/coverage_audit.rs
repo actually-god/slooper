@@ -19,9 +19,10 @@
 //! Accepted gaps live in EXEMPTIONS below; every row carries a reason.
 //! `skip:<class>` rows encode the v72–v86 skip doctrines (dialog/window
 //! opens, view-state toggles, drag same-view repaint, helper-owned hovers,
-//! self-explaining popup labels, plumbing fns). `gap:<card>` rows are OPEN
-//! work seeded to the ts-018 surface-pass cards — the owning lane fixes the
-//! surface AND deletes the row in the same PR. An exemption matching
+//! self-explaining popup labels, plumbing fns). Every row today is a
+//! `skip:<class>` row (verified 2026-12-14: zero `gap:` rows). A `gap:<card>`
+//! row would be OPEN work seeded to a surface-pass card — the owning lane
+//! fixes the surface AND deletes the row in the same PR. An exemption matching
 //! nothing is STALE and fails the pin: the roster stays honest as surfaces
 //! land, and a NEW un-exempted gap (or a grown count) fails the pin too.
 //!
@@ -45,8 +46,10 @@
 //!   * `menu_button(` argument-closure contents are exempt by the
 //!     v76/v80/v86 doctrine (submenu items are the explanation).
 //!
-//! Known scope limits (deliberate, recorded on ts-027): Sliders/DragValue
-//! are not hover-bearing affordances in the v54..v86 standard; RadioButton
+//! Known scope limits (recorded on ts-027): Sliders/DragValue
+//! are not hover-bearing affordances in the v54..v86 standard — a scope
+//! choice, not proof they are covered: measured 2026-12-14, 6 of the 37
+//! production Slider/DragValue sites carry no hover (card t_338cccb7); RadioButton
 //! is outside the v86 family; echo seams scope to ui.rs (kit/presetbar are
 //! render helpers — hover-scanned, not command seams); `raw string` content
 //! is not parsed by the comment stripper (none exists in scanned regions —
@@ -913,10 +916,11 @@ struct Ex {
 }
 
 const EXEMPTIONS: &[Ex] = &[
-    // Audited off main @ 0d71dd6 (ts-027 landing pass, 2026-11-26). Doctrine
-    // classes follow v72/v76/v80/v86 skip rules; `gap:` rows are OPEN work
-    // seeded to ts-018 surface cards — the owning lane fixes the surface AND
-    // deletes the row in the same PR (the pin goes RED on a stale row).
+    // First audited off main @ 0d71dd6 (ts-027, 2026-11-26); rows have been
+    // added/retargeted per card since (each `why` names its card). Doctrine
+    // classes follow v72/v76/v80/v86 skip rules. A `gap:` row (none today)
+    // is OPEN work: the owning lane fixes the surface AND deletes the row in
+    // the same PR (the pin goes RED on a stale row).
     Ex { kind: "fn", site: "ui.rs\ttoggle_palette\ttoggle_palette", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*; v210 palette seam extraction from the Ctrl+K branch)" },
     Ex { kind: "blk", site: "ui.rs\ttempo_markers\tapp.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());", n: 1, why: "skip:window-open — v424 (card t_8009db5f): seeds + opens the ruler marker's editor popover; the popover is the feedback (its edits echo through set_tempo_section)" },
     Ex { kind: "blk", site: "ui.rs\tauto_inner\tself.auto_pick_open = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -948,9 +952,6 @@ Ex { kind: "blk", site: "ui.rs\tmixer_body\tapp.mixer_scroll = target;", n: 1, w
     // feedback (v254 continuous-scroll class), the hover echo names the
     // affordance, and the release commit echoes the final number.
     Ex { kind: "fn", site: "ui.rs\tset_vel_lane_h\tset_vel_lane_h", n: 1, why: "skip:continuous-scroll — v271 (card t_e1e33b3c) seam-drag resize setter; the lane growing under the pointer IS the feedback (v254 class), hover echo names it, commit echoes the number" },
-    // v181 (TS-025 R2): the old track_body arm into the retired
-    // proj_confirm twin is GONE (gate migrated onto the standard seam);
-    // the new seam fn echoes every verdict itself (v181 pins).
     // v245: WaveCache accessor — cache invalidation plumbing, not a command.
     Ex { kind: "fn", site: "ui.rs\tremove_asset\tremove_asset", n: 1, why: "skip:internal-flag — waveform LRU cache invalidation (v245); the asset edit that calls it echoes in its own status line" },
     Ex { kind: "fn", site: "ui.rs\trequest_proj_load\trequest_proj_load", n: 1, why: "skip:dialog-prompt — opens the standard v170 seam whose verdicts all echo" },
