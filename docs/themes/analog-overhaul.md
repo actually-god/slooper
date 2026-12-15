@@ -297,7 +297,7 @@ contract). Every slice: `cargo test design_audit` before pixel changes, both-OS 
   overlays (`rect/circle/line/bezier/text/arc`; `image` allowed), evaluated against the seam vars +
   `$rect.*`, **cap 12 prims per skin kind** (`SKIN_PRIM_CAP`, a `GEOM_BASE` row), evaluated only for
   *painted* widgets. (b) `"replace": true` (supersedes the cover-up semantics of
-  `hide_base_indicator`, which stays accepted for back-compat): the seam wraps the widget in
+  `hide_base_indicator`, accepted-and-ignored since v392, deprecation diag added v900): the seam wraps the widget in
   **`skin_scope(ui, kind, |ui| …)`** which, when a skin with `replace` is active, runs the widget
   under a scoped `Visuals` override (inactive/hovered/active/open `bg_fill`, `weak_bg_fill`,
   `fg_stroke`, `bg_stroke` = transparent, `slider_trailing_fill = false`, handle expansion 0) —

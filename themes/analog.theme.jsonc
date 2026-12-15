@@ -425,7 +425,7 @@
           // T2 -> T4 / <effect> T3 -> T5), a plate on the curve MIDPOINT
           // (cubic t = 0.5 = (P0 + 3 C0 + 3 C1 + P1) / 8, written out
           // algebraically: same point, a third of the expression nodes — the
-          // 64-track frame budget prices every node), staggered 18 pt per
+          // frame budget at the track ceiling prices every node), staggered 18 pt per
           // kind (strips: route above / slot on / sc below the midpoint;
           // columns: the reverse — each away from the viewport edge its
           // cable loops toward) so the cables
@@ -483,7 +483,7 @@
           // T2 -> T4 / <effect> T3 -> T5), a plate on the curve MIDPOINT
           // (cubic t = 0.5 = (P0 + 3 C0 + 3 C1 + P1) / 8, written out
           // algebraically: same point, a third of the expression nodes — the
-          // 64-track frame budget prices every node), staggered 18 pt per
+          // frame budget at the track ceiling prices every node), staggered 18 pt per
           // kind (strips: route above / slot on / sc below the midpoint;
           // columns: the reverse — each away from the viewport edge its
           // cable loops toward) so the cables
