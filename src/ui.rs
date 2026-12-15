@@ -47501,17 +47501,16 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // switch means hunting every section. A query — typed or from a
             // chip — hides every section whose heading and keyword list both
             // miss it. Transient: never persisted, cleared on relaunch.
+            // v593 (card t_b4da1371, UI sweep settings-dead): the conditional
+            // "clear" button that rode this row is RETIRED - a duplicate of
+            // the always-visible "all" chip below, which clears the SAME
+            // `sett_filter` field (one verb, one home).
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut app.sett_filter)
                         .hint_text("search settings\u{2026}")
                         .desired_width(190.0),
                 );
-                if !app.sett_filter.is_empty()
-                    && ui.small_button("clear").on_hover_text("clear the filter").clicked()
-                {
-                    app.sett_filter.clear();
-                }
             });
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -48696,8 +48695,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!(
-                        "nothing matches \u{201c}{}\u{201d} \u{2014} clear the search or \
-                         pick \u{201c}all\u{201d} to see every setting",
+                        "nothing matches \u{201c}{}\u{201d} \u{2014} pick \u{201c}all\u{201d} \
+                         to clear the search and see every setting",
                         app.sett_filter
                     ))
                     .weak(),
@@ -71783,7 +71782,7 @@ mod tests {
     }
 
     /// R5: a settings search hides non-matching sections; the query that
-    /// hits nothing says so; "clear" restores everything.
+    /// hits nothing says so; the "all" chip restores everything (v593).
     #[test]
     fn v43_settings_search_filters_sections() {
         let mut app = headless_app("v43sfilter");
@@ -71829,12 +71828,15 @@ mod tests {
             1,
             "explicit dead end for a zero-hit query"
         );
-        let c = galley_at(&mut app, &ctx, "clear").expect("clear button");
-        click_pt(&mut app, &ctx, c.center());
+        // v593: the search-row "clear" button is retired - the "all" chip
+        // is the ONE clearing control (same field).
+        let all = galley_centers(&mut app, &ctx, "all", true);
+        assert!(!all.is_empty(), "the 'all' chip paints");
+        click_pt(&mut app, &ctx, all[0]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(app.sett_filter.is_empty(), "clear emptied the filter");
+        assert!(app.sett_filter.is_empty(), "'all' emptied the filter");
         assert!(
             !galley_centers(&mut app, &ctx, "MONITORING", false).is_empty(),
             "sections restored"
@@ -127113,6 +127115,9 @@ mod tests {
 
     // v670: Ctrl+A / Escape select matrix.
     include!("ui/v670_select_keys_tests.rs");
+
+    // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
+    include!("ui/v593_settings_dead_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
