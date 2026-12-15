@@ -99073,6 +99073,55 @@ mod tests {
         }
     }
 
+    /// v586 (card t_c635886e, UI sweep: dead/duplicate controls, sample
+    /// editor): COMPLETENESS AUDIT of the 'Edit sample' window. The sweep
+    /// found no control that is dead (every one writes a `SampleEdit`
+    /// field read by `render` / the sampler host publish) and none whose
+    /// only twin is another VISIBLE control: the canvas handles (fade
+    /// ends, pitch line, bend dots, strip marker) are the gesture twins
+    /// of the numeric boxes, but the boxes are the typed-precision path
+    /// (hidden-twin rule: a gesture never replaces its visible control),
+    /// and the fade-curve combo is the ONLY route to `log` (the grip's
+    /// midpoint-gain search ties sine/log at 0.7071 and keeps sine).
+    /// This roster pins the audited inventory — adding a control forces
+    /// the author to extend it (and re-answer the twin question).
+    #[test]
+    fn v586_sample_edit_control_roster_audited() {
+        let prod = v178_prod();
+        let e0 = prod.find("fn sample_edit_window").expect("sample editor");
+        let e1 = e0 + prod[e0..].find("fn rekey_path_state").expect("editor end");
+        let body = &prod[e0..e1];
+        // (control family, call-site needle, audited count)
+        for (what, needle, want) in [
+            ("checkboxes: reverse, ping-pong, keep pitch, loop", "ui.checkbox(", 4usize),
+            ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut", "egui::DragValue::new(", 6),
+            ("slider: stretch", "egui::Slider::new(", 1),
+            ("combos: fade-curve row, loop seam curve", "egui::ComboBox::from_id_salt(", 2),
+            ("text box: save-as name", "egui::TextEdit::singleline(", 1),
+            ("buttons: play/stop", concat!("egui::Bu", "tton::new("), 1),
+            ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
+            ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
+        ] {
+            assert_eq!(
+                body.matches(needle).count(),
+                want,
+                "sample-editor roster drift — {what}: `{needle}` count changed; \
+                 audit the new control for a visible twin / dead field, then update this roster"
+            );
+        }
+        // The one non-twin reason the curve combo survives: the shape grip
+        // cannot reach `log` (sine and log share midpoint gain sqrt(0.5)).
+        assert_eq!(
+            se_shape_at(SeCurve::Log.gain(0.5)),
+            SeCurve::Sin,
+            "grip tie-break: log is unreachable by the grip, so its combo is the only route"
+        );
+        // Survivors really commit (the twin that stays): the combo path
+        // writes the same field the grip does.
+        let ed = SampleEdit { fade_in: SeCurve::Log, ..SampleEdit::default() };
+        assert_ne!(ed, SampleEdit::default(), "a combo-picked curve is a real edit");
+    }
+
     /// v178 R2.3: every COMMITTED sample-editor edit echoes one line
     /// naming what moved; reset says so instead of stacking verbs.
     #[test]
