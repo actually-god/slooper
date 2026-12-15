@@ -28683,6 +28683,19 @@ impl App {
         // must not win either). Docked panel surfaces keep the wheel
         // (background layer = not covered).
         let covered = !wheel_uncovered(ui.ctx());
+        // v580 (card t_1ee8ce7d): Ctrl/Cmd+wheel zooms the surface UNDER the
+        // pointer. A DOCKED window (rack, bindings, MIDI monitor, mixer,
+        // drums, master, automation, chain, synths ...) paints on the
+        // background layer exactly like the grid, so `covered` is false
+        // over it and the timeline used to zoom through the panel the user
+        // was pointing at. Last frame's dock rects decide (this router runs
+        // before any panel paints — same read as `prev_mix_rect`). A
+        // ctrl-wheel the timeline REFUSES must never fall into the shift
+        // pan branch either (ctrl+shift over the roll / a docked panel).
+        let over_docked = ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| docked_panel_at(self, p));
         ui.ctx().input_mut(|i| {
             i.events.retain(|e| match e {
                 egui::Event::PointerButton {
@@ -28709,6 +28722,7 @@ impl App {
                 } => {
                     if (modifiers.command || modifiers.ctrl)
                         && !(over_roll && !modifiers.shift)
+                        && !over_docked
                         && !covered
                     {
                         let s = match unit {
@@ -28717,7 +28731,12 @@ impl App {
                         };
                         zoom_ln += (delta.y * s).clamp(-1.5, 1.5);
                         false
-                    } else if modifiers.shift && !over_mix && !over_docked_win && !covered {
+                    } else if modifiers.shift
+                        && !over_mix
+                        && !over_docked_win
+                        && !covered
+                        && !(modifiers.command || modifiers.ctrl)
+                    {
                         // Line-unit notches carry ~3 units per click; scale
                         // them so one notch pans a real chunk of the view
                         // (the old unscaled `delta * 2.0` moved ~6 px and
@@ -31950,6 +31969,23 @@ fn wheel_over(
     hover: Option<egui::Pos2>,
 ) -> bool {
     hover.is_some_and(|p| rect.contains(p)) && wheel_layer_owns(ctx, owner, hover)
+}
+
+/// v580 (card t_1ee8ce7d): is `p` inside a VISIBLE DOCKED window's panel
+/// (primary or dynamic)? Reads last frame's `dock_rects` (the paint
+/// record `docked_head` writes) — the same one-frame-old rect the mixer
+/// yield (`mix_panel_rect`) uses.
+fn docked_panel_at(app: &App, p: egui::Pos2) -> bool {
+    (0..win_count(app)).any(|i| {
+        win_visible(app, i)
+            && is_docked(app, i)
+            && app.dock_rects.get(i).is_some_and(|r| {
+                r[2] > 8.0
+                    && r[3] > 8.0
+                    && egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+                        .contains(p)
+            })
+    })
 }
 
 /// v385: no floating window is topmost at the pointer — the panel
@@ -111084,8 +111120,12 @@ mod tests {
             "the grid viewport really moved: lane0 {t0:?} vs anchor-vscroll {}",
             app.grid_anchor - off1
         );
-        // -- Negative control (AC2): Ctrl+wheel over the panel = the
-        // router's timeline zoom; the linked scroll stays put.
+        // -- Negative control (AC2): Ctrl+wheel over the panel is NOT a
+        // scroll gesture — the linked scroll stays put. v580 (card
+        // t_1ee8ce7d) RETARGET: it used to assert the router's timeline
+        // zoom here; Ctrl+wheel zooms the surface under the pointer, and
+        // the docked mixer is not a timeline surface, so the timeline must
+        // stay put too (the old contract was the leak).
         let mut app2 = headless_app("v279zoom");
         let ctx2 = egui::Context::default();
         v254_rig(&mut app2, &ctx2);
@@ -111109,8 +111149,8 @@ mod tests {
             frame(&mut app2, &ctx2, vec![]);
         }
         assert!(
-            (app2.px_per_sec - px0).abs() > 0.5,
-            "ctrl+wheel still zooms the timeline over the mixer: {px0} -> {}",
+            (app2.px_per_sec - px0).abs() < 1e-6,
+            "ctrl+wheel over the docked mixer must not zoom the timeline: {px0} -> {}",
             app2.px_per_sec
         );
         let st2 = ctx2
@@ -124882,6 +124922,120 @@ mod tests {
         assert!(lane_yield_y(tag, 3.0, 17.0, 2.0) > tag.max.y, "shares columns -> yields");
         assert_eq!(lane_yield_y(tag, 50.0, 17.0, 2.0), 2.0, "clear columns -> stays");
         assert_eq!(lane_yield_y(tag, 3.0, 17.0, 20.0), 20.0, "already below -> stays");
+    }
+
+
+    // ---- v580 PROBE (temporary) ----
+    fn v580_frame(app: &mut App, ctx: &egui::Context, m: egui::Modifiers, events: Vec<egui::Event>) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            events: std::iter::once(egui::Event::ModifiersChanged(m)).chain(events).collect(),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+    }
+    fn v580_ctrl() -> egui::Modifiers { egui::Modifiers { ctrl: true, command: true, ..Default::default() } }
+    fn v580_notch(app: &mut App, ctx: &egui::Context, m: egui::Modifiers, p: egui::Pos2, dy: f32) {
+        v580_frame(app, ctx, m, vec![moved(p)]);
+        v580_frame(app, ctx, m, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move, modifiers: m }]);
+        for _ in 0..3 { v580_frame(app, ctx, m, vec![moved(p)]); }
+    }
+    /// v580 (card t_1ee8ce7d) matrix pin: Ctrl/Cmd+wheel over ANY docked
+    /// window zooms nothing behind it — the arrangement timeline kept
+    /// zooming through every docked panel (rack, bindings, MIDI monitor,
+    /// mixer, drums, master, automation, chain, synths) because docked
+    /// bodies paint on the background layer like the grid. Positive
+    /// control: the SAME gesture over the bare grid still zooms.
+    #[test]
+    fn v580_ctrl_wheel_over_docked_panel_does_not_zoom_timeline() {
+        type Open = fn(&mut App);
+        let cases: Vec<(&str, usize, Option<DynKind>, Open)> = vec![
+            ("rack", 0, None, |a| a.show_rack = true),
+            ("bindings", 1, None, |a| a.show_binds = true),
+            ("midi monitor", 2, None, |a| a.show_midi = true),
+            ("mixer", 3, None, |a| a.show_mixer = true),
+            ("drums", 99, Some(DynKind::Drums), |a| a.show_drums = true),
+            ("master", 99, Some(DynKind::Master), |a| a.show_master = true),
+            ("automation", 99, Some(DynKind::Auto), |a| a.open_auto_editor(None)),
+            ("chain", 99, Some(DynKind::Chain(0)), |a| a.fx_window = Some(0)),
+            ("synths", 99, Some(DynKind::Synths(0)), |a| a.synth_pick = Some(0)),
+        ];
+        for (name, prim, kind, open) in cases {
+            let mut app = headless_app("v580docked");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            open(&mut app);
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let idx = match kind {
+                None => prim,
+                Some(k) => 4 + app
+                    .dyn_wins
+                    .iter()
+                    .position(|w| w.kind == k)
+                    .unwrap_or_else(|| panic!("{name}: window slot not registered")),
+            };
+            dock_at(&mut app, idx, 1, egui::pos2(1380.0, 300.0));
+            for _ in 0..8 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            assert!(is_docked(&app, idx), "{name}: docked");
+            let r = app.dock_rects[idx];
+            assert!(r[2] > 8.0, "{name}: docked panel painted ({r:?})");
+            let p = egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+            let (z0, h0) = (app.px_per_sec, app.hscroll);
+            // ONE notch only: zoom accumulates in log space, so an in-then-out
+            // pair returns exactly to the start and would pass vacuously.
+            v580_notch(&mut app, &ctx, v580_ctrl(), p, 1.0);
+            assert_eq!(app.px_per_sec, z0, "{name}: ctrl+wheel over the docked panel zoomed the timeline");
+            assert_eq!(app.hscroll, h0, "{name}: ctrl+wheel must not pan the timeline either");
+            assert_eq!(ctx.zoom_factor(), app.gui_scale, "{name}: ctrl+wheel must never touch egui's interface zoom");
+            // positive control: bare grid still zooms.
+            let gp = app.lane_rects.first().map(|(_, r)| r.center()).expect("a lane to stand on");
+            assert!(!docked_panel_at(&app, gp), "{name}: control point is clear of the docked panel");
+            v580_notch(&mut app, &ctx, v580_ctrl(), gp, 1.0);
+            assert!(app.px_per_sec > z0, "{name}: ctrl+wheel over the grid zooms (control)");
+        }
+    }
+
+    /// v580 matrix pin: over the piano roll canvas Ctrl+wheel (and
+    /// Ctrl+Shift+wheel) is the ROLL's time zoom in both layouts — never the
+    /// timeline's zoom or pan (the old `!(over_roll && !shift)` carve-out let
+    /// the timeline claim the ctrl+shift notch).
+    #[test]
+    fn v580_ctrl_wheel_over_roll_zooms_roll_only_floating_and_docked() {
+        let ctrl_shift = egui::Modifiers { ctrl: true, command: true, shift: true, ..Default::default() };
+        for docked in [false, true] {
+            for (label, m) in [("ctrl", v580_ctrl()), ("ctrl+shift", ctrl_shift)] {
+                let mut app = headless_app("v580roll");
+                let ctx = egui::Context::default();
+                clear_canvas(&mut app);
+                app.show_master = false;
+                let mut canvas = open_roll_headless(&mut app, &ctx);
+                if docked {
+                    let ridx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Roll).expect("roll slot");
+                    dock_at(&mut app, ridx, 0, egui::pos2(60.0, 200.0));
+                    for _ in 0..6 {
+                        frame(&mut app, &ctx, vec![]);
+                    }
+                    assert!(is_docked(&app, ridx), "roll docked");
+                    canvas = app.piano_roll.as_ref().unwrap().canvas_rect.expect("docked canvas");
+                }
+                app.hscroll = 300.0;
+                let (z0, h0, ppb0) = (app.px_per_sec, app.hscroll, app.piano_roll.as_ref().unwrap().px_per_beat);
+                v580_notch(&mut app, &ctx, m, canvas.center(), 1.0);
+                let ppb1 = app.piano_roll.as_ref().unwrap().px_per_beat;
+                assert!(ppb1 > ppb0, "{label} docked={docked}: roll time zoom ({ppb0} -> {ppb1})");
+                assert_eq!(app.px_per_sec, z0, "{label} docked={docked}: timeline zoom untouched");
+                assert_eq!(app.hscroll, h0, "{label} docked={docked}: timeline pan untouched");
+            }
+        }
     }
 
     /// v541 helper: press-drag the published bar `rect` to its far end
