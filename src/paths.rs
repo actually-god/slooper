@@ -168,8 +168,10 @@ pub fn dylib_ext() -> &'static str {
 ///   followed by `/` or `\` — or the UNC prefix `\\`. Backslashes inside
 ///   an otherwise relative name are legal POSIX filename characters and
 ///   stay untouched; drive-relative `C:foo` is deliberately NOT matched
-///   (no picker ever writes it, and on Linux it is only a weird relative
-///   name — harmless if it survives).
+///   (no picker ever writes it, and on Linux it is a legal relative file
+///   name — `mkdir 'C:foo'` succeeds, measured 2026-12-15 — so a consumer
+///   that keeps it just treats it as relative to the cwd; pinned by
+///   `config::tests::w12d_path_shape_foreign_rules`).
 pub fn path_is_foreign(s: &str) -> bool {
     let s = s.trim();
     if cfg!(windows) {

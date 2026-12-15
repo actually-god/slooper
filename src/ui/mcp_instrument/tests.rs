@@ -211,6 +211,13 @@ fn v315_refusals_typed() {
     let e = is_error(&mut app, "instrument.bind", json!({"track": 0, "instrument": "chorus"}));
     assert_eq!(e["error"], "wrong_kind");
     assert!(e["message"].as_str().unwrap().contains("chain.pick"), "names the route: {e}");
+    // Hermetic scan state: an unknown name is `busy` while a plugin scan is
+    // in flight and `not_found` only once one has landed. headless_app
+    // sandboxes HOME but the scan still walks /usr/lib/{vst3,clap}, so on a
+    // loaded host the self-started scan outlasted resolve's 2 s wait and this
+    // answered `busy` (flaked 1/8 solo). Settle the scan to "landed, nothing
+    // installed" first; the busy side has its own pin below.
+    mark_scanned(&mut app, Vec::new());
     let e = is_error(&mut app, "instrument.bind", json!({"track": 0, "instrument": "nope-synth"}));
     assert_eq!(e["error"], "not_found");
     let e = is_error(&mut app, "instrument.bind", json!({"track": 99, "instrument": "piano"}));
@@ -235,6 +242,20 @@ fn v315_refusals_typed() {
     assert!(app.vst_synth_open.iter().all(|s| s.is_none()));
     let cfg: Config = serde_json::from_str(&cfg_text()).unwrap();
     assert!(cfg.track_synth.iter().all(|s| s.is_none()));
+}
+
+/// v660: the two sides of the unknown-name contract, deterministically —
+/// scan in flight => retryable `busy`; scan landed => `not_found`.
+#[test]
+fn v660_unknown_instrument_busy_while_scan_in_flight_then_not_found() {
+    let mut app = headless_app("v660scan");
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.vst_scan_rx = Some(rx);
+    let e = is_error(&mut app, "instrument.bind", json!({"track": 0, "instrument": "nope-synth"}));
+    assert_eq!(e["error"], "busy", "in-flight scan is retryable, never not_found: {e}");
+    tx.send(Vec::new()).unwrap();
+    let e = is_error(&mut app, "instrument.bind", json!({"track": 0, "instrument": "nope-synth"}));
+    assert_eq!(e["error"], "not_found", "landed scan, unknown name: {e}");
 }
 
 // ── R7: the read-only latch ───────────────────────────────────────────────

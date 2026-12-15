@@ -12,7 +12,9 @@
 //! * `mcp::http` keeps its own cloned-context ping (v107); the heartbeat
 //!   comment there now points here.
 //!
-//! A source that forgets to ping still converges — at worst one second late.
+//! A source that forgets to ping still converges — at worst one second late
+//! (pins `ui::tests::v251_idle_backstop_one_second`; a FOCUSED window never
+//! idles at all, v269).
 //! That is the contract the backstop exists for; ping anyway, promptly.
 //!
 //! Registry shape: the live `egui::Context` (an Arc; clone is cheap) stored
