@@ -21,6 +21,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Alternative-tuning note names no longer flip at exact half-steps in 88-note-per-octave tuning.** With the root between A4 and C6 (MIDI 69-84), 16 keys were labelled as the upper note minus 50 cents instead of the lower note plus 50 cents. Every tuning, root and key now follows the same lower-note rule, checked against exact arithmetic.
 - **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you
