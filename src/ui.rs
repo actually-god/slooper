@@ -21029,6 +21029,15 @@ impl App {
                                 note_name(row),
                                 n + laid
                             );
+                        } else {
+                            // v860 (t_1e0486ad): Shift UP = the tool is PAUSED.
+                            // Re-seed the visited span at the pointer's step
+                            // WITHOUT laying anything, so the next Shift-down
+                            // frame resumes from here instead of back-filling
+                            // every step the pointer crossed while paused.
+                            let x = pt.x.clamp(grid_x0, rect.max.x - SB);
+                            let k = ((sec_at(x) / paint_step_sec).floor() as i64).max(0);
+                            roll.gesture = RollGesture::Paint { row, vlo: k, vhi: k, n };
                         }
                     }
                     RollGesture::Sweep { from, prev, live, n, g } => {
@@ -21055,6 +21064,18 @@ impl App {
                                 "sweep delete \u{b7} {} deleted \u{b7} release to finish",
                                 n + dn + g + dg
                             );
+                        } else {
+                            // v860 (t_1e0486ad): Shift UP = the tool is PAUSED —
+                            // follow the pointer without deleting, so the next
+                            // Shift-down segment starts HERE, not at the last
+                            // Shift-down point (retroactive mass-delete).
+                            roll.gesture = RollGesture::Sweep {
+                                from,
+                                prev: pt,
+                                live: true,
+                                n,
+                                g,
+                            };
                         }
                     }
                     RollGesture::Move {
@@ -76814,6 +76835,65 @@ mod tests {
             galley_at(&mut app, &ctx, "Delete note").is_none(),
             "no context menu opens at the end of a sweep"
         );
+    }
+
+    #[test]
+    fn v860_shift_up_mid_sweep_pauses_the_tool_no_retroactive_delete() {
+        let mut app = headless_app("v860sweep");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y60 = v386_row_y(c, 60);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            for k in [3u32, 5, 7] {
+                r.pat.notes.push(v386_note(60, k * 120, 120));
+            }
+        }
+        frame(&mut app, &ctx, vec![]);
+        let at = |k: f32| egui::pos2(gx0 + k * 40.0 + 10.0, y60);
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(at(0.0))]);
+        frame(&mut app, &ctx, vec![moved(at(0.0)), btn(at(0.0), egui::PointerButton::Secondary, true)]);
+        frame(&mut app, &ctx, vec![moved(at(1.0))]); // live, Shift down
+        // Shift UP: steer across the notes at steps 3 and 5 without deleting.
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![moved(at(4.0))]);
+        frame(&mut app, &ctx, vec![moved(at(6.0))]);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 3, "paused: nothing deleted");
+        // Shift DOWN again at step 6 (empty) and drag on to step 6.5: the
+        // paused span (steps 1..6) must NOT be deleted retroactively.
+        frame(&mut app, &ctx, vec![v386_shift(true)]);
+        frame(&mut app, &ctx, vec![moved(at(6.0))]);
+        frame(&mut app, &ctx, vec![moved(at(6.4))]);
+        frame(&mut app, &ctx, vec![moved(at(6.4)), btn(at(6.4), egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.len(), 3, "notes crossed while Shift was UP survive the re-press");
+    }
+
+    #[test]
+    fn v860_shift_up_mid_paint_pauses_the_tool_no_backfill() {
+        let mut app = headless_app("v860paint");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y = v386_row_y(c, 60);
+        let at = |k: f32| egui::pos2(gx0 + k * 40.0 + 10.0, y);
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(at(2.0))]);
+        frame(&mut app, &ctx, vec![moved(at(2.0)), btn(at(2.0), egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(at(3.0))]); // steps 2,3 painted
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![moved(at(6.0))]);
+        frame(&mut app, &ctx, vec![moved(at(8.0))]);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 2, "paused: nothing laid");
+        frame(&mut app, &ctx, vec![v386_shift(true)]);
+        frame(&mut app, &ctx, vec![moved(at(9.0))]); // resume: step 9 only
+        frame(&mut app, &ctx, vec![moved(at(9.0)), btn(at(9.0), egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let mut starts: Vec<u32> = r.pat.notes.iter().map(|n| n.start / 120).collect();
+        starts.sort_unstable();
+        assert_eq!(starts, vec![2, 3, 9], "unpainted span stays empty; resume lays only the new step");
     }
 
     #[test]
