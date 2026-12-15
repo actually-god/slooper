@@ -12,9 +12,11 @@
 //! surface it and stop using that entry (the plugin entry itself is HELD,
 //! never dropped on the spot — a throw may have left its internals dead).
 //!
-//! Windows builds compile the fallback [`guarded`] (direct call, no shim):
-//! the guard exists for the wine-bridge/`libstdc++` plugin world, and the
-//! gnullvm cross-check gate must not require a target C++ toolchain.
+//! Windows builds compile the fallback [`guarded`] (direct call, NO firewall):
+//! the guard targets the wine-bridge/`libstdc++` plugin world, and the
+//! gnullvm cross-check gate must not require a target C++ toolchain. What a
+//! native Windows plugin's escaping C++/SEH exception does through that
+//! fallback is UNMEASURED (card t_a1ecf124); every throw pin is unix-only.
 
 /// True when a real catch shim is linked in (unix).
 pub const GUARD: bool = cfg!(not(windows));
@@ -84,7 +86,8 @@ pub fn guarded<R, F: FnOnce() -> R>(f: F) -> Result<R, String> {
 
 #[cfg(windows)]
 pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, String> {
-    // Native Windows plugin hosting: no shim, no bridge EH — direct call.
+    // Native Windows plugin hosting: no shim — direct call, a plugin exception
+    // is NOT caught here (unmeasured, card t_a1ecf124).
     Ok(f())
 }
 
