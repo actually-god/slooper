@@ -338,8 +338,10 @@ fn sinks() -> Sinks {
             .map(|f| Box::new(f) as Box<dyn Write>)
     };
     if out_dead || err_dead {
-        // Failure (no parent console: service, detached) is fine — the
-        // sinks fall back to the std streams, which then swallow output.
+        // Failure (no parent console: service, detached) leaves the std
+        // streams: with an invalid handle std treats the write as a success
+        // (io::stdio `handle_ebadf`, ERROR_INVALID_HANDLE) and drops the
+        // bytes — the `--out` file + `.exit` sidecar is the reliable channel.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
     Sinks {

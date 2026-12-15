@@ -33,7 +33,7 @@ pub fn hidden_clients() -> Option<HashSet<String>> {
 
 /// Pure decision core (unit-testable without shelling out): which client
 /// descriptions to hide given the enabled cards, device table and node list.
-pub fn compute_hidden(
+fn compute_hidden(
     enabled: &HashSet<String>,
     devices: &HashMap<u32, String>,
     nodes: &[(String, Option<u32>, String)],
@@ -56,7 +56,7 @@ pub fn compute_hidden(
 }
 
 /// Card names (`alsa_card.xxx`) whose active profile is not `off`.
-pub fn enabled_cards() -> Option<HashSet<String>> {
+fn enabled_cards() -> Option<HashSet<String>> {
     let text = run("pactl", &["list", "cards"])?;
     let mut out = HashSet::new();
     for (name, on) in parse_pactl_cards(&text) {
@@ -68,7 +68,7 @@ pub fn enabled_cards() -> Option<HashSet<String>> {
 }
 
 /// Parse `pactl list cards` text into (card name -> enabled).
-pub fn parse_pactl_cards(text: &str) -> Vec<(String, bool)> {
+fn parse_pactl_cards(text: &str) -> Vec<(String, bool)> {
     let mut current = None;
     let mut out = Vec::new();
     for line in text.lines() {
@@ -85,12 +85,12 @@ pub fn parse_pactl_cards(text: &str) -> Vec<(String, bool)> {
 }
 
 /// Parse `pw-cli list-objects Device` text into (device id -> card name).
-pub fn pw_devices() -> Option<HashMap<u32, String>> {
+fn pw_devices() -> Option<HashMap<u32, String>> {
     let text = run("pw-cli", &["list-objects", "Device"])?;
     Some(parse_pw_devices(&text))
 }
 
-pub fn parse_pw_devices(text: &str) -> HashMap<u32, String> {
+fn parse_pw_devices(text: &str) -> HashMap<u32, String> {
     let mut out = HashMap::new();
     for block in split_blocks(text) {
         let id = match find_key(&block, "object.serial").and_then(|v| v.parse().ok()) {
@@ -106,12 +106,12 @@ pub fn parse_pw_devices(text: &str) -> HashMap<u32, String> {
 
 /// Parse `pw-cli list-objects Node` text into (node.description ->
 /// (device id, node.name)) for audio nodes.
-pub fn pw_nodes() -> Option<Vec<(String, Option<u32>, String)>> {
+fn pw_nodes() -> Option<Vec<(String, Option<u32>, String)>> {
     let text = run("pw-cli", &["list-objects", "Node"])?;
     Some(parse_pw_nodes(&text))
 }
 
-pub fn parse_pw_nodes(text: &str) -> Vec<(String, Option<u32>, String)> {
+fn parse_pw_nodes(text: &str) -> Vec<(String, Option<u32>, String)> {
     let mut out = Vec::new();
     for block in split_blocks(text) {
         let name = match find_key(&block, "node.name") {
@@ -131,7 +131,7 @@ pub fn parse_pw_nodes(text: &str) -> Vec<(String, Option<u32>, String)> {
 
 /// The card key embedded in a PipeWire-ALSA node name, if any:
 /// `alsa_output.usb-MOTU_M2_...-00.HiFi__Line__sink` -> `usb-MOTU_M2_...-00`.
-pub fn card_key_from_node(node_name: &str) -> Option<String> {
+fn card_key_from_node(node_name: &str) -> Option<String> {
     let rest = node_name.strip_prefix("alsa_")?;
     let key = rest.split('.').nth(1)?;
     // `hw_*` names are raw hardware-profile nodes, not card keys — their card
@@ -203,7 +203,7 @@ pub struct DisabledCard {
 /// Cards whose `Active Profile` is `off` but that offer at least one usable
 /// profile, each paired with the best one (see [`best_profile`]). Pure: the
 /// captured `pactl list cards` text is the only input.
-pub fn disabled_cards(text: &str) -> Vec<DisabledCard> {
+fn disabled_cards(text: &str) -> Vec<DisabledCard> {
     let mut out = Vec::new();
     let mut block = String::new();
     let mut blocks = Vec::new();
@@ -300,7 +300,7 @@ fn rank(profile: &str) -> u8 {
 
 /// The exact argv the Enable action runs (one testable home — the UI pins
 /// it through [`enable_card`]'s injected runner).
-pub fn enable_argv(card: &str, profile: &str) -> Vec<String> {
+fn enable_argv(card: &str, profile: &str) -> Vec<String> {
     vec![
         "set-card-profile".to_string(),
         card.to_string(),

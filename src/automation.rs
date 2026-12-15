@@ -447,13 +447,13 @@ pub fn target_range(t: &str) -> (f32, f32) {
 // of the target's min..max range — so one preset fits every target and
 // length it is applied to.
 
-pub const PRESET_DIR: &str = "automation presets";
+const PRESET_DIR: &str = "automation presets";
 
 pub fn presets_dir() -> std::path::PathBuf {
     crate::samples808::data_dir().join(PRESET_DIR)
 }
 
-pub fn preset_path(name: &str) -> std::path::PathBuf {
+fn preset_path(name: &str) -> std::path::PathBuf {
     presets_dir().join(format!("{}.json", crate::fx::sanitize_preset_name(name)))
 }
 

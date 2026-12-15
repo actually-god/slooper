@@ -203,7 +203,7 @@ const MAX_DEPTH: usize = 4;
 /// silently disappearing — the folder may simply not exist right now.
 /// Unreadable SUB-folders are skipped quietly (one broken branch must not
 /// blank the whole folder's list).
-pub fn scan_folder(dir: &Path) -> Result<Vec<RackFile>, String> {
+pub(crate) fn scan_folder(dir: &Path) -> Result<Vec<RackFile>, String> {
     let mut files: Vec<RackFile> = Vec::new();
     let mut batch: Vec<RackFile> = Vec::new();
     scan_into(dir, "", 0, &mut files, &mut batch, None)?;
