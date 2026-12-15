@@ -1084,6 +1084,14 @@ Track templates, Export, Rename, New folder and Set value boxes and the drum "co
 notice: Space, Home and End don't reach the transport until you close them. A button
 you reached with Tab uses `Space` / `Enter` for itself and does not also start playback.
 
+**Escape closes the topmost menu or dialog.** One press closes one thing: a
+right-click value menu or the window menu first, then whichever of the Save,
+Load, Load-options, Export, Track-templates or drum-commit dialogs (or the
+automation target picker) is open. The command palette and the rename,
+new-folder and set-value boxes close on their own Escape; key-learn uses
+Escape to cancel itself. `F9` flips the mixer layout from every window,
+including while the piano roll has focus.
+
 ## MIDI control
 
 slooper exposes a JACK MIDI input port, **`slooper:midi_in`**. Every
