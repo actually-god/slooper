@@ -5125,7 +5125,14 @@ impl App {
 
         let call = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A));
         if call {
-            self.select_all_clips();
+            // v670 (card t_f1f702e9): over the MIXER the selection that
+            // Ctrl+A widens is the TRACK set (the Ctrl/Shift-click set of
+            // `select_track_click`), not the clips parked behind it.
+            if self.pointer_over_mixer(ctx) {
+                self.select_all_tracks();
+            } else {
+                self.select_all_clips();
+            }
             return;
         }
 
@@ -5389,6 +5396,19 @@ impl App {
         // handler returns first.
         if pressed_keys.contains(&egui::Key::F9) {
             self.toggle_mixer_view();
+            return; // swallow the key
+        }
+
+        // v670 (card t_f1f702e9): a bare Escape CLEARS the selection under
+        // the pointer's surface (the rest of the keyboard vocabulary — Ctrl+A
+        // selects, Delete removes, Escape lets go). Popups / dialogs / the
+        // palette / learn modes / text fields all own Escape FIRST (they
+        // returned above or are still open and dismiss themselves later this
+        // frame), a held button means a gesture is mid-flight, and the roll's
+        // own block clears ITS notes while it owns the keyboard.
+        if pressed_keys.contains(&egui::Key::Escape)
+            && self.escape_clear_selection(ctx)
+        {
             return; // swallow the key
         }
 
@@ -8976,6 +8996,72 @@ impl App {
         self.status = format!("selected {} clip(s)", ids.len());
         self.sel_anchor = ids.first().copied();
         self.sel_clips = ids;
+    }
+
+    /// v670: is the pointer resting on the mixer panel (either layout)?
+    fn pointer_over_mixer(&self, ctx: &egui::Context) -> bool {
+        ctx.pointer_hover_pos()
+            .is_some_and(|p| self.mix_panel_rect.contains(p))
+    }
+
+    /// v670: Ctrl+A over the mixer — every configured track joins the
+    /// track selection. The active track and the Shift anchor stay put (the
+    /// `select_track_click` invariant: `selected` is always a member).
+    fn select_all_tracks(&mut self) {
+        let n = self.n_tracks;
+        if n == 0 {
+            return;
+        }
+        self.track_sel = (0..n).collect();
+        self.selected = self.selected.min(n - 1);
+        self.status = format!("selected all {n} track(s)");
+    }
+
+    /// v670: the Escape verb of the selection vocabulary. Returns true when
+    /// it consumed the key (it had something to let go of). Resolution
+    /// order mirrors Delete's: the surface the pointer rests on first (rack
+    /// asset / sampler lane / mixer tracks), then the grid's clip selection.
+    fn escape_clear_selection(&mut self, ctx: &egui::Context) -> bool {
+        // Something else owns this Escape: an open popup/menu/dialog
+        // dismisses itself later in the frame; a held button = a gesture.
+        if ctx.any_popup_open()
+            || self.value_menu.is_some()
+            || self.win_menu.is_some()
+            || self.palette.is_some()
+            || self.rack_rename.is_some()
+            || self.rack_newsub.is_some()
+            || self.value_dialog.is_some()
+            || ctx.input(|i| i.pointer.any_down())
+        {
+            return false;
+        }
+        match self.del_hover {
+            Some(DelHover::RackAsset(_)) if self.sel_asset.is_some() => {
+                self.sel_asset = None;
+                self.status = "asset selection cleared".into();
+                return true;
+            }
+            Some(DelHover::SmapLane(_)) if self.smap_sel.is_some() => {
+                self.smap_sel = None;
+                self.status = "sampler lane selection cleared".into();
+                return true;
+            }
+            _ => {}
+        }
+        if self.pointer_over_mixer(ctx) && self.track_sel.len() > 1 {
+            let keep = self.selected;
+            self.select_track_plain(keep);
+            self.status = format!("track selection cleared \u{b7} track {} stays active", keep + 1);
+            return true;
+        }
+        if !self.sel_clips.is_empty() {
+            let n = self.sel_clips.len();
+            self.sel_clips.clear();
+            self.sel_anchor = None;
+            self.status = format!("deselected {n} clip(s)");
+            return true;
+        }
+        false
     }
 
     /// True when the `(track, lane, clip)` id is in the selection.
@@ -17725,6 +17811,25 @@ impl App {
                 roll.sel_notes = (0..roll.pat.notes.len()).collect();
                 // v38 R6: select-all confirms (was silent).
                 self.status = format!("selected all {} note(s)", roll.sel_notes.len());
+            }
+            // v670 (card t_f1f702e9): Escape lets go of the roll's selection
+            // (notes + glide + bend point) — the mirror of Ctrl+A above. A
+            // popup / menu / text field / mid-flight gesture owns the key.
+            let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
+                && !ui.ctx().any_popup_open()
+                && !ui.ctx().input(|i| i.pointer.any_down())
+                && self.palette.is_none()
+                && self.value_menu.is_none();
+            if esc
+                && matches!(roll.gesture, RollGesture::None)
+                && (!roll.sel_notes.is_empty() || roll.sel_bend.is_some() || roll.sel_nb_pt.is_some())
+            {
+                let n = roll.sel_notes.len();
+                roll.sel_notes.clear();
+                roll.sel_anchor = None;
+                roll.sel_bend = None;
+                roll.sel_nb_pt = None;
+                self.status = format!("deselected {n} note(s)");
             }
             if d && !roll.sel_notes.is_empty() {
                 let k = Self::roll_delete_selected(&mut roll);
@@ -125030,6 +125135,9 @@ mod tests {
 
     // v600: Delete/Backspace on rack asset / sampler lane / FX chain row.
     include!("ui/v600_delete_key_tests.rs");
+
+    // v670: Ctrl+A / Escape select matrix.
+    include!("ui/v670_select_keys_tests.rs");
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
