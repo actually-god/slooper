@@ -8,6 +8,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Playback through a look-ahead plugin now stays on the beat.** A track whose plugin chain reports latency reads its clips that many samples early, so it lines up with plain tracks while you listen, not just in exports. The live monitor input can't be read ahead and is unchanged; tracks that feed another track or a sidechain keep their old timing.
+
 - **The mixer chain window shows the chain's total plugin latency.** A small "lat 100 smp (2.1 ms)" readout sits on the "Chain (top = first)" header row (hidden when no plugin reports latency, and it drops a bypassed slot's share as soon as you mute it), and the strip's FX chip hover carries the same line.
 - **Exports and bounces through a look-ahead plugin now line up with the dry track.** slooper reads each hosted plugin's reported latency (VST2, VST3 and CLAP) and the offline renders (export, stems, selection, clip and preview bounces, instrument bounces) shift the plugin's output back by that amount, so a limiter or linear-phase EQ no longer lands late. The MCP `chain.list` now shows each slot's `latency_samples`. Live monitoring and playback are not compensated yet.
 
@@ -25,6 +27,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Fixed
 
 - **The Analog theme's jack plates no longer show through windows dragged over the mixer.** With the Analog theme, a window floated over the mixer (or the master section or a parameters window) used to have the mixer's jack-plate sockets, meters and fader dressing painted on top of it. That dressing now sits in its own window's layer, so windows above it cover it and windows below it do not hide it.
+- **Space, Home and End no longer act behind an open dialog, and Home / End work while the piano roll has focus.** The Save, Load, Load-options, Track templates, Export, Rename, New folder and Set value boxes and the drum "commit" notice now hold the keyboard like the confirm dialogs do, so a stray Space can't start playback behind them. Home and End used to do nothing while the piano roll was focused; they now move the playhead (Space stays the roll's preview key). A button reached with Tab no longer also starts playback when you press Space on it.
 - **On Windows, a stalled MIDI callback can no longer overwrite a live MIDI event.** If a MIDI device's callback thread froze mid-event, was skipped, and woke up after the input queue had wrapped around, its stale message could replace a note you had just played, and the live note was never heard. The queue now lets only one side own each slot, so the late message is simply discarded.
 - **Ctrl+Z / Ctrl+Y no longer die after a piano roll is collapsed or tabbed away.** A roll you had clicked in kept the keyboard even when it stopped being drawn, so undo, redo, Delete and Space did nothing until you clicked back into it. The roll now holds the keyboard only while it is on screen.
 - **Delete and Backspace now work on three more selections.** With the
