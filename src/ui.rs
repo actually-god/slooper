@@ -41075,17 +41075,26 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         let start = ui.cursor().min;
         let rect = egui::Rect::from_min_max(start, fence.max);
         // v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar
-        // row is wider than the 780 px window floor ("loop" / "current
-        // longest" sat off-screen). It rides the shared
+        // row is wider than the docked canvas / the 780 px window floor
+        // ("loop" / "current longest" sat off-screen). It rides the shared
         // `kit::solid_scroll` horizontally: the bar paints ONLY while the
-        // row overflows; the scroll viewport also fences the unbounded row.
+        // row overflows. `TOOLBAR_SCROLL_EXTENT` = (content, viewport).
         let tb_out = ui
             .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                crate::kit::solid_scroll(
+                // The bar's reserved height must not ANIMATE in (a layout
+                // that creeps for ~80 ms shifts every row under the toolbar).
+                // egui animates the bar's reserved height off the CONTEXT
+                // style: zero it for this call only (restored below) so the
+                // rows under the toolbar land at their final y on frame 1.
+                let prev_anim = ui.ctx().global_style().animation_time;
+                ui.ctx().global_style_mut(|s| s.animation_time = 0.0);
+                let r = crate::kit::solid_scroll(
                     ui,
                     |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, true]),
                     |ui| grid_toolbar(ui, app),
-                )
+                );
+                ui.ctx().global_style_mut(|s| s.animation_time = prev_anim);
+                r
             })
             .inner;
         ui.ctx().data_mut(|d| {
@@ -124049,7 +124058,7 @@ mod tests {
                 r = run(&mut app, &ctx, sz);
             }
             let ((content, view), bars) = r;
-            eprintln!("V512DIAG {label}: content {content:?} view {view:?} bars {bars:?}");
+            eprintln!("V512DIAG {label} ruler {:?}", app.ruler_rect);
             if over {
                 assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow {view:?}");
                 assert!(bars.iter().any(|b| b.width() >= view.x - 2.0), "{label}: a scrollbar paints: {bars:?}");
