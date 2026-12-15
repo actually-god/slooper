@@ -53,6 +53,9 @@ pub const MAX_BIND_NODES: usize = 256;
 pub const MAX_PRIMS_TOTAL: usize = 1024;
 /// View-model edge cap — truncation is a warning, never silent (§ 11.3).
 pub const MAX_EDGES: usize = 512;
+/// v711: [`VmParam::kind`] codes — the two row shapes `fxgui::param_row` paints.
+pub const PARAM_KIND_SLIDER: u8 = 0;
+pub const PARAM_KIND_PICKER: u8 = 1;
 /// v358 (ANALOG-2): cables drawn at full density. Above it `$dense` is
 /// true and the bundled analog theme falls back to hot-only cables. 32 =
 /// the legibility limit (a 64-track rack with every track keyed from two
@@ -99,7 +102,7 @@ pub const EDGE_MASTER: u16 = u16::MAX;
 // ---------------------------------------------------------------------------
 
 /// The v1 anchor surfaces. `param.row` resolves to the FIRST recorded param
-/// row of the track (v1: host rows carry no track index — see [`VmParam`]).
+/// row recorded for the track (v711: rows carry the real owning track — see [`VmParam`]).
 pub const ANCHOR_SURFACES: &[&str] = &[
     "mixer.column",
     "mixer.head",
@@ -1803,11 +1806,15 @@ pub struct VmEdge {
     pub kind: u8,
 }
 
-/// One recorded painted param row (§ 11.3). v1: host rows carry no track
-/// index (`track == u16::MAX`) — param_row's callers are FX editors, which
-/// are not track-scoped (master chains exist); kind: 0 = slider, 1 = picker
-/// (param_row draws those two; knob/toggle/meter row kinds do not exist in
-/// v1 param painting — recorded as a § 11.3 amendment).
+/// One recorded painted param row (§ 11.3), recorded from the shared
+/// `fxgui::param_row` result (v711 — truthful fields, not placeholders):
+/// `track` = the owning track index (hosted params windows are always
+/// track-scoped: a synth or a chain slot; the MASTER chain is script-only
+/// and paints no hosted param rows, so `u16::MAX` never occurs today);
+/// `kind` = [`PARAM_KIND_SLIDER`] 0 / [`PARAM_KIND_PICKER`] 1 (the two
+/// shapes `param_row` draws); `norm` = the row's painted value after this
+/// frame's edit, normalized 0..=1 (slider: log-aware; picker: choice
+/// position). `param.row` anchors resolve to the FIRST row of the track.
 #[derive(Clone, Copy, Debug)]
 pub struct VmParam {
     pub track: u16,
