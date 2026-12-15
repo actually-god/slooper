@@ -52,13 +52,13 @@ const PAD: f32 = 12.0;
 
 /// A graph read older than this is shown as STALE (the manager reads at
 /// most once per second while open, so 4 s means the reads stopped).
-pub(super) const STALE_AFTER_MS: u64 = 4_000;
+const STALE_AFTER_MS: u64 = 4_000;
 
 // ── pure model ────────────────────────────────────────────────────────────
 
 /// Which view the active backend can honestly offer (doc § 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GraphMode {
+enum GraphMode {
     /// A JACK server is the audio backend: the patch graph is observable.
     Live,
     /// WASAPI shared mode: no server-side client graph exists — sibling
@@ -67,7 +67,7 @@ pub(super) enum GraphMode {
 }
 
 /// Doc § 10: gated on the ACTIVE BACKEND being JACK, never on the OS.
-pub(super) fn graph_mode(os_windows: bool, kind: BackendKind) -> GraphMode {
+fn graph_mode(os_windows: bool, kind: BackendKind) -> GraphMode {
     if os_windows && kind == BackendKind::Wasapi {
         GraphMode::NoGraph
     } else {
@@ -184,7 +184,7 @@ pub(super) fn columns(snap: &GraphSnapshot, show_midi: bool, show_all: bool) -> 
 /// follow the "MIDI wires" toggle (same rule as the instance columns);
 /// other port types are skipped unless a shown wire ends on them. A client
 /// with nothing to show gets no column (never an empty box).
-pub(super) fn device_columns(snap: &GraphSnapshot, show_midi: bool) -> Vec<Col> {
+fn device_columns(snap: &GraphSnapshot, show_midi: bool) -> Vec<Col> {
     let wired = |node: usize, short: &str| {
         snap.edges.iter().any(|e| {
             edge_shown(e.kind, show_midi)
@@ -221,7 +221,7 @@ pub(super) fn device_columns(snap: &GraphSnapshot, show_midi: bool) -> Vec<Col> 
 }
 
 /// Number of OTHER slooper instances in a snapshot (the empty-state test).
-pub(super) fn peer_count(snap: &GraphSnapshot) -> usize {
+fn peer_count(snap: &GraphSnapshot) -> usize {
     snap.nodes
         .iter()
         .filter(|n| n.kind == NodeKind::Sibling)
@@ -229,7 +229,7 @@ pub(super) fn peer_count(snap: &GraphSnapshot) -> usize {
 }
 
 /// "read 0.8 s ago" / stale marker for a snapshot (doc § 9.5).
-pub(super) fn age_label(taken_at_ms: u64, now_ms: u64) -> (String, bool) {
+fn age_label(taken_at_ms: u64, now_ms: u64) -> (String, bool) {
     let age = now_ms.saturating_sub(taken_at_ms);
     let s = age as f32 / 1000.0;
     if age >= STALE_AFTER_MS {
@@ -393,7 +393,7 @@ pub(super) fn layout(
 }
 
 /// Points of a cubic (for hit-testing and the dashed MIDI path).
-pub(super) fn bezier_points(p: &[Pos2; 4], n: usize) -> Vec<Pos2> {
+fn bezier_points(p: &[Pos2; 4], n: usize) -> Vec<Pos2> {
     (0..=n)
         .map(|i| {
             let t = i as f32 / n as f32;
@@ -419,7 +419,7 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 /// Distance from `p` to an edge's drawn path.
-pub(super) fn edge_distance(g: &Geo, p: Pos2) -> f32 {
+fn edge_distance(g: &Geo, p: Pos2) -> f32 {
     let pts = match g {
         Geo::Curve(c) => bezier_points(c, 24),
         Geo::Stub { a, b, .. } => vec![*a, *b],
@@ -430,7 +430,7 @@ pub(super) fn edge_distance(g: &Geo, p: Pos2) -> f32 {
 }
 
 /// The hover tooltip of one edge (ASCII arrow — arrows are tofu glyphs).
-pub(super) fn edge_tip(snap: &GraphSnapshot, idx: usize) -> String {
+fn edge_tip(snap: &GraphSnapshot, idx: usize) -> String {
     let e = &snap.edges[idx];
     let nm = |n: usize| snap.nodes.get(n).map_or("?", |x| x.client.as_str());
     format!(
@@ -445,7 +445,7 @@ pub(super) fn edge_tip(snap: &GraphSnapshot, idx: usize) -> String {
 
 /// The sibling list of the WASAPI degraded view (doc § 10): live registry
 /// entries other than this process.
-pub(super) fn degraded_peers(
+fn degraded_peers(
     entries: Vec<crate::instances::InstanceEntry>,
     self_pid: u32,
 ) -> Vec<crate::instances::InstanceEntry> {
@@ -453,17 +453,17 @@ pub(super) fn degraded_peers(
 }
 
 /// v438 (ROUTE-ALL-W): what the Windows device list can and cannot show.
-pub(super) const DEVICES_COPY: &str = "Devices below are what Windows reports right now \u{2014} \
+const DEVICES_COPY: &str = "Devices below are what Windows reports right now \u{2014} \
     playback and capture endpoints plus MIDI ports. Wires between them are not observable under \
     WASAPI, so none are drawn; the OS mixer decides what reaches which device.";
 
 /// The pool-semantics legend (Law 6.4 — never "in3 = track 4").
-pub(super) const LEGEND: &str = "outputs carry the instance's master mix (L/R per slot) \u{b7} \
+const LEGEND: &str = "outputs carry the instance's master mix (L/R per slot) \u{b7} \
     inputs are the capture pool (armed tracks fan the ticked slots into takes) \u{b7} to send a \
     specific track to another instance, route it to master in the source instance";
 
 /// WASAPI degraded copy (doc § 10, verbatim spirit).
-pub(super) const NO_GRAPH_COPY: &str = "WASAPI shared mode mixes at the OS level \u{2014} there \
+const NO_GRAPH_COPY: &str = "WASAPI shared mode mixes at the OS level \u{2014} there \
     is no patch graph between instances. To route audio between slooper instances, create a \
     virtual-cable endpoint and patch it in the port list above; it appears as a regular device.";
 
