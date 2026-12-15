@@ -124117,6 +124117,55 @@ mod tests {
         }
     }
 
+    // Both mixer shapes share the drop resolver but live on different layers:
+    // the strip panel is docked; the column mixer floats.
+    #[test]
+    fn v983_cable_drop_respects_the_window_above_the_mixer() {
+        for (columns, tag) in [(false, "v983strip"), (true, "v983column")] {
+            let (mut app, ctx) = rig(tag, columns);
+            let rack = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+            let body_center = |app: &App| {
+                let body = if columns { app.mix_geom.column[1] } else { app.mix_geom.strip[1] };
+                body.intersect(app.mix_geom.mixer_view).center()
+            };
+            let to = body_center(&app);
+            v421_place_rack(&mut app, &ctx, [to.x - 100.0, to.y - 18.0, 320.0, 240.0]);
+            ctx.move_to_top(rack);
+            frame(&mut app, &ctx, vec![]);
+            let to = body_center(&app);
+            let from = halves(&app, columns, 0).0;
+            assert_eq!(ctx.layer_id_at(to), Some(rack), "{tag}: rack covers T2 body at {to:?}");
+            assert_ne!(ctx.layer_id_at(from), Some(rack), "{tag}: T1 OUT remains exposed at {from:?}");
+            drag(&mut app, &ctx, from, to, false);
+            assert!(app.cable_drag.is_some(), "{tag}: the exposed jack starts the drag");
+            // Pressing an exposed jack raises a floating mixer. Stack the
+            // rack above it again while the drag is still held.
+            ctx.move_to_top(rack);
+            frame(&mut app, &ctx, vec![]);
+            assert_eq!(ctx.layer_id_at(to), Some(rack), "{tag}: rack must still own the drop point");
+            frame(&mut app, &ctx, vec![moved(to)]);
+            let advertised = app.status.contains("release to choose");
+            frame(&mut app, &ctx, vec![btn(to, egui::PointerButton::Primary, false)]);
+            assert!(app.cable_drag.is_none(), "{tag}: release clears the drag");
+            assert!(app.cable_choose.is_none(), "{tag}: covered drop opened a chooser: {:?}", app.cable_choose);
+            assert_eq!(app.status, "patch: cancelled · nothing changed");
+            assert!(!advertised, "{tag}: covered track was advertised as a valid target");
+
+            app.show_rack = false;
+            for _ in 0..3 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let to = body_center(&app);
+            let from = halves(&app, columns, 0).0;
+            drag(&mut app, &ctx, from, to, false);
+            assert!(app.status.contains("release to choose"), "{tag}: exposed T2 should be advertised");
+            frame(&mut app, &ctx, vec![btn(to, egui::PointerButton::Primary, false)]);
+            let choice = app.cable_choose.expect("exposed T2 should open the chooser");
+            assert_eq!((choice.snd, choice.rcv), (0, 1), "{tag}");
+            done();
+        }
+    }
+
     #[test]
     fn v387_drag_creates_a_track_sidechain() {
         let (mut app, ctx) = rig("v387sc", false);
