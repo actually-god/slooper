@@ -297,7 +297,6 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const COL_SE_SRC_TICK: egui::Color32 = egui::Color32::from_gray(120);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SE_SRC_TXT: egui::Color32 = egui::Color32::from_gray(130);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SE_STRIP_BG: egui::Color32 = egui::Color32::from_rgb(22, 25, 32);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
-    ("ui.rs", "const COL_SE_TIME_TXT: egui::Color32 = egui::Color32::from_gray(105);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SMAP_KEY_BLACK: egui::Color32 = egui::Color32::from_gray(28);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SMAP_KEY_EDGE: egui::Color32 = egui::Color32::from_gray(90);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
     ("ui.rs", "const COL_SMAP_KEY_LBL: egui::Color32 = egui::Color32::from_gray(60);", 1), // v178 TS-023 instrument palette home (values frozen by v178_stock_tints_single_home)
