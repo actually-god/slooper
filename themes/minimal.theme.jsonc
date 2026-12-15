@@ -126,7 +126,7 @@
     "fx.preset_label": false
   },
 
-  // A starting point only (Settings ▸ Windows applies it; never automatic):
+  // A starting point only (Settings ▸ GUI ▸ apply theme windows applies it; never automatic):
   // the secondary windows start closed.
   "suggest": {
     "windows": {

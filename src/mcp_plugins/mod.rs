@@ -1163,7 +1163,7 @@ fn midi_get(app: &mut App, args: &Value) -> ToolResult {
 }
 
 /// v309: the most bars `midi.note.set` may grow a pattern to (refused beyond).
-pub const MIDI_MAX_GROW_BARS: u64 = 64;
+const MIDI_MAX_GROW_BARS: u64 = 64;
 
 fn midi_note_set(app: &mut App, args: &Value) -> ToolResult {
     let id = pattern_target(app, args)?;
