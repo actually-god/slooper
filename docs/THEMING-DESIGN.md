@@ -872,8 +872,13 @@ layout and before the paint passes; every field POD (`Copy`), no
   `src/audio/mod.rs:2863`, published-table read once per frame) and fader
   norm.
 - `params[0..n_params]` (cap 512): the plugin-parameter rows RENDERED this
-  frame (track idx, kind slider/knob/toggle/meter, norm 0..1, rect) —
-  recorded by `fxgui::param_row` (engine card), so the VM only ever knows
+  frame (track idx, kind, norm 0..1, rect) — `fxgui::param_row` returns the
+  painted `kind` (0 = slider, 1 = enum picker; knob/toggle/meter row kinds
+  do not exist in v1 param painting) + the row's normalized value after the
+  frame's edit, and the hosted params window (`params_body`) records them
+  with the OWNING TRACK (synth or chain slot; the MASTER chain is
+  script-only and paints no hosted rows). v711: these were placeholders
+  (`track 0`, `kind = row index`, `norm 0`) before. The VM only ever knows
   about what is actually painted, never the whole project.
 
 **Label rule:** the expression language NEVER sees text. A `text` primitive

@@ -370,6 +370,12 @@ pub struct ParamRowOut {
     pub secondary: bool,
     pub dbl: bool,
     pub readout: String,
+    /// v711: the painted row kind for the overlay view-model's `params[]`
+    /// (`crate::theme::overlay::PARAM_KIND_SLIDER` 0 / `PARAM_KIND_PICKER` 1).
+    pub kind: u8,
+    /// v711: the row's value AFTER this frame's edit, normalized 0..=1
+    /// (picker: choice position; slider: [`slider_norm`], log-aware).
+    pub norm: f32,
 }
 
 /// The single param-row renderer. Callers own persistence: detect a
@@ -419,6 +425,8 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
             dbl: false,
             readout,
             r,
+            kind: crate::theme::overlay::PARAM_KIND_PICKER,
+            norm: slider_norm(*v, spec.v_min, spec.v_max, false),
         }
     } else {
         let mut sl = Slider::new(v, spec.v_min..=spec.v_max);
@@ -488,6 +496,8 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
             dbl,
             readout,
             r,
+            kind: crate::theme::overlay::PARAM_KIND_SLIDER,
+            norm: slider_norm(*v, spec.v_min, spec.v_max, spec.log_scale),
         }
     }
 }
