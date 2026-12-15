@@ -1080,13 +1080,17 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 While the **piano roll has focus**, `Ctrl + A/C/X/V` and `Delete` edit notes
 instead — `Ctrl+X` cuts the selected notes (copy, then delete; an empty selection
 answers in the status line) — and `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note
-edits (the roll keeps its own history, separate from the project's). Transport keys
-stay quiet until focus leaves the roll.
+edits (the roll keeps its own history, separate from the project's). `Space` stays
+the roll's own preview play/stop until focus leaves the roll; `Home` / `End` still
+move the playhead.
 
 **Confirm dialogs block the keyboard.** While a "are you sure?" dialog is open
 (for example *Remove child track?* or *Delete asset?*), Space, Delete, Backspace
 and the clipboard keys do nothing to the window behind it. `Escape` answers No, and
-the dialog's own buttons still work.
+the dialog's own buttons still work. The same holds for the Save, Load, Load-options,
+Track templates, Export, Rename, New folder and Set value boxes and the drum "commit"
+notice: Space, Home and End don't reach the transport until you close them. A button
+you reached with Tab uses `Space` / `Enter` for itself and does not also start playback.
 
 ## MIDI control
 
