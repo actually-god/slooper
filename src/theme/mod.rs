@@ -12,7 +12,7 @@
 //! Pipeline: [`jsonc`] parse (positions on every value) → ABI/base checks →
 //! var DAG (memoised, cycle-detected) → token evaluation ([`expr`]
 //! expressions, clamps from [`schema::TOKENS`]) → contrast floors
-//! ([`kit::contrast_ratio`], law 8) → [`Resolved`].
+//! ([`crate::kit::contrast_ratio`], law 8) → [`Resolved`].
 //!
 //! [`ThemeState`] is the GUI-thread seam: it snapshots the base `Style`,
 //! pushes a resolved theme onto the `egui::Context` once per change, and
@@ -1365,10 +1365,6 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
     }
 }
 
-/// The GUI-thread theme seam. Owns the base `Style` snapshot, the installed
-/// palette and the change key; `sync` is the ONE place that pushes Visuals
-/// (design § 3.4 apply-seam row). With no theme active the legacy path runs
-/// byte-for-byte: `set_visuals(Visuals::light() | Visuals::dark())`.
 /// `SLOOPER_NO_THEME=1` (or `true`) forces the built-in look; read ONCE
 /// at boot (design failure row 15).
 pub fn no_theme_env() -> bool {
@@ -1383,8 +1379,8 @@ pub fn no_theme_env() -> bool {
 // `kit::active_palette` — painters READ, only [`ThemeState::sync`] WRITES —
 // so with no theme every reader answers the built-in default (law 9: the
 // compiled-in look stays byte-identical). Surfaces resolve into
-// [`Resolved::surfaces`] but no painter consumed them until this seam;
-// `suggest.windows` stays EXPLICIT-apply only (design § 3.2: a theme never
+// [`Resolved::surfaces`]; painters read them through the readers below
+// (`surface_bool`); `suggest.windows` stays EXPLICIT-apply only (design § 3.2: a theme never
 // rearranges windows by itself).
 // ---------------------------------------------------------------------------
 
@@ -1526,6 +1522,10 @@ pub fn active_windows() -> BTreeMap<&'static str, bool> {
     })
 }
 
+/// The GUI-thread theme seam. Owns the base `Style` snapshot, the installed
+/// palette and the change key; `sync` is the ONE place that pushes Visuals
+/// (design § 3.4 apply-seam row). With no theme active the built-in path
+/// runs byte-for-byte: `set_visuals(light_visuals() | Visuals::dark())`.
 #[derive(Default)]
 pub struct ThemeState {
     key: Option<(bool, String, u64)>,

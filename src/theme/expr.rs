@@ -5,7 +5,7 @@
 //!
 //! Every function is total (bad input is an `Err(String)`, never a panic);
 //! work is bounded by a node budget the caller threads through
-//! [`parse`] and by [`MAX_DEPTH_FN`].
+//! [`parse`] and by [`max_depth`] (nesting <= 16).
 
 use crate::kit::contrast_ratio;
 use egui::Color32;
