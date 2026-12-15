@@ -58,23 +58,33 @@ pub(crate) fn identity_title(title: &str) -> String {
     format!("slooper \u{2014} {title}")
 }
 
-/// v23 `take_patch`: the harvested chunk FIRST (None when nothing was
-/// harvested), then the shadow's parameter values.
+/// v23 `take_patch`: chunk plus edited parameters. A shadow that rejected
+/// its seed can only hand off parameters, never a replacement chunk.
 pub(crate) fn assemble_patch(
     state: &std::sync::Mutex<Option<Vec<u8>>>,
     params: &SharedPatch,
 ) -> Option<crate::vsthost::VstPatch> {
-    let chunk = state.lock().ok().and_then(|mut c| c.take())?;
+    let chunk = state.lock().ok().and_then(|mut c| c.take()).unwrap_or_default();
     let params = params
         .lock()
         .ok()
         .and_then(|mut p| p.take())
         .unwrap_or_default();
-    Some(crate::vsthost::VstPatch {
+    (!chunk.is_empty() || !params.is_empty()).then_some(crate::vsthost::VstPatch {
         chunk,
         params,
         program: None,
     })
+}
+
+/// Returns true when the shadow's component state cannot be trusted.
+/// Refusal is non-fatal: the editor can still be primed from live cells.
+fn restore_shadow_state(plugin: &mut vst3_host::Plugin, seed: Option<&[u8]>, title: &str) -> bool {
+    if let Some(Err(e)) = seed.map(|bytes| plugin.load_state(bytes)) {
+        eprintln!("[vstedit3] {title}: shadow load_state refused ({e}) — cell priming only");
+        return true;
+    }
+    false
 }
 
 /// Shared `EditorWindow::close` body: raise `stop`, wake the pump, wait
@@ -99,33 +109,91 @@ pub(crate) fn close_handshake(
     eprintln!("[vstedit] {path} close did not settle in 5 s");
 }
 
-/// v24 harvest commit: publish the shadow's chunk and — when the
-/// parameter read succeeded — ONLY the params the shadow saw edited (the
-/// v23 whole-model snapshot replanted resting MIDI-CC / bender values and
-/// silenced the synth). `all` = `None` on a failed `get_parameters`
-/// (chunk-only commit).
+/// v24 harvest commit: publish a trusted chunk (when present) and ONLY
+/// the params the shadow saw edited. A whole-model snapshot replants
+/// resting MIDI-CC/bender values, which can silence a synth.
 pub(crate) fn commit_harvest(
     state: &std::sync::Mutex<Option<Vec<u8>>>,
     params: &SharedPatch,
-    bytes: Vec<u8>,
+    bytes: Option<Vec<u8>>,
     all: Option<impl Iterator<Item = (u32, f64)>>,
     edited: &std::collections::HashSet<u32>,
 ) {
-    match all {
-        Some(all) => {
-            let psnap: Vec<(u32, f32)> = all
-                .filter(|(id, _)| edited.contains(id))
-                .map(|(id, v)| (id, v as f32))
-                .collect();
-            if let (Ok(mut cell), Ok(mut pcell)) = (state.lock(), params.lock()) {
-                *cell = Some(bytes);
-                *pcell = Some(psnap);
+    if let Some(all) = all {
+        let psnap: Vec<(u32, f32)> = all
+            .filter(|(id, _)| edited.contains(id))
+            .map(|(id, v)| (id, v as f32))
+            .collect();
+        if let Ok(mut pcell) = params.lock() {
+            *pcell = Some(psnap);
+        }
+    }
+    if let (Some(bytes), Ok(mut cell)) = (bytes, state.lock()) {
+        *cell = Some(bytes);
+    }
+}
+
+#[cfg(test)]
+mod v970_shadow_state_pins {
+    // Keep source needles' braces escaped so the geometry audit's
+    // lexical test-region scan sees only syntactic braces.
+    #[test]
+    fn v970_parameter_only_harvest_still_hands_off_edited_ids() {
+        use super::{assemble_patch, commit_harvest, SharedPatch};
+        use std::sync::{Arc, Mutex};
+
+        let state = Mutex::new(None);
+        let params: SharedPatch = Arc::new(Mutex::new(None));
+        assert!(assemble_patch(&state, &params).is_none());
+        let all = [(7, 0.25), (8, 0.75)];
+        commit_harvest(&state, &params, None, Some(all.into_iter()), &[8].into_iter().collect());
+        assert!(state.lock().unwrap().is_none());
+        let patch = assemble_patch(&state, &params).expect("parameter-only patch");
+        assert!(patch.chunk.is_empty());
+        assert_eq!(patch.params, vec![(8, 0.75)]);
+        assert!(assemble_patch(&state, &params).is_none(), "handoff is consumed once");
+    }
+
+    fn active_source(src: &str) -> String {
+        src.split("\n#[cfg(test)]").next().unwrap()
+            .lines().map(str::trim).filter(|l| !l.starts_with("//"))
+            .collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn v970_editor_twins_gate_both_shadow_chunk_publishers() {
+        for os in ["x11", "win32"] {
+            let path = format!("{}/src/vstedit/{os}.rs", env!("CARGO_MANIFEST_DIR"));
+            let code = active_source(&std::fs::read_to_string(path).unwrap());
+            let editor = code.split_once("struct Editor3 \x7b").unwrap().1
+                .split_once("impl Drop for Editor3").unwrap().0;
+            for (path, needle) in [
+                ("restore", concat!("let state_untrusted = super::", "restore_shadow_state(")),
+                ("retain refusal", concat!("plugin: Some(plugin),\n", "state_untrusted,")),
+                ("live snapshot", concat!("if !self.state_untrusted && ", "self.harvest.due() \x7b")),
+                ("close chunk", concat!("if self.state_untrusted \x7b\nNone\n", "\x7d else \x7b\nSelf::save_harvest_chunk(")),
+            ] {
+                assert!(editor.contains(needle), "{os}: missing {path} guard");
             }
         }
-        None => {
-            if let Ok(mut cell) = state.lock() {
-                *cell = Some(bytes);
-            }
+    }
+
+    #[test]
+    fn v970_parameter_only_harvest_does_not_replace_ui_state() {
+        let path = format!("{}/src/ui.rs", env!("CARGO_MANIFEST_DIR"));
+        let ui = std::fs::read_to_string(path).unwrap();
+        for (name, assignment) in [
+            ("harvest_chain_state", concat!("*state = Some(", "patch.chunk.clone());")),
+            ("harvest_synth_state", concat!("self.track_synth_state[t] = Some(", "patch.chunk);")),
+        ] {
+            let scope = ui.split_once(&format!("fn {name}(")).unwrap().1
+                .split_once("\n    \x7d\n").unwrap().0;
+            let code = active_source(scope);
+            let (before, _) = code.split_once(assignment).unwrap();
+            assert!(before.split_once(concat!("if patch.chunk.", "is_empty() \x7b"))
+                .is_some_and(|(_, fallback)| fallback.contains(concat!("self.save_", "config();"))
+                    && fallback.contains(concat!("ret", "urn;\n\x7d"))),
+                "{name}: parameter-only patch must return before state replacement");
         }
     }
 }
@@ -142,11 +210,8 @@ mod v364_scaffold_tests {
 
     #[test]
     fn v364_assemble_patch_chunk_first_then_params() {
-        let state = Mutex::new(None);
+        let state = Mutex::new(Some(vec![1, 2, 3]));
         let params: SharedPatch = Arc::new(Mutex::new(Some(vec![(7, 0.5)])));
-        assert!(assemble_patch(&state, &params).is_none(), "no chunk => None");
-        assert!(params.lock().unwrap().is_some(), "params untouched when no chunk");
-        *state.lock().unwrap() = Some(vec![1, 2, 3]);
         let p = assemble_patch(&state, &params).unwrap();
         assert_eq!(p.chunk, vec![1, 2, 3]);
         assert_eq!(p.params, vec![(7, 0.5)]);
@@ -160,13 +225,13 @@ mod v364_scaffold_tests {
         let params: SharedPatch = Arc::new(Mutex::new(None));
         let edited: std::collections::HashSet<u32> = [2u32].into_iter().collect();
         let all = vec![(1u32, 0.25f64), (2, 0.75)];
-        commit_harvest(&state, &params, vec![9], Some(all.into_iter()), &edited);
+        commit_harvest(&state, &params, Some(vec![9]), Some(all.into_iter()), &edited);
         assert_eq!(state.lock().unwrap().clone(), Some(vec![9]));
         assert_eq!(params.lock().unwrap().clone(), Some(vec![(2, 0.75)]));
         // failed get_parameters: chunk-only, params cell untouched
         let state2 = Mutex::new(None);
         let params2: SharedPatch = Arc::new(Mutex::new(None));
-        commit_harvest(&state2, &params2, vec![4], None::<std::vec::IntoIter<(u32, f64)>>, &edited);
+        commit_harvest(&state2, &params2, Some(vec![4]), None::<std::vec::IntoIter<(u32, f64)>>, &edited);
         assert_eq!(state2.lock().unwrap().clone(), Some(vec![4]));
         assert!(params2.lock().unwrap().is_none());
     }
@@ -186,7 +251,7 @@ mod v364_scaffold_tests {
             assert_eq!(code.matches("super::identity_title(&self.title)").count(), 3, "{os}: decorate x3");
             assert_eq!(code.matches("super::assemble_patch(").count(), 1, "{os}: take_patch");
             assert_eq!(code.matches("super::close_handshake(").count(), 1, "{os}: close");
-            assert_eq!(code.matches("super::commit_harvest(").count(), 1, "{os}: harvest3");
+            assert_eq!(code.matches("super::commit_harvest(").count(), 1, "{os}: teardown harvest");
             assert!(!code.contains("u{2014} {}\", self.title"), "{os}: inline title format regressed");
             assert!(!code.contains("close did not settle"), "{os}: close body re-inlined");
         }
@@ -1464,7 +1529,7 @@ mod harvest_gate_tests {
         // live verbatim in this file; an `if false && ...`-style
         // sabotage drops the `if` needle -> red, v216 presence law).
         for needle in [
-            concat!("if self.harvest", ".due() {"),
+            concat!("if !self.state_untrusted && self.harvest", ".due() {"),
             concat!("self.harvest", ".commit();"),
             concat!("if !self.harvest", ".is_changed() {"),
         ] {
