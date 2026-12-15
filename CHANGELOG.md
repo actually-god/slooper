@@ -21,6 +21,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The Analog theme's jack plates no longer show through windows dragged over the mixer.** With the Analog theme, a window floated over the mixer (or the master section or a parameters window) used to have the mixer's jack-plate sockets, meters and fader dressing painted on top of it. That dressing now sits in its own window's layer, so windows above it cover it and windows below it do not hide it.
 - **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you

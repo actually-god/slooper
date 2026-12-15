@@ -807,7 +807,7 @@ fn v331_overlay_frame_budget() {
         labels: Some(&[]),
         protected: &[],
         edge_slots: &[],
-        mixer_win: None,
+        mixer_win: None, master_win: None, params_win: None,
     };
     let _ = paint(&frame); // warm
     let t0 = std::time::Instant::now();
@@ -1713,7 +1713,7 @@ fn v338_analog_frame_budget() {
         labels: Some(&labels),
         protected: &[],
         edge_slots: &[],
-        mixer_win: None,
+        mixer_win: None, master_win: None, params_win: None,
     };
     let _ = paint(&frame); // warm
     let t0 = std::time::Instant::now();
@@ -1840,7 +1840,7 @@ fn v358_cables_density_fallback_and_budget() {
             params: &[],
         };
         let labels: Vec<String> = Vec::new();
-        let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[], edge_slots: &[], mixer_win: None };
+        let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[], edge_slots: &[], mixer_win: None, master_win: None, params_win: None };
         let _ = paint(&frame); // warm
         // v427/v433: best-of-N batches of 20 frames. A shared Windows runner
         // showed 2.001-2.054 ms on the single-batch mean (true cost sits near
@@ -1906,7 +1906,7 @@ fn v358_normalled_master_routes_draw_no_cable_and_drop_nothing() {
         master_meter: egui::Rect::NOTHING, master_fader: egui::Rect::NOTHING, params: &[],
     };
     let labels: Vec<String> = Vec::new();
-    let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[], edge_slots: &[], mixer_win: None };
+    let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[], edge_slots: &[], mixer_win: None, master_win: None, params_win: None };
     let with_master = paint(&frame);
     // Control: the SAME frame with NO edges at all. The bare rig leaves
     // most per-track anchors (tapes, cheeks...) empty, so both runs carry
@@ -1927,7 +1927,7 @@ fn v358_normalled_master_routes_draw_no_cable_and_drop_nothing() {
         labels: Some(&labels),
         protected: &[],
         edge_slots: &[],
-        mixer_win: None,
+        mixer_win: None, master_win: None, params_win: None,
     };
     let none = paint(&frame_none);
     assert_eq!(cable_count(&vm.edges), 0, "master-bound edges are not cables");
@@ -1979,7 +1979,7 @@ fn v355_paint_guarded_catches_injected_panic() {
         labels: None,
         protected: &[],
         edge_slots: &[],
-        mixer_win: None,
+        mixer_win: None, master_win: None, params_win: None,
     };
 
     // Clean pass: no diag, nothing drawn (the empty doc draws nothing).
@@ -2051,7 +2051,7 @@ fn v355_hook_policy_stands_down_only_inside_the_guard() {
         labels: None,
         protected: &[],
         edge_slots: &[],
-        mixer_win: None,
+        mixer_win: None, master_win: None, params_win: None,
     };
 
     assert!(!crate::theme::guarded(), "outside the pass: not guarded");
@@ -2235,7 +2235,7 @@ mod v383 {
                 };
                 let frame = OverlayFrame {
                     ctx: ui.ctx(), doc: &doc, vm: &vm, geom, labels: Some(&labels),
-                    protected: &[], edge_slots: slots, mixer_win: None,
+                    protected: &[], edge_slots: slots, mixer_win: None, master_win: None, params_win: None,
                 };
                 stats = paint(&frame);
             },
