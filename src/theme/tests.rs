@@ -2836,3 +2836,19 @@ fn v397_data_skin_schema() {
     assert_eq!(crate::theme::data_fx("meter"), overlay::DataFx::default());
 }
 
+#[test]
+fn v910_theme_poll_and_sync_never_deep_clone_registry() {
+    // t_e6278387: the 1 Hz poll and the apply seam read ONE entry through
+    // the held read guard (`with_entry`), never `registry()` (clones every
+    // Entry's overlay/skin trees). Split literals per the source-pin law.
+    let src = include_str!("mod.rs");
+    let prod = &src[..src.find(concat!("#[cfg(", "test)]\nmod tests;")).expect("tests marker")];
+    assert_eq!(
+        prod.matches(concat!("registry()", ".into_iter().find")).count(),
+        0,
+        "no clone-then-find over the registry in production code"
+    );
+    assert_eq!(prod.matches(concat!("theme::with_", "entry(")).count(), 2, "poll + sync");
+    assert_eq!(crate::theme::with_entry("no-such-theme-v910", |_| ()), None);
+}
+
