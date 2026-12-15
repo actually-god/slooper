@@ -3991,6 +3991,13 @@ pub(crate) mod tests {
     /// graceful-skip doctrine as [`fixture_clap`]: no cc -> no pins.
     pub fn fixture_sc_clap() -> Option<PathBuf> {
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        // t_51dc050f: Windows runs the COMMITTED PE twin (CI never builds
+        // C there); an absent file is a hard failure, never a silent skip.
+        if cfg!(windows) {
+            let w = manifest.join("tests/fixtures/v261/v261-sc-win.clap");
+            assert!(w.is_file(), "v261 Windows fixture missing: {} (run scripts/porting/v261_build_fixtures.sh)", w.display());
+            return Some(w);
+        }
         let src = manifest.join("scripts/porting/v261_clap_sc_fixture.c");
         let out_dir = manifest.join("target/clap-fixture");
         let out = out_dir.join("v261-sc.clap");
@@ -4019,6 +4026,32 @@ pub(crate) mod tests {
             }
         }
         Some(out)
+    }
+
+    /// t_51dc050f: the Windows CLAP side-chain fixture is a COMMITTED
+    /// PE32+ DLL exporting `clap_entry`, and `fixture_sc_clap()` hands
+    /// the v261 pins that twin on Windows (so they RUN there instead of
+    /// skipping). Byte-level checks run on both OSes so Linux CI also
+    /// guards the binary; the selector assert only bites on Windows.
+    #[test]
+    fn v261_win_sc_clap_fixture_is_committed_pe_with_entry() {
+        let w = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v261/v261-sc-win.clap");
+        let b = std::fs::read(&w).expect("committed v261 Windows CLAP fixture");
+        assert_eq!(&b[..2], b"MZ", "DOS header");
+        let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(&b[pe..pe + 4], b"PE\0\0", "PE signature");
+        let machine = u16::from_le_bytes(b[pe + 4..pe + 6].try_into().unwrap());
+        assert_eq!(machine, 0x8664, "x86-64 machine");
+        let chars = u16::from_le_bytes(b[pe + 22..pe + 24].try_into().unwrap());
+        assert_ne!(chars & 0x2000, 0, "IMAGE_FILE_DLL");
+        assert!(b.windows(10).any(|x| x == b"clap_entry"), "exports clap_entry");
+        assert!(b.windows(22).any(|x| x == b"com.slooper.fixture-sc"), "carries the SC descriptor");
+        if cfg!(windows) {
+            assert_eq!(fixture_sc_clap().as_deref(), Some(w.as_path()), "Windows selects the PE twin");
+            let e = open(&w, Some("com.slooper.fixture-sc"), 48_000, None, None)
+                .expect("PE fixture loads via LoadLibrary");
+            assert!(crate::vsthost::StageEntry::has_sc_bus(&*e), "non-main input port found");
+        }
     }
 
     /// v261 (card t_4f016777): the plugin declares input port 1 as a
