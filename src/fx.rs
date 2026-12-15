@@ -363,18 +363,27 @@ pub fn list_user_presets(fx_dir: &Path, stem: &str) -> Vec<String> {
 pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)>)> {
     // EQ band order: type 0 off, 1 low shelf, 2 high shelf, 3 peak,
     // 4 low pass, 5 high pass, 6 notch, 7 band pass.
+    // v550: the band labels are a static table. This function used to
+    // leak a fresh String per label per CALL, and the MCP
+    // `plugin.preset.list` tool calls it on every request (measured: 6000
+    // calls leaked 20.5 MB).
+    const EQ_LABELS: [[&str; 4]; 6] = [
+        ["B1 type", "B1 freq", "B1 gain", "B1 Q"],
+        ["B2 type", "B2 freq", "B2 gain", "B2 Q"],
+        ["B3 type", "B3 freq", "B3 gain", "B3 Q"],
+        ["B4 type", "B4 freq", "B4 gain", "B4 Q"],
+        ["B5 type", "B5 freq", "B5 gain", "B5 Q"],
+        ["B6 type", "B6 freq", "B6 gain", "B6 Q"],
+    ];
     fn eq(b: &[[f32; 4]], mix: f32, out: f32) -> Vec<(&'static str, f32)> {
         let mut v = Vec::with_capacity(26);
-        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-        for (i, band) in b.iter().enumerate() {
-            let n = (i + 1).to_string();
-            for (suf, val) in [("type", 0usize), ("freq", 1), ("gain", 2), ("Q", 3)] {
-                let s = leak(format!("B{n} {suf}"));
-                v.push((s, band[val]));
+        for (band, labels) in b.iter().zip(EQ_LABELS) {
+            for (label, val) in labels.into_iter().zip(*band) {
+                v.push((label, val));
             }
         }
-        v.push((leak("mix".into()), mix));
-        v.push((leak("out".into()), out));
+        v.push(("mix", mix));
+        v.push(("out", out));
         v
     }
     // space_echo params in PARAMS order; labels are the script's:
@@ -385,10 +394,7 @@ pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)
             "time", "feedback", "tone", "wobble", "rate", "decay", "damp", "mix", "out", "echo",
             "verb", "width",
         ];
-        L.iter().zip(v).map(|(l, x)| (leak_str(l), x)).collect()
-    }
-    fn leak_str(s: &str) -> &'static str {
-        Box::leak(s.to_string().into_boxed_str())
+        L.into_iter().zip(v).collect()
     }
     match stem {
         // ---------------------------------------------------------------- EQ
@@ -1250,6 +1256,7 @@ impl Instance {
     /// FFI into a loaded scripted-effect library: `self.state`/`self.fns`
     /// must come from a successfully opened effect whose owner lock is
     /// held by the caller, and `params` is the caller's frozen param set.
+    #[cfg(test)] // v550: test-only (the live + offline paths ride call_sample_st)
     #[inline]
     pub unsafe fn call_sample_sc(&self, input: f32, params: &[f32; MAX_PARAMS], sc: f32) -> f32 {
         match self.fns.process_sc {
@@ -1261,6 +1268,7 @@ impl Instance {
     /// Tier-3: true when this script exports the v3 stereo entry (the
     /// audio path may feed it a real L/R pair; every other slot is fed
     /// the mid sample and replaces both sides with its output).
+    #[cfg(test)] // v550: test-only (prod reads `EffectDesc::stereo`)
     #[inline]
     pub fn is_stereo(&self) -> bool {
         self.fns.process_st.is_some()
@@ -1317,6 +1325,7 @@ impl Instance {
     /// label; declared units -> engineering value; plain -> 3 decimals.
     /// Declared dB ranges are read as absolute dB (scripts map to gain
     /// internally), Hz/ms ranges as physical values.
+    #[cfg(test)] // v550: test-only; production formats through `fmt_param_value`
     pub fn fmt_param(&self, k: usize, norm: f32, lo: f32, hi: f32) -> String {
         let m = self.param_meta(k);
         if !m.labels.is_empty() {
@@ -1374,7 +1383,7 @@ impl Instance {
     /// Process one sample with this instance's own current slider values.
     /// Call only from a single thread that owns the instance (offline
     /// renders); the live audio path uses the generation-stamped snapshot.
-    #[allow(dead_code)] // offline-DSP pin driver only (v345: was pub, zero production callers)
+    #[cfg(test)] // v550: offline-DSP pin driver only (was allow(dead_code))
     fn process_private(&self, input: f32) -> f32 {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1386,6 +1395,7 @@ impl Instance {
     /// v3 script is only a fallback). No production caller: the offline
     /// chain pass uses `process_private_st_sc_frozen`; only the MCP plugin
     /// pins drive this one.
+    #[cfg(test)] // v550: test-only (MCP plugin pins)
     pub fn process_private_st(&self, l: f32, r: f32) -> (f32, f32) {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1396,6 +1406,7 @@ impl Instance {
     /// Offline chain passes that carry a routed send use this so v2+ scripts
     /// duck in the export exactly like on the live bus; `sc = 0.0` is the
     /// documented "no send routed" rule (identical to `process_private_st`).
+    #[cfg(test)] // v550: test-only (the v239 bit-parity oracle)
     pub fn process_private_st_sc(&self, l: f32, r: f32, sc: f32) -> (f32, f32) {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1443,7 +1454,7 @@ impl Instance {
     /// # Safety
     /// Same contract as [`Self::call_sample_st`]: a live instance whose
     /// owner lock is held, caller-frozen params.
-    #[allow(dead_code)] // raw-stereo pin driver only (v345: was pub)
+    #[cfg(test)] // v550: raw-stereo pin driver only (was allow(dead_code))
     #[inline]
     unsafe fn process_raw(&self, input: (f32, f32), sc: f32, params: &[f32; MAX_PARAMS]) -> (f32, f32) {
         self.call_sample_st(input.0, input.1, params, sc)
@@ -2177,84 +2188,9 @@ fn trim_head(s: &str, max: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// GUI-facing chain model (plain data; ordering lives here, audio is fed
-// Arc<Instance> snapshots from the UI layer)
+// GUI-facing chain model (v550: only `seed_values` is left - the UiEntry /
+// merge_entries list model had zero callers anywhere)
 // ---------------------------------------------------------------------------
-
-/// One row of the effects window: a script, whether this loop runs it, and
-/// the current slider values (empty = not yet seeded; the UI fills defaults
-/// from the descriptor).
-#[derive(Clone, Debug)]
-pub struct UiEntry {
-    pub stem: String,
-    pub enabled: bool,
-    pub params: Vec<f32>,
-}
-
-/// Merge the folder contents into a loop's window list:
-/// - enabled effects first, keeping their previous signal order (and dropping
-///   ones whose script disappeared or failed to compile),
-/// - then the disabled ones, alphabetically.
-///
-/// `saved` is the persisted chain for this loop (enabled order + values);
-/// pass an empty slice on rescan (the live list already carries state).
-pub fn merge_entries(
-    existing: &[UiEntry],
-    stems: &[String],
-    saved: &[(String, Vec<f32>)],
-) -> Vec<UiEntry> {
-    let mut out: Vec<UiEntry> = Vec::new();
-    // Enabled block, in chain order: previous GUI list first (rescan), else
-    // the saved config order (startup).
-    let order: Vec<String> = if existing.iter().any(|e| e.enabled) {
-        existing
-            .iter()
-            .filter(|e| e.enabled)
-            .map(|e| e.stem.clone())
-            .collect()
-    } else {
-        saved.iter().map(|(s, _)| s.clone()).collect()
-    };
-    for stem in order {
-        if !stems.iter().any(|s| s == &stem) {
-            continue; // script gone or now broken: silently dropped
-        }
-        let params = existing
-            .iter()
-            .find(|e| e.stem == stem)
-            .map(|e| e.params.clone())
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                saved
-                    .iter()
-                    .find(|(s, _)| *s == stem)
-                    .map(|(_, p)| p.clone())
-            })
-            .unwrap_or_default();
-        out.push(UiEntry {
-            stem,
-            enabled: true,
-            params,
-        });
-    }
-    // Disabled block: everything valid that is not enabled, alphabetical
-    // (`stems` arrives alphabetical).
-    for s in stems {
-        if !out.iter().any(|e| e.stem == *s) {
-            let keep = existing
-                .iter()
-                .find(|e| &e.stem == s)
-                .map(|e| e.params.clone())
-                .unwrap_or_default();
-            out.push(UiEntry {
-                stem: s.clone(),
-                enabled: false,
-                params: keep,
-            });
-        }
-    }
-    out
-}
 
 /// Values a chain slot should use: stored ones, padded with the descriptor
 /// defaults.
@@ -3183,39 +3119,6 @@ mod tests {
         assert!(sanitize_crate_name("")
             .chars()
             .all(|c| c == '_' || c.is_alphanumeric()));
-    }
-
-    #[test]
-    fn merge_entry_order_rules() {
-        let stems: Vec<String> = ["clean", "fuzz", "trem"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        // Startup: saved order wins for the enabled block.
-        let saved = vec![
-            ("trem".to_string(), vec![0.5]),
-            ("fuzz".to_string(), vec![]),
-        ];
-        let mut v = merge_entries(&[], &stems, &saved);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("trem", true), ("fuzz", true), ("clean", false)]
-        );
-        // Rescan keeps the live order and drops dead scripts.
-        v.push(UiEntry {
-            stem: "gone".into(),
-            enabled: true,
-            params: vec![],
-        });
-        let v = merge_entries(&v, &stems, &[]);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("trem", true), ("fuzz", true), ("clean", false)]
-        );
     }
 
     #[test]
@@ -8136,6 +8039,127 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         assert!(v266.contains("v266_remove_midopen"), "v266: cargo-run line not renamed");
     }
 
+    /// v502 (t_92cdb109 plugin debt sweep): windowed-RMS goldens (dBFS, the
+    /// v230 idiom) from the PRE-v502 scripts (origin/staging 20a66af):
+    /// overdrive's ~35 Hz DC pole moved from a per-sample exp() to create(),
+    /// pitchshft's tone powf/exp and shift-ratio powf moved behind k_*
+    /// guards — pure functions of unchanged inputs. Locally the raw f32 bits
+    /// were IDENTICAL before/after (bench sumbits equal; FNV hashes of the
+    /// 14400-frame drive equal) — the pin uses RMS windows with a 0.05 dB
+    /// tolerance because Windows libm differs from glibc in the last ulp
+    /// (a bit-hash golden FAILED on the windows-native runner). A stale-cache
+    /// bug in either guard moves these windows by whole dB.
+    /// Measured (taskset -c 2, 9 interleaved runs, bench dlopen rig):
+    /// overdrive 26.2 -> 20.3 ns/sample, pitchshft 215 -> 204 (mode 0) and
+    /// 222 -> 205 (mode 1) ns/sample.
+    #[test]
+    fn v502_hoisted_coefficients_match_pre_change_goldens() {
+        if !rustc_available() {
+            return;
+        }
+        let capture = std::env::var("SLOOPER_V502_CAPTURE").is_ok();
+        let dir = temp_dir("v502hoist");
+        let mut reg = Registry::open(dir.clone());
+        reg.rescan();
+        let mut report = String::new();
+        let cases: [(&str, Option<f32>); 4] = [
+            ("overdrive", None),
+            ("pitchshft", Some(0.0)),
+            ("pitchshft", Some(1.0)),
+            ("pitchshft", Some(2.0)),
+        ];
+        for (stem, mode) in cases {
+            let inst = reg
+                .create_instance(stem, 48000.0, &[])
+                .unwrap_or_else(|| panic!("{stem}: instance"));
+            let d = reg.desc(stem).expect("desc");
+            let mut out = Vec::with_capacity(14400);
+            let mut prev = 0.0f32;
+            let mut sd = 0x5DEECE66u64;
+            for i in 0..14400usize {
+                let ns = {
+                    sd = sd
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((sd >> 40) as f32) / 8388608.0 - 1.0
+                };
+                let x = 0.35 * (2.0 * std::f32::consts::PI * 233.0 * i as f32 / 48000.0).sin()
+                    + if i / 1200 % 2 == 0 { 0.3 * ns } else { 0.0 };
+                let mut p = v230_program(d, i);
+                if let Some(m) = mode {
+                    p[0] = m;
+                }
+                let (l, r) = unsafe { inst.process_raw((x, 0.9 * x), prev, &p) };
+                prev = x;
+                out.push([l, r]);
+            }
+            let win = v230_windows(&out);
+            if capture {
+                report.push_str(&format!(
+                    "        (\"{stem}\", {mode:?}, [{}]),\n",
+                    win.map(|v| format!("{v:.3}")).join(", ")
+                ));
+                continue;
+            }
+            let gold = &V502_GOLDS
+                .iter()
+                .find(|(n, m, _)| *n == stem && *m == mode)
+                .unwrap_or_else(|| panic!("no v502 golden for {stem} {mode:?}"))
+                .2;
+            for (w, (&got, &want)) in win.iter().zip(gold.iter()).enumerate() {
+                assert!(
+                    (got - want).abs() <= 0.05,
+                    "{stem} mode {mode:?} window {w}: {got:+.3} dBFS vs pre-v502 golden {want:+.3}"
+                );
+            }
+        }
+        if capture {
+            println!("=== V502_GOLDS paste ===\n{report}=== END ===");
+        }
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const V502_GOLDS: &[(&str, Option<f32>, [f64; 6])] = &[
+        ("overdrive", None, [-12.696, -12.705, -8.365, -8.345, -16.310, -16.446]),
+        ("pitchshft", Some(0.0), [-17.376, -17.095, -13.380, -12.885, -19.346, -19.407]),
+        ("pitchshft", Some(1.0), [-17.377, -17.094, -13.379, -12.891, -19.302, -19.321]),
+        ("pitchshft", Some(2.0), [-11.369, -11.078, -7.840, -7.528, -17.056, -17.202]),
+    ];
+
+    /// v502 source law: dead state / redundant `unsafe` stay gone, the
+    /// hoists stay hoisted. Needles are concat!-split so this literal does
+    /// not match its own text.
+    #[test]
+    fn v502_plugin_debt_stays_retired() {
+        let enh = include_str!("../effects/enhancer.rs");
+        assert!(!enh.contains(concat!("    pre", ": f64,")), "enhancer: dead `pre` field back");
+        assert!(!enh.contains(concat!("struct St {\n    sr", ": f64,")), "enhancer: dead `sr` field back");
+        let od = include_str!("../effects/overdrive.rs");
+        assert!(od.contains(concat!("let a = s.c", "_dc;")), "overdrive: DC pole not read from state");
+        assert!(!od.contains(concat!("one_c(35.0, s", ".sr)")), "overdrive: per-sample DC exp() back");
+        assert!(od.contains(concat!("c_dc: one_c(35.0, ", "sr),")), "overdrive: create-time DC pole missing");
+        let ps = include_str!("../effects/pitchshft.rs");
+        assert!(ps.contains(concat!("if tone != s.k", "_tone")), "pitchshft: tone guard missing");
+        assert!(ps.contains(concat!("if cents != s.k", "_cents")), "pitchshft: ratio guard missing");
+        for (name, src) in [
+            ("waveshaper", include_str!("../effects/waveshaper.rs")),
+            ("space_echo", include_str!("../effects/space_echo.rs")),
+            ("parametric_eq", include_str!("../effects/parametric_eq.rs")),
+        ] {
+            // The GuiApiV1 fn-pointers are safe to call, so wrapping them in
+            // `unsafe` was dead (rustc -W unused-unsafe: 3 + 3 + 11 sites
+            // pre-v502).
+            for needle in [
+                concat!("unsafe { (api.get_param", ")"),
+                concat!("unsafe { (api.set_param", ")"),
+                concat!("unsafe { (api.text_width", ")"),
+            ] {
+                assert!(!src.contains(needle), "{name}: redundant unsafe around {needle}");
+            }
+        }
+    }
+
     #[test]
     fn v349_sidechain_duck_preset_matches_old_defaults() {
         let ps = builtin_presets("compressor");
@@ -8500,8 +8524,8 @@ mod v248_pool_tests {
 
     /// v345 (card t_096e194e) dead-pub-surface pin: `process_private` /
     /// `process_raw` are the offline-DSP pin drivers and stay PRIVATE; the
-    /// vestigial UiEntry reorder helpers are GONE (no production surface
-    /// ever touched them). Needles concat!-split (vacuity doctrine) — this
+    /// vestigial UiEntry reorder helpers are GONE (v550 also retired
+    /// `UiEntry` + `merge_entries` themselves: zero callers). Needles concat!-split (vacuity doctrine) — this
     /// scan reads the whole file, pin literals included.
     #[test]
     fn v345_dead_surface_fx() {
@@ -8766,5 +8790,62 @@ mod v248_pool_tests {
             TEMPLATE_SRC.contains("dsp::one_pole_ms"),
             "template must show the helper call shape"
         );
+    }
+}
+
+#[cfg(test)]
+mod v550_tests {
+    use super::*;
+
+    /// v550: `builtin_presets` hands out STATIC labels. The old EQ/space-echo
+    /// builders `Box::leak`ed a fresh String per label per call (the MCP
+    /// `plugin.preset.list` tool calls this on every request: 6000 calls
+    /// leaked 20.5 MB RSS). Pointer identity across two calls is the
+    /// leak-free signature: a leaking builder returns new addresses each time.
+    #[test]
+    fn v550_builtin_presets_labels_are_static_not_leaked() {
+        for stem in BUILTIN_PRESET_STEMS {
+            let a = builtin_presets(stem);
+            let b = builtin_presets(stem);
+            assert!(!a.is_empty(), "{stem}: no presets");
+            for ((na, pa), (nb, pb)) in a.iter().zip(&b) {
+                assert_eq!(na, nb);
+                assert_eq!(pa.len(), pb.len());
+                for ((la, va), (lb, vb)) in pa.iter().zip(pb) {
+                    assert_eq!(la, lb);
+                    assert_eq!(va, vb);
+                    assert_eq!(
+                        la.as_ptr(),
+                        lb.as_ptr(),
+                        "{stem}/{na}/{la}: label re-allocated per call (leak)"
+                    );
+                }
+            }
+        }
+        // Contract kept: EQ presets set 6 bands x {type,freq,gain,Q} then mix, out.
+        let eq = builtin_presets("parametric_eq");
+        let (_, first) = &eq[0];
+        assert_eq!(first.len(), 26);
+        assert_eq!(first[0].0, "B1 type");
+        assert_eq!(first[3].0, "B1 Q");
+        assert_eq!(first[22].0, "B6 gain");
+        assert_eq!(first[23].0, "B6 Q");
+        assert_eq!((first[24].0, first[25].0), ("mix", "out"));
+    }
+
+    /// v550: UiEntry / merge_entries had zero callers and are gone; the
+    /// leaking label builders stay gone. Needles concat!-split (vacuity).
+    #[test]
+    fn v550_dead_ui_entry_model_is_gone() {
+        let src = include_str!("fx.rs");
+        let cut = src.find("\n#[cfg(test)]\nmod tests {").expect("tests mod");
+        let prod = &src[..cut];
+        for needle in [
+            concat!("pub struct ", "UiEntry"),
+            concat!("pub fn ", "merge_entries"),
+            concat!("Box", "::leak"),
+        ] {
+            assert!(!prod.contains(needle), "{needle} must not return (v550)");
+        }
     }
 }

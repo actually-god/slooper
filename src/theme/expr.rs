@@ -546,36 +546,11 @@ mod tests {
 
     // v451: a per-THREAD counting allocator (lib-test binary only) so the
     // no-alloc pin measures just its own thread — backend threads other
-    // tests spawned cannot perturb the count. The cell is const-init, so
-    // touching it never allocates.
-    struct CountingAlloc;
-    thread_local! {
-        static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-    // SAFETY: pure delegation to `System`; the counter is a const-init
-    // thread-local `Cell` (no allocation, no reentrancy).
-    unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
-        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
-            unsafe { std::alloc::System.alloc(l) }
-        }
-        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-            unsafe { std::alloc::System.dealloc(p, l) }
-        }
-        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
-            unsafe { std::alloc::System.realloc(p, l, n) }
-        }
-    }
-    #[global_allocator]
-    static COUNTING: CountingAlloc = CountingAlloc;
-
-    /// Heap allocations THIS thread made while `f` ran.
-    fn allocs_during(f: impl FnOnce()) -> usize {
-        let before = ALLOCS.with(|c| c.get());
-        f();
-        ALLOCS.with(|c| c.get()) - before
-    }
+    // tests spawned cannot perturb the count. v560: the allocator itself
+    // moved to `crate::testing_alloc` (one `#[global_allocator]` per
+    // binary — the audio v560 pin shares it); `allocs_during` semantics
+    // are unchanged.
+    use crate::testing_alloc::allocs_during;
 
     /// v451: the call arms (<= 3 args — every function but `rgba`) evaluate
     /// into a stack buffer, so a call node costs ZERO heap allocations. The
