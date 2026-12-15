@@ -10910,11 +10910,7 @@ impl App {
             if !pending.is_empty() {
                 let mut tree = serde_json::to_value(&cfg).expect("Config serializes");
                 pending.retain(|p| {
-                    let live_is_old = tree
-                        .get(&p.name)
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null)
-                        == p.prev;
+                    let live_is_old = p.applies_to(&tree);
                     if live_is_old {
                         tree[&p.name] = p.new.clone();
                     }
