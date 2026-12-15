@@ -342,6 +342,8 @@ impl Project {
     }
 
     /// v422: set the project default tempo-follow mode, keeping the sections.
+    /// v730: test-only (zero production callers — the UI sets follow per clip).
+    #[cfg(test)]
     pub fn set_follow_default(&mut self, f: crate::tempo::Follow) {
         let secs = self.tempo.take().map(|t| t.sections).unwrap_or_default();
         self.tempo = Self::pack_tempo(secs, f);

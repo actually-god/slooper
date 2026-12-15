@@ -8,6 +8,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Exports and bounces through a look-ahead plugin now line up with the dry track.** slooper reads each hosted plugin's reported latency (VST2, VST3 and CLAP) and the offline renders (export, stems, selection, clip and preview bounces, instrument bounces) shift the plugin's output back by that amount, so a limiter or linear-phase EQ no longer lands late. The MCP `chain.list` now shows each slot's `latency_samples`. Live monitoring and playback are not compensated yet.
+
 - **On Windows, the Routing Graph window now lists every device Windows reports.** Playback and capture endpoints (with channel counts) and MIDI inputs and outputs are listed in four groups, with "none reported" for an empty group. Wires between devices cannot be observed under WASAPI, so none are drawn, and the window says so. The list is read only while the window is open.
 
 ### Changed
@@ -22,6 +24,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Fixed
 
 - **On Windows, a stalled MIDI callback can no longer overwrite a live MIDI event.** If a MIDI device's callback thread froze mid-event, was skipped, and woke up after the input queue had wrapped around, its stale message could replace a note you had just played, and the live note was never heard. The queue now lets only one side own each slot, so the late message is simply discarded.
+- **Ctrl+Z / Ctrl+Y no longer die after a piano roll is collapsed or tabbed away.** A roll you had clicked in kept the keyboard even when it stopped being drawn, so undo, redo, Delete and Space did nothing until you clicked back into it. The roll now holds the keyboard only while it is on screen.
 - **Delete and Backspace now work on three more selections.** With the
   pointer on the asset rack, the selected asset is removed from the project
   (it asks first if clips use it; the file on disk is never touched); on a
