@@ -25582,11 +25582,22 @@ impl App {
                 entry,
                 open_rx,
                 state,
+                params,
                 ..
             } = row
             else {
                 return;
             };
+            if patch.chunk.is_empty() {
+                // A refused shadow has no chunk to apply. Its edits are
+                // already in the live cells, including edits made since
+                // the last persistence tick. Keep this instance and state.
+                if let Some(e) = entry {
+                    *params = (0..e.descs().len()).map(|k| e.params().get(k)).collect();
+                    self.save_config();
+                }
+                return;
+            }
             *state = Some(patch.chunk.clone());
             if entry.is_some() || open_rx.is_some() {
                 // Cells re-seed from the chunk (saved=None), so the patch's
@@ -25614,6 +25625,15 @@ impl App {
         // applies the chunk first and the values second, so plugins whose
         // chunk omits normalized params keep the knobs the window moved.
         let Some(patch) = w.take_patch() else { return };
+        if patch.chunk.is_empty() {
+            // Parameter-only fallback: persist the live cells without
+            // discarding the sounding instance or replacing its chunk.
+            if let Some(SynthHandle::Vst(e)) = self.track_synth_inst[t].as_deref() {
+                self.track_synth_params[t] = (0..e.descs().len()).map(|k| e.params().get(k)).collect();
+                self.save_config();
+            }
+            return;
+        }
         self.synth_patch_params[t] = patch.params;
         self.track_synth_state[t] = Some(patch.chunk);
         // v33: deliberately SYNCHRONOUS — the next note after an editor
