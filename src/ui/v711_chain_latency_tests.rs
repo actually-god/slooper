@@ -115,12 +115,15 @@ fn v711_readout_follows_slot_bypass_click() {
     assert!(lat_label(&mut app, &ctx).is_some());
     let hy = header_y(&mut app, &ctx);
     let click = |app: &mut App, ctx: &egui::Context, want: &str| {
-        let p = texts(app, ctx)
-            .into_iter()
+        let all = texts(app, ctx);
+        let hx = all.iter().find(|(t, _)| t == "Chain (top = first):").map(|(_, c)| c.x).unwrap();
+        // The slot button is the one nearest the window's header, below it.
+        let p = all
+            .iter()
             .filter(|(t, c)| t == want && c.y > hy && c.y < hy + 80.0)
-            .map(|(_, c)| c)
-            .next()
-            .unwrap_or_else(|| panic!("no '{want}' button under the chain header"));
+            .min_by(|a, b| (a.1.x - hx).abs().total_cmp(&(b.1.x - hx).abs()))
+            .map(|(_, c)| *c)
+            .unwrap_or_else(|| panic!("no '{want}' under header ({hx},{hy}): {:?}", all.iter().filter(|(t, _)| t == want).collect::<Vec<_>>()));
         frame(app, ctx, vec![egui::Event::PointerMoved(p)]);
         for down in [true, false] {
             frame(
@@ -139,7 +142,8 @@ fn v711_readout_follows_slot_bypass_click() {
     click(&mut app, &ctx, "on");
     assert!(
         matches!(&app.fx_rows[0][0], ChainRow::Vst { bypass: true, .. }),
-        "click bypassed the slot"
+        "click bypassed the slot: status={}",
+        app.status
     );
     assert!(lat_label(&mut app, &ctx).is_none(), "bypassed slot adds no latency -> readout hidden");
     click(&mut app, &ctx, "mute");
