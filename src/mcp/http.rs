@@ -17,8 +17,10 @@ use serde_json::Value;
 
 use super::{rpc, Cmd};
 
-/// Hard cap on a request body (a JSON-RPC call is a few KB; anything
-/// bigger is a bug or an attack).
+/// Hard cap on a request body, refused with 400 before any body byte is read
+/// (pinned: `v810_mcp_oversize_body_is_refused_400_before_the_queue`). A call
+/// is a few KB, but `automation.write` takes an unbounded node array — 1 MB
+/// holds ~27k nodes (~37 B each), so a larger curve must be split.
 pub const MAX_BODY: usize = 1_000_000;
 
 pub(crate) fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
