@@ -7846,7 +7846,19 @@ impl App {
                     // registry. v396 (ANALOG-S5, law 6): the paint-only knob
                     // seam now lives INSIDE the shared `fxgui::param_row`
                     // (hosted + stock rows inherit it) — no call-site seam.
-                    self.mix_geom.param_rows.push(out.r.rect);
+                    // v711: the VM row is TRUTHFUL — real kind + norm from
+                    // the shared renderer, the owning track from `target`
+                    // (hosted rows are always track-scoped: synth or chain
+                    // slot; the MASTER chain is script-only, no host rows).
+                    let own = match target {
+                        GuiTarget::Chain(t, _) | GuiTarget::Synth(t) => t,
+                    };
+                    self.mix_geom.param_rows.push((
+                        own.min(u16::MAX as usize) as u16,
+                        out.kind,
+                        out.norm,
+                        out.r.rect,
+                    ));
                     if p_changed(&out.r, before, &mut v) {
                         entry.set_param(k, v);
                     }
@@ -28688,12 +28700,13 @@ impl App {
             .mix_geom
             .param_rows
             .iter()
-            .enumerate()
-            .map(|(i, r)| VmParam {
-                track: 0,
-                kind: i as u8,
-                norm: 0.0,
-                rect: *r,
+            // § 11.3: `params[0..n_params]`, cap 512.
+            .take(512)
+            .map(|&(track, kind, norm, rect)| VmParam {
+                track,
+                kind,
+                norm,
+                rect,
             })
             .collect();
         let (edges, _truncated) = build_edges(
@@ -39143,7 +39156,8 @@ struct MixGeom {
     /// header band; columns: the rows box) — the cable clip.
     mixer_view: egui::Rect,
     /// v331: fx-chain param-row rects, recorded by params_body.
-    param_rows: Vec<egui::Rect>,
+    /// v711: (owning track, kind 0 slider / 1 picker, norm 0..1, rect).
+    param_rows: Vec<(u16, u8, f32, egui::Rect)>,
     /// v331: master-section rects. Schema surfaces for now — recording
     /// is a follow-up; until then their anchors drop (the hidden-surface
     /// rule, § 11.6).
@@ -126051,6 +126065,71 @@ mod tests {
         assert!(entry.params().get(0) > before + 0.02, "the drag still moves the param under the skin");
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
+    }
+
+    /// v711 (card t_269d6fcd): the overlay view-model's `params[]` rows are
+    /// TRUTHFUL — `kind` 0 slider / 1 picker straight from the shared
+    /// `fxgui::param_row`, `norm` follows the painted value (a drag moves
+    /// it), `track` is the OWNING track of the open params window (so a
+    /// `{surface:"param.row", track:T}` anchor resolves for T != 0 too).
+    #[test]
+    fn v711_vm_params_carry_real_track_kind_norm() {
+        use crate::vsthost::StageEntry;
+        let mut app = headless_app("v711vm");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let entry = v74_host_entry();
+        frame(&mut app, &ctx, vec![]);
+        assert!(app.fx_rows.len() > 1, "fixture needs a second track");
+        for t in [0usize, 1] {
+            app.fx_rows[t].clear();
+        }
+        app.fx_rows[1].push(ChainRow::Vst {
+            bypass: false,
+            sc_srcs: 0,
+            path: "/v711".into(),
+            kind: crate::vsthost::VstKind::V2,
+            plugin_id: None,
+            name: "v711host".into(),
+            params: vec![],
+            entry: Some(entry.clone()),
+            state: None,
+            open_rx: None,
+            program: None,
+        });
+        app.params_win = Some(GuiTarget::Chain(1, 0));
+        for _ in 0..3 {
+            kit_clear();
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        kit_clear();
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let vm = app.overlay_vm();
+        assert!(vm.params.len() >= 2, "hosted rows recorded: {}", vm.params.len());
+        let (hz, mode) = (vm.params[0], vm.params[1]);
+        assert_eq!(hz.kind, crate::theme::overlay::PARAM_KIND_SLIDER, "slider row kind");
+        assert_eq!(mode.kind, crate::theme::overlay::PARAM_KIND_PICKER, "enum picker row kind");
+        assert!(vm.params.iter().all(|p| p.track == 1), "owning track recorded: {:?}", vm.params);
+        assert!((hz.norm - entry.params().get(0)).abs() < 1e-4, "slider norm == painted value ({} vs {})", hz.norm, entry.params().get(0));
+        assert!(hz.norm > 0.0, "norm is no longer the 0.0 placeholder");
+        assert_eq!(mode.norm, 0.0, "picker at choice 0");
+        // A drag moves the painted value AND the VM norm follows.
+        let row = *kit_probe("V74hz").first().expect("hosted slider row");
+        let p0 = egui::pos2(row.min.x + 60.0, row.center().y);
+        let before = hz.norm;
+        let _ = v338_frame(&mut app, &ctx, vec![moved(p0)]);
+        let _ = v338_frame(&mut app, &ctx, vec![btn(p0, egui::PointerButton::Primary, true)]);
+        let pm = egui::pos2(p0.x + 40.0, p0.y);
+        let _ = v338_frame(&mut app, &ctx, vec![moved(pm), btn(pm, egui::PointerButton::Primary, true)]);
+        let _ = v338_frame(&mut app, &ctx, vec![btn(pm, egui::PointerButton::Primary, false)]);
+        let _ = v338_frame(&mut app, &ctx, vec![]);
+        let after = app.overlay_vm().params[0];
+        assert!(after.norm > before + 0.02, "vm norm follows the drag ({before} -> {})", after.norm);
+        assert!((after.norm - entry.params().get(0)).abs() < 1e-4, "vm norm == the param after the drag");
+        // `param.row` anchoring (`p.track == t`) now has a hit for track 1
+        // and a miss for track 0 (the placeholder resolved only T=0).
+        assert!(vm.params.iter().any(|p| p.track == 1 && p.rect.width() > 1.0));
+        assert!(!vm.params.iter().any(|p| p.track == 0));
     }
 
     /// Analog sets the four `chrome.knob_*` tokens, so the SCRIPT `tr_knob`
