@@ -1325,9 +1325,4 @@ fn v860_mcp_scope_private_items_stay_private() {
             assert!(!widened, "{file}: `{d}` was re-widened to pub - it has no external caller (v860)");
         }
     }
-    // InProcess is the test-only transport: its declaration is cfg(test)-gated.
-    let sc = include_str!("script.rs");
-    let at = sc.find(concat!("struct In", "Process<'a>")).expect("InProcess decl");
-    let before: Vec<&str> = sc[..at].lines().rev().take(3).collect();
-    assert!(before.iter().any(|l| l.trim() == "#[cfg(test)]"), "InProcess must stay cfg(test): {before:?}");
 }

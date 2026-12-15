@@ -3,8 +3,9 @@
 //!
 //! A script is DATA (JSON Lines): a header + `call` / `set` / `assert`
 //! steps that drive the SAME surface the MCP exposes. The interpreter is
-//! generic over a [`Transport`]; `InProcess` (test-only) runs it through the real
-//! dispatcher (`rpc::dispatch`) on a live `App` — never around it. The
+//! generic over a [`Transport`]; the in-process test transport (`InProcess`, in
+//! `script/tests.rs`) runs it through the real dispatcher (`rpc::dispatch`) on a
+//! live `App` — never around it. The
 //! HTTP transport and the `--run-script` CLI shim live in `script_cli.rs`
 //! (t_68f91f62); `for`/`poll` loops are parsed here.
 //!
@@ -23,11 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
-#[cfg(test)]
-use super::rpc;
 use super::tools::ToolDef;
-#[cfg(test)]
-use crate::ui::App;
 
 /// Whole-script cap on steps (design §3).
 const MAX_STEPS: usize = 10_000;
@@ -979,18 +976,6 @@ pub enum TransportError {
 /// never touches `App` directly.
 pub trait Transport {
     fn send(&mut self, req: &Value) -> Result<Value, TransportError>;
-}
-
-/// The in-process transport: the REAL dispatcher on a live `App`. Test-only:
-/// production scripts reach the app over `script_cli::HttpTransport`.
-#[cfg(test)]
-pub(crate) struct InProcess<'a>(pub &'a mut App);
-
-#[cfg(test)]
-impl Transport for InProcess<'_> {
-    fn send(&mut self, req: &Value) -> Result<Value, TransportError> {
-        rpc::dispatch(req, self.0).ok_or_else(|| TransportError::Failed("the dispatcher returned no reply".into()))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
