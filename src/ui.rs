@@ -41183,21 +41183,32 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // ("loop" / "current longest" sat off-screen). It rides the shared
         // `kit::solid_scroll` horizontally: the bar paints ONLY while the
         // row overflows. `TOOLBAR_SCROLL_EXTENT` = (content, viewport).
-        let tb_out = ui
-            .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                crate::kit::solid_scroll(
-                    ui,
-                    |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, true]),
-                    |ui| grid_toolbar(ui, app),
-                )
-            })
-            .inner;
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                egui::Id::new(TOOLBAR_SCROLL_EXTENT),
-                (tb_out.content_size, tb_out.inner_rect.size()),
-            )
-        });
+        // The scroll wrapper engages only once a frame has MEASURED the
+        // row wider than its fence (`TOOLBAR_SCROLL_EXTENT.0`): while the
+        // row fits, layout is byte-identical to the pre-scroll toolbar
+        // (a scroll area's first-frame sizing pass shifts every row below).
+        let tb_prev: Option<(egui::Vec2, egui::Vec2)> =
+            ui.ctx().data(|d| d.get_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT)));
+        let tb_wrap = tb_prev.is_some_and(|(c, _)| c.x > rect.width() + 0.5);
+        let ext = if tb_wrap {
+            let o = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    crate::kit::solid_scroll(
+                        ui,
+                        |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, true]),
+                        |ui| grid_toolbar(ui, app),
+                    )
+                })
+                .inner;
+            (o.content_size, o.inner_rect.size())
+        } else {
+            let o = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                grid_toolbar(ui, app);
+            });
+            (o.response.rect.size(), rect.size())
+        };
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), ext));
         let start2 = ui.cursor().min;
         let rect2 = egui::Rect::from_min_max(start2, fence.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
