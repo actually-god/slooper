@@ -556,6 +556,36 @@ mod tests {
         );
     }
 
+    /// v870 (t_8709cf2d): the v259 real-CLAP evidence step is BLOCKING.
+    /// It ran continue-on-error until the output of three consecutive
+    /// windows-native runs proved a real cargo run (`evidence: painted
+    /// 913x569` + CLAP-EVIDENCE-GREEN). A continue-on-error step reports
+    /// `success` on script failure, so re-adding it would silently
+    /// un-gate Windows CLAP hosting. Also pins that the step still derives
+    /// its verdict from the OUTPUT (evidence-line grep + sentinel).
+    #[test]
+    fn v870_clap_evidence_step_is_blocking() {
+        let wf = w11_repo_file(".github/workflows/ci.yml");
+        let name = concat!("- name: Real CLAP editor evidence", " (v259");
+        let start = wf.find(name).expect("CLAP evidence step anchor");
+        let rest = &wf[start + name.len()..];
+        let end = rest.find("\n      - name:").expect("next step anchor");
+        let step = &rest[..end];
+        let coe = concat!("continue-on-error", ":");
+        let active_coe: Vec<&str> =
+            step.lines().filter(|l| !l.trim_start().starts_with('#') && l.contains(coe)).collect();
+        assert!(active_coe.is_empty(), "CLAP evidence step must be blocking (v870): {active_coe:?}");
+        let active = |needle: &str| {
+            step.lines().any(|l| !l.trim_start().starts_with('#') && l.contains(needle))
+        };
+        assert!(active("grep -q \"evidence: painted\""), "verdict must come from the output evidence line");
+        assert!(active("echo \"CLAP-EVIDENCE-GREEN\""), "sentinel line must stay");
+        assert!(active("exit 1"), "failure paths must exit nonzero");
+        // Sibling steps stay as they were: the full lib suite is blocking too.
+        let full = wf.find("- name: Full lib suite (BLOCKING").expect("full-suite anchor");
+        assert!(start < full, "evidence step precedes the full suite");
+    }
+
     /// v376 (t_2895d794): the v84 doctrine — "every lib-suite run is wrapped
     /// by scripts/ci-suite-guard.sh" — must be TRUE in ci.yml, not
     /// aspirational. A bare `cargo test` step false-greens a dead pin when
@@ -565,7 +595,7 @@ mod tests {
     /// with a stated premise (mirrored in the ci.yml comment): `--no-run`
     /// (compile-only — no `test result:` line can exist, so the guard's
     /// missing-summary rule would FALSE-FAIL it) and the v259 CLAP-evidence
-    /// step (win job, continue-on-error; its evidence-line verdict rules out
+    /// step (win job, BLOCKING since v870; its evidence-line verdict rules out
     /// skip-paths AND filtered-out vacuity, which a 0-passed/filtered-out
     /// summary line would pass).
     #[test]
