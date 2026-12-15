@@ -306,7 +306,7 @@
   //                                      //   plates), master.meter|fader,
   //                                      //   param.row, topbar.status
   //                                      //   (protected — refused)
-  //           "track": 0,                // int or "=expr" (0..=63)
+  //           "track": 0,                // int or "=expr" (a track index)
   //           "point": "center"          // center|top|bottom|left|right
   //         } ],
   //       "primitives": [                // ≤ 64/element, ≤ 1024 total
@@ -366,7 +366,7 @@
   // }                                     //   are rejected on these two kinds
 
   // ---------------------------------------------------------------------
-  // SUGGEST WINDOWS — a starting point only; the Settings ▸ Windows button
+  // SUGGEST WINDOWS — a starting point only; the Settings ▸ GUI ▸ apply theme windows button
   // applies them through the normal toggles and saves config. Never
   // automatic. Keys: show_rack, show_mixer, show_midi, show_binds,
   // show_drums, show_master.
