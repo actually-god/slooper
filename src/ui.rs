@@ -18577,14 +18577,13 @@ impl App {
                         .on_hover_text("Snap every note onto the quantize grid")
                         .clicked()
                     {
-                        // Byte-identical to the pre-v389 `PPQ*4/steps` for the
-                        // built-ins (= denom_ticks at 4*PPQ); see the card
-                        // finding: that is 4x a true 1/N step at PPQ=480.
-                        let step = quantize::denom_ticks(PPQ as u32 * 4, self.q_denom());
+                        // t_2df579a7: `denom_ticks` takes ticks per BEAT (PPQ);
+                        // the old `PPQ*4` snapped to 4x the selected grid.
+                        let step = quantize::denom_ticks(PPQ as u32, self.q_denom());
                         let n = roll.pat.notes.len();
                         roll.pat.quantize_grid(step, true);
                         roll.changed = true;
-                        self.status = format!("quantized {n} note(s) to the grid");
+                        self.status = format!("quantized {n} note(s) to {}", self.q_label());
                     }
                     // v59 (backlog S6): the roll's OWN snap switch — the
                     // SAME app state as the grid header's (the metro
@@ -52075,7 +52074,7 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         let _canvas = open_roll_headless(&mut app, &ctx);
-        let step = (PPQ as u32 * 4 / SUBDIVISIONS[app.q_sub].0.max(1)).max(1);
+        let step = quantize::denom_ticks(PPQ as u32, app.q_denom());
         assert!(step >= 4, "grid step {step}");
         let half = step / 2;
         // below / above / exactly-on the midpoint, plus length cases.
@@ -52119,6 +52118,32 @@ mod tests {
         // quantize_grid itself is pinned in midipat::tests::v303_*).
         let end = roll.pat.notes.iter().map(|n| n.start + n.len).max().unwrap();
         assert_eq!(roll.pat.len_ticks, end);
+    }
+
+    /// t_2df579a7 (v920): the quantize button snaps to a TRUE 1/N step -
+    /// "sixteenth note" = 120 ticks (was 480 = a quarter), custom 1/7 = 274.
+    #[test]
+    fn v920_roll_quantize_button_uses_true_grid_step() {
+        let mut app = headless_app("v920rollq");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let _canvas = open_roll_headless(&mut app, &ctx);
+        app.q_sub = SUBDIVISIONS.iter().position(|s| s.1 == "sixteenth note").unwrap();
+        app.q_custom = None;
+        assert_eq!(quantize::denom_ticks(PPQ as u32, app.q_denom()), PPQ as u32 / 4);
+        {
+            let roll = app.piano_roll.as_mut().unwrap();
+            roll.pat.notes.clear();
+            roll.pat.notes.push(crate::midipat::Note {
+                ch: 0, note: 60, vel: 100, press: 0, start: 130, len: 100, bend: None,
+            });
+        }
+        let q = galley_at_last(&mut app, &ctx, "quantize").expect("quantize button").center();
+        frame(&mut app, &ctx, vec![moved(q), btn_btn(q, true)]);
+        frame(&mut app, &ctx, vec![btn_btn(q, false)]);
+        let n = app.piano_roll.as_ref().unwrap().pat.notes[0].clone();
+        assert_eq!((n.start, n.len), (120, 120), "1/16 = 120 ticks, not a quarter");
+        assert!(app.status.contains("sixteenth note"), "{}", app.status);
     }
 
     #[test]
@@ -122525,7 +122550,7 @@ mod tests {
         };
         assert_eq!(hits(concat!("sec_per_beat * quantize::BEATS_PER_WHOLE as f64 / self.", "snap_denom() as f64")), 1, "roll step_sec");
         assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
-        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32 * 4, self.", "q_denom())")), 1, "roll quantize button");
+        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "snap_denom())")), 1, "snap_unit");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "q_denom())")), 1, "q_unit");
     }
