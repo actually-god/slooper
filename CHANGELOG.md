@@ -64,6 +64,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   bent one no longer inherits the old bend. A plugin that ignores MIDI
   channels plays the exact chord; one that routes by channel plays the
   rotated notes on other parts.
+- **The MCP endpoint token now comes from the operating system's secure random generator.** It was derived from the clock, process id and an address, which left far fewer than 128 bits of real randomness. The token is still 32 lowercase hex characters, so nothing that reads it changes.
 
 ### Added
 
