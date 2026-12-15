@@ -501,13 +501,14 @@ pub fn spec_bar_geometry(width: f32) -> (usize, f32) {
 /// v274: display cell → bar index (cell CENTER in bar), in EXACT
 /// integer math — `floor((2c+1)·n_bars / (2·n_cells))`. Contiguous,
 /// monotone, every cell mapped; no float drift at grid boundaries.
+#[cfg(test)] // v590: the painters only need the inverse (`spec_bar_first_cell`); this forward map is the pins' reference law
 pub fn spec_bar_of_cell(c: usize, n_cells: usize, n_bars: usize) -> usize {
     let n = (2 * c as i64 + 1) * n_bars as i64 / (2 * n_cells as i64);
     n as usize
 }
 
 /// v274: the FIRST display cell of bar `j` — the exact inverse of
-/// [`spec_bar_of_cell`]: `ceil((2j·n_cells − n_bars) / (2·n_bars))`,
+/// `spec_bar_of_cell` (test-only reference map): `ceil((2j·n_cells − n_bars) / (2·n_bars))`,
 /// clamped to [0, n_cells]. `j == n_bars` returns `n_cells`. The
 /// painter max-holds the cells `[first(j), first(j+1))` per bar.
 pub fn spec_bar_first_cell(j: usize, n_cells: usize, n_bars: usize) -> usize {
@@ -3337,5 +3338,21 @@ mod tests {
             "frames_available must never be plain pub (v345)"
         );
         assert!(src.contains(concat!("pub(crate) fn ", "frames_available(")));
+    }
+
+    /// v590 (card t_97933ecc) dead-surface pin: `spec_bar_of_cell` has
+    /// zero production callers (the painters use `spec_bar_first_cell`),
+    /// so it is `#[cfg(test)]` — it must not creep back into the shipped
+    /// public surface. Needles concat!-split (vacuity doctrine).
+    #[test]
+    fn v590_spec_bar_of_cell_is_test_only() {
+        let src = include_str!("meter.rs");
+        let at = src.find(concat!("pub fn ", "spec_bar_of_cell(")).expect("def present");
+        let attr_line = src[..at].lines().last().unwrap_or("");
+        let prev = src[..at].trim_end().lines().last().unwrap_or("");
+        assert!(
+            prev.trim_start().starts_with(concat!("#[cfg(", "test)]")) || attr_line.contains(concat!("cfg(", "test)")),
+            "spec_bar_of_cell must stay test-gated (v590): {prev}"
+        );
     }
 }
