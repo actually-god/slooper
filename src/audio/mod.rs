@@ -228,6 +228,22 @@ impl TrackFx {
         self.slots.is_empty()
     }
 
+    /// v710 (card t_473f1089): total REPORTED plugin latency of this chain
+    /// in samples — every non-bypassed hosted-plugin slot's
+    /// `StageEntry::latency_samples` summed (scripts report 0; a bypassed
+    /// slot is skipped exactly as the passes skip it; a dead plugin is a
+    /// dry passthrough and adds none).
+    pub fn latency_samples(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter(|s| !s.bypass)
+            .map(|s| match &s.kind {
+                FxKind::Vst(e) if !e.is_dead() => e.latency_samples() as u64,
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// True when any slot hosts a plugin: the track's chain must run
     /// block-wise (plugins consume whole buffers), not per sample.
     pub fn has_vst(&self) -> bool {
@@ -1039,6 +1055,11 @@ pub struct Backend {
     /// to headless pins (under SLOOPER_NULL_AUDIO the manager thread is
     /// gone, so `engine.assets()` can never show the command landing).
     pub set_project_pushes: Arc<AtomicU64>,
+    /// v680: count of transport-toggle commands (`Cmd::PlayAll` / `Cmd::StopAll`)
+    /// sent through `cmd` — the headless-observable half of a transport key
+    /// (under SLOOPER_NULL_AUDIO the manager thread is gone, so
+    /// `engine.transport_on()` never moves and cannot prove a Space fired).
+    pub transport_cmds: Arc<AtomicU64>,
     /// v251: a live clone of the backend's event sender (its events go
     /// nowhere new — same channel) so tests/CI can hand off a probe event
     /// through the real ping seam.
@@ -1064,6 +1085,7 @@ impl Backend {
         let midi_drops = Arc::new(AtomicU64::new(0));
         let rt = Arc::new(RtStats::default());
         let set_project_pushes = Arc::new(AtomicU64::new(0));
+        let transport_cmds = Arc::new(AtomicU64::new(0));
         let engine = Engine::new();
         let (t_gain, t_peak, t_meter, t_xruns, t_midi_drops, t_rt, t_engine) = (
             gain.clone(),
@@ -1103,6 +1125,7 @@ impl Backend {
             rt,
             engine,
             set_project_pushes,
+            transport_cmds,
             evt_wake,
             thread: Some(thread),
         }
@@ -1114,6 +1137,9 @@ impl Backend {
         // thread (headless tests) — see `set_project_pushes`.
         if matches!(c, Cmd::SetProject { .. }) {
             self.set_project_pushes.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(c, Cmd::PlayAll | Cmd::StopAll) {
+            self.transport_cmds.fetch_add(1, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(c);
     }
@@ -4272,6 +4298,12 @@ struct ClipEntry {
     xf_span: [f32; MAX_XF_R],
     xf_hi: [bool; MAX_XF_R],
     xf_n: u8,
+    /// v790 (live look-ahead PDC): timeline position of output sample `i`
+    /// minus `p0 + i` — the fades / overlap ramps evaluate at the SOURCE
+    /// timeline, which a latent track reads `lead` samples ahead (and,
+    /// across a loop wrap, from the loop start). 0 for every dry track =
+    /// the historic expression bit-for-bit.
+    shift: i64,
 }
 
 /// v219: inline overlap-ramp slots per clip entry (see `ClipEntry`).
@@ -4336,8 +4368,34 @@ unsafe impl Send for ClipEntry {}
 /// chain is never advanced).
 fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: &[f32]) {
     if let Some(e) = e {
-        let src = chunk.to_vec();
-        e.process_with_sc(&src, sc, chunk);
+        let lat = e.latency_samples() as usize;
+        // v710: bounded slices — the entry's input ring holds 64 Ki samples
+        // and ONE longer call silently drops the OLDEST input (a 300k-sample
+        // render came back ~235k samples early: every export longer than
+        // ~1.4 s through a hosted plugin was misaligned). VST_BLOCK
+        // multiples keep the plugin's internal block grid unchanged.
+        const SLICE: usize = crate::vsthost::VST_BLOCK * 16;
+        // v710 (card t_473f1089): plugin-delay compensation for the OFFLINE
+        // passes. A plugin reporting `lat` samples of latency emits
+        // input[k] at output[k + lat]: feed `lat` extra zeros after the
+        // span and DISCARD the first `lat` output samples, so the rendered
+        // span stays sample-aligned with the dry path (the live
+        // monitor/playback path only reports the figure). lat == 0 is the
+        // historic pass bit-for-bit. The side-chain feed keeps the SAME
+        // absolute window as the input slice (short feed = silence tail).
+        let n = chunk.len();
+        let mut src = Vec::with_capacity(n + lat);
+        src.extend_from_slice(chunk);
+        src.resize(n + lat, 0.0);
+        let mut out = vec![0.0f32; n + lat];
+        let mut at = 0usize;
+        while at < src.len() {
+            let end = (at + SLICE).min(src.len());
+            let scs: &[f32] = if at < sc.len() { &sc[at..end.min(sc.len())] } else { &[] };
+            e.process_with_sc(&src[at..end], scs, &mut out[at..end]);
+            at = end;
+        }
+        chunk.copy_from_slice(&out[lat..lat + n]);
     }
 }
 
@@ -4540,10 +4598,33 @@ fn render_midi_any(
         }
         SynthHandle::Vst(e) => {
             if let Some(pv) = spawn_entry_private(&**e, sr) {
-                render_midi_vst(&*pv, ev, from, len, out, tp);
+                render_midi_vst_aligned(&*pv, ev, from, len, out, tp);
             }
         }
     }
+}
+
+/// v710 (card t_473f1089): latency-compensated VSTi bounce. A VSTi reporting
+/// `lat` samples sounds each note-on `lat` samples late; the offline bounce
+/// renders `lat` extra samples and discards the first `lat`, so notes land
+/// on the grid. `lat == 0` is `render_midi_vst` bit-for-bit.
+fn render_midi_vst_aligned(
+    e: &dyn crate::vsthost::StageEntry,
+    ev: &[(u64, u8, u8, u8, u8)],
+    from: u64,
+    len: usize,
+    out: &mut [f32],
+    tp: &crate::vsthost::HostTransport,
+) {
+    let lat = e.latency_samples() as usize;
+    if lat == 0 {
+        render_midi_vst(e, ev, from, len, out, tp);
+        return;
+    }
+    let n = out.len();
+    let mut tmp = vec![0.0f32; n + lat];
+    render_midi_vst(e, ev, from, len, &mut tmp, tp);
+    out.copy_from_slice(&tmp[lat..lat + n]);
 }
 
 fn render_midi_vst(
@@ -7398,16 +7479,56 @@ impl Proc {
         }
     }
 
+    /// v790 (card t_c80477b7): per-track live look-ahead for plugin-delay
+    /// compensation. A track gets `lead = TrackFx::latency_samples()`
+    /// only when its chain hosts a plugin, is not bypassed, and nobody
+    /// else taps its PRE-chain sum — a routing sender, a routing receiver
+    /// or a sidechain source would hear the dry clip `lead` early / the
+    /// mix would drift against its own tap (those keep the v710 report-only
+    /// behaviour). Stack array, atomics only: no RT allocation.
+    fn pdc_leads(&self, sc_src_any: u128) -> [u32; MAX_LOOPS] {
+        let mut lead = [0u32; MAX_LOOPS];
+        let mut any = false;
+        for (t, l) in lead.iter_mut().enumerate() {
+            let fx = &self.fx_cache[t];
+            if fx.is_empty() || !fx.has_vst() {
+                continue;
+            }
+            *l = fx.latency_samples().min(u32::MAX as u64) as u32;
+            any |= *l != 0;
+        }
+        if !any {
+            return lead;
+        }
+        let mut recv = 0u128;
+        for t in 0..MAX_LOOPS {
+            recv |= self.engine.track_route(t);
+        }
+        for (t, l) in lead.iter_mut().enumerate() {
+            if *l != 0
+                && (self.engine.chain_on[t].load(Ordering::Relaxed) == 0
+                    || self.engine.track_route(t) != 0
+                    || (recv >> t) & 1 != 0
+                    || (sc_src_any >> t) & 1 != 0)
+            {
+                *l = 0;
+            }
+        }
+        lead
+    }
+
     fn collect_clips(
         &self,
         p0: u64,
         n: usize,
         hold_mask: u128,
         sc_src_mask: u128,
+        look: (&[u32; MAX_LOOPS], (u64, u64)),
         entries: &mut Vec<ClipEntry>,
     ) {
+        // v790: (per-track look-ahead, looping-transport wrap region).
+        let (lead, wrap) = look;
         entries.clear();
-        let span_end = p0.saturating_add(n as u64);
         for (t, track) in self.arr.tracks.iter().enumerate() {
             // v32 R7: a just-muted track keeps its window while its release
             // ramp is running (hold_mask) — else the fade has nothing to
@@ -7423,6 +7544,11 @@ impl Proc {
             }
             // v219: serial counts EVERY clip of the walk (empty/MIDI ones
             // too) — the exact order `track_xf_serial_pairs` numbered.
+            // v790: this track's read windows for the block — ONE segment
+            // `(timeline start, out offset, len)` normally; a latent
+            // track (`lead` > 0) reads `lead` samples ahead and, when the
+            // looping transport wraps inside the look-ahead, TWO.
+            let (segs, nseg) = clip_read_segments(p0, n, lead[t] as u64, wrap);
             let mut serial = 0u32;
             for lane in &track.lanes {
                 for cl in &lane.clips {
@@ -7433,10 +7559,12 @@ impl Proc {
                         _ => continue,
                     };
                     let alen = data.len() as u64;
-                    // Clip window on the timeline vs. this block.
+                    for &(seg_t0, out_off, seg_n) in &segs[..nseg] {
+                    let span_end = seg_t0.saturating_add(seg_n as u64);
+                    // Clip window on the timeline vs. this segment.
                     let c0 = cl.pos;
                     let c1 = cl.end(alen);
-                    let w0 = c0.max(p0);
+                    let w0 = c0.max(seg_t0);
                     let w1 = c1.min(span_end);
                     // Only the part backed by SOURCE data contributes; a
                     // trimmed start (`cut`) shifts the read offset, and a
@@ -7477,8 +7605,8 @@ impl Proc {
                         entries.push(ClipEntry {
                             track: t as u8,
                             ptr: base,
-                            i0: (wd0 - p0) as usize,
-                            i1: (wd1 - p0) as usize,
+                            i0: out_off + (wd0 - seg_t0) as usize,
+                            i1: out_off + (wd1 - seg_t0) as usize,
                             gain: cl.gain,
                             pos: cl.pos,
                             fi_end: if fi > 0 { cl.data_start() + fi } else { 0 },
@@ -7491,12 +7619,45 @@ impl Proc {
                             xf_span,
                             xf_hi,
                             xf_n,
+                            shift: seg_t0 as i64 - (p0 + out_off as u64) as i64,
                         });
+                    }
                     }
                 }
             }
         }
     }
+}
+
+/// v790 (card t_c80477b7, live look-ahead PDC): the timeline windows one
+/// track's clips are READ from for the block `[p0, p0 + n)`. Returns up to
+/// two `(timeline start, output offset, len)` segments (stack only).
+/// `lead` = the track chain's reported plugin latency: the plugin emits
+/// `input[k]` at `output[k + lead]`, so feeding it the source `lead`
+/// samples AHEAD lands the sound on the grid. `wrap = (ls, le)` is the
+/// looping transport region (`(0, 0)` = not looping): a read running
+/// past `le` continues from `ls`, so a loop stays seamless. `lead == 0`
+/// is the identity `[(p0, 0, n)]` — dry tracks are bit-identical.
+fn clip_read_segments(p0: u64, n: usize, lead: u64, wrap: (u64, u64)) -> ([(u64, usize, usize); 2], usize) {
+    let t0 = p0.saturating_add(lead);
+    let (ls, le) = wrap;
+    if lead == 0 || le <= ls || t0.saturating_add(n as u64) <= le {
+        return ([(t0, 0, n), (0, 0, 0)], 1);
+    }
+    // The look-ahead window crosses the loop end: head up to `le`, tail
+    // from the loop start (modulo the region for a lead longer than it).
+    let region = le - ls;
+    if t0 >= le {
+        let t = ls + (t0 - le) % region;
+        let first = ((le - t) as usize).min(n);
+        return if first >= n {
+            ([(t, 0, n), (0, 0, 0)], 1)
+        } else {
+            ([(t, 0, first), (ls, first, n - first)], 2)
+        };
+    }
+    let head = (le - t0) as usize;
+    ([(t0, 0, head), (ls, head, n - head)], 2)
 }
 
 /// v431: the project exactly as pushed (assets, arrangement, length).
@@ -8199,7 +8360,11 @@ impl Proc {
         let mut entries = std::mem::take(&mut self.clip_buf);
         entries.clear();
         if clip_sound || env_held {
-            self.collect_clips(p0, block_n, env_mask, sc_src_any, &mut entries);
+            // v790: per-track look-ahead = the chain's reported plugin
+            // latency, for tracks whose pre-chain sum nobody else taps.
+            let lead = self.pdc_leads(sc_src_any);
+            let wrap = if advance && looping { (ls, le) } else { (0, 0) };
+            self.collect_clips(p0, block_n, env_mask, sc_src_any, (&lead, wrap), &mut entries);
         }
         // MIDI pattern clips of this block, rendered per track through the
         // track's synth into `midi_scratch` (mixed in the sample loop).
@@ -9097,7 +9262,7 @@ impl Proc {
                     for e in entries.iter() {
                         if i >= e.i0 && i < e.i1 {
                             let mut v = unsafe { *e.ptr.add(i - e.i0) } * e.gain;
-                            let s = p0 + i as u64;
+                            let s = (p0 as i64 + i as i64 + e.shift) as u64;
                             if s < e.fi_end {
                                 v *= (s - e.pos) as f32 * e.fi_step;
                             } else if s >= e.fo_start {
@@ -12415,7 +12580,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         v281_proc(e, 0)
     }
 
-    fn v117_run_blocks(p: &mut Proc, len: usize, n: usize) -> Vec<f32> {
+    pub(super) fn v117_run_blocks(p: &mut Proc, len: usize, n: usize) -> Vec<f32> {
         let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut out = vec![0.0f32; len];
         let mut b = 0;
@@ -17868,6 +18033,7 @@ mod w12g_tests {
             xf_span: [100.0, 100.0, 0.0, 0.0],
             xf_hi: [true, false, false, false],
             xf_n: 2,
+            shift: 0,
         };
         let cfg = ClipXfCfg { id: 0, nodes: std::sync::Arc::new([]) };
         assert_eq!(clip_xf_gain(&cfg, &e, 50), 1.0, "outside every window");
@@ -18113,6 +18279,7 @@ mod w12g_tests {
             xf_span: [100.0, 0.0, 0.0, 0.0],
             xf_hi: [true, false, false, false],
             xf_n: 1,
+            shift: 0,
         };
         let pairs = vec![(9usize, 7usize, 100u64, 200u64)];
         for s in [100u64, 133, 160, 199] {
@@ -19252,5 +19419,431 @@ mod v520_tests {
                 .contains(concat!("pv.set_transport(&crate::vsthost::", "HostTransport::from_sync(sync));"))),
             "offline chain pass pushes the pass transport"
         );
+    }
+}
+
+#[cfg(test)]
+mod v710_tests {
+    //! v710 (card t_473f1089): plugin-delay compensation. Fixed-latency
+    //! (100-sample delay) fixtures per format under tests/fixtures/v710
+    //! (scripts/porting/v710_build_fixtures.sh): VST2 `initialDelay`,
+    //! VST3 `getLatencySamples`, CLAP `clap.latency`.
+    use super::*;
+    use crate::vsthost::{StageEntry, VstKind};
+
+    const SR: u32 = 48_000;
+    const LAT: u32 = 100;
+
+    fn fixture(file: &str) -> std::path::PathBuf {
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v710")
+            .join(file);
+        assert!(p.is_file(), "v710 fixture missing: {} (run scripts/porting/v710_build_fixtures.sh)", p.display());
+        p
+    }
+
+    /// (label, entry) for the three formats, opened fresh each call.
+    fn open_fmt(fmt: &str) -> Arc<dyn StageEntry> {
+        match fmt {
+            "vst2" => {
+                let f = if cfg!(windows) { "v710-lat-vst2.dll" } else { "v710-lat-vst2.so" };
+                crate::vsthost::open(&fixture(f), VstKind::V2, SR, None).expect("vst2 opens").entry
+            }
+            "vst3" => {
+                let f = if cfg!(windows) { "v710-lat-vst3.dll" } else { "v710-lat-vst3.so" };
+                crate::vsthost::open(&fixture(f), VstKind::V3, SR, None).expect("vst3 opens").entry
+            }
+            _ => {
+                let f = if cfg!(windows) { "v710-lat-win.clap" } else { "v710-lat.clap" };
+                crate::vsthost::open_pid(
+                    &fixture(f),
+                    VstKind::Clap,
+                    Some("com.slooper.fixture-lat"),
+                    SR,
+                    None,
+                    None,
+                )
+                .expect("clap opens")
+                .entry
+            }
+        }
+    }
+
+    fn argmax(v: &[f32]) -> (usize, f32) {
+        v.iter()
+            .enumerate()
+            .fold((0, 0.0f32), |m, (i, x)| if x.abs() > m.1 { (i, x.abs()) } else { m })
+    }
+
+    fn impulse(n: usize, at: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; n];
+        v[at] = 1.0;
+        v
+    }
+
+    const FMTS: [&str; 3] = ["vst2", "vst3", "clap"];
+
+    /// Every format reports its fixture's latency (negative control: the
+    /// latency-free fixtures of other families report 0).
+    #[test]
+    fn v710_each_format_reports_its_latency() {
+        for f in FMTS {
+            let e = open_fmt(f);
+            assert_eq!(e.latency_samples(), LAT, "{f}: reported latency");
+        }
+        // Negative control: plugins that report nothing stay at 0.
+        let w6 = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/w6").join(
+            if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" },
+        );
+        let z = crate::vsthost::open(&w6, VstKind::V2, SR, None).expect("w6 opens").entry;
+        assert_eq!(z.latency_samples(), 0, "initialDelay 0 reports 0");
+    }
+
+    /// Vacuity guard: the fixtures REALLY delay by LAT samples when driven
+    /// raw (so the compensation below is what restores alignment).
+    #[test]
+    fn v710_fixture_really_delays_raw() {
+        for f in FMTS {
+            let e = open_fmt(f);
+            let inp = impulse(2048, 700);
+            let mut out = vec![0.0f32; 2048];
+            e.process(&inp, &mut out);
+            let (at, pk) = argmax(&out);
+            assert!(pk > 0.5, "{f}: impulse came out (peak {pk})");
+            assert_eq!(at, 700 + LAT as usize, "{f}: raw output is LAT samples late");
+        }
+    }
+
+    /// The offline chain pass (export / stem / clip render single source)
+    /// compensates: the impulse lands on its own sample.
+    #[test]
+    fn v710_offline_chain_pass_is_sample_aligned() {
+        let e = Engine::new();
+        for f in FMTS {
+            let ent = open_fmt(f);
+            let chain = TrackFx {
+                slots: Arc::new(vec![FxSlot::vst(ent)]),
+            };
+            let mut buf = impulse(4096, 1000);
+            run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[]);
+            let (at, pk) = argmax(&buf);
+            assert!(pk > 0.5, "{f}: impulse survived the pass (peak {pk})");
+            assert_eq!(at, 1000, "{f}: compensated pass lands on the dry position");
+            assert!(
+                buf.iter().enumerate().all(|(i, x)| i == 1000 || x.abs() < 1e-6),
+                "{f}: nothing else sounds"
+            );
+        }
+    }
+
+    /// A long render (beyond the 64k entry rings) stays aligned too.
+    #[test]
+    fn v710_long_render_stays_aligned() {
+        let e = Engine::new();
+        let ent = open_fmt("vst3");
+        let chain = TrackFx {
+            slots: Arc::new(vec![FxSlot::vst(ent)]),
+        };
+        let mut buf = impulse(300_000, 250_000);
+        run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[]);
+        let (at, pk) = argmax(&buf);
+        assert!(pk > 0.5, "impulse survived (peak {pk})");
+        assert_eq!(at, 250_000);
+    }
+
+    /// Chain total = sum of NON-bypassed hosted slots; a bypassed slot adds
+    /// nothing and is skipped by the pass (alignment unchanged).
+    #[test]
+    fn v710_chain_latency_sums_and_skips_bypass() {
+        let a = open_fmt("vst2");
+        let b = open_fmt("clap");
+        let chain = TrackFx {
+            slots: Arc::new(vec![FxSlot::vst(a.clone()), FxSlot::vst(b.clone())]),
+        };
+        assert_eq!(chain.latency_samples(), 2 * LAT as u64, "two plugins sum");
+        let byp = TrackFx {
+            slots: Arc::new(vec![FxSlot::vst(a), FxSlot::vst(b).with_bypass(true)]),
+        };
+        assert_eq!(byp.latency_samples(), LAT as u64, "bypassed slot adds none");
+        assert_eq!(TrackFx { slots: Arc::new(vec![]) }.latency_samples(), 0, "empty = 0");
+        let e = Engine::new();
+        let mut buf = impulse(4096, 500);
+        run_chain_over(&chain, SR, &mut buf, &offline_sync(&e, SR, 0), &[], &[]);
+        assert_eq!(argmax(&buf).0, 500, "a two-plugin chain compensates the SUM");
+    }
+
+    /// Mock VSTi reporting 64 samples: each note-on at offset k sounds at
+    /// k + 64 (absolute). The offline MIDI bounce must put it back on k.
+    struct LatSynth {
+        lat: u32,
+        abs: std::sync::Mutex<usize>,
+        due: std::sync::Mutex<Vec<usize>>,
+    }
+    impl StageEntry for LatSynth {
+        fn name(&self) -> &str {
+            "v710-latsynth"
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("v710-latsynth")
+        }
+        fn spec(&self) -> &(std::path::PathBuf, VstKind) {
+            static S: std::sync::OnceLock<(std::path::PathBuf, VstKind)> = std::sync::OnceLock::new();
+            S.get_or_init(|| (std::path::PathBuf::from("v710-latsynth"), VstKind::V2))
+        }
+        fn kind(&self) -> VstKind {
+            VstKind::V2
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn descs(&self) -> &[crate::vsthost::VstParamDesc] {
+            &[]
+        }
+        fn params(&self) -> &Arc<crate::vsthost::VstParams> {
+            static P: std::sync::OnceLock<Arc<crate::vsthost::VstParams>> = std::sync::OnceLock::new();
+            P.get_or_init(|| crate::vsthost::VstParams::new(&[]))
+        }
+        fn has_editor(&self) -> bool {
+            false
+        }
+        fn latency_samples(&self) -> u32 {
+            self.lat
+        }
+        fn set_param(&self, _i: usize, _v: f32) {}
+        fn set_param_rt(&self, _i: usize, _v: f32) {}
+        fn process(&self, _i: &[f32], _o: &mut [f32]) {}
+        fn process_with_midi(&self, _i: &[f32], o: &mut [f32], events: &[(usize, [u8; 3])]) {
+            let mut abs = self.abs.lock().unwrap();
+            let mut due = self.due.lock().unwrap();
+            for (off, m) in events {
+                if m[0] & 0xF0 == 0x90 && m[2] > 0 {
+                    due.push(*abs + *off + self.lat as usize);
+                }
+            }
+            for (k, x) in o.iter_mut().enumerate() {
+                *x = if due.contains(&(*abs + k)) { 1.0 } else { 0.0 };
+            }
+            *abs += o.len();
+        }
+        fn all_notes_off(&self) {}
+        fn flush(&self) {}
+        fn midi_drops(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn v710_vsti_midi_bounce_is_compensated() {
+        let ev: [(u64, u8, u8, u8, u8); 2] = [(10, 3, 0, 60, 100), (700, 3, 0, 62, 100)];
+        let tp = crate::vsthost::HostTransport::idle();
+        for (lat, label) in [(64u32, "compensated"), (0, "negative control")] {
+            let s = LatSynth {
+                lat,
+                abs: Default::default(),
+                due: Default::default(),
+            };
+            let mut out = vec![0f32; 1024];
+            render_midi_vst_aligned(&s, &ev, 0, 1024, &mut out, &tp);
+            let hits: Vec<usize> = out.iter().enumerate().filter(|(_, x)| **x > 0.5).map(|(i, _)| i).collect();
+            assert_eq!(hits, vec![10, 700], "{label}: notes sit on their grid samples");
+        }
+    }
+
+    /// The compensation is wired at BOTH offline seams (source pins with
+    /// concat-split needles; the pass bodies are the unique call sites).
+    #[test]
+    fn v710_compensation_sources_wired() {
+        let src = include_str!("mod.rs");
+        let chunk = super::w4_tests::extract_fn(src, "fn vst_chunk(");
+        assert!(chunk.contains(concat!("e.latency", "_samples()")), "vst_chunk reads the latency");
+        assert!(chunk.contains(concat!("&out[lat", "..lat + n]")), "vst_chunk discards the pre-roll");
+        assert!(
+            chunk.contains(concat!("const SLICE: usize = ", "crate::vsthost::VST_BLOCK * 16")),
+            "vst_chunk feeds bounded slices"
+        );
+        let midi = super::w4_tests::extract_fn(src, "fn render_midi_vst_aligned(");
+        assert!(midi.contains(concat!("e.latency", "_samples()")), "VSTi bounce reads the latency");
+    }
+}
+
+#[cfg(test)]
+mod v790_tests {
+    //! v790 (card t_c80477b7): live look-ahead plugin-delay compensation.
+    //! The v710 fixed-latency fixture (100 samples) sits on track 0; track 1
+    //! is dry. Both play the same impulse clip through the REAL RT block
+    //! (`process_block`), mixed to one output.
+    use super::*;
+    use crate::arrange::{Arrangement, Clip};
+    use crate::vsthost::VstKind;
+
+    const SR: u32 = 48_000;
+    const LAT: usize = 100;
+    const AT: usize = 3000;
+
+    fn lat_entry() -> Arc<dyn crate::vsthost::StageEntry> {
+        let f = if cfg!(windows) { "v710-lat-vst3.dll" } else { "v710-lat-vst3.so" };
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v710").join(f);
+        assert!(p.is_file(), "v710 fixture missing: {}", p.display());
+        crate::vsthost::open(&p, VstKind::V3, SR, None).expect("vst3 fixture opens").entry
+    }
+
+    fn impulse_asset() -> Arc<[f32]> {
+        let mut v = vec![0.0f32; 8192];
+        v[AT] = 1.0;
+        Arc::from(v)
+    }
+
+    /// Live mix of the given tracks' impulse clips; returns the output.
+    /// `tweak` runs on the engine before the first block.
+    fn run(tracks: &[usize], latent: &[usize], tweak: impl FnOnce(&Arc<Engine>)) -> Vec<f32> {
+        let e = Arc::new(Engine::new());
+        e.set_sample_rate(SR);
+        let mut arr = Arrangement::new();
+        for &t in tracks {
+            arr.insert(t, 0, Clip::new(0, 0));
+        }
+        e.set_project(Arc::new(vec![impulse_asset()]), Arc::new(arr), 8192);
+        for &t in latent {
+            e.set_track_fx(
+                t,
+                TrackFx {
+                    slots: Arc::new(vec![FxSlot::vst(lat_entry())]),
+                },
+            );
+        }
+        tweak(&e);
+        e.set_transport(true);
+        let mut p = super::tests::v117_proc(&e);
+        super::tests::v117_run_blocks(&mut p, 6144, 1024)
+    }
+
+    fn hits(o: &[f32]) -> Vec<usize> {
+        o.iter().enumerate().filter(|(_, v)| v.abs() > 0.05).map(|(i, _)| i).collect()
+    }
+
+    /// The headline: a latent track's clip lands ON the grid, with the dry
+    /// track in the same live mix (one coincident impulse, not two).
+    #[test]
+    fn v790_latent_track_lands_on_the_grid_with_a_dry_track() {
+        let dry = hits(&run(&[1], &[], |_| {}));
+        assert_eq!(dry, vec![AT], "dry reference sits on its grid sample");
+        let mix = run(&[0, 1], &[0], |_| {});
+        assert_eq!(hits(&mix), vec![AT], "latent + dry impulses coincide at the grid sample: {:?}", hits(&mix));
+        let solo = run(&[0], &[0], |_| {});
+        assert_eq!(hits(&solo), vec![AT], "the latent track alone is on the grid too");
+    }
+
+    /// Negative control (also the documented limit): a track whose
+    /// pre-chain sum a sidechain taps keeps the v710 report-only
+    /// behaviour — the plugin delay is audible, proving the pin above is
+    /// not vacuous (the fixture REALLY delays by LAT).
+    #[test]
+    fn v790_sidechain_source_track_stays_report_only() {
+        // track 1 is keyed BY track 0 (set_sc_send names the receiver).
+        let o = run(&[0], &[0], |e| e.set_sc_send(1, 1u128 << 0));
+        assert_eq!(hits(&o), vec![AT + LAT], "SC-source latent track is LAT late, as before");
+    }
+
+    /// A routing sender (its pre-chain sum feeds another track) keeps today's
+    /// behaviour as well.
+    #[test]
+    fn v790_routing_sender_stays_report_only() {
+        let o = run(&[0], &[0], |e| {
+            e.set_track_route(0, 1u128 << 2, true);
+        });
+        // The destination track hears the dry pre-chain sum on the grid, the
+        // master leg hears the plugin output LAT late — exactly v710.
+        assert_eq!(hits(&o), vec![AT, AT + LAT], "a routing sender keeps its report-only behaviour");
+    }
+
+    /// Whole-chain bypass: no plugin runs, so no look-ahead (else the clip
+    /// would sound LAT early).
+    #[test]
+    fn v790_chain_bypass_reads_no_lookahead() {
+        let o = run(&[0], &[0], |e| e.chain_on[0].store(0, Ordering::Relaxed));
+        assert_eq!(hits(&o), vec![AT], "bypassed chain = dry clip on the grid, not early");
+    }
+
+    /// Read-window geometry: identity for lead 0; ahead by `lead`; a loop
+    /// wrap splits the read (head to the loop end, tail from its start).
+    #[test]
+    fn v790_read_segments_geometry() {
+        assert_eq!(clip_read_segments(1000, 256, 0, (0, 0)), ([(1000, 0, 256), (0, 0, 0)], 1));
+        assert_eq!(clip_read_segments(1000, 256, 100, (0, 0)), ([(1100, 0, 256), (0, 0, 0)], 1));
+        // Loop 0..1200: block 1000..1256 reads 1100..1356 -> wraps at 1200.
+        assert_eq!(clip_read_segments(1000, 256, 100, (0, 1200)), ([(1100, 0, 100), (0, 100, 156)], 2));
+        // Look-ahead window entirely past the loop end -> from the start.
+        assert_eq!(clip_read_segments(1150, 64, 100, (0, 1200)), ([(50, 0, 64), (0, 0, 0)], 1));
+        // Not wrapping inside the region: single segment.
+        assert_eq!(clip_read_segments(0, 256, 100, (0, 1200)), ([(100, 0, 256), (0, 0, 0)], 1));
+    }
+
+    /// Looping transport: the look-ahead read wraps to the loop start, so a
+    /// clip just after the loop head stays on the grid on every pass. The
+    /// FIRST pass loses it (cold start: the plugin was not primed — the
+    /// documented L-sample limit); passes 2+ are exact.
+    #[test]
+    fn v790_loop_wrap_keeps_the_grid() {
+        let e = Arc::new(Engine::new());
+        e.set_sample_rate(SR);
+        let mut v = vec![0.0f32; 2048];
+        v[20] = 1.0;
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, Clip::new(0, 0));
+        e.set_project(Arc::new(vec![Arc::from(v)]), Arc::new(arr), 2048);
+        e.set_track_fx(0, TrackFx { slots: Arc::new(vec![FxSlot::vst(lat_entry())]) });
+        e.set_loop_region(0, 2048);
+        e.set_loop_tl(true);
+        e.set_transport(true);
+        let mut p = super::tests::v117_proc(&e);
+        let o = super::tests::v117_run_blocks(&mut p, 6144, 1024);
+        assert_eq!(hits(&o), vec![2048 + 20, 4096 + 20], "passes 2+ land on the loop grid: {:?}", hits(&o));
+    }
+
+    /// Fades evaluate at the SOURCE timeline position: a latent track's
+    /// fade-in must match the dry track's sample-for-sample once the plugin
+    /// is primed (the shifted read must not shift the envelope).
+    #[test]
+    fn v790_fade_follows_the_source_timeline() {
+        let go = |latent: bool| {
+            let e = Arc::new(Engine::new());
+            e.set_sample_rate(SR);
+            let mut arr = Arrangement::new();
+            let mut c = Clip::new(0, 0);
+            c.fade_in = 1500;
+            arr.insert(0, 0, c);
+            e.set_project(Arc::new(vec![Arc::from(vec![0.25f32; 4096])]), Arc::new(arr), 4096);
+            if latent {
+                e.set_track_fx(0, TrackFx { slots: Arc::new(vec![FxSlot::vst(lat_entry())]) });
+            }
+            e.set_transport(true);
+            let mut p = super::tests::v117_proc(&e);
+            super::tests::v117_run_blocks(&mut p, 2048, 1024)
+        };
+        let (dry, lat) = (go(false), go(true));
+        assert!(dry[700] > 0.01 && dry[700] < dry[1400], "dry fade ramps up");
+        // Skip the cold-start window (the plugin's first LAT samples).
+        for i in 4 * LAT..2048 {
+            assert!((dry[i] - lat[i]).abs() < 1e-5, "sample {i}: dry {} vs latent {}", dry[i], lat[i]);
+        }
+    }
+
+    /// Source pins (active-line scan): the RT path uses the look-ahead
+    /// helpers and allocates nothing — stack arrays only.
+    #[test]
+    fn v790_rt_wiring_and_no_alloc() {
+        let src = include_str!("mod.rs");
+        let core = super::w4_tests::extract_fn(src, "fn process_block_core(");
+        assert!(core.contains(concat!("self.pdc", "_leads(")), "block core derives the leads");
+        let leads = super::w4_tests::extract_fn(src, "fn pdc_leads(");
+        for bad in ["vec!", "Vec::", ".collect", "Box::", "to_vec", "String", "format!"] {
+            assert!(!leads.contains(bad), "pdc_leads must not allocate ({bad})");
+        }
+        let seg = super::w4_tests::extract_fn(src, "fn clip_read_segments(");
+        for bad in ["vec!", "Vec::", ".collect", "Box::", "to_vec"] {
+            assert!(!seg.contains(bad), "clip_read_segments must not allocate ({bad})");
+        }
+        let cc = super::w4_tests::extract_fn(src, "fn collect_clips(");
+        assert!(cc.contains(concat!("clip_read", "_segments(")), "collect_clips reads through the segments");
     }
 }

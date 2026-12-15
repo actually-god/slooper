@@ -310,7 +310,7 @@ pub enum Shape {
     Pair,
     Bool,
     Enum,
-    /// Something else — reported as "expected <kind>".
+    /// Something else — reported as "expected `<kind>`".
     Bad,
 }
 

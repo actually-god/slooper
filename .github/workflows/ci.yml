@@ -79,7 +79,7 @@ jobs:
       #   - "Compile lib tests" (--no-run): compiles only, no `test result:`
       #     line can exist — the guard's missing-summary rule would
       #     FALSE-FAIL it. Not a suite run.
-      #   - the v259 CLAP-evidence step (win job, continue-on-error): its
+      #   - the v259 CLAP-evidence step (win job, blocking since v870): its
       #     evidence-line verdict is STRONGER than the guard's — "evidence:
       #     painted" prints only after both paint/size asserts, ruling out
       #     skip-paths AND filtered-out vacuity at once (a guard-wrapped
@@ -199,9 +199,15 @@ jobs:
         # (Linux: show() refused; Windows: baseview gl/win.rs:227 unwrap
         # panic — reproduced locally, card comment) — it cannot evidence
         # win32 hosting even when the host is correct.
-        # continue-on-error: external asset flakiness must not hostage
-        # the merge gate; escalation to blocking tracked on the card.
-        continue-on-error: true
+        # BLOCKING since v870 (t_8709cf2d): the escalation rule (two
+        # consecutive green evidence runs) was proven from the step's OUTPUT,
+        # not its conclusion — windows-native runs 49489672876, 49496102577
+        # and 49501156660 each printed a real cargo run: `evidence: painted
+        # 913x569` + `CLAP-EVIDENCE-GREEN`, `v259_real_clap_editor_paints_
+        # any_os ... ok`. Every failure path below `exit 1`s with an ::error
+        # (no asset / 7z / evidence line missing), so a red step now means a
+        # real regression or a dead Surge nightly asset — fix or re-pin the
+        # asset, do not re-add continue-on-error (pinned: v870_*).
         shell: bash
         run: |
           set -x

@@ -970,7 +970,7 @@ pub struct Config {
     #[serde(default = "default_metro_num")]
     pub metro_num: u32,
     /// Quantize grid: evenly-spaced steps per beat (index into the UI's
-    /// SUBDIVISIONS table; see `quantize::unit_samples`).
+    /// SUBDIVISIONS table; see `quantize::unit_samples_denom`).
     #[serde(default = "default_grid_sub")]
     pub q_sub: u32,
     /// Drag/drop snap grid: evenly-spaced steps per beat.
@@ -1267,8 +1267,8 @@ pub struct Config {
     /// labels (Settings ▸ Tuning).
     #[serde(default)]
     pub edo_packs: std::collections::BTreeMap<u32, String>,
-    /// Number of tracks the program exposes (clamped 1..=16). Per-track
-    /// levels and bindings are kept for ALL 16 slots regardless, so raising
+    /// Number of tracks the program exposes (clamped 1..=`MAX_LOOPS`, 128).
+    /// Per-track levels and bindings are kept for ALL slots regardless, so raising
     /// the count again restores everything that was configured while a
     /// lower count hid the track.
     #[serde(default = "default_n_tracks")]
@@ -1861,14 +1861,6 @@ impl Config {
         }
     }
 
-    /// MIDI binding for `action`, if any.
-    pub fn midi_bind(&self, a: MidiAction) -> Option<MidiBind> {
-        self.midi
-            .iter()
-            .find(|b| b.action == a)
-            .and_then(|b| b.bind)
-    }
-
     /// W12d (WINDOWS-PORT): drop every user path whose syntax belongs to
     /// the *other* OS — see [`crate::paths::path_is_foreign`] for why such
     /// strings are legal junk on the receiving OS. `Config::load` calls
@@ -1883,7 +1875,7 @@ impl Config {
     /// are deliberately NOT touched — their stale keys can never hit and
     /// dropping them would break the round trip back to the owning OS.
     /// Returns the number of dropped/blanked entries.
-    pub fn drop_foreign_paths(&mut self) -> usize {
+    fn drop_foreign_paths(&mut self) -> usize {
         let mut n = 0usize;
         for f in [&mut self.project_dir, &mut self.fx_dir] {
             if crate::paths::path_is_foreign(f) {
