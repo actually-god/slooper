@@ -41,13 +41,13 @@ pub(crate) fn host_name(host: &str) -> String {
 }
 
 /// DNS-rebinding defense #1: only loopback Host values are ever served.
-pub fn host_ok(host: Option<&str>) -> bool {
+fn host_ok(host: Option<&str>) -> bool {
     host.is_some_and(|h| matches!(host_name(h).as_str(), "127.0.0.1" | "localhost" | "::1"))
 }
 
 /// DNS-rebinding defense #2: a browser must come from the same loopback
 /// origin (native clients send no Origin at all — that passes).
-pub fn origin_ok(origin: Option<&str>) -> bool {
+fn origin_ok(origin: Option<&str>) -> bool {
     match origin {
         None => true,
         Some("null") => true,
@@ -62,7 +62,7 @@ pub fn origin_ok(origin: Option<&str>) -> bool {
     }
 }
 
-pub fn token_ok(auth: Option<&str>, token: &str) -> bool {
+fn token_ok(auth: Option<&str>, token: &str) -> bool {
     auth == Some(&format!("Bearer {token}"))
 }
 
@@ -98,11 +98,11 @@ pub fn gate(
 
 /// JSON-RPC error bodies for the two bridge-path failures, as shared
 /// builders so pins exercise the exact bytes the worker writes (D6).
-pub fn busy_body(id: &Value) -> Value {
+pub(crate) fn busy_body(id: &Value) -> Value {
     rpc::err_resp(id, -32001, "server busy: UI command queue full — retry")
 }
 
-pub fn timeout_body(id: &Value) -> Value {
+pub(crate) fn timeout_body(id: &Value) -> Value {
     rpc::err_resp(id, -32002, "UI-thread timeout (frame loop frozen?)")
 }
 
@@ -115,7 +115,7 @@ pub enum Submit {
     Stopped,
 }
 
-pub fn queue_submit(tx: &SyncSender<Cmd>, cmd: Cmd) -> Submit {
+pub(crate) fn queue_submit(tx: &SyncSender<Cmd>, cmd: Cmd) -> Submit {
     match tx.try_send(cmd) {
         Ok(()) => Submit::Ok,
         Err(TrySendError::Full(_)) => Submit::Busy,
@@ -126,12 +126,12 @@ pub fn queue_submit(tx: &SyncSender<Cmd>, cmd: Cmd) -> Submit {
 /// Await the UI-thread result of a submitted command. Extracted from
 /// serve_conn so the timeout taxonomy is fast-tier testable with an
 /// injected short wait (the production wait lives on the server).
-pub enum Awaited {
+pub(crate) enum Awaited {
     Done(Option<Value>),
     Timeout,
 }
 
-pub fn await_result(rx: &std::sync::mpsc::Receiver<Option<Value>>, wait: Duration) -> Awaited {
+pub(crate) fn await_result(rx: &std::sync::mpsc::Receiver<Option<Value>>, wait: Duration) -> Awaited {
     match rx.recv_timeout(wait) {
         Ok(resp) => Awaited::Done(resp),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Awaited::Timeout,
