@@ -42,9 +42,10 @@
 //! Known W8a deviations from the X11 path (documented on purpose, none
 //! silent): no `audioMasterSizeWindow` synthetic Configure routing (children
 //! get real `WM_SIZE`s), no key/focus relay (Win32 focus is standard), no
-//! per-editor display connection, and VST3 content-scale/DPI plumbing is
-//! W12 polish — geometry follows `WM_DPICHANGED` but the plugin is not
-//! re-scaled through the host frame.
+//! per-editor display connection. v710: VST3 shadow editors are offered
+//! the container's DPI as an `IPlugViewContentScaleSupport` factor at
+//! attach and again on every `WM_DPICHANGED` (a view that declines is the
+//! normal answer); VST2 bitmap editors are still not re-scaled.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -54,6 +55,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
@@ -466,6 +468,10 @@ struct Tables {
     /// top-level frame and the user asks for it back from the native
     /// title-bar menu.
     parent: HashMap<isize, isize>,
+    /// v710: newest DPI a container's `WM_DPICHANGED` reported, consumed
+    /// by the VST3 Live phase to re-offer the content scale (the window
+    /// procedure must never call into the plugin).
+    dpi: HashMap<isize, u32>,
 }
 
 fn tables() -> &'static Mutex<Tables> {
@@ -476,6 +482,7 @@ fn tables() -> &'static Mutex<Tables> {
             pinned: HashMap::new(),
             resizes: HashMap::new(),
             parent: HashMap::new(),
+            dpi: HashMap::new(),
         })
     })
 }
@@ -514,7 +521,27 @@ fn forget_window(win: HWND) {
         t.pinned.remove(&k);
         t.resizes.remove(&k);
         t.parent.remove(&k);
+        t.dpi.remove(&k);
     }
+}
+
+/// v710: record the DPI a `WM_DPICHANGED` announced for `win`.
+fn note_dpi(win: HWND, dpi: u32) {
+    if dpi == 0 {
+        return;
+    }
+    if let Ok(mut t) = tables().lock() {
+        t.dpi.insert(win.0 as isize, dpi);
+    }
+}
+
+/// v710: take the pending DPI change for `win` (the Live phase re-offers
+/// the content scale to the VST3 view).
+fn take_dpi_change(win: HWND) -> Option<u32> {
+    tables()
+        .lock()
+        .ok()
+        .and_then(|mut t| t.dpi.remove(&(win.0 as isize)))
 }
 
 fn note_parent(win: HWND, parent: HWND) {
@@ -676,6 +703,9 @@ unsafe extern "system" fn container_proc(
             DefWindowProcW(win, msg, wparam, lparam)
         }
         WM_DPICHANGED => {
+            // v710: remember the new DPI for the VST3 content-scale
+            // re-offer (consumed on the editor's own pump, never here).
+            note_dpi(win, super::dpi_from_wparam(wparam.0));
             // Apply the DPI verdict synchronously (SetWindowPos may
             // re-enter messages, so do it before any table lock).
             if lparam.0 != 0 {
@@ -1809,6 +1839,30 @@ fn pump_vst3_editors() {
     });
 }
 
+/// v710: offer `win`'s DPI as the VST3 content scale (`GetDpiForWindow` /
+/// 96 via [`super::dpi_scale_factor`]). Failure and decline are both
+/// silent-by-design (logged under `SLOOPER_VSTEDIT_DEBUG`).
+fn offer_content_scale(plugin: &mut vst3_host::Plugin, win: HWND, dbg: bool, title: &str) {
+    let dpi = unsafe { GetDpiForWindow(win) };
+    offer_content_scale_dpi(plugin, dpi, dbg, title);
+}
+
+fn offer_content_scale_dpi(plugin: &mut vst3_host::Plugin, dpi: u32, dbg: bool, title: &str) {
+    let factor = super::dpi_scale_factor(dpi);
+    match plugin.set_editor_scale_factor(factor) {
+        Ok(accepted) => {
+            if dbg {
+                eprintln!("[vstedit3] {title}: content scale {factor} ({dpi} dpi) accepted={accepted}");
+            }
+        }
+        Err(e) => {
+            if dbg {
+                eprintln!("[vstedit3] {title}: content scale {factor} refused: {e}");
+            }
+        }
+    }
+}
+
 /// Load the shadow instance, create the container, attach the editor view
 /// to the HWND (`kPlatformTypeHWND`), and hand back the state machine.
 /// `None` retires with the failure flags already set on `shared`.
@@ -1885,6 +1939,12 @@ unsafe fn make_editor3(
     // container at (w0, h0) first; the Win32 window was created with outer
     // ~(w0, h0) — normalise the client now).
     set_client_size(win, w0, h0);
+    // v710: offer the container's DPI scale to the view. Set BEFORE the
+    // attach: vst3-host stores the factor and re-offers it to the freshly
+    // created view inside `open_editor` (before `attached`), so the first
+    // paint is already at the right scale. A declining view (`Ok(false)`)
+    // or a refused call is the normal answer, never a failed open.
+    offer_content_scale(&mut plugin, win, dbg, &title);
     {
         let _loader = crate::vsthost::vst_loader_lock();
         // SAFETY: `win` is a live HWND that outlives the attach —
@@ -2018,6 +2078,10 @@ impl Editor3 {
                     if take_close_request(self.win) {
                         self.teardown(false);
                         return;
+                    }
+                    // v710: a monitor/DPI change re-offers the content scale.
+                    if let Some(dpi) = take_dpi_change(self.win) {
+                        offer_content_scale_dpi(plugin, dpi, self.dbg, &self.title);
                     }
                     plugin.service_run_loop();
                     {
@@ -3279,5 +3343,31 @@ mod embed_tests {
             (12345, 12300, 800, 500),
             "a resizable container follows the whole suggested rect"
         );
+    }
+
+    #[test]
+    fn v710_dpichanged_records_the_new_dpi_for_the_vst3_pump() {
+        set_embed_parent(0);
+        let win = unsafe { create_container("V710", (320, 200)) }.expect("top-level container");
+        let _c = Ctx(win);
+        assert_eq!(take_dpi_change(win), None, "nothing pending before a change");
+        let mut sugg = RECT {
+            left: 12345,
+            top: 12300,
+            right: 12345 + 480,
+            bottom: 12300 + 300,
+        };
+        let dpi = ((144i32) << 16 | 144i32) as usize;
+        unsafe {
+            SendMessageW(
+                win,
+                WM_DPICHANGED,
+                Some(WPARAM(dpi)),
+                Some(LPARAM(&mut sugg as *mut RECT as isize)),
+            );
+        }
+        assert_eq!(take_dpi_change(win), Some(144), "recorded for the pump");
+        assert_eq!(take_dpi_change(win), None, "consumed exactly once");
+        assert!(unsafe { GetDpiForWindow(win) } >= 96, "container reports a real DPI");
     }
 }
