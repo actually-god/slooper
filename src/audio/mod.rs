@@ -1039,6 +1039,11 @@ pub struct Backend {
     /// to headless pins (under SLOOPER_NULL_AUDIO the manager thread is
     /// gone, so `engine.assets()` can never show the command landing).
     pub set_project_pushes: Arc<AtomicU64>,
+    /// v680: count of transport-toggle commands (`Cmd::PlayAll` / `Cmd::StopAll`)
+    /// sent through `cmd` — the headless-observable half of a transport key
+    /// (under SLOOPER_NULL_AUDIO the manager thread is gone, so
+    /// `engine.transport_on()` never moves and cannot prove a Space fired).
+    pub transport_cmds: Arc<AtomicU64>,
     /// v251: a live clone of the backend's event sender (its events go
     /// nowhere new — same channel) so tests/CI can hand off a probe event
     /// through the real ping seam.
@@ -1064,6 +1069,7 @@ impl Backend {
         let midi_drops = Arc::new(AtomicU64::new(0));
         let rt = Arc::new(RtStats::default());
         let set_project_pushes = Arc::new(AtomicU64::new(0));
+        let transport_cmds = Arc::new(AtomicU64::new(0));
         let engine = Engine::new();
         let (t_gain, t_peak, t_meter, t_xruns, t_midi_drops, t_rt, t_engine) = (
             gain.clone(),
@@ -1103,6 +1109,7 @@ impl Backend {
             rt,
             engine,
             set_project_pushes,
+            transport_cmds,
             evt_wake,
             thread: Some(thread),
         }
@@ -1114,6 +1121,9 @@ impl Backend {
         // thread (headless tests) — see `set_project_pushes`.
         if matches!(c, Cmd::SetProject { .. }) {
             self.set_project_pushes.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(c, Cmd::PlayAll | Cmd::StopAll) {
+            self.transport_cmds.fetch_add(1, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(c);
     }
