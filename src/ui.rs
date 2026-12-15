@@ -15293,7 +15293,13 @@ impl App {
                             let d = ui.input(|i| {
                                 let mut acc = 0.0f32;
                                 for ev in i.events.iter() {
-                                    if let egui::Event::MouseWheel { delta, unit, .. } = ev {
+                                    // v575: ONLY a bare wheel paints velocity — a
+                                    // modified wheel (shift = pan, ctrl = zoom) belongs
+                                    // to the grid scroller / timeline, not the step.
+                                    if let egui::Event::MouseWheel { delta, unit, modifiers, .. } = ev {
+                                        if modifiers.any() {
+                                            continue;
+                                        }
                                         let sc = match unit {
                                             egui::MouseWheelUnit::Line => 24.0,
                                             _ => 1.0,
@@ -17771,6 +17777,10 @@ impl App {
         let over_canvas = roll.canvas_rect.is_some_and(|r| wheel_over(ui.ctx(), owner, r, hover));
         let mut wheel_dx = 0.0f32;
         let mut wheel_dy = 0.0f32;
+        // v575: shift+wheel = horizontal PAN (screen px, same feel as the
+        // timeline's PAN_WHEEL_LINE) — it used to fall into the plain
+        // branch and scroll the pitch axis instead.
+        let mut wheel_pan = 0.0f32;
         if over_canvas {
             let mut tz = 0.0f32;
             let mut rz = 0.0f32;
@@ -17791,6 +17801,13 @@ impl App {
                             false
                         } else if modifiers.command || modifiers.ctrl {
                             tz += (delta.y * s).clamp(-1.5, 1.5);
+                            false
+                        } else if modifiers.shift {
+                            let ps = match unit {
+                                egui::MouseWheelUnit::Line => PAN_WHEEL_LINE,
+                                _ => 1.0,
+                            };
+                            wheel_pan += (delta.x + delta.y) * ps;
                             false
                         } else {
                             wheel_dx += delta.x;
@@ -17844,6 +17861,12 @@ impl App {
                     }
                 }
             }
+        }
+        if wheel_pan != 0.0 {
+            // v575: px -> seconds through the roll's own scale (the same
+            // px_per_beat / sec_per_beat the x_of mapping uses).
+            let px_per_sec = (roll.px_per_beat as f64 / sec_per_beat).max(1.0);
+            roll.scroll_sec = (roll.scroll_sec - wheel_pan as f64 / px_per_sec).max(0.0);
         }
         if wheel_dx != 0.0 {
             // Plain wheel: horizontal = a quarter beat per line notch,
@@ -28403,6 +28426,17 @@ impl App {
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|p| prev_mix_rect.contains(p));
+        // v575 (card t_04a64130): shift+wheel is the horizontal pan of
+        // WHATEVER surface is under the pointer — the timeline claims it
+        // only where no docked window hosts its own content. Docked
+        // windows paint on the Background layer (same as the grid), so
+        // the layer-aware `covered` test below cannot see them; the
+        // rect test uses LAST frame's dock rects (this router runs
+        // before any panel paints, same as `prev_mix_rect`).
+        let over_docked_win = ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|p| docked_dyn_win_at(self, p));
         // Ctrl/Cmd+wheel zooms the timeline (same state as the zoom slider);
         // Shift+wheel pans it horizontally. egui turns MouseWheel into
         // smooth_scroll_delta (and its own interface zoom) while processing
@@ -28592,7 +28626,7 @@ impl App {
                         };
                         zoom_ln += (delta.y * s).clamp(-1.5, 1.5);
                         false
-                    } else if modifiers.shift && !over_mix && !covered {
+                    } else if modifiers.shift && !over_mix && !over_docked_win && !covered {
                         // Line-unit notches carry ~3 units per click; scale
                         // them so one notch pans a real chunk of the view
                         // (the old unscaled `delta * 2.0` moved ~6 px and
@@ -31837,6 +31871,38 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.pointer.hover_pos()).is_none_or(|p| {
         ctx.layer_id_at(p)
             .is_none_or(|l| l.order != egui::Order::Middle)
+    })
+}
+
+/// v575 (card t_04a64130): is `p` inside a DOCKED, visible dynamic window's
+/// panel (last frame's `dock_rects`)? Those windows host their own
+/// horizontally scrollable content (roll, drums, params, sampler map, hosted frames):
+/// the timeline's shift+wheel pan must yield to them. The primary docked
+/// panels (rack / bindings / midi log: vertical lists, no horizontal
+/// content) and the mixer (`over_mix`) keep their existing handling.
+fn docked_dyn_win_at(app: &App, p: egui::Pos2) -> bool {
+    (4..win_count(app)).any(|i| {
+        // Only kinds whose body scrolls/pans horizontally themselves
+        // (roll canvas, drum grid, params + hosted-frame ScrollArea::both,
+        // sampler map). Vertical-only / fixed bodies (chain, master, auto
+        // canvas, fx) keep the timeline pan under the pointer.
+        matches!(
+            app.dyn_wins[i - 4].kind,
+            DynKind::Roll
+                | DynKind::Drums
+                | DynKind::Params
+                | DynKind::Synth(_)
+                | DynKind::Vst(_)
+                | DynKind::VstFx(_, _)
+        ) && win_visible(app, i)
+            && is_docked(app, i)
+            && app.dock_rects.get(i).is_some_and(|r| {
+                r[2] > 8.0 && r[3] > 8.0 && egui::Rect::from_min_size(
+                    egui::pos2(r[0], r[1]),
+                    egui::vec2(r[2], r[3]),
+                )
+                .contains(p)
+            })
     })
 }
 
@@ -99448,6 +99514,107 @@ mod tests {
         assert_eq!(mixer_pan_dx(egui::vec2(0.0, -9.0), true), -9.0);
         assert_eq!(mixer_pan_dx(egui::vec2(-9.0, 0.0), false), -9.0);
         assert_eq!(mixer_pan_dx(egui::vec2(0.0, -9.0), false), 0.0);
+    }
+
+    /// v575 helper: REAL-mouse shift+wheel notches at `p` (SHIFT in the
+    /// input-state modifiers too, like winit), then drain the smoothing tail.
+    fn v575_shift_wheel(app: &mut App, ctx: &egui::Context, p: egui::Pos2, dy: f32) {
+        v460_frame_shift(app, ctx, vec![moved(p)]);
+        v460_frame_shift(app, ctx, v460_shift_notch(p, dy));
+        for _ in 0..4 {
+            v460_frame_shift(app, ctx, vec![moved(p)]);
+        }
+    }
+
+    /// v575 (card t_04a64130) matrix cell: piano roll, shift+wheel. The
+    /// roll's own router used to fold shift into the PLAIN branch (pitch
+    /// scroll) and, DOCKED, the global pre-pass stole the notch for the
+    /// timeline. Now shift+wheel pans the roll's TIME axis in both layouts
+    /// and touches neither the pitch scroll nor the timeline.
+    #[test]
+    fn v575_roll_shift_wheel_pans_time_floating_and_docked() {
+        for docked in [false, true] {
+            let mut app = headless_app("v575roll");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            let mut canvas = open_roll_headless(&mut app, &ctx);
+            if docked {
+                let ridx = app
+                    .dyn_wins
+                    .iter()
+                    .position(|w| w.kind == DynKind::Roll)
+                    .map(|n| 4 + n)
+                    .expect("roll slot");
+                app.piano_roll.as_mut().unwrap().vscroll_px = 100.0;
+                dock_at(&mut app, ridx, 0, egui::pos2(60.0, 200.0));
+                for _ in 0..6 {
+                    frame(&mut app, &ctx, vec![]);
+                }
+                assert!(is_docked(&app, ridx), "roll docked");
+                canvas = app.piano_roll.as_ref().unwrap().canvas_rect.expect("docked canvas");
+            }
+            let p = canvas.center();
+            app.piano_roll.as_mut().unwrap().scroll_sec = 4.0;
+            let (v0, s0, g0) = {
+                let r = app.piano_roll.as_ref().unwrap();
+                (r.vscroll_px, r.scroll_sec, app.hscroll)
+            };
+            v575_shift_wheel(&mut app, &ctx, p, -3.0);
+            let (v1, s1, g1) = {
+                let r = app.piano_roll.as_ref().unwrap();
+                (r.vscroll_px, r.scroll_sec, app.hscroll)
+            };
+            eprintln!("V575DIAG roll docked={docked}: scroll_sec {s0}->{s1} vscroll {v0}->{v1} hscroll {g0}->{g1}");
+            assert!(s1 > s0 + 0.05, "docked={docked}: shift+wheel pans the roll's time axis ({s0} -> {s1})");
+            assert!((v1 - v0).abs() < 0.01, "docked={docked}: pitch scroll untouched ({v0} -> {v1})");
+            assert!((g1 - g0).abs() < 0.01, "docked={docked}: the timeline behind it does not pan ({g0} -> {g1})");
+            v575_shift_wheel(&mut app, &ctx, p, 3.0);
+            let s2 = app.piano_roll.as_ref().unwrap().scroll_sec;
+            assert!(s2 < s1 - 0.05, "docked={docked}: opposite notch pans back ({s1} -> {s2})");
+        }
+    }
+
+    /// v575 matrix cell: the main timeline keeps shift+wheel where no
+    /// docked window hosts its own pan (negative control for the docked
+    /// yield: the bare grid still pans the arrangement).
+    #[test]
+    fn v575_grid_shift_wheel_still_pans_timeline() {
+        let mut app = headless_app("v575grid");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.hscroll = 300.0;
+        let g0 = app.hscroll;
+        let p = app.grid_vis.center();
+        v575_shift_wheel(&mut app, &ctx, p, -3.0);
+        assert!(app.hscroll > g0 + 5.0, "shift+wheel over the grid pans the timeline ({g0} -> {})", app.hscroll);
+    }
+
+    /// v575 matrix cell: DRUM grid. A SHIFT wheel over a step must not
+    /// paint its velocity (the step reader took ANY wheel event); the bare
+    /// wheel still does (positive control).
+    #[test]
+    fn v575_drum_step_ignores_shift_wheel_but_bare_wheel_paints() {
+        let mut app = headless_app("v575drum");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_drums = true;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (pp, ss, rect) = *app.drum_probe.first().expect("drum step painted");
+        app.drum.grid[pp][ss] = 60;
+        let c = rect.center();
+        frame(&mut app, &ctx, vec![moved(c)]);
+        v575_shift_wheel(&mut app, &ctx, c, 3.0);
+        assert_eq!(app.drum.grid[pp][ss], 60, "shift+wheel over a step leaves its velocity alone");
+        frame(&mut app, &ctx, vec![moved(c)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_ne!(app.drum.grid[pp][ss], 60, "the bare wheel still paints the step (positive control)");
     }
 
     /// R1/router: shift+wheel is the mixer's sideways scroller over the
