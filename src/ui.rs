@@ -126158,6 +126158,168 @@ mod tests {
         );
     }
 
+    /// v930 helper: open the top bar's Windows menu and return its rect.
+    fn v930_open_windows_menu(app: &mut App, ctx: &egui::Context) -> egui::Rect {
+        let w = galley_at_last(app, ctx, "Windows").expect("the Windows button paints");
+        click_pt(app, ctx, w.center());
+        for _ in 0..3 {
+            frame(app, ctx, vec![]);
+        }
+        assert!(egui::Popup::is_any_open(ctx), "the Windows menu is open");
+        v383_popup_rects(ctx).into_iter().next().expect("a foreground popup layer")
+    }
+
+    /// v930 (card t_48c48433) AC: the ARRANGEMENT TIMELINE (no roll open) —
+    /// with a Foreground popup open, ctrl+wheel and shift+wheel over the
+    /// popup itself AND over the bare grid leave px_per_sec / hscroll
+    /// unchanged; the same gestures with the menu closed zoom / pan
+    /// (positive controls, so the pin cannot pass vacuously).
+    #[test]
+    fn v930_open_menu_timeline_zoom_and_pan_frozen_everywhere() {
+        let mut app = headless_app("v930tl");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let grid = app.grid_vis.center();
+        app.hscroll = 300.0;
+        let shift = egui::Modifiers { shift: true, ..Default::default() };
+        let (z0, h0) = (app.px_per_sec, app.hscroll);
+        v580_notch(&mut app, &ctx, v580_ctrl(), grid, 1.0);
+        assert!(app.px_per_sec != z0, "control: ctrl+wheel over the grid zooms (menu closed)");
+        v580_notch(&mut app, &ctx, shift, grid, -3.0);
+        assert!(app.hscroll != h0, "control: shift+wheel over the grid pans (menu closed)");
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let pr = v930_open_windows_menu(&mut app, &ctx);
+        let on_popup = pr.center();
+        assert_eq!(ctx.layer_id_at(on_popup).map(|l| l.order), Some(egui::Order::Foreground));
+        assert!(!pr.contains(grid), "the grid probe point is off the popup");
+        let (z1, h1) = (app.px_per_sec, app.hscroll);
+        for (where_, p) in [("over the popup", on_popup), ("off the popup, over the grid", grid)] {
+            v580_notch(&mut app, &ctx, v580_ctrl(), p, 1.0);
+            assert_eq!(app.px_per_sec, z1, "ctrl+wheel {where_} zoomed the timeline behind the open menu");
+            v580_notch(&mut app, &ctx, shift, p, -3.0);
+            assert_eq!(app.hscroll, h1, "shift+wheel {where_} panned the timeline behind the open menu");
+            assert!(egui::Popup::is_any_open(&ctx), "wheel {where_}: the menu stays open");
+        }
+    }
+
+    /// v930 (card t_48c48433) AC: the DRUM step reader and the automation
+    /// NODE-BEND router (both read raw wheel events) stand still behind an
+    /// open menu; each with its closed-menu positive control.
+    #[test]
+    fn v930_open_menu_drum_step_and_node_bend_frozen() {
+        let mut app = headless_app("v930drum");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_drums = true;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let (pp, ss, rect) = *app.drum_probe.first().expect("drum step painted");
+        app.drum.grid[pp][ss] = 60;
+        let c = rect.center();
+        let pr = v930_open_windows_menu(&mut app, &ctx);
+        assert!(!pr.contains(c), "the step is off the menu");
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![moved(c)]);
+            frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.drum.grid[pp][ss], 60, "bare wheel over a step must not paint velocity behind an open menu");
+        egui::Popup::close_all(&ctx);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        frame(&mut app, &ctx, vec![moved(c)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert_ne!(app.drum.grid[pp][ss], 60, "control: with the menu closed the wheel paints the step");
+
+        use crate::automation::Node;
+        let mut app = headless_app("v930bend");
+        let ctx = egui::Context::default();
+        v26_manager_open(&mut app, &ctx);
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        app.auto_edit.as_mut().unwrap().nodes = vec![
+            Node { t: 0, v: 1.0, c: 0.0 },
+            Node { t: len / 2, v: 1.0, c: 0.0 },
+            Node { t: len, v: 1.0, c: 0.0 },
+        ];
+        v26_settle(&mut app, &ctx);
+        let rect = painted_rect(&mut app, &ctx, (16, 18, 24)).expect("automation canvas");
+        let node1 = rect.center();
+        let pr = v930_open_windows_menu(&mut app, &ctx);
+        assert!(!pr.contains(node1), "the node is off the menu");
+        frame(&mut app, &ctx, vec![moved(node1)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.auto_edit.as_ref().unwrap().nodes[1].c.abs() < 1e-6,
+            "wheel over a node must not bend it behind an open menu, got {}",
+            app.auto_edit.as_ref().unwrap().nodes[1].c
+        );
+        egui::Popup::close_all(&ctx);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        frame(&mut app, &ctx, vec![moved(node1)]);
+        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
+        assert!(
+            (app.auto_edit.as_ref().unwrap().nodes[1].c - 0.1).abs() < 1e-6,
+            "control: with the menu closed the wheel bends the node"
+        );
+    }
+
+    /// v930 (card t_48c48433) AC: the gate must NOT strip wheel input from
+    /// the popup itself — a scrollable popup (the snap selector's saved
+    /// fractions band, capped at SNAP_SAVED_BAND_H) still scrolls under a
+    /// wheel over it, AND the same wheel with the pointer OFF the popup
+    /// leaves it alone (the v39 freeze half of the contract).
+    #[test]
+    fn v930_open_scrollable_popup_still_scrolls_under_wheel() {
+        let mut app = headless_app("v930popscroll");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.snap_on = true;
+        app.snap_custom_presets = (3..=30).collect();
+        v393_open(&mut app, &ctx, 1);
+        assert!(egui::Popup::is_any_open(&ctx), "the snap selector popup is open");
+        let probe = |app: &mut App, ctx: &egui::Context| -> Option<egui::Pos2> {
+            galley_centers(app, ctx, "1/3", true).iter().find(|p| p.y > 40.0).copied()
+        };
+        let p0 = probe(&mut app, &ctx).expect("saved row 1/3 painted");
+        let y0 = p0.y;
+        let off = egui::pos2(5.0, 800.0);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![moved(off)]);
+            frame(&mut app, &ctx, vec![v385_wheel(-3.0, egui::Modifiers::NONE)]);
+        }
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![moved(off)]);
+        }
+        assert_eq!(probe(&mut app, &ctx).map(|p| p.y), Some(y0), "wheel off the popup must not scroll its band");
+        assert_eq!(ctx.layer_id_at(p0).map(|l| l.order), Some(egui::Order::Foreground), "probe is on the popup layer");
+        frame(&mut app, &ctx, vec![moved(p0)]);
+        frame(&mut app, &ctx, vec![v385_wheel(-3.0, egui::Modifiers::NONE)]);
+        for _ in 0..30 {
+            frame(&mut app, &ctx, vec![moved(p0)]);
+        }
+        let y1 = probe(&mut app, &ctx).map(|p| p.y);
+        assert!(
+            y1.is_none_or(|y| y < y0 - 5.0),
+            "wheel over the popup band must still scroll it ({y0} -> {y1:?})"
+        );
+        assert!(egui::Popup::is_any_open(&ctx), "scrolling keeps the popup open");
+    }
+
     /// v541 helper: press-drag the published bar `rect` to its far end
     /// (horizontal -> right, vertical -> down), then settle.
     fn v541_drag_to_end(app: &mut App, ctx: &egui::Context, bar: egui::Rect, horizontal: bool) {
