@@ -5120,6 +5120,36 @@ impl App {
         // the transport mid-edit was the user complaint). The roll reads
         // its own Ctrl+C/V/A/Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            // v670 (card t_f1f702e9): Escape lets go of the roll's selection
+            // (notes + glide + bend point) — the mirror of its Ctrl+A. Lives
+            // HERE (not in the roll window body) so the confirm-dialog /
+            // learn-mode swallows above decide who owns the key BEFORE the
+            // dialog consumes its own Escape later in the frame. A popup /
+            // palette / mid-flight gesture keeps its Escape.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                && !ctx.any_popup_open()
+                && !ctx.input(|i| i.pointer.any_down())
+                && self.learning_slot.is_none()
+                && self.midi_learning_slot.is_none()
+                && self.knob_learn.is_none()
+                && self.value_learning.is_none()
+                && self.palette.is_none()
+                && self.value_menu.is_none()
+                && self.win_menu.is_none()
+            {
+                if let Some(r) = self.piano_roll.as_mut() {
+                    if matches!(r.gesture, RollGesture::None)
+                        && (!r.sel_notes.is_empty() || r.sel_bend.is_some() || r.sel_nb_pt.is_some())
+                    {
+                        let n = r.sel_notes.len();
+                        r.sel_notes.clear();
+                        r.sel_anchor = None;
+                        r.sel_bend = None;
+                        r.sel_nb_pt = None;
+                        self.status = format!("deselected {n} note(s)");
+                    }
+                }
+            }
             return;
         }
 
@@ -9013,7 +9043,7 @@ impl App {
             return;
         }
         self.track_sel = (0..n).collect();
-        self.selected = self.selected.min(n - 1);
+        // `selected` is already < n_tracks (App invariant) and a member.
         self.status = format!("selected all {n} track(s)");
     }
 
@@ -17811,25 +17841,6 @@ impl App {
                 roll.sel_notes = (0..roll.pat.notes.len()).collect();
                 // v38 R6: select-all confirms (was silent).
                 self.status = format!("selected all {} note(s)", roll.sel_notes.len());
-            }
-            // v670 (card t_f1f702e9): Escape lets go of the roll's selection
-            // (notes + glide + bend point) — the mirror of Ctrl+A above. A
-            // popup / menu / text field / mid-flight gesture owns the key.
-            let esc = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape))
-                && !ui.ctx().any_popup_open()
-                && !ui.ctx().input(|i| i.pointer.any_down())
-                && self.palette.is_none()
-                && self.value_menu.is_none();
-            if esc
-                && matches!(roll.gesture, RollGesture::None)
-                && (!roll.sel_notes.is_empty() || roll.sel_bend.is_some() || roll.sel_nb_pt.is_some())
-            {
-                let n = roll.sel_notes.len();
-                roll.sel_notes.clear();
-                roll.sel_anchor = None;
-                roll.sel_bend = None;
-                roll.sel_nb_pt = None;
-                self.status = format!("deselected {n} note(s)");
             }
             if d && !roll.sel_notes.is_empty() {
                 let k = Self::roll_delete_selected(&mut roll);
@@ -87866,7 +87877,8 @@ mod tests {
         // Programmatic selects (drum commit, MIDI Select/Next/Prev, load)
         // route through the plain helper: drum(1) + fire(3) + load(1) +
         // the click seam's own plain branch(1).
-        assert_eq!(active(".select_track_plain("), 6);
+        // v670: + Escape-over-mixer collapse(1).
+        assert_eq!(active(".select_track_plain("), 7);
         // Settings shrink AND the MCP settings.set n_tracks live arm call
         // the clamp (v108: settings.set routes through the same seams —
         // needle re-targeted 1->2; a THIRD site outside these two is still
