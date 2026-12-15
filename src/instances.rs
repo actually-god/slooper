@@ -38,7 +38,7 @@ const ENTRY_EXT: &str = "json";
 /// its pid reissued inside that window, reads ALIVE until a later sweep —
 /// one stale registry row, never a wrongful delete of a live entry.
 /// Boundary pinned by `v318_start_matches_is_the_one_reuse_verdict`.
-pub const START_TOLERANCE_MS: u64 = 60_000;
+const START_TOLERANCE_MS: u64 = 60_000;
 
 /// One registry entry (`instances/<pid>.json`, Law 5.2's format).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
