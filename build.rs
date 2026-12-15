@@ -50,6 +50,24 @@ fn main() {
                  this target) — slooper.exe ships without the embedded icon"
             );
         }
+        // v770 (t_a1ecf124): MSVC only (the gnullvm cross-check stays free
+        // of a target C++ toolchain). The shipped exe still links NO shim on
+        // Windows; this archive holds the throw-measurement fixtures + a
+        // candidate twin of the shim, linked by cfg(test) ONLY (ffiguard.rs).
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            cc::Build::new()
+                .cpp(true)
+                .file("src/ffiguard/ffiguard.cpp")
+                .file("src/ffiguard/ffiguard_test.cpp")
+                .warnings(false)
+                .cargo_metadata(false)
+                .compile("slooper_ffiguard_test");
+            println!(
+                "cargo:rustc-link-search=native={}",
+                std::env::var("OUT_DIR").unwrap()
+            );
+            println!("cargo:rerun-if-changed=src/ffiguard/ffiguard_test.cpp");
+        }
         return;
     }
     cc::Build::new()
