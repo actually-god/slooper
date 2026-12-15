@@ -242,9 +242,9 @@ pub struct Project {
     /// Per-project on top of the Settings default: loading a project
     /// re-publishes the tuning, saving writes what the app currently
     /// plays. See config.rs twin.
-    #[serde(default = "crate::config::default_edo_n_pub")]
+    #[serde(default = "crate::config::default_edo_n")]
     pub edo_n: u32,
-    #[serde(default = "crate::config::default_edo_root_pub")]
+    #[serde(default = "crate::config::default_edo_root")]
     pub edo_root: u8,
     /// v29 R7: MIDI bindings to values (mixer / plugin controls) —
     /// per-project, managed from the automation manager's bindings rack.
@@ -1097,6 +1097,26 @@ mod tests {
             "legacy project defaults to standard tuning"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v985_edo_serde_defaults_only_the_missing_field() {
+        for (missing, expected) in [
+            ("edo_n", (crate::tune::EDO_DEFAULT_N, 69)),
+            ("edo_root", (19, crate::tune::EDO_DEFAULT_ROOT)),
+        ] {
+            let cfg = crate::config::Config { edo_n: 19, edo_root: 69, ..Default::default() };
+            let mut pr = sample();
+            (pr.edo_n, pr.edo_root) = (19, 69);
+            let mut cfg_json = serde_json::to_value(cfg).unwrap();
+            let mut pr_json = serde_json::to_value(pr).unwrap();
+            assert!(cfg_json.as_object_mut().unwrap().remove(missing).is_some());
+            assert!(pr_json.as_object_mut().unwrap().remove(missing).is_some());
+            let cfg: crate::config::Config = serde_json::from_value(cfg_json).unwrap();
+            let pr: Project = serde_json::from_value(pr_json).unwrap();
+            assert_eq!((cfg.edo_n, cfg.edo_root), expected, "Config without {missing}");
+            assert_eq!((pr.edo_n, pr.edo_root), expected, "Project without {missing}");
+        }
     }
 
     /// v219 (CLIP-XF, card t_9fa8e8ad AC2): a pre-v219 file (no fields)
