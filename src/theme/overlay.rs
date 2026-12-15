@@ -3178,6 +3178,13 @@ pub(crate) fn cubic_points(a: Pos2, c0: Pos2, c1: Pos2, b: Pos2) -> Vec<Pos2> {
 #[derive(Clone)]
 struct AssetEntry {
     tex: Option<egui::TextureId>,
+    /// The OWNING handle (v960): egui frees a texture when its last
+    /// `TextureHandle` drops, so the cache must hold one for as long as it
+    /// serves the bare `tex` id — a handle left local to `decode_asset`
+    /// freed the image the frame it was uploaded (painted once, then
+    /// "Failed to find texture" forever). Handles are Clone/retain-counted.
+    #[allow(dead_code)] // RAII only: dropping it frees the texture
+    keep: Option<egui::TextureHandle>,
     size: (u32, u32),
     bytes: u64,
 }
@@ -3191,7 +3198,7 @@ thread_local! {
 
 /// The active theme's asset, decoded + uploaded once (None = missing /
 /// oversize / decode failure — the caller flat-fills, row 20).
-fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
+pub(super) fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
     let theme = crate::theme::active_id()?;
     // Defense in depth: the resolver validated the name; re-check before
     // ANY path touches the fs (chained single-component joins — W14 law).
@@ -3215,13 +3222,13 @@ fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
                     {
                         decode_asset(ctx, &theme, name, &buf)
                     } else {
-                        AssetEntry { tex: None, size: (0, 0), bytes: 0 }
+                        AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 }
                     }
                 }
-                Err(_) => AssetEntry { tex: None, size: (0, 0), bytes: 0 },
+                Err(_) => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 },
             }
         }
-        _ => AssetEntry { tex: None, size: (0, 0), bytes: 0 },
+        _ => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 },
     };
     if entry.tex.is_some() {
         ASSET_BUDGETS.with(|b| {
@@ -3239,27 +3246,27 @@ fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
 fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntry {
     let reader = image::ImageReader::new(std::io::Cursor::new(buf)).with_guessed_format();
     let Ok(reader) = reader else {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
     };
     // PNG only (§ 11.5); dimensions capped BEFORE the decode work.
     if !matches!(reader.format(), Some(image::ImageFormat::Png)) {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
     }
     let Ok((w, h)) = reader.into_dimensions() else {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
     };
     if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
     }
     // The combined per-theme budget (row 20 shape on overflow).
     let used = ASSET_BUDGETS
         .with(|b| b.read().ok()?.get(theme).copied())
         .unwrap_or(0);
     if used + buf.len() as u64 > MAX_THEME_IMAGE_BYTES {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
     }
     let Ok(img) = image::load_from_memory_with_format(buf, image::ImageFormat::Png) else {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
     };
     let rgba = img.to_rgba8();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
@@ -3272,6 +3279,7 @@ fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntr
     );
     AssetEntry {
         tex: Some(handle.id()),
+        keep: Some(handle),
         size: (w, h),
         bytes: buf.len() as u64,
     }
