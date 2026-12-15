@@ -126,7 +126,11 @@ pub(crate) fn tb_toggle(text: impl Into<String>) -> egui::RichText {
 /// out). gain was 135 px and the fades 130 px - three twins of one slider
 /// kind, five pixels apart; all three read this size now.
 pub(crate) const CLIP_SLIDER_W: f32 = 130.0;
-pub(crate) const CLIP_SLIDER_H: f32 = 16.0;
+pub(crate) const CLIP_SLIDER_H: f32 = 18.0;
+/// v514: the clip-properties strip's ONE row height (the slider cell's value
+/// box measures 18 px); `set_row_height` pins every cell's centre to one line
+/// (was a 1.75 px drift label -> gain -> fade in -> fade out -> reset).
+pub(crate) const CLIP_ROW_H: f32 = 18.0;
 /// v513: the timeline lane captions ("T1 track" tag, the REC take readout,
 /// the "original" length mark) were 9 / 9 / 8 px literals - one caption
 /// size. (Clip names stay 10 px, the ruler tempo tag reads `RULER_NUM_PX`.)

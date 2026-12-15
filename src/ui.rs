@@ -3038,9 +3038,8 @@ pub struct App {
     /// v331 (THEME-7): T4 overlay snapshot bookkeeping — `theme_vm_builds`
     /// counts snapshot BUILDS (the "built once per frame only when a
     /// binding asks for it" pin asserts it stays 0 for overlay-free
-    /// themes); `theme_vm_gen` is bumped once per build.
+    /// themes).
     theme_vm_builds: u64,
-    theme_vm_gen: u64,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
     /// below) vs. park at the project end.
     loop_tl: bool,
@@ -3399,6 +3398,11 @@ pub struct App {
     preview_tracks: Vec<usize>,
     /// Piano-roll note clipboard (Ctrl+C/V while the roll has focus).
     roll_clip: Option<Vec<crate::midipat::Note>>,
+    /// v630 (card t_1b939db9): the automation manager's NODE clipboard —
+    /// `t` is the offset from the first copied node (so a paste anchors the
+    /// group at the pointer), `v` the absolute target value (clamped into
+    /// the pasting curve's own range). Own scope like `roll_clip`.
+    auto_clip: Option<Vec<crate::automation::Node>>,
     /// v38 R1: cached instance of the DEFAULT audition synth (bundled
     /// piano). Only used for the no-track PATTERN preview path (script
     /// render — instant, no plugin involved); key holds never touch it.
@@ -4375,7 +4379,6 @@ impl App {
             track_sel_anchor: 0,
             n_tracks: cfg.n_tracks.clamp(1, MAX_LOOPS),
             theme_vm_builds: 0,
-            theme_vm_gen: 0,
             loop_tl: cfg.loop_tl,
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
@@ -4513,6 +4516,7 @@ impl App {
             preview_secs: cfg.preview_secs.max(0.0).to_string(),
             preview_tracks: preview_set_from_cfg(&cfg),
             roll_clip: None,
+            auto_clip: None,
             snap_on: cfg.snap_on,
             preview_playing: None,
             aud_default_inst: None,
@@ -5106,10 +5110,41 @@ impl App {
             // clip clipboard must not clobber while the user is typing.
             return;
         }
+        // v680 (card t_a8643b2c): a non-confirm DIALOG is modal for the
+        // keyboard too. Only `kit::confirm` was (v356); the save prompt,
+        // load browser, load-options chooser, track templates, export,
+        // rename / new-folder / set-value boxes and the drum-commit notice
+        // let Space start the transport, Home/End seek and Delete wipe the
+        // selection BEHIND them whenever no text field of theirs held focus
+        // (the save prompt never grabs focus at all). Same swallow-all
+        // idiom as the confirm gate; Ctrl+S / Ctrl+K already ran above.
+        if self.key_modal_open() {
+            return;
+        }
         if ccopy || ccut || cpaste {
             // While the piano roll owns the keyboard these keys belong to
             // the ROLL (handled in `piano_roll_window`) — never clips.
             if !self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+                // v630 (card t_1b939db9): with the pointer on the automation
+                // manager's curve canvas the clipboard keys belong to the
+                // NODES - never the grid clips parked behind the window (Ctrl+X
+                // used to delete them). Same pointer-routing law as the v363
+                // nudge / v365 delete / v406 undo.
+                if let Some(h) = ctx
+                    .pointer_hover_pos()
+                    .filter(|h| self.auto_canvas_has(*h))
+                {
+                    if ccopy {
+                        self.auto_copy_node();
+                    }
+                    if ccut {
+                        self.auto_cut_node();
+                    }
+                    if cpaste {
+                        self.auto_paste_nodes_at(Some(h.x));
+                    }
+                    return; // swallow the key
+                }
                 if ccopy {
                     self.clipboard_copy();
                 }
@@ -5138,6 +5173,42 @@ impl App {
         // the transport mid-edit was the user complaint). The roll reads
         // its own Ctrl+C/V/A/Delete inside its window code.
         if self.piano_roll.as_ref().is_some_and(|r| r.focused) {
+            // v680 (card t_a8643b2c): the playhead go-to pair is the ONE
+            // transport pair the roll has no key of its own for (Space is
+            // its preview transport) — Home / End used to be DEAD while the
+            // roll was focused. They only move the playhead (nothing
+            // destructive behind the roll), so they pass through, honouring
+            // the rebindable slots and every learn-mode swallow below.
+            if self.learning_slot.is_none()
+                && self.midi_learning_slot.is_none()
+                && self.knob_learn.is_none()
+                && self.value_learning.is_none()
+            {
+                let (gs, ge) = (
+                    self.short_keys[MidiAction::idx(MidiAction::GotoStart)],
+                    self.short_keys[MidiAction::idx(MidiAction::GotoEnd)],
+                );
+                let hit = ctx.input(|i| {
+                    i.events.iter().find_map(|e| match e {
+                        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                            if !modifiers.command && !modifiers.ctrl && !modifiers.alt =>
+                        {
+                            if Some(*key) == gs {
+                                Some(true)
+                            } else if Some(*key) == ge {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(to_start) = hit {
+                    self.goto_edge(to_start);
+                }
+            }
+
             // v670 (card t_f1f702e9): Escape lets go of the roll's selection
             // (notes + glide + bend point) — the mirror of its Ctrl+A. Lives
             // HERE (not in the roll window body) so the confirm-dialog /
@@ -5186,7 +5257,15 @@ impl App {
 
         // Ctrl+D duplicates the selection at the playhead (documented).
         if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D)) {
-            self.duplicate_selection();
+            // v630: pointer on the automation canvas = duplicate the NODE.
+            if ctx
+                .pointer_hover_pos()
+                .is_some_and(|h| self.auto_canvas_has(h))
+            {
+                self.auto_duplicate_node();
+            } else {
+                self.duplicate_selection();
+            }
             return;
         }
         // v46: Ctrl+M merges the selected clips (one kind) into one asset.
@@ -5403,6 +5482,15 @@ impl App {
                 })
                 .collect()
         });
+        // v680 (card t_a8643b2c): a Tab-focused widget (button, checkbox,
+        // slider) activates on Space / Enter inside egui itself — the same
+        // press must not ALSO fire a bound transport / edit slot (one key,
+        // two actions: the button's click AND play/stop).
+        let widget_focus = ctx.memory(|m| m.focused().is_some());
+        let pressed_keys: Vec<egui::Key> = pressed_keys
+            .into_iter()
+            .filter(|k| !(widget_focus && matches!(k, egui::Key::Space | egui::Key::Enter)))
+            .collect();
 
         // v25: GUI zoom on the keyboard — Ctrl/Cmd +/− steps 10 %,
         // Ctrl/Cmd+0 snaps back to 100 %. The Settings ▸ GUI slider's keys;
@@ -5523,6 +5611,23 @@ impl App {
         }
     }
 
+    /// v680 (card t_a8643b2c): is a keyboard-modal DIALOG open (everything
+    /// except `kit::confirm`, which has its own `pending_confirm` gate)?
+    /// While true the global shortcut router, the arrow nudge and the
+    /// focused roll's key block all stand down — see `handle_shortcuts`.
+    fn key_modal_open(&self) -> bool {
+        self.palette.is_some()
+            || self.show_save_prompt
+            || self.show_load
+            || self.show_load_opts
+            || self.show_tpl
+            || self.show_export
+            || self.rack_rename.is_some()
+            || self.rack_newsub.is_some()
+            || self.value_dialog.is_some()
+            || self.drum_commit_note.is_some()
+    }
+
     /// v363 (card t_07fb45bd): this frame's nudge key presses as
     /// `(dx, dy, coarse)` — slot order Left/Right/Up/Down, Shift = coarse.
     /// Unlike the bare-binding list this KEEPS auto-repeat (hold an arrow
@@ -5533,6 +5638,7 @@ impl App {
     /// automation) and the piano-roll key block.
     fn nudge_presses(&self, ctx: &egui::Context) -> Vec<(i32, i32, bool)> {
         if self.palette.is_some()
+            || self.key_modal_open()
             || self.pending_confirm.is_some()
             || self.learning_slot.is_some()
             || self.midi_learning_slot.is_some()
@@ -5724,6 +5830,143 @@ impl App {
         if !adj.is_empty() {
             self.status.push_str(&format!(" \u{b7} {adj}"));
         }
+    }
+
+    /// v630 (card t_1b939db9): is `hover` on the automation manager's curve
+    /// canvas? (the v406 undo / v363 nudge routing predicate.)
+    fn auto_canvas_has(&self, hover: egui::Pos2) -> bool {
+        self.auto_edit.is_some() && self.auto_canvas_rect.is_some_and(|r| r.contains(hover))
+    }
+
+    /// v630: Ctrl+C on the automation canvas - the SELECTED node goes to the
+    /// node clipboard (offset-normalised; the editor selects one node).
+    fn auto_copy_node(&mut self) -> bool {
+        let Some(ed) = self.auto_edit.as_ref() else {
+            return false;
+        };
+        let Some(n) = ed.nodes.get(ed.sel).copied() else {
+            self.status = "automation: select a node to copy".into();
+            return false;
+        };
+        let at = ed.sel + 1;
+        self.auto_clip = Some(vec![crate::automation::Node { t: 0, ..n }]);
+        self.status = format!("automation: copied node #{at} \u{b7} Ctrl+V pastes at the pointer");
+        self.os_clip_seed = Some("slooper: copied 1 automation node".into());
+        true
+    }
+
+    /// v630: Ctrl+X on the automation canvas - copy, then remove through the
+    /// ONE node-delete body (the last node always stays: it is copied only).
+    fn auto_cut_node(&mut self) {
+        if !self.auto_copy_node() {
+            return;
+        }
+        let Some(mut ed) = self.auto_edit.take() else {
+            return;
+        };
+        let (idx, last) = (ed.sel, ed.nodes.len() <= 1);
+        if last {
+            self.status =
+                "automation: copied \u{b7} the last node always stays (nothing cut)".into();
+        } else {
+            auto_delete_node(&mut ed, idx);
+            self.status = format!(
+                "automation: cut node #{} \u{b7} Ctrl+V pastes at the pointer",
+                idx + 1
+            );
+        }
+        self.auto_edit = Some(ed);
+    }
+
+    /// v630: Ctrl+V on the automation canvas - the node clipboard lands with
+    /// its first node at the pointer's time (`x` = pointer x; snapped by the
+    /// manager's own snap selector), values clamped into this curve's range.
+    fn auto_paste_nodes_at(&mut self, x: Option<f32>) {
+        let (Some(ed), Some(rect)) = (self.auto_edit.as_ref(), self.auto_canvas_rect) else {
+            return;
+        };
+        let len = ed.len_samples.max(1);
+        let raw = x.map_or(0.0, |x| {
+            ((x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0) as f64 * len as f64
+        });
+        let t0 = if ed.snap_on {
+            let u = quantize::unit_samples_denom(self.sample_rate.max(1), self.bpm(), ed.snap_denom());
+            (raw / u.max(1.0)).round() * u
+        } else {
+            raw.round()
+        };
+        self.auto_insert_clip(t0.clamp(0.0, len as f64) as i64);
+    }
+
+    /// v630: Ctrl+D on the automation canvas - duplicate the selected node
+    /// one snap unit later (the curve has no playhead: the v363 nudge unit -
+    /// snap denominator, else a beat in bars mode, else 10 ms).
+    fn auto_duplicate_node(&mut self) {
+        if !self.auto_copy_node() {
+            return;
+        }
+        let sr = self.sample_rate.max(1);
+        let bpm = self.bpm();
+        let beat_s = quantize::beat_samples(sr, bpm);
+        let Some(ed) = self.auto_edit.as_ref() else {
+            return;
+        };
+        let unit = if ed.snap_on {
+            quantize::unit_samples_denom(sr, bpm, ed.snap_denom())
+        } else if ed.len_bars {
+            beat_s
+        } else {
+            sr as f64 / 100.0
+        };
+        let at = ed.nodes[ed.sel].t + unit.round().max(1.0) as i64;
+        self.auto_insert_clip(at);
+        if self.status.starts_with("automation: pasted") {
+            self.status = self.status.replacen("pasted", "duplicated", 1);
+        }
+    }
+
+    /// v630: the shared node-paste body (Ctrl+V and Ctrl+D): place the
+    /// clipboard nodes at `t0 + offset`, bumping a collision to the next free
+    /// sample (curve times stay strictly increasing - the v363 nudge law),
+    /// dropping any that would fall past the curve end.
+    fn auto_insert_clip(&mut self, t0: i64) {
+        let Some(clip) = self.auto_clip.clone() else {
+            self.status =
+                "automation: node clipboard is empty \u{b7} select a node and Ctrl+C".into();
+            return;
+        };
+        let Some(ed) = self.auto_edit.as_mut() else {
+            return;
+        };
+        let len = ed.len_samples.max(1);
+        let (rmin, rmax) = crate::automation::target_range(&ed.target);
+        let (lo, hi) = (rmin.min(rmax), rmin.max(rmax));
+        let mut last = None;
+        let mut placed = 0usize;
+        for n in clip.iter() {
+            let mut t = t0 + n.t;
+            while ed.nodes.iter().any(|m| m.t == t) {
+                t += 1;
+            }
+            if t > len {
+                continue;
+            }
+            let at = ed.nodes.iter().position(|m| m.t > t).unwrap_or(ed.nodes.len());
+            ed.nodes.insert(at, crate::automation::Node { t, v: n.v.clamp(lo, hi), c: n.c });
+            last = Some(at);
+            placed += 1;
+        }
+        let Some(at) = last else {
+            self.status = "automation: no room past the curve end \u{b7} paste earlier".into();
+            return;
+        };
+        ed.sel = at;
+        ed.drag = None;
+        ed.changed = true;
+        self.status = format!(
+            "automation: pasted {placed} node(s) \u{b7} {id}",
+            id = ed.target
+        );
     }
 
     /// v363: automation-manager nudge — the SELECTED curve node. Left/Right
@@ -17888,11 +18131,15 @@ impl App {
         // v356: the roll's own key block honours the same confirm-modal
         // swallow (a focused roll owns Delete/Space/Ctrl+C even though
         // `handle_shortcuts` returned early for it).
-        if roll.focused && !ui.ctx().text_edit_focused() && self.pending_confirm.is_none() {
+        if roll.focused
+            && !ui.ctx().text_edit_focused()
+            && self.pending_confirm.is_none()
+            && !self.key_modal_open()
+        {
             // v22: same real-event path as `handle_shortcuts` — egui-winit
             // delivers Ctrl+C/V as Event::Copy / Event::Paste and swallows
             // the key; accept both signals here too.
-            let (c, x, v, a, d) = ui.ctx().input(|i| {
+            let (c, x, v, a, d, dup) = ui.ctx().input(|i| {
                 (
                     (i.modifiers.command && i.key_pressed(egui::Key::C))
                         || i.events.iter().any(|e| matches!(e, egui::Event::Copy)),
@@ -17905,6 +18152,9 @@ impl App {
                         || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
                     i.modifiers.command && i.key_pressed(egui::Key::A),
                     i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                    // v630: Ctrl+D - the grid's duplicate, for notes (the
+                    // focused roll swallowed it: handle_shortcuts returns early).
+                    i.modifiers.command && i.key_pressed(egui::Key::D),
                 )
             });
             // v377: Ctrl+Z / Ctrl+Y while the roll owns the keyboard steps the
@@ -17964,6 +18214,10 @@ impl App {
                     .max(0.0) as u32;
                 // v64: ONE paste implementation shared with the RMB menu row.
                 self.roll_paste_notes(&mut roll, ph);
+            }
+            if dup {
+                // v630 (card t_1b939db9): ONE duplicate body shared with the RMB row.
+                self.roll_duplicate_notes(&mut roll);
             }
             if a {
                 roll.sel_notes = (0..roll.pat.notes.len()).collect();
@@ -19135,6 +19389,8 @@ impl App {
         let view_w = (rect.max.x - SB - grid_x0).max(40.0);
         let view_h = (rect.height() - SB).max(40.0);
         let px_per_sec = roll.px_per_beat as f64 / sec_per_beat;
+        // v780: drawn grid step (pixel-density gate; snap math keeps step_sec).
+        let grid_step_sec = roll_grid_step_sec(step_sec, sec_per_beat, px_per_sec);
 
         // Keyboard range visible: derived from the vertical scroll.
         let v_max = (128.0 * roll.row_h - view_h).max(0.0);
@@ -19171,8 +19427,8 @@ impl App {
 
         // vertical grid: snap steps faint, beats medium, bars strong
         let visible = view_w as f64 / px_per_sec;
-        let mut tt = (roll.scroll_sec / step_sec).floor() * step_sec;
-        while tt < roll.scroll_sec + visible + step_sec {
+        let mut tt = (roll.scroll_sec / grid_step_sec).floor() * grid_step_sec;
+        while tt < roll.scroll_sec + visible + grid_step_sec {
             let x = x_of(tt);
             if x > grid_x0 {
                 let beats = tt / sec_per_beat;
@@ -19201,7 +19457,7 @@ impl App {
                     );
                 }
             }
-            tt += step_sec;
+            tt += grid_step_sec;
         }
         // keyboard strip + row lines (only rows intersecting view)
         // edo-2 (card t_cdca60c1): key labels come from the single label
@@ -19740,8 +19996,8 @@ impl App {
             // Rhythm structure inside the lane: the grid's line hierarchy
             // dimmed one step (bars read 16ths without competing).
             {
-                let mut tt = (roll.scroll_sec / step_sec).floor() * step_sec;
-                while tt < roll.scroll_sec + visible + step_sec {
+                let mut tt = (roll.scroll_sec / grid_step_sec).floor() * grid_step_sec;
+                while tt < roll.scroll_sec + visible + grid_step_sec {
                     let x = x_of(tt);
                     if x > grid_x0 && x < vel_lane.max.x {
                         let beats = tt / sec_per_beat;
@@ -19764,7 +20020,7 @@ impl App {
                             ),
                         );
                     }
-                    tt += step_sec;
+                    tt += grid_step_sec;
                 }
             }
             // Dynamic reference lines (GM velocity landmarks) + labels:
@@ -21595,6 +21851,7 @@ impl App {
         match defer_clip {
             1 => self.roll_copy_notes(roll),
             4 => self.roll_cut_notes(roll),
+            8 => self.roll_duplicate_notes(roll),
             2 => {
                 let ph = (playhead as f64 / sr.max(1) as f64
                     * (roll.pat.bpm.max(20) as f64 / 60.0)
@@ -21714,6 +21971,33 @@ impl App {
         self.roll_clip = Some(ns);
         self.status = format!("copied {k} note(s) \u{b7} Ctrl+V pastes at the playhead");
         self.os_clip_seed = Some(format!("slooper: copied {k} note(s)"));
+    }
+
+    /// v630 (card t_1b939db9): ONE source for the roll's Ctrl+D (keyboard and
+    /// the RMB row): copy the selection through the v64 seam and paste it
+    /// DIRECTLY AFTER the selection's last note-off (the originals stay, the
+    /// copy ends up selected). Not at the playhead like the grid: a playhead
+    /// inside the selection would drop same-pitch copies onto their originals
+    /// and the overlap fix would eat the originals. An empty selection
+    /// answers loudly (the v21 rule).
+    fn roll_duplicate_notes(&mut self, roll: &mut PianoRoll) {
+        if roll.sel_notes.is_empty() {
+            self.status = "piano roll has the keyboard \u{b7} select notes to duplicate \
+                           (click outside the roll for clip duplicate)"
+                .into();
+            return;
+        }
+        let end = roll
+            .sel_notes
+            .iter()
+            .filter_map(|i| roll.pat.notes.get(*i))
+            .map(|n| n.start + n.len)
+            .max()
+            .unwrap_or(0);
+        self.roll_copy_notes(roll);
+        self.roll_paste_notes(roll, end);
+        let k = self.roll_clip.as_ref().map_or(0, |v| v.len());
+        self.status = format!("duplicated {k} note(s) \u{b7} placed right after the selection");
     }
 
     /// v64 (S10): ONE source for the roll's Ctrl+V: paste the note
@@ -28359,16 +28643,10 @@ impl App {
             .collect();
         let (edges, _truncated) = build_edges(
             &VmInput {
-                n_tracks: n,
-                colors: &colors,
-                flags: &flags,
-                norms: &norms,
-                rects: &rects,
                 sc: &sc,
                 routes: &routes,
                 route_master: &route_master,
                 slot_sc: &slot_sc,
-                master,
             },
             n,
         );
@@ -28396,7 +28674,6 @@ impl App {
             dense,
             params,
             master,
-            gen: self.theme_vm_gen,
         }
     }
 
@@ -29812,7 +30089,6 @@ impl App {
             let skins_need = crate::theme::active_skins().is_some_and(|s| s.needs_vm);
             let built = if doc.needs_vm || skins_need {
                 self.theme_vm_builds += 1;
-                self.theme_vm_gen += 1;
                 Some(self.overlay_vm_at(ui.ctx().pointer_hover_pos()))
             } else {
                 None
@@ -30615,7 +30891,9 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
             .strong()
             .small(),
     )
-    .min_size(egui::vec2(crate::kit::TB_TOGGLE_WIDE_W, 0.0));
+    // v514: the group toggle is a TB_BTN_H sibling of METRO / LOOP REC / COUNT-IN
+    // (it was 18 px beside their 20 — min_size height 0 let the small text decide).
+    .min_size(egui::vec2(crate::kit::TB_TOGGLE_WIDE_W, crate::kit::TB_BTN_H));
     ui.add_enabled_ui(!mem.is_empty(), |ui| {
         let g_resp = ui
             .add(g_btn)
@@ -41108,11 +41386,21 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
 /// FX-chain row of a mixer strip (v218: the conditional chain row; its
 /// slot chips carry the "+N" overflow cap — see `fx_buttons`).
 fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
+    // v711: the chip's hover also carries the chain's total plugin latency
+    // (absent at 0 — no extra row, no extra height).
+    let mut tip = String::from(
+        "This track's mixer chain: effects scripts and VST plugins in one ordered list",
+    );
+    if let Some(l) = chain_latency_text(
+        chain_rows_latency(&app.fx_rows[t]),
+        app.backend.engine.sample_rate(),
+    ) {
+        tip.push('\n');
+        tip.push_str(&l);
+    }
     if ui
         .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(crate::kit::chip("FX")))
-        .on_hover_text(
-            "This track's mixer chain: effects scripts and VST plugins in one ordered list",
-        )
+        .on_hover_text(tip)
         .clicked()
     {
         app.fx_window = Some(t);
@@ -42192,6 +42480,9 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     // narrower than the old dockless canvas; unwrapped it silently pushed
     // the fade-out slider past the clip rect (invisible, unclickable).
     ui.horizontal_wrapped(|ui| {
+        // v514: every cell of the strip centres on ONE line — the row height is
+        // fixed up front (the strip's tallest cell: the slider's value box).
+        ui.set_row_height(crate::kit::CLIP_ROW_H);
         // v30-batch-2: keep the strip COMPACT — with the side windows
         // docked by default the canvas is ~500 px, and a Slider's
         // Extend-mode text label makes unwrapped rows overflow silently.
@@ -42530,6 +42821,33 @@ fn grid_snap_tier_denom(app: &App) -> Option<u32> {
     }
 }
 
+/// v780 (card t_1628eb56): the piano-roll's DRAWN vertical-grid step. The
+/// snap step (`step_sec`: one sample with snap OFF, or 1/N up to 1/1024)
+/// keeps driving snapping/placement math, but painting a line per step put
+/// up to 2M LineSegments/frame on screen (sub-pixel lines carry no
+/// information). Same 4 px law as `paint_grid`: a step at least 4 px wide
+/// is drawn as is; a finer one coarsens to the finest power-of-two
+/// subdivision of the beat that still clears 4 px (the beat itself, or a
+/// multiple of it when even a beat is narrower). Beat-anchored, so beat and
+/// bar lines keep landing on grid positions.
+fn roll_grid_step_sec(step_sec: f64, sec_per_beat: f64, px_per_sec: f64) -> f64 {
+    // the paint_grid / tempo-map 4 px law (a local, not a new geometry home)
+    let min_px = 4.0;
+    // positive form on purpose: NaN / non-positive inputs fall back to the raw step
+    let sane = step_sec > 0.0 && sec_per_beat > 0.0 && px_per_sec > 0.0;
+    if !sane || step_sec * px_per_sec >= min_px {
+        return step_sec;
+    }
+    let mut u = sec_per_beat;
+    while u * px_per_sec < min_px && u < 1.0e9 {
+        u *= 2.0;
+    }
+    while u * 0.5 * px_per_sec >= min_px && u * 0.5 >= step_sec {
+        u *= 0.5;
+    }
+    u
+}
+
 /// v443 (tm-roll-axis): is the roll line at `beats` (quarter beats from the
 /// pattern start) a BAR line, and which bar number labels it? `axis` None =
 /// the legacy 4-beat bar (identical to the pre-v443 inline test); Some =
@@ -42623,7 +42941,12 @@ const RULER_HANDLE_HIT: f32 = 8.0;
 /// plus a filled triangle). No font-glyph dependency — the skip
 /// characters tofu in the default font.
 fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
-    let (r, resp) = ui.allocate_at_least(egui::vec2(22.0, 19.0), egui::Sense::click());
+    // v514: ONE row height with its neighbours — a 19 px cell grew the toolbar row
+    // past the 18 px interact height, so every widget after it centred 0.5 px low.
+    let (r, resp) = ui.allocate_at_least(
+        egui::vec2(22.0, ui.spacing().interact_size.y),
+        egui::Sense::click(),
+    );
     let p = ui.painter();
     if resp.hovered() || resp.clicked() {
         p.rect_filled(
@@ -44472,7 +44795,23 @@ fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, defer: &
             ui.close();
         }
     });
-    *defer = ct | cp | ps;
+    // v630: Duplicate rides the same two seams as Ctrl+D.
+    let mut dp = 0u8;
+    ui.add_enabled_ui(has_sel, |ui| {
+        if ui
+            .button("Duplicate notes  (Ctrl+D)")
+            .on_hover_text(
+                "Copy the selected note(s) and paste them at the playhead \u{b7} \
+                 the originals stay",
+            )
+            .on_disabled_hover_text("no notes selected \u{b7} click a note or ctrl+drag a box first")
+            .clicked()
+        {
+            dp = 8;
+            ui.close();
+        }
+    });
+    *defer = ct | cp | ps | dp;
 }
 
 /// v55 (S2): the piano-roll right-click menu. Exact musical note lengths
@@ -46192,9 +46531,36 @@ fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
 
 /// v35 R5: MIXER CHAIN body — ONE body shared by the floating window and
 /// the docked panel, so the two can never drift apart.
+/// v711 (card t_882954a5): total reported plugin latency of a chain's rows
+/// in samples — the row-table twin of `TrackFx::latency_samples` (every
+/// non-bypassed, non-dead hosted plugin summed; scripts and still-loading
+/// rows report 0), so it follows bypass toggles the frame they happen.
+fn chain_rows_latency(rows: &[ChainRow]) -> u64 {
+    rows.iter()
+        .map(|r| match r {
+            ChainRow::Vst { bypass: false, entry: Some(e), .. } if !e.is_dead() => {
+                e.latency_samples() as u64
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+/// v711: "lat N smp (x.x ms)" — `None` at 0 samples (readout hidden); the
+/// ms part is dropped while the engine rate is unknown.
+fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
+    if samples == 0 {
+        return None;
+    }
+    Some(if sample_rate == 0 {
+        format!("lat {samples} smp")
+    } else {
+        format!("lat {samples} smp ({:.1} ms)", samples as f64 * 1000.0 / sample_rate as f64)
+    })
+}
+
 fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // --- chain (audio order, top first) ---------------------------
-    ui.label(RichText::new("Chain (top = first):").strong());
     let mut act: Option<(u8, usize)> = None; // 0 open, 1 up, 2 down, 3 remove, 4 bypass
     // v272: FX_MASTER reads the master row table (script-only bus).
     let rows = if loop_i == FX_MASTER {
@@ -46202,6 +46568,19 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     } else {
         app.fx_rows[loop_i].clone()
     };
+    // v711: the latency readout SHARES the header row (zero added height).
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Chain (top = first):").strong());
+        if let Some(t) = chain_latency_text(
+            chain_rows_latency(&rows),
+            app.backend.engine.sample_rate(),
+        ) {
+            ui.label(RichText::new(t).small().weak()).on_hover_text(
+                "Total reported latency of this chain's non-bypassed plugins \
+                 (VST2 initialDelay / VST3 / CLAP). Offline renders compensate it.",
+            );
+        }
+    });
     let n_rows = rows.len();
     egui::ScrollArea::vertical()
         .max_height(210.0)
@@ -49343,7 +49722,7 @@ mod tests {
     /// gesture pins.
     static TEST_CLOCK_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-    fn test_time() -> f64 {
+    pub(in crate::ui) fn test_time() -> f64 {
         // v22: egui 0.36.2 coarsens fed times to f32 precision internally;
         // a /60.0 tick is not exactly representable, so the rounded store
         // can sit ABOVE the next raw f64 and emath::History debug-asserts
@@ -49352,7 +49731,7 @@ mod tests {
         TEST_CLOCK_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as f64 * 0.015625
     }
 
-    fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+    pub(in crate::ui) fn frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -98847,6 +99226,55 @@ mod tests {
         }
     }
 
+    /// v586 (card t_c635886e, UI sweep: dead/duplicate controls, sample
+    /// editor): COMPLETENESS AUDIT of the 'Edit sample' window. The sweep
+    /// found no control that is dead (every one writes a `SampleEdit`
+    /// field read by `render` / the sampler host publish) and none whose
+    /// only twin is another VISIBLE control: the canvas handles (fade
+    /// ends, pitch line, bend dots, strip marker) are the gesture twins
+    /// of the numeric boxes, but the boxes are the typed-precision path
+    /// (hidden-twin rule: a gesture never replaces its visible control),
+    /// and the fade-curve combo is the ONLY route to `log` (the grip's
+    /// midpoint-gain search ties sine/log at 0.7071 and keeps sine).
+    /// This roster pins the audited inventory — adding a control forces
+    /// the author to extend it (and re-answer the twin question).
+    #[test]
+    fn v586_sample_edit_control_roster_audited() {
+        let prod = v178_prod();
+        let e0 = prod.find("fn sample_edit_window").expect("sample editor");
+        let e1 = e0 + prod[e0..].find("fn rekey_path_state").expect("editor end");
+        let body = &prod[e0..e1];
+        // (control family, call-site needle, audited count)
+        for (what, needle, want) in [
+            ("checkboxes: reverse, ping-pong, keep pitch, loop", "ui.checkbox(", 4usize),
+            ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut", "egui::DragValue::new(", 6),
+            ("slider: stretch", "egui::Slider::new(", 1),
+            ("combos: fade-curve row, loop seam curve", "egui::ComboBox::from_id_salt(", 2),
+            ("text box: save-as name", "egui::TextEdit::singleline(", 1),
+            ("buttons: play/stop", concat!("egui::Bu", "tton::new("), 1),
+            ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
+            ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
+        ] {
+            assert_eq!(
+                body.matches(needle).count(),
+                want,
+                "sample-editor roster drift — {what}: `{needle}` count changed; \
+                 audit the new control for a visible twin / dead field, then update this roster"
+            );
+        }
+        // The one non-twin reason the curve combo survives: the shape grip
+        // cannot reach `log` (sine and log share midpoint gain sqrt(0.5)).
+        assert_eq!(
+            se_shape_at(SeCurve::Log.gain(0.5)),
+            SeCurve::Sin,
+            "grip tie-break: log is unreachable by the grip, so its combo is the only route"
+        );
+        // Survivors really commit (the twin that stays): the combo path
+        // writes the same field the grip does.
+        let ed = SampleEdit { fade_in: SeCurve::Log, ..SampleEdit::default() };
+        assert_ne!(ed, SampleEdit::default(), "a combo-picked curve is a real edit");
+    }
+
     /// v178 R2.3: every COMMITTED sample-editor edit echoes one line
     /// naming what moved; reset says so instead of stacking verbs.
     #[test]
@@ -110529,8 +110957,27 @@ mod tests {
     fn v251_try_send_full_skips_ping() {
         let mut app = headless_app("v251full");
         let ctx = egui::Context::default();
-        v251_logic_pass(&mut app, &ctx); // drains the boot event
+        // Deterministic boot-event drain (flake fix): the null-audio manager
+        // thread sends `Unavailable` ASYNCHRONOUSLY — under CI load it can
+        // land after any fixed sleep, taking a queue slot (255 != 256) and
+        // adding a stray ping. Pump the UI until that event has been
+        // OBSERVED (it sets the status), bounded at 10 s, then let the
+        // exiting manager thread go quiet before the baseline snapshot.
+        let t0 = std::time::Instant::now();
+        loop {
+            v251_logic_pass(&mut app, &ctx);
+            if app.status.contains("null audio") {
+                break;
+            }
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "boot `Unavailable` event never arrived: {:?}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         std::thread::sleep(std::time::Duration::from_millis(30));
+        v251_logic_pass(&mut app, &ctx); // queue provably empty again
         let tx = app.backend.evt_wake.clone();
         let p0 = crate::wake::pings();
         let mut ok = 0;
@@ -118331,6 +118778,98 @@ mod tests {
         assert!(few > 0 && few % 2 == 0, "a normal selection keeps two caps per note (got {few})");
         app.piano_roll.as_mut().unwrap().sel_notes = (0..10_000usize).collect();
         assert_eq!(caps(&mut app, &ctx), 0, "dense select-all drops the per-note caps");
+    }
+
+    /// v780 (card t_1628eb56) rig: one roll frame at (snap_on, snap_custom,
+    /// ppb) on an EMPTY pattern; returns (ms/frame median-ish mean, number of
+    /// LineSegments painted). Tessellates like a real frame.
+    fn v780_roll_grid_frame(tag: &str, snap_on: bool, custom: Option<u32>, ppb: f32) -> (f64, usize) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        let _c = v52_roll_rig(&mut app, &ctx);
+        app.snap_on = snap_on;
+        app.snap_custom = custom;
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bpm = 120;
+            r.px_per_beat = ppb;
+            r.scroll_sec = 0.0;
+        }
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let n = 3;
+        let mut segs = 0usize;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            segs = out
+                .shapes
+                .iter()
+                .filter(|cs| matches!(&cs.shape, egui::epaint::Shape::LineSegment { .. }))
+                .count();
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+        }
+        (t.elapsed().as_secs_f64() * 1000.0 / n as f64, segs)
+    }
+
+    /// v780 AC1/AC2: snap OFF (1-sample step) and a 1/1024 custom step keep
+    /// the roll's painted line count bounded and the frame cheap (pre-fix:
+    /// ~2,071,156 segments / 446 ms snap OFF @ ppb 30). RED when the
+    /// `roll_grid_step_sec` gate is removed from either grid loop.
+    #[test]
+    fn v780_roll_grid_dense_steps_stay_bounded() {
+        for (tag, on, custom, ppb) in [
+            ("v780off30", false, None, 30.0f32),
+            ("v780off90", false, None, 90.0),
+            ("v780off400", false, None, 400.0),
+            ("v780c1024", true, Some(1024u32), 30.0),
+        ] {
+            let (ms, segs) = v780_roll_grid_frame(tag, on, custom, ppb);
+            eprintln!("V780 {tag}: {ms:.1} ms/frame, {segs} LineSegments");
+            assert!(segs < 5000, "{tag}: {segs} LineSegments painted (cap 5000)");
+            assert!(ms < 250.0, "{tag}: {ms:.1} ms/frame");
+        }
+    }
+
+    /// v780 AC3: the gate leaves a readable grid alone (builtin 1/16 @ ppb
+    /// 30 keeps every snap line: step 7.5 px >= 4) and the helper coarsens
+    /// ONLY sub-4px steps, to a beat-anchored power-of-two division whose
+    /// spacing clears 4 px.
+    #[test]
+    fn v780_roll_grid_step_helper_law() {
+        let spb = 0.5;
+        // readable: untouched
+        assert_eq!(roll_grid_step_sec(spb / 4.0, spb, 60.0), spb / 4.0);
+        // snap OFF (1 sample @ 48k), ppb 30 => pps 60: coarsens to 1/8 beat
+        // (7.5 px), never below 4 px, always a beat-power-of-two.
+        let g = roll_grid_step_sec(1.0 / 48000.0, spb, 60.0);
+        assert!(g * 60.0 >= 4.0 && g * 60.0 < 16.0, "drawn step {} px", g * 60.0);
+        assert!(((spb / g).log2() - (spb / g).log2().round()).abs() < 1e-9, "beat-anchored: {g}");
+        // never FINER than the snap step it replaces
+        assert!(roll_grid_step_sec(0.01, spb, 100.0) >= 0.01);
+        // degenerate inputs fall back to the raw step
+        assert_eq!(roll_grid_step_sec(0.0, spb, 60.0), 0.0);
+        assert_eq!(roll_grid_step_sec(0.001, spb, 0.0), 0.001);
+    }
+
+    /// v780 AC4 (source law): BOTH grid loops (main grid + velocity lane)
+    /// advance by the gated step, and no `tt += step_sec` remains.
+    #[test]
+    fn v780_roll_grid_loops_use_the_gated_step() {
+        let src = include_str!("ui.rs");
+        let active = |needle: &str| -> usize {
+            src.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(needle)).count()
+        };
+        assert_eq!(active(concat!("tt += grid_", "step_sec;")), 2, "both loops step by the gated value");
+        assert_eq!(active(concat!("tt += ", "step_sec;")), 0, "no loop may step by the raw snap step");
     }
 
     // ==== v330 (card t_61687f01): TRACK COLOR PROMINENCE — the whole-track
@@ -126414,6 +126953,200 @@ mod tests {
         );
     }
 
+
+    // ======================================================================
+    // v630 (card t_1b939db9): clipboard matrix gaps - automation node
+    // clipboard (+ the clip branch no longer fires through the canvas) and
+    // the piano roll's Ctrl+D.
+    // ======================================================================
+
+    /// Grid app with ONE selected clip + an open automation manager whose
+    /// canvas rect is registered; returns the canvas centre.
+    fn v630_auto_app(tag: &str) -> (App, egui::Context, egui::Pos2) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        app.sample_rate = 48_000;
+        let kick = app.rack[0].files[0].path.clone();
+        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+        app.arr.insert(0, 0, Clip::new(a, 96_000));
+        frame_keys(&mut app, &ctx, vec![]);
+        app.open_auto_editor(None);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        app.sel_clips = vec![(0, 0, 0)];
+        let c = app.auto_canvas_rect.expect("canvas registered").center();
+        (app, ctx, c)
+    }
+
+    fn v630_n_nodes(app: &App) -> usize {
+        app.auto_edit.as_ref().unwrap().nodes.len()
+    }
+
+    fn v630_combo(app: &mut App, ctx: &egui::Context, k: egui::Key, ev: Option<egui::Event>) {
+        let cmd = egui::Modifiers::COMMAND;
+        let mut down = vec![egui::Event::ModifiersChanged(cmd), key_ev(k, cmd)];
+        if let Some(e) = ev {
+            down.push(e);
+        }
+        frame_keys(app, ctx, down);
+        frame_keys(app, ctx, vec![key_up(k, cmd), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    }
+
+    /// RC1: over the automation canvas the clipboard keys act on NODES -
+    /// copy fills the node clipboard (clip clipboard untouched), cut removes
+    /// the node but NEVER the grid clip parked behind the window, paste lands
+    /// at the pointer, Ctrl+D duplicates the node. Both real signals
+    /// (raw key AND egui-winit's Event::Copy/Cut/Paste).
+    #[test]
+    fn v630_automation_canvas_clipboard_keys_own_the_nodes() {
+        let (mut app, ctx, c) = v630_auto_app("v630auto");
+        app.auto_edit.as_mut().unwrap().snap_on = false;
+        // 3 nodes so a cut leaves company.
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            let len = ed.len_samples;
+            ed.nodes = vec![
+                crate::automation::Node { t: 0, v: 0.25, c: 0.0 },
+                crate::automation::Node { t: len / 2, v: 0.5, c: 0.0 },
+                crate::automation::Node { t: len, v: 1.0, c: 0.0 },
+            ];
+            ed.sel = 1;
+        }
+        frame(&mut app, &ctx, vec![moved(c)]);
+        frame(&mut app, &ctx, vec![moved(c)]);
+
+        // Ctrl+C (event path): node clipboard filled, clip clipboard NOT.
+        frame_keys(&mut app, &ctx, vec![egui::Event::Copy]);
+        assert_eq!(app.auto_clip.as_ref().map(|v| v.len()), Some(1), "node copied: {}", app.status);
+        assert!(app.clipboard.is_none(), "the CLIP clipboard stays empty behind the canvas");
+        assert!(app.status.contains("copied node #2"), "{}", app.status);
+
+        // Ctrl+X (raw key path): the node goes, the grid clip stays.
+        v630_combo(&mut app, &ctx, egui::Key::X, None);
+        assert_eq!(v630_n_nodes(&app), 2, "cut removed the selected node: {}", app.status);
+        assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 1, "grid clip must survive a canvas cut");
+        assert_eq!(app.sel_clips.len(), 1, "clip selection untouched");
+
+        // Ctrl+V (event path): the node comes back at the pointer, selected.
+        frame_keys(&mut app, &ctx, vec![egui::Event::Paste(String::new())]);
+        assert_eq!(v630_n_nodes(&app), 3, "paste restored a node: {}", app.status);
+        let ed = app.auto_edit.as_ref().unwrap();
+        let mid = ed.len_samples / 2;
+        let pasted = ed.nodes[ed.sel];
+        assert!((pasted.t - mid).abs() < ed.len_samples / 20, "lands at the pointer x (~mid): {} vs {mid}", pasted.t);
+        assert!((pasted.v - 0.5).abs() < 1e-4, "value carried");
+        assert!(ed.nodes.windows(2).all(|w| w[0].t < w[1].t), "times stay strictly increasing");
+
+        // Ctrl+D: duplicates the node (one more), still no clip duplicate.
+        let before_clips = app.arr.tracks[0].lanes[0].clips.len();
+        v630_combo(&mut app, &ctx, egui::Key::D, None);
+        assert_eq!(v630_n_nodes(&app), 4, "duplicate added a node: {}", app.status);
+        assert!(app.status.contains("duplicated"), "{}", app.status);
+        assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), before_clips, "no clip duplicated");
+        assert!(app.auto_edit.as_ref().unwrap().nodes.windows(2).all(|w| w[0].t < w[1].t));
+    }
+
+    /// RC1 contract: the LAST node never leaves via cut (copied only), an
+    /// empty node clipboard paste answers loudly, and pointer OFF the canvas
+    /// the clip branch is byte-for-byte what it was (cut deletes the clip).
+    #[test]
+    fn v630_automation_cut_last_node_stays_and_off_canvas_is_clip_branch() {
+        let (mut app, ctx, c) = v630_auto_app("v630edge");
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.nodes.truncate(1);
+            ed.sel = 0;
+        }
+        frame(&mut app, &ctx, vec![moved(c)]);
+        frame(&mut app, &ctx, vec![moved(c)]);
+        frame_keys(&mut app, &ctx, vec![egui::Event::Cut]);
+        assert_eq!(v630_n_nodes(&app), 1, "the last node always stays");
+        assert!(app.auto_clip.is_some(), "...but it was copied");
+        assert!(app.status.contains("last node always stays"), "{}", app.status);
+        app.auto_clip = None;
+        frame_keys(&mut app, &ctx, vec![egui::Event::Paste(String::new())]);
+        assert!(app.status.contains("node clipboard is empty"), "loud empty paste: {}", app.status);
+        assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 1, "no clip paste either");
+
+        // Pointer off the canvas: the CLIP cut is unchanged.
+        let off = egui::pos2(2.0, 2.0);
+        assert!(!app.auto_canvas_rect.unwrap().contains(off));
+        frame(&mut app, &ctx, vec![moved(off)]);
+        frame(&mut app, &ctx, vec![moved(off)]);
+        app.sel_clips = vec![(0, 0, 0)];
+        frame_keys(&mut app, &ctx, vec![egui::Event::Cut]);
+        assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 0, "off-canvas Ctrl+X still cuts the clip");
+        assert!(app.clipboard.is_some(), "...into the clip clipboard");
+    }
+
+    /// RC2: a focused piano roll's Ctrl+D duplicates the selected notes right
+    /// after the selection (originals stay, the copy is selected), through
+    /// both the raw key and the RMB menu row; empty selection answers loudly.
+    #[test]
+    fn v630_roll_ctrl_d_duplicates_selected_notes() {
+        let (mut app, ctx) = v166_open_roll("v630roll");
+        let note = |n: u8, st: u32| crate::midipat::Note {
+            ch: 0, note: n, vel: 100, press: 0, start: st, len: 240, bend: None,
+        };
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.clear();
+            r.pat.notes.push(note(60, 0));
+            r.pat.notes.push(note(64, 480));
+            r.sel_notes = vec![0, 1];
+            r.focused = true;
+        }
+        v630_combo(&mut app, &ctx, egui::Key::D, None);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.len(), 4, "two copies added: {}", app.status);
+        let mut starts: Vec<(u8, u32)> = r.pat.notes.iter().map(|n| (n.note, n.start)).collect();
+        starts.sort();
+        // Group spans 0..720 (note-off of the 2nd note) -> copies at 720 / 1200.
+        assert_eq!(starts, vec![(60, 0), (60, 720), (64, 480), (64, 1200)], "{starts:?}");
+        assert_eq!(r.sel_notes.len(), 2, "the copies end up selected");
+        assert!(r.sel_notes.iter().all(|i| r.pat.notes[*i].start >= 720), "selection = the copies");
+        assert!(app.status.contains("duplicated 2 note(s)"), "{}", app.status);
+        assert!(app.arr.tracks.iter().all(|t| t.lanes.iter().all(|l| l.clips.is_empty())), "no clip duplicate fired");
+
+        // Empty selection: loud, nothing added.
+        app.piano_roll.as_mut().unwrap().sel_notes.clear();
+        app.status.clear();
+        v630_combo(&mut app, &ctx, egui::Key::D, None);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 4);
+        assert!(app.status.contains("select notes to duplicate"), "{}", app.status);
+    }
+
+    /// RC2: the roll's RMB menu carries the Duplicate row and it runs the
+    /// same shared body.
+    #[test]
+    fn v630_roll_menu_duplicate_row() {
+        let mut app = headless_app("v630menu");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let (_a1, _a2) = v64_two_midi(&mut app);
+        frame(&mut app, &ctx, vec![]);
+        app.select_one((0, 0, 0));
+        frame(&mut app, &ctx, vec![]);
+        v64_click_roll_button(&mut app, &ctx);
+        for _ in 0..24 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let c = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("roll canvas");
+        let note_p = egui::pos2(c.min.x + 58.0 + 20.0, c.max.y - 10.0 + 396.0 - 11.0 * 60.5);
+        click_pt(&mut app, &ctx, note_p);
+        assert_eq!(app.piano_roll.as_ref().unwrap().sel_notes.len(), 1, "note selected");
+        let before = app.piano_roll.as_ref().unwrap().pat.notes.len();
+        let empty = egui::pos2(c.min.x + 300.0, c.min.y + 30.0);
+        rmb(&mut app, &ctx, empty);
+        assert!(galley_at_last(&mut app, &ctx, "Duplicate notes").is_some(), "menu carries the Duplicate row");
+        click_last(&mut app, &ctx, "Duplicate notes");
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.len(), before + 1, "menu duplicate added the copy: {}", app.status);
+        assert!(app.status.contains("duplicated 1 note(s)"), "{}", app.status);
+    }
+
     // v650: undo/redo keys vs a focused-but-unpainted piano roll.
     include!("ui/v650_undo_focus_tests.rs");
 
@@ -126560,7 +127293,8 @@ mod tests {
             "strip FX chip rides kit::chip"
         );
     }
-
+    // v680: transport keys (Space / Home / End) vs dialogs, roll focus, widget focus.
+    include!("ui/v680_transport_keys_tests.rs");
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
@@ -126578,7 +127312,17 @@ mod v500_fx_native_range_pins;
 #[path = "ui/v507_synth_native_range_tests.rs"]
 mod v507_synth_native_range_pins;
 
+// v711: chain-window latency readout pins (private App fields + frame()).
+#[cfg(test)]
+#[path = "ui/v711_chain_latency_tests.rs"]
+mod v711_chain_latency_pins;
+
 // v513: main-GUI control-style token pins (private App fields).
 #[cfg(test)]
 #[path = "ui/v513_main_style_tests.rs"]
 mod v513_main_style_pins;
+
+// v514: main-GUI row alignment pins (private App fields).
+#[cfg(test)]
+#[path = "ui/v514_main_align_tests.rs"]
+mod v514_main_align_pins;
