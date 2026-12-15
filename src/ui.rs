@@ -1792,7 +1792,7 @@ const AUTO_CANVAS_W: f32 = 596.0;
 const AUTO_CANVAS_H: f32 = 240.0;
 /// v585: width the target row's snap + length group needs after the target
 /// picker in the WIDEST (bars) mode - the picker shrinks to leave it.
-const AUTO_TARGET_ROW_REST_W: f32 = 505.0;
+const AUTO_TARGET_ROW_REST_W: f32 = 500.0;
 /// v585: min row width the preset row's `save:` label + name box need.
 const AUTO_SAVE_GROUP_W: f32 = 150.0;
 const PICK_WIN_W: f32 = 760.0;
@@ -15631,18 +15631,20 @@ impl App {
                         .find(|(id, _)| id == &ed.target)
                         .map(|(_, l)| l.clone())
                         .unwrap_or_else(|| ed.target.clone());
-                    // v585 (card t_b954d1be): the picker takes what the row has
-                    // left after the snap + length group (BARS mode adds a
-                    // DragValue and a "= s @ bpm" reading that ran past the
-                    // window's right edge); 240 px when there is room.
-                    let row_left = ui.max_rect().max.x - ui.cursor().min.x;
-                    let tgt_w = (row_left - AUTO_TARGET_ROW_REST_W).clamp(70.0, 240.0);
-                    // the button text is cut to the picker's width (an
-                    // ellipsis; the hover below carries the full name) - a
-                    // ComboBox's `width` is only its MINIMUM, a long target
-                    // name would still push the row past the edge.
-                    let max_chars = (((tgt_w - 26.0) / 6.4).floor() as usize).max(6);
-                    let shown_cur: String = if cur.chars().count() > max_chars {
+                    // v585 (card t_b954d1be): in BARS mode the length group
+                    // gains a DragValue + a "= s @ bpm" reading that ran past
+                    // the window's right edge; the picker then yields the
+                    // overflow (seconds mode keeps its 240 px, untouched). The
+                    // button text is cut with an ellipsis ONLY when it would
+                    // not fit the yielded width (full name on the hover).
+                    let tgt_w = if ed.len_bars {
+                        let row_left = ui.max_rect().max.x - ui.cursor().min.x;
+                        (row_left - AUTO_TARGET_ROW_REST_W).clamp(110.0, 240.0)
+                    } else {
+                        240.0
+                    };
+                    let max_chars = (((tgt_w - 26.0) / 6.0).floor() as usize).max(8);
+                    let shown_cur: String = if ed.len_bars && cur.chars().count() > max_chars {
                         let mut t: String = cur.chars().take(max_chars - 1).collect();
                         t.push('\u{2026}');
                         t
