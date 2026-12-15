@@ -328,6 +328,14 @@ bindings, MIDI monitor, mixer, drums, master, automation, effect chain,
 synth picker) it does nothing to the timeline behind it. The gesture never
 changes the interface size (that is Ctrl/Cmd + plus/minus).
 
+**Shift+wheel pans sideways wherever the surface scrolls sideways.** Over
+the arrangement timeline it pans the timeline; over the piano roll canvas
+(floating or docked) it pans the roll's time axis; over the mixer it
+scrolls the strips; over the drum machine, the parameter / sampler-map
+panes and hosted editor frames it scrolls that pane. Docked windows own the
+gesture over their own body — it never pans the timeline behind them — and
+a Shift+wheel over a drum step no longer changes the step's velocity.
+
 ## The asset rack
 
 A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled
@@ -823,6 +831,10 @@ plugin/effect parameters, grid tempo, …):
 - **PLAY/STOP** (top bar, or `Space`, or bound MIDI) runs **everything**
   from wherever the playhead is, and stopping **holds the position** —
   start and stop at any point of the project, like a DAW.
+- **The playhead is not capped.** It can be placed anywhere on the
+  timeline, including past the last clip or the project end (the grid
+  keeps extending as it moves). Only a very large sanity bound limits
+  position.
 - **Drag the playhead**: click or drag anywhere on the **ruler** (always
   pinned above the tracks) or on any lane's empty grid to scrub — the
   movement area spans every track's grid in aligned columns; the whole view
@@ -838,8 +850,10 @@ plugin/effect parameters, grid tempo, …):
   | **whole song** | wraps at the project end |
   | **area** | wraps between a **start and end handle** shown on the ruler as **bright yellow bars** (default bar 1 → bar 2) — grab either one anywhere on the ruler, snap subdivision respected; **Reset** snaps them back |
 
-  With looping off the playhead parks at the region end and the transport
-  stops.
+  With looping off the transport does **not** stop at the end of the
+  project: it rolls on past the last clip (silence, with the grid still
+  extending) until you press STOP. Loop modes wrap the playhead back to the
+  start of the loop region when it reaches the region end.
 - **Zoom & scroll**: **Ctrl + mouse wheel** zooms the timeline (~12 % per
   notch, same state as the grid-toolbar zoom slider), **Shift + mouse
   wheel** pans horizontally, plain wheel scrolls the track stack
