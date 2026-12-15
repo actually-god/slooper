@@ -109560,8 +109560,27 @@ mod tests {
     fn v251_try_send_full_skips_ping() {
         let mut app = headless_app("v251full");
         let ctx = egui::Context::default();
-        v251_logic_pass(&mut app, &ctx); // drains the boot event
+        // Deterministic boot-event drain (flake fix): the null-audio manager
+        // thread sends `Unavailable` ASYNCHRONOUSLY — under CI load it can
+        // land after any fixed sleep, taking a queue slot (255 != 256) and
+        // adding a stray ping. Pump the UI until that event has been
+        // OBSERVED (it sets the status), bounded at 10 s, then let the
+        // exiting manager thread go quiet before the baseline snapshot.
+        let t0 = std::time::Instant::now();
+        loop {
+            v251_logic_pass(&mut app, &ctx);
+            if app.status.contains("null audio") {
+                break;
+            }
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "boot `Unavailable` event never arrived: {:?}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         std::thread::sleep(std::time::Duration::from_millis(30));
+        v251_logic_pass(&mut app, &ctx); // queue provably empty again
         let tx = app.backend.evt_wake.clone();
         let p0 = crate::wake::pings();
         let mut ok = 0;
