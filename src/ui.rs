@@ -52141,7 +52141,7 @@ mod tests {
         let q = galley_at_last(&mut app, &ctx, "quantize").expect("quantize button").center();
         frame(&mut app, &ctx, vec![moved(q), btn_btn(q, true)]);
         frame(&mut app, &ctx, vec![btn_btn(q, false)]);
-        let n = app.piano_roll.as_ref().unwrap().pat.notes[0].clone();
+        let n = app.piano_roll.as_ref().unwrap().pat.notes[0];
         assert_eq!((n.start, n.len), (120, 120), "1/16 = 120 ticks, not a quarter");
         assert!(app.status.contains("sixteenth note"), "{}", app.status);
     }
