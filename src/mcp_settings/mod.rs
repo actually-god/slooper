@@ -268,6 +268,10 @@ fn meta(name: &str) -> Value {
         "q_sub" | "snap_sub" | "auto_snap_sub" | "metro_sub" => {
             meta(Some("steps/beat"), None, None, Some(json!(subs)))
         }
+        "snap_custom" | "q_custom" | "auto_snap_custom" => meta(
+            Some("whole-note denominator"), Some(1),
+            Some(i64::from(crate::quantize::MAX_DENOMINATOR)), None,
+        ),
         "master_vol" | "trk_vol" => meta(Some("MIDI (0=-inf, 115=0 dB)"), None, None, None),
         "trk_gain" => meta(Some("MIDI (80=0 dB)"), None, None, None),
         "trk_pan" => meta(Some("MIDI (64=centre)"), None, None, None),
@@ -450,6 +454,59 @@ fn get(app: &mut App, args: &Value) -> ToolResult {
     }
 }
 
+const CUSTOM_SNAP_PICKS: &[&str] = &["snap_custom", "q_custom", "auto_snap_custom"];
+const CUSTOM_SNAP_PRESETS: &str = "snap_custom_presets";
+
+/// Check the proposed custom-snap change against the settings that would
+/// survive the restart overlay. Reads still report the running values.
+fn custom_snap_restart_value(
+    app: &App, name: &str, value: &Value, tree: &Value, cfg: &Config,
+) -> Result<Option<Value>, ToolError> {
+    if name != CUSTOM_SNAP_PRESETS && !CUSTOM_SNAP_PICKS.contains(&name) {
+        return Ok(None);
+    }
+    let pending = app.mcp_cfg_pending.borrow();
+    // Only look up sibling fields; the edited field is read from the request.
+    let effective = |key: &str| -> &Value {
+        pending.iter()
+            .find(|p| p.name == key && p.applies_to(tree))
+            .map(|p| &p.new)
+            .unwrap_or(&tree[key])
+    };
+    if name == CUSTOM_SNAP_PRESETS {
+        let raw = &cfg.snap_custom_presets;
+        let cap = crate::config::SNAP_CUSTOM_CAP;
+        if raw.len() > cap {
+            return Err(ToolError::out_of_range(format!("{name} may contain at most {cap} entries")));
+        }
+        let sorted = crate::config::normalize_snap_presets(raw);
+        if sorted.len() != raw.len() {
+            let max = crate::quantize::MAX_DENOMINATOR;
+            return Err(ToolError::out_of_range(format!(
+                "{name} must contain unique denominators in 1..={max}"
+            )));
+        }
+        let canonical = json!(sorted);
+        let presets = canonical.as_array().expect("serialized preset list");
+        for &pick in CUSTOM_SNAP_PICKS {
+            let selected = effective(pick);
+            if !selected.is_null() && !presets.contains(selected) {
+                return Err(ToolError::out_of_range(format!(
+                    "{name} must keep {pick}={selected}; clear or change {pick} first"
+                )));
+            }
+        }
+        return Ok(Some(canonical));
+    }
+    let presets = effective(CUSTOM_SNAP_PRESETS).as_array().expect("validated preset list");
+    if !value.is_null() && !presets.contains(value) {
+        return Err(ToolError::out_of_range(format!(
+            "{name}={value} must be in the next-start {CUSTOM_SNAP_PRESETS} list; set the list first"
+        )));
+    }
+    Ok(None)
+}
+
 fn set(app: &mut App, args: &Value) -> ToolResult {
     let name = need_name(args)?;
     let value = args
@@ -476,6 +533,8 @@ fn set(app: &mut App, args: &Value) -> ToolResult {
     if let Some(msg) = domain_check(name, value) {
         return Err(ToolError::out_of_range(msg));
     }
+    let canonical = custom_snap_restart_value(app, name, value, &tree, &cfg)?;
+    let value = canonical.as_ref().unwrap_or(value);
     let restart = classify(name) == Some(Apply::Restart);
     if restart {
         // PERSIST only — the running app keeps its live value (a half-
