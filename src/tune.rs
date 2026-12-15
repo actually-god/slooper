@@ -183,7 +183,7 @@ pub enum PackPart {
 /// 2), NOT every n — the naive `1200·s % n` test is wrong (n=16 would call
 /// every step an anchor).
 #[inline]
-pub fn is_anchor(n: u32, root: u8, k: u8) -> bool {
+pub(crate) fn is_anchor(n: u32, root: u8, k: u8) -> bool {
     ((k as i64 - root as i64) * 12) % n as i64 == 0
 }
 
@@ -254,10 +254,15 @@ fn label_direct(n: u32, root: u8, k: u8) -> NoteLabel {
 /// the plain anchor name. Shared by [`label`]'s intermediate path and the
 /// v168 continuous-pitch labelers — ONE tie law in the repo.
 fn nearest_row_label(n: u32, tk: f64) -> NoteLabel {
-    // f64 equality is safe here: a true tie is a binary-exact .5, and no
-    // true non-tie is within 1e-12 of one for n ≤ 128 (and mouse-derived
-    // curve cents are never expected to fabricate an exact .5).
-    let nearest = if tk - tk.floor() == 0.5 {
+    // A true tie is NOT binary-exact for every (n, root, k): at N=88 the
+    // product `(k − root)·(12.0/88)` carries rounding error, so `tk` lands a
+    // few ulp below the exact half (e.g. −7.499999999999999 for exact −7.5)
+    // and an `== 0.5` test round-tripped those ties to the UPPER row (16 of
+    // the 0..=127 keys at root 69..=84, 97 over the bent range; pin
+    // `v640_tune_tie_law_matches_exact_arithmetic`). Compare with a 1e-9
+    // tolerance instead: the nearest true non-tie sits ≥ 1/254 (~0.0039)
+    // from a half for every n ≤ 128, so the window cannot swallow a non-tie.
+    let nearest = if ((tk - tk.floor()) - 0.5).abs() < 1e-9 {
         tk.floor()
     } else {
         tk.round()
@@ -304,13 +309,13 @@ pub fn label_text_live(k: u8) -> String {
 /// by 0 cents is byte-identical to [`label`] (`v168_label_pitch_grid_
 /// matches_label`).
 #[inline]
-pub fn label_pitch(n: u32, root: u8, k: i32, cents_off: f32) -> NoteLabel {
+pub(crate) fn label_pitch(n: u32, root: u8, k: i32, cents_off: f32) -> NoteLabel {
     nearest_row_label(n, key(n, root, k) + f64::from(cents_off) / 100.0)
 }
 
 /// [`label_pitch`] at the live tuning (the packed atomic).
 #[inline]
-pub fn label_pitch_live(k: i32, cents_off: f32) -> NoteLabel {
+pub(crate) fn label_pitch_live(k: i32, cents_off: f32) -> NoteLabel {
     let (n, r) = get();
     label_pitch(n, r, k, cents_off)
 }
@@ -440,7 +445,9 @@ pub fn set_pack_bindings(map: BTreeMap<u32, String>) {
     PACKS_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The live bindings (UI list, settings echo, pins).
+#[cfg(test)]
+/// The live bindings (test-only snapshot for the PackGuard + UI pins; no
+/// production reader — the scan/label paths read `PACK_BINDINGS` directly).
 pub fn pack_bindings() -> BTreeMap<u32, String> {
     rd(&PACK_BINDINGS).clone()
 }
@@ -513,7 +520,7 @@ pub fn scan_packs() -> PackScan {
 /// without touching env). A pack = `<root>/<name>/` with a font file +
 /// optional [`PACK_MANIFEST`], or a loose `<root>/<stem>.<ext>` font file
 /// (stem = name, whole-family mode). Hidden entries are ignored.
-pub fn scan_packs_at(root: &Path) -> PackScan {
+pub(crate) fn scan_packs_at(root: &Path) -> PackScan {
     let mut scan = PackScan::default();
     let mut map: BTreeMap<String, PackInfo> = BTreeMap::new();
     let entries = match std::fs::read_dir(root) {
@@ -778,7 +785,7 @@ pub fn seed_bundled_pack() {
 ///   difference ([`write_if_diff`] keeps steady boots write-free);
 /// * anything else — a manifest without the stamp, or a folder whose
 ///   manifest cannot be read — is the user's: NEVER write into it.
-pub fn seed_bundled_pack_at(root: &Path) {
+pub(crate) fn seed_bundled_pack_at(root: &Path) {
     let dir = root.join(BUNDLED_PACK_NAME);
     let mp = dir.join(PACK_MANIFEST);
     match std::fs::read_to_string(&mp) {
@@ -1693,6 +1700,40 @@ mod tests {
         }
     }
 
+    /// v640 (card t_d3bc59ad, comment sweep): the half-semitone TIE law holds
+    /// for EVERY (N, root, key), judged against EXACT integer arithmetic —
+    /// not against the f64 the labeler itself computes. The tie test used to
+    /// be `tk - tk.floor() == 0.5`, which missed the ties whose f64 product
+    /// lands a few ulp below the half (N=88, roots 69..=84: 16 keys read
+    /// `<upper>-50c` instead of `<lower>+50c`). RED on the pre-fix code.
+    #[test]
+    fn v640_tune_tie_law_matches_exact_arithmetic() {
+        let mut ties = 0usize;
+        for n in 1..=EDO_MAX {
+            for root in 0..=127u8 {
+                for k in 0..=127u8 {
+                    // tune_key = ((k-root)*12 + (root-69)*n) / n, exactly.
+                    let num = (k as i64 - root as i64) * 12 + (root as i64 - 69) * n as i64;
+                    let is_tie = (2 * num).rem_euclid(2 * n as i64) == n as i64;
+                    if !is_tie {
+                        continue;
+                    }
+                    ties += 1;
+                    let l = label(n, root, k);
+                    assert!(
+                        !l.anchor && l.text.ends_with("+50c"),
+                        "exact tie N={n} root={root} k={k} must read <lower>+50c, got {:?}",
+                        l.text
+                    );
+                    // The continuous-pitch labeler shares the one tie law.
+                    let p = label_pitch(n, root, k as i32, 0.0);
+                    assert_eq!(p.text, l.text, "label_pitch tie N={n} root={root} k={k}");
+                }
+            }
+        }
+        assert!(ties > 40_000, "the sweep must actually exercise ties, saw {ties}");
+    }
+
     /// v345 (card t_096e194e) dead-pub-surface pin: `cents_per_step` (the
     /// R1 1200/N identity) stays private — tested, not public API.
     /// Needles concat!-split (vacuity doctrine).
@@ -1704,5 +1745,23 @@ mod tests {
             "cents_per_step must stay private (v345)"
         );
         assert!(src.contains(concat!("fn ", "cents_per_step(n: u32)")));
+    }
+
+    /// v700: `pack_bindings()` has no production caller (only the PackGuard
+    /// snapshot + ui pins read it), so it stays cfg(test)-gated.
+    #[test]
+    fn v700_tune_pack_bindings_is_test_only() {
+        let src = include_str!("tune.rs");
+        let cut = src.find(concat!("\n#[cfg(", "test)]\nmod tests")).expect("tests mod");
+        let prod: Vec<&str> = src[..cut].lines().collect();
+        let i = prod
+            .iter()
+            .position(|l| l.contains(concat!("pub fn pack_", "bindings(")))
+            .expect("def present");
+        let mut j = i;
+        while prod[j - 1].trim_start().starts_with("///") {
+            j -= 1;
+        }
+        assert_eq!(prod[j - 1].trim(), concat!("#[cfg(", "test)]"));
     }
 }
