@@ -14603,7 +14603,7 @@ impl App {
                     if ui
                         .add_sized(
                             egui::vec2(74.0, 18.0),
-                            egui::Button::new(RichText::new(fx_lbl).small()),
+                            egui::Button::new(crate::kit::chip(fx_lbl)),
                         )
                         .on_hover_text(
                             "The MASTER channel's chain: the sum of every track \
@@ -18469,8 +18469,13 @@ impl App {
                     // hunting for the header. step_sec above re-derives
                     // every frame, so a flip lands on the next drag.
                     ui.label("snap");
+                    // v582 (card t_0346d1f4, UI sweep roll-align): icon-only
+                    // widget - `checkbox(.., "")` carried an empty text atom whose
+                    // icon_spacing pushed the box to the cell's left edge (snap label
+                    // -> box 8 px, box -> combo 12 px); without the atom the box is
+                    // CENTRED in its cell: 10 px each side.
                     if ui
-                        .checkbox(&mut self.snap_on, "")
+                        .add(egui::Checkbox::without_text(&mut self.snap_on))
                         .on_hover_text(
                             "Note snap on/off \u{b7} the SAME switch as the grid header \
                              \u{b7} off = note drags land on any SAMPLE",
@@ -18522,7 +18527,7 @@ impl App {
                         );
                     });
                     if !self.snap_on && crate::theme::surface_bool("hints.inline", true) {
-                        ui.label(RichText::new("(off: 1 sample)").weak().small());
+                        crate::kit::caption(ui, "(off: 1 sample)", false);
                     }
                     // v447 (card t_1b6068af, UI sweep roll-dead): the roll's
                     // `\u{2212}` / `+` zoom pair is RETIRED — its twins on this
@@ -18553,7 +18558,7 @@ impl App {
                     // Semantics + persistence untouched (Config nb_draw_mode,
                     // v268); the widget family + echo strings are verbatim
                     // the v268 band's.
-                    ui.label(RichText::new("draw mode:").weak().small())
+                    crate::kit::caption(ui, "draw mode:", false)
                         .on_hover_text("how a Z+drag stroke commits: simple = ONE curve point (single bend), continuous = the smart-fit multi-point curve");
                     for (m, name, tip) in [
                         (0u8, "continuous", "smart-fit multi-point curve: fewest nodes within 4 cents, each node carrying its best curvature"),
@@ -18698,7 +18703,7 @@ impl App {
                 let mut t1 = g.t1 as i32;
                 let mut v1 = g.v1;
                 let mut cv = g.curve;
-                ui.label(RichText::new("glide \u{b7}").weak().small());
+                crate::kit::caption(ui, "glide \u{b7}", false);
                 if ui
                     .add(egui::DragValue::new(&mut t0).range(0..=1_000_000).suffix(" t0"))
                     .on_hover_text("Glide START (ticks)")
@@ -18766,7 +18771,7 @@ impl App {
                 }
                     } else if let Some(cur) = sel_nb_c {
                         let w = crate::automation::shape_word(cur);
-                        ui.label(RichText::new("curve type:").weak().small())
+                        crate::kit::caption(ui, "curve type:", false)
                             .on_hover_text("shape of the segment arriving at the selected curve point");
                         for (name, val) in crate::automation::CURVE_TYPES.iter() {
                             let tip = match *name {
@@ -18784,18 +18789,18 @@ impl App {
                                 nb_picked = Some((*name, *val));
                             }
                         }
-                        ui.label(RichText::new(format!("amount {:+.2}", cur)).weak().small())
+                        crate::kit::caption(ui, format!("amount {:+.2}", cur), false)
                             .on_hover_text("curvature of the segment arriving at this point");
                     } else {
-                    ui.label(
-                        RichText::new(format!(
+                    crate::kit::caption(
+                        ui,
+                        format!(
                             "{} notes \u{b7} {}s \u{b7} {} bpm \u{b7} Z+drag a note = pitch curve",
                             roll.pat.notes.len(),
                             roll.pat.len_samples(sr) as f64 / sr.max(1) as f64,
                             roll.pat.bpm
-                        ))
-                        .weak()
-                        .small(),
+                        ),
+                        false,
                     );
                     }
                 });
@@ -19328,7 +19333,7 @@ impl App {
                 egui::Stroke::NONE,
             ));
         }
-        // ================= gestures =================
+        // ================= gestures ==========
         let grid_top = rect.min.y;
         let grid_bot = rect.max.y - SB;
         let in_grid = |pt: egui::Pos2| {
@@ -19634,7 +19639,8 @@ impl App {
                 // v105: honest copy for the LEGACY strip — new glides are
                 // drawn on the note now; this lane only holds orphan segs.
                 painter.text(
-                    egui::pos2(bend_lane.min.x + 3.0, bend_lane.min.y + 8.0),
+                    // v582: the SAME +3 caption inset as the velocity lane's.
+                    egui::pos2(bend_lane.min.x + 3.0, bend_lane.min.y + 3.0),
                     egui::Align2::LEFT_TOP,
                     "legacy glide lane \u{b7} drag its dots to fix \u{b7} Shift+RMB deletes",
                     egui::FontId::proportional(8.0),
@@ -21259,36 +21265,66 @@ impl App {
 
         ui.separator();
         ui.horizontal(|ui| {
+                    // v582 (card t_0346d1f4, UI sweep roll-align): the three
+                    // slider groups tile on ONE pitch - each sits in a cell as wide
+                    // as the widest group (rail + value box + the longest label),
+                    // so rails, value boxes and labels land in the same columns
+                    // (was: each group as wide as its own label = 180.7 / 225.5 px
+                    // pitch). Derived from the live spacing + font, no new const.
+                    let cell_w = {
+                        let sp = ui.spacing();
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let lab = ["vel", "zoom time", "zoom rows"]
+                            .iter()
+                            .map(|t| ui.painter().layout_no_wrap(t.to_string(), font.clone(), egui::Color32::WHITE).size().x)
+                            .fold(0.0f32, f32::max);
+                        sp.slider_width + sp.interact_size.x + 2.0 * sp.item_spacing.x + lab
+                    };
+                    let cell_h = ui.spacing().interact_size.y;
+                    let cell = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(cell_w, cell_h),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_min_size(egui::vec2(cell_w, cell_h));
+                                add(ui);
+                            },
+                        );
+                    };
                     let bv0 = roll.new_vel;
-                    let rs = ui
-                        .add(Slider::new(&mut roll.new_vel, 1..=127).text("vel"))
-                        .on_hover_text("Velocity of newly drawn notes");
-                    let _ = p_changed(&rs, bv0, &mut roll.new_vel);
+                    cell(ui, &mut |ui| {
+                        let rs = ui
+                            .add(Slider::new(&mut roll.new_vel, 1..=127).text("vel"))
+                            .on_hover_text("Velocity of newly drawn notes");
+                        let _ = p_changed(&rs, bv0, &mut roll.new_vel);
+                    });
                     // The old "px/beat"/"row px" units were engineering
                     // labels, not what the sliders do: they are the two
                     // zoom controls (user complaint: "mislabeled").
                     let bz0 = roll.px_per_beat;
-                    let rz = ui.add(
-                        Slider::new(&mut roll.px_per_beat, 30.0..=400.0).text("zoom time"),
-                    )
-                    .on_hover_text("Horizontal zoom (pixels per beat) \u{b7} ctrl+wheel over the grid does this too");
-                    let _ = p_changed(&rz, bz0, &mut roll.px_per_beat);
+                    cell(ui, &mut |ui| {
+                        let rz = ui.add(
+                            Slider::new(&mut roll.px_per_beat, 30.0..=400.0).text("zoom time"),
+                        )
+                        .on_hover_text("Horizontal zoom (pixels per beat) \u{b7} ctrl+wheel over the grid does this too");
+                        let _ = p_changed(&rz, bz0, &mut roll.px_per_beat);
+                    });
                     let br0 = roll.row_h;
-                    let rr = ui.add(
-                        Slider::new(&mut roll.row_h, 6.0..=22.0).text("zoom rows"),
-                    )
-                    .on_hover_text("Vertical zoom (pixels per semitone row) \u{b7} alt+wheel over the grid does this too");
-                    let _ = p_changed(&rr, br0, &mut roll.row_h);
+                    cell(ui, &mut |ui| {
+                        let rr = ui.add(
+                            Slider::new(&mut roll.row_h, 6.0..=22.0).text("zoom rows"),
+                        )
+                        .on_hover_text("Vertical zoom (pixels per semitone row) \u{b7} alt+wheel over the grid does this too");
+                        let _ = p_changed(&rr, br0, &mut roll.row_h);
+                    });
                     // v463 (card t_bc486faa): the hint TRUNCATES in flow (full text
                     // stays in the hover) - at 827 px wide it ran 90 px past the
                     // window's right edge at the default size.
-                    ui.add(egui::Label::new(
-                        RichText::new(
-                            "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} Ctrl+drag = box select \u{b7} Shift+drag = paint a row of notes \u{b7} right-click = menu \u{b7} Shift+RMB (drag) = sweep delete \u{b7} Z+drag in the velocity lane = curve",
-                        )
-                        .weak()
-                        .small(),
-                    ).truncate())
+                    crate::kit::caption(
+                        ui,
+                        "drag empty = draw \u{b7} drag note = move \u{b7} yellow caps = resize \u{b7} Ctrl+drag = box select \u{b7} Shift+drag = paint a row of notes \u{b7} right-click = menu \u{b7} Shift+RMB (drag) = sweep delete \u{b7} Z+drag in the velocity lane = curve",
+                        true,
+                    )
                     .on_hover_text(
                         "Shift+drag PAINTS a line of notes along the row you pressed (one per snap step) \
                          \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away \
@@ -39166,8 +39202,12 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // `paint` pins the negative.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
+        // v555 (card t_1d9ec2bf): the column's FX / synth entries wear the
+        // strip's chip style (kit::chip, the strip's reserved cell widths) -
+        // they were 13 px small_buttons, a full text step above the strip
+        // twins and the master FX chip.
         if ui
-            .small_button("FX")
+            .add_sized([MIX_STRIP_FX_W, 18.0], egui::Button::new(crate::kit::chip("FX")))
             .on_hover_text(
                 "This track's mixer chain: effects scripts and VST plugins \
                  in one ordered list",
@@ -39178,7 +39218,10 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         }
         chain_toggle_chip(ui, app, t, 18.0);
         if ui
-            .small_button(RichText::new("\u{266a} synth"))
+            .add_sized(
+                [MIX_STRIP_SYNTH_W, 18.0],
+                egui::Button::new(crate::kit::chip("\u{266a} synth")),
+            )
             .on_hover_text("This track's synthesizer \u{b7} opens the synth picker")
             .clicked()
         {
@@ -40773,7 +40816,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
 /// slot chips carry the "+N" overflow cap — see `fx_buttons`).
 fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     if ui
-        .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(RichText::new("FX").small()))
+        .add_sized([MIX_STRIP_FX_W, h], egui::Button::new(crate::kit::chip("FX")))
         .on_hover_text(
             "This track's mixer chain: effects scripts and VST plugins in one ordered list",
         )
@@ -44956,7 +44999,10 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
                     .color(if automated {
                         crate::kit::active_palette().auto
                     } else {
-                        egui::Visuals::dark().noninteractive().text_color()
+                        // v555: the theme's own caption tone (the mix columns'
+                        // twin already reads ui.visuals()); `Visuals::dark()`
+                        // pinned this label dark-grey on a light theme.
+                        ui.visuals().noninteractive().text_color()
                     }),
             )
             .selectable(false),
@@ -97180,6 +97226,195 @@ mod tests {
         assert!(hdr_none <= 70.0, "roll header regrew: {hdr_none}px");
     }
 
+    /// v582 (card t_0346d1f4, UI sweep roll-align) probe: one painted frame of the
+    /// open roll at `screen` -> (win, canvas, texts, filled rects). Each text =
+    /// (string, galley rect, first-glyph BASELINE y, font size). Texts whose first
+    /// glyph is non-ASCII (the combo's `♪`, the title's `♫`) come from a fallback
+    /// font whose glyph y is offset - their baseline is reported as NaN.
+    #[allow(clippy::type_complexity)]
+    fn v582_roll_measure(
+        tag: &str,
+        screen: egui::Vec2,
+        glide: bool,
+    ) -> (egui::Rect, egui::Rect, Vec<(String, egui::Rect, f32, f32)>, Vec<(egui::Rect, egui::Color32)>) {
+        let (mut app, ctx) = v166_open_roll(tag);
+        if glide {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.bend_segs.push(crate::midipat::BendSeg { t0: 480, v0: 0.0, t1: 1440, v1: 3.0, curve: 0.0 });
+            r.pat.bake_bends();
+            r.sel_bend = Some(0);
+        }
+        let run = |app: &mut App| {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut texts = Vec::new();
+            let mut rects = Vec::new();
+            for cs in out.shapes.iter() {
+                match &cs.shape {
+                    egui::epaint::Shape::Text(t) => {
+                        let g = t.galley.rect;
+                        let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                        let txt = t.galley.text().trim().to_string();
+                        let base = match t.galley.rows.first().and_then(|row| row.glyphs.first().map(|gl| (row, gl))) {
+                            Some((row, gl)) if txt.chars().next().is_some_and(|c| c.is_ascii()) => t.pos.y + row.pos.y + gl.pos.y,
+                            _ => f32::NAN,
+                        };
+                        texts.push((txt, r, base, t.galley.job.sections[0].format.font_id.size));
+                    }
+                    egui::epaint::Shape::Rect(r) => rects.push((r.rect, r.fill)),
+                    _ => {}
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            (texts, rects)
+        };
+        for _ in 0..4 {
+            run(&mut app);
+        }
+        let (texts, rects) = run(&mut app);
+        let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
+        let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas painted");
+        let from = texts.iter().rposition(|t| t.0.contains("Piano roll")).unwrap_or(0);
+        (wr, cv, texts[from..].to_vec(), rects)
+    }
+
+    /// v582: the roll's toolbar row - EVERY label, caption, button and value
+    /// text shares ONE baseline (<=1 px; was: the 9 px captions sat 1.5 px above
+    /// the 13 px controls), at the default, the 853 px and a glide-selected
+    /// layout, and no two toolbar texts overlap.
+    #[test]
+    fn v582_roll_toolbar_texts_share_one_baseline() {
+        for (tag, w, glide) in [("v582tb1", 1440.0f32, false), ("v582tb2", 853.0, false), ("v582tb3", 1440.0, true)] {
+            let (wr, cv, texts, _) = v582_roll_measure(tag, egui::vec2(w, 853.0), glide);
+            let row: Vec<_> = texts
+                .iter()
+                .filter(|t| t.1.center().y > wr.min.y + 30.0 && t.1.center().y < cv.min.y && !t.0.is_empty() && t.3 < 17.0)
+                .collect();
+            let q = row.iter().find(|t| t.0 == "quantize").expect("quantize paints");
+            eprintln!("v582 DIAG {tag} toolbar ref baseline {:.2}", q.2);
+            let mut n = 0;
+            for t in &row {
+                if t.2.is_nan() || t.1.min.x > wr.max.x {
+                    continue;
+                }
+                n += 1;
+                assert!(
+                    (t.2 - q.2).abs() <= 1.0,
+                    "{tag}: {:?} baseline {:.2} vs the control baseline {:.2} (size {})",
+                    t.0, t.2, q.2, t.3
+                );
+            }
+            assert!(n >= 10, "{tag}: the row was measured ({n} texts)");
+            for (i, a) in row.iter().enumerate() {
+                for b in row.iter().skip(i + 1) {
+                    if a.1.width() < 1.0 || b.1.width() < 1.0 || a.1.min.x > wr.max.x || b.1.min.x > wr.max.x {
+                        continue;
+                    }
+                    // strict overlap: a DragValue's number + suffix galleys TOUCH edge to edge
+                    let ov = a.1.intersect(b.1);
+                    assert!(!(ov.width() > 0.5 && ov.height() > 0.5), "{tag}: toolbar texts overlap: {:?} {:?} / {:?} {:?}", a.0, a.1, b.0, b.1);
+                }
+            }
+        }
+    }
+
+    /// v582: the snap checkbox is icon-only - its box is CENTRED between the
+    /// `snap` label and the snap combo (10 px each side, <=1 px; was 8 / 12: the
+    /// empty-label `checkbox(.., "")` left a dead text atom that pushed the box
+    /// to the cell's left edge).
+    #[test]
+    fn v582_roll_snap_checkbox_is_centred_between_label_and_combo() {
+        let (wr, cv, texts, rects) = v582_roll_measure("v582cb", egui::vec2(1440.0, 853.0), false);
+        let snap = texts.iter().find(|t| t.0 == "snap").expect("snap label");
+        let combo = texts.iter().find(|t| t.0 == "sixteenth note").expect("snap combo text");
+        let frame = v565_frame_of(&rects, combo.1);
+        let bx = rects
+            .iter()
+            .filter(|(r, f)| {
+                *f != egui::Color32::TRANSPARENT
+                    && (r.width() - 14.0).abs() < 0.5
+                    && (r.height() - 14.0).abs() < 0.5
+                    && r.min.x > snap.1.max.x
+                    && r.max.x < frame.min.x
+                    && r.center().y > wr.min.y
+                    && r.center().y < cv.min.y
+            })
+            .map(|(r, _)| *r)
+            .next()
+            .expect("snap checkbox box paints between the label and the combo");
+        let (gl, gr) = (bx.min.x - snap.1.max.x, frame.min.x - bx.max.x);
+        eprintln!("v582 DIAG snap box {bx:?} combo frame {frame:?} gaps {gl} / {gr}");
+        assert!((gl - gr).abs() <= 1.0, "snap box must sit centred between label and combo: {gl} vs {gr}");
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
+        let roll = v86_fn_region(prod, "fn roll_body(");
+        assert!(!roll.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(concat!("checkbox(&mut self.snap_on", ", \"\")"))), "roll snap box is icon-only");
+    }
+
+    /// v582: the footer's three slider groups tile on ONE pitch - rails, labels
+    /// and value boxes land in the same columns (cell pitch equal, label offset
+    /// from its rail equal, <=1 px; was a 180.7 / 225.5 px uneven pitch) - and
+    /// every footer text shares one baseline and the hint never overlaps a label.
+    #[test]
+    fn v582_roll_footer_sliders_share_columns_and_baseline() {
+        for (tag, w) in [("v582ft1", 1440.0f32), ("v582ft2", 853.0)] {
+            let (_, cv, texts, rects) = v582_roll_measure(tag, egui::vec2(w, 853.0), false);
+            let foot: Vec<_> = texts.iter().filter(|t| t.1.center().y > cv.max.y && !t.0.is_empty() && t.3 < 17.0).collect();
+            let lab = |w: &str| foot.iter().find(|t| t.0 == w).unwrap_or_else(|| panic!("{tag}: {w:?} not painted"));
+            let (v, zt, zr) = (lab("vel"), lab("zoom time"), lab("zoom rows"));
+            let rails: Vec<f32> = {
+                let mut r: Vec<f32> = rects
+                    .iter()
+                    .filter(|(r, f)| *f != egui::Color32::TRANSPARENT && (r.height() - 8.0).abs() < 0.5 && r.center().y > cv.max.y && r.width() > 50.0)
+                    .map(|(r, _)| r.min.x)
+                    .collect();
+                r.sort_by(f32::total_cmp);
+                r
+            };
+            assert_eq!(rails.len(), 3, "{tag}: three slider rails: {rails:?}");
+            let (p1, p2) = (rails[1] - rails[0], rails[2] - rails[1]);
+            eprintln!("v582 DIAG {tag} rails {rails:?} pitch {p1} {p2} label offs {} {} {}", v.1.min.x - rails[0], zt.1.min.x - rails[1], zr.1.min.x - rails[2]);
+            assert!((p1 - p2).abs() <= 1.0, "{tag}: slider pitch uneven {p1} vs {p2}");
+            let o: Vec<f32> = vec![v.1.min.x - rails[0], zt.1.min.x - rails[1], zr.1.min.x - rails[2]];
+            assert!(o.iter().all(|x| (x - o[0]).abs() <= 1.0), "{tag}: label offsets from their rails differ: {o:?}");
+            for t in ["100", "90", "11.0"] {
+                let t = lab(t);
+                assert!((t.2 - v.2).abs() <= 1.0, "{tag}: {:?} baseline {:.2} vs {:.2}", t.0, t.2, v.2);
+            }
+            assert!((zt.2 - v.2).abs() <= 1.0 && (zr.2 - v.2).abs() <= 1.0, "{tag}: slider labels share a baseline");
+            let hint = foot.iter().find(|t| t.0.starts_with("drag empty")).expect("footer hint");
+            assert!((hint.2 - v.2).abs() <= 1.0, "{tag}: hint baseline {:.2} vs controls {:.2}", hint.2, v.2);
+            assert!(hint.1.min.x >= zr.1.max.x, "{tag}: hint overlaps the last slider label");
+            assert!(zt.1.min.x > v.1.max.x && zr.1.min.x > zt.1.max.x, "{tag}: slider groups overlap");
+        }
+    }
+
+    /// v582: the lane captions share ONE inset - the velocity lane and the legacy
+    /// glide lane both anchor their caption +3 px from the lane's left AND top
+    /// (the legacy one sat 8 px down).
+    #[test]
+    fn v582_roll_lane_captions_share_one_inset() {
+        let (_, cv, texts, _) = v582_roll_measure("v582ln", egui::vec2(1440.0, 853.0), true);
+        let vel = texts.iter().find(|t| t.0.starts_with("velocity")).expect("velocity caption");
+        let leg = texts.iter().find(|t| t.0.starts_with("legacy glide lane")).expect("legacy lane caption");
+        let grid_x0 = cv.min.x + 58.0;
+        let lane_bot = cv.max.y - 10.0;
+        let bend_top = lane_bot - 46.0;
+        let vel_top = bend_top - 30.0;
+        eprintln!("v582 DIAG lane captions vel {:?} leg {:?} vel_top {vel_top} bend_top {bend_top}", vel.1, leg.1);
+        assert!((vel.1.min.x - grid_x0 - (leg.1.min.x - grid_x0)).abs() <= 1.0, "captions share a left edge");
+        assert!((vel.1.min.x - grid_x0 - 3.0).abs() <= 1.0, "inset is 3 px from the lane's left");
+        let (dv, dl) = (vel.1.min.y - vel_top, leg.1.min.y - bend_top);
+        assert!((dv - dl).abs() <= 1.0, "captions share a top inset: velocity {dv} vs legacy {dl}");
+    }
+
     /// v463 probe helper: every painted text galley at a given screen size,
     /// as (text, galley rect, clip rect).
     fn v463_roll_texts(
@@ -125184,6 +125419,145 @@ mod tests {
 
     // v600: Delete/Backspace on rack asset / sampler lane / FX chain row.
     include!("ui/v600_delete_key_tests.rs");
+=======
+    /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
+    /// every text (string, size, colour) + the smallest filled rect under it.
+    #[allow(clippy::type_complexity)]
+    fn v555_paint(
+        app: &mut App,
+        ctx: &egui::Context,
+    ) -> Vec<(String, f32, egui::Color32, Option<egui::Rect>)> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let rects: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Rect(r) if r.fill != egui::Color32::TRANSPARENT => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        let mut v = Vec::new();
+        for cs in out.shapes.iter() {
+            if let egui::epaint::Shape::Text(t) = &cs.shape {
+                let g = t.galley.rect;
+                let r = egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2());
+                let f = &t.galley.job.sections[0].format;
+                let fr = rects
+                    .iter()
+                    .filter(|q| q.contains(r.center()) && q.width() < 120.0)
+                    .min_by(|x, y| x.area().total_cmp(&y.area()))
+                    .copied();
+                v.push((t.galley.text().trim().to_string(), f.font_id.size, f.color, fr));
+            }
+        }
+        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        drop(prims);
+        out.textures_delta.clear();
+        v
+    }
+
+    /// v555 (laws 6/7): the mix COLUMN's FX / synth entry buttons are the
+    /// strip's 9 px chips (`kit::chip`), not 13 px `small_button`s - same
+    /// widget kind, same text step as the strip twins and the master FX chip,
+    /// in the strip's reserved cell widths. Negative control: the strip's own
+    /// chips read the same size.
+    #[test]
+    fn v555_mixer_entry_chips_share_one_text_step() {
+        let small = {
+            let ctx = egui::Context::default();
+            ctx.global_style().text_styles[&egui::TextStyle::Small].size
+        };
+        // strip view
+        let (mut strip, sctx) = v541_strip_rig("v555s", 373.0, 2);
+        for _ in 0..3 {
+            frame(&mut strip, &sctx, vec![]);
+        }
+        let st = v555_paint(&mut strip, &sctx);
+        let sfx = st.iter().find(|t| t.0 == "FX").expect("strip FX chip");
+        let sroute = st.iter().find(|t| t.0 == "Route").expect("strip Route chip");
+        assert_eq!(sfx.1, small, "strip FX chip = the Small text step");
+        assert_eq!(sroute.1, small, "strip Route chip = the Small text step");
+        let ssynth = st.iter().find(|t| t.0.starts_with('\u{266a}')).expect("strip synth chip");
+        assert_eq!(ssynth.1, small, "strip synth chip = the Small text step");
+        // columns view (+ master panel)
+        let mut app = headless_app("v555col");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = true;
+        app.n_tracks = 2;
+        v335_float_columns(&mut app, [300.0, 60.0, 700.0, 700.0]);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let ct = v555_paint(&mut app, &ctx);
+        let fx: Vec<_> = ct.iter().filter(|t| t.0 == "FX").collect();
+        assert!(fx.len() >= 3, "master FX chip + one column FX per channel: {}", fx.len());
+        for t in &fx {
+            assert_eq!(t.1, small, "every FX chip (columns + master) is the Small step, got {}", t.1);
+        }
+        let synth = ct.iter().find(|t| t.0.starts_with('\u{266a}')).expect("column synth chip");
+        assert_eq!(synth.1, ssynth.1, "column synth chip text size = strip synth chip");
+        let col_fx = ct
+            .iter()
+            .find(|t| t.0 == "FX" && t.3.is_some_and(|r| (r.width() - MIX_STRIP_FX_W).abs() < 0.6))
+            .expect("column FX rides the strip's reserved FX cell width");
+        assert_eq!(col_fx.1, small);
+        assert!(
+            (synth.3.expect("synth frame").width() - MIX_STRIP_SYNTH_W).abs() < 0.6,
+            "column synth chip rides MIX_STRIP_SYNTH_W: {:?}",
+            synth.3
+        );
+        // Strip fader captions keep the theme's own caption tone (dark theme
+        // = egui's noninteractive gray, byte-identical to the old literal).
+        let want = sctx.global_style().visuals.noninteractive().text_color();
+        for cap in ["vol", "gain", "pan"] {
+            let c = st.iter().find(|t| t.0 == cap).unwrap_or_else(|| panic!("{cap} caption"));
+            assert_eq!(c.2, want, "{cap} caption tone = the theme caption tone");
+        }
+    }
+
+    /// v555 completeness audit (source scan, concat-split needles): no mixer
+    /// column control re-forks the chip as a `small_button`, and the strip
+    /// level row reads the LIVE theme visuals (it pinned `Visuals::dark()`,
+    /// so a light theme painted dark-gray captions).
+    #[test]
+    fn v555_mixer_style_completeness_audit() {
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let active = |r: &str| -> String {
+            r.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+        };
+        let level = active(v86_fn_region(prod, "fn level_row("));
+        assert!(
+            !level.contains(concat!("Visuals::", "dark()")),
+            "level_row caption tone must come from ui.visuals()"
+        );
+        let col = active(v86_fn_region(prod, "fn mix_column("));
+        for twin in [
+            concat!(".small_", "button(\"FX\")"),
+            concat!(".small_", "button(RichText::new(\"\\u{266a} synth\"))"),
+        ] {
+            assert!(!col.contains(twin), "mix_column FX/synth entry re-forked: {twin}");
+        }
+        assert_eq!(
+            col.matches(concat!("crate::kit::", "chip(")).count(),
+            2,
+            "column FX + synth entries ride kit::chip"
+        );
+        let strip = active(v86_fn_region(prod, "fn strip_fx_row("));
+        assert!(
+            strip.contains(concat!("crate::kit::", "chip(\"FX\")")),
+            "strip FX chip rides kit::chip"
+        );
+    }
+
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
