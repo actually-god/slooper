@@ -42,8 +42,11 @@
 //!   received and counted but not consumed; the editor pump instead POLLS
 //!   `params.get_value` on its housekeeping beat (main-thread, spec-legal:
 //!   that is what the shared GUI thread IS; the RT path never calls it).
-//! - Latency reports are ignored (same as the VST paths: the echo ring
-//!   carries dry audio until the plugin produces output).
+//! - Latency (v710): `clap.latency` `get` is read ONCE after `activate` and
+//!   exposed through `StageEntry::latency_samples`; offline renders
+//!   compensate it (pre-roll + discard), the live path only REPORTS it
+//!   (the echo ring still carries dry audio until the plugin produces
+//!   output). A mid-session `host.latency.changed` is NOT tracked.
 //! - A `.clap` file may contain several plugins; every descriptor is
 //!   scanned and its id travels through `VstEntry`/`ChainSave`/`ChainRow`.
 
@@ -115,6 +118,8 @@ mod ffi {
     pub static CLAP_EXT_PARAMS_C: &CStr = c"clap.params";
     pub static CLAP_EXT_AUDIO_PORTS_C: &CStr = c"clap.audio-ports";
     pub static CLAP_EXT_STATE_C: &CStr = c"clap.state";
+    /// v710: `clap.latency` — the plugin's reported processing latency.
+    pub static CLAP_EXT_LATENCY_C: &CStr = c"clap.latency";
     pub static CLAP_EXT_NOTE_PORTS_C: &CStr = c"clap.note-ports";
     /// v67: plugin-side preset-load notification (CLAP v1 has no preset
     /// enumeration; this is the whole factory-preset story). The vendored
@@ -814,6 +819,13 @@ mod ffi {
         pub ctx: *mut c_void,
         pub write:
             unsafe extern "C-unwind" fn(s: *const ClapOStream, buffer: *const c_void, size: u64) -> i64,
+    }
+
+    /// v710: `clap_plugin_latency` — `get` is main-thread, valid once the
+    /// plugin is active.
+    #[repr(C)]
+    pub struct ClapPluginLatency {
+        pub get: unsafe extern "C" fn(p: *const ClapPlugin) -> u32,
     }
 
     #[repr(C)]
@@ -1991,6 +2003,8 @@ pub struct ClapStageEntry {
     preset_cache: std::sync::Mutex<Option<Vec<PresetLocation>>>,
     /// 0 = plugin declares no audio input ports (an instrument).
     in_ports: u32,
+    /// v710: `clap.latency.get` read once after activate (samples).
+    latency: u32,
     /// v435: a non-main input port was found and is fed (RtState::sc_channels > 0).
     sc_bus: bool,
     /// v400: the plugin advertises the CLAP note dialect (see open).
@@ -2536,6 +2550,9 @@ impl StageEntry for ClapStageEntry {
     /// like a dead VST (Relaxed mirror, same discipline as RtStageEntry).
     fn is_dead(&self) -> bool {
         unsafe { (*self.state.get()).dead.load(Ordering::Relaxed) }
+    }
+    fn latency_samples(&self) -> u32 {
+        self.latency
     }
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -3311,6 +3328,18 @@ fn open_inner(
     if !active {
         return Err("CLAP activate() refused".into());
     }
+    // v710: clap.latency.get — valid once active; read once, under the
+    // same guard as every plugin call (a throw = "reports none").
+    let latency: u32 = {
+        let ext = get_ext(ffi::CLAP_EXT_LATENCY_C) as *const ffi::ClapPluginLatency;
+        if ext.is_null() {
+            0
+        } else {
+            crate::ffiguard::guarded(|| unsafe { ((*ext).get)(plugin) })
+                .unwrap_or(0)
+                .min(1 << 20)
+        }
+    };
 
     // State load AFTER activate (plugins commonly defer real state until
     // active; the chunk already carries parameter values).
@@ -3457,6 +3486,7 @@ fn open_inner(
         discovery_factory,
         preset_cache: std::sync::Mutex::new(None),
         in_ports,
+        latency,
         sc_bus: sc_channels > 0,
         note_tuning,
         midi_drops: std::sync::Arc::new(AtomicU64::new(0)),
