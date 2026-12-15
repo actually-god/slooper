@@ -80217,6 +80217,167 @@ mod tests {
         }
     }
 
+    /// v592 per-pair rig: paint the Edit-sample window with `ed` at `sz` and
+    /// return (canvas, strip, captions in the canvas+strip zone, dots).
+    #[allow(clippy::type_complexity)]
+    fn v592_rig(
+        ed: crate::sample_edit::SampleEdit,
+        sz: egui::Vec2,
+    ) -> (
+        egui::Rect,
+        egui::Rect,
+        Vec<(String, egui::Rect, egui::Rect)>,
+        Vec<(egui::Pos2, f32, egui::Rect)>,
+    ) {
+        let mut app = headless_app("v592rig");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v592rig");
+        app.sample_edits.insert(key.clone(), ed);
+        app.se_apply(&key);
+        let mut it = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            it = v592_items(&mut app, &ctx, sz);
+        }
+        let g = app.se_geom.expect("canvas geometry recorded");
+        let (cv, st) = (g.rect, g.strip);
+        let zone = it
+            .0
+            .iter()
+            .filter(|(t, r, _)| !t.is_empty() && r.min.y >= cv.min.y - 12.0 && r.max.y <= st.max.y + 2.0)
+            .cloned()
+            .collect();
+        let dots = it
+            .1
+            .iter()
+            .filter(|(c, _, _)| c.y > cv.min.y - 10.0 && c.y < st.max.y + 3.0)
+            .cloned()
+            .collect();
+        (cv, st, zone, dots)
+    }
+
+    const V592_SIZES: [(&str, f32, f32); 3] = [("default", 1440.0, 853.0), ("fold853", 853.0, 600.0), ("min", 560.0, 380.0)];
+
+    fn v592_cap<'a>(zone: &'a [(String, egui::Rect, egui::Rect)], t: &str) -> &'a (String, egui::Rect, egui::Rect) {
+        zone.iter().find(|(x, _, _)| x == t).unwrap_or_else(|| panic!("caption {t:?} painted"))
+    }
+
+    /// v592 pair 1: pitch dot x bend-end dot (both on the zero axis at the
+    /// default state, formerly the same pixel (681,183)).
+    #[test]
+    fn v592_pair_pitch_dot_vs_bend_dot() {
+        for (l, w, h) in V592_SIZES {
+            let (_, _, _, dots) = v592_rig(crate::sample_edit::SampleEdit::default(), egui::vec2(w, h));
+            let d: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.0).abs() < 0.01).collect();
+            assert!(d.len() >= 3, "{l}: pitch + 2 bend dots painted, got {}", d.len());
+            for a in 0..d.len() {
+                for b in a + 1..d.len() {
+                    assert!((d[a].0 - d[b].0).length() >= 8.0, "{l}: dots {:?} and {:?} stack", d[a].0, d[b].0);
+                }
+            }
+        }
+    }
+
+    /// v592 pair 2: pitch readout x bend readout (same value, same corner).
+    #[test]
+    fn v592_pair_pitch_readout_vs_bend_readout() {
+        for (l, w, h) in V592_SIZES {
+            // pitch == bend at the canvas bottom: the readouts used to share one row
+            let ed = crate::sample_edit::SampleEdit { pitch_cents: -2400.0, bend_start_cents: -2400.0, bend_end_cents: -2400.0, ..Default::default() };
+            let (_, _, zone, _) = v592_rig(ed, egui::vec2(w, h));
+            let p = v592_cap(&zone, "-24.0 st").1;
+            for (t, r, _) in zone.iter().filter(|(t, _, _)| t.ends_with(" ct")) {
+                assert!(p.intersect(*r).area() <= 1.0, "{l}: pitch readout {p:?} overlaps {t:?} {r:?}");
+            }
+        }
+    }
+
+    /// v592 pair 3: pitch readout x fade-in ring (a short fade parks its
+    /// handle in the canvas corner the readout used to occupy).
+    #[test]
+    fn v592_pair_pitch_readout_vs_fade_ring() {
+        for (l, w, h) in V592_SIZES {
+            let ed = crate::sample_edit::SampleEdit { pitch_cents: 2400.0, fade_in_ms: 1.0, fade_out_ms: 1.0, ..Default::default() };
+            let (_, _, zone, dots) = v592_rig(ed, egui::vec2(w, h));
+            let p = v592_cap(&zone, "+24.0 st").1;
+            for (c, rad, _) in &dots {
+                let r = egui::Rect::from_center_size(*c, egui::vec2(rad * 2.0, rad * 2.0));
+                assert!(p.intersect(r).area() <= 1.0, "{l}: pitch readout {p:?} sits under dot {c:?} r{rad}");
+            }
+        }
+    }
+
+    /// v592 pair 4: strip "src" caption x window clip / strip edge.
+    #[test]
+    fn v592_pair_strip_src_vs_window_clip() {
+        for (l, w, h) in V592_SIZES {
+            let (_, st, zone, _) = v592_rig(crate::sample_edit::SampleEdit::default(), egui::vec2(w, h));
+            let (_, r, clip) = v592_cap(&zone, "src");
+            assert!(st.contains_rect(*r), "{l}: src caption {r:?} leaves strip {st:?}");
+            assert!(clip.contains_rect(*r), "{l}: src caption {r:?} clipped by {clip:?}");
+        }
+    }
+
+    /// v592 pair 5: strip readout x stretch marker (stretch 1.1/1.5 put the
+    /// marker under the right-anchored readout).
+    #[test]
+    fn v592_pair_strip_readout_vs_marker() {
+        for (l, w, h) in V592_SIZES {
+            for stv in [0.9f32, 1.1, 1.5] {
+                let ed = crate::sample_edit::SampleEdit { stretch: stv, ..Default::default() };
+                let (_, st, zone, dots) = v592_rig(ed, egui::vec2(w, h));
+                let (t, r, _) = zone.iter().find(|(t, _, _)| t.contains('\u{d7}')).expect("strip readout painted");
+                for (c, rad, _) in dots.iter().filter(|(c, rad, _)| (*rad - 4.5).abs() < 0.01 && st.contains(*c)) {
+                    let m = egui::Rect::from_center_size(*c, egui::vec2(rad * 2.0, rad * 2.0));
+                    assert!(r.intersect(m).area() <= 1.0, "{l} x{stv}: readout {t:?} {r:?} under marker {c:?}");
+                }
+            }
+        }
+    }
+
+    /// v592 pair 6: fade handle ring x canvas top edge / header gap.
+    #[test]
+    fn v592_pair_fade_ring_vs_canvas_top() {
+        for (l, w, h) in V592_SIZES {
+            let ed = crate::sample_edit::SampleEdit { fade_in_ms: 30.0, fade_out_ms: 30.0, ..Default::default() };
+            let (cv, _, _, dots) = v592_rig(ed, egui::vec2(w, h));
+            let rings: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 6.5).abs() < 0.01).collect();
+            assert!(rings.len() >= 2, "{l}: fade-in + fade-out rings painted");
+            for (c, rad, _) in rings {
+                assert!(c.y - rad >= cv.min.y - 0.01, "{l}: fade ring {c:?} r{rad} bleeds above canvas top {}", cv.min.y);
+            }
+        }
+    }
+
+    /// v592 pair 7: fade handle x bend dot (a ~0 ms fade parks the handle in
+    /// the corner under an extreme bend dot).
+    #[test]
+    fn v592_pair_fade_handle_vs_bend_dot() {
+        for (l, w, h) in V592_SIZES {
+            let ed = crate::sample_edit::SampleEdit { fade_in_ms: 1.0, fade_out_ms: 1.0, bend_start_cents: 2400.0, bend_end_cents: 2400.0, ..Default::default() };
+            let (_, _, _, dots) = v592_rig(ed, egui::vec2(w, h));
+            let fade: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.5).abs() < 0.01 || (*r - 6.5).abs() < 0.01).collect();
+            let bend: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.0).abs() < 0.01).collect();
+            for (fc, fr, _) in &fade {
+                for (bc, br, _) in &bend {
+                    assert!((*fc - *bc).length() >= fr + br - 2.0, "{l}: fade handle {fc:?} r{fr} stacks on bend dot {bc:?} r{br}");
+                }
+            }
+        }
+    }
+
+    /// v592 pair 8: fade shape grip x canvas side edge (min-size canvas, a
+    /// 1 ms fade puts the curve midpoint 2.7 px from the side).
+    #[test]
+    fn v592_pair_fade_grip_vs_canvas_side() {
+        for (l, w, h) in V592_SIZES {
+            let ed = crate::sample_edit::SampleEdit { fade_in_ms: 1.0, fade_out_ms: 1.0, ..Default::default() };
+            let (cv, _, _, dots) = v592_rig(ed, egui::vec2(w, h));
+            for (c, rad, _) in dots.iter().filter(|(_, r, _)| (*r - 3.0).abs() < 0.01) {
+                assert!(c.x - rad >= cv.min.x - 0.01 && c.x + rad <= cv.max.x + 0.01, "{l}: fade grip {c:?} leaves canvas sides {cv:?}");
+            }
+        }
+    }
+
     /// v592: the pure strip-caption layout never lets a caption touch the
     /// marker, the source tick, the other caption, or leave the strip, for the
     /// whole marker / tick travel at both a wide and a narrow strip.
