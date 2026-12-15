@@ -236,7 +236,7 @@ fn v108_settings_set_rejects_domain() {
         ("loop_mode", json!(7)),      // > 2
         ("roll_vel_step", json!(0)),  // < 1
         ("metro_bpm", json!(400)),    // > 300
-        ("n_tracks", json!(99)),      // > 16
+        ("n_tracks", json!(129)),     // > MAX_LOOPS (128)
         ("theme", json!("neon")),     // not dark/light
         ("snap_sub", json!(5)),       // not in the SUBDIVISIONS table
         ("gui_scale", json!(9.0)),    // outside the product zoom clamp
@@ -337,7 +337,11 @@ fn v108_settings_list_schema_meta() {
     assert_eq!(m["min"], 20);
     assert_eq!(m["max"], 300);
     let m = find("n_tracks");
-    assert_eq!((m["min"].as_i64(), m["max"].as_i64()), (Some(1), Some(16)));
+    assert_eq!(
+        (m["min"].as_i64(), m["max"].as_i64()),
+        (Some(1), Some(crate::audio::MAX_LOOPS as i64)),
+        "v850: n_tracks domain is the product MAX_LOOPS, not the stale 16"
+    );
     let m = find("snap_sub");
     assert_eq!(m["choices"], json!([1, 2, 3, 4, 6, 8]), "derived from SUBDIVISIONS");
     let m = find("loop_mode");
@@ -509,4 +513,21 @@ fn v108_mcp_settings_socket_roundtrip_e2e() {
 
     testkit::clear_data_dir();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v850: `settings.set n_tracks` accepts the whole product range 1..=MAX_LOOPS
+/// (the GUI DragValue, App::new and project load all do); the live apply arm
+/// must not clamp a value the meta admitted (old arm: `.clamp(1, 16)`).
+#[test]
+fn v850_settings_n_tracks_spans_max_loops() {
+    let mut app = headless_app("v850nt");
+    let max = crate::audio::MAX_LOOPS as i64;
+    for n in [17i64, 40, max] {
+        structured(&mut app, "settings.set", json!({"name": "n_tracks", "value": n}));
+        assert_eq!(get_value(&mut app, "n_tracks"), json!(n), "live readback keeps {n}");
+        assert!(cfg_text().contains(&format!("\"n_tracks\": {n}")), "persisted {n}");
+    }
+    let e = is_error(&mut app, "settings.set", json!({"name": "n_tracks", "value": max + 1}));
+    assert_eq!(e["error"], "out_of_range");
+    assert_eq!(get_value(&mut app, "n_tracks"), json!(max), "refusal leaves the live count");
 }

@@ -262,7 +262,9 @@ fn meta(name: &str) -> Value {
         "vel_edit_mode" => meta(Some("vel lane 0=bars 1=curve"), Some(0), Some(1), None),
         // v408: automation draw mode — u8 enum (0=continuous, 1=simple).
         "auto_draw_mode" => meta(Some("auto draw 0=cont 1=simple"), Some(0), Some(1), None),
-        "n_tracks" => meta(Some("tracks"), Some(1), Some(16), None), // STALE cap: product allows MAX_LOOPS (128), card t_96056507
+        // v850: the product range is 1..=MAX_LOOPS (GUI DragValue, App::new, project
+        // load); the old 16 came from a stale Config doc comment.
+        "n_tracks" => meta(Some("tracks"), Some(1), Some(crate::audio::MAX_LOOPS as i64), None),
         "q_sub" | "snap_sub" | "auto_snap_sub" | "metro_sub" => {
             meta(Some("steps/beat"), None, None, Some(json!(subs)))
         }
