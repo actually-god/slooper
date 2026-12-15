@@ -31843,6 +31843,10 @@ const ROLL_WIN_ID: &str = "piano_roll_win";
 const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
 /// v512: (content, viewport) of the main toolbar scroll, read by the pin.
 const TOOLBAR_SCROLL_EXTENT: &str = "toolbar_scroll_extent";
+/// v512: the grid toolbar's natural single-row width (measured 1254.8 off
+/// the painter, +margin) and row height; below the width it scrolls.
+const TOOLBAR_NATURAL_W: f32 = 1256.0;
+const TOOLBAR_ROW_H: f32 = 19.0;
 /// v385: the automation manager's floating-window id (same law).
 const AUTO_WIN_ID: &str = "dynwin-auto";
 
@@ -41410,23 +41414,28 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // ("loop" / "current longest" sat off-screen). It rides the shared
         // `kit::solid_scroll` horizontally: the bar paints ONLY while the
         // row overflows. `TOOLBAR_SCROLL_EXTENT` = (content, viewport).
-        // The scroll wrapper engages only once a frame has MEASURED the
-        // row wider than its fence (`TOOLBAR_SCROLL_EXTENT.0`): while the
-        // row fits, layout is byte-identical to the pre-scroll toolbar
-        // (a scroll area's first-frame sizing pass shifts every row below).
+        // The scroll wrapper engages by the CONSTANT natural width
+        // (`TOOLBAR_NATURAL_W`, pinned against the measured content) so the
+        // layout is stable from frame 1 - a measured-last-frame switch
+        // shifted every row below mid-gesture. While the row fits, layout
+        // is byte-identical to the pre-scroll toolbar.
         let tb_prev: Option<(egui::Vec2, egui::Vec2)> =
             ui.ctx().data(|d| d.get_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT)));
-        let tb_wrap = tb_prev.is_some_and(|(c, _)| c.x > rect.width() + 0.5);
+        let tb_wrap = rect.width() < TOOLBAR_NATURAL_W;
         let ext = if tb_wrap {
-            let o = ui
-                .scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                    crate::kit::solid_scroll(
-                        ui,
-                        |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, true]),
-                        |ui| grid_toolbar(ui, app),
-                    )
-                })
-                .inner;
+            // Constant height from frame 1: one row + the SOLID bar band,
+            // allocated exactly (an unfenced horizontal-only area claims
+            // the whole canvas height; a content-sized one resizes when
+            // the bar appears and shifts every row below).
+            let band = egui::style::ScrollStyle::solid().allocated_width();
+            let h = (TOOLBAR_ROW_H + band).min(rect.height());
+            let (slot, _) = ui.allocate_exact_size(egui::vec2(rect.width(), h), egui::Sense::hover());
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+            let o = crate::kit::solid_scroll(
+                &mut child,
+                |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
+                |ui| grid_toolbar(ui, app),
+            );
             (o.content_size, o.inner_rect.size())
         } else {
             let o = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
@@ -124885,6 +124894,7 @@ mod tests {
             let ((content, view), bars) = r;
             if over {
                 assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow {view:?}");
+                assert!(content.x <= TOOLBAR_NATURAL_W && content.y <= TOOLBAR_ROW_H + 0.5, "{label}: natural-size consts cover the measured row {content:?}");
                 assert!(bars.iter().any(|b| b.width() >= view.x - 2.0), "{label}: a scrollbar paints: {bars:?}");
             } else {
                 assert!(content.x <= view.x + 1.0, "{label}: fits ({content:?} vs {view:?})");
