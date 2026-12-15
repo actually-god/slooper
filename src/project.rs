@@ -193,6 +193,13 @@ pub struct ProjQuantize {
     pub auto: bool,
     /// Timeline loop toggle.
     pub loop_tl: bool,
+    /// v920: the custom `1/N` quantize pick riding the project (None =
+    /// the built-in `q_sub` row is the grid). Absent in every older file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q_custom: Option<u32>,
+    /// v920: the custom `1/N` snap pick riding the project (see `q_custom`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_custom: Option<u32>,
 }
 
 /// The full `.slooper` document.
@@ -544,6 +551,8 @@ mod tests {
                 snap_sub: 2,
                 auto: true,
                 loop_tl: false,
+                q_custom: None,
+                snap_custom: None,
             },
             playhead: 12_345,
             dirs: Vec::new(),
@@ -854,6 +863,8 @@ mod tests {
                 snap_sub: 4,
                 auto: false,
                 loop_tl: false,
+                q_custom: None,
+                snap_custom: None,
             },
             dirs: Vec::new(),
             playhead: 0,
@@ -941,6 +952,8 @@ mod tests {
                 snap_sub: 4,
                 auto: false,
                 loop_tl: false,
+                q_custom: None,
+                snap_custom: None,
             },
             dirs: Vec::new(),
             playhead: 0,

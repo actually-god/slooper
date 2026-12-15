@@ -10740,9 +10740,21 @@ impl App {
             "metro_bpm" => self.metro_bpm = cfg.metro_bpm.to_string(),
             "metro_num" => self.metro_num = cfg.metro_num.clamp(1, 16).to_string(),
             "metro_sub" => self.metro_sub = sub_idx(cfg.metro_sub),
-            "q_sub" => self.q_sub = sub_idx(cfg.q_sub),
-            "snap_sub" => self.snap_sub = sub_idx(cfg.snap_sub),
-            "auto_snap_sub" => self.auto_snap_sub = sub_idx(cfg.auto_snap_sub),
+            // v920: a `*_sub` write must DROP the matching custom pick —
+            // the effective denominator is `custom.unwrap_or(sub row)`, so
+            // a surviving pick would silently swallow the write.
+            "q_sub" => {
+                self.q_sub = sub_idx(cfg.q_sub);
+                self.q_custom = None;
+            }
+            "snap_sub" => {
+                self.snap_sub = sub_idx(cfg.snap_sub);
+                self.snap_custom = None;
+            }
+            "auto_snap_sub" => {
+                self.auto_snap_sub = sub_idx(cfg.auto_snap_sub);
+                self.auto_snap_custom = None;
+            }
             "auto_quantize" => self.auto_quantize = cfg.auto_quantize,
             "loop_tl" => self.loop_tl = cfg.loop_tl,
             "rec_loop_all" => self.loop_rec_all = cfg.rec_loop_all,
@@ -25867,6 +25879,10 @@ impl App {
                 snap_sub: SUBDIVISIONS[self.snap_sub].0,
                 auto: self.auto_quantize,
                 loop_tl: self.loop_tl,
+                // v920: the custom grid travels with the project (only a
+                // live preset member; a dangling pick saves as built-in).
+                q_custom: valid_snap_custom(self.q_custom, &self.snap_custom_presets),
+                snap_custom: valid_snap_custom(self.snap_custom, &self.snap_custom_presets),
             },
             playhead: self.backend.engine.pos(),
             tracks,
@@ -26510,6 +26526,17 @@ impl App {
             .iter()
             .position(|(c, _)| *c == pr.quantize.snap_sub)
             .unwrap_or(3);
+        // v920: the project's grid REPLACES the session's — the saved custom
+        // pick (adopted into the shared list so it stays a live preset) or
+        // None, never the previous project's leftover pick.
+        for c in [pr.quantize.q_custom, pr.quantize.snap_custom].into_iter().flatten() {
+            if (1..=quantize::MAX_DENOMINATOR).contains(&c) {
+                self.snap_custom_presets.push(c);
+            }
+        }
+        self.snap_custom_presets = normalize_snap_presets(&self.snap_custom_presets);
+        self.q_custom = valid_snap_custom(pr.quantize.q_custom, &self.snap_custom_presets);
+        self.snap_custom = valid_snap_custom(pr.quantize.snap_custom, &self.snap_custom_presets);
         self.auto_quantize = pr.quantize.auto;
         self.loop_tl = pr.quantize.loop_tl;
         self.backend.cmd(Cmd::SetLoop(self.loop_tl));
@@ -125987,3 +126014,8 @@ mod v507_synth_native_range_pins;
 #[cfg(test)]
 #[path = "ui/v513_main_style_tests.rs"]
 mod v513_main_style_pins;
+
+// v920: `*_sub` write seams vs the custom 1/N override.
+#[cfg(test)]
+#[path = "ui/v920_sub_custom_tests.rs"]
+mod v920_sub_custom_pins;
