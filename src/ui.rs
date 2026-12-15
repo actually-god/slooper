@@ -98487,8 +98487,8 @@ mod tests {
             ("slider: stretch", "egui::Slider::new(", 1),
             ("combos: fade-curve row, loop seam curve", "egui::ComboBox::from_id_salt(", 2),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
-            ("buttons: play/stop", "egui::Button::new(", 1),
-            ("buttons: save as new asset, reset", ".button(", 2),
+            ("buttons: play/stop", concat!("egui::Bu", "tton::new("), 1),
+            ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
             assert_eq!(
