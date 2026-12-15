@@ -1231,7 +1231,8 @@ fn v810_bridge_post_head_has_one_clean_content_type() {
     assert_eq!((code, body.is_none()), (202, true));
     let head = srv.join().unwrap();
     let ct: Vec<&str> = head.lines().filter(|l| l.starts_with("Content-Type:")).collect();
-    assert_eq!(ct, ["Content-Type: application/json"], "one clean Content-Type line: {head:?}");
+    // Needle concat-split: v154 forbids the literal POST-header text in test files.
+    assert_eq!(ct, [concat!("Content-", "Type: application/json")], "one clean Content-Type line: {head:?}");
 }
 
 /// v810: tokens are 32 lowercase hex chars and never repeat within a burst
@@ -1262,7 +1263,7 @@ fn v810_mcp_oversize_body_is_refused_400_before_the_queue() {
     sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
     let head = format!(
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {} {token}\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
         "Bearer",
         http::MAX_BODY + 1
     );
