@@ -41419,8 +41419,6 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // layout is stable from frame 1 - a measured-last-frame switch
         // shifted every row below mid-gesture. While the row fits, layout
         // is byte-identical to the pre-scroll toolbar.
-        let tb_prev: Option<(egui::Vec2, egui::Vec2)> =
-            ui.ctx().data(|d| d.get_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT)));
         let tb_wrap = rect.width() < TOOLBAR_NATURAL_W;
         let ext = if tb_wrap {
             // Constant height from frame 1: one row + the SOLID bar band,
