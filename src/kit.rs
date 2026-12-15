@@ -55,6 +55,21 @@ pub(crate) const RULER_NUM_PX: f32 = 10.0;
 /// the vertical anchor changes. `truncate` = the footer-hint behaviour (clip to
 /// the room left in the row instead of widening it).
 pub(crate) fn caption(ui: &mut Ui, text: impl Into<String>, truncate: bool) -> Response {
+    caption_w(ui, text, truncate, 0.0)
+}
+/// v597 (card t_54e76c00, UI sweep automation-align): the ONE leading-caption
+/// column. A row group that opens with a caption ("target", "name", "node 1",
+/// "presets:", "save:", "search") lays the caption in a fixed-width cell so the
+/// first CONTROL of every such row starts at the same x (the captions' natural
+/// widths 22-32 px left the controls 12 px apart). Same baseline anchor as
+/// `caption`; only the allocated width is `max(galley, CAPTION_COL_W)`.
+pub(crate) fn caption_col(ui: &mut Ui, text: impl Into<String>) -> Response {
+    caption_w(ui, text, false, CAPTION_COL_W)
+}
+/// v597: width of the leading-caption column (widest manager caption "presets:"
+/// = 31.9 px at the small style; "node 123" = 39 px).
+pub(crate) const CAPTION_COL_W: f32 = 40.0;
+fn caption_w(ui: &mut Ui, text: impl Into<String>, truncate: bool, min_w: f32) -> Response {
     let base = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.glyphs.first().map_or(0.0, |gl| gl.pos.y));
     let row_h = ui.spacing().interact_size.y;
     let wrap = if truncate { egui::TextWrapMode::Truncate } else { egui::TextWrapMode::Extend };
@@ -64,7 +79,7 @@ pub(crate) fn caption(ui: &mut Ui, text: impl Into<String>, truncate: bool) -> R
     let body = ui
         .painter()
         .layout_no_wrap("x".to_owned(), TextStyle::Body.resolve(ui.style()), Color32::WHITE);
-    let size = egui::vec2(galley.size().x, row_h.max(galley.size().y));
+    let size = egui::vec2(galley.size().x.max(min_w), row_h.max(galley.size().y));
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
     let y_base = rect.center().y - body.size().y * 0.5 + base(&body);
     ui.painter().galley(
