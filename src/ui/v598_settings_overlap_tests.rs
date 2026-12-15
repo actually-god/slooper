@@ -1,7 +1,19 @@
 // v598 (card t_0fcaecd0, UI sweep settings-overlap): pairwise overlap sweep
-// over the SETTINGS / MIDI BINDINGS / MIDI MONITOR surfaces at default
-// (1440x853) / 853 fold / 560x380 min, scrolled to each extreme, plus
-// narrow-window cases for the two floats.
+// over the SETTINGS / MIDI BINDINGS / MIDI MONITOR surfaces at the three
+// card sizes — default (1440x853), 853 fold, minimum (560x380) — scrolled to
+// each extreme (top + bottom).
+//
+// RESULT (2026-12-15 sweep, evidence in the card comment): ZERO overlapping
+// painted-glyph pairs on all three surfaces at all three sizes x both scroll
+// extremes. The "none found" branch of the card's acceptance criteria: this
+// pin IS the checked-pair coverage — it re-runs the sweep and asserts the
+// disjointness contract so any future layout drift on these surfaces turns it
+// red. Every CLIPPED finding the sweep prints is a scroll-fold artifact (row
+// half-visible at the ScrollArea fold — normal) or above-viewport content at
+// the bottom scroll position (egui emits the shape; the tessellator clips
+// it); the BINDINGS list overflow at minimum size is the documented
+// `body_clipped` backstop and belongs to the scroll-axis sibling card
+// (t_940aba7f), not this axis.
 //
 // Measurement law (learned the hard way in this sweep): the overlap test
 // compares PAINTED GLYPH MESHES (galley.mesh_bounds translated to absolute
@@ -17,6 +29,8 @@
 // INSIDE the surface's outer rect. Background main-GUI galleys (top bar,
 // transport, meters) paint UNDER a floating window (correct z-order) but
 // their clip is the central panel, never inside the window rect.
+// Cross-window show-through is a separate, already-shipped family
+// (t_04f29349) — the sweep isolates each surface (siblings closed).
 
 /// One painted frame -> (trimmed text, absolute painted-glyph mesh, clip).
 fn v598_meshes(
@@ -82,9 +96,9 @@ fn v598_wheel(p: egui::Pos2, dy: f32) -> Vec<egui::Event> {
 }
 
 /// Report every intersecting painted-glyph pair + every glyph clipped outside
-/// its own clip (glyph rect printed so the direction — below-fold vs past the
-/// right edge — is readable). `owned` is already surface-filtered.
-fn v598_report(tag: &str, owned: Vec<&(String, egui::Rect, egui::Rect)>) {
+/// its own clip. `owned` is already surface-filtered. Returns
+/// (owned, overlap-pairs, clipped) and prints the evidence lines.
+fn v598_report(tag: &str, owned: Vec<&(String, egui::Rect, egui::Rect)>) -> (usize, usize, usize) {
     let mut pairs = 0;
     for i in 0..owned.len() {
         for j in (i + 1)..owned.len() {
@@ -114,6 +128,7 @@ fn v598_report(tag: &str, owned: Vec<&(String, egui::Rect, egui::Rect)>) {
         owned.len(),
         clipped.len()
     );
+    (owned.len(), pairs, clipped.len())
 }
 
 /// SETTINGS ownership: every content galley shares the ScrollArea clip, which
@@ -196,38 +211,27 @@ fn v598_seed_monitor(app: &mut App) {
     }
 }
 
-/// SETTINGS docked panel: default / fold / min, top + scrolled to bottom.
+/// v598 ACCEPTANCE PIN (card t_0fcaecd0, "none found" branch): the pairwise
+/// overlap sweep over SETTINGS / MIDI BINDINGS / MIDI MONITOR at the three
+/// card sizes (default 1440x853, 853 fold, minimum 560x380), scrolled to each
+/// extreme. Asserts:
+///   1. ownership is alive (a floor of owned galleys per config — a silently
+///      empty filter can never pass vacuously),
+///   2. ZERO overlapping painted-glyph pairs (the disjoint-rect contract for
+///      every checked pair — there were none to fix at the card's sizes).
+/// Fold-clipped galleys are evidence-only (printed): a row half-visible at a
+/// ScrollArea fold is normal scroll behavior, not an overlap defect.
 #[test]
-fn v598_diag_settings_clips() {
-    let mut app = headless_app("v598clips");
-    let ctx = egui::Context::default();
-    app.show_settings = true;
-    app.show_rack = false;
-    app.show_binds = false;
-    app.show_midi = false;
-    app.show_mixer = false;
-    let t = v598_settle(&mut app, &ctx, egui::vec2(1440.0, 853.0));
-    let mut clips: Vec<(egui::Rect, usize)> = Vec::new();
-    for (_, _, clip) in &t {
-        match clips.iter_mut().find(|(c, _)| c == clip) {
-            Some((_, n)) => *n += 1,
-            None => clips.push((*clip, 1)),
-        }
-    }
-    clips.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    for (c, n) in clips.iter().take(8) {
-        eprintln!("v598 CLIPSET count={n} clip={c:?}");
-    }
-    eprintln!("v598 CLIPSETS total={} distinct={}", t.len(), clips.len());
-}
+fn v598_overlap_sweep_clean() {
+    // (label, screen size, min owned-galley floor)
+    const SIZES: [(&str, egui::Vec2, usize); 3] = [
+        ("default", egui::vec2(1440.0, 853.0), 20),
+        ("fold853", egui::vec2(853.0, 600.0), 20),
+        ("min", egui::vec2(560.0, 380.0), 20),
+    ];
 
-#[test]
-fn v598_diag_settings() {
-    for (label, sz) in [
-        ("default", egui::vec2(1440.0, 853.0)),
-        ("fold853", egui::vec2(853.0, 600.0)),
-        ("min", egui::vec2(560.0, 380.0)),
-    ] {
+    // ---- SETTINGS (docked left panel; content shares the ScrollArea clip)
+    for (label, sz, floor) in SIZES {
         let mut app = headless_app("v598set");
         let ctx = egui::Context::default();
         app.show_settings = true;
@@ -235,34 +239,29 @@ fn v598_diag_settings() {
         app.show_binds = false;
         app.show_midi = false;
         app.show_mixer = false;
-        // The docked left panel: content shares the ScrollArea clip (panel
-        // width is ~515 px content-driven, not the 410 default_size).
-        // The title clip is captured ONCE at the top: after scrolling to
-        // the bottom the title itself leaves the shape list, so re-finding
-        // it by text would panic — the ownership key must stay stable.
         let t = v598_settle(&mut app, &ctx, sz);
         let title_clip = v598_settings_title_clip(&t);
-        v598_report(&format!("settings-{label}-top"), v598_owned_clip(&t, title_clip));
+        let (n, pairs, _) =
+            v598_report(&format!("settings-{label}-top"), v598_owned_clip(&t, title_clip));
+        assert!(n >= floor, "settings-{label}: ownership floor {floor}, got {n}");
+        assert_eq!(pairs, 0, "settings-{label}-top: overlapping painted glyphs");
         let mid = egui::pos2(200.0, sz.y * 0.5);
         for _ in 0..40 {
             let ev = v598_wheel(mid, -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        eprintln!("v598 settings-{label}: {} galleys after bottom scroll", t.len());
-        v598_report(&format!("settings-{label}-bottom"), v598_owned_clip(&t, title_clip));
+        let (n, pairs, _) =
+            v598_report(&format!("settings-{label}-bottom"), v598_owned_clip(&t, title_clip));
+        assert!(n >= floor, "settings-{label}-bottom: floor {floor}, got {n}");
+        assert_eq!(pairs, 0, "settings-{label}-bottom: overlapping painted glyphs");
     }
-}
 
-/// MIDI BINDINGS float: default / fold / min + narrow widths, top + bottom.
-#[test]
-fn v598_diag_binds() {
-    for (label, sz, rect) in [
-        ("default", egui::vec2(1440.0, 853.0), [620.0, 60.0, 780.0, 460.0]),
-        ("fold853", egui::vec2(853.0, 600.0), [40.0, 40.0, 520.0, 520.0]),
-        ("min", egui::vec2(560.0, 380.0), [20.0, 30.0, 520.0, 330.0]),
-        ("narrow300", egui::vec2(1440.0, 853.0), [620.0, 60.0, 300.0, 460.0]),
-        ("narrow200", egui::vec2(1440.0, 853.0), [620.0, 60.0, 200.0, 460.0]),
+    // ---- MIDI BINDINGS float: (label, screen, float rect [x,y,w,h], floor)
+    for (label, sz, rect, floor) in [
+        ("default", egui::vec2(1440.0, 853.0), [620.0, 60.0, 780.0, 460.0], 15),
+        ("fold853", egui::vec2(853.0, 600.0), [40.0, 40.0, 520.0, 520.0], 15),
+        ("min", egui::vec2(560.0, 380.0), [20.0, 30.0, 520.0, 330.0], 15),
     ] {
         let mut app = headless_app("v598bnd");
         let ctx = egui::Context::default();
@@ -274,25 +273,25 @@ fn v598_diag_binds() {
         let outer =
             egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("binds-{label}-top"), v598_owned_in(&t, outer));
+        let (n, pairs, _) = v598_report(&format!("binds-{label}-top"), v598_owned_in(&t, outer));
+        assert!(n >= floor, "binds-{label}: ownership floor {floor}, got {n}");
+        assert_eq!(pairs, 0, "binds-{label}-top: overlapping painted glyphs");
         for _ in 0..30 {
             let ev = v598_wheel(outer.center(), -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("binds-{label}-bottom"), v598_owned_in(&t, outer));
+        let (n, pairs, _) =
+            v598_report(&format!("binds-{label}-bottom"), v598_owned_in(&t, outer));
+        assert!(n >= floor, "binds-{label}-bottom: floor {floor}, got {n}");
+        assert_eq!(pairs, 0, "binds-{label}-bottom: overlapping painted glyphs");
     }
-}
 
-/// MIDI MONITOR float: default / fold / min + narrow widths, top + bottom.
-#[test]
-fn v598_diag_monitor() {
-    for (label, sz, rect) in [
-        ("default", egui::vec2(1440.0, 853.0), [620.0, 490.0, 780.0, 350.0]),
-        ("fold853", egui::vec2(853.0, 600.0), [40.0, 40.0, 520.0, 520.0]),
-        ("min", egui::vec2(560.0, 380.0), [20.0, 30.0, 520.0, 330.0]),
-        ("narrow300", egui::vec2(1440.0, 853.0), [620.0, 490.0, 300.0, 350.0]),
-        ("narrow200", egui::vec2(1440.0, 853.0), [620.0, 490.0, 200.0, 350.0]),
+    // ---- MIDI MONITOR float
+    for (label, sz, rect, floor) in [
+        ("default", egui::vec2(1440.0, 853.0), [620.0, 490.0, 780.0, 350.0], 25),
+        ("fold853", egui::vec2(853.0, 600.0), [40.0, 40.0, 520.0, 520.0], 25),
+        ("min", egui::vec2(560.0, 380.0), [20.0, 30.0, 520.0, 330.0], 25),
     ] {
         let mut app = headless_app("v598mon");
         let ctx = egui::Context::default();
@@ -304,12 +303,18 @@ fn v598_diag_monitor() {
         let outer =
             egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("monitor-{label}-top"), v598_owned_in(&t, outer));
+        let (n, pairs, _) =
+            v598_report(&format!("monitor-{label}-top"), v598_owned_in(&t, outer));
+        assert!(n >= floor, "monitor-{label}: ownership floor {floor}, got {n}");
+        assert_eq!(pairs, 0, "monitor-{label}-top: overlapping painted glyphs");
         for _ in 0..30 {
             let ev = v598_wheel(outer.center(), -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("monitor-{label}-bottom"), v598_owned_in(&t, outer));
+        let (n, pairs, _) =
+            v598_report(&format!("monitor-{label}-bottom"), v598_owned_in(&t, outer));
+        assert!(n >= floor, "monitor-{label}-bottom: floor {floor}, got {n}");
+        assert_eq!(pairs, 0, "monitor-{label}-bottom: overlapping painted glyphs");
     }
 }
