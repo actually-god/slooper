@@ -350,8 +350,8 @@
   //     "chrome": { "fill": "#2a2c33",    // or "src": "<asset>.png" + "fit"
   //                 "stroke": "#000", "stroke_width": 1, "radius": 3 },
   //     "indicator": "cap"|"pointer",     // or null
-  //     "hide_base_indicator": true,      // needs indicator AND chrome,
-  //                                       //   else rejected (never a hole)
+  //     // "hide_base_indicator": RETIRED v900 (no-op; accepted + ignored with
+  //     //   a deprecation diag) - use "replace": true below
   //     "paint": [ {"kind":"rect", "x":"=$rect.x", "y":"=$rect.y",
   //                 "w":"=$rect.w", "h":3, "fill":"#2a2c33"} ],  // v392: the
   //                                       //   overlay primitives, <= 12/kind

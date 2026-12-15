@@ -61380,7 +61380,7 @@ mod tests {
       "primitives": [ { "kind": "rect", "x": "=$a[0].x", "y": "=$a[0].y",
                         "w": 18, "h": 4, "fill": "#ff0000" } ] } ] },
   "skins": { "fader": { "chrome": { "fill": "=sel($active, #2a2c33, sel($hover, #2a2c33, #2a2c33))" },
-                        "indicator": "cap", "hide_base_indicator": true } }
+                        "indicator": "cap" } }
 }"##;
 
         /// One sandboxed measurement: (recorded fader rect, value after

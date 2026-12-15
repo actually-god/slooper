@@ -544,13 +544,14 @@ fn v331_overlay_text_floor() {
 }
 
 /// The skins block validation: unknown kinds warn+ignore (the unchanged
-/// policy); hide_base_indicator needs an indicator AND a chrome.
+/// policy). v900: `hide_base_indicator` is a retired no-op — accepted for any
+/// value, ignored, one deprecation diag, the skin is never dropped for it.
 #[test]
 fn v331_skin_schema_validation() {
     let src = r##"{
       "slooper-theme": 1,
       "skins": {
-        "fader": { "chrome": { "fill": "#171310" }, "indicator": "cap", "hide_base_indicator": true },
+        "fader": { "chrome": { "fill": "#171310" }, "indicator": "cap" },
         "knob":  { "indicator": "pointer" },
         "nope":  { "indicator": "cap" }
       }
@@ -559,24 +560,35 @@ fn v331_skin_schema_validation() {
     let w = warns(&r);
     let doc = r.skins.expect("skins resolved");
     assert!(doc.fader.is_some() && doc.knob.is_some());
-    assert!(doc.fader.as_ref().unwrap().hide_base_indicator);
     assert!(
         w.iter().any(|m| m.contains("unknown skin \"nope\"")),
         "{:?}",
         w
     );
-    // hide without an indicator → rejected (nothing to ride).
-    let r2 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"hide_base_indicator":true},"knob":{"indicator":"pointer"}}}"##);
-    assert!(r2.skins.as_ref().unwrap().fader.is_none(), "hide without indicator drops the skin");
-    assert!(warns(&r2).iter().any(|m| m.contains("hide_base_indicator needs an indicator")), "{:?}", warns(&r2));
-    // hide without a chrome → rejected (nothing could hide the base).
-    let r3 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"indicator":"cap","hide_base_indicator":true},"knob":{"indicator":"pointer"}}}"##);
-    assert!(r3.skins.as_ref().unwrap().fader.is_none());
-    assert!(warns(&r3).iter().any(|m| m.contains("needs a chrome")), "{:?}", warns(&r3));
-    // A non-bool hide value warns (the validate-fall-back contract).
-    let r4 = ok(r##"{"slooper-theme":1,"skins":{"fader":{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":"yes"},"knob":{"indicator":"pointer"}}}"##);
-    assert!(r4.skins.as_ref().unwrap().fader.is_none());
-    assert!(warns(&r4).iter().any(|m| m.contains("expects a boolean")), "{:?}", warns(&r4));
+    assert!(!w.iter().any(|m| m.contains("hide_base_indicator")), "no key, no diag: {:?}", w);
+}
+
+/// v900: the retired `hide_base_indicator` key — every shape an old theme
+/// could carry (true with chrome+indicator, true alone, non-bool) still
+/// resolves the skin and yields exactly one deprecation diag naming `replace`.
+#[test]
+fn v900_hide_base_indicator_deprecated_noop() {
+    for (tag, skin) in [
+        ("full", r##"{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":true}"##),
+        ("no-chrome", r##"{"indicator":"cap","hide_base_indicator":true}"##),
+        ("no-indicator", r##"{"chrome":{"fill":"#111"},"hide_base_indicator":true}"##),
+        ("non-bool", r##"{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":"yes"}"##),
+        ("false", r##"{"chrome":{"fill":"#111"},"indicator":"cap","hide_base_indicator":false}"##),
+    ] {
+        let r = ok(&format!(
+            r##"{{"slooper-theme":1,"skins":{{"fader":{skin},"knob":{{"indicator":"pointer"}}}}}}"##
+        ));
+        let w = warns(&r);
+        assert!(r.skins.as_ref().unwrap().fader.is_some(), "{tag}: skin must survive the retired key");
+        let hits: Vec<_> = w.iter().filter(|m| m.contains("hide_base_indicator")).collect();
+        assert_eq!(hits.len(), 1, "{tag}: exactly one diag: {w:?}");
+        assert!(hits[0].contains("deprecated") && hits[0].contains("replace"), "{tag}: {hits:?}");
+    }
 }
 
 /// v392 (ANALOG-S3): `paint` + `replace` resolver contract. `replace`
