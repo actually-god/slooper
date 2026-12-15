@@ -357,7 +357,7 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
     files.sort();
     let mut notes: Vec<Diag> = Vec::new();
     if files.len() > MAX_FILES {
-        notes.push(Diag::err(
+        notes.push(Diag::new(
             &dir.display().to_string(),
             jsonc::Pos { line: 1, col: 1 },
             format!(
@@ -396,7 +396,7 @@ fn scan_one(path: &Path, seen: &mut HashSet<String>) -> Entry {
         name: String::new(),
         valid: false,
         theme: None,
-        diags: vec![Diag::err(&file, at1(), msg)],
+        diags: vec![Diag::new(&file, at1(), msg)],
     };
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
     let id = stem.strip_suffix(".theme").unwrap_or(&stem).to_string();
@@ -505,7 +505,7 @@ pub fn resolve(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>> {
         Ok(r) => r,
         Err(_) => {
             eprintln!("slooper: internal error resolving theme {id:?}");
-            Err(vec![Diag::err(file, jsonc::Pos { line: 1, col: 1 }, "internal error resolving theme")])
+            Err(vec![Diag::new(file, jsonc::Pos { line: 1, col: 1 }, "internal error resolving theme")])
         }
     }
 }
@@ -694,13 +694,13 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
     let mut diags: Vec<Diag> = Vec::new();
     let node = match jsonc::parse(src) {
         Ok(n) => n,
-        Err(e) => return Err(vec![Diag::err(file, e.pos, e.msg)]),
+        Err(e) => return Err(vec![Diag::new(file, e.pos, e.msg)]),
     };
     let jsonc::Val::Obj(root) = &node.val else {
-        return Err(vec![Diag::err(file, node.pos, format!("expected an object, got {}", node.kind()))]);
+        return Err(vec![Diag::new(file, node.pos, format!("expected an object, got {}", node.kind()))]);
     };
     let fatal = |msg: String, pos: jsonc::Pos| -> Vec<Diag> {
-        vec![Diag::err(file, pos, msg)]
+        vec![Diag::new(file, pos, msg)]
     };
 
     // —— ABI key (required, design D7) ------------------------------
@@ -742,7 +742,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         Some(m) => match &m.node.val {
             jsonc::Val::Str(s) if !s.trim().is_empty() => s.clone(),
             _ => {
-                diags.push(Diag::warn(file, m.node.pos, "name must be a non-empty string — using the file id"));
+                diags.push(Diag::new(file, m.node.pos, "name must be a non-empty string — using the file id"));
                 id.to_string()
             }
         },
@@ -752,7 +752,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
     // —— unknown top-level keys (warning, forward compat) ------------
     for m in root {
         if !schema::TOP_KEYS.contains(&m.key.as_str()) {
-            diags.push(Diag::warn(file, m.key_pos, format!("unknown key \"{}\"", m.key)));
+            diags.push(Diag::new(file, m.key_pos, format!("unknown key \"{}\"", m.key)));
         }
     }
 
@@ -770,7 +770,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 nodes.insert(m.key.as_str(), &m.node);
             }
         } else {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 v.node.pos,
                 format!("vars must be an object, got {} — ignored", v.node.kind()),
@@ -788,7 +788,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             if let Some(m) = fatal_err(&e) {
                 return Err(fatal(m, jsonc::Pos { line: 1, col: 1 }));
             }
-            diags.push(Diag::warn(file, jsonc::Pos { line: 1, col: 1 }, format!("var \"{name}\" is broken — {e}")));
+            diags.push(Diag::new(file, jsonc::Pos { line: 1, col: 1 }, format!("var \"{name}\" is broken — {e}")));
         }
     }
 
@@ -799,7 +799,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
     for block in schema::TOKEN_BLOCKS {
         let Some(b) = root.iter().find(|m| m.key == *block) else { continue };
         let jsonc::Val::Obj(members) = &b.node.val else {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 b.node.pos,
                 format!("{block} must be an object, got {} — ignored", b.node.kind()),
@@ -809,7 +809,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         for m in members {
             let key = format!("{block}.{}", m.key);
             let Some(tok) = schema::token(&key) else {
-                diags.push(Diag::warn(file, m.key_pos, format!("unknown key \"{key}\"")));
+                diags.push(Diag::new(file, m.key_pos, format!("unknown key \"{key}\"")));
                 continue;
             };
             match eval_token(tok, &m.node, &mut vars, &mut budget) {
@@ -826,7 +826,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                         }
                     }
                 }
-                Tok::Warn(msg) => diags.push(Diag::warn(file, m.node.pos, msg)),
+                Tok::Warn(msg) => diags.push(Diag::new(file, m.node.pos, msg)),
                 Tok::Fatal(msg) => return Err(fatal(msg, m.node.pos)),
             }
         }
@@ -839,8 +839,8 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 pos.insert(tok.key, m.node.pos);
                 tokens.insert(tok.key, TokenValue::Num(x));
             }
-            Tok::Ok(_) => diags.push(Diag::warn(file, m.node.pos, "animation_time needs a number")),
-            Tok::Warn(msg) => diags.push(Diag::warn(file, m.node.pos, msg)),
+            Tok::Ok(_) => diags.push(Diag::new(file, m.node.pos, "animation_time needs a number")),
+            Tok::Warn(msg) => diags.push(Diag::new(file, m.node.pos, msg)),
             Tok::Fatal(msg) => return Err(fatal(msg, m.node.pos)),
         }
     }
@@ -851,13 +851,13 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         if let jsonc::Val::Obj(members) = &s.node.val {
             for m in members {
                 let Some(sur) = schema::surface(&m.key) else {
-                    diags.push(Diag::warn(file, m.key_pos, format!("unknown surface key \"{}\"", m.key)));
+                    diags.push(Diag::new(file, m.key_pos, format!("unknown surface key \"{}\"", m.key)));
                     continue;
                 };
                 match (&sur.kind, &m.node.val) {
                     (schema::Kind::Bool, jsonc::Val::Bool(b)) => {
                         if !*b && sur.protect {
-                            diags.push(Diag::warn(file, m.node.pos, format!("{} is protected", sur.key)));
+                            diags.push(Diag::new(file, m.node.pos, format!("{} is protected", sur.key)));
                         } else {
                             surfaces.insert(sur.key, SurfaceValue::Bool(*b));
                         }
@@ -865,7 +865,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                     (schema::Kind::Enum(opts), jsonc::Val::Str(sv)) if opts.contains(&sv.as_str()) => {
                         surfaces.insert(sur.key, SurfaceValue::Str(sv.clone()));
                     }
-                    (kind, other) => diags.push(Diag::warn(
+                    (kind, other) => diags.push(Diag::new(
                         file,
                         m.node.pos,
                         format!("{} expects {}, got {}", sur.key, kind_name(kind), val_kind(other)),
@@ -873,7 +873,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 }
             }
         } else {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 s.node.pos,
                 format!("surfaces must be an object, got {} — ignored", s.node.kind()),
@@ -888,14 +888,14 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             if let jsonc::Val::Obj(members) = &w.val {
                 for m in members {
                     let Some(wk) = schema::WINDOW_KEYS.iter().find(|k| **k == m.key) else {
-                        diags.push(Diag::warn(file, m.key_pos, format!("unknown window key \"{}\"", m.key)));
+                        diags.push(Diag::new(file, m.key_pos, format!("unknown window key \"{}\"", m.key)));
                         continue;
                     };
                     match &m.node.val {
                         jsonc::Val::Bool(b) => {
                             windows.insert(wk, *b);
                         }
-                        other => diags.push(Diag::warn(
+                        other => diags.push(Diag::new(
                             file,
                             m.node.pos,
                             format!("suggest.windows.{} expects a boolean, got {}", m.key, val_kind(other)),
@@ -903,14 +903,14 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                     }
                 }
             } else {
-                diags.push(Diag::warn(
+                diags.push(Diag::new(
                     file,
                     w.pos,
                     format!("suggest.windows must be an object, got {} — ignored", w.kind()),
                 ));
             }
         } else {
-            diags.push(Diag::warn(file, s.node.pos, "suggest must contain a \"windows\" object"));
+            diags.push(Diag::new(file, s.node.pos, "suggest must contain a \"windows\" object"));
         }
     }
 
@@ -1087,7 +1087,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             Some((victims, msg)) => {
                 for victim in victims {
                     let p = pos.get(&victim).copied().unwrap_or(jsonc::Pos { line: 1, col: 1 });
-                    diags.push(Diag::warn(file, p, format!("{victim} {msg}")));
+                    diags.push(Diag::new(file, p, format!("{victim} {msg}")));
                     chrome.remove(&victim);
                     tokens.remove(&victim);
                     pos.remove(&victim);
