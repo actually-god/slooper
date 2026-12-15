@@ -321,6 +321,13 @@ the main timeline (a floating window covering the pointer blocks its
 Ctrl/Shift+wheel gestures), and raising a window (clicking its title)
 hands the wheel over to it on the next frame.
 
+**Ctrl/Cmd + wheel zooms the surface under the pointer.** Over the arrangement
+grid or its ruler it zooms the timeline; over the piano roll canvas (floating
+or docked) it zooms the roll's time axis. Over any DOCKED window (rack,
+bindings, MIDI monitor, mixer, drums, master, automation, effect chain,
+synth picker) it does nothing to the timeline behind it. The gesture never
+changes the interface size (that is Ctrl/Cmd + plus/minus).
+
 ## The asset rack
 
 A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled
