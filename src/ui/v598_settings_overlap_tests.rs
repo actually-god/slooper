@@ -82,12 +82,9 @@ fn v598_wheel(p: egui::Pos2, dy: f32) -> Vec<egui::Event> {
 }
 
 /// Report every intersecting painted-glyph pair + every glyph clipped outside
-/// its own clip_rect, over the galleys owned by `outer`.
-fn v598_report(tag: &str, outer: egui::Rect, t: &[(String, egui::Rect, egui::Rect)]) {
-    let owned: Vec<&(String, egui::Rect, egui::Rect)> = t
-        .iter()
-        .filter(|(_, _, clip)| outer.contains_rect(*clip))
-        .collect();
+/// its own clip (glyph rect printed so the direction — below-fold vs past the
+/// right edge — is readable). `owned` is already surface-filtered.
+fn v598_report(tag: &str, owned: Vec<&(String, egui::Rect, egui::Rect)>) {
     let mut pairs = 0;
     for i in 0..owned.len() {
         for j in (i + 1)..owned.len() {
@@ -99,34 +96,36 @@ fn v598_report(tag: &str, outer: egui::Rect, t: &[(String, egui::Rect, egui::Rec
             }
         }
     }
-    // Clipped content: painted glyphs outside their own clip. Group by clip so
-    // a ScrollArea clip (scrollable = fine) is told apart from the window body
-    // (content lost = bug).
-    let mut clipped: Vec<(String, egui::Rect)> = Vec::new();
+    let mut clipped: Vec<(String, egui::Rect, egui::Rect)> = Vec::new();
     for (s, r, clip) in &owned {
         if !clip.contains_rect(*r) {
-            clipped.push((s.clone(), *clip));
+            clipped.push((s.clone(), *r, *clip));
         }
     }
-    if !clipped.is_empty() {
-        let mut by_clip: std::collections::BTreeMap<egui::Rect, Vec<String>> =
-            std::collections::BTreeMap::new();
-        for (s, c) in &clipped {
-            by_clip.entry(*c).or_default().push(s.clone());
-        }
-        for (c, ss) in &by_clip {
-            eprintln!(
-                "v598 CLIPPED {tag}: clip {c:?} holds {} glyph(s): {:?}",
-                ss.len(),
-                &ss[..ss.len().min(6)]
-            );
-        }
+    for (s, r, c) in &clipped {
+        eprintln!(
+            "v598 CLIPPED {tag}: {s:?} glyph {r:?} outside clip {c:?} (dx {:.1} dy {:.1})",
+            r.max.x - c.max.x,
+            r.max.y - c.max.y
+        );
     }
     eprintln!(
         "v598 {tag}: {} owned galleys, {pairs} overlap pairs, {} clipped",
         owned.len(),
         clipped.len()
     );
+}
+
+/// SETTINGS ownership: every content galley shares the ScrollArea clip, which
+/// equals the "SETTINGS" title's clip. Panel width is content/remembering
+/// dependent (~515 px, NOT the 410 default_size), so key off the title clip.
+fn v598_owned_settings(t: &[(String, egui::Rect, egui::Rect)]) -> Vec<&(String, egui::Rect, egui::Rect)> {
+    let title_clip = t
+        .iter()
+        .find(|(s, _, _)| s == "SETTINGS")
+        .map(|(_, _, c)| *c)
+        .expect("SETTINGS title galley");
+    t.iter().filter(|(_, _, c)| *c == title_clip).collect()
 }
 
 fn v598_seed_binds(app: &mut App) {
@@ -182,6 +181,30 @@ fn v598_seed_monitor(app: &mut App) {
 
 /// SETTINGS docked panel: default / fold / min, top + scrolled to bottom.
 #[test]
+fn v598_diag_settings_clips() {
+    let mut app = headless_app("v598clips");
+    let ctx = egui::Context::default();
+    app.show_settings = true;
+    app.show_rack = false;
+    app.show_binds = false;
+    app.show_midi = false;
+    app.show_mixer = false;
+    let t = v598_settle(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+    let mut clips: Vec<(egui::Rect, usize)> = Vec::new();
+    for (_, _, clip) in &t {
+        match clips.iter_mut().find(|(c, _)| c == clip) {
+            Some((_, n)) => *n += 1,
+            None => clips.push((*clip, 1)),
+        }
+    }
+    clips.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    for (c, n) in clips.iter().take(8) {
+        eprintln!("v598 CLIPSET count={n} clip={c:?}");
+    }
+    eprintln!("v598 CLIPSETS total={} distinct={}", t.len(), clips.len());
+}
+
+#[test]
 fn v598_diag_settings() {
     for (label, sz) in [
         ("default", egui::vec2(1440.0, 853.0)),
@@ -195,18 +218,17 @@ fn v598_diag_settings() {
         app.show_binds = false;
         app.show_midi = false;
         app.show_mixer = false;
-        // The docked left panel: 410 px wide (default_size), from under the
-        // top bar to the screen bottom.
-        let outer = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(412.0, sz.y));
+        // The docked left panel: content shares the ScrollArea clip (panel
+        // width is ~515 px content-driven, not the 410 default_size).
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("settings-{label}-top"), outer, &t);
+        v598_report(&format!("settings-{label}-top"), v598_owned_settings(&t));
         let mid = egui::pos2(200.0, sz.y * 0.5);
         for _ in 0..40 {
             let ev = v598_wheel(mid, -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("settings-{label}-bottom"), outer, &t);
+        v598_report(&format!("settings-{label}-bottom"), v598_owned_settings(&t));
     }
 }
 
@@ -229,14 +251,17 @@ fn v598_diag_binds() {
         v598_seed_binds(&mut app);
         let outer =
             egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
+        let owned = |t: &Vec<(String, egui::Rect, egui::Rect)>| -> Vec<&(String, egui::Rect, egui::Rect)> {
+            t.iter().filter(|(_, _, clip)| outer.contains_rect(*clip)).collect()
+        };
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("binds-{label}-top"), outer, &t);
+        v598_report(&format!("binds-{label}-top"), owned(&t));
         for _ in 0..30 {
             let ev = v598_wheel(outer.center(), -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
         }
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("binds-{label}-bottom"), outer, &t);
+        v598_report(&format!("binds-{label}-bottom"), owned(&t));
     }
 }
 
@@ -259,8 +284,11 @@ fn v598_diag_monitor() {
         v598_seed_monitor(&mut app);
         let outer =
             egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
+        let owned = |t: &Vec<(String, egui::Rect, egui::Rect)>| -> Vec<&(String, egui::Rect, egui::Rect)> {
+            t.iter().filter(|(_, _, clip)| outer.contains_rect(*clip)).collect()
+        };
         let t = v598_settle(&mut app, &ctx, sz);
-        v598_report(&format!("monitor-{label}-top"), outer, &t);
+        v598_report(&format!("monitor-{label}-top"), owned(&t));
         for _ in 0..30 {
             let ev = v598_wheel(outer.center(), -60.0);
             v598_meshes(&mut app, &ctx, sz, ev);
