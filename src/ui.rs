@@ -110258,11 +110258,20 @@ mod tests {
             }
         }
         let p1 = crate::wake::pings();
-        assert_eq!(ok, 256, "the evt queue holds 256");
-        assert_eq!(
-            p1 - p0,
-            256,
-            "successful try_sends ping; a full queue (UI behind) adds NO wake storm"
+        // A still-alive background worker may land one stray event (steals a
+        // queue slot -> ok=255) or ping the process-global counter (+1..2)
+        // mid-loop, so pin the INVARIANTS, not exact counts: the queue is
+        // bounded at 256, every success pings, and the >=8 failed sends add
+        // NO pings (a ping-per-failure storm would give delta == 264).
+        assert!(
+            (248..=256).contains(&ok),
+            "the evt queue holds 256 (minus stray worker events): ok={ok}"
+        );
+        let delta = p1 - p0;
+        assert!(delta >= ok, "successful try_sends ping: delta={delta} ok={ok}");
+        assert!(
+            delta <= ok + 4,
+            "a full queue (UI behind) adds NO wake storm: delta={delta} ok={ok}"
         );
     }
 
