@@ -3038,9 +3038,8 @@ pub struct App {
     /// v331 (THEME-7): T4 overlay snapshot bookkeeping — `theme_vm_builds`
     /// counts snapshot BUILDS (the "built once per frame only when a
     /// binding asks for it" pin asserts it stays 0 for overlay-free
-    /// themes); `theme_vm_gen` is bumped once per build.
+    /// themes).
     theme_vm_builds: u64,
-    theme_vm_gen: u64,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
     /// below) vs. park at the project end.
     loop_tl: bool,
@@ -4380,7 +4379,6 @@ impl App {
             track_sel_anchor: 0,
             n_tracks: cfg.n_tracks.clamp(1, MAX_LOOPS),
             theme_vm_builds: 0,
-            theme_vm_gen: 0,
             loop_tl: cfg.loop_tl,
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
@@ -28604,16 +28602,10 @@ impl App {
             .collect();
         let (edges, _truncated) = build_edges(
             &VmInput {
-                n_tracks: n,
-                colors: &colors,
-                flags: &flags,
-                norms: &norms,
-                rects: &rects,
                 sc: &sc,
                 routes: &routes,
                 route_master: &route_master,
                 slot_sc: &slot_sc,
-                master,
             },
             n,
         );
@@ -28641,7 +28633,6 @@ impl App {
             dense,
             params,
             master,
-            gen: self.theme_vm_gen,
         }
     }
 
@@ -30057,7 +30048,6 @@ impl App {
             let skins_need = crate::theme::active_skins().is_some_and(|s| s.needs_vm);
             let built = if doc.needs_vm || skins_need {
                 self.theme_vm_builds += 1;
-                self.theme_vm_gen += 1;
                 Some(self.overlay_vm_at(ui.ctx().pointer_hover_pos()))
             } else {
                 None
@@ -110805,8 +110795,27 @@ mod tests {
     fn v251_try_send_full_skips_ping() {
         let mut app = headless_app("v251full");
         let ctx = egui::Context::default();
-        v251_logic_pass(&mut app, &ctx); // drains the boot event
+        // Deterministic boot-event drain (flake fix): the null-audio manager
+        // thread sends `Unavailable` ASYNCHRONOUSLY — under CI load it can
+        // land after any fixed sleep, taking a queue slot (255 != 256) and
+        // adding a stray ping. Pump the UI until that event has been
+        // OBSERVED (it sets the status), bounded at 10 s, then let the
+        // exiting manager thread go quiet before the baseline snapshot.
+        let t0 = std::time::Instant::now();
+        loop {
+            v251_logic_pass(&mut app, &ctx);
+            if app.status.contains("null audio") {
+                break;
+            }
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "boot `Unavailable` event never arrived: {:?}",
+                app.status
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         std::thread::sleep(std::time::Duration::from_millis(30));
+        v251_logic_pass(&mut app, &ctx); // queue provably empty again
         let tx = app.backend.evt_wake.clone();
         let p0 = crate::wake::pings();
         let mut ok = 0;
