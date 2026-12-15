@@ -1267,8 +1267,8 @@ pub struct Config {
     /// labels (Settings ▸ Tuning).
     #[serde(default)]
     pub edo_packs: std::collections::BTreeMap<u32, String>,
-    /// Number of tracks the program exposes (clamped 1..=16). Per-track
-    /// levels and bindings are kept for ALL 16 slots regardless, so raising
+    /// Number of tracks the program exposes (clamped 1..=`MAX_LOOPS`, 128).
+    /// Per-track levels and bindings are kept for ALL slots regardless, so raising
     /// the count again restores everything that was configured while a
     /// lower count hid the track.
     #[serde(default = "default_n_tracks")]
@@ -1721,6 +1721,33 @@ fn default_true() -> bool {
     true
 }
 
+/// Sibling tmp path for [`write_atomic`]: `<name>.tmp-<pid>` beside the target.
+fn write_atomic_tmp_path(target: &std::path::Path) -> PathBuf {
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}", std::process::id()));
+    target.with_file_name(name)
+}
+
+/// Atomic replace: write a tmp sibling, flush it to disk, then `rename` over
+/// the target (`std::fs::rename` replaces an existing target on both OSes).
+/// A reader — or a crash — sees either the old bytes or the new bytes, never
+/// a truncated file. Same idiom as `instances::write_entry`.
+pub fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = write_atomic_tmp_path(target);
+    let res = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 impl Config {
     /// `paths::config_dir()/config.json` — `$XDG_CONFIG_HOME/slooper/`
     /// (or `~/.config/...`) on Linux, `%APPDATA%\slooper\` on Windows
@@ -1848,7 +1875,10 @@ impl Config {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let s = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&p, s).map_err(|e| e.to_string())
+        // Atomic replace: a kill / power loss / ENOSPC mid-write must leave
+        // the previous config intact, never a torn file (which the next boot
+        // would quarantine, resetting every setting to defaults).
+        write_atomic(&p, s.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Where `.slooper` files live: the configured folder, or the
@@ -1899,6 +1929,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Write-side pin for the atomic config save. A killed / failed write
+    /// must never leave a torn file where the old config was.
+    #[test]
+    fn v950_config_write_atomic_replaces_and_survives_failed_rename() {
+        let dir = std::env::temp_dir().join(format!("sp-cfg-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("config.json");
+        std::fs::write(&target, b"OLD-GOOD-CONFIG").unwrap();
+
+        // Success path: new bytes fully replace the old ones, no tmp left behind.
+        write_atomic(&target, b"{\"new\":1}").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"new\":1}");
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "tmp file must be renamed away, not left behind");
+
+        // Failure path: a tmp write that cannot be created (the target
+        // directory's tmp name is occupied by a DIRECTORY) must fail and
+        // leave the previous bytes intact — the old truncate-then-write
+        // would have destroyed them.
+        let tmp = write_atomic_tmp_path(&target);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(write_atomic(&target, b"{\"torn\":").is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"{\"new\":1}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn legacy_volume_faders_migrate_to_db_scale() {

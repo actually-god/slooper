@@ -684,6 +684,69 @@ mod tests {
         }
     }
 
+    /// v840 (code sweep, card t_7e332940): the e2e comment that said
+    /// "no shipped build reads [the igraph registry] until IGRAPH-2 lands"
+    /// was STALE — IGRAPH-2 landed and both the JACK idle tick and the
+    /// routing-graph window consume it. Pin the live call sites so the
+    /// comment (and any future "not yet read" claim) is checked against
+    /// code, not memory. Source-scan with concat! needles so this file
+    /// does not match its own assertion.
+    #[test]
+    fn v840_igraph_registry_has_shipped_readers() {
+        let jack = w11_repo_file("src/audio/jack.rs");
+        let ui = w11_repo_file("src/ui.rs");
+        let e2e = w11_repo_file("tests/e2e.rs");
+        assert_eq!(
+            jack.matches(concat!("crate::igraph::graph_read_", "due(")).count(),
+            1,
+            "the JACK idle tick must gate the registry read on graph_read_due"
+        );
+        assert_eq!(
+            ui.matches(concat!("igraph_view::", "window(ui, self)")).count(),
+            1,
+            "the routing-graph window must render from the shipped UI"
+        );
+        assert!(
+            !e2e.contains(concat!("until IGRAPH-2", " lands")),
+            "the e2e igraph comment must not claim IGRAPH-2 is pending"
+        );
+    }
+
+    /// v840 (code sweep, card t_7e332940): three tooling comments excused or
+    /// misdescribed live behavior — the VST3 fixtures called the Linux-only
+    /// ModuleEntry/ModuleExit exports "harmless" on Windows (the Windows
+    /// loader never looks them up), ci.yml still called the CLAP evidence step
+    /// continue-on-error after v870 made it blocking, and release.yml said the
+    /// gnullvm target "cannot embed" the icon while build.rs embeds it when a
+    /// windres sits beside the cross linker. Needles are concat!-split so this
+    /// file does not match its own assertions.
+    #[test]
+    fn v840_tooling_comments_state_current_contracts() {
+        for rel in [
+            "scripts/porting/v66_vst3_fixture.c",
+            "scripts/porting/v78_multi_fixture.c",
+            "scripts/porting/v270_slow_vst3_fixture.c",
+            "scripts/porting/v401_vst3_fixture.c",
+        ] {
+            let src = w11_repo_file(rel);
+            assert!(
+                !src.contains(concat!("the rest ", "harmless")),
+                "{rel}: the Windows loader invariant must be stated, not waved off"
+            );
+            assert!(src.contains("never looked up"), "{rel}: loader invariant missing");
+        }
+        let ci = w11_repo_file(".github/workflows/ci.yml");
+        assert!(
+            !ci.contains(concat!("(win job, continue-on-", "error)")),
+            "ci.yml must not call the blocking CLAP evidence step continue-on-error"
+        );
+        let rel = w11_repo_file(".github/workflows/release.yml");
+        assert!(
+            !rel.contains(concat!("it ", "cannot embed the")),
+            "release.yml must not claim gnullvm can never embed the icon"
+        );
+    }
+
     // ---- GPL-2 sample-blob compliance (t_2d1da517): the embedded piano
     // blob derives from the GPL-2 TimGM6mb soundfont, so EVERY release
     // medium must carry the notice + full license text on-media — the
@@ -831,6 +894,41 @@ mod tests {
         assert!(
             active[..gpl_at].iter().rev().take(3).any(|l| l.starts_with("!define MUI_PAGE_HEADER_TEXT")),
             "GPL page must carry its own header text"
+        );
+    }
+
+    /// v940 (t_003e6fe2): tests/e2e.rs carries `#[ignore = "slow-tier: …"]`
+    /// pins (v186 live-JACK fan-out) that every `--lib`-scoped runner skips —
+    /// scripts/test-full.sh must give them their own ACTIVE step, and the CI
+    /// non-mirroring decision must stay documented beside it.
+    #[test]
+    fn v940_test_full_runs_the_e2e_slow_tier() {
+        let full = w11_repo_file("scripts/test-full.sh");
+        let active: Vec<&str> = full.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+        let step = active
+            .iter()
+            .find(|l| l.contains("run_step e2e-slow "))
+            .expect("test-full.sh lost its active e2e-slow step");
+        for needle in ["--test e2e", "--locked", "--ignored"] {
+            assert!(step.contains(needle), "e2e-slow step lacks `{needle}`: {step}");
+        }
+        assert!(!step.contains("--lib"), "e2e-slow step must target the e2e binary, not --lib: {step}");
+        // the vacuous-run guard (a run that reports no passing pin must fail)
+        assert!(
+            active.iter().any(|l| l.contains("NO slow-tier e2e pin reported ok")),
+            "e2e-slow step lost its vacuous-run guard"
+        );
+        // CI disposition stays stated in the step's comment block
+        assert!(
+            full.contains("NOT mirrored in .github/workflows/ci.yml"),
+            "e2e-slow step must document the CI disposition"
+        );
+        // the pin it exists for is still an ignored slow-tier e2e test
+        let e2e = w11_repo_file("tests/e2e.rs");
+        let at = e2e.find("fn e2e_v186_rt_fanout_live_mix").expect("v186 e2e pin");
+        assert!(
+            e2e[..at].rsplit("#[test]").next().unwrap().contains("#[ignore = \"slow-tier:"),
+            "v186 must stay an ignored slow-tier pin (or this runner has nothing to run)"
         );
     }
 
