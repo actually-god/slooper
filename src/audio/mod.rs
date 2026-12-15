@@ -19080,19 +19080,8 @@ mod v520_tests {
     }
 
     fn proc_for(e: &Arc<Engine>) -> Proc {
-        let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
-        new_proc(
-            EvtTx(h),
-            Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
-            Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            Arc::new(crate::meter::MeterRing::new()),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            e.clone(),
-            SR,
-        )
+        // v570: single RT-harness proc home (mask_in 0, 48 kHz == SR here).
+        super::tests::v117_proc(e)
     }
 
     /// Run one chain block with the engine's current transport and return
