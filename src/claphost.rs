@@ -4,7 +4,9 @@
 //! a small hand-written binding to the C ABI described by the vendored
 //! headers in `vendor/clap-headers/` (CLAP 1.2.2, MIT). The ABI is a single
 //! exported `clap_entry` struct: init → factory → create_plugin → per-plugin
-//! extension interfaces (`clap.params`, `clap.audio-ports`, `clap.state`).
+//! extension interfaces (`clap.params`, `clap.audio-ports`, `clap.state`,
+//! `clap.gui`, `clap.preset-load/2`, note-ports; the host answers `clap.log`,
+//! `clap.gui`, `clap.preset-load/2`, `clap.timer-support`, `clap.posix-fd-support`).
 //!
 //! Hard rules inherited from the VST hosting experience (see the slooper-dev
 //! skill + plugin-hosting.md):
@@ -17,15 +19,17 @@
 //!   throw reaching a Rust frame would std::terminate the DAW. The catch
 //!   turns the fault into a load error, a bypassed (parked) entry, or an
 //!   empty verdict, with a status echo on stderr. (VST doctrine, v42.)
-//! - All instantiation happens on the shared plugin GUI thread under
-//!   `vst_loader_lock()` (plugin factories touch process-global state).
+//! - All instantiation happens on the persistent `clap-gui` owner thread
+//!   (v266, `clap_owner_tx`) under `vst_loader_lock()` (plugin factories
+//!   touch process-global state; JUCE binds its MessageManager to the first
+//!   thread that touches the plugin).
 //! - The audio thread allocates nothing and takes no locks: one
 //!   `UnsafeCell<RtState>` per entry, same shape as the VST2 stage entry.
 //! - Parameter cells ([`VstParams`], normalized 0..1) are the ONLY param
 //!   surface the UI touches; the audio thread converts them to CLAP's PLAIN
 //!   values and delivers them as sample-accurate `PARAM_VALUE` events.
 //!
-//! Deliberate scope cuts for v1:
+//! Scope notes (the v1 cuts, as amended since):
 //! - ~~No CLAP GUI hosting~~ **AMENDED v259 (card t_de9809a4, user report
 //!   2026-12-03): the `clap.gui` extension IS hosted.** An embedded native
 //!   window (x11 on Linux, win32 on the parity lane) is created on the
@@ -39,11 +43,16 @@
 //! - Floating-only gui (`is_floating` support without any embed api) is
 //!   not hosted: such plugins keep the parameter-window fallback.
 //! - Output events (plugin→host param echo, NOTE_END voice tracking) are
-//!   received and counted but not consumed; the editor pump instead POLLS
-//!   `params.get_value` on its housekeeping beat (main-thread, spec-legal:
-//!   that is what the shared GUI thread IS; the RT path never calls it).
-//! - Latency reports are ignored (same as the VST paths: the echo ring
-//!   carries dry audio until the plugin produces output).
+//!   ACCEPTED AND DROPPED (`cb_out_try_push` stores nothing: the v610 sweep
+//!   found the 16 KiB per-entry ring behind it had no reader; v750 removed
+//!   it); the editor pump instead POLLS `params.get_value` on its housekeeping beat (main-thread,
+//!   spec-legal: the clap-gui owner thread IS the plugin main thread; the RT
+//!   path never calls it).
+//! - Latency (v710): `clap.latency` `get` is read ONCE after `activate` and
+//!   exposed through `StageEntry::latency_samples`; offline renders
+//!   compensate it (pre-roll + discard), the live path only REPORTS it
+//!   (the echo ring still carries dry audio until the plugin produces
+//!   output). A mid-session `host.latency.changed` is NOT tracked.
 //! - A `.clap` file may contain several plugins; every descriptor is
 //!   scanned and its id travels through `VstEntry`/`ChainSave`/`ChainRow`.
 
@@ -115,10 +124,13 @@ mod ffi {
     pub static CLAP_EXT_PARAMS_C: &CStr = c"clap.params";
     pub static CLAP_EXT_AUDIO_PORTS_C: &CStr = c"clap.audio-ports";
     pub static CLAP_EXT_STATE_C: &CStr = c"clap.state";
+    /// v710: `clap.latency` — the plugin's reported processing latency.
+    pub static CLAP_EXT_LATENCY_C: &CStr = c"clap.latency";
     pub static CLAP_EXT_NOTE_PORTS_C: &CStr = c"clap.note-ports";
     /// v67: plugin-side preset-load notification (CLAP v1 has no preset
     /// enumeration; this is the whole factory-preset story). The vendored
-    /// 1.2.2 header ships primary + compat ids - answer both.
+    /// 1.2.2 header ships primary + compat ids - answer both (the strings are
+    /// pinned byte-exact by `v610_clap_ext_ids_match_vendored_headers`).
     pub static CLAP_EXT_PRESET_LOAD_C: &CStr = c"clap.preset-load/2";
     pub static CLAP_EXT_PRESET_LOAD_COMPAT_C: &CStr = c"clap.preset-load.draft/2";
     /// v79: entry-level preset-discovery factory ids (primary + compat).
@@ -128,7 +140,7 @@ mod ffi {
         c"clap.preset-discovery-factory/draft-2";
     /// v259 (overrides the v34 window-less doctrine): `clap.gui` hosting.
     /// Id + windowing API strings are byte-exact against the vendored
-    /// `ext/gui.h` (pinned by `v259_clap_gui_header_parity`).
+    /// `ext/gui.h` (pinned by `v610_clap_ext_ids_match_vendored_headers`).
     pub static CLAP_EXT_GUI_C: &CStr = c"clap.gui";
     /// v287 (card t_ac31c384): the two HOST service extensions the JUCE
     /// CLAP wrapper runs its Linux event loop through (byte-exact against
@@ -816,6 +828,13 @@ mod ffi {
             unsafe extern "C-unwind" fn(s: *const ClapOStream, buffer: *const c_void, size: u64) -> i64,
     }
 
+    /// v710: `clap_plugin_latency` — `get` is main-thread, valid once the
+    /// plugin is active.
+    #[repr(C)]
+    pub struct ClapPluginLatency {
+        pub get: unsafe extern "C" fn(p: *const ClapPlugin) -> u32,
+    }
+
     #[repr(C)]
     pub struct ClapPluginState {
         pub save: unsafe extern "C" fn(p: *const ClapPlugin, out: *const ClapOStream) -> bool,
@@ -873,25 +892,26 @@ fn host_cb_guard<T: Default, F: FnOnce() -> T>(f: F) -> T {
 /// pin can prove the plugin's re-entry COMPLETED (trap hit exactly N times)
 /// rather than merely that the process is still up.
 #[cfg(test)]
-pub(crate) static V117_TRAP_HITS: std::sync::atomic::AtomicU64 =
+static V117_TRAP_HITS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-// A process-wide `clap_host_t` handed to every plugin. `get_extension`
-// answers only `clap.log` (everything else is optional per spec; plugins
-// must tolerate NULL). The request_* hooks are documented no-ops.
+// The process-wide `clap_host_t` template handed to every plugin (each entry
+// gets its own copy since v67). `get_extension` answers `clap.log`,
+// `clap.preset-load/2` (+ draft id), `clap.gui`, `clap.timer-support` and
+// (unix) `clap.posix-fd-support`; everything else answers NULL (optional per
+// spec; plugins must tolerate it). `request_callback` is latched and run by
+// `pump_services`; `request_restart` / `request_process` are still
+// NO-OPS — the host never calls `deactivate`, so a requested restart (e.g.
+// after an audio-ports rescan) is silently dropped (card t_3f2da7be).
 
 struct HostGlobals {
     log: ffi::ClapHostLog,
     // The `clap_host_t` itself is PER ENTRY since v67 (host_data routes
     // plugin-side preset-load reports back to their entry); these
     // strings are shared by all entries.
-    #[allow(dead_code)]
     name: CString,
-    #[allow(dead_code)]
     vendor: CString,
-    #[allow(dead_code)]
     url: CString,
-    #[allow(dead_code)]
     version: CString,
 }
 
@@ -1248,7 +1268,11 @@ unsafe extern "C-unwind" fn recv_begin_preset(
             return false;
         };
         if name.is_null() {
-            return true; // name is mandatory; ignore incomplete entries
+            // Mandatory only for CONTAINER entries (preset-discovery.h); a
+            // whole-file preset may legally omit it, and this branch drops it
+            // (measured v610: begin_preset(NULL, NULL) -> true, 0 recorded;
+            // card t_cce74322).
+            return true;
         }
         if ctx.out.len() >= DISCOVERY_MAX_PRESETS {
             return false; // tells the provider to stop calling back
@@ -1679,8 +1703,12 @@ fn entry_for(path: &Path) -> Result<&'static ffi::ClapEntry, String> {
         );
     }
     let cl = libs.get_mut(&key).unwrap();
-    // One init per file, per spec 1.2 ("best effort" single call, matched
-    // pair). We never call deinit, matching the never-dlclose policy.
+    // One init per file (entry.h 1.2: hosts make an "absolute best effort" to
+    // call init once and deinit once, in matched pairs). DELIBERATE DEVIATION:
+    // we never call deinit — entries and libraries leak on purpose (module doc,
+    // never-dlclose policy), and a process-exit teardown of a toolkit plugin can
+    // trap (sfizz LeakDetector, `v73_probe_child_exits_are_teardown_immune`).
+    // No repro was run that calls deinit at exit; the spec text is the evidence.
     if !cl.inited {
         let cpath = CString::new(path.as_os_str().as_encoded_bytes())
             .map_err(|_| "plugin path contains a NUL".to_string())?;
@@ -1821,17 +1849,6 @@ struct InBuf {
     ptrs: Vec<*const ffi::ClapEventHeader>,
 }
 
-/// Data behind `ClapOutputEvents::ctx`: a small lossy ring of received
-/// events (consumed by nobody yet; NOTE_END/param echo are counted).
-struct OutBuf {
-    slots: Vec<EvSlot>,
-    head: usize,
-    count: usize,
-    received: u64,
-}
-
-const OUT_RING: usize = 256;
-
 unsafe extern "C-unwind" fn cb_in_size(list: *const ffi::ClapInputEvents) -> u32 {
     host_cb_guard(|| {
         let b = unsafe { &*((*list).ctx as *const InBuf) };
@@ -1852,25 +1869,17 @@ unsafe extern "C-unwind" fn cb_in_get(
     })
 }
 
+/// Plugin -> host event list. Output events (param echo, NOTE_END) are
+/// consumed by nothing in the host, so this stores nothing: it only keeps
+/// the historic accept/refuse answer (a zero-size header or one larger than
+/// an event slot is refused; everything else is accepted and dropped).
 unsafe extern "C-unwind" fn cb_out_try_push(
-    list: *const ffi::ClapOutputEvents,
+    _list: *const ffi::ClapOutputEvents,
     event: *const ffi::ClapEventHeader,
 ) -> bool {
     host_cb_guard(|| {
-        let b = unsafe { &mut *((*list).ctx as *mut OutBuf) };
-        b.received += 1;
         let n = unsafe { (*event).size as usize };
-        if n == 0 || n > ffi::EVENT_SLOT {
-            return false;
-        }
-        let dst = &mut b.slots[b.head];
-        // Overwrite the oldest slot when full: output events are advisory in v1.
-        unsafe {
-            std::ptr::copy_nonoverlapping(event as *const u8, dst.0.as_mut_ptr(), n);
-        }
-        b.head = (b.head + 1) % OUT_RING;
-        b.count = (b.count + 1).min(OUT_RING);
-        true
+        n != 0 && n <= ffi::EVENT_SLOT
     })
 }
 
@@ -1892,8 +1901,8 @@ struct RtState {
     out_chans: Vec<*mut f32>,
     in_buf: ffi::ClapAudioBuffer,
     /// v261 (docs/SIDECHAIN.md § HOST SC BUS): the side-chain feed port
-    /// (first NON-MAIN input port; sc_channels = 0 when the plugin
-    /// declares none). sc_data is the staged mono key per internal
+    /// (input port 1 when the plugin declares EXACTLY two input ports and
+    /// port 0 is main; sc_channels = 0 for every other topology). sc_data is the staged mono key per internal
     /// block; every SC channel aliases it (inputs are host-owned and
     /// plugin-read-only, so duplication is safe and allocation-free).
     sc_buf: ffi::ClapAudioBuffer,
@@ -1908,7 +1917,6 @@ struct RtState {
     ev_count: usize,
     inbuf_data: InBuf,
     in_list: ffi::ClapInputEvents,
-    outbuf_data: OutBuf,
     out_list: ffi::ClapOutputEvents,
     /// Pending MIDI (raw 3-byte messages + absolute fed-sample position).
     /// v242 (card t_48ccb303): the SHARED `vsthost::QueuedMidi` (the local
@@ -1930,7 +1938,7 @@ struct RtState {
     last_vals: Vec<f32>,
     last_pg: u64,
     /// `start_processing` is deferred to the FIRST process() call (that is
-    /// the real audio thread; activation happens on the plugin GUI thread).
+    /// the real audio thread; activation happens on the clap-gui owner thread).
     started: bool,
     /// Consecutive process() errors; a plugin that keeps failing is parked
     /// in passthrough rather than called forever.
@@ -1958,6 +1966,9 @@ struct RtState {
 
 const RING_CAP: usize = 64 * 1024;
 const EV_POOL_CAP: usize = 2 * 1024;
+/// v750: initial capacity of the queued/due MIDI vectors (RT-alloc-free
+/// first event block; same watermark as the VST twin's `MIDI_PREALLOC`).
+const CLAP_MIDI_PREALLOC: usize = 256;
 
 // =========================================================== the entry ====
 
@@ -1991,6 +2002,8 @@ pub struct ClapStageEntry {
     preset_cache: std::sync::Mutex<Option<Vec<PresetLocation>>>,
     /// 0 = plugin declares no audio input ports (an instrument).
     in_ports: u32,
+    /// v710: `clap.latency.get` read once after activate (samples).
+    latency: u32,
     /// v435: a non-main input port was found and is fed (RtState::sc_channels > 0).
     sc_bus: bool,
     /// v400: the plugin advertises the CLAP note dialect (see open).
@@ -2009,7 +2022,7 @@ pub struct ClapStageEntry {
     bend_cell: Option<crate::vsthost::BendRangeCell>,
     /// v259 (amends v34): plugin side of `clap.gui` (null = the plugin
     /// ships no window at all). Captured once at open; `open_clap_editor`
-    /// is the only consumer, always on the shared GUI thread.
+    /// is the only consumer, always on the clap-gui owner thread.
     gui: *const ffi::ClapPluginGui,
     /// v259: cached `is_api_supported(CLAP_WINDOW_API_NATIVE, embedded)`
     /// probed ONCE at open (plugin code — has_editor() runs on the UI
@@ -2017,7 +2030,7 @@ pub struct ClapStageEntry {
     gui_api_ok: AtomicBool,
     /// Read-back path to the params extension (fixture probe params and,
     /// since v259, the editor's housekeeping param pull — `params.get_value`
-    /// is [main-thread] per ext/params.h: only the shared GUI thread and
+    /// is [main-thread] per ext/params.h: only the clap-gui owner thread and
     /// solo test drivers ever call it; the RT path never does).
     params_ext: *const ffi::ClapPluginParams,
 }
@@ -2537,6 +2550,9 @@ impl StageEntry for ClapStageEntry {
     fn is_dead(&self) -> bool {
         unsafe { (*self.state.get()).dead.load(Ordering::Relaxed) }
     }
+    fn latency_samples(&self) -> u32 {
+        self.latency
+    }
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -2718,7 +2734,7 @@ impl StageEntry for ClapStageEntry {
         let _loader = vst_loader_lock();
         // v116: from_location is plugin code — guarded. A caught throw
         // surfaces as a plain load ERROR (the PARAMETERS window echoes it);
-        // the report slot is drained either way so a swallowed throw can
+        // the report slot is drained either way so a caught throw can
         // not leave a ghost report for the pump to echo later.
         let trip = crate::ffiguard::guarded(|| unsafe {
             ((*self.preset_load).from_location)(
@@ -3279,9 +3295,11 @@ fn open_inner(
     // v261 (docs/SIDECHAIN.md § HOST SC BUS): the side-chain feed port
     // is the input port at index 1 when index 0 carries
     // CLAP_AUDIO_PORT_IS_MAIN — the canonical topology (lsp-plugins,
-    // Surge XT). Anything else (SC deeper than index 1, or no main flag
-    // at 0) stays unfed in v261: the array we hand the plugin is
-    // index-mapped, and guessing port order would misroute audio.
+    // Surge XT). Anything else (3+ input ports, SC deeper than index 1, or no
+    // main flag at 0) stays unfed: guessing port order would misroute audio.
+    // KNOWN DEFECT (measured v610): for those topologies the process call
+    // still passes `audio_inputs_count` 1 (or 2) instead of the declared
+    // count, which process.h forbids (card t_ce8d56d8).
     let mut sc_channels = 0usize;
     let mut out_channels = 2u32;
     if !ports_ext.is_null() {
@@ -3311,6 +3329,18 @@ fn open_inner(
     if !active {
         return Err("CLAP activate() refused".into());
     }
+    // v710: clap.latency.get — valid once active; read once, under the
+    // same guard as every plugin call (a throw = "reports none").
+    let latency: u32 = {
+        let ext = get_ext(ffi::CLAP_EXT_LATENCY_C) as *const ffi::ClapPluginLatency;
+        if ext.is_null() {
+            0
+        } else {
+            crate::ffiguard::guarded(|| unsafe { ((*ext).get)(plugin) })
+                .unwrap_or(0)
+                .min(1 << 20)
+        }
+    };
 
     // State load AFTER activate (plugins commonly defer real state until
     // active; the chunk already carries parameter values).
@@ -3367,13 +3397,6 @@ fn open_inner(
 
     let mut ev_pool = Vec::new();
     ev_pool.resize_with(EV_POOL_CAP, EvSlot::default);
-    let mut outbuf_data = OutBuf {
-        slots: Vec::new(),
-        head: 0,
-        count: 0,
-        received: 0,
-    };
-    outbuf_data.slots.resize_with(OUT_RING, EvSlot::default);
 
     let bend_range = std::sync::Arc::new(AtomicU8::new(crate::vsthost::DEFAULT_BEND_RANGE));
     let st = RtState {
@@ -3413,19 +3436,22 @@ fn open_inner(
         },
         ev_pool,
         ev_count: 0,
-        inbuf_data: InBuf { ptrs: Vec::new() },
+        // v750: sized to the pool, which bounds it (`ev_count < EV_POOL_CAP`):
+        // the staged-pointer list can never grow on the RT thread.
+        inbuf_data: InBuf { ptrs: Vec::with_capacity(EV_POOL_CAP) },
         in_list: ffi::ClapInputEvents {
             ctx: std::ptr::null_mut(),
             size: cb_in_size,
             get: cb_in_get,
         },
-        outbuf_data,
         out_list: ffi::ClapOutputEvents {
             ctx: std::ptr::null_mut(),
             try_push: cb_out_try_push,
         },
-        pending: Vec::new(),
-        deliver: Vec::new(),
+        // v750: warm to the typical burst; a block queuing more than
+        // CLAP_MIDI_PREALLOC messages still grows once (then stays grown).
+        pending: Vec::with_capacity(CLAP_MIDI_PREALLOC),
+        deliver: Vec::with_capacity(CLAP_MIDI_PREALLOC),
         abs_fed: 0,
         abs_processed: 0,
         tp: None,
@@ -3457,6 +3483,7 @@ fn open_inner(
         discovery_factory,
         preset_cache: std::sync::Mutex::new(None),
         in_ports,
+        latency,
         sc_bus: sc_channels > 0,
         note_tuning,
         midi_drops: std::sync::Arc::new(AtomicU64::new(0)),
@@ -3491,7 +3518,6 @@ fn open_inner(
             s.out_buf.data32 = s.out_chans.as_mut_ptr();
         }
         s.in_list.ctx = &mut s.inbuf_data as *mut InBuf as *mut c_void;
-        s.out_list.ctx = &mut s.outbuf_data as *mut OutBuf as *mut c_void;
     }
     // NOTE: all self-referential pointers were written AFTER the RtState
     // reached its final home inside the Arc; the UnsafeCell contents never
@@ -3503,7 +3529,7 @@ fn open_inner(
 /// parameter spanning `min..=max`; the picker cap is 64 CHOICES (must
 /// match `sample_step_labels`' accepted range) and both bounds must be
 /// whole numbers, otherwise treat it as continuous (0).
-pub(crate) fn clap_enum_steps(min: f64, max: f64) -> u32 {
+fn clap_enum_steps(min: f64, max: f64) -> u32 {
     let span = max - min;
     if !(1.0..=63.0).contains(&span) {
         return 0;
@@ -3528,9 +3554,9 @@ fn default_from_plain(cur: f64, info: &ffi::ClapParamInfo) -> f32 {
 // v259 (amends the v34 doctrine): `clap.gui` hosting. `GuiCtl` bundles
 // the entry's plugin-side gui vtable with the plumbing the vstedit
 // editor pump needs to poll the plugin's parameter model. The handle
-// moves into the shared VST GUI thread (vstedit `EditorClap`, thread-
-// local registry) and is NEVER touched by the RT thread: CLAP's gui and
-// `params.get_value` are [main-thread] calls, and this thread IS the
+// moves into the clap-gui owner thread (v266; vstedit `EditorClap`,
+// thread-local registry) and is NEVER touched by the RT thread: CLAP's gui
+// and `params.get_value` are [main-thread] calls, and that thread IS the
 // plugin main thread (instantiation and all control-plane traffic
 // already run there). Every call runs inside `ffiguard::guarded` — a
 // throwing vendor gui becomes a refused open or a skipped poll, never a
@@ -3607,7 +3633,7 @@ thread_local! {
 }
 
 /// True on the clap-gui thread.
-pub(crate) fn on_clap_owner() -> bool {
+fn on_clap_owner() -> bool {
     CLAP_OWNER.with(|c| c.get())
 }
 
@@ -3749,7 +3775,7 @@ impl GuiCtl {
     /// normalized (the plugin's model is the source of truth when the
     /// user drags inside its own GUI — same doctrine as the VST2
     /// readback and the VST3 model-sync). [main-thread]: ONLY call from
-    /// the shared GUI thread (the editor pump) or a solo test driver.
+    /// the clap-gui owner thread (the editor pump) or a solo test driver.
     pub fn poll_cell(&self, cell: usize) -> Option<f32> {
         if self.params.is_null() {
             return None;
@@ -4798,7 +4824,8 @@ pub(crate) mod tests {
     // survived — never std::terminate. The fixtures are real C++ throws
     // (clap_fixture_throw.cpp), so pre-guard these pins don't fail soft:
     // they ABORT the test process (that IS the bug class). unix-only:
-    // Windows builds compile the no-shim `guarded` fallback by design.
+    // Windows builds compile the no-shim `guarded` fallback; what a native
+    // Windows plugin throw does there is UNMEASURED (card t_a1ecf124).
 
     /// Compile the throw-class fixture (C++: `$CXX` || `c++`) into
     /// `target/clap-fixture/fixture-throw.clap`, mtime-stale like
@@ -5531,8 +5558,9 @@ pub(crate) mod tests {
     // SLOOPER_CLAP_FIXTURE_GUI_LOG, so these pins assert the EXACT
     // handoff order the CLAP spec requires (create < set_parent < show,
     // hide < destroy) plus the host-side verdicts. REG4 is main-thread
-    // owned; the libtest thread IS the main thread (RUST_TEST_THREADS=1),
-    // which is exactly the ownership the pump assumes.
+    // owned; under cfg(test) `clap_inline` makes the libtest thread (single-
+    // threaded, RUST_TEST_THREADS=1) the owner, which is exactly the ownership
+    // the pump assumes.
 
     fn v259_pump_until(f: impl Fn() -> bool) -> bool {
         for _ in 0..80 {
@@ -5862,6 +5890,156 @@ pub(crate) mod tests {
                     && l.contains(concat!("claphost::pump_", "services();"))),
                 "{f}: pump_clap_editors lost its pump_services call"
             );
+        }
+    }
+
+    // ================================================================ v610
+    // Comment-sweep pins (card t_4031462f). The sweep rewrote doc comments that
+    // had drifted from the code; these pins keep the byte-exact id strings the
+    // comments cite honest and keep the retired claims from coming back.
+
+    fn v610_header(rel: &str) -> String {
+        std::fs::read_to_string(format!(
+            "{}/vendor/clap-headers/include/clap/{rel}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap_or_else(|e| panic!("read vendored header {rel}: {e}"))
+    }
+
+    /// Every extension / factory id and windowing-API string the host answers
+    /// or passes is byte-exact against the vendored 1.2.2 headers (the comment
+    /// at `CLAP_EXT_GUI_C` used to cite a pin, `v259_clap_gui_header_parity`,
+    /// that never existed). Each assert pairs the Rust constant with the
+    /// header line that DEFINES it, so a one-sided edit goes red.
+    #[test]
+    fn v610_clap_ext_ids_match_vendored_headers() {
+        let gui = v610_header("ext/gui.h");
+        let preset = v610_header("ext/preset-load.h");
+        let disc = v610_header("factory/preset-discovery.h");
+        let timer = v610_header("ext/timer-support.h");
+        let fd = v610_header("ext/posix-fd-support.h");
+        let q = |s: &str| format!("\"{s}\"");
+        let pairs: [(&str, &CStr, &str); 7] = [
+            ("clap.gui", ffi::CLAP_EXT_GUI_C, gui.as_str()),
+            ("clap.preset-load/2", ffi::CLAP_EXT_PRESET_LOAD_C, preset.as_str()),
+            ("clap.preset-load.draft/2", ffi::CLAP_EXT_PRESET_LOAD_COMPAT_C, preset.as_str()),
+            ("clap.preset-discovery-factory/2", ffi::CLAP_PRESET_DISCOVERY_FACTORY_ID_C, disc.as_str()),
+            ("clap.preset-discovery-factory/draft-2", ffi::CLAP_PRESET_DISCOVERY_FACTORY_ID_COMPAT_C, disc.as_str()),
+            ("clap.timer-support", ffi::CLAP_EXT_TIMER_SUPPORT_C, timer.as_str()),
+            #[cfg(unix)]
+            ("clap.posix-fd-support", ffi::CLAP_EXT_POSIX_FD_SUPPORT_C, fd.as_str()),
+            #[cfg(not(unix))]
+            ("clap.posix-fd-support", c"clap.posix-fd-support", fd.as_str()),
+        ];
+        for (want, got, header) in pairs {
+            assert_eq!(got.to_str().unwrap(), want, "host constant drifted from {want}");
+            assert!(
+                header.contains(&q(want)),
+                "vendored header no longer defines {want:?} — the host would answer a dead id"
+            );
+        }
+        // The native windowing API string the host creates the editor with.
+        let (api, header_api) = if cfg!(unix) { ("x11", "CLAP_WINDOW_API_X11[] = \"x11\"") } else { ("win32", "CLAP_WINDOW_API_WIN32[] = \"win32\"") };
+        assert_eq!(ffi::CLAP_WINDOW_API_NATIVE_C.to_str().unwrap(), api);
+        assert!(gui.contains(header_api), "gui.h lost the {api} api string");
+    }
+
+    /// NEGATIVE polarity for the claims v610 retired from the doc comments of
+    /// the three files in scope. Needles are concat-split so this pin cannot
+    /// satisfy itself, and the source is read at RUN time (a comment edit that
+    /// re-asserts the old state fails here, not on a reviewer's memory).
+    /// v750 (card t_287c370c): the FIRST event-carrying block of a fresh
+    /// CLAP entry allocates nothing on the RT thread. MEASURED before the
+    /// fix (this same pin, asserting nothing): first event block 9 allocs,
+    /// second 0, event-free 0 — `pending`/`deliver`/`inbuf_data.ptrs` were
+    /// `Vec::new()` and grew lazily inside `process` (the VST twin's v595
+    /// class).
+    #[test]
+    fn v750_first_event_block_is_alloc_free() {
+        let e = fixture_entry("sine");
+        let inp = vec![0.0f32; VST_BLOCK];
+        let mut outp = vec![0.0f32; VST_BLOCK];
+        let evs = [(8usize, [0x90u8, 60, 100]), (16, [0xB0, 7, 99]), (24, [0x80, 60, 0])];
+        let n1 = crate::testing_alloc::allocs_during(|| e.process_with_midi(&inp, &mut outp, &evs));
+        let n2 = crate::testing_alloc::allocs_during(|| e.process_with_midi(&inp, &mut outp, &evs));
+        assert_eq!(n1, 0, "first event block allocated {n1} time(s) on the RT thread");
+        assert_eq!(n2, 0, "steady-state event block allocated {n2} time(s)");
+    }
+
+    /// v750: the output-event list keeps its historic accept/refuse answer
+    /// after the write-only ring behind it was removed (a refused event is
+    /// the plugin's only feedback channel here), and tolerates a NULL ctx.
+    #[test]
+    fn v750_out_try_push_accept_refuse_contract() {
+        let list = ffi::ClapOutputEvents { ctx: std::ptr::null_mut(), try_push: cb_out_try_push };
+        let mut raw = [0u8; ffi::EVENT_SLOT + 8];
+        let hdr = raw.as_mut_ptr() as *mut ffi::ClapEventHeader;
+        let push = |size: u32| unsafe {
+            (*hdr).size = size;
+            cb_out_try_push(&list, hdr as *const ffi::ClapEventHeader)
+        };
+        assert!(!push(0), "a zero-size header is refused");
+        assert!(push(std::mem::size_of::<ffi::ClapEventHeader>() as u32), "a header-only event is accepted");
+        assert!(push(ffi::EVENT_SLOT as u32), "exactly one slot is accepted");
+        assert!(!push(ffi::EVENT_SLOT as u32 + 1), "larger than a slot is refused");
+    }
+
+    /// v750: single-home / retired-item source pin. Source-scan with the
+    /// needles assembled at run time (the pin's own text never contains
+    /// them whole). Each polarity is sabotage-proven by hand-edit.
+    #[test]
+    fn v750_debt_sweep_items_stay_retired() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let rd = |f: &str| {
+            let s = std::fs::read_to_string(format!("{root}/{f}")).unwrap_or_else(|e| panic!("read {f}: {e}"));
+            // Whole file: vstedit/mod.rs carries an EARLIER #[cfg(test)] module,
+            // so a first-cfg(test) tail cut would hide the new helper block.
+            s.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
+        };
+        // 1. the write-only output ring is gone
+        let c = rd("src/claphost.rs");
+        for n in [["struct ", "OutBuf"].concat(), ["const ", "OUT_RING"].concat(), ["outbuf", "_data"].concat()] {
+            assert!(!c.contains(&n), "retired output ring {n:?} is back in claphost.rs");
+        }
+        // 2. the VST2/VST3 twin helpers have exactly ONE home (vstedit/mod.rs)
+        let m = rd("src/vstedit/mod.rs");
+        for n in ["fn edit_rect(", "fn edit_rect_locked(", "fn id_cell_index(", "fn route_param_edits3(", "struct ERect"] {
+            assert_eq!(m.matches(n).count(), 1, "{n} must have exactly one home in vstedit/mod.rs");
+            for twin in ["src/vstedit/x11.rs", "src/vstedit/win32.rs"] {
+                assert!(!rd(twin).contains(n), "{twin} re-forked {n}");
+            }
+        }
+        // 3. ffiguard::GUARD (zero readers) stays gone
+        let g = rd("src/ffiguard.rs");
+        assert!(!g.contains(&["pub const ", "GUARD"].concat()), "ffiguard::GUARD is back");
+    }
+
+    #[test]
+    fn v610_retired_comment_claims_stay_out() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let files = ["src/claphost.rs", "src/vstedit/x11.rs", "src/vstedit/win32.rs", "src/vstedit/mod.rs", "src/ffiguard.rs"];
+        let retired: [(String, &str); 6] = [
+            (format!("{} are ignored (same as", "Latency reports"), "latency IS unconsumed on every backend; the doc must say NO compensation (card t_473f1089)"),
+            (format!("CLAP editors are {} state machines", "MAIN-thread"), "v266 moved CLAP editors onto the clap-gui owner thread"),
+            (format!("{}`App::update`)", "thread ("), "App::update no longer pumps CLAP editors (v266)"),
+            (format!("{}`v102_xattr_offsets_pinned`", "pinned by the "), "the pin is named v102_xattr_map_state_pin"),
+            (format!("{}`v259_clap_gui_header_parity`", "pinned by "), "the pin is v610_clap_ext_ids_match_vendored_headers"),
+            (format!("{} until the v47 dock integration", "via `SLOOPER_WIN_EMBED`"), "W8b p2 shipped; the Settings switch exists"),
+        ];
+        for f in files {
+            // Production + test prose both: comments are the subject.
+            let src = std::fs::read_to_string(format!("{root}/{f}")).unwrap_or_else(|e| panic!("read {f}: {e}"));
+            for (needle, why) in &retired {
+                // This test module's own table lives in claphost.rs; its needles
+                // are runtime-assembled so the source never contains them whole.
+                assert!(!src.contains(needle.as_str()), "{f}: retired claim {needle:?} is back — {why}");
+            }
+        }
+        // And the positive side of the same sweep: the module doc names the real
+        // owner thread and the no-compensation fact.
+        let c = std::fs::read_to_string(format!("{root}/src/claphost.rs")).unwrap();
+        for needle in ["clap-gui` owner thread", "NO plugin-delay compensation"] {
+            assert!(c.contains(needle), "claphost module doc lost {needle:?}");
         }
     }
 }

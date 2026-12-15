@@ -18,8 +18,9 @@
 //!   (0600 on unix, atomic tmp+rename) — the `--mcp-bridge` stdio shim
 //!   and the tests discover the live endpoint there. Port 0 = ephemeral.
 //!
-//! Domain tools (MCP-02..05) add rows through `tools::install_all` — the
-//! core dispatcher, bridge and lifecycle never change for a new tool.
+//! Domain tools add rows through ONE `register(&mut Vec<ToolDef>)` line each
+//! in `tools::build` (run once by `tools::install_all`) — the core
+//! dispatcher, bridge and lifecycle never change for a new tool.
 
 pub mod bridge;
 pub(crate) mod http;
@@ -204,7 +205,10 @@ impl McpServer {
             let id = cmd.req.get("id").cloned().unwrap_or(Value::Null);
             // Outer firewall: dispatch already firewalls tool bodies; this
             // net catches a bug in the dispatcher itself so a panic can
-            // never ride into the frame loop (v23 guard doctrine).
+            // never ride into the frame loop (v23 guard doctrine). CAVEAT
+            // (card t_8e8e689e): main.rs's panic hook aborts at panic START
+            // unless a theme guard is active, so in the shipped binary this
+            // catch is only reached under a test harness.
             let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rpc::dispatch(&cmd.req, app)
             }))
@@ -220,9 +224,14 @@ impl McpServer {
         if let Some(mut r) = self.running.take() {
             r.stop.store(true, Ordering::Relaxed);
             if let Some(h) = r.accept.take() {
-                // The accept loop notices within its 50 ms poll; give it a
-                // grace, then detach (it self-exits — a leaked idle thread
-                // is bounded and harmless, the design's stated allowance).
+                // The accept loop notices `stop` within its 50 ms poll; give
+                // it up to 8 x 25 ms, then detach. Detaching never leaves the
+                // port bound: the loop owns the only `TcpListener` and drops
+                // it on exit, and a late-exiting loop spawns nothing (the
+                // `stop` flag is re-checked every iteration). Measured: worst
+                // hot-stop wall time over 40 cycles ~25 ms, and the port
+                // rebinds immediately after every one — pinned by
+                // `v810_mcp_stop_releases_the_port_for_an_immediate_rebind`.
                 for _ in 0..8 {
                     if h.is_finished() {
                         break;
