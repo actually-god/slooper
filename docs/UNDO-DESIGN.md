@@ -69,3 +69,11 @@ migrate 1:1 (and 104-wide ones before that); the new pair defaults on load. Sett
   non-snapshotted edit would be silently reverted by Ctrl+Z.
 
 Pins: `v377_*` in `ui::tests` and `history::tests`.
+
+## v650: focus follows paint
+
+A piano roll owns the keyboard only while it is both *focused* (last primary
+click landed in it) and *painted this frame*. A focused roll that stops
+painting (docked panel collapsed, hidden behind a sibling tab) drops focus at
+the top of `ui_root` (`roll_painted`), so Ctrl+Z / Ctrl+Y reach the project
+history again instead of dying behind a roll nobody can see. Pins: `v650_*`.
