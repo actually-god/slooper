@@ -137,8 +137,17 @@ fn tools_call(app: &mut App, id: &Value, params: &Value) -> Value {
         Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => return err_resp(id, -32602, "tools/call params.arguments must be an object"),
     };
-    // Panic firewall (v23 doctrine): an MCP bug must never take the DAW down.
+    // Panic firewall (v23 doctrine): an MCP bug must not take the DAW down.
+    // main.rs's process hook aborts at panic START unless
+    // `theme::guarded()` (v42/v355), so the catch below is only reachable
+    // while this guard depth is held (v830); it is dropped right after the
+    // catch, so the unwind path balances. Caveat (accepted v23 doctrine):
+    // the tool may have half-written App state before it panicked — the
+    // firewall keeps the process and the server alive, it does not roll
+    // state back.
+    let guard = crate::theme::GuardDepth::enter();
     let r = catch_unwind(AssertUnwindSafe(|| execute(app, &args)));
+    drop(guard);
     match r {
         Ok(Ok(structured)) => ok_resp(id, tool_ok(structured)),
         Ok(Err(te)) => ok_resp(id, tool_err(&te)),

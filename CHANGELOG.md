@@ -21,6 +21,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **A buggy MCP tool can no longer take the whole app down.** A panic inside a tool call is now caught and answered with a `-32000` error while the app and the MCP server keep running; before, the app's abort-on-panic safety net fired first and the whole DAW exited. A tool that panics part-way through a change can leave that one change half-applied, so re-read state after a `-32000`.
 - **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you
