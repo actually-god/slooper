@@ -19,12 +19,6 @@ pub fn beat_samples(sr: u32, bpm: u32) -> f64 {
     60.0 * sr as f64 / bpm.max(1) as f64
 }
 
-/// Grid-unit length in samples for `sub` evenly-spaced steps per beat.
-/// A subdivision of `n` divides the beat into `n` equal grid steps.
-pub fn unit_samples(sr: u32, bpm: u32, sub: u32) -> f64 {
-    beat_samples(sr, bpm) / sub.max(1) as f64
-}
-
 /// v389 (custom snap fractions 1/4): a grid step may also be given as a
 /// DENOMINATOR `n` = "1/n of a whole note" (4 beats of quarter notes), so
 /// 1/16 = 4 steps per beat. The six built-in subdivisions map exactly:
@@ -52,8 +46,8 @@ pub fn is_builtin_steps(steps: u32) -> bool {
 }
 
 /// Grid-unit length in samples for a `1/n` whole-note step. For the
-/// built-ins this is bit-identical to [`unit_samples`] (`4x` and `/4` are
-/// exact power-of-two scalings); `n = 0` is treated as 1.
+/// built-ins (`n = 4 * steps`) this equals `beat / steps` bit-for-bit (`4x`
+/// and `/4` are exact power-of-two scalings); `n = 0` is treated as 1.
 pub fn unit_samples_denom(sr: u32, bpm: u32, n: u32) -> f64 {
     beat_samples(sr, bpm) * BEATS_PER_WHOLE as f64 / n.max(1) as f64
 }
@@ -231,12 +225,12 @@ mod tests {
     fn grid_math() {
         // 120 BPM @ 48 kHz: beat = 24000 samples; eighth = 12000.
         assert!((beat_samples(48_000, 120) - 24_000.0).abs() < 1e-9);
-        assert!((unit_samples(48_000, 120, 2) - 12_000.0).abs() < 1e-9);
+        assert!((unit_samples_denom(48_000, 120, 8) - 12_000.0).abs() < 1e-9);
         // Triplets divide evenly too.
-        assert!((unit_samples(48_000, 120, 3) * 3.0 - 24_000.0).abs() < 1e-9);
+        assert!((unit_samples_denom(48_000, 120, 12) * 3.0 - 24_000.0).abs() < 1e-9);
         // Guard against zero tempo / zero subdivision.
         assert!(beat_samples(48_000, 0).is_finite());
-        assert!((unit_samples(48_000, 120, 0) - 24_000.0).abs() < 1e-9);
+        assert!((unit_samples_denom(48_000, 120, denom_of_steps(0)) - 24_000.0).abs() < 1e-9);
     }
 
     #[test]
@@ -252,7 +246,7 @@ mod tests {
             for (s, b) in [(48_000u32, 120u32), (44_100, 97), (96_000, 333), (22_050, 20)] {
                 assert_eq!(
                     unit_samples_denom(s, b, den).to_bits(),
-                    unit_samples(s, b, steps).to_bits(),
+                    (beat_samples(s, b) / steps as f64).to_bits(),
                     "1/{den} @ {s}/{b}"
                 );
             }
