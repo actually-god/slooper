@@ -589,13 +589,6 @@ impl CompiledMap {
     }
 
     #[cfg(test)]
-    /// Grid step of `steps` per BEAT at `s` (== `unit_samples` for den 4).
-    pub fn unit_steps_at(&self, s: u64, steps: u32) -> f64 {
-        let c = &self.secs[self.section_at_sample(s)];
-        c.spq_grid * c.beat_q / steps.max(1) as f64
-    }
-
-    #[cfg(test)]
     /// True when a `1/denom` step is at least one sample long at `s`.
     pub fn denominator_fits_at(&self, s: u64, denom: u32) -> bool {
         self.unit_at(s, denom) >= 1.0
@@ -889,8 +882,8 @@ mod tests {
                     }
                     for &steps in &[1u32, 2, 3, 4, 6, 8] {
                         assert_eq!(
-                            m.unit_steps_at(0, steps).to_bits(),
-                            quantize::unit_samples(sr, bpm, steps).to_bits()
+                            m.unit_at(0, quantize::denom_of_steps(steps)).to_bits(),
+                            quantize::unit_samples_denom(sr, bpm, quantize::denom_of_steps(steps)).to_bits()
                         );
                     }
                     // tick domain (C1/C2): walk == Pattern::ticks_to_samples.
@@ -1159,7 +1152,6 @@ mod tests {
             "bar_len_at",
             "bar_edge_at_or_after",
             "round_up_to_bar",
-            "unit_steps_at",
             "denominator_fits_at",
         ] {
             let needle = format!("fn {name}(");

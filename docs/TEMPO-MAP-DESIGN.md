@@ -498,7 +498,7 @@ merge keeps a single `Pattern.bpm` (warn on multi-section maps); both are Q9.
 
 ```anchors
 src/quantize.rs @@ pub fn beat_samples(sr: u32, bpm: u32) -> f64 @@ A1 samples/beat — `60*sr/bpm` (≈L18)
-src/quantize.rs @@ pub fn unit_samples(sr: u32, bpm: u32, sub: u32) -> f64 @@ A2 grid unit by steps/beat (≈L24)
+src/quantize.rs @@ pub fn denom_of_steps(steps: u32) -> u32 @@ A2 grid unit by steps/beat (retired v890: steps map to 1/N via denom_of_steps, unit = A3)
 src/quantize.rs @@ pub fn unit_samples_denom(sr: u32, bpm: u32, n: u32) -> f64 @@ A3 grid unit by 1/N (v389) (≈L57)
 src/quantize.rs @@ pub fn denominator_fits(sr: u32, bpm: u32, n: u32) -> bool @@ A4 1/N >= 1 sample guard (≈L113)
 src/quantize.rs @@ pub fn snap_start(pos: u64, unit: f64) -> u64 @@ A5 constant-unit snap (≈L119)
