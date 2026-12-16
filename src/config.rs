@@ -1106,9 +1106,15 @@ pub struct Config {
     /// lives here, never in the saved curve asset.
     #[serde(default)]
     pub auto_draw_mode: u8,
-    /// False only in configs written before 0.3.0, where volume was
-    /// MIDI-linear (127 = 0 dB). `load` converts the stored faders once.
-    #[serde(default)]
+    /// v1012 (card t_a5e89928): the MISSING-key default is `true` — the
+    /// container-level `#[serde(default)]` promises "absent fields keep
+    /// the struct defaults", and a bare field default (`bool::default()
+    /// == false`) silently overrode that, marking every sparse/hand-edited
+    /// file pre-0.3: `load` rescaled every fader (-0.86 dB on the stock
+    /// 115) and rewrote the file at first boot. Only an EXPLICIT `false`
+    /// (the genuine pre-0.3 marker) triggers the one-time legacy
+    /// migration in `load`.
+    #[serde(default = "default_true")]
     pub vol_scale_v2: bool,
     /// Where `.slooper` project files live (empty = `~/slooper-projects`).
     #[serde(default)]
@@ -2165,6 +2171,77 @@ mod tests {
         cfg.save().unwrap();
         assert!(path.is_file());
         assert_eq!(std::fs::read(&backup).unwrap(), original);
+    }
+
+    /// v1012 (card t_a5e89928): a sparse/hand-edited config that lacks the
+    /// `vol_scale_v2` key must load at CURRENT scale. The container-level
+    /// `#[serde(default)]` promises "missing fields keep the struct
+    /// defaults"; a field-level `#[serde(default)]` (bool::default() =
+    /// false) used to override it, marking every partial file pre-0.3:
+    /// `load` rescaled every fader (-0.86 dB on the stock 115) and rewrote
+    /// the file at first boot. Missing key = current scale; only an
+    /// EXPLICIT `false` is the legacy marker.
+    #[test]
+    fn v1012_empty_config_keeps_default_master_vol_no_rewrite() {
+        let _sandbox = ConfigSandbox::new("v1012-empty");
+        let path = Config::path();
+        std::fs::write(&path, b"{}").unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(
+            cfg.master_vol,
+            Config::default().master_vol,
+            "empty file keeps the default fader (the bug rescaled 115 -> 113)"
+        );
+        assert!(cfg.vol_scale_v2, "missing key loads at current scale");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{}",
+            "load must not rewrite a sparse file"
+        );
+    }
+
+    /// The card's exact repro: a tool that writes only the keys it cares
+    /// about. Same contract as the empty-file pin, with a written fader.
+    #[test]
+    fn v1012_sparse_tool_written_config_keeps_master_vol_no_rewrite() {
+        let _sandbox = ConfigSandbox::new("v1012-sparse");
+        let path = Config::path();
+        let original = br#"{"master_vol":115,"theme":"analog"}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 115, "the written fader survives load");
+        assert_eq!(cfg.theme, "analog", "the written theme survives load");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "load must not rewrite a current-scale sparse file"
+        );
+    }
+
+    /// The migration contract survives for files that EXPLICITLY carry the
+    /// pre-0.3 marker: legacy MIDI-linear faders convert once and persist.
+    #[test]
+    fn v1012_explicit_false_still_migrates_legacy_faders() {
+        use crate::ui::VOL_UNITY_MIDI;
+        let _sandbox = ConfigSandbox::new("v1012-explicit-false");
+        let path = Config::path();
+        std::fs::write(
+            &path,
+            br#"{"master_vol":127,"trk_vol":[127,0],"vol_scale_v2":false}"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, VOL_UNITY_MIDI, "old 0 dB -> new 0 dB");
+        assert_eq!(cfg.trk_vol.len(), 2);
+        assert_eq!(cfg.trk_vol[0], VOL_UNITY_MIDI);
+        assert_eq!(cfg.trk_vol[1], 0, "mute stays mute");
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["vol_scale_v2"], true, "migration persists");
+        assert_eq!(on_disk["master_vol"], VOL_UNITY_MIDI as i64);
     }
 
     #[test]
