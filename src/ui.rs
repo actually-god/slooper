@@ -24433,11 +24433,23 @@ impl App {
         // closure already borrows the synth instance, not the App.
         let audio_assets = self.audio_assets_snapshot();
         let mut dirty = false;
+        // v1008 (card t_1c0dff76, UI sweep native-synth-header): the synth's
+        // description and author used to stack as TWO weak rows; they now
+        // share ONE wrapped row ("desc · by author"). Family idiom
+        // v584/v589/v594 (merge stacked header rows), doctrine laws 3/6.
+        // Neither row is a control, so no reachability changes.
+        let mut meta = String::new();
         if let Some(d) = &desc.description {
-            ui.label(RichText::new(d).weak().small());
+            meta.push_str(d);
         }
         if let Some(a) = &desc.author {
-            ui.label(RichText::new(format!("by {a}")).weak().small());
+            if !meta.is_empty() {
+                meta.push_str(" \u{b7} ");
+            }
+            meta.push_str(&format!("by {a}"));
+        }
+        if !meta.is_empty() {
+            ui.label(RichText::new(meta).weak().small());
         }
         ui.separator();
         let vals = inst.values();
@@ -24510,37 +24522,41 @@ impl App {
                 .find(|(k, _)| *k == cur)
                 .map(|(_, n)| n.clone())
                 .unwrap_or_else(|| "\u{2014} no sample \u{2014}".to_string());
-            ui.label(
-                RichText::new(format!("sample: {cur_name}"))
-                    .strong()
-                    .small(),
-            );
             let mut picked = None;
-            egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
-                .width(240.0)
-                .selected_text(RichText::new(format!("#{cur}  {cur_name}")).small())
-                .show_ui(ui, |ui| {
-                    if audio_assets.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "no audio assets yet \u{2014} add a rack folder or record",
-                            )
-                            .weak()
-                            .small(),
-                        );
-                    }
-                    for (k, name) in audio_assets.iter() {
-                        // ComboBox's button response never marks
-                        // `changed` on a pick — watch the popup rows.
-                        if ui
-                            .selectable_label(cur == *k, format!("#{k} {name}"))
-                            .on_hover_text("switch the sampler to this sample")
-                            .clicked()
-                        {
-                            picked = Some(*k);
+            // v1008 (card t_1c0dff76, UI sweep native-synth-header): the
+            // "sample:" label and the asset picker used to stack as TWO rows;
+            // they now share ONE wrapped row. The picker's own button already
+            // shows the sample name, so the label drops the redundant name
+            // (it stays a strong anchor). Family idiom v584/v589/v594, laws
+            // 3/6; the picker control + its popup are untouched.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("sample:").strong().small());
+                egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
+                    .width(240.0)
+                    .selected_text(RichText::new(format!("#{cur}  {cur_name}")).small())
+                    .show_ui(ui, |ui| {
+                        if audio_assets.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "no audio assets yet \u{2014} add a rack folder or record",
+                                )
+                                .weak()
+                                .small(),
+                            );
                         }
-                    }
-                });
+                        for (k, name) in audio_assets.iter() {
+                            // ComboBox's button response never marks
+                            // `changed` on a pick — watch the popup rows.
+                            if ui
+                                .selectable_label(cur == *k, format!("#{k} {name}"))
+                                .on_hover_text("switch the sampler to this sample")
+                                .clicked()
+                            {
+                                picked = Some(*k);
+                            }
+                        }
+                    });
+            });
             if let Some(k) = picked {
                 self.sampler_set_asset(t, k);
             }
@@ -79911,10 +79927,23 @@ mod tests {
             .find(|(s, _)| s.contains("KEY MAP"))
             .map(|(_, p)| p.y)
             .expect("KEY MAP painted");
+        // v1008 retarget (mirror rule, card t_1c0dff76): the header merge
+        // moved this y-band up ~26 px; the sampler float now geometrically
+        // COVERS the main window's mixer "gain" labels (measured: galleys at
+        // x=912, y=151.9/254.9/357.9 inside the float rect), which leaked
+        // into an unfiltered band scan. The contract is unchanged — no gain
+        // slider INSIDE the sampler window between its drop zone and the KEY
+        // MAP — so restrict the scan to galleys painted at/after the drop
+        // zone: float windows paint last, main-window galleys all come first.
+        let dz_idx = items
+            .iter()
+            .position(|(s, _)| s.contains("drop zone"))
+            .expect("drop zone galley");
         assert!(
             !items
                 .iter()
-                .any(|(s, p)| s.trim() == "gain" && p.y > dz && p.y < km),
+                .enumerate()
+                .any(|(i, (s, p))| i > dz_idx && s.trim() == "gain" && p.y > dz && p.y < km),
             "no gain slider may survive above the key map"
         );
         // R6 surface is present, and the per-row delete survives.
@@ -130160,3 +130189,9 @@ mod v514_main_align_pins;
 #[cfg(test)]
 #[path = "ui/v1006_config_save_tests.rs"]
 mod v1006_config_save_pins;
+
+// v1008: native synth/sampler/drum header-row consolidation pins (card
+// t_1c0dff76). Split file keeps the ui.rs EOF hotspot untouched.
+#[cfg(test)]
+#[path = "ui/v1008_header_tests.rs"]
+mod v1008_header_pins;
