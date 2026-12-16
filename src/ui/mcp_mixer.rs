@@ -249,7 +249,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
              becomes the bound script synth's asset (needs a script synth on the track). \
              target=\u{201c}keymap\u{201d}: adds a sampler key-map slot (C3, the \u{201c}no \
              samples mapped\u{201d} drop zone). target=\u{201c}pad\u{201d} (+ pad: N): the drum \
-             kit pad sound (the per-pad \u{201c}wav\u{201d} button seam). \
+             kit pad sound (the pad-row file-drop seam). \
              target=\u{201c}channel\u{201d} (+ optional lane, pos in samples): places the \
              asset as a clip on the arrange grid (the lane-strip drop contract). \
              Source = `asset` (table id) or `path` (imported first via the same seam). \
@@ -1434,7 +1434,7 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
                 )));
             }
             let src = app.assets[a].path.clone();
-            // The per-pad \u{201c}wav\u{201d} button / OS-drop flow verbatim
+            // The pad-row OS-drop flow
             // (kit take-put, ensure_rows, persist, echo).
             let mut kit = std::mem::take(app.kit_mut(t));
             let ok = app.assign_pad_file(&mut kit, p, &src).is_some();
