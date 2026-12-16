@@ -11679,8 +11679,11 @@ impl App {
                 // family idiom: folds at narrow widths, never clips).
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(self.sample_rate > 0, egui::Button::new(if playing { "stop" } else { "play" }))
+                        .add_enabled(self.sample_rate > 0, egui::Button::new(
+                            crate::kit::transport_label(if playing { "stop" } else { "play" }),
+                        ))
                         .on_hover_text("audition this sample at the master output (click again to stop)")
+                        .on_disabled_hover_text("Audio engine is not ready to audition this sample")
                         .clicked()
                     {
                         audition = true;
@@ -11728,8 +11731,8 @@ impl App {
                         egui::pos2(gx + 2.0, rect.max.y - 8.0),
                         egui::Align2::LEFT_CENTER,
                         format!("{:.2}s", domain * gi as f64 / 8.0 / sr),
-                        egui::FontId::proportional(9.0),
-                        COL_SE_TIME_TXT,
+                        egui::FontId::proportional(crate::kit::RULER_NUM_PX),
+                        crate::kit::legible(ui.visuals(), crate::kit::RULER_NUM),
                     );
                 }
                 // waveform: min/max column per pixel, peak-normalized like the
@@ -11963,7 +11966,7 @@ impl App {
                         .on_hover_text("play forward, then the mirror, back-to-back");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("pitch");
+                    crate::kit::caption(ui, "pitch", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.pitch_cents)
                             .range(-2400.0..=2400.0)
@@ -11971,12 +11974,14 @@ impl App {
                             .suffix(" ct"),
                     )
                         .on_hover_text("coarse+fine pitch in cents (same as dragging the mint line)");
-                    ui.label("stretch");
-                    ui.add(
+                    crate::kit::caption(ui, "stretch", false);
+                    ui.add_sized(
+                        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
                         egui::Slider::new(&mut ed.stretch, 0.25..=4.0)
                             .logarithmic(true)
                             .text("\u{d7}")
-                            .custom_formatter(|v, _| format!("{v:.2}")),
+                            .custom_formatter(|v, _| format!("{v:.2}"))
+                            .trailing_fill(true),
                     )
                         // v178 (TS-023): the strip marker mirrors this
                         // slider — the hover ties them together.
@@ -11985,7 +11990,7 @@ impl App {
                         .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
                 });
                 ui.horizontal(|ui| {
-                    ui.label("bend start");
+                    crate::kit::caption(ui, "bend start", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.bend_start_cents)
                             .range(-2400.0..=2400.0)
@@ -11995,7 +12000,7 @@ impl App {
                         // v178 (TS-023): same gesture, other end — pair
                         // the two hovers (the 'end' one already explained).
                         .on_hover_text("pitch sweep start (left end of the amber line; same as dragging its dot)");
-                    ui.label("end");
+                    crate::kit::caption(ui, "end", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.bend_end_cents)
                             .range(-2400.0..=2400.0)
@@ -12007,7 +12012,7 @@ impl App {
                 ui.separator();
                 let fade_ui = |ui: &mut egui::Ui, label: &str, ms: &mut f32, c: &mut SeCurve| {
                     ui.horizontal(|ui| {
-                        ui.label(label);
+                        crate::kit::caption(ui, label, false);
                         ui.add(
                             egui::DragValue::new(ms)
                                 .range(0.0..=60_000.0)
@@ -12025,7 +12030,9 @@ impl App {
                                         *c = k;
                                     }
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text("fade curve shape: how the gain ramps");
                     });
                 };
                 fade_ui(ui, "fade in", &mut ed.fade_in_ms, &mut ed.fade_in);
@@ -12045,7 +12052,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut ed.loop_on, "loop")
                         .on_hover_text("loop this sample while a sampler voice lives (sampler playback only \u{b7} clips keep playing one-shot); the looped region is everything between the attack skip and the tail cut below");
-                    ui.label(RichText::new("seam curve \u{b7}").weak().small());
+                    crate::kit::caption(ui, "seam curve \u{b7}", false);
                     let mut picked_seam: Option<crate::xfcurve::XfCurve> = None;
                     egui::ComboBox::from_id_salt("se_loop_xfcurve")
                         .selected_text(crate::xfcurve::XfCurve::from_id(ed.loop_xf_curve).label())
@@ -12090,7 +12097,7 @@ impl App {
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("attack skip");
+                    crate::kit::caption(ui, "attack skip", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.attack_offset_ms)
                             .range(0.0..=60_000.0)
@@ -12098,7 +12105,7 @@ impl App {
                             .suffix(" ms"),
                     )
                     .on_hover_text("skip leading silence or click: sampler voices START here, and the loop region can never begin earlier; clips are unaffected");
-                    ui.label("tail cut");
+                    crate::kit::caption(ui, "tail cut", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.tail_cut_ms)
                             .range(0.0..=60_000.0)
@@ -12116,7 +12123,7 @@ impl App {
                     ed.pitch_cents
                 ));
                 ui.horizontal(|ui| {
-                    ui.label("save as");
+                    crate::kit::caption(ui, "save as", false);
                     ui.add(egui::TextEdit::singleline(&mut self.se_name).desired_width(140.0))
                         // v178 (TS-023): leave it empty for the auto
                         // "<name> (edit)" stem — the box never said so.
@@ -18299,6 +18306,35 @@ impl App {
                     self.status = vel_curve_result_echo(0, 0);
                 }
             }
+            // v1010 (card t_380b2b9d): the three siblings below arm the same
+            // in-flight promise on press but carry no commit-path echo on a
+            // no-travel click. Each arm keeps the identity guard (only the
+            // press echo is replaced) and reports the zero-result line that
+            // the drag commit path itself uses for an empty stroke.
+            RollGesture::Resize { .. } => {
+                // A dead cap-grab resizes NOTHING: the drag commit's own
+                // zero-change line is the truth.
+                if self.status.starts_with("resizing ") {
+                    self.status = "note length unchanged \u{b7} drag the yellow caps".into();
+                }
+            }
+            RollGesture::NbDraw { .. } => {
+                // The dead stroke's polyline dies with the gesture (the
+                // commit path takes nb_live; nothing reads it afterwards).
+                roll.nb_live.clear();
+                if self.status.starts_with("drawing a pitch curve on ") {
+                    self.status =
+                        "curve too short \u{b7} drag a longer stroke across the note".into();
+                }
+            }
+            RollGesture::NbWarp { .. } => {
+                // The warp snapshot dies with the dead gesture (the commit
+                // path drops it the same way).
+                roll.nb_base.clear();
+                if self.status.starts_with("warping the curve on ") {
+                    self.status = "curve warp: nothing changed \u{b7} drag up = bigger".into();
+                }
+            }
             _ => {}
         }
     }
@@ -19855,6 +19891,13 @@ impl App {
         // curve-zoom knob, now literally: 1 row = 1 semitone.
         let px_per_cent = roll.row_h / 100.0;
         let row_h_px = roll.row_h; // v228: captured for the bent-band hit test
+        let note_x_span = |start: f64, dur: f64| {
+            let x0 = x_of(start);
+            (x0, x_of(start + dur).max(x0 + 2.0))
+        };
+        let bend_cents_at = |bend: &crate::midipat::NoteBend, x: f32, start: f64, dur: f64| {
+            bend.cents_at(((sec_at(x) - start) / dur.max(1e-6)).clamp(0.0, 1.0) as f32)
+        };
         let nb_of = |n: &crate::midipat::Note| -> Option<&crate::midipat::NoteBend> {
             n.bend
                 .and_then(|i| roll.pat.note_bends.get(i as usize))
@@ -19862,6 +19905,17 @@ impl App {
         };
         let row_c = |n: i32| y_of(n) + roll.row_h * 0.5;
         let y_of_c = |n: i32, c: f32| row_c(n) - c * px_per_cent;
+        let body_half = roll.row_h * 0.5 - 1.0;
+        let bend_column_step = 2.0;
+        let bend_column_overlap = 0.5;
+        let bend_column = |n, bend: &crate::midipat::NoteBend, x: f32, end: f32, start, dur| {
+            let cents = bend_cents_at(bend, (x + bend_column_step * 0.5).min(end), start, dur);
+            let y = y_of_c(n, cents);
+            egui::Rect::from_min_max(
+                egui::pos2(x, y - body_half),
+                egui::pos2((x + bend_column_step + bend_column_overlap).min(end), y + body_half),
+            )
+        };
         let c_at_y = |n: i32, y: f32| {
             ((row_c(n) - y) / px_per_cent)
                 .clamp(-crate::midipat::NB_MAX_CENTS, crate::midipat::NB_MAX_CENTS)
@@ -19906,8 +19960,7 @@ impl App {
             }
             let s0 = t_of(note.start);
             let dur = t_of(note.len.max(1));
-            let x0 = x_of(s0);
-            let x1 = (x_of(s0 + dur)).max(x0 + 2.0);
+            let (x0, x1) = note_x_span(s0, dur);
             if x1 < grid_x0 || x0 > rect.max.x {
                 continue;
             }
@@ -19928,34 +19981,17 @@ impl App {
             // exactly as before; the teal centerline stroke below stays on
             // curved notes (trail identity, v105/v168 contracts).
             let nb = nb_of(note);
-            let body_half = roll.row_h * 0.5 - 1.0;
             let bend_c = |tx: f32| -> f32 {
-                nb.map_or(0.0, |b| {
-                    b.cents_at(((sec_at(tx) - s0) / dur.max(1e-6)).clamp(0.0, 1.0) as f32)
-                })
+                nb.map_or(0.0, |b| bend_cents_at(b, tx, s0, dur))
             };
             let bx0 = x0.max(grid_x0);
-            if nb.is_some() && x1 - bx0 > 1.0 {
-                // Per-column sweep (the sample-editor sweep-line idiom):
-                // one rect per 2 px column, placed at the curve's own
-                // center — a deformed bar that can never tear (egui path
-                // fill is convex-only) with 0.5 px overlap to kill AA
-                // seams. 2 px keeps slope stair-stepping sub-pixel-ish at
-                // default zoom; the centerline trail below shares the 3 px
-                // sampling law.
-                let step = 2.0f32;
+            if let Some(bend) = nb.filter(|_| x1 - bx0 > 1.0) {
+                // Overlapping columns follow the bent note's silhouette.
+                // Sweep deletion intersects these same painted rectangles.
                 let mut tx = bx0;
                 while tx < x1 {
-                    let yc = y_of_c(n, bend_c((tx + step * 0.5).min(x1)));
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(tx, yc - body_half),
-                            egui::pos2((tx + step + 0.5).min(x1), yc + body_half),
-                        ),
-                        0.0,
-                        col,
-                    );
-                    tx += step;
+                    painter.rect_filled(bend_column(n, bend, tx, x1, s0, dur), 0.0, col);
+                    tx += bend_column_step;
                 }
             } else {
                 painter.rect_filled(
@@ -20578,12 +20614,13 @@ impl App {
             }
             None
         };
-        // v386 (card t_e3392369): one step of the Shift+RMB SWEEP — deletes
-        // every note (legacy bend lane: glide) under the SEGMENT a→b, tested
-        // at ~1 px spacing with the SAME `note_hit` a press uses, so a fast
-        // stroke that jumped many px between two frames still removes
-        // everything it crossed. The ruler band and velocity lane are not
-        // note surface. Returns (notes, glides) deleted.
+        // v1002: test the continuous stroke against each note's geometry,
+        // not discrete pointer samples. The ruler and expression lanes own
+        // their boundaries; the note region between them is open there.
+        let note_area = egui::Rect::from_min_max(
+            egui::pos2(grid_x0, (grid_top + ROLL_RULER_H).next_up()),
+            egui::pos2(rect.max.x - SB, grid_bot.min(vel_lane.min.y.next_down())),
+        );
         let sweep_step = |pat: &mut Pattern,
                           sel: &mut Vec<usize>,
                           sel_bend: &mut Option<usize>,
@@ -20593,18 +20630,57 @@ impl App {
                           b: egui::Pos2|
          -> (u32, u32) {
             let (mut dn, mut dg) = (0u32, 0u32);
-            for p in roll_sweep_samples(a, b) {
-                if !in_grid(p) || in_ruler(p) || in_vel(p) {
-                    continue;
-                }
-                if in_bend(p) {
+            // Legacy glide lane keeps its existing point/handle tolerances.
+            if lane_open && roll_segment_hits_rect(a, b, bend_lane) {
+                for p in roll_sweep_samples(a, b) {
+                    if !in_grid(p) || in_ruler(p) || in_vel(p) || !in_bend(p) {
+                        continue;
+                    }
                     if let Some((i, _)) = bend_hit_at(&pat.bend_segs, p) {
                         let mut ch = false;
                         if roll_delete_glide(pat, sel_bend, &mut ch, i) {
                             dg += 1;
                         }
                     }
-                } else if let Some((i, _, _)) = note_hit(&pat.notes, &pat.note_bends, p) {
+                }
+            }
+            let count = if roll_segment_hits_rect(a, b, note_area) { pat.notes.len() } else { 0 };
+            let span = egui::Rect::from_two_pos(a, b).intersect(note_area);
+            for i in (0..count).rev() {
+                let note = &pat.notes[i];
+                let start = t_of(note.start);
+                let dur = t_of(note.len.max(1));
+                let (x0, x1) = note_x_span(start, dur);
+                if x1 < span.min.x || x0 > span.max.x {
+                    continue;
+                }
+                let n = note.note as i32;
+                let y = y_of(n);
+                let hit = |body| roll_segment_hits_rect(a, b, note_area.intersect(body));
+                let home = egui::Rect::from_min_max(
+                    egui::pos2(x0, y),
+                    egui::pos2(x1, (y + row_h_px).next_down()),
+                );
+                let bent_hit = || {
+                    let Some(bend) = note.bend.and_then(|j| pat.note_bends.get(j as usize))
+                        .filter(|bend| bend.active()) else { return false };
+                    let bx0 = x0.max(grid_x0);
+                    if x1 - bx0 <= 1.0 {
+                        return false; // rendered as a flat bar
+                    }
+                    // Start at the first painted column that could overlap
+                    // the stroke, accounting for each column's extra width.
+                    let offset = span.min.x - bx0 - (bend_column_step + bend_column_overlap);
+                    let mut x = bx0 + (offset / bend_column_step).ceil().max(0.0) * bend_column_step;
+                    while x <= span.max.x && x < x1 {
+                        if hit(bend_column(n, bend, x, x1, start, dur)) {
+                            return true;
+                        }
+                        x += bend_column_step;
+                    }
+                    false
+                };
+                if hit(home) || bent_hit() {
                     roll_remove_note_at(pat, sel, sel_nb_pt, nb_pts, i);
                     dn += 1;
                 }
@@ -30676,7 +30752,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 ui.separator();
                 let on = app.backend.engine.transport_on();
                 let play = if on { "STOP" } else { "PLAY" };
-                let play_btn = ui.button(RichText::new(play).strong()).on_hover_text(
+                let play_btn = ui.button(crate::kit::transport_label(play)).on_hover_text(
                     "Global transport (Space): all sounding tracks play together \
                  from the playhead. Stop holds the position.",
                 );
@@ -31485,7 +31561,6 @@ const COL_SE_CANVAS: egui::Color32 = egui::Color32::from_rgb(14, 16, 22);
 const COL_SMAP_ROOT: egui::Color32 = egui::Color32::from_rgb(255, 190, 60);
 const COL_SE_CANVAS_EDGE: egui::Color32 = egui::Color32::from_gray(55);
 const COL_SE_GRID_LINE: egui::Color32 = egui::Color32::from_gray(30);
-const COL_SE_TIME_TXT: egui::Color32 = egui::Color32::from_gray(105);
 const COL_SE_STRIP_BG: egui::Color32 = egui::Color32::from_rgb(22, 25, 32);
 const COL_SE_SRC_TICK: egui::Color32 = egui::Color32::from_gray(120);
 const COL_SE_SRC_TXT: egui::Color32 = egui::Color32::from_gray(130);
@@ -36457,10 +36532,36 @@ fn roll_remove_note_at(
     nb_pts.clear();
 }
 
-/// v386: the sample points of the segment `a`→`b`, about 1 px apart and
-/// always including both ends — the sweep tests EVERY one, so a pointer
-/// that jumped hundreds of px between two frames still crosses what it
-/// crossed (hit = the same `note_hit` a press uses).
+/// Clip the segment's parameter interval [0, 1] to each rectangle axis.
+/// Unlike a ray or bounding-box test, this rejects misses past either
+/// endpoint and diagonal strokes that only pass through a nearby corner.
+fn roll_segment_hits_rect(a: egui::Pos2, b: egui::Pos2, body: egui::Rect) -> bool {
+    if body.is_negative() {
+        return false;
+    }
+    let (mut enter, mut exit) = (0.0f64, 1.0f64);
+    for (from, to, lo, hi) in [(a.x, b.x, body.min.x, body.max.x), (a.y, b.y, body.min.y, body.max.y)] {
+        if from == to {
+            if from < lo || from > hi {
+                return false;
+            }
+        } else {
+            let from = f64::from(from);
+            let d = f64::from(to) - from;
+            let t0 = (f64::from(lo) - from) / d;
+            let t1 = (f64::from(hi) - from) / d;
+            enter = enter.max(t0.min(t1));
+            exit = exit.min(t0.max(t1));
+            if enter > exit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The legacy glide lane's sample points, about 1 px apart including both
+/// ends. Notes use continuous intersection instead.
 fn roll_sweep_samples(a: egui::Pos2, b: egui::Pos2) -> Vec<egui::Pos2> {
     let len = (b - a).length();
     let n = (len.ceil() as usize).clamp(1, 4000);
@@ -77405,6 +77506,65 @@ mod tests {
     }
 
     #[test]
+    fn v1002_roll_sweep_crosses_one_tick_notes_between_pixel_samples() {
+        let mut app = headless_app("v1002thin");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y = v386_row_y(c, 60);
+        let left = [(60, 450), (61, 61)];
+        {
+            let roll = app.piano_roll.as_mut().unwrap();
+            // At 160 px/beat (480 ticks), each note starts a third of a
+            // point past an integer offset and ends before the next one.
+            roll.pat.notes.extend((10..50).map(|i| v386_note(60, 6 * i + 1, 1)));
+            roll.pat.notes.extend(left.map(|(row, start)| v386_note(row, start, 1)));
+        }
+        frame(&mut app, &ctx, vec![]);
+        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let a = egui::pos2(gx0 + 10.0, y);
+        let b = egui::pos2(gx0 + 110.0, y);
+        let rmb = egui::PointerButton::Secondary;
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![btn(a, rmb, true)]);
+        assert!(app.status.contains("sweep delete"), "press echo: {}", app.status);
+        frame(&mut app, &ctx, vec![moved(b)]);
+        frame(&mut app, &ctx, vec![btn(b, rmb, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        let roll = app.piano_roll.as_ref().unwrap();
+        let surviving: Vec<_> = roll.pat.notes.iter().map(|n| (n.note, n.start)).collect();
+        assert_eq!(surviving, left, "only notes outside the stroke survive");
+        assert_eq!(roll.hist.undo_len(), undo0 + 1, "a single undo step for the stroke");
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 42, "undo restores the stroke");
+    }
+
+    #[test]
+    fn v1002_roll_sweep_reverse_diagonal_hits_bent_body_not_its_bounding_box() {
+        let mut app = headless_app("v1002diagonal");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        {
+            let roll = app.piano_roll.as_mut().unwrap();
+            roll.pat.note_bends.push(crate::midipat::NoteBend::new([(0.0, 500.0), (1.0, 500.0)]));
+            let mut bent = v386_note(55, 180, 1);
+            bent.bend = Some(0); // painted on row 60, not its home row
+            roll.pat.notes = vec![bent, v386_note(61, 270, 1)];
+        }
+        frame(&mut app, &ctx, vec![]);
+        let a = egui::pos2(gx0 + 110.0, v386_row_y(c, 59));
+        let b = egui::pos2(gx0 + 10.0, v386_row_y(c, 61));
+        let rmb = egui::PointerButton::Secondary;
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![btn(a, rmb, true)]);
+        frame(&mut app, &ctx, vec![moved(b)]);
+        frame(&mut app, &ctx, vec![btn(b, rmb, false)]);
+        let roll = app.piano_roll.as_ref().unwrap();
+        assert_eq!(roll.pat.notes.iter().map(|n| n.note).collect::<Vec<_>>(), vec![61]);
+        assert!(roll.pat.note_bends.is_empty(), "swept curve is compacted away");
+    }
+
+    #[test]
     fn v860_shift_up_mid_sweep_pauses_the_tool_no_retroactive_delete() {
         let mut app = headless_app("v860sweep");
         let ctx = egui::Context::default();
@@ -81821,6 +81981,145 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         assert!(body.contains(concat!("se_strip_", "labels(strip, src_x, marker_x")), "strip captions placed by the shared layout");
         assert!(body.contains(concat!("se_label_", "y(rect, pitch_y)")), "pitch readout clamps via se_label_y");
+    }
+
+    /// Sample-editor style audit: the real window paints the same font and
+    /// chrome as the reference control families, not local approximations.
+    #[test]
+    fn v599_sample_edit_shared_control_style() {
+        let mut app = headless_app("v599style");
+        let ctx = egui::Context::default();
+        let _key = v63_open_editor(&mut app, &ctx, "v599style");
+        app.sample_rate = 48_000;
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![moved(egui::pos2(1.0, 1.0))]);
+        }
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 853.0),
+            )),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let canvas = app.se_geom.expect("sample canvas paints").rect;
+        let style = ctx.style_of(ctx.theme());
+        let mut texts = Vec::new();
+        let mut fills = Vec::new();
+        for cs in &out.shapes {
+            match &cs.shape {
+                egui::Shape::Text(t) => {
+                    let r = t.galley.rect.translate(t.pos.to_vec2());
+                    if let Some(s) = t.galley.job.sections.first().filter(|_| cs.clip_rect.contains(r.center())) {
+                        texts.push((t.galley.text().to_owned(), r, s.format.clone()));
+                    }
+                }
+                egui::Shape::Rect(r) if r.fill == style.visuals.selection.bg_fill => {
+                    fills.push(r.rect);
+                }
+                _ => {}
+            }
+        }
+        drop(ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point));
+        out.textures_delta.clear();
+
+        let get = |text: &str| {
+            texts.iter().rev().find(|(s, _, _)| s == text)
+                .unwrap_or_else(|| panic!("missing painted sample-editor control {text:?}"))
+        };
+        let play = &get("play").2;
+        let transport = &get("PLAY").2;
+        assert_eq!(play.font_id, transport.font_id, "audition matches transport type");
+        assert_eq!(play.color, transport.color, "audition matches transport emphasis");
+        for name in ["pitch", "stretch", "bend start", "end", "fade in", "fade out",
+                     "seam curve \u{b7}", "attack skip", "tail cut", "save as"] {
+            let format = &get(name).2;
+            assert_eq!(format.font_id, egui::TextStyle::Small.resolve(&style), "{name} is a kit caption");
+            assert_eq!(format.color, style.visuals.weak_text_color(), "{name} uses the theme caption tone");
+        }
+        // The seconds ruler paints `format!("{:.2}s", t)` — integer digits, a
+        // '.', EXACTLY two fractional digits, then 's' glued on (no space).
+        // Match that exact shape instead of a loose `ends_with('s')`: the
+        // editor window auto-places over the docked rack, and neighbour
+        // texts that also end in 's' (the rack's "0.10 s" readout, the " ms"
+        // drag-value suffixes, …) sit within a few px of the canvas edge —
+        // a different platform's layout drift slid one across the boundary
+        // and reddened the Windows lane with a phantom 8th "tick" that was
+        // never a ruler mark (the ruler loop is a fixed 1..8).
+        let is_ruler_tick = |s: &str| {
+            let Some(body) = s.strip_suffix('s') else { return false };
+            let Some(dot) = body.find('.') else { return false };
+            let (int_part, frac) = (&body[..dot], &body[dot + 1..]);
+            !int_part.is_empty()
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac.len() == 2
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        };
+        let ticks: Vec<_> = texts
+            .iter()
+            .filter(|(s, r, _)| is_ruler_tick(s) && canvas.contains(r.center()))
+            .collect();
+        assert_eq!(ticks.len(), 7, "seven seconds-ruler marks paint");
+        for (_, _, f) in ticks {
+            assert_eq!(f.font_id, egui::FontId::proportional(crate::kit::RULER_NUM_PX));
+            assert_eq!(f.color, crate::kit::legible(&style.visuals, crate::kit::RULER_NUM));
+        }
+        for v in [egui::Visuals::dark(), egui::Visuals::light()] {
+            let tone = crate::kit::legible(&v, crate::kit::RULER_NUM);
+            for bg in [COL_SE_CANVAS, v.panel_fill, v.window_fill] {
+                let ratio = crate::kit::contrast_ratio(tone, bg);
+                assert!(ratio >= 3.0, "sample ruler contrast on {bg:?}: {ratio:.2}:1");
+            }
+        }
+        let (_, caption, _) = get("stretch");
+        let (_, check, _) = get("keep pitch");
+        assert!(fills.iter().any(|r| {
+            r.min.x >= caption.max.x && r.max.x <= check.min.x && r.y_range().contains(caption.center().y)
+        }), "stretch paints the parameter slider's themed trailing fill");
+        assert_eq!(get("reset").2, get("save as new asset").2, "ordinary action buttons use plain chrome");
+
+        let prod = v178_prod();
+        let body = v86_fn_region(prod, "fn sample_edit_window(");
+        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 9, "ten captions, including the shared fade row");
+        assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
+        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
+        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
+        app.preview_playing = app.sample_edit_win.clone();
+        assert!(galley_at_last(&mut app, &ctx, "stop").is_some(), "the styled audition button still paints Stop when playing");
+
+        app.preview_playing = None;
+        app.sample_rate = 0;
+        let play = galley_at_last(&mut app, &ctx, "play").expect("disabled audition still paints").center();
+        let hint = "Audio engine is not ready to audition";
+        let tip = hover_until_tip(&mut app, &ctx, play, &[hint]);
+        assert!(tip.iter().any(|s| s.contains(hint)), "disabled audition explains why it cannot play");
+    }
+
+    #[test]
+    fn v599_sample_edit_closed_fade_combos_explain_their_control() {
+        let mut app = headless_app("v599curve");
+        let ctx = egui::Context::default();
+        let _key = v63_open_editor(&mut app, &ctx, "v599curve");
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let name = SampleEdit::default().fade_in.name();
+        let rows = v589_se_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        let seam_y = rows.iter().find(|(text, _)| text == "seam curve \u{b7}")
+            .expect("loop seam caption paints below the fade rows").1.min.y;
+        let strip_y = app.se_geom.expect("sample canvas paints").strip.max.y;
+        let centers: Vec<_> = rows.iter().filter(|(text, r)| {
+            text == name && r.min.y > strip_y && r.max.y <= seam_y
+        }).map(|(_, r)| r.center()).collect();
+        assert_eq!(centers.len(), 2, "both fade curve combos paint their selected label");
+        for pos in centers {
+            let tip = hover_until_tip(&mut app, &ctx, pos, &["fade curve shape: how the gain ramps"]);
+            assert!(tip.iter().any(|s| s.contains("fade curve shape: how the gain ramps")),
+                "the closed fade curve combo at {pos:?} explains what it controls");
+            frame(&mut app, &ctx, vec![moved(egui::pos2(1.0, 1.0))]);
+        }
     }
 
     /// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
@@ -99860,7 +100159,7 @@ mod tests {
         // Source: both main ruler painters + the roll read the tokens, no GRAY literal.
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
-        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 3, "main x2 + roll x1 size sites");
+        assert_eq!(prod.matches(concat!("crate::kit::RULER_NUM", "_PX")).count(), 4, "main x2 + roll x1 + sample editor x1 size sites");
         assert!(!prod.contains(concat!("COL_ROLL_BAR", "_TXT")), "forked roll ruler tone retired");
         assert!(!prod.contains(concat!("COL_VEL_", "LABEL")), "forked lane caption tone retired");
     }
@@ -100687,7 +100986,6 @@ mod tests {
         assert_eq!(COL_SE_CANVAS, egui::Color32::from_rgb(14, 16, 22));
         assert_eq!(COL_SE_CANVAS_EDGE, egui::Color32::from_gray(55));
         assert_eq!(COL_SE_GRID_LINE, egui::Color32::from_gray(30));
-        assert_eq!(COL_SE_TIME_TXT, egui::Color32::from_gray(105));
         assert_eq!(COL_SE_STRIP_BG, egui::Color32::from_rgb(22, 25, 32));
         assert_eq!(COL_SE_SRC_TICK, egui::Color32::from_gray(120));
         assert_eq!(COL_SE_SRC_TXT, egui::Color32::from_gray(130));
@@ -124970,6 +125268,160 @@ mod tests {
             app.status,
             "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set",
             "the click reports the RESULT echo, not the in-flight promise: {}",
+            app.status
+        );
+    }
+
+    // ---- v1010 (card t_380b2b9d): the v1005 sibling class — THREE more
+    // piano-roll gestures arm an in-flight "… release …" promise on press
+    // but carry NO watchdog arm, so a no-travel click (the drag never
+    // started, drag_stopped() never commits) leaves the promise on screen
+    // forever. Each pin drives the real click and demands the zero-result
+    // line + dead scratch state (nb_live/nb_base die with the gesture).
+    #[test]
+    fn v1010_resize_click_reports_no_change_and_dies() {
+        let mut app = headless_app("v1010resize");
+        let ctx = egui::Context::default();
+        let c = v105_two_note_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        let (st0, len0) = {
+            let r = app.piano_roll.as_ref().unwrap();
+            (r.pat.notes[0].start, r.pat.notes[0].len)
+        };
+        frame(&mut app, &ctx, vec![]);
+        // The note's TAIL edge: tick 480 = one beat = 160 px at the rig's
+        // px_per_beat, well inside the EDGE_PX grab band.
+        let a = egui::pos2(grid_x0 + 160.0, row60);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.starts_with("resizing "),
+            "press echo arms: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert_eq!(
+            (r.pat.notes[0].start, r.pat.notes[0].len),
+            (st0, len0),
+            "a click resizes NOTHING"
+        );
+        assert!(
+            !app.status.starts_with("resizing "),
+            "the in-flight promise is gone: {}",
+            app.status
+        );
+        assert_eq!(
+            app.status,
+            "note length unchanged \u{b7} drag the yellow caps",
+            "the click reports the zero-result echo: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1010_nbdraw_click_reports_curve_too_short_and_clears_the_stroke() {
+        let mut app = headless_app("v1010nbdrow");
+        let ctx = egui::Context::default();
+        let c = v105_two_note_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        frame(&mut app, &ctx, vec![]);
+        let z = |down: bool| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Z+press ON the note body, release with NO travel: the drag never
+        // starts, so the commit path (and its short-stroke line) never runs.
+        let a = egui::pos2(grid_x0 + 80.0, row60);
+        frame(&mut app, &ctx, vec![z(true), moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.starts_with("drawing a pitch curve on "),
+            "press echo arms: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false), z(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert!(r.nb_live.is_empty(), "the dead stroke's buffer dies with it");
+        assert!(
+            r.pat.notes[0].bend.is_none() && r.pat.note_bends.is_empty(),
+            "a click draws NOTHING"
+        );
+        assert!(
+            !app.status.starts_with("drawing a pitch curve on "),
+            "the in-flight promise is gone: {}",
+            app.status
+        );
+        assert_eq!(
+            app.status,
+            "curve too short \u{b7} drag a longer stroke across the note",
+            "the click reports the commit path's OWN short-stroke line: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1010_nbwarp_click_reports_no_change_and_drops_the_snapshot() {
+        let mut app = headless_app("v1010warp");
+        let ctx = egui::Context::default();
+        let c = v105_curve_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        frame(&mut app, &ctx, vec![]);
+        let z = |down: bool| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let alt = |on: bool| {
+            egui::Event::ModifiersChanged(if on {
+                egui::Modifiers::ALT
+            } else {
+                egui::Modifiers::NONE
+            })
+        };
+        // Alt+Z+press on the curved note, release with NO travel.
+        let a = egui::pos2(grid_x0 + 80.0, row60 - 4.0);
+        frame(&mut app, &ctx, vec![alt(true)]);
+        frame(&mut app, &ctx, vec![z(true), moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.starts_with("warping the curve on "),
+            "press echo arms: {}",
+            app.status
+        );
+        assert!(
+            !app.piano_roll.as_ref().unwrap().nb_base.is_empty(),
+            "the snapshot is armed by the press"
+        );
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false), z(false)]);
+        frame(&mut app, &ctx, vec![alt(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert!(r.nb_base.is_empty(), "the dead gesture's snapshot dies with it");
+        assert!(
+            (r.pat.note_bends[0].pts[1].cents - 300.0).abs() < 0.001,
+            "a click warps NOTHING, got {}",
+            r.pat.note_bends[0].pts[1].cents
+        );
+        assert!(
+            !app.status.starts_with("warping the curve on "),
+            "the in-flight promise is gone: {}",
+            app.status
+        );
+        assert_eq!(
+            app.status,
+            "curve warp: nothing changed \u{b7} drag up = bigger",
+            "the click reports the zero-result echo: {}",
             app.status
         );
     }
