@@ -128935,6 +128935,9 @@ mod tests {
     // v594: SETTINGS / MIDI BINDINGS / MIDI MONITOR header consolidation.
     include!("ui/v594_settings_header_tests.rs");
 
+    // v1004: small-dialogs/popups header-row lock (audit: surface already minimal).
+    include!("ui/v1004_dialogs_misc_header_tests.rs");
+
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
     #[allow(clippy::type_complexity)]
