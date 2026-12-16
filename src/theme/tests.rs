@@ -3080,11 +3080,12 @@ fn v1014_cached_miss_recovers_when_png_appears() {
     .clear();
     let id = id.expect("a PNG appearing on disk must be picked up without a restart");
     assert!(ctx.tex_manager().read().meta(id).is_some());
-    // v1014: the budget counts the decoded bytes exactly once.
+    // v1014: the budget counts the decoded bytes exactly once. v1019: the
+    // unit is DECODED RGBA (w*h*4), not the compressed file length.
     assert_eq!(
         overlay::asset_budget_for_test(theme),
-        png.len() as u64,
-        "budget = the one decoded asset"
+        4 * 4 * 4,
+        "budget = the one decoded asset (4x4 RGBA = 64 decoded bytes)"
     );
     crate::theme::set_active_theme(None);
 }
@@ -3146,10 +3147,11 @@ fn v1014_edited_png_redecodes_on_stamp_change() {
     assert_ne!(id1, id2, "an edited image must re-decode, not serve the stale texture");
     assert!(ctx.tex_manager().read().meta(id2).is_some());
     // v1014: the stale entry's budget credit was reclaimed BEFORE the
-    // re-decode — the budget is the new file's bytes, not new+old stacked.
+    // re-decode — the budget is the new image's DECODED bytes (v1019:
+    // w*h*4), not new+old stacked.
     assert_eq!(
         overlay::asset_budget_for_test(theme),
-        png2.len() as u64,
+        8 * 8 * 4,
         "re-decode reclaims the stale credit; no stacking"
     );
     crate::theme::set_active_theme(None);
@@ -3196,5 +3198,121 @@ fn v1014_deleted_png_falls_back_to_flat_fill() {
     })
     .textures_delta
     .clear();
+    crate::theme::set_active_theme(None);
+}
+
+/// v1019 (card t_547c0839): the per-theme image budget charges DECODED
+/// RGBA bytes, not the compressed FILE length. Pre-fix a flat 2048x2048
+/// PNG (~86 KiB on disk, ~1000:1) was admitted 48 times under the
+/// documented 4 MiB cap = 768 MiB of RGBA + ~0.7 s of GUI-thread decode.
+/// Post-fix the single image's decoded size (2048*2048*4 = 16 MiB) exceeds
+/// the 4 MiB budget on its own: refused, flat fill, zero charge. RED
+/// before the fix (file-byte accounting admits it).
+#[test]
+fn v1019_theme_image_budget_charges_decoded_bytes() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1019decoded");
+    let theme = "v1019decodedimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(2048, 2048, image::Rgba([10, 200, 90, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    // The FILE is legal on every per-file cap (<= 512 KiB, dims <= 2048
+    // px): only the per-theme DECODED budget can refuse it.
+    assert!(
+        png.len() as u64 <= overlay::MAX_IMAGE_BYTES,
+        "fixture stays under the per-file cap ({} bytes)",
+        png.len()
+    );
+    std::fs::write(tdir.join("big.png"), &png).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    let mut id = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        id = overlay::load_asset(&ctx, "big.png");
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(
+        id,
+        None,
+        "a 2048x2048 image decodes to 16 MiB RGBA > the 4 MiB per-theme \
+         DECODED budget — refused even though the PNG file is ~86 KiB"
+    );
+    assert_eq!(
+        overlay::asset_budget_for_test(theme),
+        0,
+        "a refused image charges nothing"
+    );
+    crate::theme::set_active_theme(None);
+}
+
+/// v1019 pin 2: the budget ACCUMULATES in decoded bytes and refuses at the
+/// documented boundary. 4x 512x512 flat PNGs = 4 x 1 MiB decoded = exactly
+/// the 4 MiB cap: all four admitted (budget reads exactly 4 MiB), the
+/// FIFTH is refused. Under the old file-byte accounting the five tiny
+/// files (~2 KiB total) all fit, so this pin is RED pre-fix. It also proves
+/// the fix does not over-reject: ordinary theme icons keep loading.
+#[test]
+fn v1019_theme_image_budget_accumulates_decoded_bytes() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1019accum");
+    let theme = "v1019accumimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(512, 512, image::Rgba([200, 60, 30, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(512u64 * 512 * 4, 1024 * 1024, "one image = 1 MiB decoded");
+    let mut loaded = 0;
+    for i in 0..5u32 {
+        let name = format!("img{i}.png");
+        std::fs::write(tdir.join(&name), &png).unwrap();
+        let mut id = None;
+        ctx.run_ui(Default::default(), |_ui| {
+            id = overlay::load_asset(&ctx, &name);
+        })
+        .textures_delta
+        .clear();
+        if i < 4 {
+            assert!(id.is_some(), "image {i} fits the 4 MiB decoded budget");
+            loaded += 1;
+        } else {
+            assert_eq!(
+                id,
+                None,
+                "the 5th 1 MiB image crosses the 4 MiB DECODED cap"
+            );
+        }
+    }
+    assert_eq!(loaded, 4);
+    assert_eq!(
+        overlay::asset_budget_for_test(theme),
+        4 * 1024 * 1024,
+        "budget = exactly the four decoded 1 MiB images (w*h*4 each)"
+    );
     crate::theme::set_active_theme(None);
 }
