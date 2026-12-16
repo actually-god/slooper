@@ -2165,6 +2165,145 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), original);
     }
 
+    // ---- v1007 (card t_8c372001): field-by-field recovery for hand-edited
+    // ---- configs. One wrongly-typed field used to quarantine the WHOLE
+    // ---- file (the container `#[serde(default)]` only ever tolerated
+    // ---- MISSING keys); every pin below drives `Config::load` against a
+    // ---- real file in the ConfigSandbox: bad shape → that field defaults,
+    // ---- everything else loads, no quarantine; non-object / non-JSON
+    // ---- files still quarantine.
+
+    /// Writes `raw` into a fresh sandbox config.json; returns (sandbox, path).
+    fn v1007_write_config(tag: &str, raw: &str) -> (ConfigSandbox, PathBuf) {
+        let sandbox = ConfigSandbox::new(tag);
+        let path = Config::path();
+        std::fs::write(&path, raw).unwrap();
+        (sandbox, path)
+    }
+
+    #[test]
+    fn v1007_config_stringly_u32_healed() {
+        // R1: a hand-edited STRING where Option<u32> was expected must not
+        // quarantine the file — neighbours survive, the bad field defaults.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"master_vol":100,"snap_custom":"16"}"#;
+        let (_sb, path) = v1007_write_config("v1007-stringly", raw);
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 140, "neighbouring settings must survive");
+        assert_eq!(cfg.master_vol, 100);
+        assert_eq!(cfg.snap_custom, None, "the bad field defaults");
+        assert!(!path.with_extension("corrupt").exists(), "no quarantine");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            raw.as_bytes(),
+            "R6: recovery must not rewrite the hand-edited file"
+        );
+    }
+
+    #[test]
+    fn v1007_config_wrong_container_healed() {
+        // R2: a NUMBER where Vec<u32> was expected (hand-edited presets).
+        let (_sb, path) = v1007_write_config(
+            "v1007-container",
+            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_custom_presets":7}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert!(cfg.snap_custom_presets.is_empty(), "the bad field defaults");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_negative_u32_healed() {
+        // R3: a negative integer for a u32 field is a type failure, not a
+        // range one (the v391 range laws never even ran).
+        let (_sb, path) = v1007_write_config(
+            "v1007-negative",
+            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_sub":-1}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert_eq!(cfg.snap_sub, Config::default().snap_sub, "defaults apply");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_null_u32_healed() {
+        // R4: `null` for a plain u32 (a tool writing a missing value).
+        let (_sb, path) = v1007_write_config(
+            "v1007-null",
+            r#"{"vol_scale_v2":true,"metro_bpm":null,"master_vol":100}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 100);
+        assert_eq!(cfg.metro_bpm, Config::default().metro_bpm, "defaults apply");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_multi_bad_healed() {
+        // R5: several bad fields + an unknown future-build key in ONE file:
+        // each bad field defaults independently, the unknown key is ignored
+        // exactly like on the healthy path.
+        let (_sb, path) = v1007_write_config(
+            "v1007-multi",
+            r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_sub":-1,"snap_custom_presets":7,"q_custom":"8","future_key_from_newer_build":{"x":1}}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 140);
+        assert_eq!(cfg.snap_sub, Config::default().snap_sub);
+        assert!(cfg.snap_custom_presets.is_empty());
+        assert_eq!(cfg.q_custom, None);
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_recovery_keeps_file_bytes() {
+        // R6 (explicit): the recovered file keeps its ORIGINAL bytes — the
+        // healed config persists on the next natural save, never a silent
+        // load-time rewrite of the user's hand edits.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_custom":"16"}"#;
+        let (_sb, path) = v1007_write_config("v1007-keeps", raw);
+        let _cfg = Config::load();
+        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+    }
+
+    #[test]
+    fn v1007_config_non_object_still_quarantines() {
+        // R7: the fix-sketch boundary — a file that is NOT a JSON object at
+        // all still quarantines.
+        let (_sb, path) = v1007_write_config("v1007-nonobj", r#"[1,2,3]"#);
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert!(
+            path.with_extension("corrupt").exists(),
+            "non-object JSON still quarantines"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn v1007_config_bad_json_still_quarantines() {
+        // R8: invalid JSON text still quarantines (defaults_on_corrupt only
+        // covers from_str directly, never the file path).
+        let (_sb, path) = v1007_write_config("v1007-badjson", r#"{oops"#);
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert!(path.with_extension("corrupt").exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn v1007_config_clean_file_fast_path_untouched() {
+        // R9: a healthy config (unknown keys included) keeps the untouched
+        // fast path — no recovery, bytes identical, no quarantine.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":132,"unknown_future":42}"#;
+        let (_sb, path) = v1007_write_config("v1007-clean", raw);
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert!(!path.with_extension("corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+    }
+
     #[test]
     fn w12d_path_shape_foreign_rules() {
         // W12d: the syntax detector behind the config round trip. Every OS
