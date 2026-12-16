@@ -1353,6 +1353,49 @@ fn v302_theme_scan_file_cap() {
 }
 
 #[test]
+fn v1013_theme_choices_skip_empty_id() {
+    // t_2de056d2: with more than MAX_FILES theme files scan() appends a
+    // nameless registry entry (empty id) carrying the "too many theme files"
+    // diagnostic. choices() must NOT publish that empty id as a selectable
+    // theme — the Settings combo, the Ctrl+K palette and the MCP `ui_theme`
+    // enum all iterate choices() — while the diagnostic itself stays
+    // reachable through echo (the note rides the scan output).
+    let _dir = ThemesDir::new("v1013cap");
+    let d = default_dir();
+    for i in 0..(MAX_FILES + 6) {
+        std::fs::write(
+            d.join(format!("cap{i:03}.theme.jsonc")),
+            r##"{"slooper-theme":1,"name":"Cap"}"##,
+        )
+        .unwrap();
+    }
+    let entries = scan(&d);
+    set_registry(entries.clone());
+
+    let ch = choices();
+    // R1: the nameless note never becomes a choice.
+    assert!(
+        !ch.iter().any(|c| c.is_empty()),
+        "choices() publishes an empty theme id: {ch:?}"
+    );
+    // R3: the filter drops ONLY the nameless note — real ids stay selectable.
+    assert!(ch.contains(&"cap000".to_string()), "{ch:?}");
+    assert!(ch.contains(&BUILTIN_ID.to_string()), "{ch:?}");
+    // R2: the diagnostic surface is intact — the note is still in the scan
+    // output, and echo still names the cap.
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.id.is_empty() && e.first_error().unwrap().contains("too many")),
+        "the cap note is still in the scan output"
+    );
+    let e = echo(&entries);
+    assert!(e.contains("too many theme files"), "{e}");
+
+    set_registry(vec![]);
+}
+
+#[test]
 fn v302_theme_hot_reload_poll() {
     // D5: the active file's (mtime, len) change is picked up by poll().
     let _dir = ThemesDir::new("hot");
