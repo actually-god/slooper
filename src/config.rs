@@ -1596,21 +1596,13 @@ fn default_n_tracks() -> usize {
     16
 }
 
-/// v164: standard 12-EDO default (see the Config field docs).
-fn default_edo_n() -> u32 {
+/// v164: standard 12-EDO serde default for Config and Project.
+pub(crate) fn default_edo_n() -> u32 {
     crate::tune::EDO_DEFAULT_N
 }
 
-/// v164: root C4 = MIDI 60 (see the Config field docs).
-fn default_edo_root() -> u8 {
-    crate::tune::EDO_DEFAULT_ROOT
-}
-
-/// v164: serde-default shims so the Project twin shares ONE default.
-pub fn default_edo_n_pub() -> u32 {
-    crate::tune::EDO_DEFAULT_N
-}
-pub fn default_edo_root_pub() -> u8 {
+/// v164: root C4 = MIDI 60 serde default for Config and Project.
+pub(crate) fn default_edo_root() -> u8 {
     crate::tune::EDO_DEFAULT_ROOT
 }
 
@@ -1865,7 +1857,17 @@ impl Config {
                 *v = vol_midi_from_legacy(*v);
             }
             cfg.vol_scale_v2 = true;
-            cfg.save().ok();
+            // v1006 (card t_2fc37f4b, class sibling): the boot-time
+            // migration save must not be dropped silently. No status line
+            // exists yet at load time, and this write SELF-HEALS — a
+            // failure leaves `vol_scale_v2` false in the file, so EVERY
+            // later load re-migrates in memory and the first in-session
+            // `save_config` persists it (whose failure DOES reach the
+            // status line). Log it so the log is never silent about a
+            // dropped save.
+            if let Err(e) = cfg.save() {
+                eprintln!("[slooper] could not persist vol-scale migration: {e}");
+            }
         }
         // W12d (WINDOWS-PORT): a config written on the other OS may carry
         // absolute paths that are legal *relative* junk here (C:\… on Linux,

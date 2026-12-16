@@ -848,6 +848,46 @@ enum RollGesture {
     VelLaneResize { h0: f32, y0: f32 },
 }
 
+/// v1005 (card t_0d07f605): the three piano-roll gesture tools report
+/// their result through ONE builder each, shared by the canvas
+/// drag_stopped() commit AND the button-up watchdog's dead-gesture path
+/// ([`App::end_gesture_echo`]) — a click and a drag that end the same way
+/// always show the SAME line. Before v1005 a no-travel click kept the
+/// in-flight "… release to finish" promise on screen forever and the
+/// one-click paint never reported its undo step (the feedback law the
+/// v386/v382 echoes exist for).
+fn paint_result_echo(n: u32) -> String {
+    if n > 0 {
+        format!("painted {n} note(s) \u{b7} Ctrl+Z undoes the stroke")
+    } else {
+        "painted 0 note(s) \u{b7} those steps already hold a note".into()
+    }
+}
+
+/// v1005: sweep-delete result — `n` notes, `g` glides (the legacy bend
+/// lane). Zero-deleted keeps the same line the drag commit shows.
+fn sweep_result_echo(n: u32, g: u32) -> String {
+    if g > 0 {
+        format!("deleted {n} note(s) + {g} glide(s) \u{b7} Ctrl+Z undoes the sweep")
+    } else {
+        format!("deleted {n} note(s) \u{b7} Ctrl+Z undoes the sweep")
+    }
+}
+
+/// v1005: velocity-curve result — `n` bars set, `under` eligible bars
+/// under the stroke (a selection-scoped stroke names the gap, v471).
+fn vel_curve_result_echo(n: usize, under: usize) -> String {
+    if n > 0 {
+        if under > n {
+            format!("velocity curve: {n} of {under} bar(s) under the stroke set \u{b7} selected notes only \u{2014} Ctrl+A or deselect for all")
+        } else {
+            format!("velocity curve: {n} note(s) set")
+        }
+    } else {
+        "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set".into()
+    }
+}
+
 /// In-flight three-step calibration for one continuous (knob) MIDI binding.
 ///
 /// Bind-wizard state for one continuous (knob) binding slot.
@@ -2959,6 +2999,20 @@ pub struct App {
     /// RefCell so `save_config(&self)` keeps its signature (163 call sites).
     pub(crate) mcp_cfg_pending:
         std::cell::RefCell<Vec<crate::config::McpPending>>,
+    /// v1006 (card t_2fc37f4b): the latest config-save error not yet
+    /// surfaced on the status line. A GUI-launched app has no visible
+    /// stderr, so a failed `Config::save` (read-only config dir, full
+    /// disk, Windows AV lock) used to vanish — every later setting then
+    /// silently stopped persisting. `RefCell` because `save_config(&self)`
+    /// keeps its 163-call-site signature (same pattern as
+    /// `mcp_cfg_pending`); the per-frame `logic()` drain promotes it to
+    /// `self.status` once per distinct error.
+    cfg_save_err: std::cell::RefCell<Option<String>>,
+    /// v1006: the last error text surfaced to `status` — a save that keeps
+    /// failing with the SAME error must not re-write the status line every
+    /// drag frame. Cleared on a successful save so a later failure (even
+    /// the same text) surfaces again.
+    cfg_save_err_shown: std::cell::RefCell<Option<String>>,
     /// v111/MCP-03: viewport mirror (x, y, w, h) refreshed every frame in
     /// `mcp_frame` — MCP tool handlers receive only `&mut App`, so the
     /// geometry clamps (move/resize) read the last known viewport here.
@@ -3620,6 +3674,8 @@ pub struct App {
     /// as (pad, step, rect); tests drive real clicks without color
     /// archaeology (same pattern as `smap_probe`). Written every painted frame.
     drum_probe: Vec<(usize, usize, egui::Rect)>,
+    /// A step claimed the last wheel input; egui may still emit its smoothed tail.
+    drum_wheel_claimed: bool,
     /// v365 (card t_7cc00c74): the Delete/Backspace target the POINTER is
     /// over, registered by the paint of the surface that owns it (bound-
     /// control rows, drum step cells) and consumed by `handle_shortcuts`
@@ -4353,6 +4409,8 @@ impl App {
             mcp_port_edit: cfg.mcp_port.to_string(),
             mcp_read_only: cfg.mcp_read_only,
             mcp_cfg_pending: std::cell::RefCell::new(Vec::new()),
+            cfg_save_err: std::cell::RefCell::new(None),
+            cfg_save_err_shown: std::cell::RefCell::new(None),
             mcp_token_shown: false,
             mcp: Some(crate::mcp::McpServer::new()),
             mcp_tools: crate::mcp::tools::table(),
@@ -4616,6 +4674,7 @@ impl App {
             smap_preset_name: String::new(),
             smap_xf_name: String::new(),
             drum_probe: Vec::new(),
+            drum_wheel_claimed: false,
             del_hover: None,
             drum_commit_note: None,
             smap_sel: None,
@@ -5707,10 +5766,10 @@ impl App {
         }
     }
 
-    /// v363: grid clip nudge — every selected clip moves one snap unit
-    /// (Shift = one bar) earlier/later; snap OFF = one sample. The group
-    /// keeps its spacing: a move that would push the earliest clip before
-    /// the timeline start is clamped for ALL members.
+    /// v363/v995: grid clip nudge — the earliest selected clip steps to the
+    /// adjacent custom snap line, or moves by the built-in subdivision
+    /// (Shift = one bar, snap OFF = one sample). One shared, start-clamped
+    /// delta preserves the group's spacing.
     fn nudge_clips(&mut self, dir: i32, coarse: bool) {
         if self.sel_clips.is_empty() || self.drag_clip.is_some() || self.clip_resize.is_some() {
             if self.sel_clips.is_empty() {
@@ -5728,7 +5787,6 @@ impl App {
         } else {
             (1.0, "1 sample".to_string())
         };
-        let step = unit.round().max(1.0) as i64;
         let ids: Vec<ClipId> = self.sel_clips.clone();
         let min_pos = ids
             .iter()
@@ -5736,10 +5794,22 @@ impl App {
             .map(|cl| cl.pos)
             .min();
         let Some(min_pos) = min_pos else { return };
-        let mut d = dir as i64 * step;
-        if d < 0 {
-            d = -(step.min(min_pos as i64));
-        }
+        let start = min_pos as i64;
+        let d = if !coarse && self.snap_on && self.snap_custom.is_some() && unit >= 1.0 {
+            // Compare the rounded sample, not the float line: rounding can
+            // put an already aligned clip on either side of that float.
+            let k = (start as f64 / unit).round();
+            let near = (k * unit).round() as i64;
+            let target = if (dir > 0 && near > start) || (dir < 0 && near < start) {
+                near
+            } else {
+                ((k + f64::from(dir)) * unit).round() as i64
+            };
+            target - start
+        } else {
+            dir as i64 * unit.round().max(1.0) as i64
+        };
+        let d = d.max(-start);
         if d == 0 {
             self.status = "nudge: already at the timeline start".into();
             return;
@@ -5767,8 +5837,9 @@ impl App {
         }
     }
 
-    /// v363: piano-roll nudge — Left/Right move the selected notes one
-    /// snap step (Shift = a beat) earlier/later, Up/Down one semitone
+    /// v363: piano-roll nudge — Left/Right move the selected notes to the
+    /// next/previous GRID line of the snap step (Shift = a beat)
+    /// earlier/later, Up/Down one semitone
     /// (Shift = an octave, the PageUp/Down amount). The group clamps AS A
     /// GROUP at tick 0 and at the keybed, so chords keep their shape, and
     /// the v308 same-pitch overlap seam runs afterwards (a nudged note
@@ -5787,16 +5858,29 @@ impl App {
             self.status = "nudge: select notes first \u{b7} arrows move them (Shift = coarse)".into();
             return;
         }
-        let step_ticks: i64 = if self.snap_on {
-            quantize::denom_ticks(PPQ as u32, self.snap_denom()) as i64
-        } else {
-            1
-        };
         let (mut dt, mut dn) = (0i64, 0i64);
         if dx != 0 {
-            let step = if coarse { PPQ as i64 } else { step_ticks };
             let min_start = ids.iter().map(|i| roll.pat.notes[*i].start as i64).min().unwrap_or(0);
-            dt = (dx as i64 * step).max(-min_start);
+            if coarse {
+                // Shift = a beat: an exact integer step, no grid rounding.
+                dt = (dx as i64 * PPQ as i64).max(-min_start);
+            } else if self.snap_on {
+                // v992 (card t_7d0940f3): nudge to the next/previous GRID
+                // LINE, never an additive rounded step. The old
+                // `denom_ticks` integer step (1/7 -> 274, true 1920/7 =
+                // 274.29) accumulated: seven nudges walked to 1918, off
+                // every line the float snap/draw grid uses (line 7 = 1920).
+                // Stepping from the group's earliest note with ONE uniform
+                // dt self-heals off-grid notes and keeps chord/selection
+                // spacing; built-in fractions have integer line widths, so
+                // they move exactly as before.
+                let step_f = quantize::denom_step_f(PPQ as u32, self.snap_denom());
+                let target = quantize::step_to_grid_line(min_start, step_f, dx);
+                dt = (target - min_start).max(-min_start);
+            } else {
+                // Snap off: one tick, exact (the roll's free step).
+                dt = (dx as i64).max(-min_start);
+            }
         }
         if dy != 0 {
             let step = if coarse { 12 } else { 1 };
@@ -5984,10 +6068,10 @@ impl App {
     }
 
     /// v363: automation-manager nudge — the SELECTED curve node. Left/Right
-    /// move its time one snap unit of the manager's own selector (snap off:
-    /// a beat in bars mode, 10 ms in seconds mode; Shift = a bar), Up/Down
-    /// its value 1 % of the target range (Shift = 10 %). Clamped between the
-    /// neighbouring nodes and the target range exactly like a drag.
+    /// move its time by the manager's snap unit (custom 1/N walks its grid
+    /// lines; snap off: a beat in bars mode, 10 ms in seconds mode; Shift =
+    /// a bar). Up/Down move its value 1 % of the range (Shift = 10 %).
+    /// Clamped between the neighbouring nodes and the target range like a drag.
     fn auto_nudge(&mut self, dx: i32, dy: i32, coarse: bool) {
         let sr = self.sample_rate.max(1);
         let bpm = self.bpm();
@@ -6014,9 +6098,24 @@ impl App {
             } else {
                 sr as f64 / 100.0
             };
-            let step = unit.round().max(1.0) as i64;
             let old = ed.nodes[idx].t;
-            let new = (old + dx as i64 * step).clamp(lo.min(hi), hi.max(lo));
+            let target = if !coarse && ed.snap_on && ed.snap_custom.is_some() {
+                // Find the nearest line before storage rounding. If that
+                // line's sample is not strictly ahead, take the adjacent one.
+                // With at least one sample per line, neither can be skipped.
+                let pitch = unit.max(1.0);
+                let k = (old as f64 / pitch).round();
+                let line = (k * pitch).round() as i64;
+                if (dx > 0 && line > old) || (dx < 0 && line < old) {
+                    line
+                } else {
+                    ((k + dx.signum() as f64) * pitch).round() as i64
+                }
+            } else {
+                let step = unit.round().max(1.0) as i64;
+                old + dx as i64 * step
+            };
+            let new = target.clamp(lo.min(hi), hi.max(lo));
             if new == old {
                 self.status = "nudge: node is against its neighbour / the curve end".into();
                 return;
@@ -8683,6 +8782,11 @@ impl App {
             self.snap_custom = None;
             back.push(format!("snap back to {}", self.snap_label()));
         }
+        // Header and roll deletions can run while the automation editor
+        // holds its own live pick, separate from the saved App mirror.
+        if let Some(ed) = self.auto_edit.as_mut().filter(|ed| ed.snap_custom == Some(n)) {
+            ed.snap_custom = None;
+        }
         if self.auto_snap_custom == Some(n) {
             self.auto_snap_custom = None;
             back.push(format!(
@@ -10935,8 +11039,25 @@ impl App {
                 }
             }
         }
-        if let Err(e) = cfg.save() {
-            eprintln!("[slooper] could not save config: {e}");
+        match cfg.save() {
+            Ok(()) => {
+                // A successful save retires the warning AND the dedupe
+                // marker, so a later failure (even the same text) surfaces
+                // again — the status line never claims a stale failure.
+                *self.cfg_save_err.borrow_mut() = None;
+                *self.cfg_save_err_shown.borrow_mut() = None;
+            }
+            Err(e) => {
+                eprintln!("[slooper] could not save config: {e}");
+                // v1006 (card t_2fc37f4b): a GUI-launched app has no visible
+                // stderr — stash the error for the per-frame status drain in
+                // `logic()` (once per distinct error), so a read-only config
+                // dir / full disk / AV lock no longer silently stops every
+                // later setting from persisting. There is no dirty flag to
+                // preserve: every setting change calls save_config eagerly,
+                // so the save keeps retrying on the next change.
+                *self.cfg_save_err.borrow_mut() = Some(e);
+            }
         }
         // v32: every binding edit funnels through save_config, so keeping
         // the engine's realtime bound-message mirror in sync HERE means it
@@ -15741,32 +15862,43 @@ impl App {
                                 }
                             }
                         }
-                        if resp.hovered() {
-                            let d = ui.input(|i| {
-                                let mut acc = 0.0f32;
-                                for ev in i.events.iter() {
-                                    // v575: ONLY a bare wheel paints velocity — a
-                                    // modified wheel (shift = pan, ctrl = zoom) belongs
-                                    // to the grid scroller / timeline, not the step.
-                                    if let egui::Event::MouseWheel { delta, unit, modifiers, .. } = ev {
-                                        if modifiers.any() {
-                                            continue;
-                                        }
-                                        let sc = match unit {
-                                            egui::MouseWheelUnit::Line => 24.0,
-                                            _ => 1.0,
-                                        };
-                                        acc += delta.y * sc;
+                        if resp.hovered()
+                            && wheel_over(ui.ctx(), ui.layer_id(), resp.interact_rect, ui.ctx().pointer_hover_pos())
+                        {
+                            let nv = ui.input_mut(|i| {
+                                // v575: modified wheels belong to their own pan/zoom
+                                // routes. A horizontal-only wheel also stays with the grid.
+                                let bare_vertical = |ev: &egui::Event| matches!(ev,
+                                    egui::Event::MouseWheel { delta, modifiers, .. }
+                                        if modifiers.is_none() && delta.y != 0.0);
+                                let acc: f32 = i.events.iter().filter(|ev| bare_vertical(ev)).map(|ev| {
+                                    if let egui::Event::MouseWheel { delta, unit, .. } = ev {
+                                        delta.y * if *unit == egui::MouseWheelUnit::Line { 24.0 } else { 1.0 }
+                                    } else {
+                                        0.0
                                     }
+                                }).sum();
+                                // egui has a single smoothed delta for the batch. If a
+                                // separate pan/zoom is present, leave the batch to it.
+                                if i.raw.events.iter().any(|ev| matches!(ev,
+                                    egui::Event::MouseWheel { delta, .. }
+                                        if *delta != egui::Vec2::ZERO && !bare_vertical(ev)))
+                                {
+                                    return self.drum.grid[p][s];
                                 }
-                                (acc * 0.35) as i32
+                                let current = self.drum.grid[p][s];
+                                let d = (acc * 0.35).trunc();
+                                let next = (f32::from(current) + d * 8.0).clamp(0.0, 127.0) as u8;
+                                if d != 0.0 && (current != 0 || next != 0) {
+                                    i.events.retain(|ev| !bare_vertical(ev));
+                                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                                    self.drum_wheel_claimed = true;
+                                }
+                                next
                             });
-                            if d != 0 {
-                                let nv = (self.drum.grid[p][s] as i32 + d * 8).clamp(0, 127) as u8;
-                                if nv != self.drum.grid[p][s] {
-                                    self.drum.grid[p][s] = nv;
-                                    dirty = true;
-                                }
+                            if nv != self.drum.grid[p][s] {
+                                self.drum.grid[p][s] = nv;
+                                dirty = true;
                             }
                         }
                     }
@@ -16267,6 +16399,7 @@ impl App {
                              snap selector)",
                         );
                     if let Some(n) = a_del {
+                        // auto_pass has taken the editor out of App for this paint.
                         if ed.snap_custom == Some(n) {
                             ed.snap_custom = None;
                         }
@@ -16410,9 +16543,14 @@ impl App {
         let y_of = |v: f32| {
             rect.max.y - ((v - rmin) / (rmax - rmin).max(1e-9)).clamp(0.0, 1.0) * rect.height()
         };
+        let custom_snap = ed.snap_on && ed.snap_custom.is_some();
         let t_of = |x: f32| {
             let raw = ((x - rect.min.x) / rect.width()) as f64 * len as f64;
-            let q = if snap_beat {
+            let q = if snap_beat && custom_snap {
+                // Match custom arrow-nudge: round the line, not its pitch.
+                let pitch = snap_u.max(1.0);
+                ((raw / pitch).round() * pitch).round()
+            } else if snap_beat {
                 (raw / snap_u).round() * snap_u
             } else {
                 raw.round()
@@ -18121,6 +18259,50 @@ impl App {
         format!("bar {bar} beat {beat}")
     }
 
+    /// v1005 (card t_0d07f605): the button-up watchdog kills gestures that
+    /// never saw a drag_stopped() commit — a no-travel click's release lands
+    /// off the canvas response (or the drag never started), so the commit
+    /// path's result echo never runs and the in-flight status line
+    /// ("… release to finish") would stick on screen forever, claiming a
+    /// gesture that is already over. This swaps the stale promise for the
+    /// SAME result/neutral line the drag-release commit emits (one builder
+    /// per tool, shared by both paths). IDENTITY-GUARDED: a later truthful
+    /// echo — the v37 single delete that a stationary Shift+RMB click runs
+    /// on the release frame BEFORE this watchdog, an audition/placement
+    /// line — is never clobbered; the swap only fires while the status
+    /// still holds the gesture's OWN in-flight family ("paint: "/"painting "
+    /// / "sweep delete" / "velocity curve ·" — distinct from the result
+    /// families "painted "/"deleted "/"velocity curve:").
+    fn end_gesture_echo(&mut self, roll: &mut PianoRoll) {
+        match roll.gesture {
+            RollGesture::Paint { n, .. } => {
+                if self.status.starts_with("paint: ") || self.status.starts_with("painting ") {
+                    self.status = paint_result_echo(n);
+                }
+            }
+            RollGesture::Sweep { n, g, .. } => {
+                // "sweep delete: …" (press) / "sweep delete · … deleted …"
+                // (drag). "deleted …" lines (the v37 single delete, the
+                // commit result) are LATER truths — never clobbered.
+                if self.status.starts_with("sweep delete") {
+                    self.status = sweep_result_echo(n, g);
+                }
+            }
+            RollGesture::VelCurve => {
+                // A dead stroke commits NOTHING (the curve applies on the
+                // canvas drag_stopped commit only), so the zero-case result
+                // line is the truth — and the recorded polyline dies with
+                // the gesture (the commit path takes it; nothing reads it
+                // once the gesture is gone).
+                roll.vel_live.clear();
+                if self.status.starts_with("velocity curve \u{b7}") {
+                    self.status = vel_curve_result_echo(0, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// v35: the roll's take→paint→restore pass. `docked` = paint the
     /// body directly inside a dock panel (the dock header owns the
     /// close); otherwise paint the classic floating chrome, tracking the
@@ -18736,6 +18918,8 @@ impl App {
             roll.pat.bends.clear();
             roll.pat.bend_segs.clear();
             roll.sel_notes.clear();
+            roll.sel_nb_pt = None;
+            roll.nb_pts.clear();
             roll.changed = true;
             // v38 R6: a destructive button says it landed.
             self.status = "pattern cleared \u{b7} the clip on the grid plays empty now too".into();
@@ -18817,6 +19001,9 @@ impl App {
         // roll in Move and every later press is ignored. Runs AFTER the
         // window paints so a real drag's drag_stopped() commits first.
         if !matches!(roll.gesture, RollGesture::None) && !ui.ctx().input(|i| i.pointer.any_down()) {
+            // v1005: the dead gesture's echo dies with it — see
+            // end_gesture_echo (the in-flight promise must not stick).
+            self.end_gesture_echo(&mut roll);
             roll.gesture = RollGesture::None;
             roll.drag_notes.clear();
         }
@@ -19021,11 +19208,9 @@ impl App {
                         .on_hover_text("Snap every note onto the quantize grid")
                         .clicked()
                     {
-                        // t_2df579a7: `denom_ticks` takes ticks per BEAT (PPQ);
-                        // the old `PPQ*4` snapped to 4x the selected grid.
-                        let step = quantize::denom_ticks(PPQ as u32, self.q_denom());
+                        let step = quantize::denom_step_f(PPQ as u32, self.q_denom());
                         let n = roll.pat.notes.len();
-                        roll.pat.quantize_grid(step, true);
+                        roll.pat.quantize_fractional_grid(step);
                         roll.changed = true;
                         self.status = format!("quantized {n} note(s) to {}", self.q_label());
                     }
@@ -20403,6 +20588,8 @@ impl App {
         let sweep_step = |pat: &mut Pattern,
                           sel: &mut Vec<usize>,
                           sel_bend: &mut Option<usize>,
+                          sel_nb_pt: &mut Option<(usize, usize)>,
+                          nb_pts: &mut Vec<(usize, usize, egui::Pos2)>,
                           a: egui::Pos2,
                           b: egui::Pos2|
          -> (u32, u32) {
@@ -20458,7 +20645,7 @@ impl App {
                     false
                 };
                 if hit(home) || bent_hit() {
-                    roll_remove_note_at(pat, sel, i);
+                    roll_remove_note_at(pat, sel, sel_nb_pt, nb_pts, i);
                     dn += 1;
                 }
             }
@@ -20706,13 +20893,10 @@ impl App {
                             );
                         } else {
                             let nm = note_name(roll.pat.notes[i].note);
-                            roll.pat.notes.remove(i);
-                            roll.sel_notes.retain(|s| *s != i);
-                            for s in roll.sel_notes.iter_mut() {
-                                if *s > i {
-                                    *s -= 1;
-                                }
-                            }
+                            roll_remove_note_at(
+                                &mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt,
+                                &mut roll.nb_pts, i,
+                            );
                             // v101 (pb-2): deleted note → its curve must
                             // leave the audible lane too (see delete-key).
                             // v105: unconditional bake — clearing the last
@@ -21135,6 +21319,8 @@ impl App {
                                 &mut roll.pat,
                                 &mut roll.sel_notes,
                                 &mut roll.sel_bend,
+                                &mut roll.sel_nb_pt,
+                                &mut roll.nb_pts,
                                 a,
                                 pt,
                             );
@@ -21527,11 +21713,10 @@ impl App {
                             *placed = Some(row);
                         }
                     }
-                    self.status = if total > 0 {
-                        format!("painted {total} note(s) \u{b7} Ctrl+Z undoes the stroke")
-                    } else {
-                        "painted 0 note(s) \u{b7} those steps already hold a note".into()
-                    };
+                    // v1005: ONE builder, shared with the watchdog's
+                    // dead-gesture path — a click and a drag report the
+                    // same line.
+                    self.status = paint_result_echo(total);
                 } else if let RollGesture::Sweep { from, prev, live, n, g } = roll.gesture {
                     // v386: final segment to the release point, then ONE
                     // result line. A never-live sweep (no drag) deletes
@@ -21542,6 +21727,8 @@ impl App {
                             &mut roll.pat,
                             &mut roll.sel_notes,
                             &mut roll.sel_bend,
+                            &mut roll.sel_nb_pt,
+                            &mut roll.nb_pts,
                             if live { prev } else { from },
                             pt,
                         );
@@ -21551,11 +21738,9 @@ impl App {
                             roll.changed = true;
                         }
                     }
-                    self.status = if dg > 0 {
-                        format!("deleted {dn} note(s) + {dg} glide(s) \u{b7} Ctrl+Z undoes the sweep")
-                    } else {
-                        format!("deleted {dn} note(s) \u{b7} Ctrl+Z undoes the sweep")
-                    };
+                    // v1005: ONE builder, shared with the watchdog's
+                    // dead-gesture path.
+                    self.status = sweep_result_echo(dn, dg);
                 } else if matches!(roll.gesture, RollGesture::VelCurve) {
                     // v382: commit the stroke — every eligible bar's value
                     // := the curve at its MIDPOINT, in ONE mutation (the
@@ -21566,14 +21751,10 @@ impl App {
                     let (n, under) = apply_vel_curve(&mut roll.pat, &sel, &live, sec_per_beat);
                     if n > 0 {
                         roll.changed = true;
-                        self.status = if under > n {
-                            format!("velocity curve: {n} of {under} bar(s) under the stroke set \u{b7} selected notes only \u{2014} Ctrl+A or deselect for all")
-                        } else {
-                            format!("velocity curve: {n} note(s) set")
-                        };
-                    } else {
-                        self.status = "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set".into();
                     }
+                    // v1005: ONE builder, shared with the watchdog's
+                    // dead-gesture path (the zero case = no bars set).
+                    self.status = vel_curve_result_echo(n, under);
                 } else if let RollGesture::NbDraw { idx } = roll.gesture {
                     // v105 (pb-3): commit the freehand stroke. RDP-simplify
                     // (ε = 4 ¢, spec § 4), land-on-target sugar preserved
@@ -22018,17 +22199,15 @@ impl App {
         ids.dedup();
         let k = ids.len();
         for i in ids.into_iter().rev() {
-            if i < roll.pat.notes.len() {
-                roll.pat.notes.remove(i);
-                // Indices after the hole shift down one.
-                for s in roll.sel_notes.iter_mut() {
-                    if *s > i {
-                        *s -= 1;
-                    }
-                }
-            }
+            roll_remove_note_at(
+                &mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt,
+                &mut roll.nb_pts, i,
+            );
         }
         roll.sel_notes.clear();
+        roll.sel_nb_pt = None;
+        roll.gesture = RollGesture::None;
+        roll.drag_notes.clear();
         roll.changed = true;
         // v101 (pb-2): a deleted note's pitch curve must leave the
         // audible lane too — re-bake it (curves merge with orphan
@@ -22989,10 +23168,9 @@ impl App {
     }
     /// v69 (S1): the ONE pad-sound assignment path: an audio file enters
     /// the rack (`ensure_asset` dedups) and becomes pad `p`'s sound.
-    /// Shared by the per-pad "wav" import button and the central OS-drop
-    /// handler, so the two entry points CANNOT drift. Returns the rack
-    /// path on success; a non-audio file or out-of-range pad is None
-    /// with no side effect.
+    /// Used by the OS file drop handler for the pad under the pointer.
+    /// Returns the rack path on success; a non-audio file or out-of-range
+    /// pad is None with no side effect.
     fn assign_pad_file(
         &mut self,
         kit: &mut [DrumPad],
@@ -24705,44 +24883,6 @@ impl App {
                             },
                         );
 
-                        // v69 (S1): import a sound straight from disk —
-                        // no file-manager round-trip for a drop. The
-                        // dialog is native (unreachable headless), so
-                        // the pins exercise the SAME seam its callback
-                        // calls: assign_pad_file, which the central
-                        // OS-drop handler also drives.
-                        if ui
-                            .add(egui::Button::new("wav").min_size(egui::vec2(24.0, 18.0)))
-                            .on_hover_text(
-                                "import an audio file: it joins the rack \
-                                 and becomes this pad's sound",
-                            )
-                            .clicked()
-                        {
-                            let dlg = rfd::FileDialog::new()
-                                .set_title("Import pad sound")
-                                .add_filter(
-                                    "Audio",
-                                    &["wav", "mp3", "ogg", "flac", "m4a", "aiff", "aif"],
-                                );
-                            if let Some(path) = dlg.pick_file() {
-                                match self.assign_pad_file(&mut kit, p, &path) {
-                                    Some(sp) => {
-                                        kit_changed = true;
-                                        self.status = format!(
-                                            "drum kit: pad {} <- imported {}",
-                                            p + 1,
-                                            // v129: same separator-safe stem law.
-                                            sample_stem_label(&sp)
-                                        );
-                                    }
-                                    None => {
-                                        self.status =
-                                            "drum kit: import wants an audio file".into();
-                                    }
-                                }
-                            }
-                        }
                         let before_v = kit[p].vel;
                         let rv = ui
                             .add_sized([52.0, 16.0], egui::Slider::new(&mut kit[p].vel, 1..=127))
@@ -28313,6 +28453,20 @@ impl eframe::App for App {
         if self.embed_hwnd.is_none() {
             self.embed_hwnd = crate::vstedit::main_thread_hwnd();
         }
+        // v1006 (card t_2fc37f4b): promote a failed config save to the
+        // status line — ONCE per distinct error. A read-only config dir /
+        // full disk / Windows AV lock used to send every save failure to
+        // stderr, which a GUI launch never shows, so settings silently
+        // stopped persisting. `save_config` stashes the latest error; this
+        // per-frame drain (before `ui()` paints the status line) surfaces
+        // it. The dedupe marker stops a failing drag from re-writing the
+        // same message every frame.
+        if let Some(e) = self.cfg_save_err.borrow().clone() {
+            if self.cfg_save_err_shown.borrow().as_deref() != Some(e.as_str()) {
+                self.status = format!("settings not saved: {e}");
+                *self.cfg_save_err_shown.borrow_mut() = Some(e);
+            }
+        }
         ctx.set_zoom_factor(self.gui_scale);
         // v251 (card t_4b9031f2): this heartbeat is a SAFETY NET, not the
         // pump. Background hand-offs wake the loop themselves: every
@@ -28972,6 +29126,19 @@ impl App {
     }
 
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
+        if self.drum_wheel_claimed {
+            // egui's wheel accumulator is private and keeps emitting deltas
+            // after the raw notch has been consumed. Drain those frames even
+            // if the pointer leaves the step. A new wheel input routes normally.
+            self.drum_wheel_claimed = ui.input_mut(|i| {
+                let tail = i.smooth_scroll_delta != egui::Vec2::ZERO
+                    && !i.raw.events.iter().any(|ev| matches!(ev, egui::Event::MouseWheel { .. }));
+                if tail {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                }
+                tail
+            });
+        }
         // v331 (THEME-7): the T4 anchor registry resets ONCE per frame,
         // before any surface records — every surface pushes exactly once
         // per frame, so a surface that is not painted leaves NOTHING
@@ -29170,8 +29337,6 @@ impl App {
                     let mut assigned = 0usize;
                     let mut rest = Vec::new();
                     for path in paths {
-                        // v69 (S1): the SAME seam as the per-pad "wav"
-                        // button — the two entry points cannot drift.
                         if self.assign_pad_file(&mut kit, p, &path).is_some() {
                             assigned += 1;
                             continue;
@@ -30078,14 +30243,9 @@ impl App {
                             d.2 = false;
                         }
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").on_hover_text("rename the file on disk").clicked() {
-                            apply = true;
-                        }
-                        if ui.button("Cancel").on_hover_text("keep the old name").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    if ui.button("Apply").on_hover_text("rename the file on disk").clicked() {
+                        apply = true;
+                    }
                     if let Some(d) = self.rack_rename.as_mut() {
                         d.1 = draft.clone();
                     }
@@ -30125,9 +30285,6 @@ impl App {
                     re.request_focus();
                     if ui.button("Create").on_hover_text("create the sub-folder").clicked() {
                         create = true;
-                    }
-                    if ui.button("Cancel").on_hover_text("close without creating").clicked() {
-                        cancel = true;
                     }
                     if re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         create = true;
@@ -30183,14 +30340,9 @@ impl App {
                         re.request_focus();
                         self.value_dialog_focus = false;
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").on_hover_text("commit the typed value").clicked() {
-                            apply = true;
-                        }
-                        if ui.button("Cancel").on_hover_text("keep the current value").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    if ui.button("Apply").on_hover_text("commit the typed value").clicked() {
+                        apply = true;
+                    }
                     // Persist the LIVE edit buffer: egui writes the in-progress
                     // text back into `txt` every frame, and the next frame
                     // clones it fresh from self.value_dialog — without storing
@@ -36308,23 +36460,29 @@ fn roll_paint_extend(
     laid
 }
 
-/// v386: remove note `i` keeping the selection indices honest (the
-/// sweep deletes mid-frame, so every later index shifts down).
+/// Remove note `i`, keeping the note and curve-point selections tied to
+/// their owners even if a different note moves into the deleted slot.
 fn roll_remove_note_at(
     pat: &mut Pattern,
     sel_notes: &mut Vec<usize>,
+    sel_nb_pt: &mut Option<(usize, usize)>,
+    nb_pts: &mut Vec<(usize, usize, egui::Pos2)>,
     i: usize,
 ) {
     if i >= pat.notes.len() {
         return;
     }
+    let remap = |j: usize| (j != i).then(|| j - usize::from(j > i));
     pat.notes.remove(i);
-    sel_notes.retain(|s| *s != i);
-    for s in sel_notes.iter_mut() {
-        if *s > i {
-            *s -= 1;
-        }
-    }
+    sel_notes.retain_mut(|j| {
+        let Some(next) = remap(*j) else { return false };
+        *j = next;
+        true
+    });
+    *sel_nb_pt = sel_nb_pt.and_then(|(j, point)| remap(j).map(|next| (next, point)));
+    // The wheel router uses the last paint's dots before the next draw.
+    // Discard those hit targets now; their indices/positions can be stale.
+    nb_pts.clear();
 }
 
 /// Clip the segment's parameter interval [0, 1] to each rectangle axis.
@@ -45245,22 +45403,9 @@ fn roll_rmb_menu(
                 )
                 .clicked()
             {
-                let mut ts = targets.clone();
-                ts.sort_unstable();
-                ts.dedup();
-                for &ix in ts.iter().rev() {
-                    if ix < roll.pat.notes.len() {
-                        roll.pat.notes.remove(ix);
-                    }
-                }
-                // v101 (pb-2): deleted notes → curves leave the audible
-                // lane too (see delete-key site).
-                roll.pat.bake_bends();
-                roll.pat.compact_note_bends();
-                roll.sel_notes.clear();
-                roll.changed = true;
+                let k = App::roll_delete_selected(roll);
                 roll.menu_anchor = None;
-                *status = format!("deleted {} note(s)", ts.len());
+                *status = format!("deleted {k} note(s)");
                 ui.close();
             }
             // v64 (S10): clipboard rows on the right-clicked note too —
@@ -46542,7 +46687,6 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
     // Local copy so the closure can borrow `app` while `.open()` holds the
     // window's open-state; written back after show.
     let mut open = app.show_export;
-    let mut cancelled = false;
     let mut done = false;
     egui::Window::new(RichText::new("EXPORT").strong())
         .open(&mut open)
@@ -46689,20 +46833,16 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 ui.label(RichText::new("MP3 / OGG encoding needs ffmpeg on PATH.").weak().small());
             }
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").on_hover_text("close without exporting").clicked() {
-                    // v181 (TS-025 R7): a closed dialog echoes too.
-                    app.status =
-                        "export window closed \u{2014} nothing rendered".into();
-                    cancelled = true;
-                }
-                if ui.button("Export").on_hover_text("render the mix to the chosen file").clicked() {
-                    app.do_export();
-                    done = true;
-                }
-            });
+            if ui.button("Export").on_hover_text("render the mix to the chosen file").clicked() {
+                app.do_export();
+                done = true;
+            }
         });
-    app.show_export = open && !cancelled && !done;
+    if !open && !done {
+        // v181 R7: the title-bar X is the dismissal action; keep its echo.
+        app.status = "export window closed \u{2014} nothing rendered".into();
+    }
+    app.show_export = open && !done;
 }
 
 /// The unified per-track mixer chain window. Scripted effects and hosted
@@ -49194,37 +49334,26 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
                     .small(),
             );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Save")
-                    .on_hover_text(format!(
-                        "write \u{201c}<name>\u{201d}.{} into the projects \
-                         folder \u{b7} an existing file is replaced only \
-                         after you confirm",
-                        project::EXT
-                    ))
-                    .clicked()
-                {
-                    do_save = true;
-                }
-                if ui
-                    .button("Cancel")
-                    .on_hover_text("close the prompt without saving")
-                    .clicked()
-                {
-                    // v181 (TS-025 R7): even a refusal echoes.
-                    app.status =
-                        "save prompt closed \u{2014} nothing was written".into();
-                    app.show_save_prompt = false;
-                }
-            });
+            if ui
+                .button("Save")
+                .on_hover_text(format!(
+                    "write \u{201c}<name>\u{201d}.{} into the projects \
+                     folder \u{b7} an existing file is replaced only \
+                     after you confirm",
+                    project::EXT
+                ))
+                .clicked()
+            {
+                do_save = true;
+            }
         });
-    if do_save || enter_hit {
+    if !open {
+        // Closing wins over Enter in the same frame: X never saves.
+        app.show_save_prompt = false;
+        app.status = "save prompt closed \u{2014} nothing was written".into();
+    } else if do_save || enter_hit {
         let n = app.save_draft.clone();
         app.do_save(&n);
-    }
-    if !open {
-        app.show_save_prompt = false;
     }
 }
 
@@ -52923,6 +53052,40 @@ mod tests {
         let n = app.piano_roll.as_ref().unwrap().pat.notes[0];
         assert_eq!((n.start, n.len), (120, 120), "1/16 = 120 ticks, not a quarter");
         assert!(app.status.contains("sixteenth note"), "{}", app.status);
+    }
+
+    #[test]
+    fn v994_roll_quantize_button_uses_drawn_fractional_lines() {
+        let mut app = headless_app("v994rollq");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        open_roll_headless(&mut app, &ctx);
+        app.q_custom = Some(7);
+        app.snap_custom_presets.push(7);
+        assert_eq!(app.q_denom(), 7);
+        // (raw start, raw duration, snapped start, snapped duration).
+        // The rounded 1/7 lines are 0, 274, 549, 823, …, 1920.
+        let cases = [
+            (548, 548, 549, 549), // line two, not 2 × round(1920/7)
+            (0, 1, 0, 274),      // preserve zero, enforce a one-step minimum
+            (275, 273, 274, 274),
+            (137, 137, 274, 274), // equal distance to the first two stored lines
+            (1918, 120, 1920, 274),
+        ];
+        app.piano_roll.as_mut().unwrap().pat.notes = cases.iter().enumerate()
+            .map(|(i, &(start, len, _, _))| crate::midipat::Note {
+                ch: 0, note: 60 + i as u8, vel: 100, press: 0, start, len, bend: None,
+            }).collect();
+        let q = galley_at_last(&mut app, &ctx, "quantize").expect("quantize button").center();
+        click_pt(&mut app, &ctx, q);
+        assert_eq!(app.status, "quantized 5 note(s) to 1/7");
+        let pat = &app.piano_roll.as_ref().unwrap().pat;
+        assert_eq!(pat.notes.len(), cases.len());
+        for (i, (start, len, want_start, want_len)) in cases.into_iter().enumerate() {
+            let n = pat.notes.iter().find(|n| n.note == 60 + i as u8).unwrap();
+            assert_eq!((n.start, n.len), (want_start, want_len), "start {start}, duration {len}");
+        }
+        assert_eq!(pat.len_ticks, 2194, "roll still ends at the last note's tail");
     }
 
     #[test]
@@ -65080,7 +65243,7 @@ mod tests {
 
     /// The native-plugin editor title names the effect and the TRACK
     /// (never the pre-v0.2 "loop N" wording), and with zero saved presets
-    /// the preset strip says so instead of offering a dead Load/picker.
+    /// the preset strip says so without opening an empty picker.
     #[test]
     fn v25_fx_editor_title_and_preset_guard() {
         let mut app = headless_app("v25fxtitle");
@@ -65100,8 +65263,7 @@ mod tests {
             1,
             "editor title names the effect + track (no pre-v0.2 'loop N'): {title:?}"
         );
-        // Zero presets: the strip states reality; the old code showed an
-        // empty picker plus a Load button whose only reply was a scold.
+        // Zero presets: keep the picker's empty-state copy visible.
         assert_eq!(
             v25_hits(&mut app, &ctx, "\u{2014} none saved \u{2014}").len(),
             1,
@@ -77096,6 +77258,115 @@ mod tests {
         );
     }
 
+    /// Real Shift+RMB gestures against a plain note followed by two
+    /// selected curved notes. Both curves have a second point, so stale
+    /// selection indices can still name a valid, but different, point.
+    fn v1001_curve_selection_after_delete(tag: &str, sweep: bool, delete_owner: bool) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        v386_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes = vec![v386_note(60, 480, 480), v386_note(64, 480, 480), v386_note(68, 480, 480)];
+            for (i, cents) in [(1, 100.0), (2, -100.0)] {
+                r.pat.notes[i].bend = Some(r.pat.note_bends.len() as u32);
+                r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, cents)]));
+            }
+            r.pat.bake_bends();
+            r.sel_notes = vec![1, 2];
+        }
+        frame(&mut app, &ctx, vec![]);
+        let dot = app.piano_roll.as_ref().unwrap().nb_pts.iter()
+            .find(|&&(note, point, _)| (note, point) == (1, 1))
+            .expect("owner's second point painted").2;
+        click_pt(&mut app, &ctx, dot);
+        assert!(galley_at_last(&mut app, &ctx, "curve type:").is_some());
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.sel_nb_pt, Some((1, 1)), "picked the original curve point");
+        assert_eq!(r.sel_notes, vec![1, 2]);
+        let undo_before = r.hist.undo_len();
+        let c = r.canvas_rect.unwrap();
+        let x = c.min.x + 58.0;
+        let y = v386_row_y(c, if delete_owner { 64 } else { 60 });
+        let hit = egui::pos2(x + 200.0, y);
+        let from = if sweep { egui::pos2(x + 120.0, y) } else { hit };
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(from)]);
+        frame(&mut app, &ctx, vec![btn(from, egui::PointerButton::Secondary, true)]);
+        if sweep {
+            frame(&mut app, &ctx, vec![moved(hit)]);
+        }
+        frame(&mut app, &ctx, vec![btn(hit, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+
+        let r = app.piano_roll.as_ref().unwrap();
+        let pitches: Vec<_> = r.pat.notes.iter().map(|n| n.note).collect();
+        assert_eq!(pitches, if delete_owner { vec![60, 68] } else { vec![64, 68] });
+        assert_eq!(r.hist.undo_len(), undo_before + 1, "one undo step for the deletion");
+        if delete_owner {
+            assert_eq!(r.sel_notes, vec![1]);
+            assert_eq!(r.sel_nb_pt, None, "a surviving note must not inherit the deleted note's point selection");
+            assert!(galley_at_last(&mut app, &ctx, "curve type:").is_none());
+        } else {
+            assert_eq!(r.sel_notes, vec![0, 1]);
+            click_last(&mut app, &ctx, "rush");
+            let p = &app.piano_roll.as_ref().unwrap().pat;
+            let shape = |i: usize| p.note_bends[p.notes[i].bend.unwrap() as usize].pts[1].c;
+            assert_eq!((shape(0), shape(1)), (Some(-0.75), None), "the strip must edit the original note (pitch 64), not its index successor (pitch 68)");
+        }
+    }
+
+    #[test]
+    fn v1001_roll_curve_point_follows_note_after_shift_rmb_click() {
+        v1001_curve_selection_after_delete("v1001click", false, false);
+    }
+
+    #[test]
+    fn v1001_roll_curve_point_follows_note_after_shift_rmb_sweep() {
+        v1001_curve_selection_after_delete("v1001sweep", true, false);
+    }
+
+    #[test]
+    fn v1001_roll_curve_point_clears_when_sweep_deletes_its_note() {
+        v1001_curve_selection_after_delete("v1001owner", true, true);
+    }
+
+    #[test]
+    fn v1001_roll_delete_cannot_retarget_a_cached_curve_dot() {
+        let mut app = headless_app("v1001delete");
+        let ctx = egui::Context::default();
+        v105_curve_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            let mut survivor = v386_note(68, 0, 480);
+            survivor.bend = Some(1);
+            r.pat.notes.push(survivor);
+            r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 100.0)]));
+            r.pat.bake_bends();
+        }
+        frame(&mut app, &ctx, vec![]);
+        let dot = app.piano_roll.as_ref().unwrap().nb_pts[1].2;
+        click_pt(&mut app, &ctx, dot);
+        assert_eq!(app.piano_roll.as_ref().unwrap().sel_nb_pt, Some((0, 1)));
+        // Keyboard processing precedes the dot-wheel router in roll_pass.
+        // A queued notch over the old dot can't target the surviving curve.
+        let mods = egui::Modifiers::NONE;
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::Delete, mods), key_up(egui::Key::Delete, mods),
+            moved(dot), egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: mods,
+            },
+        ]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.len(), 1);
+        assert_eq!(r.pat.notes[0].note, 68);
+        assert_eq!(r.sel_nb_pt, None);
+        let ci = r.pat.notes[0].bend.unwrap() as usize;
+        assert_eq!(r.pat.note_bends[ci].pts[1].c, None, "a wheel over the deleted dot must not edit the surviving note");
+    }
+
     #[test]
     fn v1002_roll_sweep_crosses_one_tick_notes_between_pixel_samples() {
         let mut app = headless_app("v1002thin");
@@ -78562,6 +78833,80 @@ mod tests {
         app.open_fx_editor(0, 0);
         frame(&mut app, &ctx, vec![]);
         (app, ctx)
+    }
+
+    /// Use a private preset folder without changing the bundled scripts or
+    /// the shared effects registry used by the other headless tests.
+    fn native_fx_picker_fixture(app: &mut App) -> f32 {
+        let ed = app.fx_editor.take().expect("native FX editor open");
+        let dir = crate::paths::data_dir().join("native-fx-picker-fixture");
+        fx::ensure_user_presets_dir(&dir).unwrap();
+        let name = "Picker test preset";
+        let param = &ed.desc.params[0];
+        let target = param.max;
+        let json = fx::preset_to_json(&ed.stem, name, &[(param.label.clone(), target)]).unwrap();
+        std::fs::write(fx::user_preset_path(&dir, &ed.stem, name), json).unwrap();
+        app.fx_editor = Some(Box::new(crate::fxgui::FxEditor::new(
+            ed.loop_i, ed.slot, ed.stem.clone(), ed.desc.clone(), ed.inst.clone(),
+            app.fx_registry.gui(&ed.stem), app.sample_rate as f64, dir,
+        )));
+        target
+    }
+
+    fn native_fx_preset_galley(
+        app: &mut App, ctx: &egui::Context, label: &str, order: egui::Order,
+    ) -> Option<egui::Pos2> {
+        let mut out = ctx.run_ui(v307_raw(), |ui| app.ui_root(ui));
+        let hit = out.shapes.iter().find_map(|shape| {
+            let egui::epaint::Shape::Text(text) = &shape.shape else { return None };
+            let pos = text.pos + text.galley.rect.center().to_vec2();
+            (text.galley.text() == label && shape.clip_rect.contains(pos)
+                && ctx.layer_id_at(pos).is_some_and(|layer| layer.order == order))
+                .then_some(pos)
+        });
+        ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.textures_delta.clear();
+        hit
+    }
+
+    fn click_native_fx_preset(app: &mut App, ctx: &egui::Context, selected_text: &str) {
+        // Once loaded, the in-editor status also contains the preset name.
+        let combo = native_fx_preset_galley(app, ctx, selected_text, egui::Order::Middle)
+            .expect("native preset picker painted");
+        frame(app, ctx, vec![moved(combo)]);
+        click_pt(app, ctx, combo);
+        // The popup is registered after the button's release frame.
+        frame(app, ctx, vec![]);
+        assert!(ctx.any_popup_open(), "the preset picker opens from {selected_text:?}");
+        let row = native_fx_preset_galley(app, ctx, "Picker test preset", egui::Order::Foreground)
+            .expect("preset row painted on the popup layer");
+        frame(app, ctx, vec![moved(row)]);
+        click_pt(app, ctx, row);
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v997_native_fx_preset_picker_reapplies_without_load_button() {
+        let (mut app, ctx) = open_script_fx_editor("v997nativefx", "vfilter");
+        let target = native_fx_picker_fixture(&mut app);
+        let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+        let previous = inst.param(0);
+        assert_ne!(previous, target, "the preset must make an observable edit");
+        click_native_fx_preset(&mut app, &ctx, "select…");
+        assert_eq!(inst.param(0), target, "choosing the preset applies it immediately");
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
+
+        // Set up a subsequent live edit without clearing the preset selection.
+        inst.set_param(0, previous);
+        click_native_fx_preset(&mut app, &ctx, "Picker test preset");
+        assert_eq!(inst.param(0), target, "selecting the same row reapplies the preset");
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
+
+        assert!(native_fx_preset_galley(&mut app, &ctx, "Save", egui::Order::Middle).is_some());
+        assert!(
+            native_fx_preset_galley(&mut app, &ctx, "Load", egui::Order::Middle).is_none(),
+            "the native editor must not paint a second Load control"
+        );
     }
 
     #[test]
@@ -83116,6 +83461,32 @@ mod tests {
     }
 
     #[test]
+    fn v1004_kit_pad_file_drop_keeps_import_without_wav_button() {
+        let tag = "v1004-kit-drop";
+        let (mut app, ctx) = v65_synth_win(tag);
+        assert!(app.kit_drop_rects.iter().any(|(t, p, _)| *t == 0 && *p == 0),
+            "first pad row in the open kit editor");
+        assert!(galley_centers(&mut app, &ctx, "wav", true).is_empty(),
+            "the kit editor still paints the redundant wav button");
+
+        // Create the file outside the scanned samples folder so this tests
+        // import as well as assignment, not just reuse of an existing asset.
+        let dir = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+        let rim = dir.join("v1004-rim.wav");
+        std::fs::copy(dir.join("samples").join("kick.wav"), &rim).expect("new sound fixture");
+        assert!(!app.assets.iter().any(|a| a.path == rim));
+        let other_pad = app.kit(0)[1].asset_path.clone();
+        let row = app.kit_drop_rects.iter()
+            .find(|(t, p, _)| *t == 0 && *p == 0)
+            .expect("first pad row after the paint probe").2;
+        frame_files(&mut app, &ctx, vec![moved(row.center())], vec![rim.clone()]);
+        assert!(app.assets.iter().any(|a| a.path == rim), "the dropped file joined the rack");
+        assert_eq!(app.kit(0)[0].asset_path, rim.to_string_lossy());
+        assert_eq!(app.kit(0)[1].asset_path, other_pad, "only the target pad changed");
+        assert_eq!(app.status, "drum kit: pad 1 <- 1 dropped sample(s)");
+    }
+
+    #[test]
     fn v69_kit_preset_bar_paints() {
         // The piano window (non-sampler script synth) gets the full bar.
         let (mut app, ctx) = v65_synth_win("v69paint");
@@ -83126,11 +83497,6 @@ mod tests {
                 app.status
             );
         }
-        // R6: every pad row gained the import button.
-        assert!(
-            !galleys_all(&mut app, &ctx, "wav").is_empty(),
-            "per-pad wav import button missing"
-        );
         // R1 guard: the SAMPLER window must not stack a second kit bar
         // (the v56 key-map bar owns that window — v65 rule).
         let (mut app2, ctx2) = v56_open_sampler_map("v69paintsam");
@@ -83142,8 +83508,7 @@ mod tests {
 
     /// v69 R5 (kit bar hovers) — RETARGETED v77: the kit copy lives in
     /// the kit's PresetBarSpec, hover ATTACHMENT in the ONE renderer
-    /// (same shape as the v65 retarget). The per-pad "wav" import button
-    /// still lives in ui.rs and keeps its own statement-window check.
+    /// (same shape as the v65 retarget).
     #[test]
     fn v69_kit_bar_hovers() {
         let srcs = include_str!("ui.rs");
@@ -83189,20 +83554,6 @@ mod tests {
             renderer.contains("spec.row_hover"),
             "renderer dropped the spec.row_hover copy entirely"
         );
-        let mut checked = 1usize; // spec + renderer verified above
-        // The per-pad import button: hover between its creation and its
-        // clicked() (its statement lives in the pad-row loop, not here).
-        let w = srcs
-            .find("Button::new(\"wav\")")
-            .expect("wav import button present");
-        let seg = &srcs[w..w + 400.min(srcs.len() - w)];
-        let seg = &seg[..seg.find(".clicked()").expect("wav button clicked")];
-        assert!(
-            seg.contains("on_hover_text"),
-            "wav import button carries no hover explanation"
-        );
-        checked += 1;
-        assert_eq!(checked, 2, "broken scan");
     }
 
     #[test]
@@ -83451,10 +83802,8 @@ mod tests {
 
     #[test]
     fn v69_pad_import_assigns() {
-        // The seam the native dialog callback AND the OS-drop handler
-        // call (native rfd dialogs are unreachable headless — house
-        // precedent: the export_path pins; the real drop path drives the
-        // SAME helper via v34_drum_pad_drop_accepts_assets_and_os_files).
+        // Unit coverage for the import helper behind the real OS drop
+        // exercised by v1004_kit_pad_file_drop_keeps_import_without_wav_button.
         let mut app = headless_app("v69import");
         let samples = std::env::temp_dir().join("sp-uity-v69import/samples");
         let rim = samples.join("rim.wav");
@@ -100143,6 +100492,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v991_drum_step_wheel_keeps_overflowing_grid_still() {
+        let mut app = headless_app("v991drum");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_drums = true;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let i = app.dyn_wins.iter().position(|w| w.kind == DynKind::Drums).unwrap();
+        let [x, y, w, h] = app.dyn_wins[i].rect;
+        let corner = egui::pos2(x + w - 1.5, y + h - 1.5);
+        drag_steps(&mut app, &ctx, corner, egui::pos2(corner.x, y + 160.0));
+        for _ in 0..6 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let cell = |app: &App, pad, step| {
+            app.drum_probe.iter().find(|(p, s, _)| (*p, *s) == (pad, step)).unwrap().2
+        };
+        let wr = app.dyn_wins[i].rect;
+        assert!(cell(&app, 7, 0).min.y > wr[1] + wr[3], "fixture must overflow");
+        let top = cell(&app, 0, 0);
+        app.drum.grid[0][0] = 100;
+        for m in [v580_ctrl(), egui::Modifiers::SHIFT, egui::Modifiers::ALT] {
+            // Up at the vertical scroll boundary: the cell stays under the pointer.
+            v580_notch(&mut app, &ctx, m, top.center(), 1.0);
+            assert_eq!(app.drum.grid[0][0], 100, "modifier {m:?} edited velocity");
+        }
+        for _ in 0..25 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        v580_notch(&mut app, &ctx, egui::Modifiers::NONE, top.center(), -1.0);
+        assert_eq!(app.drum.grid[0][0], 36, "a bare notch edits the targeted step once");
+        for _ in 0..25 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(cell(&app, 0, 0).min.y, top.min.y, "a consumed notch must not scroll the grid");
+
+        // A downward notch on an empty cell cannot lower its velocity and
+        // must still reach the scroller (even after a consumed notch).
+        let empty = cell(&app, 0, 1).center();
+        v580_notch(&mut app, &ctx, egui::Modifiers::NONE, empty, -1.0);
+        for _ in 0..25 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.drum.grid[0][1], 0);
+        assert!(cell(&app, 0, 0).min.y < top.min.y, "unclaimed wheel must scroll the grid");
+    }
+
     /// v178 R4.2: the instrument grids build their chrome from the ONE
     /// geometry home — values frozen, no inline row literals left in the
     /// drum grid or the kit pad rows.
@@ -100914,6 +101313,71 @@ mod tests {
             app.status
         );
         assert!(app.value_dialog.is_none(), "apply closes the dialog");
+    }
+
+    #[test]
+    fn v602_small_dialog_dismissal_completeness() {
+        let mut app = headless_app("v602-dialogs");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let samples = std::env::temp_dir().join("sp-uity-v602-dialogs").join("samples");
+        let source = samples.join("original.wav");
+        v28_wav(&samples, "original.wav");
+        app.rack[0].path = samples.to_string_lossy().into_owned();
+        let edited_file = samples.join("renamed.wav");
+        let new_folder = samples.join("new-folder");
+        let old_value = app.trk_vol[0];
+        let new_value = if old_value == 100 { "50" } else { "100" };
+
+        // Scan the actual dialogs, then exercise both surviving dismissal
+        // paths. Seed drafts directly to isolate cancellation from launchers.
+        for (title, id, submit) in [
+            ("Rename asset", "rack_rename_win", "Apply"),
+            ("New sub-folder", "rack_newsub_win", "Create"),
+            ("Set value", "value_dialog", "Apply"),
+        ] {
+            for via_x in [true, false] {
+                match id {
+                    "rack_rename_win" => {
+                        app.rack_rename = Some((source.to_string_lossy().into_owned(), "renamed".into(), true));
+                    }
+                    "rack_newsub_win" => app.rack_newsub = Some((0, "new-folder".into())),
+                    "value_dialog" => {
+                        app.value_dialog = Some((0, "track.vol".into(), new_value.into()));
+                        app.value_dialog_focus = true;
+                    }
+                    _ => unreachable!(),
+                }
+                frame(&mut app, &ctx, vec![]);
+                assert!(!galleys_all(&mut app, &ctx, submit).is_empty(), "{title} still offers {submit}");
+                assert!(galleys_all(&mut app, &ctx, "Cancel").is_empty(), "{title} still paints Cancel");
+                let title_center = galley_at_last(&mut app, &ctx, title).expect("dialog title").center();
+                if via_x {
+                    let layer = ctx.layer_id_at(title_center).expect("dialog title layer");
+                    assert_eq!(layer.id, egui::Id::new(id));
+                    let window = ctx.memory(|m| m.area_rect(layer.id)).expect("dialog frame");
+                    // egui's title X is a vector, in the last heading-sized slot.
+                    let style = ctx.global_style();
+                    let heading = egui::TextStyle::Heading.resolve(&style);
+                    let slot = ctx.fonts_mut(|f| f.row_height(&heading));
+                    let margin = egui::Frame::window(&style).total_margin().right;
+                    click_pt(&mut app, &ctx, egui::pos2(window.right() - margin - slot * 0.5, title_center.y));
+                } else {
+                    let esc = egui::Key::Escape;
+                    let mods = egui::Modifiers::NONE;
+                    frame_keys(&mut app, &ctx, vec![key_ev(esc, mods), key_up(esc, mods)]);
+                }
+                assert!(app.rack_rename.is_none() && app.rack_newsub.is_none() && app.value_dialog.is_none(),
+                    "{title} must close via {}", if via_x { "X" } else { "Escape" });
+                assert!(source.is_file() && !edited_file.exists() && !new_folder.exists(), "dismissal writes nothing");
+                assert_eq!(app.trk_vol[0], old_value, "dismissal keeps the current value");
+            }
+        }
+
+        app.rack_newsub = Some((0, "new-folder".into()));
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Create");
+        assert!(new_folder.is_dir() && app.rack_newsub.is_none(), "Create still commits");
     }
 
     /// Palette home (ts-028 ask): every automation-curve / picker color
@@ -102118,28 +102582,93 @@ mod tests {
         assert!(dir.join("mix.wav").exists(), "the file is really there");
     }
 
+    fn click_file_dialog_title_close(app: &mut App, ctx: &egui::Context, title: &str) {
+        let title_center = galley_at_last(app, ctx, title).expect("dialog title paints").center();
+        let layer = ctx.layer_id_at(title_center).expect("dialog title layer");
+        assert_eq!(layer.order, egui::Order::Middle, "{title} is a floating window");
+        let window = ctx.memory(|m| m.area_rect(layer.id)).expect("dialog frame");
+        // The vector X has no galley. Use the painted title's row and
+        // egui's heading-sized last slot at the right edge of the frame.
+        let style = ctx.global_style();
+        let heading = egui::TextStyle::Heading.resolve(&style);
+        let slot = ctx.fonts_mut(|f| f.row_height(&heading));
+        let margin = egui::Frame::window(&style).total_margin().right;
+        click_pt(app, ctx, egui::pos2(window.right() - margin - slot * 0.5, title_center.y));
+    }
+
     #[test]
     fn v181_cancel_echoes() {
-        // R7: closing save-prompt / export-window echoes too.
+        // R7: closing save-prompt / export-window echoes too. v988: use
+        // the surviving dismissal affordance, the existing title-bar X.
         let mut app = headless_app("v181cancl");
         let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
+        clear_canvas(&mut app);
         app.show_save_prompt = true;
         frame(&mut app, &ctx, vec![]);
-        click_last(&mut app, &ctx, "Cancel");
-        assert!(!app.show_save_prompt, "Cancel closes");
+        click_file_dialog_title_close(&mut app, &ctx, "SAVE PROJECT");
+        assert!(!app.show_save_prompt, "title X closes the save prompt");
         assert!(
             app.status.contains("nothing was written"),
-            "save-prompt Cancel echoes: {}",
+            "save-prompt close echoes: {}",
             app.status
         );
         app.show_export = true;
         frame(&mut app, &ctx, vec![]);
-        click_last(&mut app, &ctx, "Cancel");
-        assert!(!app.show_export, "Cancel closes the export window");
+        click_file_dialog_title_close(&mut app, &ctx, "EXPORT");
+        assert!(!app.show_export, "title X closes the export window");
         assert!(
             app.status.contains("nothing rendered"),
-            "export Cancel echoes: {}",
+            "export close echoes: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v988_file_dialog_dismissal_completeness() {
+        let mut app = headless_app("v988-dialogs");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let dir = crate::paths::data_dir().join("projects");
+        std::fs::create_dir_all(&dir).unwrap();
+        app.project_dir = dir.to_string_lossy().into_owned();
+        app.save_draft = "cancel-fixture".into();
+        let saved = project::project_path(&dir, &app.save_draft);
+        app.show_save_prompt = true;
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at_last(&mut app, &ctx, "Project name:").is_some());
+        assert!(
+            galleys_all(&mut app, &ctx, "Cancel").is_empty(),
+            "SAVE PROJECT still paints a redundant Cancel"
+        );
+        click_file_dialog_title_close(&mut app, &ctx, "SAVE PROJECT");
+        assert!(!app.show_save_prompt && !saved.exists(), "title X dismisses without saving");
+        app.show_save_prompt = true;
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Save");
+        assert!(saved.is_file(), "the remaining Save button actually writes");
+
+        let rendered = dir.join("cancel-export.wav");
+        app.export_path = rendered.to_string_lossy().into_owned();
+        app.show_export = true;
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at_last(&mut app, &ctx, "What to export:").is_some());
+        assert!(
+            galleys_all(&mut app, &ctx, "Cancel").is_empty(),
+            "EXPORT still paints a redundant Cancel"
+        );
+        click_file_dialog_title_close(&mut app, &ctx, "EXPORT");
+        assert!(
+            !app.show_export && matches!(app.export_job, ExportJob::Idle) && !rendered.exists(),
+            "title X dismisses without rendering"
+        );
+        app.sel_clips.clear();
+        app.export_sel = true;
+        app.show_export = true;
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Export");
+        assert!(
+            app.status.contains("select at least one clip"),
+            "Export still submits; validation must not echo dismissal: {}",
             app.status
         );
     }
@@ -112436,12 +112965,17 @@ mod tests {
                 .any(|(t, _)| t.starts_with("asset: ") && t.contains(&stem)),
             "the selected-asset readout must still carry the FULL stem (v178): {galleys:?}"
         );
-        // (b) the row's trailing control survived the fixed cell: the
-        // import button is painted (with EXTEND it was pushed away).
-        let texts = v129_texts(&mut app, &ctx);
+        // (b) The row tail survived the fixed picker cell: one remove
+        // control per painted pad row — the same census v180 pins for
+        // the kit rows (exact galleys only; a deduped text reader
+        // cannot count rows and a longer galley's '×' must not count).
+        let removes = galley_centers(&mut app, &ctx, "\u{d7}", true);
+        let mutes = galley_centers(&mut app, &ctx, "\u{b7}", true);
         assert!(
-            texts.iter().any(|t| t == "wav"),
-            "pad-row import button vanished behind the combo: {texts:?}"
+            !removes.is_empty() && removes.len() == mutes.len() && removes.len() >= 3,
+            "pad-row remove controls vanished behind the combo: {} remove vs {} mute",
+            removes.len(),
+            mutes.len()
         );
         // (c) hover -> identity tooltip. The combo label galley is the
         // LAST window paint; hover its center (it now fits, no clip edge).
@@ -119225,10 +119759,9 @@ mod tests {
         let (mut m, cm) = v307_rig("v307r_pre_m", "minimal");
         v307_fx_editor(&mut m, &cm);
         assert!(galley_at(&mut m, &cm, "user preset").is_none(), "minimal folds the caption");
-        // alternate path: the combo text + Load / Save / Delete remain.
-        // (the combo's own text is the caption's replacement: with no
-        // preset saved it reads "— none saved —", exactly as built-in)
-        for w in ["none saved", "Load", "Save", "Delete"] {
+        // The combo still applies presets; its own text takes the place of
+        // the caption. With no presets it says "— none saved —" in both themes.
+        for w in ["none saved", "Save", "Delete"] {
             assert!(
                 galleys_all_contain(&mut m, &cm, w),
                 "preset row still carries {w:?}"
@@ -119508,9 +120041,8 @@ mod tests {
         v307_reset();
     }
 
-    /// v307 AC5: plugin editor open / use / close — the stock editor opens
-    /// under minimal, its preset Save/Load buttons still answer, and closing
-    /// frees it.
+    /// v307 AC5: the stock editor opens under minimal, Save still answers,
+    /// the preset picker applies the selection, and closing frees the editor.
     #[test]
     fn v307_parity_plugin_open_save_close() {
         let (mut app, ctx) = v307_rig("v307fx", "minimal");
@@ -119525,18 +120057,13 @@ mod tests {
             galley_at_last(&mut app, &ctx, "type a preset name first").is_some(),
             "the Save click answers in the editor"
         );
-        // (A NAMED save is deliberately not driven here: it writes into the
-        // shared build-dir effects folder and would flip every later
-        // "zero presets" pin — v25_fx_editor_title_and_preset_guard. The
-        // named-save contract is pinned by the v25/v53 preset pins; this pin
-        // proves the minimal strip's Save button is live and answers.)
-        let b = galley_at_last(&mut app, &ctx, "Load").expect("Load button painted");
-        click_pt(&mut app, &ctx, b.center());
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            galley_at_last(&mut app, &ctx, "pick a preset first").is_some(),
-            "Load with nothing selected answers in the editor (v53)"
-        );
+        // A private fixture keeps the shared effects folder preset-free
+        // for other pins and lets us exercise the surviving picker.
+        let target = native_fx_picker_fixture(&mut app);
+        assert_ne!(app.fx_editor.as_ref().unwrap().inst.param(0), target);
+        click_native_fx_preset(&mut app, &ctx, "select…");
+        assert_eq!(app.fx_editor.as_ref().unwrap().inst.param(0), target);
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
         app.fx_editor = None;
         frame(&mut app, &ctx, vec![]);
         assert!(galley_at(&mut app, &ctx, "Save").map(|r| r.min.y < 60.0).unwrap_or(true), "editor closed");
@@ -122874,6 +123401,49 @@ mod tests {
         assert_eq!(app.arr.tracks[1].lanes[0].clips[0].pos, 90_000, "no drift at the wall");
     }
 
+    #[test]
+    fn v995_clip_arrow_nudge_walks_fractional_sample_lines() {
+        let (mut app, ctx) = v363_grid_app("v995-clip-nudge");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        app.snap_custom_presets = vec![7];
+        app.snap_custom = Some(7);
+        let unit = (60.0_f64 * 44_100.0 / 121.0) * 4.0 / 7.0;
+        assert_eq!(app.snap_unit(), unit, "rig: the saved 1/7 is active");
+        let spacing = 30_007;
+        let first = &mut app.arr.tracks[0].lanes[0].clips[0];
+        first.pos = 0;
+        let asset = first.asset;
+        app.arr.insert(1, 0, Clip::new(asset, spacing));
+        app.sel_clips = vec![(1, 0, 0), (0, 0, 0)];
+        let check_line = |app: &App, line: u32| {
+            let expected = (f64::from(line) * unit).round() as u64;
+            assert_eq!(v363_pos(app), expected, "earliest clip on line {line}");
+            assert_eq!(app.arr.tracks[1].lanes[0].clips[0].pos, expected + spacing);
+        };
+        for line in 1..=7 {
+            v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
+        assert_eq!(v363_pos(&app), 87_471, "seven 1/7 steps make one whole note");
+        for line in (0..7).rev() {
+            v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
+        v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        check_line(&app, 0);
+        assert_eq!(app.status, "nudge: already at the timeline start");
+
+        // A clip previously placed off-grid steps to the adjacent line in
+        // either direction, not to an offset copy of the snap grid.
+        for (key, line) in [(egui::Key::ArrowRight, 1), (egui::Key::ArrowLeft, 0)] {
+            app.arr.tracks[0].lanes[0].clips[0].pos = 9_000;
+            app.arr.tracks[1].lanes[0].clips[0].pos = 9_000 + spacing;
+            v363_key(&mut app, &ctx, key, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
+    }
+
     /// AC2: stay inert under a TextEdit, the palette (which owns Up/Down)
     /// and with Ctrl/Alt held (v210 guard); an empty selection echoes
     /// instead of silently doing nothing.
@@ -123030,6 +123600,72 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
         v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
         assert_eq!(node(&app).t, t, "off-canvas arrows never move the curve");
+    }
+
+    #[test]
+    fn v996_automation_arrow_nudge_walks_custom_sample_grid() {
+        let (mut app, ctx, c) = v406_rig("v996-auto-nudge", true, "volume");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        let unit = 60.0 * 44_100.0 * 4.0 / (121.0 * 7.0);
+        let line = |k: i32| (k as f64 * unit).round() as i64;
+        let neighbour = line(8) + 10; // line 9 lies past this neighbour
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_custom = Some(7);
+            ed.len_samples = 200_000;
+            ed.nodes[1].t = neighbour;
+        }
+        frame_keys(&mut app, &ctx, vec![moved(c.center())]);
+        let time = |app: &App| app.auto_edit.as_ref().unwrap().nodes[0].t;
+        let right = |app: &mut App| v363_key(app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        let left = |app: &mut App| v363_key(app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+
+        for k in 1..=7 {
+            right(&mut app);
+            assert_eq!(time(&app), line(k), "ArrowRight to grid line {k}");
+        }
+        for k in (0..7).rev() {
+            left(&mut app);
+            assert_eq!(time(&app), line(k), "ArrowLeft to grid line {k}");
+        }
+        let blocked = "nudge: node is against its neighbour / the curve end";
+        left(&mut app);
+        assert_eq!(time(&app), 0);
+        assert_eq!(app.status, blocked);
+
+        // A freehand position just short of a line must not skip that line.
+        app.auto_edit.as_mut().unwrap().nodes[0].t = line(8) - 1;
+        right(&mut app);
+        assert_eq!(time(&app), line(8));
+        right(&mut app);
+        assert_eq!(time(&app), neighbour - 1);
+        right(&mut app);
+        assert_eq!(time(&app), neighbour - 1);
+        assert_eq!(app.status, blocked);
+        left(&mut app);
+        assert_eq!(time(&app), line(8), "step left from the off-grid clamp");
+    }
+
+    #[test]
+    fn v996_automation_canvas_snap_shares_nudge_lines() {
+        let (mut app, ctx, _) = v406_rig("v996-auto-canvas", true, "volume");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        let len = 48_000;
+        app.auto_edit.as_mut().unwrap().snap_custom = Some(7);
+        frame(&mut app, &ctx, vec![]);
+        let rect = app.auto_canvas_rect.expect("canvas registered");
+        let point = egui::pos2(rect.min.x + rect.width() * 12_496.0 / len as f32, rect.center().y);
+        click_pt(&mut app, &ctx, point);
+        frame_keys(&mut app, &ctx, vec![moved(point)]);
+        let selected_time = |app: &App| {
+            let ed = app.auto_edit.as_ref().unwrap();
+            ed.nodes[ed.sel].t
+        };
+        assert_eq!(selected_time(&app), 12_496, "canvas snap rounds line 1 to its nearest sample");
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(selected_time(&app), 24_992, "the first arrow reaches line 2");
     }
 
     // ---- v406 (card t_cc79bf38): automation Z+drag freehand curve ----
@@ -124138,6 +124774,121 @@ mod tests {
         assert!(app.piano_roll.as_ref().unwrap().vel_live.is_empty(), "buffer cleared on commit");
     }
 
+    // ---- v1005 (card t_0d07f605): a NO-TRAVEL click (press+release, the
+    // drag never started) never fires the canvas drag_stopped() commit — the
+    // button-up watchdog kills the gesture instead. The in-flight echo
+    // ("… release to finish") must not survive that death: each pin below
+    // drives the real click and demands the RESULT echo the drag-release
+    // path would have shown (one builder per tool, shared by both paths).
+    #[test]
+    fn v1005_paint_click_reports_the_painted_result_echo() {
+        let mut app = headless_app("v1005paintclick");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y60 = v386_row_y(c, 60);
+        frame(&mut app, &ctx, vec![]);
+        // An EMPTY step: the press lays exactly one note.
+        let a = egui::pos2(gx0 + 2.0 * 40.0 + 5.0, y60);
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.len(), 1, "the click laid its note");
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert_eq!(
+            app.status, "painted 1 note(s) \u{b7} Ctrl+Z undoes the stroke",
+            "the click reports the RESULT echo, not the in-flight promise: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1005_sweep_click_on_empty_grid_reports_the_sweep_result_echo() {
+        let mut app = headless_app("v1005sweepclick");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y60 = v386_row_y(c, 60);
+        frame(&mut app, &ctx, vec![]);
+        let a = egui::pos2(gx0 + 2.0 * 40.0 + 5.0, y60); // EMPTY grid
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, true)]);
+        assert!(app.status.contains("sweep delete"), "press echo: {}", app.status);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert!(
+            !app.status.starts_with("sweep delete"),
+            "the in-flight promise is gone: {}",
+            app.status
+        );
+        assert_eq!(
+            app.status, "deleted 0 note(s) \u{b7} Ctrl+Z undoes the sweep",
+            "the click reports the RESULT echo: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1005_sweep_click_on_a_note_keeps_the_single_delete_echo() {
+        let mut app = headless_app("v1005sweepnote");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y60 = v386_row_y(c, 60);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(v386_note(60, 2 * 120, 120)); // the click's target
+        }
+        frame(&mut app, &ctx, vec![]);
+        let a = egui::pos2(gx0 + 2.0 * 40.0 + 5.0, y60);
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, true)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(r.pat.notes.is_empty(), "the stationary click deleted the note (v37 verb)");
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert_eq!(
+            app.status, "deleted C4 \u{b7} Shift+RMB",
+            "the watchdog must NOT clobber the single-delete echo with a dead-sweep line: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1005_velcurve_click_reports_no_bars_set_and_clears_the_stroke() {
+        let mut app = headless_app("v1005velclick");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1; // curve mode
+        frame(&mut app, &ctx, vec![]);
+        let v0 = v382_vels(&app);
+        // ONE point in the lane: press+release, no travel.
+        let a = egui::pos2(gx + 5.0, bot - 20.0);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.starts_with("velocity curve \u{b7}"),
+            "press echo: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert!(r.vel_live.is_empty(), "the dead stroke's polyline dies with it");
+        assert_eq!(v382_vels(&app), v0, "a click sets NOTHING (the curve commits on drag-release only)");
+        assert_eq!(
+            app.status,
+            "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set",
+            "the click reports the RESULT echo, not the in-flight promise: {}",
+            app.status
+        );
+    }
+
     #[test]
     fn v382_mode_toggle_lives_in_top_row_persists_and_never_overlaps_lane() {
         let mut app = headless_app("v382toggle");
@@ -125129,13 +125880,16 @@ mod tests {
         }
     }
 
-    /// AC1 (roll_nudge): arrow nudge steps by the custom 1/7 tick step.
+    /// AC1 (roll_nudge): arrow nudge lands on the custom 1/7 grid lines.
+    /// v992 retarget (card t_7d0940f3): the nudge now steps line-to-line
+    /// (lines at round(k*1920/7): 0 274 549 823 ...) instead of adding the
+    /// rounded 274-tick step, which drifted off the drawn grid.
     #[test]
     fn v389_roll_nudge_steps_by_custom_denominator() {
         let mut app = headless_app("v389nudge");
         let ctx = egui::Context::default();
         app.snap_on = true;
-        app.snap_custom = Some(7); // 1920 / 7 = 274.28 -> 274 ticks
+        app.snap_custom = Some(7); // 1920 / 7 = 274.28 -> lines at round(k*274.28)
         let _c = v52_roll_rig(&mut app, &ctx);
         {
             let r = app.piano_roll.as_mut().unwrap();
@@ -125157,14 +125911,94 @@ mod tests {
             frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
             frame(app, ctx, vec![]);
         };
+        // v992: 480 is OFF the 1/7 grid — right heals onto line 2 (549),
+        // back lands on line 1 (274); nudging never returns to an
+        // off-grid tick, it walks the drawn lines.
         k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480 + 274, "one 1/7 step later");
+        assert_eq!(start(&app), 549, "healed onto 1/7 line 2");
         k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480);
+        assert_eq!(start(&app), 274, "back to 1/7 line 1");
         app.snap_custom = None;
         app.snap_sub = 3;
         k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480 + 120, "back to the sixteenth built-in");
+        assert_eq!(start(&app), 360, "1/16 line 3 past the healed 274");
+    }
+
+    /// v992 (card t_7d0940f3): the roll nudge walks the DRAWN grid — seven
+    /// custom 1/7 nudges from tick 0 land on line 7 = 1920 (a whole note),
+    /// not the old additive-integer-step 1918; the group keeps its spacing
+    /// (one uniform dt from the earliest note); the tick-0 clamp echo is
+    /// unchanged. Built-ins move exactly as before (integer line widths).
+    #[test]
+    fn v992_roll_nudge_custom_seventh_lands_on_grid_lines() {
+        let mut app = headless_app("v992nudge");
+        let ctx = egui::Context::default();
+        app.snap_on = true;
+        app.snap_custom = Some(7); // lines at round(k*1920/7): 0 274 549 823 ...
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 100,
+                press: 0,
+                start: 0,
+                len: 120,
+                bend: None,
+            });
+            r.sel_notes = vec![0];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        let k = |app: &mut App, ctx: &egui::Context, key, m| {
+            frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
+            frame(app, ctx, vec![]);
+        };
+        let starts = |app: &App| -> Vec<u32> {
+            app.piano_roll
+                .as_ref()
+                .unwrap()
+                .pat
+                .notes
+                .iter()
+                .map(|n| n.start)
+                .collect()
+        };
+        // AC1: every nudge lands on the next drawn line; the 7th closes 1920.
+        for (n, want) in [(1u32, 274u32), (2, 549), (3, 823), (4, 1097), (5, 1371), (6, 1646), (7, 1920)] {
+            k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+            assert_eq!(starts(&app), vec![want], "nudge {n} lands on line {n}");
+        }
+        // AC4: the group clamps at tick 0 with the v363 echo (unchanged).
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
+        assert_eq!(starts(&app), vec![1920 - 480], "Shift = a beat, exact");
+        app.piano_roll.as_mut().unwrap().pat.notes[0].start = 0;
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![0], "clamped at the pattern start");
+        assert!(app.status.contains("already at the pattern start"), "echo: {}", app.status);
+        // AC4: a selection keeps its spacing — one uniform dt from the
+        // earliest note (240-tick gap survives the 274-tick line step).
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            for (note, at) in [(60u8, 0u32), (67, 240)] {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note,
+                    vel: 100,
+                    press: 0,
+                    start: at,
+                    len: 120,
+                    bend: None,
+                });
+            }
+            r.sel_notes = vec![0, 1];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![274, 514], "group shape kept (anchor on line 1)");
     }
 
     /// AC1 (roll step_sec) + the retired-call-site guard: the roll's grid
@@ -125183,8 +126017,8 @@ mod tests {
                 .count()
         };
         assert_eq!(hits(concat!("sec_per_beat * quantize::BEATS_PER_WHOLE as f64 / self.", "snap_denom() as f64")), 1, "roll step_sec");
-        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
-        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
+        assert_eq!(hits(concat!("quantize::denom_step_f(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
+        assert_eq!(hits(concat!("quantize::denom_step_f(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "snap_denom())")), 1, "snap_unit");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "q_denom())")), 1, "q_unit");
     }
@@ -125723,6 +126557,51 @@ mod tests {
         assert!(galley_centers(&mut app, &ctx, "1/7", true).is_empty(), "row gone next frame");
     }
 
+    #[test]
+    fn v989_header_delete_updates_open_automation_grid() {
+        for (pick, remaining) in [(7, None), (9, Some(9))] {
+            let mut app = headless_app("v989autodel");
+            let ctx = egui::Context::default();
+            app.snap_on = true;
+            app.snap_sub = 2;
+            app.q_sub = 1;
+            app.snap_custom_presets = vec![7, 9];
+            app.auto_snap_sub = 3;
+            app.auto_snap_custom = Some(pick);
+            clear_canvas(&mut app);
+            frame(&mut app, &ctx, vec![]);
+            for w in 0..win_count(&app) {
+                set_visible(&mut app, w, false);
+            }
+            v26_manager_open(&mut app, &ctx);
+            v26_settle(&mut app, &ctx);
+            let saved_label = format!("1/{pick}");
+            assert_eq!(app.auto_edit.as_ref().unwrap().snap_denom(), pick);
+            assert_eq!(galleys_all(&mut app, &ctx, &saved_label).len(), 1);
+
+            // The header's label is distinct from the dock's custom pick.
+            // Unlike v393_open, don't hide the automation window.
+            let snap_label = app.snap_label();
+            let snap = galleys_all(&mut app, &ctx, &snap_label);
+            let header = snap.iter().find(|p| p.y < 100.0).expect("header snap combo");
+            click_pt(&mut app, &ctx, *header);
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            let buttons = galleys_all(&mut app, &ctx, "\u{d7}");
+            assert_eq!(buttons.len(), 2, "one delete button per preset: {buttons:?}");
+            click_pt(&mut app, &ctx, buttons[0]); // sorted 1/7 row
+            frame(&mut app, &ctx, vec![]);
+
+            assert_eq!(app.snap_custom_presets, vec![9]);
+            assert_eq!(app.auto_snap_custom, remaining);
+            let ed = app.auto_edit.as_ref().expect("automation stays open");
+            assert_eq!(ed.snap_sub, 3, "fallback subdivision is retained");
+            assert_eq!(ed.snap_denom(), grid_denom(3, remaining), "open dock grid after deletion");
+            assert_eq!(ed.snap_custom, remaining);
+            assert!(galleys_all(&mut app, &ctx, "1/7").is_empty(), "deleted fraction no longer paints");
+        }
+    }
+
     /// AC2 per selector: deleting a fraction picked ONLY by one selector
     /// leaves the other selectors' picks alone and never dangles.
     #[test]
@@ -125873,8 +126752,10 @@ mod tests {
         app.piano_roll.as_mut().unwrap().focused = true;
         frame(&mut app, &ctx, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::NONE), key_up(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
         frame(&mut app, &ctx, vec![]);
-        let want = 480 + quantize::denom_ticks(PPQ as u32, 7);
-        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].start, want, "nudge by 1/7");
+        // v992 retarget: the nudge lands on the next 1/7 GRID LINE past 480
+        // (line 2 = round(2*1920/7) = 549), not an additive rounded step.
+        let want = quantize::grid_line(2, quantize::denom_step_f(PPQ as u32, 7));
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].start as i64, want, "nudge by 1/7 onto line 2");
         assert_eq!(app.snap_denom(), 7, "the header's unit is the same fraction");
     }
 
@@ -125926,7 +126807,7 @@ mod tests {
         assert_eq!(app.auto_edit.as_ref().unwrap().snap_custom, Some(5), "re-opened dock inherits");
     }
 
-    /// The dock's node nudge resolves the custom unit (1/5 whole note).
+    /// The dock's node nudge resolves the custom grid (1/5 whole note).
     #[test]
     fn v394_automation_unit_is_the_fraction_unit() {
         let mut app = headless_app("v394autounit");
@@ -125961,7 +126842,7 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(c)]);
         v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
         let t = app.auto_edit.as_ref().unwrap().nodes[1].t;
-        assert_eq!(t, 24_000 + 19_200, "one 1/5-whole-note step (not the sixteenth's 6_000)");
+        assert_eq!(t, 38_400, "next 1/5 grid line from an off-grid start (not 24,000 + 19,200)");
         assert_eq!(app.auto_edit.as_ref().unwrap().snap_label(), "1/5");
     }
 
@@ -129008,6 +129889,9 @@ mod tests {
     // v594: SETTINGS / MIDI BINDINGS / MIDI MONITOR header consolidation.
     include!("ui/v594_settings_header_tests.rs");
 
+    // v598: SETTINGS / MIDI BINDINGS / MIDI MONITOR overlap sweep.
+    include!("ui/v598_settings_overlap_tests.rs");
+
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
     #[allow(clippy::type_complexity)]
@@ -129204,3 +130088,9 @@ mod v513_main_style_pins;
 #[cfg(test)]
 #[path = "ui/v514_main_align_tests.rs"]
 mod v514_main_align_pins;
+
+// v1006 (card t_2fc37f4b): a failed config save must reach the user
+// (status line), not just stderr.
+#[cfg(test)]
+#[path = "ui/v1006_config_save_tests.rs"]
+mod v1006_config_save_pins;
