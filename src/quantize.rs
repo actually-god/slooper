@@ -215,19 +215,32 @@ pub fn trim_silence(buf: &[f32], sr: u32) -> Option<Vec<f32>> {
 /// Snap an asset's *content* to the quantize grid.
 ///
 /// The leading silence is located, trimmed, and re-padded so the first
-/// transient lands exactly on a grid line (`unit` samples apart, anchored at
-/// sample 0 = bar 1 beat 1 of the metronome grid); the total length is then
-/// rounded up to a whole number of grid units so the clip ends on a line
-/// too. Everything between stays bit-identical. `None` for pure silence
-/// (the caller keeps the original and says so).
+/// transient lands on the grid line the snap path uses — the line is `unit`
+/// samples apart (a FRACTIONAL `unit` stays fractional, v1020: rounding it
+/// to whole samples first walked every 1/N and every built-in at a non-round
+/// BPM off the line `snap_start` snaps to), anchored at sample 0 = bar 1
+/// beat 1 of the metronome grid, and the landing sample is the nearest one
+/// to that line (≤ 0.5 samples off, like `snap_start`'s own grid); the total
+/// length is then rounded up to a whole number of grid units so the clip ends
+/// on a line too. Everything between stays bit-identical. `None` for pure
+/// silence (the caller keeps the original and says so).
 pub fn quantize_asset(buf: &[f32], sr: u32, unit: f64) -> Option<Vec<f32>> {
     let (s, e) = trim_bounds(buf, db_to_amp(TRIM_FLOOR_DB))?;
-    let unit = unit.max(1.0).round() as usize;
-    // Nearest grid line to the first transient (same law as `snap_start`).
-    let new_start = ((s as f64 / unit as f64).round() as usize) * unit;
+    // v1020: the f64 unit is the grid — keep it. (NaN -> 1.0 via max, as
+    // before; sub-sample units clamp to 1, also as before.)
+    let unit = unit.max(1.0);
+    // Nearest grid line to the first transient (same law as `snap_start`,
+    // rounded to the nearest sample instead of truncated).
+    let new_start = ((s as f64 / unit).round() * unit).round() as usize;
     let content = e - s;
-    // End on a grid line without cutting the tail.
-    let len = (new_start + content).div_ceil(unit) * unit;
+    // End on a grid line without cutting the tail: the smallest f64 line at
+    // or past the content end, rounded to the nearest sample. The 1e-9
+    // relative slack absorbs the division's ulp error so an end sitting
+    // exactly ON a line stays on THAT line; the max() clamp keeps `len`
+    // panic-proof (the copy below must never run short) for any input.
+    let q = (new_start + content) as f64 / unit;
+    let len = ((q - q * 1e-9).ceil() * unit).round() as usize;
+    let len = len.max(new_start + content);
     let mut out = vec![0.0f32; len];
     out[new_start..new_start + content].copy_from_slice(&buf[s..e]);
     let _ = sr; // (kept for symmetry with trim_silence; grid is in samples)
@@ -248,11 +261,15 @@ pub fn quantize_asset(buf: &[f32], sr: u32, unit: f64) -> Option<Vec<f32>> {
 /// silent-shrink. `None` for pure silence, like `quantize_asset`.
 pub fn quantize_take(buf: &[f32], unit: f64) -> Option<Vec<f32>> {
     let (s, _e) = trim_bounds(buf, db_to_amp(TRIM_FLOOR_DB))?;
-    let unit = unit.max(1.0).round() as usize;
+    // v1020: keep the FRACTIONAL unit (same law as quantize_asset).
+    let unit = unit.max(1.0);
     // Same head law as quantize_asset: nearest grid line to the transient.
-    let new_start = ((s as f64 / unit as f64).round() as usize) * unit;
+    let new_start = ((s as f64 / unit).round() * unit).round() as usize;
     let content = buf.len() - s; // the tail the user watched is content too
-    let len = (new_start + content).div_ceil(unit) * unit;
+    // Same end law: f64 ceiling line, ulp slack, never-shrink clamp.
+    let q = (new_start + content) as f64 / unit;
+    let len = ((q - q * 1e-9).ceil() * unit).round() as usize;
+    let len = len.max(new_start + content);
     let mut out = vec![0.0f32; len];
     out[new_start..new_start + content].copy_from_slice(&buf[s..]);
     Some(out)
@@ -599,5 +616,159 @@ mod tests {
         assert_eq!(step_to_grid_line(10, smax, -1), 9); // round(5*1.875)=9
         // Left of zero: negative target (group clamp owns tick 0).
         assert_eq!(step_to_grid_line(0, step_f, -1), -274);
+    }
+
+    // ---- v1020 (card t_a5b3c280): the quantize re-grid keeps the FRACTIONAL
+    // unit. The old law rounded the unit to whole samples first
+    // (`unit.max(1.0).round() as usize`), so every fractional unit — all
+    // custom 1/N (v389+), and most built-ins at a non-round BPM — drifted
+    // off the grid line `snap_start` snaps to, the error growing with the
+    // transient's distance from sample 0 (measured on the card: 20.9 samples
+    // early @ 48k/120/1-7 s=1e6, 23.8 late @ 44.1k/97/1-12, 6.2 early @
+    // 48k/133/1-24). The end padding drifted by the same accumulated amount.
+
+    /// The exact f64 grid line `snap_start` snaps `pos` to — its internal
+    /// law `((pos / unit).round() * unit)`, before the final integer cast.
+    fn v1020_snap_line(pos: u64, unit: f64) -> f64 {
+        (pos as f64 / unit).round() * unit
+    }
+
+    /// The PRE-v1020 head law: unit rounded to whole samples first. Kept as
+    /// the pin's counterexample — the case set must stay one where the old
+    /// law provably missed, or the pin could be weakened into vacuity.
+    fn v1020_old_law_new_start(s: usize, unit: f64) -> usize {
+        let u = unit.max(1.0).round() as usize;
+        ((s as f64 / u as f64).round() as usize) * u
+    }
+
+    /// A take for the drift cases: `s` is the first over-floor sample
+    /// (0.5), followed by 20_000 over-floor samples (0.25), so the trimmed
+    /// content is exactly 20_001 samples for both re-grid laws.
+    fn v1020_take_buf(s: usize) -> Vec<f32> {
+        let mut buf = vec![0.0f32; s + 20_000];
+        buf[s] = 0.5;
+        for v in buf[s + 1..].iter_mut() {
+            *v = 0.25;
+        }
+        buf
+    }
+
+    /// The smallest grid line at or past `end`, tolerating the on-grid fuzz
+    /// of f64 division: when `end` sits exactly ON a line, a re-grid may
+    /// legitimately land on either neighbour, so both are acceptable.
+    fn v1020_ceil_line(end: usize, unit: f64) -> (f64, f64) {
+        let k = (end as f64 / unit).ceil();
+        (k as f64 * unit, (k - 1.0) * unit)
+    }
+
+    #[test]
+    fn v1020_quantize_fractional_unit_lands_on_snap_start_line() {
+        // The card's three measured drifts + the sketch's 1e5 case.
+        let cases: [(u32, u32, u32, u64); 4] = [
+            (48_000, 120, 7, 100_000),
+            (48_000, 120, 7, 1_000_000),
+            (44_100, 97, 12, 1_000_000),
+            (48_000, 133, 24, 1_000_000),
+        ];
+        for (sr, bpm, n, s) in cases {
+            let unit = unit_samples_denom(sr, bpm, n);
+            assert!(
+                unit.fract() > 0.0,
+                "case {sr}/{bpm}/1-{n} must be fractional to be meaningful"
+            );
+            let line = v1020_snap_line(s, unit);
+            // Counterexample: the old rounded-unit law missed THIS case by
+            // more than half a sample (the pin reddens pre-fix by design).
+            let old = v1020_old_law_new_start(s as usize, unit);
+            assert!(
+                (old as f64 - line).abs() > 0.5,
+                "case {sr}/{bpm}/1-{n} s={s}: old law lands {old}, line {line} — case no longer proves the fix"
+            );
+
+            let buf = v1020_take_buf(s as usize);
+            let content = 20_000usize; // 1 spike + 19_999 fillers over the floor
+
+            // quantize_asset: head, end, never-shrink.
+            let a = quantize_asset(&buf, sr, unit).expect("content survives");
+            let ia = a.iter().position(|&v| v != 0.0).expect("transient present");
+            let drift = (ia as f64 - line).abs();
+            assert!(
+                drift <= 0.5,
+                "asset @ {sr}/{bpm}/1-{n} s={s}: transient at {ia}, snap line {line:.3}, drift {drift:.3} > 0.5"
+            );
+            let (hi, lo) = v1020_ceil_line(ia + content, unit);
+            let len = a.len();
+            assert!(len >= ia + content, "asset len {len} < content end — tail cut");
+            assert!(
+                (len as f64 - hi).abs() <= 0.5 || (len as f64 - lo).abs() <= 0.5,
+                "asset @ {sr}/{bpm}/1-{n} s={s}: len {len} off the end grid line {hi:.3}/{lo:.3}"
+            );
+
+            // quantize_take: same head law, tail kept to the buffer end.
+            let t = quantize_take(&buf, unit).expect("take survives");
+            let it = t.iter().position(|&v| v != 0.0).expect("transient present");
+            assert_eq!(it, ia, "take head must equal the asset head");
+            let content_take = buf.len() - s as usize;
+            let (hi2, lo2) = v1020_ceil_line(it + content_take, unit);
+            let lent = t.len();
+            assert!(
+                lent >= it + content_take,
+                "take len {lent} < content end — the watched tail was cut"
+            );
+            assert!(
+                (lent as f64 - hi2).abs() <= 0.5 || (lent as f64 - lo2).abs() <= 0.5,
+                "take @ {sr}/{bpm}/1-{n} s={s}: len {lent} off the end grid line {hi2:.3}/{lo2:.3}"
+            );
+            assert_eq!(
+                t[it + content_take - 1], 0.25,
+                "take tail: last over-floor sample kept at its slot"
+            );
+        }
+    }
+
+    #[test]
+    fn v1020_quantize_integer_units_bit_identical() {
+        // Where the old whole-sample law was already exact — the built-in
+        // denominators @ 48k/120 (1/4..1/32), the card's 1/5 @ 120 (19200),
+        // v201's u=100, degenerate 1..3 — the f64 rewrite must be
+        // BYTE-identical. The reference below is the old integer law.
+        fn old_law(buf: &[f32], unit: f64, take: bool) -> Vec<f32> {
+            let (s, e) = trim_bounds(buf, db_to_amp(TRIM_FLOOR_DB)).expect("content");
+            let u = unit.max(1.0).round() as usize;
+            let new_start = ((s as f64 / u as f64).round() as usize) * u;
+            let content = if take { buf.len() - s } else { e - s };
+            let len = (new_start + content).div_ceil(u) * u;
+            let mut out = vec![0.0f32; len];
+            let src = if take { &buf[s..] } else { &buf[s..e] };
+            out[new_start..new_start + content].copy_from_slice(src);
+            out
+        }
+        let units = [
+            24_000.0, // 1/4  @ 48k/120
+            19_200.0, // 1/5  @ 48k/120 (card's second round case)
+            12_000.0, // 1/8  @ 48k/120
+            8_000.0,  // 1/12 @ 48k/120
+            6_000.0,  // 1/16 @ 48k/120
+            4_000.0,  // 1/24 @ 48k/120
+            3_000.0,  // 1/32 @ 48k/120
+            100.0,    // v201 fixture
+            3.0,
+            2.0,
+            1.0, // degenerate small units
+        ];
+        let spots = [0usize, 1, 49, 50, 99, 100, 150, 2_999, 3_000, 12_001, 119_999];
+        for u in units {
+            for spot in spots {
+                let mut buf = vec![0.0f32; spot + 5_000];
+                buf[spot] = 0.5;
+                for v in buf[spot + 1..].iter_mut() {
+                    *v = 0.25;
+                }
+                let a = quantize_asset(&buf, 48_000, u).expect("content");
+                assert_eq!(a, old_law(&buf, u, false), "asset u={u} spot={spot}");
+                let t = quantize_take(&buf, u).expect("take");
+                assert_eq!(t, old_law(&buf, u, true), "take u={u} spot={spot}");
+            }
+        }
     }
 }
