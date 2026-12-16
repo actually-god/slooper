@@ -42393,47 +42393,18 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.roll_open_or_retarget(edit);
         }
         ui.label(RichText::new("grid:").strong());
-        if ui
-            .checkbox(&mut app.auto_quantize, "auto-quantize new recordings")
-            .on_hover_text("Quantize each fresh recording's content onto the metronome grid")
-            .changed()
-        {
-            app.status = format!(
-                "auto-quantize: {} \u{b7} onto the {} grid",
-                if app.auto_quantize { "on" } else { "off" },
-                app.q_label()
-            );
-            app.save_config();
-        }
-        ui.label("quantize");
+        // v1022 (card t_2550d2f3): the auto-quantize group (checkbox +
+        // "quantize" label + q_sub_cb combo) moved to the TAIL of the row —
+        // rare record-time config must not push snap/loop/skip/split/zoom
+        // out of the docked canvas (the v68 S4 rule: the unwrapped row
+        // clips its tail, so the MOST-used controls sit first; the v512
+        // scroll hides the tail — the quantize group is what scrolls away).
+        // `fit` + `del` stay HERE: BOTH selector bodies share them, and the
+        // `del` consumption rides at the tail with the q combo so a delete
+        // fired from EITHER popup lands in the SAME frame (`del` is a
+        // per-frame local — a writer after the consumption is dropped).
         let fit = (app.sample_rate, app.bpm());
-        let mut q_changed = false;
         let mut del: Option<u32> = None;
-        let qresp = egui::ComboBox::from_id_salt("q_sub_cb")
-            .selected_text(app.q_label())
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .height(snap_popup_h())
-            .show_ui(ui, |ui| {
-                q_changed = snap_selector_body(
-                    ui,
-                    &mut app.q_sub,
-                    &mut app.q_custom,
-                    &mut app.snap_custom_presets,
-                    &mut app.snap_draft,
-                    &mut app.status,
-                    fit,
-                    &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
-                    &mut del,
-                );
-            });
-        if q_changed {
-            app.save_config();
-        }
-        qresp.response.on_hover_text(
-            "The subdivision auto-quantize snaps a fresh recording's notes onto \u{b7} pair it \
-             with the checkbox to the left \u{b7} type a 1/N under the list to add your own \
-             (shared with the snap selectors)",
-        );
         ui.label("snap");
         // Master snap switch (requirement: OFF = snap to the program's
         // minimum resolution — one sample — not to a subdivision).
@@ -42476,9 +42447,6 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                  to this grid \u{b7} type a 1/N under the list to add your own fraction",
             );
         });
-        if let Some(n) = del {
-            app.delete_snap_custom(n);
-        }
         // v307 (THEME-4): `hints.inline` folds the parenthetical state hints
         // — the snap toggle + its status echo still say "off".
         if !app.snap_on && crate::theme::surface_bool("hints.inline", true) {
@@ -42590,6 +42558,55 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         let _ = p_changed(&rz, before_z, &mut app.px_per_sec);
         if rz.drag_stopped() {
             app.status = format!("zoom: {:.0} px/s", app.px_per_sec);
+        }
+        // ---- v1022 (card t_2550d2f3): the auto-quantize group, TAIL of
+        // the row — same widgets, hovers and echoes, relocated verbatim
+        // from ahead of the snap group (see the head comment). ----
+        if ui
+            .checkbox(&mut app.auto_quantize, "auto-quantize new recordings")
+            .on_hover_text("Quantize each fresh recording's content onto the metronome grid")
+            .changed()
+        {
+            app.status = format!(
+                "auto-quantize: {} \u{b7} onto the {} grid",
+                if app.auto_quantize { "on" } else { "off" },
+                app.q_label()
+            );
+            app.save_config();
+        }
+        ui.label("quantize");
+        let mut q_changed = false;
+        let qresp = egui::ComboBox::from_id_salt("q_sub_cb")
+            .selected_text(app.q_label())
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .height(snap_popup_h())
+            .show_ui(ui, |ui| {
+                q_changed = snap_selector_body(
+                    ui,
+                    &mut app.q_sub,
+                    &mut app.q_custom,
+                    &mut app.snap_custom_presets,
+                    &mut app.snap_draft,
+                    &mut app.status,
+                    fit,
+                    &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
+                    &mut del,
+                );
+            });
+        if q_changed {
+            app.save_config();
+        }
+        qresp.response.on_hover_text(
+            "The subdivision auto-quantize snaps a fresh recording's notes onto \u{b7} pair it \
+             with the checkbox to the left \u{b7} type a 1/N under the list to add your own \
+             (shared with the snap selectors)",
+        );
+        // v1022: the shared delete consumption rides AFTER both selector
+        // bodies — the q combo now writes `del` here, and `del` is a
+        // per-frame local, so a same-frame delete needs the consume at the
+        // tail (the snap body's write is still consumed here, same frame).
+        if let Some(n) = del {
+            app.delete_snap_custom(n);
         }
     });
 }
@@ -99145,11 +99162,11 @@ mod tests {
         let cur = SUBDIVISIONS[app.q_sub].1;
         let tgt = (app.q_sub + 3) % SUBDIVISIONS.len();
         let tgt_name = SUBDIVISIONS[tgt].1;
-        // Both subdivision combos render the same value text; the
-        // QUANTIZE combo is the LEFTMOST galley (paint order = x order).
+        // Both subdivision combos render the same value text; since v1022
+        // the QUANTIZE combo rides the row TAIL — the RIGHTMOST galley.
         let cbs = galley_centers(&mut app, &ctx, cur, true);
         assert!(cbs.len() >= 2, "both subdivision combos paint {cur:?}");
-        click_pt(&mut app, &ctx, cbs[0]);
+        click_pt(&mut app, &ctx, *cbs.last().unwrap());
         frame(&mut app, &ctx, vec![]); // popup opens + settles
         frame(&mut app, &ctx, vec![]);
         let picks = galley_centers(&mut app, &ctx, tgt_name, true);
@@ -99166,6 +99183,118 @@ mod tests {
             app.status.contains(tgt_name),
             "echo names the grid: {}",
             app.status
+        );
+    }
+
+    /// v1022 (card t_2550d2f3): the auto-quantize group rides the row
+    /// TAIL — the snap and zoom galleys paint BEFORE it (the v68 S4 clip
+    /// rule: rare record-time config is what a narrow dock state scrolls
+    /// away first), and the tail q_sub_cb combo still opens its popup.
+    /// (v175_toolbar_combo_echoes keeps the pick/echo leg; this pin owns
+    /// the ORDER + the open.)
+    #[test]
+    fn v1022_grid_toolbar_quantize_group_tails() {
+        let mut app = headless_app("v1022qt");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        // One boot frame FIRST: dyn windows materialize only on the first
+        // frame (the v175 idiom — win_count before it undercounts).
+        frame(&mut app, &ctx, vec![]);
+        for w in 0..win_count(&app) {
+            set_visible(&mut app, w, false);
+        }
+        frame(&mut app, &ctx, vec![]);
+        // The group's leading edge = the auto-quantize checkbox label.
+        let aq = galley_centers(&mut app, &ctx, "auto-quantize new recordings", true);
+        assert!(
+            !aq.is_empty(),
+            "auto-quantize checkbox paints at the row tail"
+        );
+        let aq_x = aq.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        // snap + zoom paint BEFORE the group (strict: the caption's right
+        // edge clears the group's left edge — the zoom slider sits between
+        // its caption and the group).
+        for needle in ["snap", "zoom"] {
+            let r = painted_text_rect(&ctx, &mut app, needle)
+                .unwrap_or_else(|| panic!("{needle} label paints"));
+            assert!(
+                r.max.x < aq_x,
+                "{needle} galley must precede the quantize group: right {:.1} vs group left {aq_x:.1}",
+                r.max.x
+            );
+        }
+        // The tail combo still OPENS: a subdivision the row never paints
+        // appears only inside the popup.
+        let cur = SUBDIVISIONS[app.q_sub].1;
+        let tgt_name = SUBDIVISIONS[(app.q_sub + 1) % SUBDIVISIONS.len()].1;
+        assert!(
+            galley_centers(&mut app, &ctx, tgt_name, true).is_empty(),
+            "popup closed at start: {tgt_name:?} must not paint"
+        );
+        let cbs = galley_centers(&mut app, &ctx, cur, true);
+        assert!(cbs.len() >= 2, "both subdivision combos paint {cur:?}");
+        click_pt(&mut app, &ctx, *cbs.last().unwrap());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, tgt_name, true).is_empty(),
+            "the quantize combo at the row tail still opens: {tgt_name:?} absent"
+        );
+        // The tail popup's × delete still lands: `del` is a per-frame
+        // local consumed AT THE TAIL with the q combo — a consumption
+        // left ahead of the group (the pre-move home) would silently
+        // drop a delete fired from this popup (no pin covered that path
+        // before v1022: every v395 delete pin opens the SNAP popup).
+        app.snap_custom_presets = vec![7];
+        app.q_custom = Some(7);
+        app.snap_custom = Some(7);
+        app.status.clear();
+        frame(&mut app, &ctx, vec![]); // the open popup redraws the saved row
+        let x = galley_centers(&mut app, &ctx, "\u{d7}", true);
+        assert_eq!(x.len(), 1, "one delete button for the saved 1/7: {x:?}");
+        click_pt(&mut app, &ctx, x[0]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.snap_custom_presets.is_empty(),
+            "tail-popup delete is consumed in the same frame"
+        );
+        assert!(
+            app.q_custom.is_none() && app.snap_custom.is_none(),
+            "picks that held 1/7 fell back"
+        );
+        assert!(
+            app.status.contains("deleted saved fraction 1/7"),
+            "delete echo: {}",
+            app.status
+        );
+        // Source polarity (concat-split needles, v243 idiom — `prod` stops
+        // at `\nmod tests` so this pin's own literals stay out of the
+        // scan): the PRODUCTION order, not just the painted galleys — the
+        // q combo sits AFTER the snap combo AND the zoom slider, and the
+        // del consumption rides AFTER the q combo (same-frame delete).
+        // Each leg is sabotage-proven separately (battery S1-S5).
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
+        let region = v86_fn_region(prod, "fn grid_toolbar(");
+        let iq = region
+            .find(concat!("from_id_salt(", "\"q_sub_cb\""))
+            .expect("q combo in the toolbar");
+        let iz = region
+            .find(concat!("Slider::", "new(&mut app.px_per_sec"))
+            .expect("zoom slider in the toolbar");
+        let isnap = region
+            .find(concat!("from_id_salt(", "\"snap_sub_cb\""))
+            .expect("snap combo in the toolbar");
+        assert!(
+            isnap < iq && iz < iq,
+            "quantize combo must sit after snap AND zoom in the row: snap {isnap} zoom {iz} quantize {iq}"
+        );
+        let ic = region
+            .find(concat!("if let Some(n) = ", "del {"))
+            .expect("del consumption in the toolbar");
+        assert!(
+            ic > iq,
+            "the del consumption must follow the q combo (same-frame delete): consume {ic} vs combo {iq}"
         );
     }
 
@@ -126968,9 +127097,11 @@ mod tests {
         let (q, sn) = (app.q_label(), app.snap_label());
         let cur = if which == 0 { &q } else { &sn };
         let cbs = galley_centers(app, ctx, cur, true);
-        // equal labels = two galleys in x order (quantize left of snap);
-        // different labels = this combo's text is unique in the header
-        let pick = if q == sn { which } else { 0 };
+        // equal labels = two galleys in x order — since v1022 the row TAIL
+        // carries the quantize combo, so SNAP is the left galley (which:
+        // 0 = quantize, 1 = snap — the index flips); different labels =
+        // this combo's text is unique in the header
+        let pick = if q == sn { 1 - which } else { 0 };
         assert!(cbs.len() > pick, "header combo paints {cur:?}: {cbs:?}");
         click_pt(app, ctx, cbs[pick]);
         frame(app, ctx, vec![]);
