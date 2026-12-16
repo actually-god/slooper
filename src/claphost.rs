@@ -1922,6 +1922,28 @@ struct RtState {
     in_ports_arr: Vec<ffi::ClapAudioBuffer>,
 
     out_buf: ffi::ClapAudioBuffer,
+    /// v1023 (card t_18c8b380): the per-block output-port array the process
+    /// call presents — length == the plugin's DECLARED output-port count
+    /// (process.h: "Audio buffers, they must have the same count as
+    /// specified by clap_plugin_audio_ports->count()"; pre-v1023 the host
+    /// passed count 1 + this one `out_buf` and a 2+-port plugin indexing
+    /// audio_outputs[k] for k >= 1 read/wrote past the single entry = UB).
+    /// Entry 0 = the main output (a copy of `out_buf`, wired once at open —
+    /// nothing rewrites it); entries 1.. = the declared extra ports, each a
+    /// pre-sized zero-filled silent buffer (the plugin WRITES outputs, so
+    /// they are real memory, not null-data descriptors). EMPTY = the
+    /// no-audio-ports-extension / zero-declared-outputs compat path (the
+    /// historic single `out_buf`, count 1). Sized ONCE at open; the RT
+    /// thread never grows, rewrites, or allocates it.
+    out_ports_arr: Vec<ffi::ClapAudioBuffer>,
+    /// v1023: sample memory for the silent extra-output buffers — one
+    /// `chans × VST_BLOCK` zero block per extra port, owned here for the
+    /// entry's lifetime. `out_ports_arr[k].data32` points into
+    /// `extra_out_chans[k-1]`, whose heap the per-channel pointers index
+    /// (all wired post-Arc, like in_chans/out_chans — the RtState never
+    /// moves afterwards).
+    extra_out_data: Vec<Vec<f32>>,
+    extra_out_chans: Vec<Vec<*mut f32>>,
     /// Event pool: reserved to capacity at open, never reallocated.
     ev_pool: Vec<EvSlot>,
     /// Events staged for the current block (index into `ev_pool`).
@@ -2428,14 +2450,30 @@ impl ClapStageEntry {
             }
             None => std::ptr::null(),
         };
+        // v1023 (card t_18c8b380): the outputs are the index-mapped array
+        // in RtState::out_ports_arr — length == the plugin's DECLARED
+        // output-port count (process.h requires audio_outputs_count ==
+        // audio-ports->count(false); pre-v1023 the count lied — always 1 —
+        // and a 2+-port plugin indexing audio_outputs[k] for a declared
+        // port k >= count read/wrote past the host's single entry = UB).
+        // Entry 0 is the main output (drained from stage_ol by the caller);
+        // the extra entries are pre-sized silent buffers the plugin may
+        // write and the host never drains. An EMPTY array = the
+        // no-audio-ports-extension compat path: the historic single
+        // buffer, count 1.
+        let (out_ptr, out_count) = if s.out_ports_arr.is_empty() {
+            (&mut s.out_buf as *mut ffi::ClapAudioBuffer, 1u32)
+        } else {
+            (s.out_ports_arr.as_mut_ptr(), s.out_ports_arr.len() as u32)
+        };
         let mut proc = ffi::ClapProcess {
             steady_time: s.abs_processed,
             frames_count: frames,
             transport,
             audio_inputs: if ninputs > 0 { s.in_ports_arr.as_ptr() } else { std::ptr::null() },
-            audio_outputs: &mut s.out_buf,
+            audio_outputs: out_ptr,
             audio_inputs_count: ninputs,
-            audio_outputs_count: 1,
+            audio_outputs_count: out_count,
             in_events: &s.in_list,
             out_events: &s.out_list,
         };
@@ -3315,6 +3353,16 @@ fn open_inner(
     // fed ports), which a port-indexing plugin reads as UB.
     let mut sc_channels = 0usize;
     let mut out_channels = 2u32;
+    // v1023 (card t_18c8b380): the DECLARED output-port count and the
+    // extra ports' declared channel counts — read once here (the audio-ports
+    // scan runs while the plugin is deactivated, per audio-ports.h; slooper
+    // never deactivates in place, so the configuration is stable for the
+    // entry's lifetime) so open can pre-size the presented output-port
+    // array. process.h: the buffers must have the same count as
+    // count(false); pre-v1023 the count itself was dropped and the process
+    // call always passed 1 (UB for 2+-port plugins — card t_18c8b380).
+    let mut out_ports_declared = 0u32;
+    let mut out_extra_chans: Vec<u32> = Vec::new();
     if !ports_ext.is_null() {
         in_ports = unsafe { ((*ports_ext).count)(plugin, true) };
         if in_ports == 2 {
@@ -3330,9 +3378,23 @@ fn open_inner(
         }
         let nout = unsafe { ((*ports_ext).count)(plugin, false) };
         if nout > 0 {
+            out_ports_declared = nout;
             let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
             if unsafe { ((*ports_ext).get)(plugin, 0, false, &mut info) } {
                 out_channels = info.channel_count.clamp(1, 2);
+            }
+            // v1023: the EXTRA ports (index 1..nout) — declared channel
+            // counts for the silent-buffer staging; 0 = port unreadable
+            // (its entry stays null-data, see the out_ports_arr wiring).
+            for k in 1..nout {
+                let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
+                out_extra_chans.push(
+                    if unsafe { ((*ports_ext).get)(plugin, k, false, &mut info) } {
+                        info.channel_count
+                    } else {
+                        0
+                    },
+                );
             }
         }
     }
@@ -3460,6 +3522,11 @@ fn open_inner(
             latency: 0,
             constant_mask: 0,
         },
+        // v1023: wired post-Arc below (the silent extra-output buffers
+        // carry self-referential channel pointers).
+        out_ports_arr: Vec::new(),
+        extra_out_data: Vec::new(),
+        extra_out_chans: Vec::new(),
         ev_pool,
         ev_count: 0,
         // v750: sized to the pool, which bounds it (`ev_count < EV_POOL_CAP`):
@@ -3542,6 +3609,68 @@ fn open_inner(
         if s.out_buf.channel_count == 1 {
             s.out_chans.truncate(1);
             s.out_buf.data32 = s.out_chans.as_mut_ptr();
+        }
+        // v1023 (card t_18c8b380): build the presented output-port array —
+        // one entry per DECLARED output port (process.h: the buffers must
+        // have the same count as audio-ports->count(false); pre-v1023 the
+        // process call passed count 1 + the single `out_buf` and a 2+-port
+        // plugin indexing audio_outputs[k] for k >= 1 read/wrote past it =
+        // UB). Entry 0 = the main output (the wired `out_buf`, unchanged —
+        // the caller still drains stage_ol). Every extra declared port gets
+        // a pre-sized ZERO-FILLED buffer: the plugin WRITES its outputs, so
+        // a null-data descriptor would segfault every descriptor-trusting
+        // plugin (the v1021 INPUT side could present null-data because the
+        // plugin only READS there). Ports whose declared info was
+        // unreadable (get() failed -> chans 0) or that exceed the 256 KiB
+        // staging budget stay null-data: a plugin that
+        // cannot describe its port cannot be staged for. The host drains
+        // port 0 only; the extra buffers' contents are never consumed.
+        // Sized ONCE here — process_block only reads the array (RT-alloc-
+        // free, rewrite-free).
+        if out_ports_declared > 0 {
+            let null_entry = || ffi::ClapAudioBuffer {
+                data32: std::ptr::null_mut(),
+                data64: std::ptr::null_mut(),
+                channel_count: 0,
+                latency: 0,
+                constant_mask: 0,
+            };
+            let mut arr: Vec<ffi::ClapAudioBuffer> =
+                Vec::with_capacity(out_ports_declared as usize);
+            // entry 0: the main output (wired above; field-wise copy —
+            // ClapAudioBuffer is not Copy, the same shape every other
+            // buffer literal in this module uses).
+            arr.push(ffi::ClapAudioBuffer {
+                data32: s.out_buf.data32,
+                data64: s.out_buf.data64,
+                channel_count: s.out_buf.channel_count,
+                latency: s.out_buf.latency,
+                constant_mask: s.out_buf.constant_mask,
+            });
+            let mut budget = 256 * 1024; // v1023: staging budget (bytes) — bounds a pathological port declaration's open-time allocation
+            for &chans in out_extra_chans.iter() {
+                let need = chans as usize * VST_BLOCK * std::mem::size_of::<f32>();
+                if chans == 0 || need > budget {
+                    arr.push(null_entry());
+                    continue;
+                }
+                budget -= need;
+                let mut data = vec![0.0f32; chans as usize * VST_BLOCK];
+                let mut chans_ptr: Vec<*mut f32> = (0..chans as usize)
+                    .map(|c| data.as_mut_ptr().add(c * VST_BLOCK))
+                    .collect();
+                let ptr = chans_ptr.as_mut_ptr();
+                s.extra_out_data.push(data);
+                s.extra_out_chans.push(chans_ptr);
+                arr.push(ffi::ClapAudioBuffer {
+                    data32: ptr,
+                    data64: std::ptr::null_mut(),
+                    channel_count: chans,
+                    latency: 0,
+                    constant_mask: 0,
+                });
+            }
+            s.out_ports_arr = arr;
         }
         s.in_list.ctx = &mut s.inbuf_data as *mut InBuf as *mut c_void;
     }
@@ -6157,6 +6286,98 @@ pub(crate) mod tests {
         let c = std::fs::read_to_string(format!("{root}/src/claphost.rs")).unwrap();
         for needle in ["clap-gui` owner thread", "NO plugin-delay compensation"] {
             assert!(c.contains(needle), "claphost module doc lost {needle:?}");
+        }
+    }
+
+    /// v1023 (card t_18c8b380): the committed 3-output-port CLAP fixture
+    /// (BOTH OSes run the committed binary — v520/v710 doctrine; CI never
+    /// compiles C).
+    fn v1023_fixture() -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v1023")
+            .join(if cfg!(windows) { "v1023-3out-win.clap" } else { "v1023-3out.clap" });
+        assert!(
+            p.is_file(),
+            "v1023 fixture missing: {} (run scripts/porting/v1023_build_fixtures.sh)",
+            p.display()
+        );
+        p
+    }
+
+    /// v1023 (card t_18c8b380): the process call must present EXACTLY the
+    /// plugin's DECLARED output-port count (clap process.h: "Audio buffers,
+    /// they must have the same count as specified by
+    /// clap_plugin_audio_ports->count()"), every extra entry must arrive as
+    /// a REAL writable silent buffer (the plugin WRITES outputs — a
+    /// null-data descriptor there segfaults every descriptor-trusting
+    /// plugin), and the main output must still drain sample-exactly.
+    /// PRE-FIX this is RED three ways: the host passed count 1 (id 10 reads
+    /// 1.0, not 3.0), the extra entries were never presented (id 11 reads
+    /// 0.0 writable, id 14 reads 0 aux writes), and the fixture's echo
+    /// still drained (id 12 > 0 — the pre-fix path fed port 0 fine).
+    #[test]
+    fn v1023_clap_audio_outputs_count_matches_declared_ports() {
+        let p = v1023_fixture();
+        let e = open(&p, Some("com.slooper.fixture-3out"), 48_000, None, None)
+            .expect("v1023 3-out clap opens");
+        let n = crate::vsthost::VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let mut outp = vec![-999.0f32; n];
+        crate::vsthost::StageEntry::process(&*e, &inp, &mut outp);
+        // Vacuity guard: the plugin actually ran.
+        assert!(e.plug_value(13).unwrap_or(0.0) >= 1.0, "fixture processed a block");
+        // THE fix: the presented count == the DECLARED port count (3).
+        assert_eq!(
+            e.plug_value(10),
+            Some(3.0),
+            "audio_outputs_count must equal the declared 3 output ports"
+        );
+        // Every extra declared port arrived as a real writable buffer...
+        assert_eq!(e.plug_value(11), Some(2.0), "both extra ports presented writable");
+        // ...and this fixture DID write them (non-vacuous)...
+        assert!(e.plug_value(14).unwrap_or(0.0) > 0.0, "aux outputs were written");
+        // ...no null-data descriptor among the declared ports.
+        assert_eq!(e.plug_value(15), Some(0.0), "no null-data extra entry");
+        // Main output drains sample-exactly (the echo); aux energy never leaks.
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((outp[i] - inp[i]).abs());
+        }
+        assert!(worst < 1e-5, "main output != sample-exact echo (worst {worst})");
+        assert!(e.plug_value(12).unwrap_or(0.0) > 0.0, "main feed observed");
+    }
+
+    /// v1023: the committed Windows twin is a PE32+ DLL exporting
+    /// clap_entry (byte-level checks run on BOTH lanes so Linux CI guards
+    /// the binary; the selector assert only bites on Windows) — the v261
+    /// t_51dc050f doctrine applied to the 3-out fixture.
+    #[test]
+    fn v1023_win_3out_clap_fixture_is_committed_pe_with_entry() {
+        let w = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1023/v1023-3out-win.clap");
+        let b = std::fs::read(&w).expect("committed v1023 Windows CLAP fixture");
+        assert_eq!(&b[..2], b"MZ", "DOS header");
+        let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(&b[pe..pe + 4], b"PE\0\0", "PE signature");
+        let machine = u16::from_le_bytes(b[pe + 4..pe + 6].try_into().unwrap());
+        assert_eq!(machine, 0x8664, "x86-64 machine");
+        let chars = u16::from_le_bytes(b[pe + 22..pe + 24].try_into().unwrap());
+        assert_ne!(chars & 0x2000, 0, "IMAGE_FILE_DLL");
+        assert!(b.windows(10).any(|x| x == b"clap_entry"), "exports clap_entry");
+        assert!(
+            b.windows(24).any(|x| x == b"com.slooper.fixture-3out"),
+            "carries the 3-out descriptor"
+        );
+        if cfg!(windows) {
+            assert_eq!(v1023_fixture(), w, "Windows selects the PE twin");
+            let e = open(&w, Some("com.slooper.fixture-3out"), 48_000, None, None)
+                .expect("PE fixture loads via LoadLibrary");
+            let n = crate::vsthost::VST_BLOCK;
+            crate::vsthost::StageEntry::process(&*e, &vec![0.0f32; n], &mut vec![0.0f32; n]);
+            assert_eq!(
+                e.plug_value(10),
+                Some(3.0),
+                "PE twin presents the declared 3 output ports too"
+            );
         }
     }
 }
