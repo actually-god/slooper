@@ -1529,6 +1529,77 @@ mod v461_repaint_tests {
 }
 
 #[cfg(test)]
+mod convolver_tests {
+    use super::*;
+
+    #[test]
+    fn v998_convolver_generic_editor_preserves_params() {
+        let stem = "convolver";
+        let dir = std::env::temp_dir().join(format!("v998fx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("convolver.rs"), include_str!("../effects/convolver.rs")).unwrap();
+        let mut reg = fx::Registry::open(dir.clone());
+        reg.rescan();
+        let desc = reg.desc(stem).expect("bundled Convolver must load").clone();
+        let saved = [3.0, 0.25, 1.5, 8000.0];
+        let prior_dir = std::env::var_os("SLOOPER_IMPULSES_DIR");
+        std::env::set_var("SLOOPER_IMPULSES_DIR", dir.join("impulses"));
+        let inst = reg.create_instance(stem, 48_000.0, &saved);
+        match prior_dir {
+            Some(path) => std::env::set_var("SLOOPER_IMPULSES_DIR", path),
+            None => std::env::remove_var("SLOOPER_IMPULSES_DIR"),
+        }
+        let inst = inst.expect("Convolver instance");
+        let mut ed = FxEditor::new(0, 0, stem.into(), desc, inst, reg.gui(stem), 48_000.0, dir.clone());
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |ed: &mut FxEditor, events| {
+            time += 1.0 / 60.0;
+            KIT_PROBE.lock().unwrap().borrow_mut().clear();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| body(ui, ed));
+            out.textures_delta.clear();
+        };
+        frame(&mut ed, vec![]);
+        frame(&mut ed, vec![]);
+        let rows = KIT_PROBE.lock().unwrap().borrow().clone();
+        let labels: Vec<_> = rows.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["ir (index)", "mix", "gain", "damp Hz"]);
+        assert!(ed.pending.is_empty(), "opening the editor must not rewrite saved values");
+        for (k, value) in saved.into_iter().enumerate() {
+            assert_eq!(ed.inst.param(k), value);
+        }
+
+        let mix = rows[1].1;
+        let pos = egui::pos2(mix.min.x + 80.0, mix.center().y);
+        for pressed in [true, false] {
+            frame(&mut ed, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let mix = ed.inst.param(1);
+        assert!(mix > saved[1], "pointer input must edit the generic mix slider");
+        assert_eq!(ed.pending.last(), Some(&(1, mix)), "edited value must reach the persistence queue");
+        for k in [0, 2, 3] {
+            assert_eq!(ed.inst.param(k), saved[k]);
+        }
+        // The baseline already draws auto rows; this assertion distinguishes
+        // no GUI export from a GUI export whose create callback declines.
+        let has_gui = reg.gui(stem).is_some();
+        KIT_PROBE.lock().unwrap().borrow_mut().clear();
+        drop(ed);
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir); // mapped DLL may outlive the test
+        assert!(!has_gui, "Convolver must not export an unreachable custom editor");
+    }
+}
+
+#[cfg(test)]
 mod preset_name_tests {
     use super::*;
 
