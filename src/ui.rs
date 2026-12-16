@@ -5710,10 +5710,10 @@ impl App {
         }
     }
 
-    /// v363: grid clip nudge — every selected clip moves one snap unit
-    /// (Shift = one bar) earlier/later; snap OFF = one sample. The group
-    /// keeps its spacing: a move that would push the earliest clip before
-    /// the timeline start is clamped for ALL members.
+    /// v363/v995: grid clip nudge — the earliest selected clip steps to the
+    /// adjacent custom snap line, or moves by the built-in subdivision
+    /// (Shift = one bar, snap OFF = one sample). One shared, start-clamped
+    /// delta preserves the group's spacing.
     fn nudge_clips(&mut self, dir: i32, coarse: bool) {
         if self.sel_clips.is_empty() || self.drag_clip.is_some() || self.clip_resize.is_some() {
             if self.sel_clips.is_empty() {
@@ -5731,7 +5731,6 @@ impl App {
         } else {
             (1.0, "1 sample".to_string())
         };
-        let step = unit.round().max(1.0) as i64;
         let ids: Vec<ClipId> = self.sel_clips.clone();
         let min_pos = ids
             .iter()
@@ -5739,10 +5738,22 @@ impl App {
             .map(|cl| cl.pos)
             .min();
         let Some(min_pos) = min_pos else { return };
-        let mut d = dir as i64 * step;
-        if d < 0 {
-            d = -(step.min(min_pos as i64));
-        }
+        let start = min_pos as i64;
+        let d = if !coarse && self.snap_on && self.snap_custom.is_some() && unit >= 1.0 {
+            // Compare the rounded sample, not the float line: rounding can
+            // put an already aligned clip on either side of that float.
+            let k = (start as f64 / unit).round();
+            let near = (k * unit).round() as i64;
+            let target = if (dir > 0 && near > start) || (dir < 0 && near < start) {
+                near
+            } else {
+                ((k + f64::from(dir)) * unit).round() as i64
+            };
+            target - start
+        } else {
+            dir as i64 * unit.round().max(1.0) as i64
+        };
+        let d = d.max(-start);
         if d == 0 {
             self.status = "nudge: already at the timeline start".into();
             return;
@@ -5770,8 +5781,9 @@ impl App {
         }
     }
 
-    /// v363: piano-roll nudge — Left/Right move the selected notes one
-    /// snap step (Shift = a beat) earlier/later, Up/Down one semitone
+    /// v363: piano-roll nudge — Left/Right move the selected notes to the
+    /// next/previous GRID line of the snap step (Shift = a beat)
+    /// earlier/later, Up/Down one semitone
     /// (Shift = an octave, the PageUp/Down amount). The group clamps AS A
     /// GROUP at tick 0 and at the keybed, so chords keep their shape, and
     /// the v308 same-pitch overlap seam runs afterwards (a nudged note
@@ -5790,16 +5802,29 @@ impl App {
             self.status = "nudge: select notes first \u{b7} arrows move them (Shift = coarse)".into();
             return;
         }
-        let step_ticks: i64 = if self.snap_on {
-            quantize::denom_ticks(PPQ as u32, self.snap_denom()) as i64
-        } else {
-            1
-        };
         let (mut dt, mut dn) = (0i64, 0i64);
         if dx != 0 {
-            let step = if coarse { PPQ as i64 } else { step_ticks };
             let min_start = ids.iter().map(|i| roll.pat.notes[*i].start as i64).min().unwrap_or(0);
-            dt = (dx as i64 * step).max(-min_start);
+            if coarse {
+                // Shift = a beat: an exact integer step, no grid rounding.
+                dt = (dx as i64 * PPQ as i64).max(-min_start);
+            } else if self.snap_on {
+                // v992 (card t_7d0940f3): nudge to the next/previous GRID
+                // LINE, never an additive rounded step. The old
+                // `denom_ticks` integer step (1/7 -> 274, true 1920/7 =
+                // 274.29) accumulated: seven nudges walked to 1918, off
+                // every line the float snap/draw grid uses (line 7 = 1920).
+                // Stepping from the group's earliest note with ONE uniform
+                // dt self-heals off-grid notes and keeps chord/selection
+                // spacing; built-in fractions have integer line widths, so
+                // they move exactly as before.
+                let step_f = quantize::denom_step_f(PPQ as u32, self.snap_denom());
+                let target = quantize::step_to_grid_line(min_start, step_f, dx);
+                dt = (target - min_start).max(-min_start);
+            } else {
+                // Snap off: one tick, exact (the roll's free step).
+                dt = (dx as i64).max(-min_start);
+            }
         }
         if dy != 0 {
             let step = if coarse { 12 } else { 1 };
@@ -5987,10 +6012,10 @@ impl App {
     }
 
     /// v363: automation-manager nudge — the SELECTED curve node. Left/Right
-    /// move its time one snap unit of the manager's own selector (snap off:
-    /// a beat in bars mode, 10 ms in seconds mode; Shift = a bar), Up/Down
-    /// its value 1 % of the target range (Shift = 10 %). Clamped between the
-    /// neighbouring nodes and the target range exactly like a drag.
+    /// move its time by the manager's snap unit (custom 1/N walks its grid
+    /// lines; snap off: a beat in bars mode, 10 ms in seconds mode; Shift =
+    /// a bar). Up/Down move its value 1 % of the range (Shift = 10 %).
+    /// Clamped between the neighbouring nodes and the target range like a drag.
     fn auto_nudge(&mut self, dx: i32, dy: i32, coarse: bool) {
         let sr = self.sample_rate.max(1);
         let bpm = self.bpm();
@@ -6017,9 +6042,24 @@ impl App {
             } else {
                 sr as f64 / 100.0
             };
-            let step = unit.round().max(1.0) as i64;
             let old = ed.nodes[idx].t;
-            let new = (old + dx as i64 * step).clamp(lo.min(hi), hi.max(lo));
+            let target = if !coarse && ed.snap_on && ed.snap_custom.is_some() {
+                // Find the nearest line before storage rounding. If that
+                // line's sample is not strictly ahead, take the adjacent one.
+                // With at least one sample per line, neither can be skipped.
+                let pitch = unit.max(1.0);
+                let k = (old as f64 / pitch).round();
+                let line = (k * pitch).round() as i64;
+                if (dx > 0 && line > old) || (dx < 0 && line < old) {
+                    line
+                } else {
+                    ((k + dx.signum() as f64) * pitch).round() as i64
+                }
+            } else {
+                let step = unit.round().max(1.0) as i64;
+                old + dx as i64 * step
+            };
+            let new = target.clamp(lo.min(hi), hi.max(lo));
             if new == old {
                 self.status = "nudge: node is against its neighbour / the curve end".into();
                 return;
@@ -16430,9 +16470,14 @@ impl App {
         let y_of = |v: f32| {
             rect.max.y - ((v - rmin) / (rmax - rmin).max(1e-9)).clamp(0.0, 1.0) * rect.height()
         };
+        let custom_snap = ed.snap_on && ed.snap_custom.is_some();
         let t_of = |x: f32| {
             let raw = ((x - rect.min.x) / rect.width()) as f64 * len as f64;
-            let q = if snap_beat {
+            let q = if snap_beat && custom_snap {
+                // Match custom arrow-nudge: round the line, not its pitch.
+                let pitch = snap_u.max(1.0);
+                ((raw / pitch).round() * pitch).round()
+            } else if snap_beat {
                 (raw / snap_u).round() * snap_u
             } else {
                 raw.round()
@@ -19041,11 +19086,9 @@ impl App {
                         .on_hover_text("Snap every note onto the quantize grid")
                         .clicked()
                     {
-                        // t_2df579a7: `denom_ticks` takes ticks per BEAT (PPQ);
-                        // the old `PPQ*4` snapped to 4x the selected grid.
-                        let step = quantize::denom_ticks(PPQ as u32, self.q_denom());
+                        let step = quantize::denom_step_f(PPQ as u32, self.q_denom());
                         let n = roll.pat.notes.len();
-                        roll.pat.quantize_grid(step, true);
+                        roll.pat.quantize_fractional_grid(step);
                         roll.changed = true;
                         self.status = format!("quantized {n} note(s) to {}", self.q_label());
                     }
@@ -30071,14 +30114,9 @@ impl App {
                             d.2 = false;
                         }
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").on_hover_text("rename the file on disk").clicked() {
-                            apply = true;
-                        }
-                        if ui.button("Cancel").on_hover_text("keep the old name").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    if ui.button("Apply").on_hover_text("rename the file on disk").clicked() {
+                        apply = true;
+                    }
                     if let Some(d) = self.rack_rename.as_mut() {
                         d.1 = draft.clone();
                     }
@@ -30118,9 +30156,6 @@ impl App {
                     re.request_focus();
                     if ui.button("Create").on_hover_text("create the sub-folder").clicked() {
                         create = true;
-                    }
-                    if ui.button("Cancel").on_hover_text("close without creating").clicked() {
-                        cancel = true;
                     }
                     if re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         create = true;
@@ -30176,14 +30211,9 @@ impl App {
                         re.request_focus();
                         self.value_dialog_focus = false;
                     }
-                    ui.horizontal(|ui| {
-                        if ui.button("Apply").on_hover_text("commit the typed value").clicked() {
-                            apply = true;
-                        }
-                        if ui.button("Cancel").on_hover_text("keep the current value").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    if ui.button("Apply").on_hover_text("commit the typed value").clicked() {
+                        apply = true;
+                    }
                     // Persist the LIVE edit buffer: egui writes the in-progress
                     // text back into `txt` every frame, and the next frame
                     // clones it fresh from self.value_dialog — without storing
@@ -52877,6 +52907,40 @@ mod tests {
     }
 
     #[test]
+    fn v994_roll_quantize_button_uses_drawn_fractional_lines() {
+        let mut app = headless_app("v994rollq");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        open_roll_headless(&mut app, &ctx);
+        app.q_custom = Some(7);
+        app.snap_custom_presets.push(7);
+        assert_eq!(app.q_denom(), 7);
+        // (raw start, raw duration, snapped start, snapped duration).
+        // The rounded 1/7 lines are 0, 274, 549, 823, …, 1920.
+        let cases = [
+            (548, 548, 549, 549), // line two, not 2 × round(1920/7)
+            (0, 1, 0, 274),      // preserve zero, enforce a one-step minimum
+            (275, 273, 274, 274),
+            (137, 137, 274, 274), // equal distance to the first two stored lines
+            (1918, 120, 1920, 274),
+        ];
+        app.piano_roll.as_mut().unwrap().pat.notes = cases.iter().enumerate()
+            .map(|(i, &(start, len, _, _))| crate::midipat::Note {
+                ch: 0, note: 60 + i as u8, vel: 100, press: 0, start, len, bend: None,
+            }).collect();
+        let q = galley_at_last(&mut app, &ctx, "quantize").expect("quantize button").center();
+        click_pt(&mut app, &ctx, q);
+        assert_eq!(app.status, "quantized 5 note(s) to 1/7");
+        let pat = &app.piano_roll.as_ref().unwrap().pat;
+        assert_eq!(pat.notes.len(), cases.len());
+        for (i, (start, len, want_start, want_len)) in cases.into_iter().enumerate() {
+            let n = pat.notes.iter().find(|n| n.note == 60 + i as u8).unwrap();
+            assert_eq!((n.start, n.len), (want_start, want_len), "start {start}, duration {len}");
+        }
+        assert_eq!(pat.len_ticks, 2194, "roll still ends at the last note's tail");
+    }
+
+    #[test]
     fn piano_roll_save_writes_asset_and_clip() {
         let mut app = headless_app("rollsave");
         let ctx = egui::Context::default();
@@ -65031,7 +65095,7 @@ mod tests {
 
     /// The native-plugin editor title names the effect and the TRACK
     /// (never the pre-v0.2 "loop N" wording), and with zero saved presets
-    /// the preset strip says so instead of offering a dead Load/picker.
+    /// the preset strip says so without opening an empty picker.
     #[test]
     fn v25_fx_editor_title_and_preset_guard() {
         let mut app = headless_app("v25fxtitle");
@@ -65051,8 +65115,7 @@ mod tests {
             1,
             "editor title names the effect + track (no pre-v0.2 'loop N'): {title:?}"
         );
-        // Zero presets: the strip states reality; the old code showed an
-        // empty picker plus a Load button whose only reply was a scold.
+        // Zero presets: keep the picker's empty-state copy visible.
         assert_eq!(
             v25_hits(&mut app, &ctx, "\u{2014} none saved \u{2014}").len(),
             1,
@@ -78454,6 +78517,80 @@ mod tests {
         app.open_fx_editor(0, 0);
         frame(&mut app, &ctx, vec![]);
         (app, ctx)
+    }
+
+    /// Use a private preset folder without changing the bundled scripts or
+    /// the shared effects registry used by the other headless tests.
+    fn native_fx_picker_fixture(app: &mut App) -> f32 {
+        let ed = app.fx_editor.take().expect("native FX editor open");
+        let dir = crate::paths::data_dir().join("native-fx-picker-fixture");
+        fx::ensure_user_presets_dir(&dir).unwrap();
+        let name = "Picker test preset";
+        let param = &ed.desc.params[0];
+        let target = param.max;
+        let json = fx::preset_to_json(&ed.stem, name, &[(param.label.clone(), target)]).unwrap();
+        std::fs::write(fx::user_preset_path(&dir, &ed.stem, name), json).unwrap();
+        app.fx_editor = Some(Box::new(crate::fxgui::FxEditor::new(
+            ed.loop_i, ed.slot, ed.stem.clone(), ed.desc.clone(), ed.inst.clone(),
+            app.fx_registry.gui(&ed.stem), app.sample_rate as f64, dir,
+        )));
+        target
+    }
+
+    fn native_fx_preset_galley(
+        app: &mut App, ctx: &egui::Context, label: &str, order: egui::Order,
+    ) -> Option<egui::Pos2> {
+        let mut out = ctx.run_ui(v307_raw(), |ui| app.ui_root(ui));
+        let hit = out.shapes.iter().find_map(|shape| {
+            let egui::epaint::Shape::Text(text) = &shape.shape else { return None };
+            let pos = text.pos + text.galley.rect.center().to_vec2();
+            (text.galley.text() == label && shape.clip_rect.contains(pos)
+                && ctx.layer_id_at(pos).is_some_and(|layer| layer.order == order))
+                .then_some(pos)
+        });
+        ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.textures_delta.clear();
+        hit
+    }
+
+    fn click_native_fx_preset(app: &mut App, ctx: &egui::Context, selected_text: &str) {
+        // Once loaded, the in-editor status also contains the preset name.
+        let combo = native_fx_preset_galley(app, ctx, selected_text, egui::Order::Middle)
+            .expect("native preset picker painted");
+        frame(app, ctx, vec![moved(combo)]);
+        click_pt(app, ctx, combo);
+        // The popup is registered after the button's release frame.
+        frame(app, ctx, vec![]);
+        assert!(ctx.any_popup_open(), "the preset picker opens from {selected_text:?}");
+        let row = native_fx_preset_galley(app, ctx, "Picker test preset", egui::Order::Foreground)
+            .expect("preset row painted on the popup layer");
+        frame(app, ctx, vec![moved(row)]);
+        click_pt(app, ctx, row);
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v997_native_fx_preset_picker_reapplies_without_load_button() {
+        let (mut app, ctx) = open_script_fx_editor("v997nativefx", "vfilter");
+        let target = native_fx_picker_fixture(&mut app);
+        let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+        let previous = inst.param(0);
+        assert_ne!(previous, target, "the preset must make an observable edit");
+        click_native_fx_preset(&mut app, &ctx, "select…");
+        assert_eq!(inst.param(0), target, "choosing the preset applies it immediately");
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
+
+        // Set up a subsequent live edit without clearing the preset selection.
+        inst.set_param(0, previous);
+        click_native_fx_preset(&mut app, &ctx, "Picker test preset");
+        assert_eq!(inst.param(0), target, "selecting the same row reapplies the preset");
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
+
+        assert!(native_fx_preset_galley(&mut app, &ctx, "Save", egui::Order::Middle).is_some());
+        assert!(
+            native_fx_preset_galley(&mut app, &ctx, "Load", egui::Order::Middle).is_none(),
+            "the native editor must not paint a second Load control"
+        );
     }
 
     #[test]
@@ -100858,6 +100995,71 @@ mod tests {
         assert!(app.value_dialog.is_none(), "apply closes the dialog");
     }
 
+    #[test]
+    fn v602_small_dialog_dismissal_completeness() {
+        let mut app = headless_app("v602-dialogs");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let samples = std::env::temp_dir().join("sp-uity-v602-dialogs").join("samples");
+        let source = samples.join("original.wav");
+        v28_wav(&samples, "original.wav");
+        app.rack[0].path = samples.to_string_lossy().into_owned();
+        let edited_file = samples.join("renamed.wav");
+        let new_folder = samples.join("new-folder");
+        let old_value = app.trk_vol[0];
+        let new_value = if old_value == 100 { "50" } else { "100" };
+
+        // Scan the actual dialogs, then exercise both surviving dismissal
+        // paths. Seed drafts directly to isolate cancellation from launchers.
+        for (title, id, submit) in [
+            ("Rename asset", "rack_rename_win", "Apply"),
+            ("New sub-folder", "rack_newsub_win", "Create"),
+            ("Set value", "value_dialog", "Apply"),
+        ] {
+            for via_x in [true, false] {
+                match id {
+                    "rack_rename_win" => {
+                        app.rack_rename = Some((source.to_string_lossy().into_owned(), "renamed".into(), true));
+                    }
+                    "rack_newsub_win" => app.rack_newsub = Some((0, "new-folder".into())),
+                    "value_dialog" => {
+                        app.value_dialog = Some((0, "track.vol".into(), new_value.into()));
+                        app.value_dialog_focus = true;
+                    }
+                    _ => unreachable!(),
+                }
+                frame(&mut app, &ctx, vec![]);
+                assert!(!galleys_all(&mut app, &ctx, submit).is_empty(), "{title} still offers {submit}");
+                assert!(galleys_all(&mut app, &ctx, "Cancel").is_empty(), "{title} still paints Cancel");
+                let title_center = galley_at_last(&mut app, &ctx, title).expect("dialog title").center();
+                if via_x {
+                    let layer = ctx.layer_id_at(title_center).expect("dialog title layer");
+                    assert_eq!(layer.id, egui::Id::new(id));
+                    let window = ctx.memory(|m| m.area_rect(layer.id)).expect("dialog frame");
+                    // egui's title X is a vector, in the last heading-sized slot.
+                    let style = ctx.global_style();
+                    let heading = egui::TextStyle::Heading.resolve(&style);
+                    let slot = ctx.fonts_mut(|f| f.row_height(&heading));
+                    let margin = egui::Frame::window(&style).total_margin().right;
+                    click_pt(&mut app, &ctx, egui::pos2(window.right() - margin - slot * 0.5, title_center.y));
+                } else {
+                    let esc = egui::Key::Escape;
+                    let mods = egui::Modifiers::NONE;
+                    frame_keys(&mut app, &ctx, vec![key_ev(esc, mods), key_up(esc, mods)]);
+                }
+                assert!(app.rack_rename.is_none() && app.rack_newsub.is_none() && app.value_dialog.is_none(),
+                    "{title} must close via {}", if via_x { "X" } else { "Escape" });
+                assert!(source.is_file() && !edited_file.exists() && !new_folder.exists(), "dismissal writes nothing");
+                assert_eq!(app.trk_vol[0], old_value, "dismissal keeps the current value");
+            }
+        }
+
+        app.rack_newsub = Some((0, "new-folder".into()));
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Create");
+        assert!(new_folder.is_dir() && app.rack_newsub.is_none(), "Create still commits");
+    }
+
     /// Palette home (ts-028 ask): every automation-curve / picker color
     /// lives ONLY in its named const — the const line exists exactly
     /// once, and the historical raw body forms never return.
@@ -119232,10 +119434,9 @@ mod tests {
         let (mut m, cm) = v307_rig("v307r_pre_m", "minimal");
         v307_fx_editor(&mut m, &cm);
         assert!(galley_at(&mut m, &cm, "user preset").is_none(), "minimal folds the caption");
-        // alternate path: the combo text + Load / Save / Delete remain.
-        // (the combo's own text is the caption's replacement: with no
-        // preset saved it reads "— none saved —", exactly as built-in)
-        for w in ["none saved", "Load", "Save", "Delete"] {
+        // The combo still applies presets; its own text takes the place of
+        // the caption. With no presets it says "— none saved —" in both themes.
+        for w in ["none saved", "Save", "Delete"] {
             assert!(
                 galleys_all_contain(&mut m, &cm, w),
                 "preset row still carries {w:?}"
@@ -119515,9 +119716,8 @@ mod tests {
         v307_reset();
     }
 
-    /// v307 AC5: plugin editor open / use / close — the stock editor opens
-    /// under minimal, its preset Save/Load buttons still answer, and closing
-    /// frees it.
+    /// v307 AC5: the stock editor opens under minimal, Save still answers,
+    /// the preset picker applies the selection, and closing frees the editor.
     #[test]
     fn v307_parity_plugin_open_save_close() {
         let (mut app, ctx) = v307_rig("v307fx", "minimal");
@@ -119532,18 +119732,13 @@ mod tests {
             galley_at_last(&mut app, &ctx, "type a preset name first").is_some(),
             "the Save click answers in the editor"
         );
-        // (A NAMED save is deliberately not driven here: it writes into the
-        // shared build-dir effects folder and would flip every later
-        // "zero presets" pin — v25_fx_editor_title_and_preset_guard. The
-        // named-save contract is pinned by the v25/v53 preset pins; this pin
-        // proves the minimal strip's Save button is live and answers.)
-        let b = galley_at_last(&mut app, &ctx, "Load").expect("Load button painted");
-        click_pt(&mut app, &ctx, b.center());
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            galley_at_last(&mut app, &ctx, "pick a preset first").is_some(),
-            "Load with nothing selected answers in the editor (v53)"
-        );
+        // A private fixture keeps the shared effects folder preset-free
+        // for other pins and lets us exercise the surviving picker.
+        let target = native_fx_picker_fixture(&mut app);
+        assert_ne!(app.fx_editor.as_ref().unwrap().inst.param(0), target);
+        click_native_fx_preset(&mut app, &ctx, "select…");
+        assert_eq!(app.fx_editor.as_ref().unwrap().inst.param(0), target);
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
         app.fx_editor = None;
         frame(&mut app, &ctx, vec![]);
         assert!(galley_at(&mut app, &ctx, "Save").map(|r| r.min.y < 60.0).unwrap_or(true), "editor closed");
@@ -122881,6 +123076,49 @@ mod tests {
         assert_eq!(app.arr.tracks[1].lanes[0].clips[0].pos, 90_000, "no drift at the wall");
     }
 
+    #[test]
+    fn v995_clip_arrow_nudge_walks_fractional_sample_lines() {
+        let (mut app, ctx) = v363_grid_app("v995-clip-nudge");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        app.snap_custom_presets = vec![7];
+        app.snap_custom = Some(7);
+        let unit = (60.0_f64 * 44_100.0 / 121.0) * 4.0 / 7.0;
+        assert_eq!(app.snap_unit(), unit, "rig: the saved 1/7 is active");
+        let spacing = 30_007;
+        let first = &mut app.arr.tracks[0].lanes[0].clips[0];
+        first.pos = 0;
+        let asset = first.asset;
+        app.arr.insert(1, 0, Clip::new(asset, spacing));
+        app.sel_clips = vec![(1, 0, 0), (0, 0, 0)];
+        let check_line = |app: &App, line: u32| {
+            let expected = (f64::from(line) * unit).round() as u64;
+            assert_eq!(v363_pos(app), expected, "earliest clip on line {line}");
+            assert_eq!(app.arr.tracks[1].lanes[0].clips[0].pos, expected + spacing);
+        };
+        for line in 1..=7 {
+            v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
+        assert_eq!(v363_pos(&app), 87_471, "seven 1/7 steps make one whole note");
+        for line in (0..7).rev() {
+            v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
+        v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        check_line(&app, 0);
+        assert_eq!(app.status, "nudge: already at the timeline start");
+
+        // A clip previously placed off-grid steps to the adjacent line in
+        // either direction, not to an offset copy of the snap grid.
+        for (key, line) in [(egui::Key::ArrowRight, 1), (egui::Key::ArrowLeft, 0)] {
+            app.arr.tracks[0].lanes[0].clips[0].pos = 9_000;
+            app.arr.tracks[1].lanes[0].clips[0].pos = 9_000 + spacing;
+            v363_key(&mut app, &ctx, key, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
+    }
+
     /// AC2: stay inert under a TextEdit, the palette (which owns Up/Down)
     /// and with Ctrl/Alt held (v210 guard); an empty selection echoes
     /// instead of silently doing nothing.
@@ -123037,6 +123275,72 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(egui::pos2(2.0, 2.0))]);
         v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
         assert_eq!(node(&app).t, t, "off-canvas arrows never move the curve");
+    }
+
+    #[test]
+    fn v996_automation_arrow_nudge_walks_custom_sample_grid() {
+        let (mut app, ctx, c) = v406_rig("v996-auto-nudge", true, "volume");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        let unit = 60.0 * 44_100.0 * 4.0 / (121.0 * 7.0);
+        let line = |k: i32| (k as f64 * unit).round() as i64;
+        let neighbour = line(8) + 10; // line 9 lies past this neighbour
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_custom = Some(7);
+            ed.len_samples = 200_000;
+            ed.nodes[1].t = neighbour;
+        }
+        frame_keys(&mut app, &ctx, vec![moved(c.center())]);
+        let time = |app: &App| app.auto_edit.as_ref().unwrap().nodes[0].t;
+        let right = |app: &mut App| v363_key(app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        let left = |app: &mut App| v363_key(app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+
+        for k in 1..=7 {
+            right(&mut app);
+            assert_eq!(time(&app), line(k), "ArrowRight to grid line {k}");
+        }
+        for k in (0..7).rev() {
+            left(&mut app);
+            assert_eq!(time(&app), line(k), "ArrowLeft to grid line {k}");
+        }
+        let blocked = "nudge: node is against its neighbour / the curve end";
+        left(&mut app);
+        assert_eq!(time(&app), 0);
+        assert_eq!(app.status, blocked);
+
+        // A freehand position just short of a line must not skip that line.
+        app.auto_edit.as_mut().unwrap().nodes[0].t = line(8) - 1;
+        right(&mut app);
+        assert_eq!(time(&app), line(8));
+        right(&mut app);
+        assert_eq!(time(&app), neighbour - 1);
+        right(&mut app);
+        assert_eq!(time(&app), neighbour - 1);
+        assert_eq!(app.status, blocked);
+        left(&mut app);
+        assert_eq!(time(&app), line(8), "step left from the off-grid clamp");
+    }
+
+    #[test]
+    fn v996_automation_canvas_snap_shares_nudge_lines() {
+        let (mut app, ctx, _) = v406_rig("v996-auto-canvas", true, "volume");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        let len = 48_000;
+        app.auto_edit.as_mut().unwrap().snap_custom = Some(7);
+        frame(&mut app, &ctx, vec![]);
+        let rect = app.auto_canvas_rect.expect("canvas registered");
+        let point = egui::pos2(rect.min.x + rect.width() * 12_496.0 / len as f32, rect.center().y);
+        click_pt(&mut app, &ctx, point);
+        frame_keys(&mut app, &ctx, vec![moved(point)]);
+        let selected_time = |app: &App| {
+            let ed = app.auto_edit.as_ref().unwrap();
+            ed.nodes[ed.sel].t
+        };
+        assert_eq!(selected_time(&app), 12_496, "canvas snap rounds line 1 to its nearest sample");
+        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(selected_time(&app), 24_992, "the first arrow reaches line 2");
     }
 
     // ---- v406 (card t_cc79bf38): automation Z+drag freehand curve ----
@@ -125136,13 +125440,16 @@ mod tests {
         }
     }
 
-    /// AC1 (roll_nudge): arrow nudge steps by the custom 1/7 tick step.
+    /// AC1 (roll_nudge): arrow nudge lands on the custom 1/7 grid lines.
+    /// v992 retarget (card t_7d0940f3): the nudge now steps line-to-line
+    /// (lines at round(k*1920/7): 0 274 549 823 ...) instead of adding the
+    /// rounded 274-tick step, which drifted off the drawn grid.
     #[test]
     fn v389_roll_nudge_steps_by_custom_denominator() {
         let mut app = headless_app("v389nudge");
         let ctx = egui::Context::default();
         app.snap_on = true;
-        app.snap_custom = Some(7); // 1920 / 7 = 274.28 -> 274 ticks
+        app.snap_custom = Some(7); // 1920 / 7 = 274.28 -> lines at round(k*274.28)
         let _c = v52_roll_rig(&mut app, &ctx);
         {
             let r = app.piano_roll.as_mut().unwrap();
@@ -125164,14 +125471,94 @@ mod tests {
             frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
             frame(app, ctx, vec![]);
         };
+        // v992: 480 is OFF the 1/7 grid — right heals onto line 2 (549),
+        // back lands on line 1 (274); nudging never returns to an
+        // off-grid tick, it walks the drawn lines.
         k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480 + 274, "one 1/7 step later");
+        assert_eq!(start(&app), 549, "healed onto 1/7 line 2");
         k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480);
+        assert_eq!(start(&app), 274, "back to 1/7 line 1");
         app.snap_custom = None;
         app.snap_sub = 3;
         k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 480 + 120, "back to the sixteenth built-in");
+        assert_eq!(start(&app), 360, "1/16 line 3 past the healed 274");
+    }
+
+    /// v992 (card t_7d0940f3): the roll nudge walks the DRAWN grid — seven
+    /// custom 1/7 nudges from tick 0 land on line 7 = 1920 (a whole note),
+    /// not the old additive-integer-step 1918; the group keeps its spacing
+    /// (one uniform dt from the earliest note); the tick-0 clamp echo is
+    /// unchanged. Built-ins move exactly as before (integer line widths).
+    #[test]
+    fn v992_roll_nudge_custom_seventh_lands_on_grid_lines() {
+        let mut app = headless_app("v992nudge");
+        let ctx = egui::Context::default();
+        app.snap_on = true;
+        app.snap_custom = Some(7); // lines at round(k*1920/7): 0 274 549 823 ...
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(crate::midipat::Note {
+                ch: 0,
+                note: 60,
+                vel: 100,
+                press: 0,
+                start: 0,
+                len: 120,
+                bend: None,
+            });
+            r.sel_notes = vec![0];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        let k = |app: &mut App, ctx: &egui::Context, key, m| {
+            frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
+            frame(app, ctx, vec![]);
+        };
+        let starts = |app: &App| -> Vec<u32> {
+            app.piano_roll
+                .as_ref()
+                .unwrap()
+                .pat
+                .notes
+                .iter()
+                .map(|n| n.start)
+                .collect()
+        };
+        // AC1: every nudge lands on the next drawn line; the 7th closes 1920.
+        for (n, want) in [(1u32, 274u32), (2, 549), (3, 823), (4, 1097), (5, 1371), (6, 1646), (7, 1920)] {
+            k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+            assert_eq!(starts(&app), vec![want], "nudge {n} lands on line {n}");
+        }
+        // AC4: the group clamps at tick 0 with the v363 echo (unchanged).
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::SHIFT);
+        assert_eq!(starts(&app), vec![1920 - 480], "Shift = a beat, exact");
+        app.piano_roll.as_mut().unwrap().pat.notes[0].start = 0;
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![0], "clamped at the pattern start");
+        assert!(app.status.contains("already at the pattern start"), "echo: {}", app.status);
+        // AC4: a selection keeps its spacing — one uniform dt from the
+        // earliest note (240-tick gap survives the 274-tick line step).
+        let _c = v52_roll_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            for (note, at) in [(60u8, 0u32), (67, 240)] {
+                r.pat.notes.push(crate::midipat::Note {
+                    ch: 0,
+                    note,
+                    vel: 100,
+                    press: 0,
+                    start: at,
+                    len: 120,
+                    bend: None,
+                });
+            }
+            r.sel_notes = vec![0, 1];
+            r.focused = true;
+        }
+        frame(&mut app, &ctx, vec![]);
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![274, 514], "group shape kept (anchor on line 1)");
     }
 
     /// AC1 (roll step_sec) + the retired-call-site guard: the roll's grid
@@ -125190,8 +125577,8 @@ mod tests {
                 .count()
         };
         assert_eq!(hits(concat!("sec_per_beat * quantize::BEATS_PER_WHOLE as f64 / self.", "snap_denom() as f64")), 1, "roll step_sec");
-        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
-        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
+        assert_eq!(hits(concat!("quantize::denom_step_f(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
+        assert_eq!(hits(concat!("quantize::denom_step_f(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "snap_denom())")), 1, "snap_unit");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "q_denom())")), 1, "q_unit");
     }
@@ -125925,8 +126312,10 @@ mod tests {
         app.piano_roll.as_mut().unwrap().focused = true;
         frame(&mut app, &ctx, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::NONE), key_up(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
         frame(&mut app, &ctx, vec![]);
-        let want = 480 + quantize::denom_ticks(PPQ as u32, 7);
-        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].start, want, "nudge by 1/7");
+        // v992 retarget: the nudge lands on the next 1/7 GRID LINE past 480
+        // (line 2 = round(2*1920/7) = 549), not an additive rounded step.
+        let want = quantize::grid_line(2, quantize::denom_step_f(PPQ as u32, 7));
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].start as i64, want, "nudge by 1/7 onto line 2");
         assert_eq!(app.snap_denom(), 7, "the header's unit is the same fraction");
     }
 
@@ -125978,7 +126367,7 @@ mod tests {
         assert_eq!(app.auto_edit.as_ref().unwrap().snap_custom, Some(5), "re-opened dock inherits");
     }
 
-    /// The dock's node nudge resolves the custom unit (1/5 whole note).
+    /// The dock's node nudge resolves the custom grid (1/5 whole note).
     #[test]
     fn v394_automation_unit_is_the_fraction_unit() {
         let mut app = headless_app("v394autounit");
@@ -126013,7 +126402,7 @@ mod tests {
         frame_keys(&mut app, &ctx, vec![moved(c)]);
         v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
         let t = app.auto_edit.as_ref().unwrap().nodes[1].t;
-        assert_eq!(t, 24_000 + 19_200, "one 1/5-whole-note step (not the sixteenth's 6_000)");
+        assert_eq!(t, 38_400, "next 1/5 grid line from an off-grid start (not 24,000 + 19,200)");
         assert_eq!(app.auto_edit.as_ref().unwrap().snap_label(), "1/5");
     }
 
@@ -129059,6 +129448,9 @@ mod tests {
 
     // v594: SETTINGS / MIDI BINDINGS / MIDI MONITOR header consolidation.
     include!("ui/v594_settings_header_tests.rs");
+
+    // v598: SETTINGS / MIDI BINDINGS / MIDI MONITOR overlap sweep.
+    include!("ui/v598_settings_overlap_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.

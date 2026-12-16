@@ -1121,7 +1121,7 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
 fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
     ui.horizontal(|ui| {
         // v307 (THEME-4): `fx.preset_label` folds the caption — the combo's
-        // own text ("select…" / "— none saved —") and the Load/Save/Delete
+        // own text ("select…" / "— none saved —") and the Save/Delete
         // hovers still name what the row is.
         if crate::theme::surface_bool("fx.preset_label", true) {
             ui.label(RichText::new("user preset").weak().small());
@@ -1133,9 +1133,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
                 .and_then(|i| ed.preset_list.get(i).cloned())
                 .unwrap_or_else(|| String::from("select…"))
         };
-        // v25: with zero presets the combo opened an EMPTY popup and Load
-        // only answered "pick a preset first" — both read as dead buttons.
-        // Disabled until something exists; the text says exactly that.
+        // With zero presets the picker is disabled and says why.
         let has_presets = !ed.preset_list.is_empty();
         let cb = ComboBox::from_id_salt("fx_user_preset")
             .selected_text(status)
@@ -1150,35 +1148,13 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
                         .selectable_value(&mut ed.preset_sel, Some(i), name)
                         .clicked()
                     {
-                        // Picking from the list loads it — one fewer click.
+                        // Clicking even the selected row reapplies it after edits.
                         ed.load_user_preset(name);
                         ui.close();
                     }
                 }
             });
         });
-        // v53: Load and Delete stay enabled — a DISABLED egui widget never
-        // even hovers, so the old `add_enabled_ui` disabled state made the
-        // explanatory tooltip physically unreachable (a dead button with a
-        // hint nobody could read). Clicking with nothing selected now
-        // ANSWERS in the status line instead.
-        if ui
-            .button(RichText::new("Load").small())
-            .on_hover_text(if has_presets {
-                "apply the selected preset"
-            } else {
-                "save one first: type a name and press Save"
-            })
-            .clicked()
-        {
-            match ed.preset_sel {
-                Some(i) if has_presets => {
-                    let n = ed.preset_list[i].clone();
-                    ed.load_user_preset(&n);
-                }
-                _ => ed.preset_msg = "pick a preset first".into(),
-            }
-        }
         ui.add_sized(
             [110.0, 0.0],
             TextEdit::singleline(&mut ed.preset_name)
@@ -1193,6 +1169,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
             let name = std::mem::take(&mut ed.preset_name);
             ed.save_user_preset(&name);
         }
+        // Keep Delete hoverable; without a selection it explains what to do.
         let have_sel = ed.preset_sel.is_some();
         if ui
             .button(RichText::new("Delete").small())
@@ -1548,6 +1525,77 @@ mod v461_repaint_tests {
             drop(reg);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod convolver_tests {
+    use super::*;
+
+    #[test]
+    fn v998_convolver_generic_editor_preserves_params() {
+        let stem = "convolver";
+        let dir = std::env::temp_dir().join(format!("v998fx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("convolver.rs"), include_str!("../effects/convolver.rs")).unwrap();
+        let mut reg = fx::Registry::open(dir.clone());
+        reg.rescan();
+        let desc = reg.desc(stem).expect("bundled Convolver must load").clone();
+        let saved = [3.0, 0.25, 1.5, 8000.0];
+        let prior_dir = std::env::var_os("SLOOPER_IMPULSES_DIR");
+        std::env::set_var("SLOOPER_IMPULSES_DIR", dir.join("impulses"));
+        let inst = reg.create_instance(stem, 48_000.0, &saved);
+        match prior_dir {
+            Some(path) => std::env::set_var("SLOOPER_IMPULSES_DIR", path),
+            None => std::env::remove_var("SLOOPER_IMPULSES_DIR"),
+        }
+        let inst = inst.expect("Convolver instance");
+        let mut ed = FxEditor::new(0, 0, stem.into(), desc, inst, reg.gui(stem), 48_000.0, dir.clone());
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |ed: &mut FxEditor, events| {
+            time += 1.0 / 60.0;
+            KIT_PROBE.lock().unwrap().borrow_mut().clear();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| body(ui, ed));
+            out.textures_delta.clear();
+        };
+        frame(&mut ed, vec![]);
+        frame(&mut ed, vec![]);
+        let rows = KIT_PROBE.lock().unwrap().borrow().clone();
+        let labels: Vec<_> = rows.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["ir (index)", "mix", "gain", "damp Hz"]);
+        assert!(ed.pending.is_empty(), "opening the editor must not rewrite saved values");
+        for (k, value) in saved.into_iter().enumerate() {
+            assert_eq!(ed.inst.param(k), value);
+        }
+
+        let mix = rows[1].1;
+        let pos = egui::pos2(mix.min.x + 80.0, mix.center().y);
+        for pressed in [true, false] {
+            frame(&mut ed, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let mix = ed.inst.param(1);
+        assert!(mix > saved[1], "pointer input must edit the generic mix slider");
+        assert_eq!(ed.pending.last(), Some(&(1, mix)), "edited value must reach the persistence queue");
+        for k in [0, 2, 3] {
+            assert_eq!(ed.inst.param(k), saved[k]);
+        }
+        // The baseline already draws auto rows; this assertion distinguishes
+        // no GUI export from a GUI export whose create callback declines.
+        let has_gui = reg.gui(stem).is_some();
+        KIT_PROBE.lock().unwrap().borrow_mut().clear();
+        drop(ed);
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir); // mapped DLL may outlive the test
+        assert!(!has_gui, "Convolver must not export an unreachable custom editor");
     }
 }
 
