@@ -1922,6 +1922,28 @@ struct RtState {
     in_ports_arr: Vec<ffi::ClapAudioBuffer>,
 
     out_buf: ffi::ClapAudioBuffer,
+    /// v1023 (card t_18c8b380): the per-block output-port array the process
+    /// call presents — length == the plugin's DECLARED output-port count
+    /// (process.h: "Audio buffers, they must have the same count as
+    /// specified by clap_plugin_audio_ports->count()"; pre-v1023 the host
+    /// passed count 1 + this one `out_buf` and a 2+-port plugin indexing
+    /// audio_outputs[k] for k >= 1 read/wrote past the single entry = UB).
+    /// Entry 0 = the main output (a copy of `out_buf`, wired once at open —
+    /// nothing rewrites it); entries 1.. = the declared extra ports, each a
+    /// pre-sized zero-filled silent buffer (the plugin WRITES outputs, so
+    /// they are real memory, not null-data descriptors). EMPTY = the
+    /// no-audio-ports-extension / zero-declared-outputs compat path (the
+    /// historic single `out_buf`, count 1). Sized ONCE at open; the RT
+    /// thread never grows, rewrites, or allocates it.
+    out_ports_arr: Vec<ffi::ClapAudioBuffer>,
+    /// v1023: sample memory for the silent extra-output buffers — one
+    /// `chans × VST_BLOCK` zero block per extra port, owned here for the
+    /// entry's lifetime. `out_ports_arr[k].data32` points into
+    /// `extra_out_chans[k-1]`, whose heap the per-channel pointers index
+    /// (all wired post-Arc, like in_chans/out_chans — the RtState never
+    /// moves afterwards).
+    extra_out_data: Vec<Vec<f32>>,
+    extra_out_chans: Vec<Vec<*mut f32>>,
     /// Event pool: reserved to capacity at open, never reallocated.
     ev_pool: Vec<EvSlot>,
     /// Events staged for the current block (index into `ev_pool`).
@@ -1977,6 +1999,12 @@ struct RtState {
 
 const RING_CAP: usize = 64 * 1024;
 const EV_POOL_CAP: usize = 2 * 1024;
+/// v1023: total sample-memory budget for the declared extra-output silent
+/// buffers — every extra port up to this budget gets a real zero-filled
+/// buffer; beyond it (or for undescribable ports) the entry stays
+/// null-data. Bounds a pathological port declaration's open-time
+/// allocation; the RT path never allocates either way.
+const OUT_EXTRA_BUDGET: usize = 256 * 1024;
 /// v750: initial capacity of the queued/due MIDI vectors (RT-alloc-free
 /// first event block; same watermark as the VST twin's `MIDI_PREALLOC`).
 const CLAP_MIDI_PREALLOC: usize = 256;
@@ -2013,6 +2041,12 @@ pub struct ClapStageEntry {
     preset_cache: std::sync::Mutex<Option<Vec<PresetLocation>>>,
     /// 0 = plugin declares no audio input ports (an instrument).
     in_ports: u32,
+    /// v1023 (card t_18c8b380): the plugin's DECLARED output-port count
+    /// (clap process.h: audio_outputs_count must equal
+    /// audio-ports->count(false)). 0 = no audio-ports extension, or no
+    /// outputs declared — the process call then keeps the historic
+    /// single-buffer presentation (count 1).
+    out_ports: u32,
     /// v710: `clap.latency.get` read once after activate (samples).
     latency: u32,
     /// v435: a non-main input port was found and is fed (RtState::sc_channels > 0).
@@ -2428,14 +2462,30 @@ impl ClapStageEntry {
             }
             None => std::ptr::null(),
         };
+        // v1023 (card t_18c8b380): the outputs are the index-mapped array
+        // in RtState::out_ports_arr — length == the plugin's DECLARED
+        // output-port count (process.h requires audio_outputs_count ==
+        // audio-ports->count(false); pre-v1023 the count lied — always 1 —
+        // and a 2+-port plugin indexing audio_outputs[k] for a declared
+        // port k >= count read/wrote past the host's single entry = UB).
+        // Entry 0 is the main output (drained from stage_ol by the caller);
+        // the extra entries are pre-sized silent buffers the plugin may
+        // write and the host never drains. An EMPTY array = the
+        // no-audio-ports-extension compat path: the historic single
+        // buffer, count 1.
+        let (out_ptr, out_count) = if s.out_ports_arr.is_empty() {
+            (&mut s.out_buf as *mut ffi::ClapAudioBuffer, 1u32)
+        } else {
+            (s.out_ports_arr.as_mut_ptr(), s.out_ports_arr.len() as u32)
+        };
         let mut proc = ffi::ClapProcess {
             steady_time: s.abs_processed,
             frames_count: frames,
             transport,
             audio_inputs: if ninputs > 0 { s.in_ports_arr.as_ptr() } else { std::ptr::null() },
-            audio_outputs: &mut s.out_buf,
+            audio_outputs: out_ptr,
             audio_inputs_count: ninputs,
-            audio_outputs_count: 1,
+            audio_outputs_count: out_count,
             in_events: &s.in_list,
             out_events: &s.out_list,
         };
@@ -3315,6 +3365,16 @@ fn open_inner(
     // fed ports), which a port-indexing plugin reads as UB.
     let mut sc_channels = 0usize;
     let mut out_channels = 2u32;
+    // v1023 (card t_18c8b380): the DECLARED output-port count and the
+    // extra ports' declared channel counts — read once here (the audio-ports
+    // scan runs while the plugin is deactivated, per audio-ports.h; slooper
+    // never deactivates in place, so the configuration is stable for the
+    // entry's lifetime) so open can pre-size the presented output-port
+    // array. process.h: the buffers must have the same count as
+    // count(false); pre-v1023 the count itself was dropped and the process
+    // call always passed 1 (UB for 2+-port plugins — card t_18c8b380).
+    let mut out_ports_declared = 0u32;
+    let mut out_extra_chans: Vec<u32> = Vec::new();
     if !ports_ext.is_null() {
         in_ports = unsafe { ((*ports_ext).count)(plugin, true) };
         if in_ports == 2 {
@@ -3330,9 +3390,23 @@ fn open_inner(
         }
         let nout = unsafe { ((*ports_ext).count)(plugin, false) };
         if nout > 0 {
+            out_ports_declared = nout;
             let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
             if unsafe { ((*ports_ext).get)(plugin, 0, false, &mut info) } {
                 out_channels = info.channel_count.clamp(1, 2);
+            }
+            // v1023: the EXTRA ports (index 1..nout) — declared channel
+            // counts for the silent-buffer staging; 0 = port unreadable
+            // (its entry stays null-data, see the out_ports_arr wiring).
+            for k in 1..nout {
+                let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
+                out_extra_chans.push(
+                    if unsafe { ((*ports_ext).get)(plugin, k, false, &mut info) } {
+                        info.channel_count
+                    } else {
+                        0
+                    },
+                );
             }
         }
     }
@@ -3460,6 +3534,11 @@ fn open_inner(
             latency: 0,
             constant_mask: 0,
         },
+        // v1023: wired post-Arc below (the silent extra-output buffers
+        // carry self-referential channel pointers).
+        out_ports_arr: Vec::new(),
+        extra_out_data: Vec::new(),
+        extra_out_chans: Vec::new(),
         ev_pool,
         ev_count: 0,
         // v750: sized to the pool, which bounds it (`ev_count < EV_POOL_CAP`):
@@ -3509,6 +3588,7 @@ fn open_inner(
         discovery_factory,
         preset_cache: std::sync::Mutex::new(None),
         in_ports,
+        out_ports: out_ports_declared,
         latency,
         sc_bus: sc_channels > 0,
         note_tuning,
@@ -3542,6 +3622,68 @@ fn open_inner(
         if s.out_buf.channel_count == 1 {
             s.out_chans.truncate(1);
             s.out_buf.data32 = s.out_chans.as_mut_ptr();
+        }
+        // v1023 (card t_18c8b380): build the presented output-port array —
+        // one entry per DECLARED output port (process.h: the buffers must
+        // have the same count as audio-ports->count(false); pre-v1023 the
+        // process call passed count 1 + the single `out_buf` and a 2+-port
+        // plugin indexing audio_outputs[k] for k >= 1 read/wrote past it =
+        // UB). Entry 0 = the main output (the wired `out_buf`, unchanged —
+        // the caller still drains stage_ol). Every extra declared port gets
+        // a pre-sized ZERO-FILLED buffer: the plugin WRITES its outputs, so
+        // a null-data descriptor would segfault every descriptor-trusting
+        // plugin (the v1021 INPUT side could present null-data because the
+        // plugin only READS there). Ports whose declared info was
+        // unreadable (get() failed -> chans 0) or that exceed the
+        // OUT_EXTRA_BUDGET staging budget stay null-data: a plugin that
+        // cannot describe its port cannot be staged for. The host drains
+        // port 0 only; the extra buffers' contents are never consumed.
+        // Sized ONCE here — process_block only reads the array (RT-alloc-
+        // free, rewrite-free).
+        if out_ports_declared > 0 {
+            let null_entry = || ffi::ClapAudioBuffer {
+                data32: std::ptr::null_mut(),
+                data64: std::ptr::null_mut(),
+                channel_count: 0,
+                latency: 0,
+                constant_mask: 0,
+            };
+            let mut arr: Vec<ffi::ClapAudioBuffer> =
+                Vec::with_capacity(out_ports_declared as usize);
+            // entry 0: the main output (wired above; field-wise copy —
+            // ClapAudioBuffer is not Copy, the same shape every other
+            // buffer literal in this module uses).
+            arr.push(ffi::ClapAudioBuffer {
+                data32: s.out_buf.data32,
+                data64: s.out_buf.data64,
+                channel_count: s.out_buf.channel_count,
+                latency: s.out_buf.latency,
+                constant_mask: s.out_buf.constant_mask,
+            });
+            let mut budget = OUT_EXTRA_BUDGET;
+            for &chans in out_extra_chans.iter() {
+                let need = chans as usize * VST_BLOCK * std::mem::size_of::<f32>();
+                if chans == 0 || need > budget {
+                    arr.push(null_entry());
+                    continue;
+                }
+                budget -= need;
+                let mut data = vec![0.0f32; chans as usize * VST_BLOCK];
+                let mut chans_ptr: Vec<*mut f32> = (0..chans as usize)
+                    .map(|c| data.as_mut_ptr().add(c * VST_BLOCK))
+                    .collect();
+                let ptr = chans_ptr.as_mut_ptr();
+                s.extra_out_data.push(data);
+                s.extra_out_chans.push(chans_ptr);
+                arr.push(ffi::ClapAudioBuffer {
+                    data32: ptr,
+                    data64: std::ptr::null_mut(),
+                    channel_count: chans,
+                    latency: 0,
+                    constant_mask: 0,
+                });
+            }
+            s.out_ports_arr = arr;
         }
         s.in_list.ctx = &mut s.inbuf_data as *mut InBuf as *mut c_void;
     }
