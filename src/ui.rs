@@ -65075,7 +65075,7 @@ mod tests {
 
     /// The native-plugin editor title names the effect and the TRACK
     /// (never the pre-v0.2 "loop N" wording), and with zero saved presets
-    /// the preset strip says so instead of offering a dead Load/picker.
+    /// the preset strip says so without opening an empty picker.
     #[test]
     fn v25_fx_editor_title_and_preset_guard() {
         let mut app = headless_app("v25fxtitle");
@@ -65095,8 +65095,7 @@ mod tests {
             1,
             "editor title names the effect + track (no pre-v0.2 'loop N'): {title:?}"
         );
-        // Zero presets: the strip states reality; the old code showed an
-        // empty picker plus a Load button whose only reply was a scold.
+        // Zero presets: keep the picker's empty-state copy visible.
         assert_eq!(
             v25_hits(&mut app, &ctx, "\u{2014} none saved \u{2014}").len(),
             1,
@@ -78498,6 +78497,80 @@ mod tests {
         app.open_fx_editor(0, 0);
         frame(&mut app, &ctx, vec![]);
         (app, ctx)
+    }
+
+    /// Use a private preset folder without changing the bundled scripts or
+    /// the shared effects registry used by the other headless tests.
+    fn native_fx_picker_fixture(app: &mut App) -> f32 {
+        let ed = app.fx_editor.take().expect("native FX editor open");
+        let dir = crate::paths::data_dir().join("native-fx-picker-fixture");
+        fx::ensure_user_presets_dir(&dir).unwrap();
+        let name = "Picker test preset";
+        let param = &ed.desc.params[0];
+        let target = param.max;
+        let json = fx::preset_to_json(&ed.stem, name, &[(param.label.clone(), target)]).unwrap();
+        std::fs::write(fx::user_preset_path(&dir, &ed.stem, name), json).unwrap();
+        app.fx_editor = Some(Box::new(crate::fxgui::FxEditor::new(
+            ed.loop_i, ed.slot, ed.stem.clone(), ed.desc.clone(), ed.inst.clone(),
+            app.fx_registry.gui(&ed.stem), app.sample_rate as f64, dir,
+        )));
+        target
+    }
+
+    fn native_fx_preset_galley(
+        app: &mut App, ctx: &egui::Context, label: &str, order: egui::Order,
+    ) -> Option<egui::Pos2> {
+        let mut out = ctx.run_ui(v307_raw(), |ui| app.ui_root(ui));
+        let hit = out.shapes.iter().find_map(|shape| {
+            let egui::epaint::Shape::Text(text) = &shape.shape else { return None };
+            let pos = text.pos + text.galley.rect.center().to_vec2();
+            (text.galley.text() == label && shape.clip_rect.contains(pos)
+                && ctx.layer_id_at(pos).is_some_and(|layer| layer.order == order))
+                .then_some(pos)
+        });
+        ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.textures_delta.clear();
+        hit
+    }
+
+    fn click_native_fx_preset(app: &mut App, ctx: &egui::Context, selected_text: &str) {
+        // Once loaded, the in-editor status also contains the preset name.
+        let combo = native_fx_preset_galley(app, ctx, selected_text, egui::Order::Middle)
+            .expect("native preset picker painted");
+        frame(app, ctx, vec![moved(combo)]);
+        click_pt(app, ctx, combo);
+        // The popup is registered after the button's release frame.
+        frame(app, ctx, vec![]);
+        assert!(ctx.any_popup_open(), "the preset picker opens from {selected_text:?}");
+        let row = native_fx_preset_galley(app, ctx, "Picker test preset", egui::Order::Foreground)
+            .expect("preset row painted on the popup layer");
+        frame(app, ctx, vec![moved(row)]);
+        click_pt(app, ctx, row);
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v997_native_fx_preset_picker_reapplies_without_load_button() {
+        let (mut app, ctx) = open_script_fx_editor("v997nativefx", "vfilter");
+        let target = native_fx_picker_fixture(&mut app);
+        let inst = app.fx_editor.as_ref().unwrap().inst.clone();
+        let previous = inst.param(0);
+        assert_ne!(previous, target, "the preset must make an observable edit");
+        click_native_fx_preset(&mut app, &ctx, "select…");
+        assert_eq!(inst.param(0), target, "choosing the preset applies it immediately");
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
+
+        // Set up a subsequent live edit without clearing the preset selection.
+        inst.set_param(0, previous);
+        click_native_fx_preset(&mut app, &ctx, "Picker test preset");
+        assert_eq!(inst.param(0), target, "selecting the same row reapplies the preset");
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
+
+        assert!(native_fx_preset_galley(&mut app, &ctx, "Save", egui::Order::Middle).is_some());
+        assert!(
+            native_fx_preset_galley(&mut app, &ctx, "Load", egui::Order::Middle).is_none(),
+            "the native editor must not paint a second Load control"
+        );
     }
 
     #[test]
@@ -119341,10 +119414,9 @@ mod tests {
         let (mut m, cm) = v307_rig("v307r_pre_m", "minimal");
         v307_fx_editor(&mut m, &cm);
         assert!(galley_at(&mut m, &cm, "user preset").is_none(), "minimal folds the caption");
-        // alternate path: the combo text + Load / Save / Delete remain.
-        // (the combo's own text is the caption's replacement: with no
-        // preset saved it reads "— none saved —", exactly as built-in)
-        for w in ["none saved", "Load", "Save", "Delete"] {
+        // The combo still applies presets; its own text takes the place of
+        // the caption. With no presets it says "— none saved —" in both themes.
+        for w in ["none saved", "Save", "Delete"] {
             assert!(
                 galleys_all_contain(&mut m, &cm, w),
                 "preset row still carries {w:?}"
@@ -119624,9 +119696,8 @@ mod tests {
         v307_reset();
     }
 
-    /// v307 AC5: plugin editor open / use / close — the stock editor opens
-    /// under minimal, its preset Save/Load buttons still answer, and closing
-    /// frees it.
+    /// v307 AC5: the stock editor opens under minimal, Save still answers,
+    /// the preset picker applies the selection, and closing frees the editor.
     #[test]
     fn v307_parity_plugin_open_save_close() {
         let (mut app, ctx) = v307_rig("v307fx", "minimal");
@@ -119641,18 +119712,13 @@ mod tests {
             galley_at_last(&mut app, &ctx, "type a preset name first").is_some(),
             "the Save click answers in the editor"
         );
-        // (A NAMED save is deliberately not driven here: it writes into the
-        // shared build-dir effects folder and would flip every later
-        // "zero presets" pin — v25_fx_editor_title_and_preset_guard. The
-        // named-save contract is pinned by the v25/v53 preset pins; this pin
-        // proves the minimal strip's Save button is live and answers.)
-        let b = galley_at_last(&mut app, &ctx, "Load").expect("Load button painted");
-        click_pt(&mut app, &ctx, b.center());
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            galley_at_last(&mut app, &ctx, "pick a preset first").is_some(),
-            "Load with nothing selected answers in the editor (v53)"
-        );
+        // A private fixture keeps the shared effects folder preset-free
+        // for other pins and lets us exercise the surviving picker.
+        let target = native_fx_picker_fixture(&mut app);
+        assert_ne!(app.fx_editor.as_ref().unwrap().inst.param(0), target);
+        click_native_fx_preset(&mut app, &ctx, "select…");
+        assert_eq!(app.fx_editor.as_ref().unwrap().inst.param(0), target);
+        assert!(galley_at_last(&mut app, &ctx, "loaded preset 'Picker test preset'").is_some());
         app.fx_editor = None;
         frame(&mut app, &ctx, vec![]);
         assert!(galley_at(&mut app, &ctx, "Save").map(|r| r.min.y < 60.0).unwrap_or(true), "editor closed");
