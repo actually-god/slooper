@@ -2959,6 +2959,20 @@ pub struct App {
     /// RefCell so `save_config(&self)` keeps its signature (163 call sites).
     pub(crate) mcp_cfg_pending:
         std::cell::RefCell<Vec<crate::config::McpPending>>,
+    /// v1006 (card t_2fc37f4b): the latest config-save error not yet
+    /// surfaced on the status line. A GUI-launched app has no visible
+    /// stderr, so a failed `Config::save` (read-only config dir, full
+    /// disk, Windows AV lock) used to vanish — every later setting then
+    /// silently stopped persisting. `RefCell` because `save_config(&self)`
+    /// keeps its 163-call-site signature (same pattern as
+    /// `mcp_cfg_pending`); the per-frame `logic()` drain promotes it to
+    /// `self.status` once per distinct error.
+    cfg_save_err: std::cell::RefCell<Option<String>>,
+    /// v1006: the last error text surfaced to `status` — a save that keeps
+    /// failing with the SAME error must not re-write the status line every
+    /// drag frame. Cleared on a successful save so a later failure (even
+    /// the same text) surfaces again.
+    cfg_save_err_shown: std::cell::RefCell<Option<String>>,
     /// v111/MCP-03: viewport mirror (x, y, w, h) refreshed every frame in
     /// `mcp_frame` — MCP tool handlers receive only `&mut App`, so the
     /// geometry clamps (move/resize) read the last known viewport here.
@@ -4353,6 +4367,8 @@ impl App {
             mcp_port_edit: cfg.mcp_port.to_string(),
             mcp_read_only: cfg.mcp_read_only,
             mcp_cfg_pending: std::cell::RefCell::new(Vec::new()),
+            cfg_save_err: std::cell::RefCell::new(None),
+            cfg_save_err_shown: std::cell::RefCell::new(None),
             mcp_token_shown: false,
             mcp: Some(crate::mcp::McpServer::new()),
             mcp_tools: crate::mcp::tools::table(),
@@ -10935,8 +10951,25 @@ impl App {
                 }
             }
         }
-        if let Err(e) = cfg.save() {
-            eprintln!("[slooper] could not save config: {e}");
+        match cfg.save() {
+            Ok(()) => {
+                // A successful save retires the warning AND the dedupe
+                // marker, so a later failure (even the same text) surfaces
+                // again — the status line never claims a stale failure.
+                *self.cfg_save_err.borrow_mut() = None;
+                *self.cfg_save_err_shown.borrow_mut() = None;
+            }
+            Err(e) => {
+                eprintln!("[slooper] could not save config: {e}");
+                // v1006 (card t_2fc37f4b): a GUI-launched app has no visible
+                // stderr — stash the error for the per-frame status drain in
+                // `logic()` (once per distinct error), so a read-only config
+                // dir / full disk / AV lock no longer silently stops every
+                // later setting from persisting. There is no dirty flag to
+                // preserve: every setting change calls save_config eagerly,
+                // so the save keeps retrying on the next change.
+                *self.cfg_save_err.borrow_mut() = Some(e);
+            }
         }
         // v32: every binding edit funnels through save_config, so keeping
         // the engine's realtime bound-message mirror in sync HERE means it
@@ -28272,6 +28305,20 @@ impl eframe::App for App {
         // Linux: `main_thread_hwnd()` answers None there.
         if self.embed_hwnd.is_none() {
             self.embed_hwnd = crate::vstedit::main_thread_hwnd();
+        }
+        // v1006 (card t_2fc37f4b): promote a failed config save to the
+        // status line — ONCE per distinct error. A read-only config dir /
+        // full disk / Windows AV lock used to send every save failure to
+        // stderr, which a GUI launch never shows, so settings silently
+        // stopped persisting. `save_config` stashes the latest error; this
+        // per-frame drain (before `ui()` paints the status line) surfaces
+        // it. The dedupe marker stops a failing drag from re-writing the
+        // same message every frame.
+        if let Some(e) = self.cfg_save_err.borrow().clone() {
+            if self.cfg_save_err_shown.borrow().as_deref() != Some(e.as_str()) {
+                self.status = format!("settings not saved: {e}");
+                *self.cfg_save_err_shown.borrow_mut() = Some(e);
+            }
         }
         ctx.set_zoom_factor(self.gui_scale);
         // v251 (card t_4b9031f2): this heartbeat is a SAFETY NET, not the
@@ -129128,3 +129175,9 @@ mod v513_main_style_pins;
 #[cfg(test)]
 #[path = "ui/v514_main_align_tests.rs"]
 mod v514_main_align_pins;
+
+// v1006 (card t_2fc37f4b): a failed config save must reach the user
+// (status line), not just stderr.
+#[cfg(test)]
+#[path = "ui/v1006_config_save_tests.rs"]
+mod v1006_config_save_pins;
