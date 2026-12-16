@@ -107374,21 +107374,15 @@ mod tests {
                 "the pair sits between PLAY and REC GROUP: tri {tri:?} play {play:?} rec {rec:?}"
             );
         }
-        // (c) the hover keeps the v206 LIVE key at the DEFAULT viewport
-        // (the pair rides the top bar there too — no wrapped-strip death).
-        // Hover BEFORE the clicks below: a click leaves the pointer ON the
-        // button and a hovered button paints COL_SKIP_FG_HOVER — the glyph
-        // scan filters COL_SKIP_FG, so a scan after a click misses the
-        // hovered glyph (measured: the 1440 scan after the 2560 clicks
-        // saw 1 of 2 glyphs). The v206 pins scan before they click for
-        // exactly this reason.
-        let g1440 = v206_skip_glyphs(&mut app, &ctx, 1440.0, 853.0);
-        let texts = hover_until_tip(&mut app, &ctx, g1440[0].0.center(), &["Go to start"]);
-        assert!(
-            texts.iter().any(|t| t.contains("Go to start") && t.contains("key: Home")),
-            "the hover keeps the live key hint at the new seat: {texts:?}"
-        );
-        // (d) the clicks still move the playhead — through the real button.
+        // (c) the clicks still move the playhead — through the real button.
+        // THE ORDER HERE IS LOAD-BEARING (measured this pass): the frame
+        // immediately before a v206_click frame must run at the CLICK's
+        // viewport — a 1440-px hover-probe frame right before the 2560-px
+        // click frame kills the press (goto_pos stayed None; the failure
+        // reproduced WITHOUT any tooltip open, and a 2560-px pointer park
+        // between repaired it). The v206 family idiom is therefore
+        // scan-then-click at ONE viewport: the clicks ride right after the
+        // 2560 scans, and the 1440 hover probe goes LAST.
         let end = app.total_len();
         v206_click(&mut app, &ctx, g[0].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
         assert_eq!(
@@ -107399,6 +107393,19 @@ mod tests {
         assert_eq!(app.goto_what, "project");
         v206_click(&mut app, &ctx, g[1].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
         assert_eq!(app.goto_pos, Some(end), "go-to-end click jumps to the project end");
+        // (d) the hover keeps the v206 LIVE key at the DEFAULT viewport
+        // (the pair rides the top bar there too — no wrapped-strip death).
+        // The two clicks above leave the pointer at the 2560 seat (x≈616)
+        // — far right of both 1440-px glyphs (x≈375/403), so this fresh
+        // scan still sees both COL_SKIP_FG triangles (a hovered button
+        // paints COL_SKIP_FG_HOVER and drops out of the scan filter —
+        // the reason the v206 pins scan before they click).
+        let g1440 = v206_skip_glyphs(&mut app, &ctx, 1440.0, 853.0);
+        let texts = hover_until_tip(&mut app, &ctx, g1440[0].0.center(), &["Go to start"]);
+        assert!(
+            texts.iter().any(|t| t.contains("Go to start") && t.contains("key: Home")),
+            "the hover keeps the live key hint at the new seat: {texts:?}"
+        );
     }
 
     /// R5: at the fold tier (780 px — v182's own floor probe) the pair
