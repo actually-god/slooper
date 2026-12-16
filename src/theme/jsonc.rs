@@ -5,8 +5,17 @@
 //!
 //! Positions are 1-based; `col` counts characters (not bytes). `\r\n` is one
 //! newline (Windows editors), a leading BOM is stripped by [`parse`].
-//! Nesting deeper than 32 and duplicate keys are syntax errors, so the tree
-//! is bounded and unambiguous before any theme logic sees it.
+//! Nesting deeper than 32, duplicate keys, and objects with more than
+//! [`MAX_OBJECT_MEMBERS`] members are syntax errors, so the tree is bounded
+//! and unambiguous before any theme logic sees it.
+
+use std::collections::HashSet;
+
+/// v1017 (card t_6c7d0332): member cap per JSONC object. A real theme stays
+/// far below this (a whole theme is <200 keys); the cap turns a key-heavy
+/// hostile file into a fast, stated diagnostic instead of an unbounded parse
+/// the `MAX_BYTES` file cap cannot bound. Mirrors `theme::MAX_VARS`.
+pub const MAX_OBJECT_MEMBERS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Pos {
@@ -278,6 +287,11 @@ impl P {
     fn object(&mut self, depth: u32) -> R<Val> {
         self.bump(); // {
         let mut members: Vec<Member> = Vec::new();
+        // v1017 (card t_6c7d0332): O(n) duplicate-key detection. The old
+        // `members.iter().any(..)` scan made a key-heavy object O(n^2) —
+        // 262 KiB of ~29k keys stalled the GUI thread ~0.8 s per file (boot,
+        // reload, hot-re-scan) — so MAX_BYTES could not bound parse time.
+        let mut seen: HashSet<String> = HashSet::new();
         loop {
             self.ws()?;
             match self.peek() {
@@ -291,7 +305,15 @@ impl P {
             }
             let key_pos = self.pos();
             let key = self.string()?;
-            if members.iter().any(|m| m.key == key) {
+            // v1017: stated member cap — bounds parse time by member count
+            // as well as by the loader's MAX_BYTES.
+            if members.len() >= MAX_OBJECT_MEMBERS {
+                return Err(ParseError {
+                    pos: key_pos,
+                    msg: format!("too many object members (max {MAX_OBJECT_MEMBERS})"),
+                });
+            }
+            if !seen.insert(key.clone()) {
                 return Err(ParseError { pos: key_pos, msg: format!("duplicate key \"{key}\"") });
             }
             self.ws()?;
@@ -347,5 +369,55 @@ mod tests {
         // nesting bound
         let deep = format!("{}{}", "[".repeat(40), "]".repeat(40));
         assert!(parse(&deep).unwrap_err().msg.contains("nesting"));
+    }
+
+    /// One JSONC object with `keys` unique members, one per line.
+    fn member_object(keys: usize) -> String {
+        let mut s = String::from("{\n");
+        for i in 0..keys {
+            s.push_str(&format!("\"k{i}\":{i},\n"));
+        }
+        s.push_str("}\n");
+        s
+    }
+
+    // v1017 (card t_6c7d0332): the duplicate-key check used to scan every
+    // member for every member (O(n^2) per object), so the 256 KiB file cap
+    // did not bound parse time — a 262 KiB object of ~29k keys stalled the
+    // GUI thread ~0.8 s per file, on boot/reload/hot-re-scan. Fix: per-object
+    // hash set (O(n) dedup) + a stated member cap. 512 = MAX_OBJECT_MEMBERS.
+
+    #[test]
+    fn v1017_jsonc_twenty_k_object_rejected_at_member_cap() {
+        // The card's 20k-key shape: refused with the cap STATED in the
+        // message, not parsed (pre-fix it parses Ok after ~0.8 s in release).
+        let src = member_object(20_000);
+        let err = parse(&src).unwrap_err();
+        assert!(err.msg.contains("512"), "cap must be stated: {err:?}");
+    }
+
+    #[test]
+    fn v1017_jsonc_member_cap_boundary() {
+        // Exactly at the cap: parses.
+        let n = parse(&member_object(512)).unwrap();
+        let Val::Obj(m) = &n.val else { panic!() };
+        assert_eq!(m.len(), 512);
+        // One over: rejected, cap stated in the message.
+        let err = parse(&member_object(513)).unwrap_err();
+        assert!(err.msg.contains("512"), "cap must be stated: {err:?}");
+    }
+
+    #[test]
+    fn v1017_jsonc_dup_key_rejected_below_cap() {
+        // The cap must not mask duplicate keys below it: 500 unique + a
+        // repeat of k0 at line 502 → duplicate-key error AT that position.
+        let mut src = String::from("{\n");
+        for i in 0..500 {
+            src.push_str(&format!("\"k{i}\":{i},\n"));
+        }
+        src.push_str("\"k0\":0,\n}\n");
+        let err = parse(&src).unwrap_err();
+        assert!(err.msg.contains("duplicate key"), "{err:?}");
+        assert_eq!(err.pos.line, 502, "{err:?}");
     }
 }
