@@ -7569,7 +7569,18 @@ impl App {
                 .filter(|d| d.writable && !d.program_change && d.name.to_lowercase().contains(&ql))
                 .count()
         };
-        ui.horizontal(|ui| {
+        // v1011 (card t_22a51326, UI sweep hosted-header): the PARAMETERS
+        // window stacked THREE bands above the list — filter row, description
+        // caption, separator. They merge into ONE wrapped row (the v594
+        // SETTINGS idiom: related controls share a row, the separator
+        // retires with it). The filter controls keep their exact widgets and
+        // the shared presetbar label column (laws 3/6/7); at narrow widths
+        // the caption wraps to a second line INSIDE the row instead of
+        // clipping (v44 law). The reclaimed band (measured 10.0 px at the
+        // default width: list top 232.5 -> 222.5) goes to the parameter
+        // list below — its viewport cap grows 360 -> 370 so the reclaimed
+        // px land in the plugin's GUI instead of empty window space.
+        ui.horizontal_wrapped(|ui| {
             crate::presetbar::bar_label(ui, "filter", crate::presetbar::LABEL_COL, false);
             let avail = ui.available_width();
             ui.add(
@@ -7594,22 +7605,21 @@ impl App {
                 .on_hover_text(
                     "writable plugin parameters \u{b7} factory patches use the program picker",
                 );
+            // v1011: the description caption joins the SAME row — it was a
+            // stacked band of its own above the separator (v36 wording, kept
+            // verbatim: this list IS a window-less plugin's GUI).
+            ui.label(
+                egui::RichText::new(if entry.has_editor() {
+                    "this plugin's own window is disabled (crash guard) \u{b7} changes \
+                             apply live and persist"
+                } else {
+                    "this plugin has no window of its own \u{b7} these sliders \
+                             are its GUI \u{b7} changes apply live and persist"
+                })
+                .weak()
+                .small(),
+            );
         });
-        ui.label(
-            egui::RichText::new(if entry.has_editor() {
-                "this plugin's own window is disabled (crash guard) \u{b7} changes \
-                         apply live and persist"
-            } else {
-                // v36: this plugin never HAD a window — the
-                // crash-guard wording made every CLAP window
-                // look broken. This list IS its GUI.
-                "this plugin has no window of its own \u{b7} these sliders \
-                         are its GUI \u{b7} changes apply live and persist"
-            })
-            .weak()
-            .small(),
-        );
-        ui.separator();
         // v82: row echoes are collected inside the scroll body and
         // written to the status bar after it (v34 deferred-action rule).
         let mut echo: Option<String> = None;
@@ -7629,7 +7639,10 @@ impl App {
             .id_salt("slooper-params-body")
             .auto_shrink([false, true])
             .max_width(body_w)
-            .max_height(360.0)
+            // v1011: 360 -> 370 — the header consolidation reclaimed 10 px
+            // (see the row comment above); the cap grows with it so the
+            // reclaimed band lands in the parameter list.
+            .max_height(370.0)
             .show(ui, |ui| {
             // v34 R2: user preset bar — save/load the CURRENT value
             // snapshot for ANY hosted plugin (works even when the
@@ -24509,11 +24522,23 @@ impl App {
         // closure already borrows the synth instance, not the App.
         let audio_assets = self.audio_assets_snapshot();
         let mut dirty = false;
+        // v1008 (card t_1c0dff76, UI sweep native-synth-header): the synth's
+        // description and author used to stack as TWO weak rows; they now
+        // share ONE wrapped row ("desc · by author"). Family idiom
+        // v584/v589/v594 (merge stacked header rows), doctrine laws 3/6.
+        // Neither row is a control, so no reachability changes.
+        let mut meta = String::new();
         if let Some(d) = &desc.description {
-            ui.label(RichText::new(d).weak().small());
+            meta.push_str(d);
         }
         if let Some(a) = &desc.author {
-            ui.label(RichText::new(format!("by {a}")).weak().small());
+            if !meta.is_empty() {
+                meta.push_str(" \u{b7} ");
+            }
+            meta.push_str(&format!("by {a}"));
+        }
+        if !meta.is_empty() {
+            ui.label(RichText::new(meta).weak().small());
         }
         ui.separator();
         let vals = inst.values();
@@ -24586,37 +24611,41 @@ impl App {
                 .find(|(k, _)| *k == cur)
                 .map(|(_, n)| n.clone())
                 .unwrap_or_else(|| "\u{2014} no sample \u{2014}".to_string());
-            ui.label(
-                RichText::new(format!("sample: {cur_name}"))
-                    .strong()
-                    .small(),
-            );
             let mut picked = None;
-            egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
-                .width(240.0)
-                .selected_text(RichText::new(format!("#{cur}  {cur_name}")).small())
-                .show_ui(ui, |ui| {
-                    if audio_assets.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "no audio assets yet \u{2014} add a rack folder or record",
-                            )
-                            .weak()
-                            .small(),
-                        );
-                    }
-                    for (k, name) in audio_assets.iter() {
-                        // ComboBox's button response never marks
-                        // `changed` on a pick — watch the popup rows.
-                        if ui
-                            .selectable_label(cur == *k, format!("#{k} {name}"))
-                            .on_hover_text("switch the sampler to this sample")
-                            .clicked()
-                        {
-                            picked = Some(*k);
+            // v1008 (card t_1c0dff76, UI sweep native-synth-header): the
+            // "sample:" label and the asset picker used to stack as TWO rows;
+            // they now share ONE wrapped row. The picker's own button already
+            // shows the sample name, so the label drops the redundant name
+            // (it stays a strong anchor). Family idiom v584/v589/v594, laws
+            // 3/6; the picker control + its popup are untouched.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("sample:").strong().small());
+                egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
+                    .width(240.0)
+                    .selected_text(RichText::new(format!("#{cur}  {cur_name}")).small())
+                    .show_ui(ui, |ui| {
+                        if audio_assets.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "no audio assets yet \u{2014} add a rack folder or record",
+                                )
+                                .weak()
+                                .small(),
+                            );
                         }
-                    }
-                });
+                        for (k, name) in audio_assets.iter() {
+                            // ComboBox's button response never marks
+                            // `changed` on a pick — watch the popup rows.
+                            if ui
+                                .selectable_label(cur == *k, format!("#{k} {name}"))
+                                .on_hover_text("switch the sampler to this sample")
+                                .clicked()
+                            {
+                                picked = Some(*k);
+                            }
+                        }
+                    });
+            });
             if let Some(k) = picked {
                 self.sampler_set_asset(t, k);
             }
@@ -80071,10 +80100,23 @@ mod tests {
             .find(|(s, _)| s.contains("KEY MAP"))
             .map(|(_, p)| p.y)
             .expect("KEY MAP painted");
+        // v1008 retarget (mirror rule, card t_1c0dff76): the header merge
+        // moved this y-band up ~26 px; the sampler float now geometrically
+        // COVERS the main window's mixer "gain" labels (measured: galleys at
+        // x=912, y=151.9/254.9/357.9 inside the float rect), which leaked
+        // into an unfiltered band scan. The contract is unchanged — no gain
+        // slider INSIDE the sampler window between its drop zone and the KEY
+        // MAP — so restrict the scan to galleys painted at/after the drop
+        // zone: float windows paint last, main-window galleys all come first.
+        let dz_idx = items
+            .iter()
+            .position(|(s, _)| s.contains("drop zone"))
+            .expect("drop zone galley");
         assert!(
             !items
                 .iter()
-                .any(|(s, p)| s.trim() == "gain" && p.y > dz && p.y < km),
+                .enumerate()
+                .any(|(i, (s, p))| i > dz_idx && s.trim() == "gain" && p.y > dz && p.y < km),
             "no gain slider may survive above the key map"
         );
         // R6 surface is present, and the per-row delete survives.
@@ -87884,10 +87926,12 @@ mod tests {
         );
         // ...and BOTH of its extents are fenced (the floating-window
         // size-feedback loop: an unbounded scroll inside a
-        // content-sized window grows it a few px per frame).
+        // content-sized window grows it a few px per frame). v1011: the
+        // height cap grew 360 -> 370 together with the reclaimed header
+        // band — the fence itself is unchanged.
         assert_eq!(
             ui_src
-                .matches(".max_width(body_w).max_height(360.0)")
+                .matches(".max_width(body_w).max_height(370.0)")
                 .count(),
             1
         );
@@ -130410,6 +130454,9 @@ mod tests {
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
 
+    // v1011: hosted-plugin PARAMETERS window header consolidation.
+    include!("ui/v1011_params_header_tests.rs");
+
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
     #[allow(clippy::type_complexity)]
@@ -130612,3 +130659,9 @@ mod v514_main_align_pins;
 #[cfg(test)]
 #[path = "ui/v1006_config_save_tests.rs"]
 mod v1006_config_save_pins;
+
+// v1008: native synth/sampler/drum header-row consolidation pins (card
+// t_1c0dff76). Split file keeps the ui.rs EOF hotspot untouched.
+#[cfg(test)]
+#[path = "ui/v1008_header_tests.rs"]
+mod v1008_header_pins;

@@ -1353,6 +1353,49 @@ fn v302_theme_scan_file_cap() {
 }
 
 #[test]
+fn v1013_theme_choices_skip_empty_id() {
+    // t_2de056d2: with more than MAX_FILES theme files scan() appends a
+    // nameless registry entry (empty id) carrying the "too many theme files"
+    // diagnostic. choices() must NOT publish that empty id as a selectable
+    // theme — the Settings combo, the Ctrl+K palette and the MCP `ui_theme`
+    // enum all iterate choices() — while the diagnostic itself stays
+    // reachable through echo (the note rides the scan output).
+    let _dir = ThemesDir::new("v1013cap");
+    let d = default_dir();
+    for i in 0..(MAX_FILES + 6) {
+        std::fs::write(
+            d.join(format!("cap{i:03}.theme.jsonc")),
+            r##"{"slooper-theme":1,"name":"Cap"}"##,
+        )
+        .unwrap();
+    }
+    let entries = scan(&d);
+    set_registry(entries.clone());
+
+    let ch = choices();
+    // R1: the nameless note never becomes a choice.
+    assert!(
+        !ch.iter().any(|c| c.is_empty()),
+        "choices() publishes an empty theme id: {ch:?}"
+    );
+    // R3: the filter drops ONLY the nameless note — real ids stay selectable.
+    assert!(ch.contains(&"cap000".to_string()), "{ch:?}");
+    assert!(ch.contains(&BUILTIN_ID.to_string()), "{ch:?}");
+    // R2: the diagnostic surface is intact — the note is still in the scan
+    // output, and echo still names the cap.
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.id.is_empty() && e.first_error().unwrap().contains("too many")),
+        "the cap note is still in the scan output"
+    );
+    let e = echo(&entries);
+    assert!(e.contains("too many theme files"), "{e}");
+
+    set_registry(vec![]);
+}
+
+#[test]
 fn v302_theme_hot_reload_poll() {
     // D5: the active file's (mtime, len) change is picked up by poll().
     let _dir = ThemesDir::new("hot");
@@ -2986,5 +3029,172 @@ fn v960_theme_png_texture_outlives_its_upload_frame() {
     .textures_delta
     .clear();
     assert!(ctx.tex_manager().read().meta(id).is_some());
+    crate::theme::set_active_theme(None);
+}
+
+/// v1014 (card t_6006be3b): theme PNG hot reload. The asset cache used to
+/// key `(theme, name)` forever — a PNG that was missing at first paint
+/// cached `tex: None` PERMANENTLY, so adding the file later (or editing an
+/// image the theme already used) needed an app restart, even though
+/// docs/THEMING.md promises "save it in your editor, alt-tab back, and the
+/// change is in". The cache now carries the file's (mtime_ns, len) stamp
+/// and `load_asset` re-stats on every call. Pin 1: a cached MISS recovers
+/// once the PNG appears.
+#[test]
+fn v1014_cached_miss_recovers_when_png_appears() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1014miss");
+    let theme = "v1014missimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    // First paint: the PNG does not exist yet -> flat fill (None), cached.
+    let mut id = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        id = overlay::load_asset(&ctx, "late.png");
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(id, None, "a missing PNG flat-fills");
+    // The user drops the PNG in (hot reload: no restart).
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([30, 200, 30, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(tdir.join("late.png"), &png).unwrap();
+    // Next frame MUST decode it — pre-fix the cached `None` answered forever.
+    ctx.run_ui(Default::default(), |_ui| {
+        id = overlay::load_asset(&ctx, "late.png");
+    })
+    .textures_delta
+    .clear();
+    let id = id.expect("a PNG appearing on disk must be picked up without a restart");
+    assert!(ctx.tex_manager().read().meta(id).is_some());
+    // v1014: the budget counts the decoded bytes exactly once.
+    assert_eq!(
+        overlay::asset_budget_for_test(theme),
+        png.len() as u64,
+        "budget = the one decoded asset"
+    );
+    crate::theme::set_active_theme(None);
+}
+
+/// v1014 pin 2: editing an image the theme ALREADY used re-decodes — the
+/// cache key must include the file stamp, not just `(theme, name)`. A
+/// different-size PNG guarantees a stamp change (len differs; mtime_ns
+/// differs too). Pre-fix the old texture id was served forever.
+#[test]
+fn v1014_edited_png_redecodes_on_stamp_change() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1014edit");
+    let theme = "v1014editimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    let path = tdir.join("icon.png");
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&path, &png).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    let mut id1 = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        id1 = overlay::load_asset(&ctx, "icon.png");
+    })
+    .textures_delta
+    .clear();
+    let id1 = id1.expect("first PNG decodes");
+    // Unchanged file -> same id (no re-upload churn; v960 contract holds).
+    ctx.run_ui(Default::default(), |_ui| {
+        assert_eq!(overlay::load_asset(&ctx, "icon.png"), Some(id1));
+    })
+    .textures_delta
+    .clear();
+    // The user edits the PNG (different size -> different (mtime_ns, len)).
+    let mut png2: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 30, 200, 255]))
+        .write_to(&mut Cursor::new(&mut png2), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&path, &png2).unwrap();
+    let mut id2 = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        id2 = overlay::load_asset(&ctx, "icon.png");
+    })
+    .textures_delta
+    .clear();
+    let id2 = id2.expect("the edited PNG still decodes");
+    assert_ne!(id1, id2, "an edited image must re-decode, not serve the stale texture");
+    assert!(ctx.tex_manager().read().meta(id2).is_some());
+    // v1014: the stale entry's budget credit was reclaimed BEFORE the
+    // re-decode — the budget is the new file's bytes, not new+old stacked.
+    assert_eq!(
+        overlay::asset_budget_for_test(theme),
+        png2.len() as u64,
+        "re-decode reclaims the stale credit; no stacking"
+    );
+    crate::theme::set_active_theme(None);
+}
+
+/// v1014 pin 3: deleting the PNG falls back to the flat fill (the stale
+/// texture must not keep painting — row 20 contract on a missing asset).
+#[test]
+fn v1014_deleted_png_falls_back_to_flat_fill() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1014del");
+    let theme = "v1014delimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    let path = tdir.join("gone.png");
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([30, 30, 200, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&path, &png).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    ctx.run_ui(Default::default(), |_ui| {
+        assert!(overlay::load_asset(&ctx, "gone.png").is_some());
+    })
+    .textures_delta
+    .clear();
+    std::fs::remove_file(&path).unwrap();
+    ctx.run_ui(Default::default(), |_ui| {
+        assert_eq!(
+            overlay::load_asset(&ctx, "gone.png"),
+            None,
+            "a deleted PNG must flat-fill again, not keep the stale texture"
+        );
+    })
+    .textures_delta
+    .clear();
     crate::theme::set_active_theme(None);
 }
