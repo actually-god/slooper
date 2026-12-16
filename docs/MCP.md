@@ -357,7 +357,7 @@ the index completes. File imports stay synchronous (decode is fast).
 | `path` | string | no | rack file path (must be inside a rack folder) |
 
 #### `assets.assign`
-*write, not idempotent.* The rack-drag drop seams as a direct call. target=“sampler”: becomes the bound script synth's asset (needs a script synth on the track). target=“keymap”: adds a sampler key-map slot (C3, the “no samples mapped” drop zone). target=“pad” (+ pad: N): the drum kit pad sound (the per-pad “wav” button seam). target=“channel” (+ optional lane, pos in samples): places the asset as a clip on the arrange grid (the lane-strip drop contract). Source = `asset` (table id) or `path` (imported first via the same seam). Mixer values are MIDI-range ints 0..=127; asset ids are table indices.
+*write, not idempotent.* The rack-drag drop seams as a direct call. target=“sampler”: becomes the bound script synth's asset (needs a script synth on the track). target=“keymap”: adds a sampler key-map slot (C3, the “no samples mapped” drop zone). target=“pad” (+ pad: N): the drum kit pad sound (the pad-row file-drop seam). target=“channel” (+ optional lane, pos in samples): places the asset as a clip on the arrange grid (the lane-strip drop contract). Source = `asset` (table id) or `path` (imported first via the same seam). Mixer values are MIDI-range ints 0..=127; asset ids are table indices.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
