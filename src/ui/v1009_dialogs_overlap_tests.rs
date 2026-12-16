@@ -1,0 +1,277 @@
+// v1009 (card t_cb8526e8, UI sweep dialogs-misc-overlap): pairwise overlap
+// sweep over the nine small dialogs / popups at the three card sizes —
+// default 1440x853, 853 px fold, minimum 560x380.
+//
+// RESULT (2026-12-16 sweep, evidence in the card comment): ZERO overlapping
+// painted-glyph pairs among any float's OWN content at any size, and ZERO
+// own-content glyphs clipped outside their own clip. This is the card's
+// "none found" branch: this pin IS the checked-pair coverage, and it asserts
+// the disjointness contract so a future layout regrowth on these surfaces
+// turns it red.
+//
+// OWNERSHIP (diff method — the clip/rect ownership of an earlier draft proved
+// unsound: a float's title and body do not share a clip equal to its window
+// rect, and main-GUI galleys beneath a float are correct z-order, not defects):
+// a galley is the float's OWN content iff it paints when the float is open and
+// does NOT paint in the same isolated app with the float's trigger removed
+// (matched by text + rect within 0.5 px). Host windows a seed must open (the
+// rack for the window menu, the drum machine for the drums notice) are open in
+// BOTH frames, so they drop out of the diff by construction.
+//
+// Measurement law (v598): painted GLYPH MESHES (mesh_bounds), never galley.rect.
+//
+// Scope note (evidence only, not asserted here): the palette's background
+// "settings · ports · settings" label is a SETTINGS-panel galley that sits
+// under the palette scroll clip at 853 and the fold; it belongs to the SETTINGS
+// surface (card t_0fcaecd0 / v598, zero overlaps there) and is not a
+// small-dialog defect.
+
+type V1009Galley = (String, egui::Rect, egui::Rect);
+
+fn v1009_meshes(app: &mut App, ctx: &egui::Context, screen: egui::Vec2) -> Vec<V1009Galley> {
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+        time: Some(test_time()),
+        ..Default::default()
+    };
+    ctx.global_style_mut(|s| s.animation_time = 0.0);
+    let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+    let v: Vec<V1009Galley> = out
+        .shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(t) => {
+                let mb = t.galley.mesh_bounds;
+                if mb.is_negative() || (mb.max.x - mb.min.x) < 0.5 {
+                    return None;
+                }
+                let r = egui::Rect::from_min_max(t.pos + mb.min.to_vec2(), t.pos + mb.max.to_vec2());
+                Some((t.galley.text().trim().to_string(), r, cs.clip_rect))
+            }
+            _ => None,
+        })
+        .collect();
+    let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+    drop(prims);
+    out.textures_delta.clear();
+    v
+}
+
+fn v1009_settle(app: &mut App, ctx: &egui::Context, sz: egui::Vec2) -> Vec<V1009Galley> {
+    let mut t = v1009_meshes(app, ctx, sz);
+    for _ in 0..3 {
+        t = v1009_meshes(app, ctx, sz);
+    }
+    t
+}
+
+/// Isolate the float: close every sibling so only the surface under test
+/// paints (cross-window show-through is the shipped family t_04f29349).
+fn v1009_isolate(app: &mut App) {
+    app.show_rack = false;
+    app.show_binds = false;
+    app.show_midi = false;
+    app.show_mixer = false;
+    app.show_settings = false;
+    app.show_drums = false;
+}
+
+/// The float's own galleys: open frame minus baseline frame.
+fn v1009_own(
+    label: &str,
+    sz: egui::Vec2,
+    seed: &dyn Fn(&mut App),
+    base: &dyn Fn(&mut App),
+) -> Vec<V1009Galley> {
+    let ctx = egui::Context::default();
+    let mut closed = headless_app(&format!("v1009c-{label}"));
+    v1009_isolate(&mut closed);
+    base(&mut closed);
+    let base_t = v1009_settle(&mut closed, &ctx, sz);
+    let ctx2 = egui::Context::default();
+    let mut open = headless_app(&format!("v1009o-{label}"));
+    v1009_isolate(&mut open);
+    seed(&mut open);
+    let t = v1009_settle(&mut open, &ctx2, sz);
+    t.into_iter()
+        .filter(|(s, r, _)| {
+            !base_t
+                .iter()
+                .any(|(bs, br, _)| bs == s && (br.min - r.min).length() < 0.5 && (br.max - r.max).length() < 0.5)
+        })
+        .collect()
+}
+
+/// Count intersecting painted-glyph pairs among `own` (shrunk 0.5 px, the
+/// v598 tolerance). Factored out so the detector itself is sabotage-proven.
+fn v1009_pairs(own: &[V1009Galley]) -> usize {
+    let mut pairs = 0;
+    for i in 0..own.len() {
+        for j in (i + 1)..own.len() {
+            if own[i].1.shrink(0.5).intersects(own[j].1.shrink(0.5)) {
+                pairs += 1;
+            }
+        }
+    }
+    pairs
+}
+
+/// Detector sabotage proof: the pair counter must see an injected overlap and
+/// must NOT see a disjoint pair. Without this the zero-pair pin could pass
+/// vacuously (a detector that never fires is green on everything).
+#[test]
+fn v1009_pair_detector_fires_on_real_overlap() {
+    let a = (
+        "A".to_string(),
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(50.0, 10.0)),
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0)),
+    );
+    let b_overlap = (
+        "B".to_string(),
+        egui::Rect::from_min_max(egui::pos2(40.0, 2.0), egui::pos2(90.0, 12.0)),
+        a.2,
+    );
+    let c_disjoint = (
+        "C".to_string(),
+        egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(50.0, 50.0)),
+        a.2,
+    );
+    assert_eq!(v1009_pairs(&[a.clone(), b_overlap.clone()]), 1, "overlap must be seen");
+    assert_eq!(v1009_pairs(&[a.clone(), c_disjoint.clone()]), 0, "disjoint must not be flagged");
+    assert_eq!(v1009_pairs(&[a, b_overlap, c_disjoint]), 1, "exactly the one real pair");
+}
+
+/// Survey one float: (own galleys, overlap pairs, own glyphs clipped outside
+/// their own clip). Findings are printed as evidence and returned for asserts.
+fn v1009_survey(
+    label: &str,
+    sz: egui::Vec2,
+    seed: &dyn Fn(&mut App),
+    base: &dyn Fn(&mut App),
+) -> (usize, usize, usize) {
+    let own = v1009_own(label, sz, seed, base);
+    let pairs = v1009_pairs(&own);
+    for i in 0..own.len() {
+        for j in (i + 1)..own.len() {
+            let (sa, ra, _) = &own[i];
+            let (sb, rb, _) = &own[j];
+            if ra.shrink(0.5).intersects(rb.shrink(0.5)) {
+                eprintln!("v1009 OVERLAP {label} {sz:?}: {sa:?} {ra:?} <> {sb:?} {rb:?}");
+            }
+        }
+    }
+    // Clipping is judged on the float's OWN clip only: the largest-area clip
+    // among its galleys (floats clip their body to their own rect). A galley
+    // whose clip is a background panel's scroll area is not the float's
+    // content — it is reported as evidence, not asserted.
+    let own_clip = own
+        .iter()
+        .map(|(_, _, c)| *c)
+        .max_by(|a, b| (a.width() * a.height()).partial_cmp(&(b.width() * b.height())).unwrap());
+    let mut clipped = 0;
+    for (s, r, c) in &own {
+        if Some(*c) != own_clip {
+            if !c.contains_rect(*r) {
+                eprintln!("v1009 BG-CLIP (evidence) {label} {sz:?}: {s:?} glyph {r:?} clip {c:?}");
+            }
+            continue;
+        }
+        if !c.contains_rect(*r) {
+            clipped += 1;
+            eprintln!("v1009 CLIPPED {label} {sz:?}: {s:?} glyph {r:?} outside clip {c:?}");
+        }
+    }
+    (own.len(), pairs, clipped)
+}
+
+fn v1009_screens() -> [(&'static str, egui::Vec2); 3] {
+    [
+        ("default", egui::vec2(1440.0, 853.0)),
+        ("fold853", egui::vec2(853.0, 600.0)),
+        ("min", egui::vec2(560.0, 380.0)),
+    ]
+}
+
+fn v1009_rack_seed(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+        .join(format!("sp-uity-v1009-{label}"))
+        .join("samples");
+    std::fs::create_dir_all(&dir).unwrap();
+    v28_wav(&dir, "kick.wav");
+    dir
+}
+
+/// v1009 ACCEPTANCE PIN (card t_cb8526e8, "none found" branch): the pairwise
+/// overlap sweep over the nine small dialogs / popups at the three card sizes.
+/// Asserts (a) ownership is alive — every surface owns a floor of galleys, so
+/// a silently empty diff can never pass vacuously — and (b) ZERO own-content
+/// painted-glyph pairs overlap and ZERO own-content glyphs clip.
+#[test]
+fn v1009_dialogs_overlap_sweep_clean() {
+    let none = |_: &mut App| {};
+    for (sl, sz) in v1009_screens() {
+        let dir = v1009_rack_seed("rename");
+        let path = dir.join("kick.wav").to_string_lossy().into_owned();
+        // (label, owned floor, seed, baseline)
+        type Seed<'a> = &'a dyn Fn(&mut App);
+        let rename_seed = move |app: &mut App| {
+            app.rack_rename = Some((path.clone(), "kick2".to_string(), false));
+        };
+        let newsub_seed = |app: &mut App| {
+            app.rack_newsub = Some((0, "new-folder".to_string()));
+        };
+        let setvalue_seed = |app: &mut App| {
+            app.value_dialog = Some((0, "track.vol".to_string(), "50".to_string()));
+            app.value_dialog_focus = true;
+        };
+        let valuemenu_seed = |app: &mut App| {
+            app.value_menu = Some((0, "track.vol".to_string(), 100.0, egui::pos2(300.0, 120.0)));
+            app.value_menu_armed = true;
+        };
+        let learn_seed = |app: &mut App| {
+            app.arm_knob_learn(0);
+        };
+        let palette_seed = |app: &mut App| {
+            app.palette = Some((String::new(), 0));
+            app.palette_armed = true;
+        };
+        let winmenu_seed = |app: &mut App| {
+            app.show_rack = true;
+            app.win_menu = Some((0, [300.0, 120.0]));
+            app.win_menu_armed = true;
+        };
+        let winmenu_base = |app: &mut App| {
+            app.show_rack = true;
+        };
+        let igraph_seed = |app: &mut App| {
+            app.set_igraph_open(true);
+        };
+        let drums_seed = |app: &mut App| {
+            app.show_drums = true;
+            app.drum_commit_note = Some("kick · step 3".to_string());
+        };
+        let drums_base = |app: &mut App| {
+            app.show_drums = true;
+        };
+        let cases: [(&str, usize, Seed, Seed); 9] = [
+            ("rename", 3, &rename_seed, &none),
+            ("newsub", 3, &newsub_seed, &none),
+            ("setvalue", 3, &setvalue_seed, &none),
+            ("valuemenu", 3, &valuemenu_seed, &none),
+            ("learn", 5, &learn_seed, &none),
+            ("palette", 16, &palette_seed, &none),
+            ("winmenu", 7, &winmenu_seed, &winmenu_base),
+            ("igraph", 5, &igraph_seed, &none),
+            ("drums", 3, &drums_seed, &drums_base),
+        ];
+        for (label, floor, seed, base) in cases {
+            let (n, pairs, clipped) = v1009_survey(label, sz, seed, base);
+            assert!(
+                n >= floor,
+                "{label} @{sl}: ownership floor {floor}, got {n} (vacuous diff?)"
+            );
+            assert_eq!(pairs, 0, "{label} @{sl}: overlapping own-content glyphs");
+            assert_eq!(clipped, 0, "{label} @{sl}: own-content glyph clipped outside its clip");
+        }
+    }
+}
