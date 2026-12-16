@@ -5746,14 +5746,18 @@ mod tests {
     }
 
     #[test]
-    fn scan_tolerates_junk_dirs() {
-        // A directory of only unrelated files yields no entries and no
-        // panics.
-        let tmp = std::env::temp_dir();
-        let entries = scan(std::slice::from_ref(&tmp));
-        for e in &entries {
-            assert!(e.path.extension().is_some());
-        }
+    fn v990_scan_tolerates_junk_dirs() {
+        // The scanner walks one level down. Give it only our own junk,
+        // not the test runner's temp root, which may contain real plugins.
+        let dir = w6_temp_dir("junk-scan");
+        let nested = dir.join("notes");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(dir.join("README.txt"), b"not a plugin").unwrap();
+        std::fs::write(nested.join("metadata.json"), b"{}").unwrap();
+
+        let entries = scan(std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(entries.is_empty(), "junk-only scan returned plugins: {entries:?}");
     }
 
     /// v17 pin (Vitalium crash, host side): a `scan()` must NEVER create a
