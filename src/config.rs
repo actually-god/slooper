@@ -1596,21 +1596,13 @@ fn default_n_tracks() -> usize {
     16
 }
 
-/// v164: standard 12-EDO default (see the Config field docs).
-fn default_edo_n() -> u32 {
+/// v164: standard 12-EDO serde default for Config and Project.
+pub(crate) fn default_edo_n() -> u32 {
     crate::tune::EDO_DEFAULT_N
 }
 
-/// v164: root C4 = MIDI 60 (see the Config field docs).
-fn default_edo_root() -> u8 {
-    crate::tune::EDO_DEFAULT_ROOT
-}
-
-/// v164: serde-default shims so the Project twin shares ONE default.
-pub fn default_edo_n_pub() -> u32 {
-    crate::tune::EDO_DEFAULT_N
-}
-pub fn default_edo_root_pub() -> u8 {
+/// v164: root C4 = MIDI 60 serde default for Config and Project.
+pub(crate) fn default_edo_root() -> u8 {
     crate::tune::EDO_DEFAULT_ROOT
 }
 
