@@ -17,6 +17,15 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Volume settings no longer shift down on the first launch of a
+  hand-edited or tool-written config.** A config that did not explicitly
+  say it came from the old pre-0.3 volume scale — e.g. one written by a
+  script that only includes the keys it cares about — was treated as
+  legacy, moved every master and track fader down about 0.9 dB, and
+  rewritten at boot. Only files that explicitly carry the old-scale
+  marker migrate now, still once and as before; partial files keep the
+  volumes they were written with.
+
 - **Patch cables no longer target tracks hidden by floating windows.** Dragging over a covering window no longer highlights the hidden track, and dropping there cancels without opening the routing chooser.
 
 - **Letting go of Shift mid-stroke now pauses the piano-roll Paint and Sweep tools.** Previously, lifting Shift to steer around notes during a Shift+right-drag sweep deleted every note the pointer had crossed once Shift was pressed again, and a Shift+drag paint back-filled the whole gap. Now the stroke resumes from where the pointer is when Shift goes back down.
