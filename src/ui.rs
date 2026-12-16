@@ -5710,10 +5710,10 @@ impl App {
         }
     }
 
-    /// v363: grid clip nudge — every selected clip moves one snap unit
-    /// (Shift = one bar) earlier/later; snap OFF = one sample. The group
-    /// keeps its spacing: a move that would push the earliest clip before
-    /// the timeline start is clamped for ALL members.
+    /// v363/v995: grid clip nudge — the earliest selected clip steps to the
+    /// adjacent custom snap line, or moves by the built-in subdivision
+    /// (Shift = one bar, snap OFF = one sample). One shared, start-clamped
+    /// delta preserves the group's spacing.
     fn nudge_clips(&mut self, dir: i32, coarse: bool) {
         if self.sel_clips.is_empty() || self.drag_clip.is_some() || self.clip_resize.is_some() {
             if self.sel_clips.is_empty() {
@@ -5731,7 +5731,6 @@ impl App {
         } else {
             (1.0, "1 sample".to_string())
         };
-        let step = unit.round().max(1.0) as i64;
         let ids: Vec<ClipId> = self.sel_clips.clone();
         let min_pos = ids
             .iter()
@@ -5739,10 +5738,22 @@ impl App {
             .map(|cl| cl.pos)
             .min();
         let Some(min_pos) = min_pos else { return };
-        let mut d = dir as i64 * step;
-        if d < 0 {
-            d = -(step.min(min_pos as i64));
-        }
+        let start = min_pos as i64;
+        let d = if !coarse && self.snap_on && self.snap_custom.is_some() && unit >= 1.0 {
+            // Compare the rounded sample, not the float line: rounding can
+            // put an already aligned clip on either side of that float.
+            let k = (start as f64 / unit).round();
+            let near = (k * unit).round() as i64;
+            let target = if (dir > 0 && near > start) || (dir < 0 && near < start) {
+                near
+            } else {
+                ((k + f64::from(dir)) * unit).round() as i64
+            };
+            target - start
+        } else {
+            dir as i64 * unit.round().max(1.0) as i64
+        };
+        let d = d.max(-start);
         if d == 0 {
             self.status = "nudge: already at the timeline start".into();
             return;
@@ -122893,6 +122904,49 @@ mod tests {
         );
         v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
         assert_eq!(app.arr.tracks[1].lanes[0].clips[0].pos, 90_000, "no drift at the wall");
+    }
+
+    #[test]
+    fn v995_clip_arrow_nudge_walks_fractional_sample_lines() {
+        let (mut app, ctx) = v363_grid_app("v995-clip-nudge");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        app.snap_custom_presets = vec![7];
+        app.snap_custom = Some(7);
+        let unit = (60.0_f64 * 44_100.0 / 121.0) * 4.0 / 7.0;
+        assert_eq!(app.snap_unit(), unit, "rig: the saved 1/7 is active");
+        let spacing = 30_007;
+        let first = &mut app.arr.tracks[0].lanes[0].clips[0];
+        first.pos = 0;
+        let asset = first.asset;
+        app.arr.insert(1, 0, Clip::new(asset, spacing));
+        app.sel_clips = vec![(1, 0, 0), (0, 0, 0)];
+        let check_line = |app: &App, line: u32| {
+            let expected = (f64::from(line) * unit).round() as u64;
+            assert_eq!(v363_pos(app), expected, "earliest clip on line {line}");
+            assert_eq!(app.arr.tracks[1].lanes[0].clips[0].pos, expected + spacing);
+        };
+        for line in 1..=7 {
+            v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
+        assert_eq!(v363_pos(&app), 87_471, "seven 1/7 steps make one whole note");
+        for line in (0..7).rev() {
+            v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
+        v363_key(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        check_line(&app, 0);
+        assert_eq!(app.status, "nudge: already at the timeline start");
+
+        // A clip previously placed off-grid steps to the adjacent line in
+        // either direction, not to an offset copy of the snap grid.
+        for (key, line) in [(egui::Key::ArrowRight, 1), (egui::Key::ArrowLeft, 0)] {
+            app.arr.tracks[0].lanes[0].clips[0].pos = 9_000;
+            app.arr.tracks[1].lanes[0].clips[0].pos = 9_000 + spacing;
+            v363_key(&mut app, &ctx, key, egui::Modifiers::NONE);
+            check_line(&app, line);
+        }
     }
 
     /// AC2: stay inert under a TextEdit, the palette (which owns Up/Down)
