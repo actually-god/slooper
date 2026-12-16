@@ -54534,6 +54534,44 @@ mod tests {
         }
     }
 
+    /// v270 hardening (card t_934360c3, PR #669 train screen): the two
+    /// GUI-lane thresholds in the v270 pins are WALL-CLOCK measurements on
+    /// a shared CI runner. A scheduler preemption, an llvmpipe software-GL
+    /// frame, or config-write I/O contention can push ONE measurement past
+    /// 100 ms with no law violation — observed across three unrelated
+    /// screens: 313 ms `add_fx_plugin` + 145 ms VST3 restore (#669 Linux
+    /// lane), 245 ms CLAP restore (#648/#649 train, Windows lane), each
+    /// green again on re-run. The LAW is deterministic: a synchronous load
+    /// blocks the GUI lane for the fixture's WHOLE 600 ms sleep, EVERY
+    /// attempt — so the measured sequence retries up to
+    /// [`V270_TIMING_RETRIES`] times and ANY clean attempt passes; a real
+    /// regression cannot hide behind the retries. A failed attempt's
+    /// in-flight load never skews the next one: it runs on the spawned /
+    /// CLAP-owner / vst2-gui thread, and the GUI-lane measurement never
+    /// waits on it. Non-timing laws (row shape, landing) panic immediately
+    /// — never retried.
+    const V270_TIMING_RETRIES: usize = 3;
+
+    fn v270_timing_retry(what: &str, attempt: impl Fn() -> Result<(), String>) {
+        let mut first_err = None;
+        for n in 0..V270_TIMING_RETRIES {
+            match attempt() {
+                Ok(()) => return,
+                Err(e) => {
+                    eprintln!("v270 timing retry [{what}] attempt {n}: {e}");
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        panic!(
+            "{what} broke the v270 GUI-lane law on all {V270_TIMING_RETRIES} attempts \
+             (transient CI noise is retried; this verdict is deterministic): {}",
+            first_err.unwrap()
+        );
+    }
+
     /// v270 AC-1/AC-2 (CLAP): a RESTORED chain row — the exact shape
     /// `chain_row_from_save` produces (entry AND open_rx both None; the
     /// config never persists the channel) — must load ASYNC. Pre-fix this
@@ -54544,6 +54582,12 @@ mod tests {
     /// lands via poll_vst_opens with the frame loop never stalling.
     #[test]
     fn v270_restore_row_loads_async_clap() {
+        v270_timing_retry("v270_restore_row_loads_async_clap", || {
+            v270_restore_row_loads_async_clap_once()
+        });
+    }
+
+    fn v270_restore_row_loads_async_clap_once() -> Result<(), String> {
         std::env::set_var("SLOOPER_V270_DELAY_MS", "600");
         let fixture = v270_fixture_clap();
         let mut app = headless_app("v270restclap");
@@ -54563,11 +54607,13 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.rebuild_fx(0);
         let dt = t0.elapsed();
-        assert!(
-            dt < std::time::Duration::from_millis(100),
-            "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow row — \
-             the lazy open must queue on the plugin thread (v270 law, card t_36d000e8)"
-        );
+        if dt >= std::time::Duration::from_millis(100) {
+            std::env::remove_var("SLOOPER_V270_DELAY_MS");
+            return Err(format!(
+                "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow row — \
+                 the lazy open must queue on the plugin thread (v270 law, card t_36d000e8)"
+            ));
+        }
         match &app.fx_rows[0][0] {
             ChainRow::Vst {
                 entry: None,
@@ -54592,12 +54638,15 @@ mod tests {
             },
         );
         assert!(landed, "the async restore load must land via poll_vst_opens");
-        assert!(
-            worst < std::time::Duration::from_millis(100),
-            "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
-        );
+        if worst >= std::time::Duration::from_millis(100) {
+            std::env::remove_var("SLOOPER_V270_DELAY_MS");
+            return Err(format!(
+                "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
+            ));
+        }
         std::env::remove_var("SLOOPER_V270_DELAY_MS");
         drop(app);
+        Ok(())
     }
 
     /// v270 AC-1/AC-2 (VST3 twin): the same law on the VST backend —
@@ -54606,6 +54655,12 @@ mod tests {
     /// IComponent::initialize).
     #[test]
     fn v270_restore_row_loads_async_vst3() {
+        v270_timing_retry("v270_restore_row_loads_async_vst3", || {
+            v270_restore_row_loads_async_vst3_once()
+        });
+    }
+
+    fn v270_restore_row_loads_async_vst3_once() -> Result<(), String> {
         std::env::set_var("SLOOPER_V270_DELAY_MS", "600");
         let file = if cfg!(windows) {
             "v270-slow-vst3.dll"
@@ -54630,11 +54685,13 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.rebuild_fx(0);
         let dt = t0.elapsed();
-        assert!(
-            dt < std::time::Duration::from_millis(100),
-            "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow VST3 row — \
-             the lazy open must queue on the plugin thread (v270 law, card t_36d000e8)"
-        );
+        if dt >= std::time::Duration::from_millis(100) {
+            std::env::remove_var("SLOOPER_V270_DELAY_MS");
+            return Err(format!(
+                "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow VST3 row — \
+                 the lazy open must queue on the plugin thread (v270 law, card t_36d000e8)"
+            ));
+        }
         match &app.fx_rows[0][0] {
             ChainRow::Vst {
                 entry: None,
@@ -54659,12 +54716,15 @@ mod tests {
             },
         );
         assert!(landed, "the async restore load must land via poll_vst_opens");
-        assert!(
-            worst < std::time::Duration::from_millis(100),
-            "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
-        );
+        if worst >= std::time::Duration::from_millis(100) {
+            std::env::remove_var("SLOOPER_V270_DELAY_MS");
+            return Err(format!(
+                "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
+            ));
+        }
         std::env::remove_var("SLOOPER_V270_DELAY_MS");
         drop(app);
+        Ok(())
     }
 
     /// v270 AC-1 (add path, strengthened): chain-adding the SLOW fixture
@@ -54674,6 +54734,12 @@ mod tests {
     /// loop with the row transitioning loading -> ready.
     #[test]
     fn v270_add_slow_returns_immediately_keeps_painting() {
+        v270_timing_retry("v270_add_slow_returns_immediately_keeps_painting", || {
+            v270_add_slow_returns_immediately_keeps_painting_once()
+        });
+    }
+
+    fn v270_add_slow_returns_immediately_keeps_painting_once() -> Result<(), String> {
         std::env::set_var("SLOOPER_V270_DELAY_MS", "600");
         let fixture = v270_fixture_clap();
         let mut app = headless_app("v270addslow");
@@ -54689,10 +54755,10 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.add_fx_plugin(0, &e);
         let dt = t0.elapsed();
-        assert!(
-            dt < std::time::Duration::from_millis(100),
-            "add_fx_plugin blocked the GUI lane for {dt:?}"
-        );
+        if dt >= std::time::Duration::from_millis(100) {
+            std::env::remove_var("SLOOPER_V270_DELAY_MS");
+            return Err(format!("add_fx_plugin blocked the GUI lane for {dt:?}"));
+        }
         assert!(
             matches!(
                 &app.fx_rows[0][0],
@@ -54720,12 +54786,15 @@ mod tests {
             },
         );
         assert!(landed, "the add must land via poll_vst_opens + wake::ping");
-        assert!(
-            worst < std::time::Duration::from_millis(100),
-            "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
-        );
+        if worst >= std::time::Duration::from_millis(100) {
+            std::env::remove_var("SLOOPER_V270_DELAY_MS");
+            return Err(format!(
+                "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
+            ));
+        }
         std::env::remove_var("SLOOPER_V270_DELAY_MS");
         drop(app);
+        Ok(())
     }
 
     /// v270 spin wall (card t_36d000e8 — found by the Windows CI fixture
