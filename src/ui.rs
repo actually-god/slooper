@@ -129767,6 +129767,9 @@ mod tests {
     // v598: SETTINGS / MIDI BINDINGS / MIDI MONITOR overlap sweep.
     include!("ui/v598_settings_overlap_tests.rs");
 
+    // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
+    include!("ui/v1009_dialogs_overlap_tests.rs");
+
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
     #[allow(clippy::type_complexity)]
