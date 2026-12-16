@@ -3620,6 +3620,8 @@ pub struct App {
     /// as (pad, step, rect); tests drive real clicks without color
     /// archaeology (same pattern as `smap_probe`). Written every painted frame.
     drum_probe: Vec<(usize, usize, egui::Rect)>,
+    /// A step claimed the last wheel input; egui may still emit its smoothed tail.
+    drum_wheel_claimed: bool,
     /// v365 (card t_7cc00c74): the Delete/Backspace target the POINTER is
     /// over, registered by the paint of the surface that owns it (bound-
     /// control rows, drum step cells) and consumed by `handle_shortcuts`
@@ -4616,6 +4618,7 @@ impl App {
             smap_preset_name: String::new(),
             smap_xf_name: String::new(),
             drum_probe: Vec::new(),
+            drum_wheel_claimed: false,
             del_hover: None,
             drum_commit_note: None,
             smap_sel: None,
@@ -8682,6 +8685,11 @@ impl App {
         if self.snap_custom == Some(n) {
             self.snap_custom = None;
             back.push(format!("snap back to {}", self.snap_label()));
+        }
+        // Header and roll deletions can run while the automation editor
+        // holds its own live pick, separate from the saved App mirror.
+        if let Some(ed) = self.auto_edit.as_mut().filter(|ed| ed.snap_custom == Some(n)) {
+            ed.snap_custom = None;
         }
         if self.auto_snap_custom == Some(n) {
             self.auto_snap_custom = None;
@@ -15741,32 +15749,43 @@ impl App {
                                 }
                             }
                         }
-                        if resp.hovered() {
-                            let d = ui.input(|i| {
-                                let mut acc = 0.0f32;
-                                for ev in i.events.iter() {
-                                    // v575: ONLY a bare wheel paints velocity — a
-                                    // modified wheel (shift = pan, ctrl = zoom) belongs
-                                    // to the grid scroller / timeline, not the step.
-                                    if let egui::Event::MouseWheel { delta, unit, modifiers, .. } = ev {
-                                        if modifiers.any() {
-                                            continue;
-                                        }
-                                        let sc = match unit {
-                                            egui::MouseWheelUnit::Line => 24.0,
-                                            _ => 1.0,
-                                        };
-                                        acc += delta.y * sc;
+                        if resp.hovered()
+                            && wheel_over(ui.ctx(), ui.layer_id(), resp.interact_rect, ui.ctx().pointer_hover_pos())
+                        {
+                            let nv = ui.input_mut(|i| {
+                                // v575: modified wheels belong to their own pan/zoom
+                                // routes. A horizontal-only wheel also stays with the grid.
+                                let bare_vertical = |ev: &egui::Event| matches!(ev,
+                                    egui::Event::MouseWheel { delta, modifiers, .. }
+                                        if modifiers.is_none() && delta.y != 0.0);
+                                let acc: f32 = i.events.iter().filter(|ev| bare_vertical(ev)).map(|ev| {
+                                    if let egui::Event::MouseWheel { delta, unit, .. } = ev {
+                                        delta.y * if *unit == egui::MouseWheelUnit::Line { 24.0 } else { 1.0 }
+                                    } else {
+                                        0.0
                                     }
+                                }).sum();
+                                // egui has a single smoothed delta for the batch. If a
+                                // separate pan/zoom is present, leave the batch to it.
+                                if i.raw.events.iter().any(|ev| matches!(ev,
+                                    egui::Event::MouseWheel { delta, .. }
+                                        if *delta != egui::Vec2::ZERO && !bare_vertical(ev)))
+                                {
+                                    return self.drum.grid[p][s];
                                 }
-                                (acc * 0.35) as i32
+                                let current = self.drum.grid[p][s];
+                                let d = (acc * 0.35).trunc();
+                                let next = (f32::from(current) + d * 8.0).clamp(0.0, 127.0) as u8;
+                                if d != 0.0 && (current != 0 || next != 0) {
+                                    i.events.retain(|ev| !bare_vertical(ev));
+                                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                                    self.drum_wheel_claimed = true;
+                                }
+                                next
                             });
-                            if d != 0 {
-                                let nv = (self.drum.grid[p][s] as i32 + d * 8).clamp(0, 127) as u8;
-                                if nv != self.drum.grid[p][s] {
-                                    self.drum.grid[p][s] = nv;
-                                    dirty = true;
-                                }
+                            if nv != self.drum.grid[p][s] {
+                                self.drum.grid[p][s] = nv;
+                                dirty = true;
                             }
                         }
                     }
@@ -16267,6 +16286,7 @@ impl App {
                              snap selector)",
                         );
                     if let Some(n) = a_del {
+                        // auto_pass has taken the editor out of App for this paint.
                         if ed.snap_custom == Some(n) {
                             ed.snap_custom = None;
                         }
@@ -28932,6 +28952,19 @@ impl App {
     }
 
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
+        if self.drum_wheel_claimed {
+            // egui's wheel accumulator is private and keeps emitting deltas
+            // after the raw notch has been consumed. Drain those frames even
+            // if the pointer leaves the step. A new wheel input routes normally.
+            self.drum_wheel_claimed = ui.input_mut(|i| {
+                let tail = i.smooth_scroll_delta != egui::Vec2::ZERO
+                    && !i.raw.events.iter().any(|ev| matches!(ev, egui::Event::MouseWheel { .. }));
+                if tail {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                }
+                tail
+            });
+        }
         // v331 (THEME-7): the T4 anchor registry resets ONCE per frame,
         // before any surface records — every surface pushes exactly once
         // per frame, so a surface that is not painted leaves NOTHING
@@ -100002,6 +100035,56 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v991_drum_step_wheel_keeps_overflowing_grid_still() {
+        let mut app = headless_app("v991drum");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.show_drums = true;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let i = app.dyn_wins.iter().position(|w| w.kind == DynKind::Drums).unwrap();
+        let [x, y, w, h] = app.dyn_wins[i].rect;
+        let corner = egui::pos2(x + w - 1.5, y + h - 1.5);
+        drag_steps(&mut app, &ctx, corner, egui::pos2(corner.x, y + 160.0));
+        for _ in 0..6 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let cell = |app: &App, pad, step| {
+            app.drum_probe.iter().find(|(p, s, _)| (*p, *s) == (pad, step)).unwrap().2
+        };
+        let wr = app.dyn_wins[i].rect;
+        assert!(cell(&app, 7, 0).min.y > wr[1] + wr[3], "fixture must overflow");
+        let top = cell(&app, 0, 0);
+        app.drum.grid[0][0] = 100;
+        for m in [v580_ctrl(), egui::Modifiers::SHIFT, egui::Modifiers::ALT] {
+            // Up at the vertical scroll boundary: the cell stays under the pointer.
+            v580_notch(&mut app, &ctx, m, top.center(), 1.0);
+            assert_eq!(app.drum.grid[0][0], 100, "modifier {m:?} edited velocity");
+        }
+        for _ in 0..25 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        v580_notch(&mut app, &ctx, egui::Modifiers::NONE, top.center(), -1.0);
+        assert_eq!(app.drum.grid[0][0], 36, "a bare notch edits the targeted step once");
+        for _ in 0..25 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(cell(&app, 0, 0).min.y, top.min.y, "a consumed notch must not scroll the grid");
+
+        // A downward notch on an empty cell cannot lower its velocity and
+        // must still reach the scroller (even after a consumed notch).
+        let empty = cell(&app, 0, 1).center();
+        v580_notch(&mut app, &ctx, egui::Modifiers::NONE, empty, -1.0);
+        for _ in 0..25 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.drum.grid[0][1], 0);
+        assert!(cell(&app, 0, 0).min.y < top.min.y, "unclaimed wheel must scroll the grid");
+    }
+
     /// v178 R4.2: the instrument grids build their chrome from the ONE
     /// geometry home — values frozen, no inline row literals left in the
     /// drum grid or the kit pad rows.
@@ -125645,6 +125728,51 @@ mod tests {
         assert_eq!(snap.snap_custom_presets, vec![9], "gone from Config");
         assert_eq!((snap.snap_custom, snap.q_custom, snap.auto_snap_custom), (None, None, None));
         assert!(galley_centers(&mut app, &ctx, "1/7", true).is_empty(), "row gone next frame");
+    }
+
+    #[test]
+    fn v989_header_delete_updates_open_automation_grid() {
+        for (pick, remaining) in [(7, None), (9, Some(9))] {
+            let mut app = headless_app("v989autodel");
+            let ctx = egui::Context::default();
+            app.snap_on = true;
+            app.snap_sub = 2;
+            app.q_sub = 1;
+            app.snap_custom_presets = vec![7, 9];
+            app.auto_snap_sub = 3;
+            app.auto_snap_custom = Some(pick);
+            clear_canvas(&mut app);
+            frame(&mut app, &ctx, vec![]);
+            for w in 0..win_count(&app) {
+                set_visible(&mut app, w, false);
+            }
+            v26_manager_open(&mut app, &ctx);
+            v26_settle(&mut app, &ctx);
+            let saved_label = format!("1/{pick}");
+            assert_eq!(app.auto_edit.as_ref().unwrap().snap_denom(), pick);
+            assert_eq!(galleys_all(&mut app, &ctx, &saved_label).len(), 1);
+
+            // The header's label is distinct from the dock's custom pick.
+            // Unlike v393_open, don't hide the automation window.
+            let snap_label = app.snap_label();
+            let snap = galleys_all(&mut app, &ctx, &snap_label);
+            let header = snap.iter().find(|p| p.y < 100.0).expect("header snap combo");
+            click_pt(&mut app, &ctx, *header);
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            let buttons = galleys_all(&mut app, &ctx, "\u{d7}");
+            assert_eq!(buttons.len(), 2, "one delete button per preset: {buttons:?}");
+            click_pt(&mut app, &ctx, buttons[0]); // sorted 1/7 row
+            frame(&mut app, &ctx, vec![]);
+
+            assert_eq!(app.snap_custom_presets, vec![9]);
+            assert_eq!(app.auto_snap_custom, remaining);
+            let ed = app.auto_edit.as_ref().expect("automation stays open");
+            assert_eq!(ed.snap_sub, 3, "fallback subdivision is retained");
+            assert_eq!(ed.snap_denom(), grid_denom(3, remaining), "open dock grid after deletion");
+            assert_eq!(ed.snap_custom, remaining);
+            assert!(galleys_all(&mut app, &ctx, "1/7").is_empty(), "deleted fraction no longer paints");
+        }
     }
 
     /// AC2 per selector: deleting a fraction picked ONLY by one selector
