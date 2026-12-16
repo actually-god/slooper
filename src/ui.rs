@@ -18299,6 +18299,35 @@ impl App {
                     self.status = vel_curve_result_echo(0, 0);
                 }
             }
+            // v1010 (card t_380b2b9d): the three siblings below arm the same
+            // in-flight promise on press but carry no commit-path echo on a
+            // no-travel click. Each arm keeps the identity guard (only the
+            // press echo is replaced) and reports the zero-result line that
+            // the drag commit path itself uses for an empty stroke.
+            RollGesture::Resize { .. } => {
+                // A dead cap-grab resizes NOTHING: the drag commit's own
+                // zero-change line is the truth.
+                if self.status.starts_with("resizing ") {
+                    self.status = "note length unchanged \u{b7} drag the yellow caps".into();
+                }
+            }
+            RollGesture::NbDraw { .. } => {
+                // The dead stroke's polyline dies with the gesture (the
+                // commit path takes nb_live; nothing reads it afterwards).
+                roll.nb_live.clear();
+                if self.status.starts_with("drawing a pitch curve on ") {
+                    self.status =
+                        "curve too short \u{b7} drag a longer stroke across the note".into();
+                }
+            }
+            RollGesture::NbWarp { .. } => {
+                // The warp snapshot dies with the dead gesture (the commit
+                // path drops it the same way).
+                roll.nb_base.clear();
+                if self.status.starts_with("warping the curve on ") {
+                    self.status = "curve warp: nothing changed \u{b7} drag up = bigger".into();
+                }
+            }
             _ => {}
         }
     }
@@ -125073,6 +125102,160 @@ mod tests {
             app.status,
             "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set",
             "the click reports the RESULT echo, not the in-flight promise: {}",
+            app.status
+        );
+    }
+
+    // ---- v1010 (card t_380b2b9d): the v1005 sibling class — THREE more
+    // piano-roll gestures arm an in-flight "… release …" promise on press
+    // but carry NO watchdog arm, so a no-travel click (the drag never
+    // started, drag_stopped() never commits) leaves the promise on screen
+    // forever. Each pin drives the real click and demands the zero-result
+    // line + dead scratch state (nb_live/nb_base die with the gesture).
+    #[test]
+    fn v1010_resize_click_reports_no_change_and_dies() {
+        let mut app = headless_app("v1010resize");
+        let ctx = egui::Context::default();
+        let c = v105_two_note_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        let (st0, len0) = {
+            let r = app.piano_roll.as_ref().unwrap();
+            (r.pat.notes[0].start, r.pat.notes[0].len)
+        };
+        frame(&mut app, &ctx, vec![]);
+        // The note's TAIL edge: tick 480 = one beat = 160 px at the rig's
+        // px_per_beat, well inside the EDGE_PX grab band.
+        let a = egui::pos2(grid_x0 + 160.0, row60);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.starts_with("resizing "),
+            "press echo arms: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert_eq!(
+            (r.pat.notes[0].start, r.pat.notes[0].len),
+            (st0, len0),
+            "a click resizes NOTHING"
+        );
+        assert!(
+            !app.status.starts_with("resizing "),
+            "the in-flight promise is gone: {}",
+            app.status
+        );
+        assert_eq!(
+            app.status,
+            "note length unchanged \u{b7} drag the yellow caps",
+            "the click reports the zero-result echo: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1010_nbdraw_click_reports_curve_too_short_and_clears_the_stroke() {
+        let mut app = headless_app("v1010nbdrow");
+        let ctx = egui::Context::default();
+        let c = v105_two_note_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        frame(&mut app, &ctx, vec![]);
+        let z = |down: bool| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // Z+press ON the note body, release with NO travel: the drag never
+        // starts, so the commit path (and its short-stroke line) never runs.
+        let a = egui::pos2(grid_x0 + 80.0, row60);
+        frame(&mut app, &ctx, vec![z(true), moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.starts_with("drawing a pitch curve on "),
+            "press echo arms: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false), z(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert!(r.nb_live.is_empty(), "the dead stroke's buffer dies with it");
+        assert!(
+            r.pat.notes[0].bend.is_none() && r.pat.note_bends.is_empty(),
+            "a click draws NOTHING"
+        );
+        assert!(
+            !app.status.starts_with("drawing a pitch curve on "),
+            "the in-flight promise is gone: {}",
+            app.status
+        );
+        assert_eq!(
+            app.status,
+            "curve too short \u{b7} drag a longer stroke across the note",
+            "the click reports the commit path's OWN short-stroke line: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1010_nbwarp_click_reports_no_change_and_drops_the_snapshot() {
+        let mut app = headless_app("v1010warp");
+        let ctx = egui::Context::default();
+        let c = v105_curve_rig(&mut app, &ctx);
+        let grid_x0 = c.min.x + 58.0;
+        let row60 = c.max.y - 10.0 + 500.0 - 11.0 * 60.5;
+        frame(&mut app, &ctx, vec![]);
+        let z = |down: bool| egui::Event::Key {
+            key: egui::Key::Z,
+            physical_key: None,
+            pressed: down,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let alt = |on: bool| {
+            egui::Event::ModifiersChanged(if on {
+                egui::Modifiers::ALT
+            } else {
+                egui::Modifiers::NONE
+            })
+        };
+        // Alt+Z+press on the curved note, release with NO travel.
+        let a = egui::pos2(grid_x0 + 80.0, row60 - 4.0);
+        frame(&mut app, &ctx, vec![alt(true)]);
+        frame(&mut app, &ctx, vec![z(true), moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.starts_with("warping the curve on "),
+            "press echo arms: {}",
+            app.status
+        );
+        assert!(
+            !app.piano_roll.as_ref().unwrap().nb_base.is_empty(),
+            "the snapshot is armed by the press"
+        );
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false), z(false)]);
+        frame(&mut app, &ctx, vec![alt(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert!(r.nb_base.is_empty(), "the dead gesture's snapshot dies with it");
+        assert!(
+            (r.pat.note_bends[0].pts[1].cents - 300.0).abs() < 0.001,
+            "a click warps NOTHING, got {}",
+            r.pat.note_bends[0].pts[1].cents
+        );
+        assert!(
+            !app.status.starts_with("warping the curve on "),
+            "the in-flight promise is gone: {}",
+            app.status
+        );
+        assert_eq!(
+            app.status,
+            "curve warp: nothing changed \u{b7} drag up = bigger",
+            "the click reports the zero-result echo: {}",
             app.status
         );
     }
