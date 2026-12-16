@@ -60,6 +60,47 @@ pub fn denom_ticks(ppq: u32, n: u32) -> u32 {
     (((whole + n / 2) / n).max(1)).min(u32::MAX as u64) as u32
 }
 
+/// v992 (card t_7d0940f3): the tick length of a `1/n` step as an EXACT
+/// float — the grid-line pitch the roll's snap/draw path really uses
+/// (`step_sec` seconds, converted through `tick_of`'s round). [`denom_ticks`]
+/// rounds this to a whole tick for ADDITIVE consumers, which drifts off the
+/// drawn lines for fractions that do not divide the whole note: 1/7's true
+/// pitch is 1920/7 = 274.2857, seven additive 274-tick steps walk to 1918,
+/// but the 7th grid line is round(7 * 1920/7) = 1920.
+pub fn denom_step_f(ppq: u32, n: u32) -> f64 {
+    ppq as f64 * BEATS_PER_WHOLE as f64 / n.max(1) as f64
+}
+
+/// v992: the tick position of grid line `k` — lines are `round(k * step_f)`,
+/// the same set the roll's ruler paints and the drag snap lands on.
+pub fn grid_line(k: i64, step_f: f64) -> i64 {
+    (k as f64 * step_f).round() as i64
+}
+
+/// v992: the first grid LINE strictly past `start` in the nudge direction
+/// (`dir > 0` = later, `dir < 0` = earlier). An off-grid start moves to the
+/// adjacent line — no line is skipped and no additive rounding accumulates.
+/// `step_f` must be positive; for `step_f >= 1` the strictly-next line is
+/// within two estimates of `k0` (a rounded line wanders at most 1/2 tick
+/// from `k * step_f`), so the search is a bounded window, never a loop.
+pub fn step_to_grid_line(start: i64, step_f: f64, dir: i32) -> i64 {
+    debug_assert!(step_f.is_finite() && step_f > 0.0);
+    let k0 = if dir >= 0 {
+        (start as f64 / step_f).floor() as i64
+    } else {
+        (start as f64 / step_f).ceil() as i64
+    };
+    let dir_sign = if dir >= 0 { 1i64 } else { -1i64 };
+    for dk in 0..=2i64 {
+        let line = grid_line(k0 + dir_sign * dk, step_f);
+        if (dir >= 0 && line > start) || (dir < 0 && line < start) {
+            return line;
+        }
+    }
+    // Degenerate step_f (< 1): keep the search total and bounded.
+    grid_line(k0 + dir_sign * 3, step_f)
+}
+
 /// Why a typed denominator was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenomError {
@@ -511,5 +552,52 @@ mod tests {
         assert_eq!((diff, total), (213, 843), "update § 1.1 finding 2");
         let doc = include_str!("../docs/TEMPO-MAP-DESIGN.md");
         assert!(doc.contains("**213 of 843**"), "doc states the measured count");
+    }
+
+    /// v992 (card t_7d0940f3): the nudge grid-line walk never drifts —
+    /// seven 1/7 steps land on the drawn lines and close the whole note
+    /// (the old additive integer step walked to 1918, off every line).
+    #[test]
+    fn v992_grid_line_nudge_never_drifts_off_the_drawn_grid() {
+        let step_f = denom_step_f(480, 7);
+        assert!((step_f - 1920.0 / 7.0).abs() < 1e-9, "exact float pitch");
+        let mut pos = 0i64;
+        for k in 1..=7 {
+            pos = step_to_grid_line(pos, step_f, 1);
+            assert_eq!(pos, grid_line(k, step_f), "nudge {k} lands on line {k}");
+        }
+        assert_eq!(pos, 1920, "7 x 1/7 = a whole note, not 1918");
+        for k in (0..7).rev() {
+            pos = step_to_grid_line(pos, step_f, -1);
+            assert_eq!(pos, grid_line(k, step_f), "back down to line {k}");
+        }
+        assert_eq!(pos, 0);
+    }
+
+    /// v992: off-grid starts heal to the ADJACENT line (no skipped line),
+    /// built-ins stay exact, and left-of-zero targets stay negative (the
+    /// caller clamps the group at tick 0).
+    #[test]
+    fn v992_grid_line_nudge_heals_off_grid_starts_without_skipping() {
+        let step_f = denom_step_f(480, 7);
+        // 480 sits between line 1 (274) and line 2 (549).
+        assert_eq!(step_to_grid_line(480, step_f, 1), 549);
+        assert_eq!(step_to_grid_line(480, step_f, -1), 274);
+        // One tick past line 1: back nudges ONTO the line, right skips to 549.
+        assert_eq!(step_to_grid_line(275, step_f, -1), 274);
+        assert_eq!(step_to_grid_line(275, step_f, 1), 549);
+        // Built-ins: integer line width, exact steps both ways.
+        let s16 = denom_step_f(480, 16);
+        assert_eq!(s16, 120.0);
+        assert_eq!(step_to_grid_line(0, s16, 1), 120);
+        assert_eq!(step_to_grid_line(120, s16, 1), 240);
+        assert_eq!(step_to_grid_line(120, s16, -1), 0);
+        // The smallest legal fraction (1/1024) still terminates the window.
+        let smax = denom_step_f(480, 1024);
+        assert!((smax - 1.875).abs() < 1e-9);
+        assert_eq!(step_to_grid_line(0, smax, 1), 2); // round(1.875)
+        assert_eq!(step_to_grid_line(10, smax, -1), 9); // round(5*1.875)=9
+        // Left of zero: negative target (group clamp owns tick 0).
+        assert_eq!(step_to_grid_line(0, step_f, -1), -274);
     }
 }
