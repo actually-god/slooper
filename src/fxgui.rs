@@ -1121,7 +1121,7 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
 fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
     ui.horizontal(|ui| {
         // v307 (THEME-4): `fx.preset_label` folds the caption — the combo's
-        // own text ("select…" / "— none saved —") and the Load/Save/Delete
+        // own text ("select…" / "— none saved —") and the Save/Delete
         // hovers still name what the row is.
         if crate::theme::surface_bool("fx.preset_label", true) {
             ui.label(RichText::new("user preset").weak().small());
@@ -1133,9 +1133,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
                 .and_then(|i| ed.preset_list.get(i).cloned())
                 .unwrap_or_else(|| String::from("select…"))
         };
-        // v25: with zero presets the combo opened an EMPTY popup and Load
-        // only answered "pick a preset first" — both read as dead buttons.
-        // Disabled until something exists; the text says exactly that.
+        // With zero presets the picker is disabled and says why.
         let has_presets = !ed.preset_list.is_empty();
         let cb = ComboBox::from_id_salt("fx_user_preset")
             .selected_text(status)
@@ -1150,35 +1148,13 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
                         .selectable_value(&mut ed.preset_sel, Some(i), name)
                         .clicked()
                     {
-                        // Picking from the list loads it — one fewer click.
+                        // Clicking even the selected row reapplies it after edits.
                         ed.load_user_preset(name);
                         ui.close();
                     }
                 }
             });
         });
-        // v53: Load and Delete stay enabled — a DISABLED egui widget never
-        // even hovers, so the old `add_enabled_ui` disabled state made the
-        // explanatory tooltip physically unreachable (a dead button with a
-        // hint nobody could read). Clicking with nothing selected now
-        // ANSWERS in the status line instead.
-        if ui
-            .button(RichText::new("Load").small())
-            .on_hover_text(if has_presets {
-                "apply the selected preset"
-            } else {
-                "save one first: type a name and press Save"
-            })
-            .clicked()
-        {
-            match ed.preset_sel {
-                Some(i) if has_presets => {
-                    let n = ed.preset_list[i].clone();
-                    ed.load_user_preset(&n);
-                }
-                _ => ed.preset_msg = "pick a preset first".into(),
-            }
-        }
         ui.add_sized(
             [110.0, 0.0],
             TextEdit::singleline(&mut ed.preset_name)
@@ -1193,6 +1169,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
             let name = std::mem::take(&mut ed.preset_name);
             ed.save_user_preset(&name);
         }
+        // Keep Delete hoverable; without a selection it explains what to do.
         let have_sel = ed.preset_sel.is_some();
         if ui
             .button(RichText::new("Delete").small())
