@@ -19670,6 +19670,13 @@ impl App {
         // curve-zoom knob, now literally: 1 row = 1 semitone.
         let px_per_cent = roll.row_h / 100.0;
         let row_h_px = roll.row_h; // v228: captured for the bent-band hit test
+        let note_x_span = |start: f64, dur: f64| {
+            let x0 = x_of(start);
+            (x0, x_of(start + dur).max(x0 + 2.0))
+        };
+        let bend_cents_at = |bend: &crate::midipat::NoteBend, x: f32, start: f64, dur: f64| {
+            bend.cents_at(((sec_at(x) - start) / dur.max(1e-6)).clamp(0.0, 1.0) as f32)
+        };
         let nb_of = |n: &crate::midipat::Note| -> Option<&crate::midipat::NoteBend> {
             n.bend
                 .and_then(|i| roll.pat.note_bends.get(i as usize))
@@ -19677,6 +19684,17 @@ impl App {
         };
         let row_c = |n: i32| y_of(n) + roll.row_h * 0.5;
         let y_of_c = |n: i32, c: f32| row_c(n) - c * px_per_cent;
+        let body_half = roll.row_h * 0.5 - 1.0;
+        let bend_column_step = 2.0;
+        let bend_column_overlap = 0.5;
+        let bend_column = |n, bend: &crate::midipat::NoteBend, x: f32, end: f32, start, dur| {
+            let cents = bend_cents_at(bend, (x + bend_column_step * 0.5).min(end), start, dur);
+            let y = y_of_c(n, cents);
+            egui::Rect::from_min_max(
+                egui::pos2(x, y - body_half),
+                egui::pos2((x + bend_column_step + bend_column_overlap).min(end), y + body_half),
+            )
+        };
         let c_at_y = |n: i32, y: f32| {
             ((row_c(n) - y) / px_per_cent)
                 .clamp(-crate::midipat::NB_MAX_CENTS, crate::midipat::NB_MAX_CENTS)
@@ -19721,8 +19739,7 @@ impl App {
             }
             let s0 = t_of(note.start);
             let dur = t_of(note.len.max(1));
-            let x0 = x_of(s0);
-            let x1 = (x_of(s0 + dur)).max(x0 + 2.0);
+            let (x0, x1) = note_x_span(s0, dur);
             if x1 < grid_x0 || x0 > rect.max.x {
                 continue;
             }
@@ -19743,34 +19760,17 @@ impl App {
             // exactly as before; the teal centerline stroke below stays on
             // curved notes (trail identity, v105/v168 contracts).
             let nb = nb_of(note);
-            let body_half = roll.row_h * 0.5 - 1.0;
             let bend_c = |tx: f32| -> f32 {
-                nb.map_or(0.0, |b| {
-                    b.cents_at(((sec_at(tx) - s0) / dur.max(1e-6)).clamp(0.0, 1.0) as f32)
-                })
+                nb.map_or(0.0, |b| bend_cents_at(b, tx, s0, dur))
             };
             let bx0 = x0.max(grid_x0);
-            if nb.is_some() && x1 - bx0 > 1.0 {
-                // Per-column sweep (the sample-editor sweep-line idiom):
-                // one rect per 2 px column, placed at the curve's own
-                // center — a deformed bar that can never tear (egui path
-                // fill is convex-only) with 0.5 px overlap to kill AA
-                // seams. 2 px keeps slope stair-stepping sub-pixel-ish at
-                // default zoom; the centerline trail below shares the 3 px
-                // sampling law.
-                let step = 2.0f32;
+            if let Some(bend) = nb.filter(|_| x1 - bx0 > 1.0) {
+                // Overlapping columns follow the bent note's silhouette.
+                // Sweep deletion intersects these same painted rectangles.
                 let mut tx = bx0;
                 while tx < x1 {
-                    let yc = y_of_c(n, bend_c((tx + step * 0.5).min(x1)));
-                    painter.rect_filled(
-                        egui::Rect::from_min_max(
-                            egui::pos2(tx, yc - body_half),
-                            egui::pos2((tx + step + 0.5).min(x1), yc + body_half),
-                        ),
-                        0.0,
-                        col,
-                    );
-                    tx += step;
+                    painter.rect_filled(bend_column(n, bend, tx, x1, s0, dur), 0.0, col);
+                    tx += bend_column_step;
                 }
             } else {
                 painter.rect_filled(
@@ -20393,12 +20393,13 @@ impl App {
             }
             None
         };
-        // v386 (card t_e3392369): one step of the Shift+RMB SWEEP — deletes
-        // every note (legacy bend lane: glide) under the SEGMENT a→b, tested
-        // at ~1 px spacing with the SAME `note_hit` a press uses, so a fast
-        // stroke that jumped many px between two frames still removes
-        // everything it crossed. The ruler band and velocity lane are not
-        // note surface. Returns (notes, glides) deleted.
+        // v1002: test the continuous stroke against each note's geometry,
+        // not discrete pointer samples. The ruler and expression lanes own
+        // their boundaries; the note region between them is open there.
+        let note_area = egui::Rect::from_min_max(
+            egui::pos2(grid_x0, (grid_top + ROLL_RULER_H).next_up()),
+            egui::pos2(rect.max.x - SB, grid_bot.min(vel_lane.min.y.next_down())),
+        );
         let sweep_step = |pat: &mut Pattern,
                           sel: &mut Vec<usize>,
                           sel_bend: &mut Option<usize>,
@@ -20406,18 +20407,57 @@ impl App {
                           b: egui::Pos2|
          -> (u32, u32) {
             let (mut dn, mut dg) = (0u32, 0u32);
-            for p in roll_sweep_samples(a, b) {
-                if !in_grid(p) || in_ruler(p) || in_vel(p) {
-                    continue;
-                }
-                if in_bend(p) {
+            // Legacy glide lane keeps its existing point/handle tolerances.
+            if lane_open && roll_segment_hits_rect(a, b, bend_lane) {
+                for p in roll_sweep_samples(a, b) {
+                    if !in_grid(p) || in_ruler(p) || in_vel(p) || !in_bend(p) {
+                        continue;
+                    }
                     if let Some((i, _)) = bend_hit_at(&pat.bend_segs, p) {
                         let mut ch = false;
                         if roll_delete_glide(pat, sel_bend, &mut ch, i) {
                             dg += 1;
                         }
                     }
-                } else if let Some((i, _, _)) = note_hit(&pat.notes, &pat.note_bends, p) {
+                }
+            }
+            let count = if roll_segment_hits_rect(a, b, note_area) { pat.notes.len() } else { 0 };
+            let span = egui::Rect::from_two_pos(a, b).intersect(note_area);
+            for i in (0..count).rev() {
+                let note = &pat.notes[i];
+                let start = t_of(note.start);
+                let dur = t_of(note.len.max(1));
+                let (x0, x1) = note_x_span(start, dur);
+                if x1 < span.min.x || x0 > span.max.x {
+                    continue;
+                }
+                let n = note.note as i32;
+                let y = y_of(n);
+                let hit = |body| roll_segment_hits_rect(a, b, note_area.intersect(body));
+                let home = egui::Rect::from_min_max(
+                    egui::pos2(x0, y),
+                    egui::pos2(x1, (y + row_h_px).next_down()),
+                );
+                let bent_hit = || {
+                    let Some(bend) = note.bend.and_then(|j| pat.note_bends.get(j as usize))
+                        .filter(|bend| bend.active()) else { return false };
+                    let bx0 = x0.max(grid_x0);
+                    if x1 - bx0 <= 1.0 {
+                        return false; // rendered as a flat bar
+                    }
+                    // Start at the first painted column that could overlap
+                    // the stroke, accounting for each column's extra width.
+                    let offset = span.min.x - bx0 - (bend_column_step + bend_column_overlap);
+                    let mut x = bx0 + (offset / bend_column_step).ceil().max(0.0) * bend_column_step;
+                    while x <= span.max.x && x < x1 {
+                        if hit(bend_column(n, bend, x, x1, start, dur)) {
+                            return true;
+                        }
+                        x += bend_column_step;
+                    }
+                    false
+                };
+                if hit(home) || bent_hit() {
                     roll_remove_note_at(pat, sel, i);
                     dn += 1;
                 }
@@ -36287,10 +36327,36 @@ fn roll_remove_note_at(
     }
 }
 
-/// v386: the sample points of the segment `a`→`b`, about 1 px apart and
-/// always including both ends — the sweep tests EVERY one, so a pointer
-/// that jumped hundreds of px between two frames still crosses what it
-/// crossed (hit = the same `note_hit` a press uses).
+/// Clip the segment's parameter interval [0, 1] to each rectangle axis.
+/// Unlike a ray or bounding-box test, this rejects misses past either
+/// endpoint and diagonal strokes that only pass through a nearby corner.
+fn roll_segment_hits_rect(a: egui::Pos2, b: egui::Pos2, body: egui::Rect) -> bool {
+    if body.is_negative() {
+        return false;
+    }
+    let (mut enter, mut exit) = (0.0f64, 1.0f64);
+    for (from, to, lo, hi) in [(a.x, b.x, body.min.x, body.max.x), (a.y, b.y, body.min.y, body.max.y)] {
+        if from == to {
+            if from < lo || from > hi {
+                return false;
+            }
+        } else {
+            let from = f64::from(from);
+            let d = f64::from(to) - from;
+            let t0 = (f64::from(lo) - from) / d;
+            let t1 = (f64::from(hi) - from) / d;
+            enter = enter.max(t0.min(t1));
+            exit = exit.min(t0.max(t1));
+            if enter > exit {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The legacy glide lane's sample points, about 1 px apart including both
+/// ends. Notes use continuous intersection instead.
 fn roll_sweep_samples(a: egui::Pos2, b: egui::Pos2) -> Vec<egui::Pos2> {
     let len = (b - a).length();
     let n = (len.ceil() as usize).clamp(1, 4000);
@@ -77028,6 +77094,65 @@ mod tests {
             galley_at(&mut app, &ctx, "Delete note").is_none(),
             "no context menu opens at the end of a sweep"
         );
+    }
+
+    #[test]
+    fn v1002_roll_sweep_crosses_one_tick_notes_between_pixel_samples() {
+        let mut app = headless_app("v1002thin");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y = v386_row_y(c, 60);
+        let left = [(60, 450), (61, 61)];
+        {
+            let roll = app.piano_roll.as_mut().unwrap();
+            // At 160 px/beat (480 ticks), each note starts a third of a
+            // point past an integer offset and ends before the next one.
+            roll.pat.notes.extend((10..50).map(|i| v386_note(60, 6 * i + 1, 1)));
+            roll.pat.notes.extend(left.map(|(row, start)| v386_note(row, start, 1)));
+        }
+        frame(&mut app, &ctx, vec![]);
+        let undo0 = app.piano_roll.as_ref().unwrap().hist.undo_len();
+        let a = egui::pos2(gx0 + 10.0, y);
+        let b = egui::pos2(gx0 + 110.0, y);
+        let rmb = egui::PointerButton::Secondary;
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![btn(a, rmb, true)]);
+        assert!(app.status.contains("sweep delete"), "press echo: {}", app.status);
+        frame(&mut app, &ctx, vec![moved(b)]);
+        frame(&mut app, &ctx, vec![btn(b, rmb, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        let roll = app.piano_roll.as_ref().unwrap();
+        let surviving: Vec<_> = roll.pat.notes.iter().map(|n| (n.note, n.start)).collect();
+        assert_eq!(surviving, left, "only notes outside the stroke survive");
+        assert_eq!(roll.hist.undo_len(), undo0 + 1, "a single undo step for the stroke");
+        app.piano_roll.as_mut().unwrap().focused = true;
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 42, "undo restores the stroke");
+    }
+
+    #[test]
+    fn v1002_roll_sweep_reverse_diagonal_hits_bent_body_not_its_bounding_box() {
+        let mut app = headless_app("v1002diagonal");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        {
+            let roll = app.piano_roll.as_mut().unwrap();
+            roll.pat.note_bends.push(crate::midipat::NoteBend::new([(0.0, 500.0), (1.0, 500.0)]));
+            let mut bent = v386_note(55, 180, 1);
+            bent.bend = Some(0); // painted on row 60, not its home row
+            roll.pat.notes = vec![bent, v386_note(61, 270, 1)];
+        }
+        frame(&mut app, &ctx, vec![]);
+        let a = egui::pos2(gx0 + 110.0, v386_row_y(c, 59));
+        let b = egui::pos2(gx0 + 10.0, v386_row_y(c, 61));
+        let rmb = egui::PointerButton::Secondary;
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![btn(a, rmb, true)]);
+        frame(&mut app, &ctx, vec![moved(b)]);
+        frame(&mut app, &ctx, vec![btn(b, rmb, false)]);
+        let roll = app.piano_roll.as_ref().unwrap();
+        assert_eq!(roll.pat.notes.iter().map(|n| n.note).collect::<Vec<_>>(), vec![61]);
+        assert!(roll.pat.note_bends.is_empty(), "swept curve is compacted away");
     }
 
     #[test]
