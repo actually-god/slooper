@@ -30521,7 +30521,7 @@ impl App {
 }
 
 /// v182 (TS-026): the top-bar geometry homes, measured off the real painter
-/// (probe): the FULL row (title · strip · PLAY · REC GROUP · position ·
+/// (probe): the FULL row (title · strip · PLAY · skip · REC GROUP · position ·
 /// METRO · bpm/beat ‖ Export Windows Load Save as Save) needs
 /// ≈1350 px while the window floor is 780 px (`with_min_inner_size`). Below
 /// `TOPBAR_FOLD_AVAIL` the grid zone (REC GROUP / position / bpm / beat)
@@ -30536,9 +30536,9 @@ const TOPBAR_TITLE_W: f32 = 140.0;
 const TOPBAR_TITLE_H: f32 = 25.75;
 const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
-const TOPBAR_FOLD_AVAIL: f32 = 1168.0;
+const TOPBAR_FOLD_AVAIL: f32 = 1228.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 1072.0;
+const TOPBAR_TAIL_FULL: f32 = 1132.0;
 const TOPBAR_TAIL_FOLD: f32 = 600.0;
 const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
@@ -30788,6 +30788,15 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 if play_btn.clicked() {
                     app.backend
                         .cmd(if on { Cmd::StopAll } else { Cmd::PlayAll });
+                }
+                // v1025 (card t_29d2b1d7): the playhead skip pair rides the
+                // transport — right of PLAY/STOP, through the same
+                // skip_button seam the More… hub renders at the fold tier
+                // (law 6: one renderer, the v206 LIVE-key hover intact).
+                // They left the grid toolbar: every other playhead control
+                // lives in this bar.
+                if !fold {
+                    skip_button_pair(ui, app);
                 }
                 // v52 R4: RECORD GROUP master — one click arms every grouped
                 // track with its OWN ticked sources; while any member is
@@ -31080,7 +31089,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // survive focus (v47 trap).
                     if fold {
                         let mresp = ui.button("More\u{2026}").on_hover_text(format!(
-                            "folded controls: grid tempo / beats / REC group / LOOP REC / COUNT-IN{} \
+                            "folded controls: grid tempo / beats / REC group / LOOP REC / COUNT-IN / go to start-end{} \
                              \u{b7} widen the window to show them inline",
                             if compact {
                                 ", Export"
@@ -31099,6 +31108,11 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                     file_buttons(ui, app);
                                     ui.separator();
                                 }
+                                // v1025 (card t_29d2b1d7): the skip pair
+                                // joins the hub through the SAME seam as the
+                                // inline row (law 6) — horizontal pair row,
+                                // the count_in idiom.
+                                ui.horizontal(|ui| skip_button_pair(ui, app));
                                 rec_group_button(ui, app);
                                 ui.label(RichText::new(pos_label(app)).monospace());
                                 loop_rec_button(ui, app);
@@ -42525,42 +42539,9 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         {
             ui.label(RichText::new("(drag the ruler handles)").weak().small());
         }
-        // v35 R3: skip to the beginning / end of the selection, loop, or
-        // project. Vector glyphs (bar + triangle) — no font dependency.
-        // v206 (card t_e407bde3): the hover advertises the LIVE key —
-        // the old static "default key: Home/End" lied on poisoned
-        // pre-v108 configs and after every user rebind/unbind.
-        let key_hint = |slot: usize| -> String {
-            match app.short_keys[slot] {
-                Some(k) => format!("key: {}", key_display(k)),
-                None => match SHORTCUT_DEFAULTS[slot] {
-                    Some(d) => format!("unbound \u{2014} default key: {}", key_display(d)),
-                    None => "unbound".to_string(),
-                },
-            }
-        };
-        let hk_start = key_hint(MidiAction::idx(MidiAction::GotoStart));
-        let hk_end = key_hint(MidiAction::idx(MidiAction::GotoEnd));
-        if skip_button(ui, true)
-            .on_hover_text(format!(
-                "Go to start ({hk_start}). With clips selected jumps to \
-                 the start of the selection; with loop on, to the loop \
-                 start; otherwise to the project start."
-            ))
-            .clicked()
-        {
-            app.goto_edge(true);
-        }
-        if skip_button(ui, false)
-            .on_hover_text(format!(
-                "Go to end ({hk_end}). With clips selected jumps to \
-                 the end of the selection; with loop on, to the loop end; \
-                 otherwise to the project end."
-            ))
-            .clicked()
-        {
-            app.goto_edge(false);
-        }
+        // v1025 (card t_29d2b1d7): the go-to-start/end pair moved to the
+        // top bar beside PLAY (skip_button_pair) — the grid toolbar keeps
+        // the grid controls only.
         ui.separator();
         if ui
             .button(RichText::new("split").strong())
@@ -43471,6 +43452,49 @@ fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
         egui::Stroke::NONE,
     ));
     resp
+}
+
+/// v1025 (card t_29d2b1d7): the go-to-start/end PAIR rides ONE seam at
+/// both entry points — the top-bar row right of PLAY/STOP and the More…
+/// hub at the fold tier (the v182 rec_group_button idiom, law 6: one
+/// renderer, the v206 LIVE-key hover intact at either seat). The caller
+/// supplies the horizontal context: the top-bar row already is one, the
+/// More… hub wraps the pair in ui.horizontal like the count-in row.
+fn skip_button_pair(ui: &mut egui::Ui, app: &mut App) {
+    // v35 R3 / v206 (card t_e407bde3): the hover advertises the LIVE
+    // key — the old static "default key: Home/End" lied on poisoned
+    // pre-v108 configs and after every user rebind/unbind.
+    let key_hint = |slot: usize| -> String {
+        match app.short_keys[slot] {
+            Some(k) => format!("key: {}", key_display(k)),
+            None => match SHORTCUT_DEFAULTS[slot] {
+                Some(d) => format!("unbound \u{2014} default key: {}", key_display(d)),
+                None => "unbound".to_string(),
+            },
+        }
+    };
+    let hk_start = key_hint(MidiAction::idx(MidiAction::GotoStart));
+    let hk_end = key_hint(MidiAction::idx(MidiAction::GotoEnd));
+    if skip_button(ui, true)
+        .on_hover_text(format!(
+            "Go to start ({hk_start}). With clips selected jumps to \
+             the start of the selection; with loop on, to the loop \
+             start; otherwise to the project start."
+        ))
+        .clicked()
+    {
+        app.goto_edge(true);
+    }
+    if skip_button(ui, false)
+        .on_hover_text(format!(
+            "Go to end ({hk_end}). With clips selected jumps to \
+             the end of the selection; with loop on, to the loop end; \
+             otherwise to the project end."
+        ))
+        .clicked()
+    {
+        app.goto_edge(false);
+    }
 }
 
 /// v424 (card t_8009db5f): the time-section markers on the ruler — an
@@ -99014,7 +99038,10 @@ mod tests {
                 offenders.push(format!("line {}: {}", i + 1, l.trim()));
             }
         }
-        assert!(checked >= 12, "grid_toolbar affordance triggers: {checked}");
+        // v1025 (card t_29d2b1d7): the go-to-start/end pair left for the
+        // top bar — two triggers left the toolbar (13 -> 11); their hover
+        // contract now rides the pair seam (v1025_skip_pair_lives_beside_play).
+        assert!(checked >= 11, "grid_toolbar affordance triggers: {checked}");
         assert!(
             offenders.is_empty(),
             "grid_toolbar affordances WITHOUT hover:\n{offenders:#?}"
@@ -106782,12 +106809,13 @@ mod tests {
     // Glyph↔action correspondence (icons read backwards) + the advertised
     // default keys dead on poisoned configs (see `load_short_keys`).
 
-    /// v206: at the shared 1440-px headless viewport the top strip WRAPS
-    /// — the skip buttons land in a clipped overflow row (glyphs at
-    /// x≈1358, y≈56) where synthetic clicks die (measured: click lands,
-    /// zero response). Every real user window is wider; pins that
-    /// INTERACT with the strip drive a 2560-px frame so it stays one
-    /// row. Pure shape pins may keep 1440.
+    /// v206 (v1025-retargeted): at the shared 1440-px headless viewport
+    /// the grid strip WRAPS — widgets pushed into a clipped overflow row
+    /// die under synthetic clicks (measured pre-v1025: the skip glyphs in
+    /// a clipped row at x≈1358, y≈56; v1025 moved them to the top bar,
+    /// which stays one full-tier row at 1440). Every real user window is
+    /// wider; pins that INTERACT with the strip drive a 2560-px frame so
+    /// it stays one row. Pure shape pins may keep 1440.
     fn v206_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>, w: f32, h: f32) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -107148,6 +107176,185 @@ mod tests {
             tips.iter().any(|t| t.contains("unbound") && t.contains("Home")),
             "an unbound slot says so and names the default instead of promising a key: {tips:?}"
         );
+    }
+
+    // ═══ v1025 (card t_29d2b1d7): the skip pair moved to the top bar ═══
+    // Grid sweep t_9d897f48 found the playhead controls split across two
+    // surfaces; the pair now rides the transport beside PLAY. Law 6: the
+    // SAME skip_button seam (skip_button_pair), the v206 live-key hover
+    // intact at both seats; the fold/compact tail budgets stay frozen.
+
+    /// R1-R4: the pair lives in the top bar — between the PLAY and REC
+    /// GROUP galleys, inside the top-bar band — grid_toolbar carries no
+    /// skip call, the seam exists once with both hovers, the clicks still
+    /// move the playhead through the real button, and the hover still
+    /// names the LIVE key at the default 1440 viewport.
+    #[test]
+    fn v1025_skip_pair_lives_beside_play() {
+        // (a) source: the departure + the ONE seam (v175 scan idiom).
+        // The needle is the CALL form — the departure comment may name
+        // the seam fn without tripping it.
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        let tb = v86_fn_region(prod, "fn grid_toolbar(");
+        assert!(
+            !tb.contains("skip_button(ui"),
+            "v1025: the skip pair left the grid toolbar"
+        );
+        let pair = v86_fn_region(prod, "fn skip_button_pair(");
+        assert_eq!(
+            pair.matches("skip_button(ui,").count(),
+            2,
+            "the pair seam renders both buttons"
+        );
+        assert!(
+            pair.matches("on_hover_text").count() >= 2,
+            "both buttons carry hover copy at the seam"
+        );
+        assert_eq!(
+            prod.matches("skip_button_pair(ui, app)").count(),
+            2,
+            "the pair is wired at exactly two seats: the inline row + the More… hub"
+        );
+        // (b) runtime: full tier at 2560 — the glyphs paint INSIDE the
+        // top-bar band, between PLAY and REC GROUP.
+        let mut app = headless_app("v1025place");
+        let ctx = egui::Context::default();
+        app.loop_tl = false;
+        app.send_loop_region();
+        v206_frame(&mut app, &ctx, vec![], 2560.0, 1400.0);
+        let g = v206_skip_glyphs(&mut app, &ctx, 2560.0, 1400.0);
+        let rows = v182_topbar_rows(&mut app, &ctx, 2560.0, vec![], TOPBAR_H);
+        let play = rows
+            .iter()
+            .find(|(t, _)| t.contains("PLAY"))
+            .expect("PLAY painted")
+            .1;
+        let rec = rows
+            .iter()
+            .find(|(t, _)| t.contains("REC GROUP"))
+            .expect("REC GROUP painted")
+            .1;
+        for (tri, _, _) in &g {
+            assert!(
+                tri.min.y < TOPBAR_H,
+                "the pair paints in the top bar, not the grid strip: {tri:?}"
+            );
+            assert!(
+                tri.center().x > play.max.x && tri.center().x < rec.min.x,
+                "the pair sits between PLAY and REC GROUP: tri {tri:?} play {play:?} rec {rec:?}"
+            );
+        }
+        // (c) the hover keeps the v206 LIVE key at the DEFAULT viewport
+        // (the pair rides the top bar there too — no wrapped-strip death).
+        // Hover BEFORE the clicks below: a click leaves the pointer ON the
+        // button and a hovered button paints COL_SKIP_FG_HOVER — the glyph
+        // scan filters COL_SKIP_FG, so a scan after a click misses the
+        // hovered glyph (measured: the 1440 scan after the 2560 clicks
+        // saw 1 of 2 glyphs). The v206 pins scan before they click for
+        // exactly this reason.
+        let g1440 = v206_skip_glyphs(&mut app, &ctx, 1440.0, 853.0);
+        let texts = hover_until_tip(&mut app, &ctx, g1440[0].0.center(), &["Go to start"]);
+        assert!(
+            texts.iter().any(|t| t.contains("Go to start") && t.contains("key: Home")),
+            "the hover keeps the live key hint at the new seat: {texts:?}"
+        );
+        // (d) the clicks still move the playhead — through the real button.
+        let end = app.total_len();
+        v206_click(&mut app, &ctx, g[0].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
+        assert_eq!(
+            app.goto_pos,
+            Some(0),
+            "go-to-start click jumps to the project start"
+        );
+        assert_eq!(app.goto_what, "project");
+        v206_click(&mut app, &ctx, g[1].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
+        assert_eq!(app.goto_pos, Some(end), "go-to-end click jumps to the project end");
+    }
+
+    /// R5: at the fold tier (780 px — v182's own floor probe) the pair
+    /// leaves the inline row and rides the More… hub through the SAME
+    /// seam; a click inside the hub still moves the playhead.
+    #[test]
+    fn v1025_skip_pair_rides_the_more_hub_at_fold() {
+        let mut app = headless_app("v1025fold");
+        let ctx = egui::Context::default();
+        app.loop_tl = false;
+        app.send_loop_region();
+        // The painted skip triangles of one 780-px frame (left to right).
+        let scan = |app: &mut App, events: Vec<egui::Event>| -> Vec<egui::Rect> {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(780.0, 480.0),
+                )),
+                events,
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut tris: Vec<egui::Rect> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Path(p) = &cs.shape {
+                    if p.closed && p.points.len() == 3 && p.fill == COL_SKIP_FG {
+                        tris.push(egui::Rect::from_points(&p.points.to_vec()));
+                    }
+                }
+            }
+            tris.sort_by(|a, b| a.center().x.total_cmp(&b.center().x));
+            let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            out.textures_delta.clear();
+            tris
+        };
+        // closed hub: the inline row carries NO skip glyphs at the fold tier
+        assert!(
+            scan(&mut app, vec![]).is_empty(),
+            "fold tier: the pair left the inline row"
+        );
+        // open the More… hub (the v182 idiom: moved+press in ONE frame).
+        let rows = v182_topbar_rows(&mut app, &ctx, 780.0, vec![], TOPBAR_H);
+        let m = rows
+            .iter()
+            .find(|(t, _)| t.contains("More"))
+            .expect("More… painted at 780")
+            .1
+            .center();
+        v182_topbar_rows(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![moved(m), btn(m, egui::PointerButton::Primary, true)],
+            320.0,
+        );
+        v182_topbar_rows(
+            &mut app,
+            &ctx,
+            780.0,
+            vec![btn(m, egui::PointerButton::Primary, false)],
+            320.0,
+        );
+        // the hub carries the pair — the same seam (two triangles). The
+        // popup AREA fades its shapes in (egui 0.36 premultiplies the fill
+        // until animation_time elapses — the v280 color-pin trap class),
+        // so advance frames until the fill reaches COL_SKIP_FG exactly.
+        let mut open = Vec::new();
+        for _ in 0..30 {
+            open = scan(&mut app, vec![]);
+            if open.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(open.len(), 2, "the More… hub carries the skip pair");
+        // a click inside the hub moves the playhead (goto_edge's scope).
+        let gc = open[0].center() + egui::vec2(5.0, 0.0);
+        scan(&mut app, vec![moved(gc), btn(gc, egui::PointerButton::Primary, true)]);
+        scan(&mut app, vec![btn(gc, egui::PointerButton::Primary, false)]);
+        assert_eq!(
+            app.goto_pos,
+            Some(0),
+            "the hub seat of go-to-start still jumps to the project start"
+        );
+        assert_eq!(app.goto_what, "project");
     }
 
     // ---- v208 (t_f660f6bc): the track height belongs to the user ----
