@@ -38,12 +38,78 @@ fn v1006_unpoison_config_save() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Settle the ASYNCHRONOUS boot notice so the pins below can own `status`
+/// exclusively (v251 flake class, card t_816d9bc8).
+///
+/// Under `SLOOPER_NULL_AUDIO` the audio manager thread sends
+/// `Evt::Unavailable("null audio (SLOOPER_NULL_AUDIO)")` and exits
+/// (src/audio/jack.rs) — ASYNCHRONOUSLY. `headless_app`'s single
+/// construction `drain_events()` can miss it when the manager thread is not
+/// scheduled yet (CI load), and `logic()` pumps every queued event into
+/// `app.status` (ui.rs event pump → `handle_evt` → `self.status = msg`).
+/// That is exactly how PR #708's CI screen turned
+/// `v1006_config_save_success_rearms_warning` RED: the notice landed
+/// between the test's two `logic()` calls and clobbered the
+/// `"unrelated status"` sentinel. The same window hits every
+/// exact-status assertion in this file.
+///
+/// Fix (the pattern `v251_try_send_full_skips_ping` already established):
+/// drain until the notice has been OBSERVED (it sets the status), bounded
+/// at 10 s. The NULL path sends exactly ONE event and quits, so after the
+/// observation the queue is provably drained and no frame pump can
+/// resurrect the notice over the asserted status. Cost in the normal case
+/// is zero: the notice is already queued, so the first drain observes it.
+fn v1006_settle_boot_notice(app: &mut App) {
+    let t0 = std::time::Instant::now();
+    loop {
+        app.drain_events();
+        if app.status.contains("null audio") {
+            return;
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(10),
+            "boot `Unavailable` event never arrived: {:?}",
+            app.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Forensic pin for the settle helper: a boot notice that lands AFTER
+/// construction's single drain (the CI-load window that reddened PR #708)
+/// must be absorbed by `v1006_settle_boot_notice`, so a later `logic()`
+/// pump cannot overwrite an asserted status with it.
+#[test]
+fn v1006_settle_absorbs_a_late_boot_notice() {
+    use eframe::App as _;
+    let mut app = headless_app("v1006-settlelate");
+    let ctx = egui::Context::default();
+    let mut f = eframe::Frame::_new_kittest();
+    // Own the REAL boot notice first so only the injected one is in flight.
+    v1006_settle_boot_notice(&mut app);
+    app.status.clear();
+    app.backend
+        .evt_wake
+        .send(crate::audio::Evt::Unavailable(
+            "null audio (SLOOPER_NULL_AUDIO)".into(),
+        ))
+        .unwrap();
+    v1006_settle_boot_notice(&mut app);
+    app.status = "unrelated status".into();
+    app.logic(&ctx, &mut f);
+    assert_eq!(
+        app.status, "unrelated status",
+        "a settled boot notice must not resurface over the asserted status"
+    );
+}
+
 /// AC1 + AC2: a failed config save surfaces on the status line WITH the
 /// underlying cause — not just a stderr line a GUI launch never shows.
 #[test]
 fn v1006_config_save_failure_reaches_status() {
     use eframe::App as _;
     let mut app = headless_app("v1006-savefail");
+    v1006_settle_boot_notice(&mut app);
     let ctx = egui::Context::default();
     let mut f = eframe::Frame::_new_kittest();
     // A healthy save leaves the status alone (and proves save_config runs).
@@ -74,6 +140,7 @@ fn v1006_config_save_failure_reaches_status() {
 fn v1006_config_save_failure_dedupes_per_distinct_error() {
     use eframe::App as _;
     let mut app = headless_app("v1006-savededup");
+    v1006_settle_boot_notice(&mut app);
     let ctx = egui::Context::default();
     let mut f = eframe::Frame::_new_kittest();
     v1006_poison_config_save();
@@ -103,6 +170,7 @@ fn v1006_config_save_failure_dedupes_per_distinct_error() {
 fn v1006_config_save_success_rearms_warning() {
     use eframe::App as _;
     let mut app = headless_app("v1006-saverearm");
+    v1006_settle_boot_notice(&mut app);
     let ctx = egui::Context::default();
     let mut f = eframe::Frame::_new_kittest();
     // Fail once -> the warning surfaces.
