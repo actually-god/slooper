@@ -183,9 +183,19 @@ pub fn generation() -> u64 {
 /// The MCP/settings choices: `builtin` + every DISCOVERED id (a rejected
 /// theme stays selectable so its error remains visible; picking it falls
 /// back to the built-in with the stated message — design D5 "never bricks").
+/// v1013 (t_2de056d2): the >MAX_FILES scan note rides the registry as an
+/// EMPTY-id entry — its diagnostic is the intended surface (`echo` names it),
+/// but an empty id is not a theme, so it never becomes a selectable choice
+/// (else the Settings combo / palette / MCP enum show a blank row that is
+/// just a second spelling of `builtin`).
 pub fn choices() -> Vec<String> {
     let mut v = vec![BUILTIN_ID.to_string()];
-    v.extend(registry().into_iter().map(|e| e.id));
+    v.extend(
+        registry()
+            .into_iter()
+            .filter(|e| !e.id.is_empty())
+            .map(|e| e.id),
+    );
     v
 }
 
