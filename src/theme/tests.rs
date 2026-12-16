@@ -1197,13 +1197,26 @@ fn v302_theme_floor_violation_rejected() {
 
 #[test]
 fn v1018_theme_floor_composites_alpha_before_judging() {
-    // card t_4c2d282a (law 8): the 3:1 floor must judge the COMPOSITED pixel,
-    // not the raw RGB. A translucent text tone paints blended over its surface,
-    // so `alpha(#d6d8de, 0.2)` on the hello panel (#1b1c20) paints at ~1.69:1
-    // and is REJECTED — the alpha-blind floor passed it at 11.95:1. alpha 1.0
-    // is byte-identical to the raw tone and stays (the fix is not over-broad).
-    // (a) translucent text token: REJECTED with its composited ratio.
-    let r = ok(r##"{"slooper-theme":1,"chrome":{"text":"=alpha(#d6d8de, 0.2)"},"visuals":{"panel_fill":"#1b1c20","selection_bg":"#2a2c33"}}"##);
+    // card t_4c2d282a (law 8): the 3:1 floor must judge the COMPOSITED pixel.
+    // egui's Color32 stores PREMULTIPLIED alpha (ecolor 0.36.2), so the
+    // alpha-blind check on the stored bytes is CONSERVATIVE on dark surfaces
+    // (a translucent tone stores dark) but PERMISSIVE on light ones: dark text
+    // `alpha(#1b1c20, 0.2)` on a LIGHT theme stores (5,6,6), the raw floor
+    // passes it at ~16.9:1, yet the pixel it paints measures ~1.5:1. That is
+    // the law-8 bypass — invisible in any dark-surface example.
+    //
+    // The theme supplies EVERY chrome token that pairs against its light
+    // surfaces: an unsupplied built-in dark-theme tone fails vs the light
+    // panel and gets the SURFACE rejected first (victim = bg when fg is
+    // unsupplied), which would drop the text token for the wrong reason and
+    // vacate the proof.
+    let light_theme = |text_tok: &str| {
+        format!(r##"{{"slooper-theme":1,"chrome":{{"text":"{text_tok}","muted":"#4a4d55","accent":"#2f5fd0","danger":"#b3402f","destroy":"#7e2f3c","warn":"#8a6d1f","rec_on":"#c0392b","auto":"#2e7d5b","caption":"#5a5e68","readout":"#374052"}},"visuals":{{"panel_fill":"#e8eaef","window_fill":"#f2f3f7","selection_bg":"#c9ccd4"}}}}"##)
+    };
+    // (a) translucent dark text on light surfaces: REJECTED with its composited
+    // ratio (~1.5:1). The alpha-blind floor passed the stored premultiplied
+    // bytes at ~16.9:1 and kept the token — this assertion IS the bypass.
+    let r = ok(&light_theme("=alpha(#1b1c20, 0.2)"));
     let w = warns(&r);
     assert!(
         w.iter().any(|m| m.contains("chrome.text") && m.contains("ratio") && m.contains("3.00")),
@@ -1213,11 +1226,13 @@ fn v1018_theme_floor_composites_alpha_before_judging() {
         !r.chrome.contains_key("chrome.text"),
         "the sub-floor translucent tone must be dropped"
     );
-    // (b) opaque text token (alpha 1.0): UNCHANGED — kept, no ratio warning.
-    let r2 = ok(r##"{"slooper-theme":1,"chrome":{"text":"=alpha(#d6d8de, 1.0)"},"visuals":{"panel_fill":"#1b1c20","selection_bg":"#2a2c33"}}"##);
+    // (b) opaque text token (alpha 1.0): UNCHANGED — kept, no ratio warning
+    // (the fix is not over-broad; dark-on-light opaque clears 10:1+ everywhere).
+    let r2 = ok(&light_theme("=alpha(#1b1c20, 1.0)"));
     assert!(
         r2.chrome.contains_key("chrome.text"),
-        "alpha 1.0 must be unchanged (kept): {:?}",
+        "alpha 1.0 must be unchanged (kept): {:?}, warns: {:?}",
+        r2.chrome.keys().collect::<Vec<_>>(),
         warns(&r2)
     );
     assert!(
@@ -1225,9 +1240,10 @@ fn v1018_theme_floor_composites_alpha_before_judging() {
         "alpha 1.0 must not trip the floor: {:?}",
         warns(&r2)
     );
-    // (c) the 8-digit `#rrggbbaa` literal sibling: alpha 0x33 = 51, the same
-    // composited 1.69:1 pixel — rejected too (parse_hex carries alpha).
-    let r3 = ok(r##"{"slooper-theme":1,"chrome":{"text":"#d6d8de33"},"visuals":{"panel_fill":"#1b1c20","selection_bg":"#2a2c33"}}"##);
+    // (c) the 8-digit `#rrggbbaa` literal sibling: alpha 0x33 = 51 — the same
+    // premultiplied (5,6,6), the same composited ~1.5:1 pixel: rejected too
+    // (parse_hex carries alpha into the same floor).
+    let r3 = ok(&light_theme("#1b1c2033"));
     let w3 = warns(&r3);
     assert!(
         w3.iter().any(|m| m.contains("chrome.text") && m.contains("ratio") && m.contains("3.00")),
