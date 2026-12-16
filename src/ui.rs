@@ -7569,7 +7569,18 @@ impl App {
                 .filter(|d| d.writable && !d.program_change && d.name.to_lowercase().contains(&ql))
                 .count()
         };
-        ui.horizontal(|ui| {
+        // v1011 (card t_22a51326, UI sweep hosted-header): the PARAMETERS
+        // window stacked THREE bands above the list — filter row, description
+        // caption, separator. They merge into ONE wrapped row (the v594
+        // SETTINGS idiom: related controls share a row, the separator
+        // retires with it). The filter controls keep their exact widgets and
+        // the shared presetbar label column (laws 3/6/7); at narrow widths
+        // the caption wraps to a second line INSIDE the row instead of
+        // clipping (v44 law). The reclaimed band (measured 10.0 px at the
+        // default width: list top 232.5 -> 222.5) goes to the parameter
+        // list below — its viewport cap grows 360 -> 370 so the reclaimed
+        // px land in the plugin's GUI instead of empty window space.
+        ui.horizontal_wrapped(|ui| {
             crate::presetbar::bar_label(ui, "filter", crate::presetbar::LABEL_COL, false);
             let avail = ui.available_width();
             ui.add(
@@ -7594,22 +7605,21 @@ impl App {
                 .on_hover_text(
                     "writable plugin parameters \u{b7} factory patches use the program picker",
                 );
+            // v1011: the description caption joins the SAME row — it was a
+            // stacked band of its own above the separator (v36 wording, kept
+            // verbatim: this list IS a window-less plugin's GUI).
+            ui.label(
+                egui::RichText::new(if entry.has_editor() {
+                    "this plugin's own window is disabled (crash guard) \u{b7} changes \
+                             apply live and persist"
+                } else {
+                    "this plugin has no window of its own \u{b7} these sliders \
+                             are its GUI \u{b7} changes apply live and persist"
+                })
+                .weak()
+                .small(),
+            );
         });
-        ui.label(
-            egui::RichText::new(if entry.has_editor() {
-                "this plugin's own window is disabled (crash guard) \u{b7} changes \
-                         apply live and persist"
-            } else {
-                // v36: this plugin never HAD a window — the
-                // crash-guard wording made every CLAP window
-                // look broken. This list IS its GUI.
-                "this plugin has no window of its own \u{b7} these sliders \
-                         are its GUI \u{b7} changes apply live and persist"
-            })
-            .weak()
-            .small(),
-        );
-        ui.separator();
         // v82: row echoes are collected inside the scroll body and
         // written to the status bar after it (v34 deferred-action rule).
         let mut echo: Option<String> = None;
@@ -7629,7 +7639,10 @@ impl App {
             .id_salt("slooper-params-body")
             .auto_shrink([false, true])
             .max_width(body_w)
-            .max_height(360.0)
+            // v1011: 360 -> 370 — the header consolidation reclaimed 10 px
+            // (see the row comment above); the cap grows with it so the
+            // reclaimed band lands in the parameter list.
+            .max_height(370.0)
             .show(ui, |ui| {
             // v34 R2: user preset bar — save/load the CURRENT value
             // snapshot for ANY hosted plugin (works even when the
@@ -87739,10 +87752,12 @@ mod tests {
         );
         // ...and BOTH of its extents are fenced (the floating-window
         // size-feedback loop: an unbounded scroll inside a
-        // content-sized window grows it a few px per frame).
+        // content-sized window grows it a few px per frame). v1011: the
+        // height cap grew 360 -> 370 together with the reclaimed header
+        // band — the fence itself is unchanged.
         assert_eq!(
             ui_src
-                .matches(".max_width(body_w).max_height(360.0)")
+                .matches(".max_width(body_w).max_height(370.0)")
                 .count(),
             1
         );
@@ -130265,6 +130280,9 @@ mod tests {
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
+
+    // v1011: hosted-plugin PARAMETERS window header consolidation.
+    include!("ui/v1011_params_header_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
