@@ -18201,6 +18201,35 @@ impl App {
                     self.status = vel_curve_result_echo(0, 0);
                 }
             }
+            // v1010 (card t_380b2b9d): the three siblings below arm the same
+            // in-flight promise on press but carry no commit-path echo on a
+            // no-travel click. Each arm keeps the identity guard (only the
+            // press echo is replaced) and reports the zero-result line that
+            // the drag commit path itself uses for an empty stroke.
+            RollGesture::Resize { .. } => {
+                // A dead cap-grab resizes NOTHING: the drag commit's own
+                // zero-change line is the truth.
+                if self.status.starts_with("resizing ") {
+                    self.status = "note length unchanged \u{b7} drag the yellow caps".into();
+                }
+            }
+            RollGesture::NbDraw { .. } => {
+                // The dead stroke's polyline dies with the gesture (the
+                // commit path takes nb_live; nothing reads it afterwards).
+                roll.nb_live.clear();
+                if self.status.starts_with("drawing a pitch curve on ") {
+                    self.status =
+                        "curve too short \u{b7} drag a longer stroke across the note".into();
+                }
+            }
+            RollGesture::NbWarp { .. } => {
+                // The warp snapshot dies with the dead gesture (the commit
+                // path drops it the same way).
+                roll.nb_base.clear();
+                if self.status.starts_with("warping the curve on ") {
+                    self.status = "curve warp: nothing changed \u{b7} drag up = bigger".into();
+                }
+            }
             _ => {}
         }
     }
