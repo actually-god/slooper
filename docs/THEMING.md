@@ -397,6 +397,7 @@ The catalogue, with the real messages (paths shortened) and the fix:
 | `needs slooper-theme ABI 2, this build supports 1` | error | the file targets a newer/older major — this build speaks exactly 1 |
 | `base must be "dark" or "light", got a string` | error | `base` is one of those two words |
 | `file too large (262145 > 262144)` | error | over the 256 KiB cap |
+| `too many object members (max 512)` | error | one object carries more than 512 members — split it up; real themes stay far below (a whole theme is <200 keys) |
 | `file is not valid UTF-8` | error | save as UTF-8 |
 | `id "BadID" is not valid ([a-z0-9_-], max 32 chars)` | error | rename the file (lowercase, digits, `-`, `_`) |
 | `id "dark" is reserved` | error | reserved ids: `builtin`, `dark`, `light`, `default`, `minimal`, `analog` |
