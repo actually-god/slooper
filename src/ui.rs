@@ -848,6 +848,46 @@ enum RollGesture {
     VelLaneResize { h0: f32, y0: f32 },
 }
 
+/// v1005 (card t_0d07f605): the three piano-roll gesture tools report
+/// their result through ONE builder each, shared by the canvas
+/// drag_stopped() commit AND the button-up watchdog's dead-gesture path
+/// ([`App::end_gesture_echo`]) — a click and a drag that end the same way
+/// always show the SAME line. Before v1005 a no-travel click kept the
+/// in-flight "… release to finish" promise on screen forever and the
+/// one-click paint never reported its undo step (the feedback law the
+/// v386/v382 echoes exist for).
+fn paint_result_echo(n: u32) -> String {
+    if n > 0 {
+        format!("painted {n} note(s) \u{b7} Ctrl+Z undoes the stroke")
+    } else {
+        "painted 0 note(s) \u{b7} those steps already hold a note".into()
+    }
+}
+
+/// v1005: sweep-delete result — `n` notes, `g` glides (the legacy bend
+/// lane). Zero-deleted keeps the same line the drag commit shows.
+fn sweep_result_echo(n: u32, g: u32) -> String {
+    if g > 0 {
+        format!("deleted {n} note(s) + {g} glide(s) \u{b7} Ctrl+Z undoes the sweep")
+    } else {
+        format!("deleted {n} note(s) \u{b7} Ctrl+Z undoes the sweep")
+    }
+}
+
+/// v1005: velocity-curve result — `n` bars set, `under` eligible bars
+/// under the stroke (a selection-scoped stroke names the gap, v471).
+fn vel_curve_result_echo(n: usize, under: usize) -> String {
+    if n > 0 {
+        if under > n {
+            format!("velocity curve: {n} of {under} bar(s) under the stroke set \u{b7} selected notes only \u{2014} Ctrl+A or deselect for all")
+        } else {
+            format!("velocity curve: {n} note(s) set")
+        }
+    } else {
+        "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set".into()
+    }
+}
+
 /// In-flight three-step calibration for one continuous (knob) MIDI binding.
 ///
 /// Bind-wizard state for one continuous (knob) binding slot.
@@ -18121,6 +18161,50 @@ impl App {
         format!("bar {bar} beat {beat}")
     }
 
+    /// v1005 (card t_0d07f605): the button-up watchdog kills gestures that
+    /// never saw a drag_stopped() commit — a no-travel click's release lands
+    /// off the canvas response (or the drag never started), so the commit
+    /// path's result echo never runs and the in-flight status line
+    /// ("… release to finish") would stick on screen forever, claiming a
+    /// gesture that is already over. This swaps the stale promise for the
+    /// SAME result/neutral line the drag-release commit emits (one builder
+    /// per tool, shared by both paths). IDENTITY-GUARDED: a later truthful
+    /// echo — the v37 single delete that a stationary Shift+RMB click runs
+    /// on the release frame BEFORE this watchdog, an audition/placement
+    /// line — is never clobbered; the swap only fires while the status
+    /// still holds the gesture's OWN in-flight family ("paint: "/"painting "
+    /// / "sweep delete" / "velocity curve ·" — distinct from the result
+    /// families "painted "/"deleted "/"velocity curve:").
+    fn end_gesture_echo(&mut self, roll: &mut PianoRoll) {
+        match roll.gesture {
+            RollGesture::Paint { n, .. } => {
+                if self.status.starts_with("paint: ") || self.status.starts_with("painting ") {
+                    self.status = paint_result_echo(n);
+                }
+            }
+            RollGesture::Sweep { n, g, .. } => {
+                // "sweep delete: …" (press) / "sweep delete · … deleted …"
+                // (drag). "deleted …" lines (the v37 single delete, the
+                // commit result) are LATER truths — never clobbered.
+                if self.status.starts_with("sweep delete") {
+                    self.status = sweep_result_echo(n, g);
+                }
+            }
+            RollGesture::VelCurve => {
+                // A dead stroke commits NOTHING (the curve applies on the
+                // canvas drag_stopped commit only), so the zero-case result
+                // line is the truth — and the recorded polyline dies with
+                // the gesture (the commit path takes it; nothing reads it
+                // once the gesture is gone).
+                roll.vel_live.clear();
+                if self.status.starts_with("velocity curve \u{b7}") {
+                    self.status = vel_curve_result_echo(0, 0);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// v35: the roll's take→paint→restore pass. `docked` = paint the
     /// body directly inside a dock panel (the dock header owns the
     /// close); otherwise paint the classic floating chrome, tracking the
@@ -18817,6 +18901,9 @@ impl App {
         // roll in Move and every later press is ignored. Runs AFTER the
         // window paints so a real drag's drag_stopped() commits first.
         if !matches!(roll.gesture, RollGesture::None) && !ui.ctx().input(|i| i.pointer.any_down()) {
+            // v1005: the dead gesture's echo dies with it — see
+            // end_gesture_echo (the in-flight promise must not stick).
+            self.end_gesture_echo(&mut roll);
             roll.gesture = RollGesture::None;
             roll.drag_notes.clear();
         }
@@ -21487,11 +21574,10 @@ impl App {
                             *placed = Some(row);
                         }
                     }
-                    self.status = if total > 0 {
-                        format!("painted {total} note(s) \u{b7} Ctrl+Z undoes the stroke")
-                    } else {
-                        "painted 0 note(s) \u{b7} those steps already hold a note".into()
-                    };
+                    // v1005: ONE builder, shared with the watchdog's
+                    // dead-gesture path — a click and a drag report the
+                    // same line.
+                    self.status = paint_result_echo(total);
                 } else if let RollGesture::Sweep { from, prev, live, n, g } = roll.gesture {
                     // v386: final segment to the release point, then ONE
                     // result line. A never-live sweep (no drag) deletes
@@ -21511,11 +21597,9 @@ impl App {
                             roll.changed = true;
                         }
                     }
-                    self.status = if dg > 0 {
-                        format!("deleted {dn} note(s) + {dg} glide(s) \u{b7} Ctrl+Z undoes the sweep")
-                    } else {
-                        format!("deleted {dn} note(s) \u{b7} Ctrl+Z undoes the sweep")
-                    };
+                    // v1005: ONE builder, shared with the watchdog's
+                    // dead-gesture path.
+                    self.status = sweep_result_echo(dn, dg);
                 } else if matches!(roll.gesture, RollGesture::VelCurve) {
                     // v382: commit the stroke — every eligible bar's value
                     // := the curve at its MIDPOINT, in ONE mutation (the
@@ -21526,14 +21610,10 @@ impl App {
                     let (n, under) = apply_vel_curve(&mut roll.pat, &sel, &live, sec_per_beat);
                     if n > 0 {
                         roll.changed = true;
-                        self.status = if under > n {
-                            format!("velocity curve: {n} of {under} bar(s) under the stroke set \u{b7} selected notes only \u{2014} Ctrl+A or deselect for all")
-                        } else {
-                            format!("velocity curve: {n} note(s) set")
-                        };
-                    } else {
-                        self.status = "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set".into();
                     }
+                    // v1005: ONE builder, shared with the watchdog's
+                    // dead-gesture path (the zero case = no bars set).
+                    self.status = vel_curve_result_echo(n, under);
                 } else if let RollGesture::NbDraw { idx } = roll.gesture {
                     // v105 (pb-3): commit the freehand stroke. RDP-simplify
                     // (ε = 4 ¢, spec § 4), land-on-target sugar preserved
@@ -124011,6 +124091,121 @@ mod tests {
         frame(&mut app, &ctx, vec![moved(e), btn(e, egui::PointerButton::Primary, false)]);
         frame(&mut app, &ctx, vec![]);
         assert!(app.piano_roll.as_ref().unwrap().vel_live.is_empty(), "buffer cleared on commit");
+    }
+
+    // ---- v1005 (card t_0d07f605): a NO-TRAVEL click (press+release, the
+    // drag never started) never fires the canvas drag_stopped() commit — the
+    // button-up watchdog kills the gesture instead. The in-flight echo
+    // ("… release to finish") must not survive that death: each pin below
+    // drives the real click and demands the RESULT echo the drag-release
+    // path would have shown (one builder per tool, shared by both paths).
+    #[test]
+    fn v1005_paint_click_reports_the_painted_result_echo() {
+        let mut app = headless_app("v1005paintclick");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y60 = v386_row_y(c, 60);
+        frame(&mut app, &ctx, vec![]);
+        // An EMPTY step: the press lays exactly one note.
+        let a = egui::pos2(gx0 + 2.0 * 40.0 + 5.0, y60);
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.len(), 1, "the click laid its note");
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert_eq!(
+            app.status, "painted 1 note(s) \u{b7} Ctrl+Z undoes the stroke",
+            "the click reports the RESULT echo, not the in-flight promise: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1005_sweep_click_on_empty_grid_reports_the_sweep_result_echo() {
+        let mut app = headless_app("v1005sweepclick");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y60 = v386_row_y(c, 60);
+        frame(&mut app, &ctx, vec![]);
+        let a = egui::pos2(gx0 + 2.0 * 40.0 + 5.0, y60); // EMPTY grid
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, true)]);
+        assert!(app.status.contains("sweep delete"), "press echo: {}", app.status);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert!(
+            !app.status.starts_with("sweep delete"),
+            "the in-flight promise is gone: {}",
+            app.status
+        );
+        assert_eq!(
+            app.status, "deleted 0 note(s) \u{b7} Ctrl+Z undoes the sweep",
+            "the click reports the RESULT echo: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1005_sweep_click_on_a_note_keeps_the_single_delete_echo() {
+        let mut app = headless_app("v1005sweepnote");
+        let ctx = egui::Context::default();
+        let (c, gx0) = v386_rig(&mut app, &ctx);
+        let y60 = v386_row_y(c, 60);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes.push(v386_note(60, 2 * 120, 120)); // the click's target
+        }
+        frame(&mut app, &ctx, vec![]);
+        let a = egui::pos2(gx0 + 2.0 * 40.0 + 5.0, y60);
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, true)]);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(r.pat.notes.is_empty(), "the stationary click deleted the note (v37 verb)");
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert_eq!(
+            app.status, "deleted C4 \u{b7} Shift+RMB",
+            "the watchdog must NOT clobber the single-delete echo with a dead-sweep line: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn v1005_velcurve_click_reports_no_bars_set_and_clears_the_stroke() {
+        let mut app = headless_app("v1005velclick");
+        let ctx = egui::Context::default();
+        let (gx, bot) = v382_rig(&mut app, &ctx, 6);
+        app.vel_edit_mode = 1; // curve mode
+        frame(&mut app, &ctx, vec![]);
+        let v0 = v382_vels(&app);
+        // ONE point in the lane: press+release, no travel.
+        let a = egui::pos2(gx + 5.0, bot - 20.0);
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, true)]);
+        assert!(
+            app.status.starts_with("velocity curve \u{b7}"),
+            "press echo: {}",
+            app.status
+        );
+        frame(&mut app, &ctx, vec![moved(a), btn(a, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert!(matches!(r.gesture, RollGesture::None), "the gesture is dead");
+        assert!(r.vel_live.is_empty(), "the dead stroke's polyline dies with it");
+        assert_eq!(v382_vels(&app), v0, "a click sets NOTHING (the curve commits on drag-release only)");
+        assert_eq!(
+            app.status,
+            "velocity curve: no bars under the stroke \u{b7} drag across the bars you want to set",
+            "the click reports the RESULT echo, not the in-flight promise: {}",
+            app.status
+        );
     }
 
     #[test]
