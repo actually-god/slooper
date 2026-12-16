@@ -658,7 +658,7 @@ mod tests {
     /// legitimately land on either neighbour, so both are acceptable.
     fn v1020_ceil_line(end: usize, unit: f64) -> (f64, f64) {
         let k = (end as f64 / unit).ceil();
-        (k as f64 * unit, (k - 1.0) * unit)
+        (k * unit, (k - 1.0) * unit)
     }
 
     #[test]
