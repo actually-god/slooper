@@ -1377,6 +1377,36 @@ fn v302_theme_hot_reload_poll() {
 }
 
 #[test]
+fn v1008_theme_hot_reload_same_second_same_length_edit_is_seen() {
+    // t_32a4b2b9: the (mtime, len) stamp used WHOLE-second mtime, so a
+    // same-length save inside the same second as the load was invisible.
+    // Pin the race exactly: both writes land in the SAME whole second, with
+    // the same length, and only the sub-second mtime differs.
+    use std::time::{Duration, SystemTime};
+    let _dir = ThemesDir::new("nanos");
+    let d = default_dir();
+    let f = d.join("nanos.theme.jsonc");
+    let whole = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+    std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[3,2]}}"##).unwrap();
+    std::fs::File::options().write(true).open(&f).unwrap()
+        .set_modified(whole + Duration::from_millis(100)).unwrap();
+    rescan(&d);
+    let ctx = Context::default();
+    let mut ts = ThemeState::default();
+    ts.sync(&ctx, false, "nanos");
+    assert!(ctx.global_style().spacing.item_spacing.x < 3.5, "baseline resolved");
+    // Same length ("3,2" -> "4,2"), same whole second, later sub-second mtime.
+    std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[4,2]}}"##).unwrap();
+    std::fs::File::options().write(true).open(&f).unwrap()
+        .set_modified(whole + Duration::from_millis(900)).unwrap();
+    let now = std::time::Instant::now();
+    assert!(ts.poll(now), "same-second same-length edit must be noticed");
+    ts.sync(&ctx, false, "nanos");
+    assert!((ctx.global_style().spacing.item_spacing.x - 4.0).abs() < 0.01, "re-resolved to 4.0");
+    kit::set_active_palette(None);
+}
+
+#[test]
 fn v302_theme_no_theme_env() {
     // D5 row 15: SLOOPER_NO_THEME forces the built-in even with an id set.
     std::env::set_var(NO_THEME_ENV, "1");

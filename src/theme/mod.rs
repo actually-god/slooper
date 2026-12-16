@@ -134,7 +134,7 @@ pub struct Entry {
     pub id: String,
     pub file: String,
     /// (mtime, len) at load — the hot-reload stat key (design D5).
-    pub stamp: (u64, u64),
+    pub stamp: (u128, u64),
     pub name: String,
     pub valid: bool,
     pub theme: Option<Resolved>,
@@ -475,7 +475,11 @@ fn read_capped(path: &Path) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "file is not valid UTF-8".to_string())
 }
 
-fn stamp_of(path: &Path) -> (u64, u64) {
+/// Hot-reload identity of a theme file: (mtime in NANOseconds, byte length).
+/// Whole-second mtime made a same-length save inside the same second as the
+/// last load invisible to `poll` (t_32a4b2b9); the nanosecond field keeps
+/// that edit visible on any FS with sub-second timestamps.
+fn stamp_of(path: &Path) -> (u128, u64) {
     std::fs::metadata(path)
         .map(|m| {
             let len = m.len();
@@ -483,7 +487,7 @@ fn stamp_of(path: &Path) -> (u64, u64) {
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
             (mt, len)
         })
@@ -1525,7 +1529,7 @@ pub struct ThemeState {
     applied: Option<String>,
     base: Option<Style>,
     no_theme: bool,
-    last_poll: Option<(std::time::Instant, (u64, u64))>,
+    last_poll: Option<(std::time::Instant, (u128, u64))>,
 }
 
 impl ThemeState {

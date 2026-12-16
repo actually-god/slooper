@@ -8,7 +8,11 @@
 //! t_d42f52c8) and a failure is only logged to stderr (t_2fc37f4b).
 //! Unknown fields are ignored and removed fields (root loops, the old
 //! metronome-quantize toggle) simply drop out, so configs from any older
-//! build load cleanly.
+//! build load cleanly. A wrongly-typed field in a hand-edited file no
+//! longer quarantines the whole config either: `Config::load` recovers
+//! field-by-field (the malformed field defaults, its neighbours load);
+//! only a file that is not a JSON object at all still quarantines
+//! (v1007, card t_8c372001).
 
 use std::path::PathBuf;
 
@@ -1825,6 +1829,43 @@ impl Config {
         any
     }
 
+    /// v1007 (card t_8c372001): recovery parse for a config the whole-file
+    /// `serde_json::from_str` rejects. Returns `None` when the file is not
+    /// a JSON object at all (the caller quarantines it); otherwise starts
+    /// from `Config::default()` and applies every key whose value parses on
+    /// its own, logging + skipping the malformed ones.
+    ///
+    /// Why per-key probes are exact: the derived `Deserialize` treats each
+    /// field independently (no cross-field validation), and the container
+    /// `#[serde(default)]` fills every ABSENT field with its default — so
+    /// `{"k": v}` alone parses ⟺ the value of `k` is well-formed for this
+    /// build. Unknown keys parse trivially (serde ignores them) and drop
+    /// out of the result exactly like on the healthy path; `skip_serializing`
+    /// legacy fields still deserialize (the probe never serializes the
+    /// defaults), so e.g. `preview_track` keeps loading.
+    ///
+    /// The recovered config is NOT written back: the hand-edited file keeps
+    /// its bytes until the next normal save persists the healed config.
+    fn recover_fieldwise(raw: &str) -> Option<(Self, Vec<String>)> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let obj = val.as_object()?;
+        let mut acc: serde_json::Map<String, serde_json::Value> =
+            serde_json::Map::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for (key, value) in obj {
+            let mut probe = acc.clone();
+            probe.insert(key.clone(), value.clone());
+            match serde_json::from_value::<Self>(serde_json::Value::Object(probe.clone())) {
+                Ok(_) => acc = probe,
+                Err(e) => skipped.push(format!("`{key}`: {e}")),
+            }
+        }
+        // Structurally guaranteed to succeed (every accepted key parsed on
+        // its own); quarantine as the last resort if that ever changes.
+        let cfg = serde_json::from_value::<Self>(serde_json::Value::Object(acc)).ok()?;
+        Some((cfg, skipped))
+    }
+
     /// Load the config, falling back to defaults on any error.
     pub fn load() -> Self {
         let path = Self::path();
@@ -1834,25 +1875,48 @@ impl Config {
         // Strip one UTF-8 BOM, then validate all remaining bytes. A decoding
         // failure is corrupt content, not a failed filesystem read.
         let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let decoded = std::str::from_utf8(json).map_err(|e| e.to_string()).and_then(|raw| {
-            serde_json::from_str::<Self>(raw)
-                .map(|cfg| (cfg, raw))
-                .map_err(|e| e.to_string())
-        });
-        let (mut cfg, raw) = match decoded {
-            Ok(decoded) => decoded,
+        // Preserve the original bytes for recovery, using the existing
+        // single backup slot for both encoding and JSON errors.
+        let quarantine = |e: &str| {
+            match std::fs::rename(&path, path.with_extension("corrupt")) {
+                Ok(()) => eprintln!(
+                    "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
+                ),
+                Err(err) => eprintln!(
+                    "[slooper] config invalid ({e}) — could not save config.corrupt ({err}), using defaults"
+                ),
+            }
+        };
+        let raw = match std::str::from_utf8(json) {
+            Ok(raw) => raw,
             Err(e) => {
-                // Preserve the original bytes for recovery, using the existing
-                // single backup slot for both encoding and JSON errors.
-                match std::fs::rename(&path, path.with_extension("corrupt")) {
-                    Ok(()) => eprintln!(
-                        "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
-                    ),
-                    Err(err) => eprintln!(
-                        "[slooper] config invalid ({e}) — could not save config.corrupt ({err}), using defaults"
-                    ),
-                }
+                quarantine(&e.to_string());
                 return Self::default();
+            }
+        };
+        let mut cfg = match serde_json::from_str::<Self>(raw) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                // v1007 (card t_8c372001): one wrongly-typed field in a
+                // hand-edited file used to quarantine the WHOLE config (the
+                // container `#[serde(default)]` only ever tolerated MISSING
+                // keys). Recover field-by-field instead: every key whose
+                // value parses on its own loads, the malformed ones default;
+                // quarantine only when the file is not a JSON object at all.
+                match Self::recover_fieldwise(raw) {
+                    Some((recovered, skipped)) => {
+                        for s in &skipped {
+                            eprintln!(
+                                "[slooper] config: ignored malformed field ({s}) — using its default"
+                            );
+                        }
+                        recovered
+                    }
+                    None => {
+                        quarantine(&e.to_string());
+                        return Self::default();
+                    }
+                }
             }
         };
         cfg.migrate_legacy_rec_loop(raw);
@@ -2242,6 +2306,145 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(on_disk["vol_scale_v2"], true, "migration persists");
         assert_eq!(on_disk["master_vol"], VOL_UNITY_MIDI as i64);
+    }
+
+    // ---- v1007 (card t_8c372001): field-by-field recovery for hand-edited
+    // ---- configs. One wrongly-typed field used to quarantine the WHOLE
+    // ---- file (the container `#[serde(default)]` only ever tolerated
+    // ---- MISSING keys); every pin below drives `Config::load` against a
+    // ---- real file in the ConfigSandbox: bad shape → that field defaults,
+    // ---- everything else loads, no quarantine; non-object / non-JSON
+    // ---- files still quarantine.
+
+    /// Writes `raw` into a fresh sandbox config.json; returns (sandbox, path).
+    fn v1007_write_config(tag: &str, raw: &str) -> (ConfigSandbox, PathBuf) {
+        let sandbox = ConfigSandbox::new(tag);
+        let path = Config::path();
+        std::fs::write(&path, raw).unwrap();
+        (sandbox, path)
+    }
+
+    #[test]
+    fn v1007_config_stringly_u32_healed() {
+        // R1: a hand-edited STRING where Option<u32> was expected must not
+        // quarantine the file — neighbours survive, the bad field defaults.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"master_vol":100,"snap_custom":"16"}"#;
+        let (_sb, path) = v1007_write_config("v1007-stringly", raw);
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 140, "neighbouring settings must survive");
+        assert_eq!(cfg.master_vol, 100);
+        assert_eq!(cfg.snap_custom, None, "the bad field defaults");
+        assert!(!path.with_extension("corrupt").exists(), "no quarantine");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            raw.as_bytes(),
+            "R6: recovery must not rewrite the hand-edited file"
+        );
+    }
+
+    #[test]
+    fn v1007_config_wrong_container_healed() {
+        // R2: a NUMBER where Vec<u32> was expected (hand-edited presets).
+        let (_sb, path) = v1007_write_config(
+            "v1007-container",
+            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_custom_presets":7}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert!(cfg.snap_custom_presets.is_empty(), "the bad field defaults");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_negative_u32_healed() {
+        // R3: a negative integer for a u32 field is a type failure, not a
+        // range one (the v391 range laws never even ran).
+        let (_sb, path) = v1007_write_config(
+            "v1007-negative",
+            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_sub":-1}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert_eq!(cfg.snap_sub, Config::default().snap_sub, "defaults apply");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_null_u32_healed() {
+        // R4: `null` for a plain u32 (a tool writing a missing value).
+        let (_sb, path) = v1007_write_config(
+            "v1007-null",
+            r#"{"vol_scale_v2":true,"metro_bpm":null,"master_vol":100}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 100);
+        assert_eq!(cfg.metro_bpm, Config::default().metro_bpm, "defaults apply");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_multi_bad_healed() {
+        // R5: several bad fields + an unknown future-build key in ONE file:
+        // each bad field defaults independently, the unknown key is ignored
+        // exactly like on the healthy path.
+        let (_sb, path) = v1007_write_config(
+            "v1007-multi",
+            r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_sub":-1,"snap_custom_presets":7,"q_custom":"8","future_key_from_newer_build":{"x":1}}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 140);
+        assert_eq!(cfg.snap_sub, Config::default().snap_sub);
+        assert!(cfg.snap_custom_presets.is_empty());
+        assert_eq!(cfg.q_custom, None);
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_recovery_keeps_file_bytes() {
+        // R6 (explicit): the recovered file keeps its ORIGINAL bytes — the
+        // healed config persists on the next natural save, never a silent
+        // load-time rewrite of the user's hand edits.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_custom":"16"}"#;
+        let (_sb, path) = v1007_write_config("v1007-keeps", raw);
+        let _cfg = Config::load();
+        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+    }
+
+    #[test]
+    fn v1007_config_non_object_still_quarantines() {
+        // R7: the fix-sketch boundary — a file that is NOT a JSON object at
+        // all still quarantines.
+        let (_sb, path) = v1007_write_config("v1007-nonobj", r#"[1,2,3]"#);
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert!(
+            path.with_extension("corrupt").exists(),
+            "non-object JSON still quarantines"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn v1007_config_bad_json_still_quarantines() {
+        // R8: invalid JSON text still quarantines (defaults_on_corrupt only
+        // covers from_str directly, never the file path).
+        let (_sb, path) = v1007_write_config("v1007-badjson", r#"{oops"#);
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert!(path.with_extension("corrupt").exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn v1007_config_clean_file_fast_path_untouched() {
+        // R9: a healthy config (unknown keys included) keeps the untouched
+        // fast path — no recovery, bytes identical, no quarantine.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":132,"unknown_future":42}"#;
+        let (_sb, path) = v1007_write_config("v1007-clean", raw);
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert!(!path.with_extension("corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
     }
 
     #[test]
