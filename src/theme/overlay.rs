@@ -1226,7 +1226,11 @@ fn resolve_prim(
                 if let Some(ratio) = floors
                     .iter()
                     .map(|bg| {
-                        crate::kit::contrast_ratio(expr::to_color32(*c), *bg)
+                        // v1018 (card t_4c2d282a): composite before judging —
+                        // an 8-digit `#rrggbbaa` literal text color carries
+                        // alpha and would otherwise slip the floor (sibling of
+                        // the resolver token-pairs fix).
+                        crate::kit::composited_contrast_ratio(expr::to_color32(*c), *bg)
                     })
                     .reduce(f32::min)
                 {

@@ -1196,6 +1196,50 @@ fn v302_theme_floor_violation_rejected() {
 }
 
 #[test]
+fn v1018_theme_floor_composites_alpha_before_judging() {
+    // card t_4c2d282a (law 8): the 3:1 floor must judge the COMPOSITED pixel,
+    // not the raw RGB. A translucent text tone paints blended over its surface,
+    // so `alpha(#d6d8de, 0.2)` on the hello panel (#1b1c20) paints at ~1.69:1
+    // and is REJECTED — the alpha-blind floor passed it at 11.95:1. alpha 1.0
+    // is byte-identical to the raw tone and stays (the fix is not over-broad).
+    // (a) translucent text token: REJECTED with its composited ratio.
+    let r = ok(r##"{"slooper-theme":1,"chrome":{"text":"=alpha(#d6d8de, 0.2)"},"visuals":{"panel_fill":"#1b1c20","selection_bg":"#2a2c33"}}"##);
+    let w = warns(&r);
+    assert!(
+        w.iter().any(|m| m.contains("chrome.text") && m.contains("ratio") && m.contains("3.00")),
+        "translucent text must be rejected with its ratio: {w:?}"
+    );
+    assert!(
+        !r.chrome.contains_key("chrome.text"),
+        "the sub-floor translucent tone must be dropped"
+    );
+    // (b) opaque text token (alpha 1.0): UNCHANGED — kept, no ratio warning.
+    let r2 = ok(r##"{"slooper-theme":1,"chrome":{"text":"=alpha(#d6d8de, 1.0)"},"visuals":{"panel_fill":"#1b1c20","selection_bg":"#2a2c33"}}"##);
+    assert!(
+        r2.chrome.contains_key("chrome.text"),
+        "alpha 1.0 must be unchanged (kept): {:?}",
+        warns(&r2)
+    );
+    assert!(
+        !warns(&r2).iter().any(|m| m.contains("chrome.text") && m.contains("ratio")),
+        "alpha 1.0 must not trip the floor: {:?}",
+        warns(&r2)
+    );
+    // (c) the 8-digit `#rrggbbaa` literal sibling: alpha 0x33 = 51, the same
+    // composited 1.69:1 pixel — rejected too (parse_hex carries alpha).
+    let r3 = ok(r##"{"slooper-theme":1,"chrome":{"text":"#d6d8de33"},"visuals":{"panel_fill":"#1b1c20","selection_bg":"#2a2c33"}}"##);
+    let w3 = warns(&r3);
+    assert!(
+        w3.iter().any(|m| m.contains("chrome.text") && m.contains("ratio") && m.contains("3.00")),
+        "8-digit-hex translucent text must be rejected with its ratio: {w3:?}"
+    );
+    assert!(
+        !r3.chrome.contains_key("chrome.text"),
+        "the sub-floor hex-alpha tone must be dropped"
+    );
+}
+
+#[test]
 fn v302_theme_var_cycle_fatal() {
     // Row 8: a var cycle rejects the WHOLE theme.
     let e = res(r##"{"slooper-theme":1,"vars":{"a":"=$b","b":"=$a"},"chrome":{"accent":"$a"}}"##)

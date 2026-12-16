@@ -469,12 +469,42 @@ pub fn rel_luminance(c: Color32) -> f32 {
 
 /// WCAG 2.x contrast ratio between two opaque colors
 /// ((L1+0.05)/(L2+0.05), sRGB-linearized; alpha is ignored). The ONE
-/// formula behind law 8's 3:1 floor: the theme resolver, `ensure_contrast`
-/// and the v280 pins all call this (hoisted from the v280 test helper).
+/// luminance-level formula: law 8's 3:1 floor reaches it through
+/// [`composited_contrast_ratio`] (which folds in the alpha a translucent
+/// tone actually paints with), and the v280 pins + the user-facing
+/// `contrast()` theme expression call it directly.
 pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     let (l1, l2) = (rel_luminance(a), rel_luminance(b));
     let (hi, lo) = if l1 > l2 { (l1, l2) } else { (l2, l1) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+/// The contrast ratio law 8's floor MUST measure: a translucent `fg` paints
+/// COMPOSITED over its opaque `bg`, so the floor judges the pixel the screen
+/// actually shows. egui 0.36 `Color32` stores PREMULTIPLIED alpha
+/// (`from_rgba_unmultiplied` converts at construction — ecolor 0.36.2), so
+/// the source-over blend on the stored color is `fg + bg*(1-a)` per channel
+/// (the unmultiplied-space form `fg*a + bg*(1-a)` with fg already folded in).
+/// A fully opaque `fg` (alpha 255) short-circuits to [`contrast_ratio`],
+/// byte-identical.
+///
+/// (card t_4c2d282a: the raw floor let `chrome.text = alpha(#d6d8de, 0.2)`
+/// pass at 11.95:1 while it painted at 1.69:1 on the hello panel — law 8 was
+/// bypassed by one documented function. All THREE law-8 floor sites measure
+/// through this: the resolver token pairs, the overlay row-21 text floor, and
+/// `ensure_contrast`'s acceptance check.)
+pub fn composited_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
+    let a = fg.a() as f32 / 255.0;
+    if a >= 1.0 {
+        return contrast_ratio(fg, bg);
+    }
+    let over = |f: u8, b: u8| (f as f32 + b as f32 * (1.0 - a)).round() as u8;
+    let comp = Color32::from_rgb(
+        over(fg.r(), bg.r()),
+        over(fg.g(), bg.g()),
+        over(fg.b(), bg.b()),
+    );
+    contrast_ratio(comp, bg)
 }
 
 /// v317 (card t_ec6abdf8): the LIGHT builtin/base visuals. Identical to
@@ -1267,6 +1297,38 @@ mod tests {
         // hand-wrote before v80 (zero visual drift); local error-reds
         // are pinned-out by v80_chain_chrome_kit_only.
         assert_eq!(DANGER, Color32::from_rgb(220, 120, 120));
+    }
+
+    #[test]
+    fn v1018_composited_contrast_ratio_measures_the_painted_pixel() {
+        // card t_4c2d282a (law 8): a translucent tone paints COMPOSITED over
+        // its surface, so the floor must judge `fg*a + bg*(1-a)`, not raw RGB.
+        // The hello palette: fg #d6d8de on panel #1b1c20.
+        let fg = Color32::from_rgb(0xd6, 0xd8, 0xde);
+        let bg = Color32::from_rgb(0x1b, 0x1c, 0x20);
+        // Opaque is byte-identical to the raw WCAG ratio (~11.95): the fix is
+        // not over-broad.
+        let opaque = Color32::from_rgba_unmultiplied(0xd6, 0xd8, 0xde, 255);
+        let v_opaque = composited_contrast_ratio(opaque, bg);
+        let v_raw = contrast_ratio(fg, bg);
+        assert!(
+            (v_opaque - v_raw).abs() < f32::EPSILON,
+            "opaque short-circuit must be exact: {v_opaque} != {v_raw}"
+        );
+        assert!((v_raw - 11.95).abs() < 0.02, "raw ratio drifted: {v_raw}");
+        // alpha 0.2 paints at ~1.69:1 — the case law 8 must REJECT (the
+        // alpha-blind floor judged the raw tone at 11.95 and passed it).
+        let a20 = Color32::from_rgba_unmultiplied(0xd6, 0xd8, 0xde, 51);
+        let v20 = composited_contrast_ratio(a20, bg);
+        assert!((v20 - 1.69).abs() < 0.02, "alpha-0.2 composited: {v20}");
+        assert!(v20 < 3.0, "the 20%-alpha tone must fall under the floor");
+        // alpha 0.5 paints at ~3.97:1 — above the floor, kept.
+        let a50 = Color32::from_rgba_unmultiplied(0xd6, 0xd8, 0xde, 128);
+        let v50 = composited_contrast_ratio(a50, bg);
+        assert!((v50 - 3.97).abs() < 0.03, "alpha-0.5 composited: {v50}");
+        assert!(v50 >= 3.0, "the 50%-alpha tone clears the floor");
+        // Monotone in alpha: more transparency -> lower painted contrast.
+        assert!(v20 < v50 && v50 < v_opaque, "{v20} < {v50} < {v_opaque}");
     }
 
     #[test]
