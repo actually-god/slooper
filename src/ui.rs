@@ -82145,7 +82145,11 @@ mod tests {
 
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 9, "ten captions, including the shared fade row");
+        // v1030: five leading captions moved to the shared caption cell
+        // (pitch / bend start / attack skip / save as + the shared fade row);
+        // the four mid-row captions keep the natural-width kit caption.
+        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 4, "mid-row captions stay natural width");
+        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 5, "five leading captions ride the cell, including the shared fade row");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
