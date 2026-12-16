@@ -501,7 +501,7 @@ fn v110_mcp_assets_assign_sampler_keymap_pad() {
     let map = app.sampler_maps[1].clone().expect("map seeded");
     assert_eq!(map.slots[0].root, 48, "the Empty zone creates the C3 layer");
 
-    // target=pad: the per-pad "wav" button seam (kit take-put flow).
+    // target=pad: the pad-row file-drop seam (kit take-put flow).
     let pads = app.kit(0).len();
     assert!(pads > 0, "the default kit has pads");
     let a = structured(
