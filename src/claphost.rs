@@ -900,9 +900,13 @@ static V117_TRAP_HITS: std::sync::atomic::AtomicU64 =
 // `clap.preset-load/2` (+ draft id), `clap.gui`, `clap.timer-support` and
 // (unix) `clap.posix-fd-support`; everything else answers NULL (optional per
 // spec; plugins must tolerate it). `request_callback` is latched and run by
-// `pump_services`; `request_restart` / `request_process` are still
-// NO-OPS — the host never calls `deactivate`, so a requested restart (e.g.
-// after an audio-ports rescan) is silently dropped (card t_3f2da7be).
+// `pump_services`. v1026 (card t_3f2da7be): `request_restart` is LATCHED
+// (`HostSlot::restart_pending`) and honored by the same pump on the plugin
+// main thread — park the RT thread, `stop_processing` + `deactivate`,
+// re-scan audio-ports, `activate` with the open-time parameters, un-park
+// (see [`service_restart`]). `request_process` stays a documented NO-OP:
+// it asks the host to wake a SLEEPING plugin, and the RT loop already calls
+// `process` on every block of every entry.
 
 struct HostGlobals {
     log: ffi::ClapHostLog,
@@ -952,6 +956,40 @@ pub(crate) struct HostSlot {
     svc: std::sync::Mutex<Services>,
     /// v287: `request_callback` pending — the pump runs `on_main_thread`.
     cb_pending: AtomicBool,
+    /// v1026 (card t_3f2da7be): `request_restart` latched by the plugin (any
+    /// thread). The owner-thread pump (`pump_services`) consumes it and runs
+    /// [`service_restart`] — NEVER the callback itself, NEVER the RT thread.
+    restart_pending: AtomicBool,
+    /// v1026: park gate. Non-false = the RT thread must NOT call into the
+    /// plugin (`process_block` answers dry passthrough). Set by
+    /// `service_restart` for the duration of stop → deactivate → activate.
+    rt_gate: AtomicBool,
+    /// v1026: the RT thread is between `process_block`'s entry handshake and
+    /// its exit, i.e. may be inside plugin code. With `rt_gate` this is a
+    /// SeqCst Dekker pair: the RT side stores `in_process` then re-checks
+    /// the gate; the control side stores the gate then waits for
+    /// `in_process == false` — so either the RT thread sees the gate and
+    /// stays out, or the control thread sees it inside and waits.
+    in_process: AtomicBool,
+    /// v1026: the plugin is between `start_processing` and `stop_processing`
+    /// (was RtState::started). Mutated only inside the RT `in_process`
+    /// window, or by `service_restart` while the gate proves the RT thread
+    /// is out of the plugin.
+    processing: AtomicBool,
+    /// v1026: `activate` succeeded and the plugin is currently active (a
+    /// restart request against a never-activated plugin is dropped).
+    active: AtomicBool,
+    /// v1026: a restart could not be completed (audio-ports signature
+    /// changed, activate refused, plugin threw) — the entry is PARKED dead;
+    /// `ClapStageEntry::is_dead` and `process_block` mirror it.
+    dead: AtomicBool,
+    /// v1026: the sample rate `activate` was called with (f64 bits) — the
+    /// restart re-activates with the SAME parameters as open.
+    sr_bits: AtomicU64,
+    /// v1026: hash of the audio-ports configuration at open
+    /// ([`audio_ports_signature`]); a restart that finds a different one
+    /// parks the entry instead of presenting stale port arrays (UB).
+    ports_sig: AtomicU64,
 }
 
 /// v287: one entry's host-side event-loop registrations.
@@ -1268,10 +1306,32 @@ unsafe extern "C-unwind" fn recv_begin_preset(
             return false;
         };
         if name.is_null() {
-            // Mandatory only for CONTAINER entries (preset-discovery.h); a
-            // whole-file preset may legally omit it, and this branch drops it
-            // (measured v610: begin_preset(NULL, NULL) -> true, 0 recorded;
-            // card t_cce74322).
+            // preset-discovery.h: name/load_key are mandatory ONLY for
+            // container entries; a whole-file preset may legally publish
+            // without one. The old code dropped every NULL name (measured
+            // v610: begin_preset(NULL, NULL) on a FILE kind -> true, 0
+            // recorded; card t_cce74322). Now a FILE-kind entry with no
+            // load_key is KEPT under the file stem as display name; a NULL
+            // name WITH a load_key is container-shaped (mandatory) and
+            // still drops.
+            if load_key.is_null() && ctx.kind == PRESET_KIND_FILE {
+                if ctx.out.len() >= DISCOVERY_MAX_PRESETS {
+                    return false; // tells the provider to stop calling back
+                }
+                let stem = ctx
+                    .location
+                    .as_deref()
+                    .and_then(|l| Path::new(l).file_stem().and_then(|s| s.to_str()))
+                    .unwrap_or("")
+                    .to_string();
+                ctx.out.push(PresetLocation {
+                    name: stem,
+                    load_key: None,
+                    kind: ctx.kind,
+                    location: ctx.location.clone(),
+                    factory: ctx.factory,
+                });
+            }
             return true;
         }
         if ctx.out.len() >= DISCOVERY_MAX_PRESETS {
@@ -1406,7 +1466,7 @@ unsafe extern "C-unwind" fn host_get_extension(
         if id == ffi::CLAP_EXT_GUI_C {
             return &HOST_GUI as *const _ as *const c_void;
         }
-        // v287: event-loop services (see the block above host_noop).
+        // v287: event-loop services (see the block above host_request_process).
         if id == ffi::CLAP_EXT_TIMER_SUPPORT_C {
             return &HOST_TIMER as *const _ as *const c_void;
         }
@@ -1419,7 +1479,12 @@ unsafe extern "C-unwind" fn host_get_extension(
     })
 }
 
-unsafe extern "C-unwind" fn host_noop(_host: *const ffi::ClapHost) { host_cb_guard(|| {}) }
+/// v1026: `clap_host.request_process` — "schedule a call to process even if
+/// the plugin is sleeping". Deliberately a NO-OP: this host calls `process`
+/// on every block of every live entry (there is no sleeping state to wake),
+/// so the request is already satisfied by the RT loop. (Was the shared
+/// `host_noop` before v1026; `request_restart` is `host_request_restart`.)
+unsafe extern "C-unwind" fn host_request_process(_host: *const ffi::ClapHost) { host_cb_guard(|| {}) }
 
 // ---- v287 (card t_ac31c384): the HOST event-loop services. A JUCE CLAP
 // editor on Linux is driven ENTIRELY through these: `clap.timer-support`
@@ -1537,6 +1602,152 @@ unsafe extern "C-unwind" fn host_request_callback(host: *const ffi::ClapHost) {
     })
 }
 
+/// v1026 (card t_3f2da7be): `clap_host.request_restart` — "deactivate and
+/// reactivate the plugin" (after an audio-ports rescan / latency change).
+/// Callable from ANY thread (host.h marks it [thread-safe]) and the plugin's
+/// frames sit under it, so it does exactly one thing: LATCH. The owner-thread
+/// pump (`pump_services` → [`service_restart`]) performs the restart; the RT
+/// thread never deactivates anything.
+unsafe extern "C-unwind" fn host_request_restart(host: *const ffi::ClapHost) {
+    host_cb_guard(|| {
+        if let Some(slot) = unsafe { host_slot_of(host) } {
+            slot.restart_pending.store(true, Ordering::SeqCst);
+        }
+    })
+}
+
+/// v1026: a stable hash of the plugin's audio-ports configuration (port
+/// counts + each port's id / flags / channel_count, inputs then outputs).
+/// `open_inner` sizes every presented port array from this configuration; a
+/// restart that finds a DIFFERENT one must not keep presenting the old arrays
+/// (process.h: counts must equal `count()` — the v1021/v1023 UB class), so
+/// the entry is parked instead. 0 = no audio-ports extension.
+unsafe fn audio_ports_signature(
+    plugin: *const ffi::ClapPlugin,
+    ports_ext: *const ffi::ClapPluginAudioPorts,
+) -> u64 {
+    if ports_ext.is_null() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for is_input in [true, false] {
+        let n = unsafe { ((*ports_ext).count)(plugin, is_input) };
+        mix(0x100 | is_input as u64);
+        mix(n as u64);
+        for k in 0..n.min(64) {
+            let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
+            if unsafe { ((*ports_ext).get)(plugin, k, is_input, &mut info) } {
+                mix(info.id as u64);
+                mix(info.flags as u64);
+                mix(info.channel_count as u64);
+            } else {
+                mix(u64::MAX);
+            }
+        }
+    }
+    h
+}
+
+/// v1026 (card t_3f2da7be): honor a latched `request_restart` for one entry.
+/// Runs on the plugin main thread (the clap-gui owner / inline-test thread —
+/// the thread `activate`/`deactivate` belong to). Handshake with the RT
+/// thread (`ClapStageEntry::process_block`):
+///  1. close the gate (`rt_gate`): from now the RT thread never calls into
+///     the plugin — it answers dry passthrough, and itself performs
+///     `stop_processing` on the audio thread (spec: [audio-thread]) the first
+///     block it sees the gate;
+///  2. wait (bounded) until the RT thread is out of plugin code
+///     (`in_process == false`); if the RT thread never gets out (a stuck
+///     plugin) the gate re-opens and the request stays latched — never
+///     deactivate under a running `process`;
+///  3. if the RT loop is idle (no block arrived to ack) stop_processing here
+///     — exactly once (`processing.swap`);
+///  4. `deactivate`, re-scan audio-ports, compare to the open-time signature
+///     (changed => the entry is PARKED dead: the presented buffers would
+///     lie), `activate` with the open-time sample rate / block sizes;
+///  5. re-open the gate; the RT thread re-runs `start_processing` on its
+///     next block.
+///
+/// The registry lock is NOT held here (pump_services clones the slot list).
+fn service_restart(slot: &HostSlot, plugin: *const ffi::ClapPlugin) {
+    use std::time::{Duration, Instant};
+    if slot.dead.load(Ordering::SeqCst) || !slot.active.load(Ordering::SeqCst) {
+        return; // parked, or not activated yet (the latch survives until open completes)
+    }
+    if !slot.restart_pending.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    slot.rt_gate.store(true, Ordering::SeqCst);
+    // Phase A: wait (bounded) until the RT thread is out of plugin code.
+    // Dekker pair with `process_block`: after this returns true, any later
+    // RT entry sees the gate and never calls `process`.
+    let rt_out = |budget: Duration| {
+        let by = Instant::now() + budget;
+        while slot.in_process.load(Ordering::SeqCst) {
+            if Instant::now() >= by {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        true
+    };
+    if !rt_out(Duration::from_secs(2)) {
+        // RT thread wedged inside the plugin: do NOT deactivate under it.
+        slot.rt_gate.store(false, Ordering::SeqCst);
+        slot.restart_pending.store(true, Ordering::SeqCst);
+        return;
+    }
+    // Phase B: whoever swaps `processing` true->false owns the single
+    // stop_processing call (the RT gate branch races us for it when a block
+    // arrives; `swap` makes it exactly-once).
+    if slot.processing.swap(false, Ordering::SeqCst) {
+        let _ = crate::ffiguard::guarded(|| unsafe { ((*plugin).stop_processing)(plugin) });
+    }
+    // Phase C: a concurrent RT stop (it holds `in_process` while calling the
+    // plugin) must be finished before `deactivate`.
+    if !rt_out(Duration::from_secs(2)) {
+        slot.rt_gate.store(false, Ordering::SeqCst);
+        slot.restart_pending.store(true, Ordering::SeqCst);
+        return;
+    }
+    let sr = f64::from_bits(slot.sr_bits.load(Ordering::SeqCst));
+    let want_sig = slot.ports_sig.load(Ordering::SeqCst);
+    let res = crate::ffiguard::guarded(|| unsafe {
+        ((*plugin).deactivate)(plugin);
+        slot.active.store(false, Ordering::SeqCst);
+        let ports_ext = ((*plugin).get_extension)(plugin, ffi::CLAP_EXT_AUDIO_PORTS_C.as_ptr())
+            as *const ffi::ClapPluginAudioPorts;
+        if audio_ports_signature(plugin, ports_ext) != want_sig {
+            return Err("audio-ports configuration changed across the restart");
+        }
+        if !((*plugin).activate)(plugin, sr, 1, VST_BLOCK as u32) {
+            return Err("activate() refused after the restart");
+        }
+        slot.active.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => {
+            // Park: the entry bypasses (silent) from the next block; gate
+            // stays closed so the RT thread never touches the plugin again.
+            slot.dead.store(true, Ordering::SeqCst);
+            eprintln!("[slooper] CLAP request_restart: {why} - plugin bypassed; remove and re-add it to restore sound");
+            return;
+        }
+        Err(e) => {
+            slot.dead.store(true, Ordering::SeqCst);
+            eprintln!("[slooper] CLAP plugin threw during request_restart: {e} - bypassed");
+            return;
+        }
+    }
+    slot.rt_gate.store(false, Ordering::SeqCst);
+}
+
 /// v287: dispatch every entry's due timers, ready fds and pending
 /// `request_callback` ON THE CALLING (clap-gui owner / inline-test)
 /// thread — the plugin's main thread. Cheap no-op when nothing is
@@ -1568,6 +1779,12 @@ pub(crate) fn pump_services() {
         };
         if cb {
             let _ = crate::ffiguard::guarded(|| unsafe { ((*plugin).on_main_thread)(plugin) });
+        }
+        // v1026: a latched request_restart runs HERE (plugin main thread),
+        // never from the callback or the RT thread. Plugin calls inside run
+        // under the ffiguard firewall; the registry lock is not held.
+        if slot.restart_pending.load(Ordering::SeqCst) {
+            service_restart(&slot, plugin);
         }
         if !due.is_empty() {
             let ext = unsafe {
@@ -1970,9 +2187,11 @@ struct RtState {
     /// Param mirror: last delivered normalized values + param generation.
     last_vals: Vec<f32>,
     last_pg: u64,
-    /// `start_processing` is deferred to the FIRST process() call (that is
-    /// the real audio thread; activation happens on the clap-gui owner thread).
-    started: bool,
+    /// (v1026: the started/stopped flag moved to `HostSlot::processing` — a
+    /// `request_restart` must stop + re-start processing across a
+    /// deactivate/activate. `start_processing` is still deferred to the first
+    /// process() call: that is the real audio thread; activation happens on
+    /// the clap-gui owner thread.)
     /// Consecutive process() errors; a plugin that keeps failing is parked
     /// in passthrough rather than called forever.
     err_streak: u32,
@@ -2391,19 +2610,51 @@ impl ClapStageEntry {
     /// loop in [`StageEntry::process`] — a C++ throw unwinds to the host
     /// catch, which PARKS the entry before the next call reaches this fn.
     unsafe fn process_block(&self, s: &mut RtState) {
-        if s.dead.load(Ordering::Relaxed) {
+        let slot = &*self.host_slot;
+        if s.dead.load(Ordering::Relaxed) || slot.dead.load(Ordering::SeqCst) {
             s.stage_ol.fill(0.0);
             s.stage_or.fill(0.0);
             return;
         }
-        if !s.started {
-            // First block on the REAL audio thread: activate processing.
+        // v1026 (card t_3f2da7be): the RT half of the restart handshake
+        // (SeqCst Dekker pair with `service_restart`): announce "inside",
+        // THEN re-check the park gate. Either this thread sees the gate and
+        // stays out of the plugin (dry passthrough for the gap — no
+        // dropout, no plugin call), or the control thread sees `in_process`
+        // and waits for this block to finish before it deactivates. No
+        // lock, no allocation, no syscall here.
+        slot.in_process.store(true, Ordering::SeqCst);
+        if slot.rt_gate.load(Ordering::SeqCst) {
+            // stop_processing is an [audio-thread] call: if the plugin is
+            // still processing, THIS thread ends it (the swap makes it
+            // exactly-once against the control thread's own attempt).
+            if slot.processing.swap(false, Ordering::SeqCst) {
+                ((*self.plugin).stop_processing)(self.plugin);
+            }
+            slot.in_process.store(false, Ordering::SeqCst);
+            let n = s.stage_ol.len().min(s.stage_l.len());
+            s.stage_ol[..n].copy_from_slice(&s.stage_l[..n]);
+            let n = s.stage_or.len().min(s.stage_r.len());
+            s.stage_or[..n].copy_from_slice(&s.stage_r[..n]);
+            return;
+        }
+        self.process_block_inner(s);
+        slot.in_process.store(false, Ordering::SeqCst);
+    }
+
+    /// The body of [`Self::process_block`], run INSIDE the `in_process`
+    /// window (the plugin cannot be deactivated underneath it).
+    unsafe fn process_block_inner(&self, s: &mut RtState) {
+        let slot = &*self.host_slot;
+        if !slot.processing.load(Ordering::SeqCst) {
+            // First block on the REAL audio thread — or the first after a
+            // v1026 restart re-activated the plugin: start processing.
             if !((*self.plugin).start_processing)(self.plugin) {
                 s.dead.store(true, Ordering::Relaxed);
                 s.stage_ol.fill(0.0);
                 return;
             }
-            s.started = true;
+            slot.processing.store(true, Ordering::SeqCst);
         }
         self.fill_events(s, s.abs_processed);
 
@@ -2597,7 +2848,8 @@ impl StageEntry for ClapStageEntry {
     /// v42 seam so engine/UI bypass display treats a dead CLAP exactly
     /// like a dead VST (Relaxed mirror, same discipline as RtStageEntry).
     fn is_dead(&self) -> bool {
-        unsafe { (*self.state.get()).dead.load(Ordering::Relaxed) }
+        let rt_dead = unsafe { (*self.state.get()).dead.load(Ordering::Relaxed) };
+        rt_dead || self.host_slot.dead.load(Ordering::Relaxed)
     }
     fn latency_samples(&self) -> u32 {
         self.latency
@@ -3140,8 +3392,8 @@ fn open_inner(
         url: HOST.url.as_ptr(),
         version: HOST.version.as_ptr(),
         get_extension: host_get_extension,
-        request_restart: host_noop,
-        request_process: host_noop,
+        request_restart: host_request_restart,
+        request_process: host_request_process,
         request_callback: host_request_callback,
     }));
     let plugin = unsafe {
@@ -3404,6 +3656,16 @@ fn open_inner(
     if !active {
         return Err("CLAP activate() refused".into());
     }
+    // v1026 (card t_3f2da7be): record what a `request_restart` must replay
+    // (same sample rate; the audio-ports signature the buffers were sized
+    // from) and mark the plugin active so the pump may honor restarts.
+    host_slot.sr_bits.store(sr.to_bits(), Ordering::SeqCst);
+    host_slot.ports_sig.store(
+        crate::ffiguard::guarded(|| unsafe { audio_ports_signature(plugin, ports_ext) })
+            .unwrap_or(0),
+        Ordering::SeqCst,
+    );
+    host_slot.active.store(true, Ordering::SeqCst);
     // v710: clap.latency.get — valid once active; read once, under the
     // same guard as every plugin call (a throw = "reports none").
     let latency: u32 = {
@@ -3552,7 +3814,6 @@ fn open_inner(
         transport_ev: ffi::ClapEventTransport::zeroed(),
         last_vals: vec![0.0; descs.len()],
         last_pg: u64::MAX, // force first-block sync of every cell
-        started: false,
         err_streak: 0,
         dead: AtomicBool::new(false),
         note_id: 0,
@@ -5255,7 +5516,7 @@ pub(crate) mod tests {
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char, *const c_char) = host_preset_loaded;
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char, *const c_char, i32, *const c_char) = host_preset_error;
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, *const c_char) -> *const c_void = host_get_extension;
-        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost) = host_noop;
+        let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost) = host_request_process;
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, u32, *const c_char) = host_log_cb;
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapInputEvents) -> u32 = cb_in_size;
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapInputEvents, u32) -> *const ffi::ClapEventHeader = cb_in_get;
@@ -5286,9 +5547,9 @@ pub(crate) mod tests {
             url: std::ptr::null(),
             version: std::ptr::null(),
             get_extension: host_get_extension,
-            request_restart: host_noop,
-            request_process: host_noop,
-            request_callback: host_noop,
+            request_restart: host_request_restart,
+            request_process: host_request_process,
+            request_callback: host_request_callback,
         };
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost, *const c_char) -> *const c_void = vt_host.get_extension;
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapHost) = vt_host.request_restart;
@@ -5347,6 +5608,97 @@ pub(crate) mod tests {
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapOStream, *const c_void, u64) -> i64 = vt_os.write;
     }
 
+    // ---- v1024 (card t_cce74322): begin_preset NULL-name polarity -------
+    // preset-discovery.h begin_preset: "If the preset file is a preset
+    // container then name and load_key are mandatory, otherwise they are
+    // optional." Measured v610: begin_preset(NULL, NULL) on a FILE-kind
+    // RunCtx returned true with 0 presets recorded — a spec-legal
+    // whole-file preset was silently dropped. Both polarities below drive
+    // the REAL recv_begin_preset with a real RunCtx receiver.
+    fn v1024_begin_preset(
+        kind: u32,
+        location: Option<&str>,
+        name: *const c_char,
+        load_key: *const c_char,
+    ) -> (bool, Vec<PresetLocation>) {
+        let mut run = RunCtx {
+            kind,
+            location: location.map(|s| s.to_string()),
+            factory: false,
+            out: Vec::new(),
+            errors: Vec::new(),
+        };
+        let recv = ffi::ClapPresetDiscoveryMetadataReceiver {
+            receiver_data: std::ptr::from_mut(&mut run).cast::<c_void>(),
+            on_error: recv_on_error,
+            begin_preset: recv_begin_preset,
+            add_plugin_id: recv_pid,
+            set_soundpack_id: recv_str1,
+            add_creator: recv_str1,
+            set_description: recv_str1,
+            set_timestamps: recv_ts,
+            add_feature: recv_str1,
+            add_extra_info: recv_str2,
+        };
+        let ok = unsafe { (recv.begin_preset)(&recv, name, load_key) };
+        (ok, run.out)
+    }
+
+    #[test]
+    fn v1024_discovery_wholefile_null_name_kept_with_stem() {
+        // R1: FILE kind + name NULL + load_key NULL = spec-legal whole-file
+        // preset -> KEPT under the file stem as display name.
+        let (ok, out) = v1024_begin_preset(
+            PRESET_KIND_FILE,
+            Some("/presets/banks/Lead Strings.clap-preset"),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        assert!(ok, "provider must not be told to stop");
+        assert_eq!(out.len(), 1, "whole-file NULL-name preset was dropped");
+        assert_eq!(out[0].name, "Lead Strings", "display name = file stem");
+        assert_eq!(out[0].load_key, None);
+        assert_eq!(out[0].kind, PRESET_KIND_FILE);
+        assert_eq!(
+            out[0].location.as_deref(),
+            Some("/presets/banks/Lead Strings.clap-preset")
+        );
+        assert!(!out[0].factory);
+    }
+
+    #[test]
+    fn v1024_discovery_container_null_name_dropped() {
+        // R2: container-side (PLUGIN kind) entries: name is MANDATORY ->
+        // NULL name stays dropped, with and without a load_key.
+        let (ok, out) =
+            v1024_begin_preset(PRESET_KIND_PLUGIN, None, std::ptr::null(), std::ptr::null());
+        assert!(ok, "drop must not stop the provider");
+        assert!(out.is_empty(), "container NULL-name entry must stay dropped");
+        let key = CString::new("bank:lead").unwrap();
+        let (ok2, out2) =
+            v1024_begin_preset(PRESET_KIND_PLUGIN, None, std::ptr::null(), key.as_ptr());
+        assert!(ok2);
+        assert!(
+            out2.is_empty(),
+            "container NULL-name entry with load_key must stay dropped"
+        );
+    }
+
+    #[test]
+    fn v1024_discovery_file_null_name_with_load_key_dropped() {
+        // R3: name NULL while load_key IS present = container-shaped entry
+        // (mandatory-name rule) -> dropped even under a FILE kind.
+        let key = CString::new("k1").unwrap();
+        let (ok, out) = v1024_begin_preset(
+            PRESET_KIND_FILE,
+            Some("/p/x.clap-preset"),
+            std::ptr::null(),
+            key.as_ptr(),
+        );
+        assert!(ok);
+        assert!(out.is_empty(), "NULL name + load_key must stay dropped");
+    }
+
     /// Source-scan polarity (belt to the type pin's braces): every host-impl
     /// callback DEFINITION exists in C-unwind form, and NO plain-"C"
     /// definition of the class (host_/cb_/idx_/recv_ prefixes + the two
@@ -5360,7 +5712,8 @@ pub(crate) mod tests {
             "host_preset_loaded",
             "host_preset_error",
             "host_get_extension",
-            "host_noop",
+            "host_request_process",
+            "host_request_restart",
             "host_log_cb",
             // v259 (card t_de9809a4): the clap_host_gui callbacks — same
             // class rule (plugin frames sit under them: C-unwind only).
@@ -5418,7 +5771,8 @@ pub(crate) mod tests {
             "host_preset_loaded",
             "host_preset_error",
             "host_get_extension",
-            "host_noop",
+            "host_request_process",
+            "host_request_restart",
             "host_log_cb",
             "host_gui_hints_changed",
             "host_gui_request_resize",
@@ -5470,11 +5824,11 @@ pub(crate) mod tests {
             );
             guarded_n += 1;
         }
-        assert_eq!(guarded_n, 31, "full class inventoried (v259: +5 clap_host_gui; v287: +6 service cbs)");
+        assert_eq!(guarded_n, 32, "full class inventoried (v259: +5 clap_host_gui; v287: +6 service cbs; v1026: +1 request_restart)");
         // concat!-split needle: the raw source bytes of this very assert
         // must not match the pattern it counts (vacuity guard).
         let wraps = src.matches(concat!("host_cb_guard", "(|| ")).count();
-        assert_eq!(wraps, 31, "every host-impl callback body must be wrapped (found {wraps})");
+        assert_eq!(wraps, 32, "every host-impl callback body must be wrapped (found {wraps})");
     }
 
     /// End-to-end proof of what the boundary catch buys: with the panic
@@ -6057,7 +6411,7 @@ pub(crate) mod tests {
         ))
         .unwrap();
         let from = "unsafe extern \"C-unwind\" fn host_get_extension";
-        let to = "unsafe extern \"C-unwind\" fn host_noop";
+        let to = "unsafe extern \"C-unwind\" fn host_request_process";
         let s0 = src.find(from).expect("host_get_extension fn");
         let s1 = src[s0..].find(to).map(|i| s0 + i).expect("next fn after host_get_extension");
         let region = &src[s0..s1];
@@ -6137,6 +6491,149 @@ pub(crate) mod tests {
                 "{f}: pump_clap_editors lost its pump_services call"
             );
         }
+    }
+
+    // ================================================================ v1026
+    // Card t_3f2da7be: request_restart is honored (deactivate -> re-scan ->
+    // activate on the owner thread, RT parked across the gap); request_process
+    // stays a documented latched no-op. Fixture = scripts/porting/
+    // v1026_clap_restart_fixture.c (committed ELF + PE twins).
+
+    fn v1026_fixture() -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v1026")
+            .join(if cfg!(windows) { "v1026-restart-win.clap" } else { "v1026-restart.clap" });
+        assert!(
+            p.is_file(),
+            "v1026 fixture missing: {} (run scripts/porting/v1026_build_fixtures.sh)",
+            p.display()
+        );
+        p
+    }
+
+    /// One internal block through the RT path; returns (input, output).
+    fn v1026_block(e: &ClapStageEntry, phase: f32) -> (Vec<f32>, Vec<f32>) {
+        let n = crate::vsthost::VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| (((i as f32) + phase) * 0.05).sin()).collect();
+        let mut out = vec![-999.0f32; n];
+        crate::vsthost::StageEntry::process(e, &inp, &mut out);
+        (inp, out)
+    }
+
+    /// The pin: a plugin that calls host->request_restart ONCE (from its
+    /// process(), i.e. the audio thread) sees exactly one deactivate and one
+    /// re-activate (2 activates total: open + restart), one stop and a
+    /// re-start, NEVER a process() while inactive/stopped, and audio keeps
+    /// flowing sample-exactly across the whole sequence. The restart is
+    /// LATCHED by the callback (deactivates still 0 until the owner pump
+    /// runs). PRE-FIX: request_restart was a no-op -> deactivates == 0,
+    /// activates == 1 forever.
+    #[test]
+    fn v1026_clap_request_restart_deactivates_and_reactivates_once() {
+        let p = v1026_fixture();
+        let e = open(&p, Some("com.slooper.fixture-restart"), 48_000, None, None)
+            .expect("v1026 restart clap opens");
+        assert_eq!(e.plug_value(10), Some(1.0), "open activates once");
+        // Blocks 1-3: the plugin requests the restart from process() on #3.
+        for k in 0..5 {
+            let (i, o) = v1026_block(&e, k as f32 * 7.0);
+            assert_eq!(i, o, "block {k}: pre-restart echo exact");
+        }
+        assert_eq!(e.plug_value(16), Some(1.0), "plugin asked for exactly one restart");
+        // LATCHED, not performed from the callback / RT thread:
+        assert_eq!(e.plug_value(11), Some(0.0), "no deactivate before the owner pump runs");
+        assert!(e.host_slot.restart_pending.load(Ordering::SeqCst), "request latched on the slot");
+        let blocks_before = e.plug_value(14).unwrap();
+        // The owner-thread pump performs it.
+        pump_services();
+        assert!(!e.host_slot.restart_pending.load(Ordering::SeqCst), "latch consumed");
+        assert_eq!(e.plug_value(11), Some(1.0), "exactly one deactivate");
+        assert_eq!(e.plug_value(10), Some(2.0), "re-activated: open + restart = 2 activates");
+        assert_eq!(e.plug_value(13), Some(1.0), "processing stopped once before deactivate");
+        // Audio keeps flowing afterwards; processing re-starts on the RT thread.
+        for k in 0..6 {
+            let (i, o) = v1026_block(&e, 100.0 + k as f32 * 3.0);
+            assert_eq!(i, o, "post-restart block {k}: echo exact (audio keeps flowing)");
+        }
+        assert_eq!(e.plug_value(12), Some(2.0), "start_processing re-run once after the restart");
+        assert!(e.plug_value(14).unwrap() >= blocks_before + 6.0, "plugin processes again");
+        assert_eq!(e.plug_value(15), Some(0.0), "never process() while inactive / not processing");
+        assert_eq!(e.plug_value(16), Some(1.0), "no second restart request");
+        assert!(!e.is_dead(), "a clean restart does not park the entry");
+        // Idempotent: further pumps do nothing.
+        pump_services();
+        assert_eq!(e.plug_value(11), Some(1.0), "no spurious second deactivate");
+    }
+
+    /// A restart whose audio-ports configuration CHANGED while deactivated
+    /// (the exact reason plugins request restarts) must not keep presenting
+    /// the old-sized port arrays (process.h count rule — the v1021/v1023 UB
+    /// class): the entry is PARKED dead, the plugin is never process()'d
+    /// again, and the output stays finite instead of UB.
+    #[test]
+    fn v1026_clap_restart_with_changed_ports_parks_entry() {
+        let p = v1026_fixture();
+        let e = open(&p, Some("com.slooper.fixture-restart-grow"), 48_000, None, None)
+            .expect("v1026 grow clap opens");
+        for k in 0..4 {
+            v1026_block(&e, k as f32);
+        }
+        assert!(!e.is_dead());
+        pump_services();
+        assert!(e.is_dead(), "ports changed across the restart -> parked dead");
+        let blocks = e.plug_value(14).unwrap();
+        for k in 0..3 {
+            let (_i, o) = v1026_block(&e, 50.0 + k as f32);
+            assert!(o.iter().all(|v| v.is_finite()), "parked output stays finite");
+        }
+        assert_eq!(e.plug_value(14), Some(blocks), "a parked plugin is never process()'d again");
+        assert_eq!(e.plug_value(15), Some(0.0), "and never process()'d while inactive");
+    }
+
+    /// Source pin (unique-call-site needles, concat!-split so this block's
+    /// own literals never satisfy them; comment lines skipped): the host
+    /// vtable wires the real restart latch, the RT path never calls
+    /// deactivate/activate, and exactly ONE production deactivate call site
+    /// exists (service_restart, reached from the pump).
+    #[test]
+    fn v1026_request_restart_wired_and_rt_path_never_deactivates() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/claphost.rs"));
+        let active = |region: &str, needle: &str| {
+            region.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(needle))
+        };
+        let o0 = src.find(concat!("fn open_", "inner(")).expect("open_inner");
+        let open_region = &src[o0..o0 + 6000];
+        assert!(active(open_region, concat!("request_restart: host_request_", "restart,")));
+        assert!(active(open_region, concat!("request_process: host_request_", "process,")));
+        assert!(!active(open_region, concat!("request_restart: host_", "noop")));
+        let r0 = src
+            .find(concat!("unsafe fn process_block(&self, s: &mut ", "RtState)"))
+            .expect("process_block");
+        let r1 = src[r0..]
+            .find(concat!("// ====================================================== StageEntry", " impl"))
+            .map(|i| r0 + i)
+            .expect("end of process_block region");
+        let rt = &src[r0..r1];
+        assert!(!active(rt, concat!("(*self.plugin).", "deactivate")), "RT path must never deactivate");
+        assert!(!active(rt, concat!("(*self.plugin).", "activate")), "RT path must never activate");
+        let d = src.matches(concat!("((*plugin).", "deactivate)(plugin)")).count();
+        assert_eq!(d, 1, "exactly one production deactivate call site (service_restart)");
+        let ps = src.find(concat!("pub(crate) fn pump_", "services()")).expect("pump_services");
+        let pump = &src[ps..ps + 4000];
+        assert!(active(pump, concat!("service_", "restart(&slot, plugin)")), "pump must run the restart");
+    }
+
+    /// The committed Windows twin is a PE32+ DLL exporting clap_entry
+    /// (byte checks on BOTH lanes; the selector bites on Windows) — v1023
+    /// doctrine.
+    #[test]
+    fn v1026_win_restart_clap_fixture_is_committed_pe_with_entry() {
+        let w = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1026/v1026-restart-win.clap");
+        let b = std::fs::read(&w).expect("committed v1026 Windows CLAP fixture");
+        assert_eq!(&b[..2], b"MZ", "DOS header");
+        let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(&b[pe..pe + 4], b"PE\0\0", "PE signature");
+        assert!(b.windows(10).any(|w| w == b"clap_entry"), "exports clap_entry");
     }
 
     // ================================================================ v610
