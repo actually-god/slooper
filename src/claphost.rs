@@ -1999,12 +1999,6 @@ struct RtState {
 
 const RING_CAP: usize = 64 * 1024;
 const EV_POOL_CAP: usize = 2 * 1024;
-/// v1023: total sample-memory budget for the declared extra-output silent
-/// buffers — every extra port up to this budget gets a real zero-filled
-/// buffer; beyond it (or for undescribable ports) the entry stays
-/// null-data. Bounds a pathological port declaration's open-time
-/// allocation; the RT path never allocates either way.
-const OUT_EXTRA_BUDGET: usize = 256 * 1024;
 /// v750: initial capacity of the queued/due MIDI vectors (RT-alloc-free
 /// first event block; same watermark as the VST twin's `MIDI_PREALLOC`).
 const CLAP_MIDI_PREALLOC: usize = 256;
@@ -2041,12 +2035,6 @@ pub struct ClapStageEntry {
     preset_cache: std::sync::Mutex<Option<Vec<PresetLocation>>>,
     /// 0 = plugin declares no audio input ports (an instrument).
     in_ports: u32,
-    /// v1023 (card t_18c8b380): the plugin's DECLARED output-port count
-    /// (clap process.h: audio_outputs_count must equal
-    /// audio-ports->count(false)). 0 = no audio-ports extension, or no
-    /// outputs declared — the process call then keeps the historic
-    /// single-buffer presentation (count 1).
-    out_ports: u32,
     /// v710: `clap.latency.get` read once after activate (samples).
     latency: u32,
     /// v435: a non-main input port was found and is fed (RtState::sc_channels > 0).
@@ -3588,7 +3576,6 @@ fn open_inner(
         discovery_factory,
         preset_cache: std::sync::Mutex::new(None),
         in_ports,
-        out_ports: out_ports_declared,
         latency,
         sc_bus: sc_channels > 0,
         note_tuning,
@@ -3634,8 +3621,8 @@ fn open_inner(
         // a null-data descriptor would segfault every descriptor-trusting
         // plugin (the v1021 INPUT side could present null-data because the
         // plugin only READS there). Ports whose declared info was
-        // unreadable (get() failed -> chans 0) or that exceed the
-        // OUT_EXTRA_BUDGET staging budget stay null-data: a plugin that
+        // unreadable (get() failed -> chans 0) or that exceed the 256 KiB
+        // staging budget stay null-data: a plugin that
         // cannot describe its port cannot be staged for. The host drains
         // port 0 only; the extra buffers' contents are never consumed.
         // Sized ONCE here — process_block only reads the array (RT-alloc-
@@ -3660,7 +3647,7 @@ fn open_inner(
                 latency: s.out_buf.latency,
                 constant_mask: s.out_buf.constant_mask,
             });
-            let mut budget = OUT_EXTRA_BUDGET;
+            let mut budget = 256 * 1024; // v1023: staging budget (bytes) — bounds a pathological port declaration's open-time allocation
             for &chans in out_extra_chans.iter() {
                 let need = chans as usize * VST_BLOCK * std::mem::size_of::<f32>();
                 if chans == 0 || need > budget {
