@@ -42393,47 +42393,18 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.roll_open_or_retarget(edit);
         }
         ui.label(RichText::new("grid:").strong());
-        if ui
-            .checkbox(&mut app.auto_quantize, "auto-quantize new recordings")
-            .on_hover_text("Quantize each fresh recording's content onto the metronome grid")
-            .changed()
-        {
-            app.status = format!(
-                "auto-quantize: {} \u{b7} onto the {} grid",
-                if app.auto_quantize { "on" } else { "off" },
-                app.q_label()
-            );
-            app.save_config();
-        }
-        ui.label("quantize");
+        // v1022 (card t_2550d2f3): the auto-quantize group (checkbox +
+        // "quantize" label + q_sub_cb combo) moved to the TAIL of the row —
+        // rare record-time config must not push snap/loop/skip/split/zoom
+        // out of the docked canvas (the v68 S4 rule: the unwrapped row
+        // clips its tail, so the MOST-used controls sit first; the v512
+        // scroll hides the tail — the quantize group is what scrolls away).
+        // `fit` + `del` stay HERE: BOTH selector bodies share them, and the
+        // `del` consumption rides at the tail with the q combo so a delete
+        // fired from EITHER popup lands in the SAME frame (`del` is a
+        // per-frame local — a writer after the consumption is dropped).
         let fit = (app.sample_rate, app.bpm());
-        let mut q_changed = false;
         let mut del: Option<u32> = None;
-        let qresp = egui::ComboBox::from_id_salt("q_sub_cb")
-            .selected_text(app.q_label())
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .height(snap_popup_h())
-            .show_ui(ui, |ui| {
-                q_changed = snap_selector_body(
-                    ui,
-                    &mut app.q_sub,
-                    &mut app.q_custom,
-                    &mut app.snap_custom_presets,
-                    &mut app.snap_draft,
-                    &mut app.status,
-                    fit,
-                    &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
-                    &mut del,
-                );
-            });
-        if q_changed {
-            app.save_config();
-        }
-        qresp.response.on_hover_text(
-            "The subdivision auto-quantize snaps a fresh recording's notes onto \u{b7} pair it \
-             with the checkbox to the left \u{b7} type a 1/N under the list to add your own \
-             (shared with the snap selectors)",
-        );
         ui.label("snap");
         // Master snap switch (requirement: OFF = snap to the program's
         // minimum resolution — one sample — not to a subdivision).
@@ -42476,9 +42447,6 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                  to this grid \u{b7} type a 1/N under the list to add your own fraction",
             );
         });
-        if let Some(n) = del {
-            app.delete_snap_custom(n);
-        }
         // v307 (THEME-4): `hints.inline` folds the parenthetical state hints
         // — the snap toggle + its status echo still say "off".
         if !app.snap_on && crate::theme::surface_bool("hints.inline", true) {
@@ -42590,6 +42558,55 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         let _ = p_changed(&rz, before_z, &mut app.px_per_sec);
         if rz.drag_stopped() {
             app.status = format!("zoom: {:.0} px/s", app.px_per_sec);
+        }
+        // ---- v1022 (card t_2550d2f3): the auto-quantize group, TAIL of
+        // the row — same widgets, hovers and echoes, relocated verbatim
+        // from ahead of the snap group (see the head comment). ----
+        if ui
+            .checkbox(&mut app.auto_quantize, "auto-quantize new recordings")
+            .on_hover_text("Quantize each fresh recording's content onto the metronome grid")
+            .changed()
+        {
+            app.status = format!(
+                "auto-quantize: {} \u{b7} onto the {} grid",
+                if app.auto_quantize { "on" } else { "off" },
+                app.q_label()
+            );
+            app.save_config();
+        }
+        ui.label("quantize");
+        let mut q_changed = false;
+        let qresp = egui::ComboBox::from_id_salt("q_sub_cb")
+            .selected_text(app.q_label())
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .height(snap_popup_h())
+            .show_ui(ui, |ui| {
+                q_changed = snap_selector_body(
+                    ui,
+                    &mut app.q_sub,
+                    &mut app.q_custom,
+                    &mut app.snap_custom_presets,
+                    &mut app.snap_draft,
+                    &mut app.status,
+                    fit,
+                    &|l| format!("quantize grid: {l} \u{b7} fresh recordings snap onto it"),
+                    &mut del,
+                );
+            });
+        if q_changed {
+            app.save_config();
+        }
+        qresp.response.on_hover_text(
+            "The subdivision auto-quantize snaps a fresh recording's notes onto \u{b7} pair it \
+             with the checkbox to the left \u{b7} type a 1/N under the list to add your own \
+             (shared with the snap selectors)",
+        );
+        // v1022: the shared delete consumption rides AFTER both selector
+        // bodies — the q combo now writes `del` here, and `del` is a
+        // per-frame local, so a same-frame delete needs the consume at the
+        // tail (the snap body's write is still consumed here, same frame).
+        if let Some(n) = del {
+            app.delete_snap_custom(n);
         }
     });
 }
@@ -47377,6 +47394,27 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                  this track's chain and starts loading it",
             );
         }
+        // v1015 (card t_5ffccd31): 'Add template' joins the add row — every
+        // append-to-this-chain action sits together (law 6). It never managed
+        // the folder: it writes a fresh script AND chains it here, so the
+        // folder row keeps only folder management (Browse / Apply / Rescan).
+        if ui
+            .button("Add template")
+            .on_hover_text("write a fresh script template into the folder and chain it here")
+            .clicked()
+        {
+            match app.fx_registry.add_template() {
+                Ok(stem) => {
+                    app.add_fx_script(loop_i, &stem);
+                    app.fx_note = if loop_i == FX_MASTER {
+                        format!("created {stem}.rs — added to the MASTER chain")
+                    } else {
+                        format!("created {stem}.rs — added to this track's chain")
+                    };
+                }
+                Err(e) => app.fx_note = e,
+            }
+        }
     });
     ui.separator();
 
@@ -47404,23 +47442,6 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         }
         if ui.button("Rescan").on_hover_text("reload all effect scripts").clicked() {
             app.rescan_fx();
-        }
-        if ui
-            .button("Add template")
-            .on_hover_text("write a fresh script template into the folder and chain it here")
-            .clicked()
-        {
-            match app.fx_registry.add_template() {
-                Ok(stem) => {
-                    app.add_fx_script(loop_i, &stem);
-                    app.fx_note = if loop_i == FX_MASTER {
-                        format!("created {stem}.rs — added to the MASTER chain")
-                    } else {
-                        format!("created {stem}.rs — added to this track's chain")
-                    };
-                }
-                Err(e) => app.fx_note = e,
-            }
         }
     });
     if !fx::rustc_available() {
@@ -99141,11 +99162,11 @@ mod tests {
         let cur = SUBDIVISIONS[app.q_sub].1;
         let tgt = (app.q_sub + 3) % SUBDIVISIONS.len();
         let tgt_name = SUBDIVISIONS[tgt].1;
-        // Both subdivision combos render the same value text; the
-        // QUANTIZE combo is the LEFTMOST galley (paint order = x order).
+        // Both subdivision combos render the same value text; since v1022
+        // the QUANTIZE combo rides the row TAIL — the RIGHTMOST galley.
         let cbs = galley_centers(&mut app, &ctx, cur, true);
         assert!(cbs.len() >= 2, "both subdivision combos paint {cur:?}");
-        click_pt(&mut app, &ctx, cbs[0]);
+        click_pt(&mut app, &ctx, *cbs.last().unwrap());
         frame(&mut app, &ctx, vec![]); // popup opens + settles
         frame(&mut app, &ctx, vec![]);
         let picks = galley_centers(&mut app, &ctx, tgt_name, true);
@@ -99162,6 +99183,118 @@ mod tests {
             app.status.contains(tgt_name),
             "echo names the grid: {}",
             app.status
+        );
+    }
+
+    /// v1022 (card t_2550d2f3): the auto-quantize group rides the row
+    /// TAIL — the snap and zoom galleys paint BEFORE it (the v68 S4 clip
+    /// rule: rare record-time config is what a narrow dock state scrolls
+    /// away first), and the tail q_sub_cb combo still opens its popup.
+    /// (v175_toolbar_combo_echoes keeps the pick/echo leg; this pin owns
+    /// the ORDER + the open.)
+    #[test]
+    fn v1022_grid_toolbar_quantize_group_tails() {
+        let mut app = headless_app("v1022qt");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        // One boot frame FIRST: dyn windows materialize only on the first
+        // frame (the v175 idiom — win_count before it undercounts).
+        frame(&mut app, &ctx, vec![]);
+        for w in 0..win_count(&app) {
+            set_visible(&mut app, w, false);
+        }
+        frame(&mut app, &ctx, vec![]);
+        // The group's leading edge = the auto-quantize checkbox label.
+        let aq = galley_centers(&mut app, &ctx, "auto-quantize new recordings", true);
+        assert!(
+            !aq.is_empty(),
+            "auto-quantize checkbox paints at the row tail"
+        );
+        let aq_x = aq.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+        // snap + zoom paint BEFORE the group (strict: the caption's right
+        // edge clears the group's left edge — the zoom slider sits between
+        // its caption and the group).
+        for needle in ["snap", "zoom"] {
+            let r = painted_text_rect(&ctx, &mut app, needle)
+                .unwrap_or_else(|| panic!("{needle} label paints"));
+            assert!(
+                r.max.x < aq_x,
+                "{needle} galley must precede the quantize group: right {:.1} vs group left {aq_x:.1}",
+                r.max.x
+            );
+        }
+        // The tail combo still OPENS: a subdivision the row never paints
+        // appears only inside the popup.
+        let cur = SUBDIVISIONS[app.q_sub].1;
+        let tgt_name = SUBDIVISIONS[(app.q_sub + 1) % SUBDIVISIONS.len()].1;
+        assert!(
+            galley_centers(&mut app, &ctx, tgt_name, true).is_empty(),
+            "popup closed at start: {tgt_name:?} must not paint"
+        );
+        let cbs = galley_centers(&mut app, &ctx, cur, true);
+        assert!(cbs.len() >= 2, "both subdivision combos paint {cur:?}");
+        click_pt(&mut app, &ctx, *cbs.last().unwrap());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            !galley_centers(&mut app, &ctx, tgt_name, true).is_empty(),
+            "the quantize combo at the row tail still opens: {tgt_name:?} absent"
+        );
+        // The tail popup's × delete still lands: `del` is a per-frame
+        // local consumed AT THE TAIL with the q combo — a consumption
+        // left ahead of the group (the pre-move home) would silently
+        // drop a delete fired from this popup (no pin covered that path
+        // before v1022: every v395 delete pin opens the SNAP popup).
+        app.snap_custom_presets = vec![7];
+        app.q_custom = Some(7);
+        app.snap_custom = Some(7);
+        app.status.clear();
+        frame(&mut app, &ctx, vec![]); // the open popup redraws the saved row
+        let x = galley_centers(&mut app, &ctx, "\u{d7}", true);
+        assert_eq!(x.len(), 1, "one delete button for the saved 1/7: {x:?}");
+        click_pt(&mut app, &ctx, x[0]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.snap_custom_presets.is_empty(),
+            "tail-popup delete is consumed in the same frame"
+        );
+        assert!(
+            app.q_custom.is_none() && app.snap_custom.is_none(),
+            "picks that held 1/7 fell back"
+        );
+        assert!(
+            app.status.contains("deleted saved fraction 1/7"),
+            "delete echo: {}",
+            app.status
+        );
+        // Source polarity (concat-split needles, v243 idiom — `prod` stops
+        // at `\nmod tests` so this pin's own literals stay out of the
+        // scan): the PRODUCTION order, not just the painted galleys — the
+        // q combo sits AFTER the snap combo AND the zoom slider, and the
+        // del consumption rides AFTER the q combo (same-frame delete).
+        // Each leg is sabotage-proven separately (battery S1-S5).
+        let src = include_str!("ui.rs");
+        let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
+        let region = v86_fn_region(prod, "fn grid_toolbar(");
+        let iq = region
+            .find(concat!("from_id_salt(", "\"q_sub_cb\""))
+            .expect("q combo in the toolbar");
+        let iz = region
+            .find(concat!("Slider::", "new(&mut app.px_per_sec"))
+            .expect("zoom slider in the toolbar");
+        let isnap = region
+            .find(concat!("from_id_salt(", "\"snap_sub_cb\""))
+            .expect("snap combo in the toolbar");
+        assert!(
+            isnap < iq && iz < iq,
+            "quantize combo must sit after snap AND zoom in the row: snap {isnap} zoom {iz} quantize {iq}"
+        );
+        let ic = region
+            .find(concat!("if let Some(n) = ", "del {"))
+            .expect("del consumption in the toolbar");
+        assert!(
+            ic > iq,
+            "the del consumption must follow the q combo (same-frame delete): consume {ic} vs combo {iq}"
         );
     }
 
@@ -126964,9 +127097,11 @@ mod tests {
         let (q, sn) = (app.q_label(), app.snap_label());
         let cur = if which == 0 { &q } else { &sn };
         let cbs = galley_centers(app, ctx, cur, true);
-        // equal labels = two galleys in x order (quantize left of snap);
-        // different labels = this combo's text is unique in the header
-        let pick = if q == sn { which } else { 0 };
+        // equal labels = two galleys in x order — since v1022 the row TAIL
+        // carries the quantize combo, so SNAP is the left galley (which:
+        // 0 = quantize, 1 = snap — the index flips); different labels =
+        // this combo's text is unique in the header
+        let pick = if q == sn { 1 - which } else { 0 };
         assert!(cbs.len() > pick, "header combo paints {cur:?}: {cbs:?}");
         click_pt(app, ctx, cbs[pick]);
         frame(app, ctx, vec![]);
@@ -130618,6 +130753,157 @@ mod tests {
     }
     // v680: transport keys (Space / Home / End) vs dialogs, roll focus, widget focus.
     include!("ui/v680_transport_keys_tests.rs");
+
+    // ================= v1015 (card t_5ffccd31): 'Add template' joins the add row
+    //
+    // The button moved out of the 'Effects folder (Rust scripts)' row: it
+    // writes a fresh script AND chains it (an append-to-this-chain action),
+    // so law 6 puts it beside the '+ effect' / '+ VST plugin' combos. The
+    // folder row keeps only folder management (Browse / Apply / Rescan).
+
+    /// v1015 geometry pin (law 10): 'Add template' paints in the ADD row —
+    /// its galley shares the '+ effect' combo's band, right of the last add
+    /// combo, strictly ABOVE the folder label — and is absent from the folder
+    /// row, at FX_MASTER and at a track chain (the button rides the shared
+    /// chain body, so both buses prove the one move).
+    #[test]
+    fn v1015_chain_add_template_row_paint() {
+        for (bus, tag) in [(FX_MASTER, "v1015gm"), (0usize, "v1015gt")] {
+            let mut app = headless_app(tag);
+            let ctx = egui::Context::default();
+            app.fx_window = Some(bus);
+            // v980 pattern: the open must not kick off the async plugin
+            // scan (a completed poll could rewrite status mid-pin).
+            app.vst_scanned = true;
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            // ONE pass collects every galley (v50 trap (a): never compare
+            // coordinates read across different frames/viewports).
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut hits: Vec<(String, egui::Pos2)> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    let txt = t.galley.text();
+                    if matches!(
+                        txt,
+                        "Add template" | "+ effect" | "+ VST plugin"
+                            | "Effects folder (Rust scripts):"
+                    ) && !hits.iter().any(|(w, _)| w == txt)
+                    {
+                        let local = t.galley.rect;
+                        hits.push((txt.to_string(), t.pos + local.center().to_vec2()));
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            let hit = |w: &str| hits.iter().find(|(k, _)| k.as_str() == w).map(|(_, p)| *p);
+            let at = hit("Add template")
+                .unwrap_or_else(|| panic!("{tag}: 'Add template' paints nowhere (clipped out of the add row?)"));
+            let eff = hit("+ effect").expect("'+ effect' combo paints");
+            let folder = hit("Effects folder (Rust scripts):").expect("folder label paints");
+            eprintln!("v1015 bus {bus}: at={at:?} eff={eff:?} folder={folder:?}");
+            // In the add row: same vertical band as the '+ effect' combo…
+            assert!(
+                (at.y - eff.y).abs() <= 10.0,
+                "bus {bus}: 'Add template' y={:.1} left the '+ effect' row band ({:.1})",
+                at.y,
+                eff.y
+            );
+            // …and strictly above the folder label (the old folder-row home
+            // sat BELOW it — that is the absence polarity).
+            assert!(
+                at.y < folder.y,
+                "bus {bus}: 'Add template' y={:.1} still sits in the folder row (label y={:.1})",
+                at.y,
+                folder.y
+            );
+            // Right of the LAST add combo (the card's "right after"): master
+            // carries the effect combo only (v272 script-only bus).
+            let last_combo = if bus == FX_MASTER {
+                eff
+            } else {
+                hit("+ VST plugin")
+                    .unwrap_or_else(|| panic!("bus {bus}: '+ VST plugin' combo paints"))
+            };
+            assert!(
+                at.x > last_combo.x,
+                "bus {bus}: 'Add template' x={:.1} does not follow the add combos (x={:.1})",
+                at.x,
+                last_combo.x
+            );
+        }
+    }
+
+    /// v1015 behavior pin (law 10): the relocated button still does the whole
+    /// job — writes template.rs into the effects folder, chains the fresh
+    /// script, echoes the UNCHANGED fx_note wording — at FX_MASTER ("MASTER
+    /// chain") and at a track chain ("this track's chain"). The fresh-folder
+    /// seed writes template.rs, so the pin removes it first: the happy path
+    /// (write + chain + echo) is the contract the move must not break.
+    #[test]
+    fn v1015_chain_add_template_click_chains_and_echoes() {
+        for (bus, tag, want_note, want_status) in [
+            (
+                FX_MASTER,
+                "v1015cm",
+                "created template.rs \u{2014} added to the MASTER chain",
+                "to the MASTER chain",
+            ),
+            (
+                0usize,
+                "v1015ct",
+                "created template.rs \u{2014} added to this track's chain",
+                "to track 1 chain",
+            ),
+        ] {
+            let mut app = headless_app(tag);
+            let ctx = egui::Context::default();
+            app.fx_window = Some(bus);
+            app.vst_scanned = true;
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            let tpl = app.fx_registry.dir().join("template.rs");
+            assert!(
+                tpl.is_file(),
+                "{tag}: the fresh-folder seed should have written template.rs"
+            );
+            std::fs::remove_file(&tpl).unwrap();
+            let rp = painted_text_rect(&ctx, &mut app, "Add template")
+                .unwrap_or_else(|| panic!("{tag}: 'Add template' does not paint"))
+                .center();
+            frame(&mut app, &ctx, vec![moved(rp)]);
+            frame(&mut app, &ctx, vec![btn(rp, egui::PointerButton::Primary, true)]);
+            frame(&mut app, &ctx, vec![btn(rp, egui::PointerButton::Primary, false)]);
+            frame(&mut app, &ctx, vec![]);
+            assert!(tpl.is_file(), "{tag}: the click did not write template.rs");
+            let (len, last) = if bus == FX_MASTER {
+                (app.master_fx_rows.len(), app.master_fx_rows.last().cloned())
+            } else {
+                (app.fx_rows[0].len(), app.fx_rows[0].last().cloned())
+            };
+            assert_eq!(len, 1, "{tag}: the click did not chain the fresh script");
+            assert!(
+                matches!(last.as_ref(), Some(ChainRow::Script { stem, .. }) if stem.as_str() == "template"),
+                "{tag}: the chained row is not the template script"
+            );
+            assert_eq!(app.fx_note, want_note, "{tag}: the fx_note echo changed");
+            assert!(
+                app.status.contains(want_status),
+                "{tag}: status echo missing {want_status:?}: {:?}",
+                app.status
+            );
+        }
+    }
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
