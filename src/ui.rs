@@ -20429,13 +20429,18 @@ impl App {
             }
             (dn, dg)
         };
-        // v386: the Shift tools' cursor inputs — Shift alone (no Ctrl/Alt)
-        // arms the paint tool; Shift + the RIGHT button down is the sweep.
-        let (shift_tool, rmb_down) = ui.input(|i| {
-            (
-                i.modifiers.shift && !i.modifiers.command && !i.modifiers.alt,
-                i.pointer.button_down(egui::PointerButton::Secondary),
-            )
+        let (mods, z_down, rmb_down) = ui.input(|i| {
+            (i.modifiers, i.key_down(egui::Key::Z), i.pointer.secondary_down())
+        });
+        // Shift alone arms paint (primary) or sweep / single delete
+        // (secondary). Use the same gate for the cursor and both buttons.
+        let shift_tool = mods.shift && !mods.command && !mods.alt;
+        let rmb_surface = |p| in_grid(p) && !in_ruler(p) && !in_vel(p);
+        let z_note_hit = |notes: &[crate::midipat::Note], bends: &[crate::midipat::NoteBend], p| {
+            if z_down { note_hit(notes, bends, p) } else { None }
+        };
+        let hover_dot = hover.and_then(|p| {
+            nb_dot_hit(&roll.pat.notes, &roll.sel_notes, &roll.pat.note_bends, p)
         });
         // v38 R5: MODE CURSOR — say what a press WILL do before
         // it happens: pointing hand over a note body (select /
@@ -20446,13 +20451,19 @@ impl App {
         // no exceptions — a hidden neighbour's cap must never
         // drive the cursor under the topmost note's body.
         let hover_icon = hover.and_then(|hp| {
-            // v271: the lane-seam grab band reads as a resize handle first
-            // (the track-separator idiom) — before the grid's own cursors.
-            if matches!(roll.gesture, RollGesture::Paint { .. }) {
-                // v386: a paint stroke in flight.
-                Some(ROLL_PAINT_CURSOR)
-            } else if matches!(roll.gesture, RollGesture::Sweep { .. }) {
-                // v386: a sweep delete in flight.
+            // A latched gesture owns the cursor even after leaving its hit
+            // target or releasing the modifier that armed it.
+            match roll.gesture {
+                RollGesture::Paint { .. } => return Some(ROLL_PAINT_CURSOR),
+                RollGesture::Sweep { .. } => return Some(ROLL_SWEEP_CURSOR),
+                RollGesture::NbDraw { .. } | RollGesture::NbWarp { .. } => {
+                    return Some(egui::CursorIcon::Crosshair);
+                }
+                RollGesture::NbPt { .. } => return Some(egui::CursorIcon::Grabbing),
+                _ => {}
+            }
+            if shift_tool && rmb_down && rmb_surface(hp) {
+                // Secondary sweeps even over a dot or with Z held.
                 Some(ROLL_SWEEP_CURSOR)
             } else if in_vel_handle(hp) {
                 Some(egui::CursorIcon::ResizeVertical)
@@ -20462,12 +20473,20 @@ impl App {
             } else if in_ruler(hp) || matches!(roll.gesture, RollGesture::Seek) {
                 // v296: the main ruler's pointing hand (click/drag to seek).
                 Some(egui::CursorIcon::PointingHand)
-            } else if shift_tool && in_grid(hp) && !in_vel(hp) && (rmb_down || !in_bend(hp)) {
-                // v386: Shift held over the grid ARMS the tools — the pencil
-                // cell before a press (paint), the delete cursor the moment
-                // the right button is down (sweep).
-                Some(if rmb_down { ROLL_SWEEP_CURSOR } else { ROLL_PAINT_CURSOR })
             } else if in_grid(hp) {
+                // Same primary priority as the press: lanes first, then
+                // Z over a note, then a curve dot, then Shift paint.
+                if !in_vel(hp) && !in_bend(hp) {
+                    if z_note_hit(&roll.pat.notes, &roll.pat.note_bends, hp).is_some() {
+                        return Some(egui::CursorIcon::Crosshair);
+                    }
+                    if hover_dot.is_some() {
+                        return Some(egui::CursorIcon::Grab);
+                    }
+                    if shift_tool {
+                        return Some(ROLL_PAINT_CURSOR);
+                    }
+                }
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, hp) {
                     Some((_, n0, n1)) => {
                         if (x_of(n0) - hp.x).abs() <= EDGE_PX || (x_of(n1) - hp.x).abs() <= EDGE_PX
@@ -20493,7 +20512,7 @@ impl App {
             // for curve dots — a dot's readout works even when the dot
             // rides above/below the body (big curves, small rows).
             let hit = note_hit(&roll.pat.notes, &roll.pat.note_bends, hp);
-            let dot_hit = nb_dot_hit(&roll.pat.notes, &roll.sel_notes, &roll.pat.note_bends, hp);
+            let dot_hit = hover_dot;
             let note_i = hit.map(|(i, _, _)| i).or_else(|| dot_hit.map(|(ni, _)| ni));
             if let Some(i) = note_i {
                 if let Some(n) = roll.pat.notes.get(i) {
@@ -20624,7 +20643,6 @@ impl App {
             .interact_pointer_pos()
             .or(if coalesced_press { hover } else { None })
         {
-            let mods = ui.input(|i| i.modifiers);
             // v55 (S2): plain right-click OPENS the note menu (grid
             // clip-menu conventions); Shift+right-click keeps the v37
             // instant delete so the old muscle memory still works — the
@@ -20632,8 +20650,8 @@ impl App {
             // v950: the ruler band and the opaque velocity lane own their
             // pixels — a right-click there never reaches the hidden note
             // (same zones the Shift+RMB sweep already refuses).
-            if resp.secondary_clicked() && in_grid(pt) && !in_ruler(pt) && !in_vel(pt) {
-                if mods.shift {
+            if resp.secondary_clicked() && rmb_surface(pt) {
+                if shift_tool {
                     if in_bend(pt) {
                         // v52 R6: Shift+RMB deletes a glide (same language
                         // as deleting a note). Clearing the LAST glide must
@@ -20705,7 +20723,7 @@ impl App {
                             })
                         })
                         .unwrap_or(pt);
-                    roll.menu_anchor = (in_grid(press) && !in_ruler(press) && !in_vel(press)).then_some(press);
+                    roll.menu_anchor = rmb_surface(press).then_some(press);
                 }
             }
             // ---- press decides the gesture + selection ----
@@ -20811,14 +20829,11 @@ impl App {
                         h0: vel_lane_h,
                         y0: pt.y,
                     };
-                } else if ui.input(|i| i.key_down(egui::Key::Z))
-                    && note_hit(&roll.pat.notes, &roll.pat.note_bends, pt).is_some()
-                {
+                } else if let Some((idx, _, _)) = z_note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
                     // v105 (pb-3, spec § 4): Z+drag ON a note draws the pitch
                     // curve ON the note body (septabee parity). Alt+Z on a
                     // note that already has a curve = whole-curve magnitude
                     // warp. The v52 lane-creating Z-drag is retired here.
-                    let (idx, _, _) = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt).unwrap();
                     if !roll.sel_notes.contains(&idx) {
                         roll.sel_notes = vec![idx];
                     }
@@ -20872,7 +20887,7 @@ impl App {
                         "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
                          \u{b7} wheel = amount \u{b7} toolbar = type"
                             .into();
-                    } else if mods.shift && !mods.command {
+                    } else if shift_tool {
                         // v386 (card t_e3392369): Shift+LMB = PAINT (the FL
                         // paint-tool gesture). The row is LOCKED to the
                         // pressed row; the stroke lays one note per snap
@@ -21021,12 +21036,9 @@ impl App {
                         }
                     }
                 }
-            } else if mods.shift
-                && !mods.command
+            } else if shift_tool
                 && matches!(roll.gesture, RollGesture::None)
-                && in_grid(pt)
-                && !in_ruler(pt)
-                && !in_vel(pt)
+                && rmb_surface(pt)
                 && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary))
             {
                 // v386 (card t_e3392369): Shift+RMB PRESS arms the sweep
@@ -77199,6 +77211,113 @@ mod tests {
             egui::CursorIcon::PointingHand,
             "…and the move hand over a note"
         );
+    }
+
+    #[test]
+    fn v1003_roll_alt_shift_uses_ordinary_placement() {
+        use egui::{CursorIcon, Modifiers, PointerButton};
+        let mut app = headless_app("v1003altpaint");
+        let ctx = egui::Context::default();
+        let (c, gx) = v386_rig(&mut app, &ctx);
+        let p = egui::pos2(gx + 60.0, v386_row_y(c, 60));
+        let alt_shift = Modifiers { alt: true, ..Modifiers::SHIFT };
+        let cursor = v386_frame_cursor(
+            &mut app, &ctx, vec![egui::Event::ModifiersChanged(alt_shift), moved(p)],
+        );
+        frame(&mut app, &ctx, vec![btn(p, PointerButton::Primary, true)]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(cursor, CursorIcon::Crosshair);
+        assert!(matches!(r.gesture, RollGesture::Move { fresh: true, .. }),
+            "ordinary placement, not a paint stroke: {:?}", r.gesture);
+    }
+
+    #[test]
+    fn v1003_roll_secondary_sweep_and_single_delete_share_the_modifier_gate() {
+        use egui::{Modifiers, PointerButton, Pos2};
+        for (tag, over_dot) in [("plain", false), ("dot", true)] {
+            let mut app = headless_app("v1003altsecondary");
+            let ctx = egui::Context::default();
+            v105_curve_rig(&mut app, &ctx);
+            let dot = app.piano_roll.as_ref().unwrap().nb_pts[1].2;
+            let (c, gx) = v386_rig(&mut app, &ctx);
+            let (a, b) = if over_dot {
+                (dot + egui::vec2(-24.0, 0.0), dot + egui::vec2(24.0, 0.0))
+            } else {
+                let y = v386_row_y(c, 60);
+                (egui::pos2(gx + 60.0, y), egui::pos2(gx + 180.0, y))
+            };
+            let (a, b): (Pos2, Pos2) = (a, b);
+            let mods = Modifiers { alt: true, ..Modifiers::SHIFT };
+            v386_frame_cursor(&mut app, &ctx, vec![egui::Event::ModifiersChanged(mods), moved(a)]);
+            let rmb = PointerButton::Secondary;
+            frame(&mut app, &ctx, vec![btn(a, rmb, true)]);
+            for p in [a + egui::vec2(16.0, 0.0), b] { frame(&mut app, &ctx, vec![moved(p)]); }
+            frame(&mut app, &ctx, vec![btn(b, rmb, false), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+            let r = app.piano_roll.as_ref().unwrap();
+            assert!(r.pat.notes.iter().all(|n| n.start == 0) && r.pat.note_bends.len() == 1,
+                "{tag}: a single Alt+Shift right-click must delete neither note nor curve");
+            // v386 pins already prove Shift paints and sweeps; this
+            // confirms the added gate leaves its plain behavior intact.
+            assert_eq!(v386_frame_cursor(&mut app, &ctx, vec![v386_shift(true), moved(a)]), ROLL_PAINT_CURSOR);
+            frame(&mut app, &ctx, vec![btn(a, rmb, true)]);
+            assert!(matches!(app.piano_roll.as_ref().unwrap().gesture, RollGesture::Sweep { .. }));
+        }
+    }
+
+    #[test]
+    fn v1003_roll_alt_shift_right_click_does_not_delete() {
+        use egui::{Modifiers, PointerButton};
+        let mut app = headless_app("v1003altsweep");
+        let ctx = egui::Context::default();
+        let (c, gx) = v386_rig(&mut app, &ctx);
+        app.piano_roll.as_mut().unwrap().pat.notes.push(v386_note(60, 480, 120));
+        frame(&mut app, &ctx, vec![]);
+        let p = egui::pos2(gx + 180.0, v386_row_y(c, 60));
+        let alt_shift = Modifiers { alt: true, ..Modifiers::SHIFT };
+        let cursor = v386_frame_cursor(&mut app, &ctx, vec![
+            egui::Event::ModifiersChanged(alt_shift), moved(p), btn(p, PointerButton::Secondary, true),
+        ]);
+        let armed = matches!(app.piano_roll.as_ref().unwrap().gesture, RollGesture::Sweep { .. });
+        frame(&mut app, &ctx, vec![btn(p, PointerButton::Secondary, false)]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(cursor, egui::CursorIcon::PointingHand);
+        assert!(!armed && r.pat.notes.len() == 1 && r.menu_anchor.is_some(),
+            "expected the note menu, not deletion: sweep={armed}, notes={}, menu={:?}",
+            r.pat.notes.len(), r.menu_anchor);
+    }
+
+    #[test]
+    fn v1003_roll_shift_curve_point_keeps_its_grab_cursor() {
+        use egui::{CursorIcon, PointerButton};
+        let mut app = headless_app("v1003point");
+        let ctx = egui::Context::default();
+        v105_curve_rig(&mut app, &ctx);
+        let (_, _, p) = app.piano_roll.as_ref().unwrap().nb_pts[1];
+        let hover = v386_frame_cursor(&mut app, &ctx, vec![v386_shift(true), moved(p)]);
+        frame(&mut app, &ctx, vec![btn(p, PointerButton::Primary, true)]);
+        assert!(matches!(app.piano_roll.as_ref().unwrap().gesture, RollGesture::NbPt { idx: 0, pi: 1 }));
+        let drag = v386_frame_cursor(&mut app, &ctx, vec![moved(p + egui::vec2(-36.0, -15.0))]);
+        assert_eq!((hover, drag), (CursorIcon::Grab, CursorIcon::Grabbing));
+    }
+
+    #[test]
+    fn v1003_roll_z_shift_over_note_keeps_its_pitch_cursor() {
+        use egui::{CursorIcon, Key, Modifiers, PointerButton};
+        let mut app = headless_app("v1003pitch");
+        let ctx = egui::Context::default();
+        let (c, gx) = v386_rig(&mut app, &ctx);
+        app.piano_roll.as_mut().unwrap().pat.notes.push(v386_note(60, 480, 120));
+        frame(&mut app, &ctx, vec![]);
+        let p = egui::pos2(gx + 180.0, v386_row_y(c, 60));
+        let hover = v386_frame_cursor(
+            &mut app, &ctx, vec![v386_shift(true), key_ev(Key::Z, Modifiers::SHIFT), moved(p)],
+        );
+        frame(&mut app, &ctx, vec![btn(p, PointerButton::Primary, true)]);
+        assert!(matches!(app.piano_roll.as_ref().unwrap().gesture, RollGesture::NbDraw { idx: 0 }));
+        let drag = v386_frame_cursor(&mut app, &ctx, vec![
+            key_up(Key::Z, Modifiers::SHIFT), moved(p + egui::vec2(60.0, -22.0)),
+        ]);
+        assert_eq!((hover, drag), (CursorIcon::Crosshair, CursorIcon::Crosshair));
     }
 
     #[test]
