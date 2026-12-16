@@ -6159,4 +6159,96 @@ pub(crate) mod tests {
             assert!(c.contains(needle), "claphost module doc lost {needle:?}");
         }
     }
+
+    /// v1023 (card t_18c8b380): the committed 3-output-port CLAP fixture
+    /// (BOTH OSes run the committed binary — v520/v710 doctrine; CI never
+    /// compiles C).
+    fn v1023_fixture() -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v1023")
+            .join(if cfg!(windows) { "v1023-3out-win.clap" } else { "v1023-3out.clap" });
+        assert!(
+            p.is_file(),
+            "v1023 fixture missing: {} (run scripts/porting/v1023_build_fixtures.sh)",
+            p.display()
+        );
+        p
+    }
+
+    /// v1023 (card t_18c8b380): the process call must present EXACTLY the
+    /// plugin's DECLARED output-port count (clap process.h: "Audio buffers,
+    /// they must have the same count as specified by
+    /// clap_plugin_audio_ports->count()"), every extra entry must arrive as
+    /// a REAL writable silent buffer (the plugin WRITES outputs — a
+    /// null-data descriptor there segfaults every descriptor-trusting
+    /// plugin), and the main output must still drain sample-exactly.
+    /// PRE-FIX this is RED three ways: the host passed count 1 (id 10 reads
+    /// 1.0, not 3.0), the extra entries were never presented (id 11 reads
+    /// 0.0 writable, id 14 reads 0 aux writes), and the fixture's echo
+    /// still drained (id 12 > 0 — the pre-fix path fed port 0 fine).
+    #[test]
+    fn v1023_clap_audio_outputs_count_matches_declared_ports() {
+        let p = v1023_fixture();
+        let e = open(&p, Some("com.slooper.fixture-3out"), 48_000, None, None)
+            .expect("v1023 3-out clap opens");
+        let n = crate::vsthost::VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let mut outp = vec![-999.0f32; n];
+        crate::vsthost::StageEntry::process(&*e, &inp, &mut outp);
+        // Vacuity guard: the plugin actually ran.
+        assert!(e.plug_value(13).unwrap_or(0.0) >= 1.0, "fixture processed a block");
+        // THE fix: the presented count == the DECLARED port count (3).
+        assert_eq!(
+            e.plug_value(10),
+            Some(3.0),
+            "audio_outputs_count must equal the declared 3 output ports"
+        );
+        // Every extra declared port arrived as a real writable buffer...
+        assert_eq!(e.plug_value(11), Some(2.0), "both extra ports presented writable");
+        // ...and this fixture DID write them (non-vacuous)...
+        assert!(e.plug_value(14).unwrap_or(0.0) > 0.0, "aux outputs were written");
+        // ...no null-data descriptor among the declared ports.
+        assert_eq!(e.plug_value(15), Some(0.0), "no null-data extra entry");
+        // Main output drains sample-exactly (the echo); aux energy never leaks.
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((outp[i] - inp[i]).abs());
+        }
+        assert!(worst < 1e-5, "main output != sample-exact echo (worst {worst})");
+        assert!(e.plug_value(12).unwrap_or(0.0) > 0.0, "main feed observed");
+    }
+
+    /// v1023: the committed Windows twin is a PE32+ DLL exporting
+    /// clap_entry (byte-level checks run on BOTH lanes so Linux CI guards
+    /// the binary; the selector assert only bites on Windows) — the v261
+    /// t_51dc050f doctrine applied to the 3-out fixture.
+    #[test]
+    fn v1023_win_3out_clap_fixture_is_committed_pe_with_entry() {
+        let w = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v1023/v1023-3out-win.clap");
+        let b = std::fs::read(&w).expect("committed v1023 Windows CLAP fixture");
+        assert_eq!(&b[..2], b"MZ", "DOS header");
+        let pe = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+        assert_eq!(&b[pe..pe + 4], b"PE\0\0", "PE signature");
+        let machine = u16::from_le_bytes(b[pe + 4..pe + 6].try_into().unwrap());
+        assert_eq!(machine, 0x8664, "x86-64 machine");
+        let chars = u16::from_le_bytes(b[pe + 22..pe + 24].try_into().unwrap());
+        assert_ne!(chars & 0x2000, 0, "IMAGE_FILE_DLL");
+        assert!(b.windows(10).any(|x| x == b"clap_entry"), "exports clap_entry");
+        assert!(
+            b.windows(24).any(|x| x == b"com.slooper.fixture-3out"),
+            "carries the 3-out descriptor"
+        );
+        if cfg!(windows) {
+            assert_eq!(v1023_fixture(), w, "Windows selects the PE twin");
+            let e = open(&w, Some("com.slooper.fixture-3out"), 48_000, None, None)
+                .expect("PE fixture loads via LoadLibrary");
+            let n = crate::vsthost::VST_BLOCK;
+            crate::vsthost::StageEntry::process(&*e, &vec![0.0f32; n], &mut vec![0.0f32; n]);
+            assert_eq!(
+                e.plug_value(10),
+                Some(3.0),
+                "PE twin presents the declared 3 output ports too"
+            );
+        }
+    }
 }
