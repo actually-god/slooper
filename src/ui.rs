@@ -59094,8 +59094,20 @@ mod tests {
 
     fn v20_master_vol_point(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
         let want = format!("{:>5}", db_num(vol_amp(app.master_midi)));
-        label_center(app, ctx, &want)
-            .unwrap_or_else(|| panic!("master dB readout {:?} not painted", want))
+        // v1012 (card t_a5e89928): NOT the global first-match `label_center`
+        // — with the sparse-config rescale fixed, the master readout shares
+        // its text with the default track strips, and a first-match probe
+        // silently clicks a track strip instead (the band_centers hazard).
+        // Demand a unique hit like v20_track1_vol_point: a future collision
+        // fails HERE, loudly, instead of as a target mismatch downstream.
+        let hits = galleys_all(app, ctx, &want);
+        assert_eq!(
+            hits.len(),
+            1,
+            "master dB readout {:?} must be painted exactly once, got {hits:?}",
+            want
+        );
+        hits[0]
     }
 
     fn v20_placed(app: &App, asset: u32) -> Option<(usize, usize, crate::arrange::Clip)> {
@@ -59172,6 +59184,10 @@ mod tests {
         let mut app = headless_app("v20rmbsel");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
+        // v1012: distinct master readout — the config-rescale fix restored
+        // the master to 115 (the strips' default), so its text alone is no
+        // longer unique; v20_master_vol_point demands exactly one hit.
+        app.set_master_midi(100);
         let a1 = push_v20_audio(&mut app, "v20sa", 192_000);
         app.arr.insert(2, 0, crate::arrange::Clip::new(a1, 48_000));
         let a2 = push_v20_audio(&mut app, "v20sb", 96_000);
@@ -59198,6 +59214,8 @@ mod tests {
         let mut app = headless_app("v20rmblong");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
+        // v1012: distinct master readout, same as the selection pin above.
+        app.set_master_midi(100);
         let a1 = push_v20_audio(&mut app, "v20la", 96_000);
         app.arr.insert(3, 0, crate::arrange::Clip::new(a1, 0));
         let a2 = push_v20_audio(&mut app, "v20lb", 4_800);
@@ -59210,6 +59228,10 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.assets.len(), n0, "no eager asset");
         let ed = app.auto_edit.as_ref().expect("bound manager");
+        // v1012 hardening: the length below holds for the master path AND
+        // the track-3 strip path (both 96k) — name the target too, so a
+        // strip-click regression cannot pass silently through this pin.
+        assert_eq!(ed.target, crate::automation::TARGET_MASTER_VOL);
         assert_eq!(ed.len_samples as u64, 96_000, "longest-track length");
     }
 
