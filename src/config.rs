@@ -1865,7 +1865,17 @@ impl Config {
                 *v = vol_midi_from_legacy(*v);
             }
             cfg.vol_scale_v2 = true;
-            cfg.save().ok();
+            // v1006 (card t_2fc37f4b, class sibling): the boot-time
+            // migration save must not be dropped silently. No status line
+            // exists yet at load time, and this write SELF-HEALS — a
+            // failure leaves `vol_scale_v2` false in the file, so EVERY
+            // later load re-migrates in memory and the first in-session
+            // `save_config` persists it (whose failure DOES reach the
+            // status line). Log it so the log is never silent about a
+            // dropped save.
+            if let Err(e) = cfg.save() {
+                eprintln!("[slooper] could not persist vol-scale migration: {e}");
+            }
         }
         // W12d (WINDOWS-PORT): a config written on the other OS may carry
         // absolute paths that are legal *relative* junk here (C:\… on Linux,
