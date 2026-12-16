@@ -1268,10 +1268,32 @@ unsafe extern "C-unwind" fn recv_begin_preset(
             return false;
         };
         if name.is_null() {
-            // Mandatory only for CONTAINER entries (preset-discovery.h); a
-            // whole-file preset may legally omit it, and this branch drops it
-            // (measured v610: begin_preset(NULL, NULL) -> true, 0 recorded;
-            // card t_cce74322).
+            // preset-discovery.h: name/load_key are mandatory ONLY for
+            // container entries; a whole-file preset may legally publish
+            // without one. The old code dropped every NULL name (measured
+            // v610: begin_preset(NULL, NULL) on a FILE kind -> true, 0
+            // recorded; card t_cce74322). Now a FILE-kind entry with no
+            // load_key is KEPT under the file stem as display name; a NULL
+            // name WITH a load_key is container-shaped (mandatory) and
+            // still drops.
+            if load_key.is_null() && ctx.kind == PRESET_KIND_FILE {
+                if ctx.out.len() >= DISCOVERY_MAX_PRESETS {
+                    return false; // tells the provider to stop calling back
+                }
+                let stem = ctx
+                    .location
+                    .as_deref()
+                    .and_then(|l| Path::new(l).file_stem().and_then(|s| s.to_str()))
+                    .unwrap_or("")
+                    .to_string();
+                ctx.out.push(PresetLocation {
+                    name: stem,
+                    load_key: None,
+                    kind: ctx.kind,
+                    location: ctx.location.clone(),
+                    factory: ctx.factory,
+                });
+            }
             return true;
         }
         if ctx.out.len() >= DISCOVERY_MAX_PRESETS {
@@ -5345,6 +5367,97 @@ pub(crate) mod tests {
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapIStream, *mut c_void, u64) -> i64 = vt_is.read;
         let vt_os = ffi::ClapOStream { ctx: std::ptr::null_mut(), write: v117_dummy_wr };
         let _: unsafe extern "C-unwind" fn(*const ffi::ClapOStream, *const c_void, u64) -> i64 = vt_os.write;
+    }
+
+    // ---- v1024 (card t_cce74322): begin_preset NULL-name polarity -------
+    // preset-discovery.h begin_preset: "If the preset file is a preset
+    // container then name and load_key are mandatory, otherwise they are
+    // optional." Measured v610: begin_preset(NULL, NULL) on a FILE-kind
+    // RunCtx returned true with 0 presets recorded — a spec-legal
+    // whole-file preset was silently dropped. Both polarities below drive
+    // the REAL recv_begin_preset with a real RunCtx receiver.
+    fn v1024_begin_preset(
+        kind: u32,
+        location: Option<&str>,
+        name: *const c_char,
+        load_key: *const c_char,
+    ) -> (bool, Vec<PresetLocation>) {
+        let mut run = RunCtx {
+            kind,
+            location: location.map(|s| s.to_string()),
+            factory: false,
+            out: Vec::new(),
+            errors: Vec::new(),
+        };
+        let recv = ffi::ClapPresetDiscoveryMetadataReceiver {
+            receiver_data: std::ptr::from_mut(&mut run).cast::<c_void>(),
+            on_error: recv_on_error,
+            begin_preset: recv_begin_preset,
+            add_plugin_id: recv_pid,
+            set_soundpack_id: recv_str1,
+            add_creator: recv_str1,
+            set_description: recv_str1,
+            set_timestamps: recv_ts,
+            add_feature: recv_str1,
+            add_extra_info: recv_str2,
+        };
+        let ok = unsafe { (recv.begin_preset)(&recv, name, load_key) };
+        (ok, run.out)
+    }
+
+    #[test]
+    fn v1024_discovery_wholefile_null_name_kept_with_stem() {
+        // R1: FILE kind + name NULL + load_key NULL = spec-legal whole-file
+        // preset -> KEPT under the file stem as display name.
+        let (ok, out) = v1024_begin_preset(
+            PRESET_KIND_FILE,
+            Some("/presets/banks/Lead Strings.clap-preset"),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        assert!(ok, "provider must not be told to stop");
+        assert_eq!(out.len(), 1, "whole-file NULL-name preset was dropped");
+        assert_eq!(out[0].name, "Lead Strings", "display name = file stem");
+        assert_eq!(out[0].load_key, None);
+        assert_eq!(out[0].kind, PRESET_KIND_FILE);
+        assert_eq!(
+            out[0].location.as_deref(),
+            Some("/presets/banks/Lead Strings.clap-preset")
+        );
+        assert!(!out[0].factory);
+    }
+
+    #[test]
+    fn v1024_discovery_container_null_name_dropped() {
+        // R2: container-side (PLUGIN kind) entries: name is MANDATORY ->
+        // NULL name stays dropped, with and without a load_key.
+        let (ok, out) =
+            v1024_begin_preset(PRESET_KIND_PLUGIN, None, std::ptr::null(), std::ptr::null());
+        assert!(ok, "drop must not stop the provider");
+        assert!(out.is_empty(), "container NULL-name entry must stay dropped");
+        let key = CString::new("bank:lead").unwrap();
+        let (ok2, out2) =
+            v1024_begin_preset(PRESET_KIND_PLUGIN, None, std::ptr::null(), key.as_ptr());
+        assert!(ok2);
+        assert!(
+            out2.is_empty(),
+            "container NULL-name entry with load_key must stay dropped"
+        );
+    }
+
+    #[test]
+    fn v1024_discovery_file_null_name_with_load_key_dropped() {
+        // R3: name NULL while load_key IS present = container-shaped entry
+        // (mandatory-name rule) -> dropped even under a FILE kind.
+        let key = CString::new("k1").unwrap();
+        let (ok, out) = v1024_begin_preset(
+            PRESET_KIND_FILE,
+            Some("/p/x.clap-preset"),
+            std::ptr::null(),
+            key.as_ptr(),
+        );
+        assert!(ok);
+        assert!(out.is_empty(), "NULL name + load_key must stay dropped");
     }
 
     /// Source-scan polarity (belt to the type pin's braces): every host-impl
