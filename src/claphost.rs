@@ -1649,6 +1649,7 @@ unsafe fn audio_ports_signature(
 ///     lie), `activate` with the open-time sample rate / block sizes;
 ///  5. re-open the gate; the RT thread re-runs `start_processing` on its
 ///     next block.
+///
 /// The registry lock is NOT held here (pump_services clones the slot list).
 fn service_restart(slot: &HostSlot, plugin: *const ffi::ClapPlugin) {
     use std::time::{Duration, Instant};
