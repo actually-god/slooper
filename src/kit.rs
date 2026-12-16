@@ -71,6 +71,18 @@ pub(crate) fn caption_col(ui: &mut Ui, text: impl Into<String>) -> Response {
 /// v597: width of the leading-caption column (widest manager caption "presets:"
 /// = 31.9 px at the small style; "node 123" = 39 px).
 pub(crate) const CAPTION_COL_W: f32 = 40.0;
+/// v1030 (card t_6ccb67dc, UI sweep sampleedit-align): leading caption in a
+/// CALLER-SIZED cell (`caption_col` is fixed at CAPTION_COL_W). The Edit
+/// sample window's six labelled rows (pitch / bend start / fade in / fade out
+/// / attack skip / save as) lay their caption in one `SE_CAPTION_COL_W` cell so
+/// every first control shares ONE x (natural widths 20-42 px left them 22 px
+/// apart). Same baseline anchor as `caption`.
+pub(crate) fn caption_cell(ui: &mut Ui, text: impl Into<String>, w: f32) -> Response {
+    caption_w(ui, text, false, w)
+}
+/// v1030: width of the Edit-sample leading-caption cell (widest caption
+/// "attack skip" = 42.5 px at the small style; 1.5 px of slack).
+pub(crate) const SE_CAPTION_COL_W: f32 = 44.0;
 fn caption_w(ui: &mut Ui, text: impl Into<String>, truncate: bool, min_w: f32) -> Response {
     let base = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.glyphs.first().map_or(0.0, |gl| gl.pos.y));
     let row_h = ui.spacing().interact_size.y;
