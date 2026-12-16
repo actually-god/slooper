@@ -1909,6 +1909,17 @@ struct RtState {
     sc_data: Vec<f32>,
     sc_chans: Vec<*mut f32>,
     sc_channels: usize,
+    /// v1021 (card t_ce8d56d8): the per-block input-port array the process
+    /// call presents — length == the plugin's DECLARED input-port count
+    /// (process.h: audio_inputs_count must equal audio-ports->count(true);
+    /// pre-v1021 the host passed the FED count 1-2 and a 3+-port plugin
+    /// indexing audio_inputs[k] for k >= count read past the host's array =
+    /// UB). Sized ONCE at open, never reallocated: entry 0 = the main feed,
+    /// entry 1 = the SC feed when the canonical v261 topology was detected,
+    /// every deeper declared port stays the zero-channel null-data silent
+    /// buffer it was initialized to. RT-allocation-free: process_block only
+    /// rewrites entries 0/1 in place.
+    in_ports_arr: Vec<ffi::ClapAudioBuffer>,
 
     out_buf: ffi::ClapAudioBuffer,
     /// Event pool: reserved to capacity at open, never reallocated.
@@ -2375,37 +2386,37 @@ impl ClapStageEntry {
         self.fill_events(s, s.abs_processed);
 
         let frames = VST_BLOCK as u32;
-        // v261: with a side-chain feed port the inputs become the
-        // index-mapped array [main, sc] (stack-only POD copy per block —
-        // the buffers themselves live in RtState, nothing allocates).
+        // v261/v1021 (card t_ce8d56d8): the inputs are the index-mapped
+        // array in RtState::in_ports_arr — length == the plugin's DECLARED
+        // input-port count (process.h requires audio_inputs_count ==
+        // audio-ports->count(true); pre-v1021 the count lied — 1-2, the FED
+        // ports — and a 3+-port plugin indexing audio_inputs[k] for a
+        // declared port k >= count read past the host's array = UB). Entry
+        // 0 = the main feed, entry 1 = the side-chain feed when the
+        // canonical v261 topology was detected at open, every deeper
+        // declared port stays the zero-channel null-data silent buffer it
+        // was initialized to. Nothing allocates per block: only entries
+        // 0/1 are rewritten, in place, from buffers that live in RtState.
         let ib = &s.in_buf;
-        let mut in_arr = [
-            ffi::ClapAudioBuffer {
+        if !s.in_ports_arr.is_empty() {
+            s.in_ports_arr[0] = ffi::ClapAudioBuffer {
                 data32: ib.data32,
                 data64: ib.data64,
                 channel_count: ib.channel_count,
                 latency: ib.latency,
                 constant_mask: ib.constant_mask,
-            },
-            ffi::ClapAudioBuffer {
-                data32: std::ptr::null_mut(),
-                data64: std::ptr::null_mut(),
-                channel_count: 0,
-                latency: 0,
-                constant_mask: 0,
-            },
-        ];
-        if s.sc_channels > 0 {
-            in_arr[1].data32 = s.sc_buf.data32;
-            in_arr[1].channel_count = s.sc_buf.channel_count;
+            };
+            if s.sc_channels > 0 && s.in_ports_arr.len() > 1 {
+                s.in_ports_arr[1] = ffi::ClapAudioBuffer {
+                    data32: s.sc_buf.data32,
+                    data64: std::ptr::null_mut(),
+                    channel_count: s.sc_buf.channel_count,
+                    latency: 0,
+                    constant_mask: 0,
+                };
+            }
         }
-        let ninputs = if self.in_ports == 0 {
-            0u32
-        } else if s.sc_channels > 0 {
-            2
-        } else {
-            1
-        };
+        let ninputs = self.in_ports;
         // v520: this block's host transport (the call's pushed snapshot
         // advanced to the block start — the side-chain alignment law).
         // Unpushed = NULL, the historic "host has no transport" answer.
@@ -2421,7 +2432,7 @@ impl ClapStageEntry {
             steady_time: s.abs_processed,
             frames_count: frames,
             transport,
-            audio_inputs: if ninputs > 0 { in_arr.as_ptr() } else { std::ptr::null() },
+            audio_inputs: if ninputs > 0 { s.in_ports_arr.as_ptr() } else { std::ptr::null() },
             audio_outputs: &mut s.out_buf,
             audio_inputs_count: ninputs,
             audio_outputs_count: 1,
@@ -3297,9 +3308,11 @@ fn open_inner(
     // CLAP_AUDIO_PORT_IS_MAIN — the canonical topology (lsp-plugins,
     // Surge XT). Anything else (3+ input ports, SC deeper than index 1, or no
     // main flag at 0) stays unfed: guessing port order would misroute audio.
-    // KNOWN DEFECT (measured v610): for those topologies the process call
-    // still passes `audio_inputs_count` 1 (or 2) instead of the declared
-    // count, which process.h forbids (card t_ce8d56d8).
+    // v1021 (card t_ce8d56d8): "unfed" is now literal — the process call
+    // still presents an entry for EVERY declared input port (count ==
+    // declared, as process.h requires); the unfed ones are zero-channel
+    // null-data silent buffers. Pre-v1021 the count itself lied (1-2, the
+    // fed ports), which a port-indexing plugin reads as UB.
     let mut sc_channels = 0usize;
     let mut out_channels = 2u32;
     if !ports_ext.is_null() {
@@ -3426,6 +3439,19 @@ fn open_inner(
         sc_data: vec![0.0; VST_BLOCK],
         sc_chans: Vec::new(),
         sc_channels,
+        // v1021: one silent entry per DECLARED input port (process.h:
+        // audio_inputs_count == audio-ports->count(true)); process_block
+        // rewrites entries 0/1 per block, the rest stay silent. Sized once
+        // here — the RT thread never grows or reallocates it.
+        in_ports_arr: (0..in_ports)
+            .map(|_| ffi::ClapAudioBuffer {
+                data32: std::ptr::null_mut(),
+                data64: std::ptr::null_mut(),
+                channel_count: 0,
+                latency: 0,
+                constant_mask: 0,
+            })
+            .collect(),
 
         out_buf: ffi::ClapAudioBuffer {
             data32: std::ptr::null_mut(),
@@ -4231,6 +4257,64 @@ pub(crate) mod tests {
         let b = open(&plain, Some("com.slooper.fixture-gain"), 48_000, None, None)
             .expect("gain opens");
         assert!(!crate::vsthost::StageEntry::has_sc_bus(&*b), "no extra port => none");
+    }
+
+    /// v1021 (card t_ce8d56d8): the committed 3-input-port CLAP fixture
+    /// (BOTH OSes run the committed binary — v520/v710 doctrine; CI never
+    /// compiles C).
+    fn v1021_fixture() -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/v1021")
+            .join(if cfg!(windows) { "v1021-3in-win.clap" } else { "v1021-3in.clap" });
+        assert!(
+            p.is_file(),
+            "v1021 fixture missing: {} (run scripts/porting/v1021_build_fixtures.sh)",
+            p.display()
+        );
+        p
+    }
+
+    /// v1021 (card t_ce8d56d8): the process call must present EXACTLY the
+    /// plugin's DECLARED input-port count (clap process.h: audio_inputs ==
+    /// audio-ports->count(true)). Pre-fix the host passed the FED count
+    /// (1-2), so a plugin indexing audio_inputs[k] for a declared port
+    /// k >= count read past the host's array (UB). The 3-input fixture
+    /// records what the host actually presented: count == 3, the main port
+    /// still fed sample-exactly, and BOTH extra ports presented as
+    /// zero-channel null-data silent buffers (the v1021 contract; the -1
+    /// sentinels make a never-observed fixture fail instead of pass).
+    #[test]
+    fn v1021_clap_audio_inputs_count_matches_declared_ports() {
+        let p = v1021_fixture();
+        let e = open(&p, Some("com.slooper.fixture-3in"), 48_000, None, None)
+            .expect("v1021 3-in clap opens");
+        let n = crate::vsthost::VST_BLOCK;
+        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.05).sin()).collect();
+        let mut outp = vec![-999.0f32; n];
+        crate::vsthost::StageEntry::process(&*e, &inp, &mut outp);
+        assert!(
+            e.plug_value(13).unwrap_or(0.0) >= 1.0,
+            "plugin processed blocks (vacuity guard)"
+        );
+        assert_eq!(
+            e.plug_value(10),
+            Some(3.0),
+            "audio_inputs_count == the declared 3 input ports (process.h)"
+        );
+        let mut worst = 0f32;
+        for i in 0..n {
+            worst = worst.max((outp[i] - inp[i]).abs());
+        }
+        assert!(worst < 1e-5, "main port echo broken (worst {worst})");
+        assert!(
+            e.plug_value(12).unwrap_or(0.0) > 0.0,
+            "main port energy observed"
+        );
+        assert_eq!(
+            e.plug_value(11),
+            Some(2.0),
+            "both extra ports presented zero-channel null-data silent"
+        );
     }
 
     #[test]
