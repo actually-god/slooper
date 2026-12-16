@@ -81300,9 +81300,28 @@ mod tests {
             assert_eq!(format.font_id, egui::TextStyle::Small.resolve(&style), "{name} is a kit caption");
             assert_eq!(format.color, style.visuals.weak_text_color(), "{name} uses the theme caption tone");
         }
-        let ticks: Vec<_> = texts.iter().filter(|(s, r, _)| {
-            s.ends_with('s') && canvas.contains(r.center())
-        }).collect();
+        // The seconds ruler paints `format!("{:.2}s", t)` — integer digits, a
+        // '.', EXACTLY two fractional digits, then 's' glued on (no space).
+        // Match that exact shape instead of a loose `ends_with('s')`: the
+        // editor window auto-places over the docked rack, and neighbour
+        // texts that also end in 's' (the rack's "0.10 s" readout, the " ms"
+        // drag-value suffixes, …) sit within a few px of the canvas edge —
+        // a different platform's layout drift slid one across the boundary
+        // and reddened the Windows lane with a phantom 8th "tick" that was
+        // never a ruler mark (the ruler loop is a fixed 1..8).
+        let is_ruler_tick = |s: &str| {
+            let Some(body) = s.strip_suffix('s') else { return false };
+            let Some(dot) = body.find('.') else { return false };
+            let (int_part, frac) = (&body[..dot], &body[dot + 1..]);
+            !int_part.is_empty()
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac.len() == 2
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        };
+        let ticks: Vec<_> = texts
+            .iter()
+            .filter(|(s, r, _)| is_ruler_tick(s) && canvas.contains(r.center()))
+            .collect();
         assert_eq!(ticks.len(), 7, "seven seconds-ruler marks paint");
         for (_, _, f) in ticks {
             assert_eq!(f.font_id, egui::FontId::proportional(crate::kit::RULER_NUM_PX));
