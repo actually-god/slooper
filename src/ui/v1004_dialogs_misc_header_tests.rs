@@ -13,12 +13,21 @@
 // Contract per surface, at default 1440x853 / 853 px fold / 560x380 min:
 //   (a) the title galley sits at the window's top edge and its band is ONE
 //       row tall (<= 30 px) — the title bar IS the header;
+//   (a2) the body's FIRST row (a caller-named needle) rides within 20 px of
+//        the title bar's bottom — the wrap-immune "cannot regrow" tripwire:
+//        an inserted header row costs a whole title band, a longer caption
+//        only makes that row taller without moving its top;
 //   (b) a known body ANCHOR sits within CAP px of the window top — any header
 //       row inserted between title bar and body pushes the anchor down and
-//       turns the pin red (the "cannot regrow" tripwire);
+//       turns the pin red;
 //   (c) the window's key controls still paint (reachable);
-//   (d) fixed-default windows keep their default height and nothing is
-//       clipped below the window bottom.
+//   (d) windows whose content is environment-invariant keep their height and
+//       nothing is clipped below the window bottom. A CONTENT-SIZED window
+//       (`resizable(false)`) whose content carries a host-dependent string
+//       (the rename dialog's full-path caption) has NO fixed height — pinning
+//       one bakes the measuring host's temp-path length into the test and
+//       fails every other environment (PR #674's Linux screen: 104 px on CI
+//       `/tmp` vs the 114 px measured on a long dev scratch path).
 // Family idiom: v594 header pins (band/offset ceilings) + v602 dialog seeds.
 //
 // Measured geometry (2026-12-15, identical on all three screens per surface):
@@ -97,9 +106,17 @@ fn v1004_find(t: &[(String, egui::Rect, egui::Rect)], win: egui::Rect, needle: &
         .next_back()
 }
 
+/// Max px between the title bar's bottom and the body's FIRST row top
+/// (measured 13.0 px on every surface; a regrown header row costs one title
+/// band ~21 px more, so 20 separates "no header" from "header grew").
+const V1004_FIRST_ROW_GAP: f32 = 20.0;
+
 /// One surface case: seed -> settle -> probe the header contract.
 /// `cap` = max px from the window top to the anchor galley's top; `fixed_h`
-/// = expected default window height when the window ships a default size.
+/// = expected window height ONLY for a window whose content is
+/// environment-invariant (see the rename case for the counter-example);
+/// `first_row` = needle of the body row that must ride directly under the
+/// title bar — the wrap-immune "no header grew" tripwire.
 #[allow(clippy::too_many_arguments)]
 fn v1004_probe(
     label: &str,
@@ -110,6 +127,7 @@ fn v1004_probe(
     cap: f32,
     fixed_h: Option<f32>,
     controls: &[&str],
+    first_row: Option<&str>,
 ) {
     let mut app = headless_app(&format!("v1004-{label}"));
     let ctx = egui::Context::default();
@@ -139,6 +157,31 @@ fn v1004_probe(
         title_band <= 30.0,
         "{label}: header band {title_band:.1} px is more than one row at {sz:?}"
     );
+
+    // (a2) THE wrap-immune tripwire: the body's FIRST row rides directly
+    //      under the title bar. A header row (tab/preset/section title)
+    //      inserted between them pushes this row down by a full title band
+    //      and turns the pin red; a longer/wrapping caption only makes that
+    //      row TALLER, it never moves its top — so unlike an absolute
+    //      anchor offset this check cannot be perturbed by the seed's
+    //      temp-path length (the rename dialog's caption is the full
+    //      sample path, and `std::env::temp_dir()` differs per host).
+    let mut first_gap: Option<f32> = None;
+    if let Some(needle) = first_row {
+        let first = v1004_find(&t, win, needle)
+            .unwrap_or_else(|| panic!("{label}: first body row {needle:?} not painted at {sz:?}"));
+        let gap = first.min.y - title_rect.max.y;
+        first_gap = Some(gap);
+        assert!(
+            gap <= V1004_FIRST_ROW_GAP,
+            "{label}: header regrew — body row {needle:?} sits {gap:.1} px under the title bar (cap {:.0}) at {sz:?}",
+            V1004_FIRST_ROW_GAP
+        );
+        assert!(
+            first.min.y >= title_rect.max.y - 0.5,
+            "{label}: body row {needle:?} overlaps the title bar {title_rect:?}"
+        );
+    }
     // header band height = title bar bottom -> first body row (report + tripwire floor)
     let first_body = in_win
         .iter()
@@ -152,7 +195,7 @@ fn v1004_probe(
     let anchor_off = anchor_rect.min.y - win.min.y;
     assert!(
         anchor_off <= cap,
-        "{label}: header regrew — anchor {anchor:?} sits {anchor_off:.1} px under the window top (cap {cap:.0}) at {sz:?}"
+        "{label}: anchor {anchor:?} sits {anchor_off:.1} px under the window top (cap {cap:.0}) at {sz:?} — a header row inserted above the body would do this"
     );
     assert!(
         anchor_rect.min.y >= title_rect.max.y - 0.5,
@@ -181,12 +224,13 @@ fn v1004_probe(
     }
 
     eprintln!(
-        "v1004 {label} {sz:?}: win {:.0}x{:.0} title +{:.1}..{:.1} first-body +{:.1} anchor[{anchor:?}] +{anchor_off:.1} (cap {cap:.0})",
+        "v1004 {label} {sz:?}: win {:.0}x{:.0} title +{:.1}..{:.1} first-body +{:.1} first-row-gap {} anchor[{anchor:?}] +{anchor_off:.1} (cap {cap:.0})",
         win.width(),
         win.height(),
         title_rect.min.y - win.min.y,
         title_rect.max.y - win.min.y,
         first_body.map(|(_, r, _)| r.min.y - win.min.y).unwrap_or(-1.0),
+        first_gap.map(|g| format!("{g:.1}")).unwrap_or_else(|| "-".into()),
     );
 }
 
@@ -223,9 +267,27 @@ fn v1004_rename_asset_single_header_row() {
             },
             "Rename asset",
             "Apply",
-            100.0,
-            Some(114.0),
+            // GROSS-displacement ceiling, NOT a tight fit: the caption's
+            // wrapped line count is host-dependent (measured Apply at
+            // +80.5 / +90.5 / +100.5 / +110.5 px for 1 / 2 / 3 / 4 caption
+            // lines, i.e. temp paths of 43 / 90 / 103 / 125 chars). The old
+            // 100 px cap was tuned to the author's 2-line host and reddened
+            // on any longer temp path with NO header regression at all. The
+            // sharp, wrap-immune tripwire for this surface is the first-row
+            // gap (a2) on the caption below.
+            130.0,
+            // NO fixed height on purpose: this window is `resizable(false)`
+            // = content-sized (egui: "Not resizable, just takes the size of
+            // its contents"), and its content carries the sample's FULL path
+            // caption, whose wrapped line count depends on the host's temp
+            // path: CI `/tmp/...` = 1 line = 104 px, a long dev scratch path
+            // = 2 lines = 114 px. The old `Some(114.0)` baked the author's
+            // host in and failed the CI screen (PR #674, card t_72b4ec15).
+            // The regrown-header tripwire here is the anchor cap plus the
+            // wrap-immune first-row gap on the caption below.
+            None,
             &["Apply"],
+            Some("kick.wav"),
         );
     }
 }
@@ -242,9 +304,17 @@ fn v1004_new_subfolder_single_header_row() {
             },
             "New sub-folder",
             "Create",
-            100.0,
+            // Same host-dependent caption as the rename dialog: the first
+            // body row is the rack folder's FULL path (headless_app seeds
+            // `rack_folders` from `temp_dir()`), so its wrapped line count
+            // and the Create offset move with the host's temp-path length
+            // (measured +100.5 px at a 65-char TMPDIR — a false "header
+            // regrew" with no header change). Gross-displacement ceiling;
+            // the sharp tripwire is the first-row gap on the caption.
+            130.0,
             None,
             &["Create"],
+            Some("samples"),
         );
     }
 }
@@ -266,6 +336,7 @@ fn v1004_set_value_dialog_single_header_row() {
             90.0,
             Some(104.0),
             &["Apply"],
+            None,
         );
     }
 }
@@ -288,6 +359,7 @@ fn v1004_set_value_menu_single_header_row() {
             72.0,
             None,
             &["Create automation clip"],
+            None,
         );
     }
 }
@@ -310,6 +382,7 @@ fn v1004_learn_knob_banner_is_first_body_row() {
             50.0,
             None,
             &["Bind knob:", "1. Move the knob"],
+            None,
         );
     }
 }
@@ -331,6 +404,7 @@ fn v1004_command_palette_single_header_row() {
             50.0,
             None,
             &["type to filter"],
+            None,
         );
     }
 }
@@ -353,6 +427,7 @@ fn v1004_window_menu_single_header_row() {
             240.0,
             None,
             &["close this window"],
+            None,
         );
     }
 }
@@ -367,6 +442,17 @@ fn v1004_igraph_config_row_rides_below_title() {
             "igraph",
             sz,
             &|app: &mut App| {
+                // The law-3 config row only exists in the LIVE view: on
+                // Windows the WASAPI backend degrades this window to the
+                // honest no-graph copy (v301/v438 own that body), so the
+                // "Refresh" anchor cannot paint there and the pin failed
+                // the Windows screen (PR #674). This pin locks the LIVE
+                // surface's header geometry, so reach it on EVERY platform
+                // with the established OS-field lever — the v301 degraded
+                // pins flip `igraph_os_windows` the other way to render the
+                // WASAPI body on Linux. With it false the mode is Live
+                // whatever backend resolves, on either OS.
+                app.igraph_os_windows = false;
                 app.set_igraph_open(true);
             },
             "Instance routing",
@@ -374,6 +460,7 @@ fn v1004_igraph_config_row_rides_below_title() {
             50.0,
             None,
             &["Refresh"],
+            Some("Refresh"),
         );
     }
 }
@@ -396,6 +483,7 @@ fn v1004_drums_commit_single_header_row() {
             70.0,
             None,
             &["OK"],
+            None,
         );
     }
 }
