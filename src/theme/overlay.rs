@@ -3189,17 +3189,70 @@ struct AssetEntry {
     keep: Option<egui::TextureHandle>,
     size: (u32, u32),
     bytes: u64,
+    /// v1014 (card t_6006be3b): the file's (mtime_ns, len) at the last
+    /// stat; `(0, 0)` = absent then. Hot reload edits PNGs on disk while
+    /// the 1 Hz poll only stats the `.theme.jsonc`, so an entry is only
+    /// valid while its stamp matches a fresh stat — otherwise the image
+    /// (and a cached MISS) would never refresh without a restart.
+    stamp: (u64, u64),
 }
 
 thread_local! {
     static ASSETS: RwLock<HashMap<(String, String), AssetEntry>> =
         RwLock::new(HashMap::new());
     /// Per-theme decoded-byte budget (§ 11.5: ≤ 4 MiB TOTAL PER THEME).
+    /// v1014: credit is RECLAIMED when a stamped entry re-decodes, so a
+    /// re-saved image cannot stack on the old texture's bytes.
     static ASSET_BUDGETS: RwLock<HashMap<String, u64>> = RwLock::new(HashMap::new());
 }
 
-/// The active theme's asset, decoded + uploaded once (None = missing /
-/// oversize / decode failure — the caller flat-fills, row 20).
+/// The file's (mtime_ns, len) identity, `(0, 0)` when absent/not a file.
+/// Nanos (not `stamp_of`'s whole seconds): a same-length save inside one
+/// second must still be seen.
+fn asset_stamp(path: &std::path::Path) -> (u64, u64) {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (mt, m.len())
+        })
+        .unwrap_or((0, 0))
+}
+
+/// v1014: reclaim a stale entry's budget credit BEFORE re-decode (the map
+/// never shrinks on its own otherwise — a repeatedly-edited theme would
+/// eventually hit the 4 MiB cap with live textures long gone).
+fn reclaim_asset_budget(theme: &str, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    ASSET_BUDGETS.with(|b| {
+        let mut b = b.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(used) = b.get_mut(theme) {
+            *used = used.saturating_sub(bytes);
+        }
+    });
+}
+
+/// Test-only view of a theme's decoded-byte budget (v1014 pin: the credit
+/// is reclaimed on re-decode, never stacked).
+#[cfg(test)]
+pub(super) fn asset_budget_for_test(theme: &str) -> u64 {
+    ASSET_BUDGETS
+        .with(|b| b.read().ok().and_then(|m| m.get(theme).copied()))
+        .unwrap_or(0)
+}
+
+/// The active theme's asset, decoded + uploaded once per file stamp
+/// (None = missing / oversize / decode failure — the caller flat-fills,
+/// row 20). v1014: every call re-stats the file; an unchanged stamp serves
+/// the cache, a changed one (edit / add / delete) re-decodes.
 pub(super) fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
     let theme = crate::theme::active_id()?;
     // Defense in depth: the resolver validated the name; re-check before
@@ -3207,31 +3260,39 @@ pub(super) fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
     if !valid_image_name(name) {
         return None;
     }
-    if let Some(e) = ASSETS
-        .with(|a| a.read().ok()?.get(&(theme.clone(), name.to_string())).cloned())
-    {
-        return e.tex;
-    }
     let dir = crate::theme::default_dir().join(&theme).join(name);
-    let entry = match std::fs::metadata(&dir) {
-        Ok(md) if md.is_file() && md.len() <= MAX_IMAGE_BYTES => {
-            match std::fs::File::open(&dir) {
-                Ok(mut f) => {
-                    use std::io::Read;
-                    let mut buf: Vec<u8> = Vec::new();
-                    if f.by_ref().take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf).is_ok()
-                        && buf.len() as u64 <= MAX_IMAGE_BYTES
-                    {
-                        decode_asset(ctx, &theme, name, &buf)
-                    } else {
-                        AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 }
-                    }
-                }
-                Err(_) => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 },
-            }
+    let stamp = asset_stamp(&dir);
+    let cached = ASSETS
+        .with(|a| a.read().ok()?.get(&(theme.clone(), name.to_string())).cloned());
+    if let Some(e) = &cached {
+        if e.stamp == stamp {
+            return e.tex;
         }
-        _ => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 },
+        // Stale (edited / deleted / replaced): the old entry's credit goes
+        // back before the re-decode below.
+        reclaim_asset_budget(&theme, e.bytes);
+    }
+    let mut entry = if stamp.1 > 0 && stamp.1 <= MAX_IMAGE_BYTES {
+        match std::fs::File::open(&dir) {
+            Ok(mut f) => {
+                use std::io::Read;
+                let mut buf: Vec<u8> = Vec::new();
+                if f.by_ref().take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf).is_ok()
+                    && buf.len() as u64 <= MAX_IMAGE_BYTES
+                {
+                    decode_asset(ctx, &theme, name, &buf)
+                } else {
+                    AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) }
+                }
+            }
+            Err(_) => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) },
+        }
+    } else {
+        // Absent, or oversize (row 20): cached MISS — now stamp-keyed, so a
+        // later add/edit is seen again (v1014).
+        AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) }
     };
+    entry.stamp = stamp;
     if entry.tex.is_some() {
         ASSET_BUDGETS.with(|b| {
             let mut b = b.write().unwrap_or_else(|p| p.into_inner());
@@ -3248,27 +3309,27 @@ pub(super) fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
 fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntry {
     let reader = image::ImageReader::new(std::io::Cursor::new(buf)).with_guessed_format();
     let Ok(reader) = reader else {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     // PNG only (§ 11.5); dimensions capped BEFORE the decode work.
     if !matches!(reader.format(), Some(image::ImageFormat::Png)) {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
     let Ok((w, h)) = reader.into_dimensions() else {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
     // The combined per-theme budget (row 20 shape on overflow).
     let used = ASSET_BUDGETS
         .with(|b| b.read().ok()?.get(theme).copied())
         .unwrap_or(0);
     if used + buf.len() as u64 > MAX_THEME_IMAGE_BYTES {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
     let Ok(img) = image::load_from_memory_with_format(buf, image::ImageFormat::Png) else {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     let rgba = img.to_rgba8();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
@@ -3284,6 +3345,8 @@ fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntr
         keep: Some(handle),
         size: (w, h),
         bytes: buf.len() as u64,
+        // v1014: the caller stamps this with the file's (mtime_ns, len).
+        stamp: (0, 0),
     }
 }
 
