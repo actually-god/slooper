@@ -19066,11 +19066,9 @@ impl App {
                         .on_hover_text("Snap every note onto the quantize grid")
                         .clicked()
                     {
-                        // t_2df579a7: `denom_ticks` takes ticks per BEAT (PPQ);
-                        // the old `PPQ*4` snapped to 4x the selected grid.
-                        let step = quantize::denom_ticks(PPQ as u32, self.q_denom());
+                        let step = quantize::denom_step_f(PPQ as u32, self.q_denom());
                         let n = roll.pat.notes.len();
-                        roll.pat.quantize_grid(step, true);
+                        roll.pat.quantize_fractional_grid(step);
                         roll.changed = true;
                         self.status = format!("quantized {n} note(s) to {}", self.q_label());
                     }
@@ -52899,6 +52897,40 @@ mod tests {
         let n = app.piano_roll.as_ref().unwrap().pat.notes[0];
         assert_eq!((n.start, n.len), (120, 120), "1/16 = 120 ticks, not a quarter");
         assert!(app.status.contains("sixteenth note"), "{}", app.status);
+    }
+
+    #[test]
+    fn v994_roll_quantize_button_uses_drawn_fractional_lines() {
+        let mut app = headless_app("v994rollq");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        open_roll_headless(&mut app, &ctx);
+        app.q_custom = Some(7);
+        app.snap_custom_presets.push(7);
+        assert_eq!(app.q_denom(), 7);
+        // (raw start, raw duration, snapped start, snapped duration).
+        // The rounded 1/7 lines are 0, 274, 549, 823, …, 1920.
+        let cases = [
+            (548, 548, 549, 549), // line two, not 2 × round(1920/7)
+            (0, 1, 0, 274),      // preserve zero, enforce a one-step minimum
+            (275, 273, 274, 274),
+            (137, 137, 274, 274), // equal distance to the first two stored lines
+            (1918, 120, 1920, 274),
+        ];
+        app.piano_roll.as_mut().unwrap().pat.notes = cases.iter().enumerate()
+            .map(|(i, &(start, len, _, _))| crate::midipat::Note {
+                ch: 0, note: 60 + i as u8, vel: 100, press: 0, start, len, bend: None,
+            }).collect();
+        let q = galley_at_last(&mut app, &ctx, "quantize").expect("quantize button").center();
+        click_pt(&mut app, &ctx, q);
+        assert_eq!(app.status, "quantized 5 note(s) to 1/7");
+        let pat = &app.piano_roll.as_ref().unwrap().pat;
+        assert_eq!(pat.notes.len(), cases.len());
+        for (i, (start, len, want_start, want_len)) in cases.into_iter().enumerate() {
+            let n = pat.notes.iter().find(|n| n.note == 60 + i as u8).unwrap();
+            assert_eq!((n.start, n.len), (want_start, want_len), "start {start}, duration {len}");
+        }
+        assert_eq!(pat.len_ticks, 2194, "roll still ends at the last note's tail");
     }
 
     #[test]
@@ -125342,7 +125374,7 @@ mod tests {
         };
         assert_eq!(hits(concat!("sec_per_beat * quantize::BEATS_PER_WHOLE as f64 / self.", "snap_denom() as f64")), 1, "roll step_sec");
         assert_eq!(hits(concat!("quantize::denom_step_f(PPQ as u32, self.", "snap_denom())")), 1, "roll_nudge");
-        assert_eq!(hits(concat!("quantize::denom_ticks(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
+        assert_eq!(hits(concat!("quantize::denom_step_f(PPQ as u32, self.", "q_denom())")), 1, "roll quantize button");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "snap_denom())")), 1, "snap_unit");
         assert_eq!(hits(concat!("unit_samples_denom(self.sample_rate, self.bpm(), self.", "q_denom())")), 1, "q_unit");
     }
