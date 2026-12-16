@@ -1049,7 +1049,11 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             let (Some(f), Some(b)) = (tok_color(fg, &tokens, &palette), tok_color(bg, &tokens, &palette)) else {
                 continue;
             };
-            let ratio = crate::kit::contrast_ratio(f, b);
+            // v1018 (card t_4c2d282a): measure the COMPOSITED pixel — a
+            // translucent token (alpha() / #rrggbbaa) paints source-over
+            // blended onto its surface, so the floor must judge the blend,
+            // not the raw RGB of either side.
+            let ratio = crate::kit::composited_contrast_ratio(f, b);
             if ratio < FLOOR_RATIO {
                 // Reject the token the THEME supplied (fg first — it is the
                 // one the author just wrote); the base value then inherits.
