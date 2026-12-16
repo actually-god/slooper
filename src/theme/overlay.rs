@@ -68,7 +68,10 @@ pub const CABLE_DENSE_CAP: usize = 32;
 pub const MAX_IMAGE_BYTES: u64 = 512 * 1024;
 /// One image's pixel-dimension cap (§ 11.5).
 pub const MAX_IMAGE_PX: u32 = 2048;
-/// All image assets of one theme, combined cap (§ 11.5).
+/// All image assets of one theme, combined cap (§ 11.5) — counted in
+/// DECODED RGBA bytes (w*h*4 per image, v1019), never the compressed file
+/// length: a flat 2048x2048 PNG compresses ~1000:1, so file-byte accounting
+/// admitted ~768 MiB of RGBA under this cap.
 pub const MAX_THEME_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// v392 (ANALOG-S3): the cap on `skins.<kind>.paint` primitives per skin
 /// kind — the skin's own budget (a skin paints once per control, so the
@@ -3200,7 +3203,9 @@ struct AssetEntry {
 thread_local! {
     static ASSETS: RwLock<HashMap<(String, String), AssetEntry>> =
         RwLock::new(HashMap::new());
-    /// Per-theme decoded-byte budget (§ 11.5: ≤ 4 MiB TOTAL PER THEME).
+    /// Per-theme decoded-byte budget (§ 11.5: ≤ 4 MiB TOTAL PER THEME,
+    /// charged as w*h*4 RGBA bytes per image since v1019 — the compressed
+    /// file length never counts against it).
     /// v1014: credit is RECLAIMED when a stamped entry re-decodes, so a
     /// re-saved image cannot stack on the old texture's bytes.
     static ASSET_BUDGETS: RwLock<HashMap<String, u64>> = RwLock::new(HashMap::new());
@@ -3321,11 +3326,18 @@ fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntr
     if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
         return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
-    // The combined per-theme budget (row 20 shape on overflow).
+    // The combined per-theme budget (row 20 shape on overflow). v1019
+    // (card t_547c0839): the budget charges DECODED RGBA bytes (w*h*4 —
+    // known here, BEFORE the decode work), never the compressed FILE
+    // length: a flat 2048x2048 PNG compresses ~1000:1, so file-byte
+    // accounting admitted 48 of them under the documented 4 MiB cap =
+    // 768 MiB of RGBA + ~0.7 s of GUI-thread decode. Dims are capped at
+    // MAX_IMAGE_PX above, so the u64 product cannot overflow.
+    let decoded = w as u64 * h as u64 * 4;
     let used = ASSET_BUDGETS
         .with(|b| b.read().ok()?.get(theme).copied())
         .unwrap_or(0);
-    if used + buf.len() as u64 > MAX_THEME_IMAGE_BYTES {
+    if used + decoded > MAX_THEME_IMAGE_BYTES {
         return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
     let Ok(img) = image::load_from_memory_with_format(buf, image::ImageFormat::Png) else {
@@ -3344,7 +3356,9 @@ fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntr
         tex: Some(handle.id()),
         keep: Some(handle),
         size: (w, h),
-        bytes: buf.len() as u64,
+        // v1019: the DECODED bytes charged above — the reclaim path
+        // subtracts this same unit, so charge and record must match.
+        bytes: decoded,
         // v1014: the caller stamps this with the file's (mtime_ns, len).
         stamp: (0, 0),
     }
