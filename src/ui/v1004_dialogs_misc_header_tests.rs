@@ -106,11 +106,6 @@ fn v1004_find(t: &[(String, egui::Rect, egui::Rect)], win: egui::Rect, needle: &
         .next_back()
 }
 
-/// Max px between the title bar's bottom and the body's FIRST row top
-/// (measured 13.0 px on every surface; a regrown header row costs one title
-/// band ~21 px more, so 20 separates "no header" from "header grew").
-const V1004_FIRST_ROW_GAP: f32 = 20.0;
-
 /// One surface case: seed -> settle -> probe the header contract.
 /// `cap` = max px from the window top to the anchor galley's top; `fixed_h`
 /// = expected window height ONLY for a window whose content is
@@ -172,10 +167,14 @@ fn v1004_probe(
             .unwrap_or_else(|| panic!("{label}: first body row {needle:?} not painted at {sz:?}"));
         let gap = first.min.y - title_rect.max.y;
         first_gap = Some(gap);
+        // 20 px = the measured gap (13.0 rename / 13.0 newsub / 14.5 igraph)
+        // plus slack; a regrown header row costs one title band (~21 px) and
+        // lands at ~31-35, so the ceiling separates the two without baking a
+        // geometry const into the design-audit roster (this is an assertion
+        // bound on a TEST measurement, not layout geometry).
         assert!(
-            gap <= V1004_FIRST_ROW_GAP,
-            "{label}: header regrew — body row {needle:?} sits {gap:.1} px under the title bar (cap {:.0}) at {sz:?}",
-            V1004_FIRST_ROW_GAP
+            gap <= 20.0,
+            "{label}: header regrew — body row {needle:?} sits {gap:.1} px under the title bar (cap 20) at {sz:?}"
         );
         assert!(
             first.min.y >= title_rect.max.y - 0.5,
