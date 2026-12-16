@@ -22949,10 +22949,9 @@ impl App {
     }
     /// v69 (S1): the ONE pad-sound assignment path: an audio file enters
     /// the rack (`ensure_asset` dedups) and becomes pad `p`'s sound.
-    /// Shared by the per-pad "wav" import button and the central OS-drop
-    /// handler, so the two entry points CANNOT drift. Returns the rack
-    /// path on success; a non-audio file or out-of-range pad is None
-    /// with no side effect.
+    /// Used by the OS file drop handler for the pad under the pointer.
+    /// Returns the rack path on success; a non-audio file or out-of-range
+    /// pad is None with no side effect.
     fn assign_pad_file(
         &mut self,
         kit: &mut [DrumPad],
@@ -24665,44 +24664,6 @@ impl App {
                             },
                         );
 
-                        // v69 (S1): import a sound straight from disk —
-                        // no file-manager round-trip for a drop. The
-                        // dialog is native (unreachable headless), so
-                        // the pins exercise the SAME seam its callback
-                        // calls: assign_pad_file, which the central
-                        // OS-drop handler also drives.
-                        if ui
-                            .add(egui::Button::new("wav").min_size(egui::vec2(24.0, 18.0)))
-                            .on_hover_text(
-                                "import an audio file: it joins the rack \
-                                 and becomes this pad's sound",
-                            )
-                            .clicked()
-                        {
-                            let dlg = rfd::FileDialog::new()
-                                .set_title("Import pad sound")
-                                .add_filter(
-                                    "Audio",
-                                    &["wav", "mp3", "ogg", "flac", "m4a", "aiff", "aif"],
-                                );
-                            if let Some(path) = dlg.pick_file() {
-                                match self.assign_pad_file(&mut kit, p, &path) {
-                                    Some(sp) => {
-                                        kit_changed = true;
-                                        self.status = format!(
-                                            "drum kit: pad {} <- imported {}",
-                                            p + 1,
-                                            // v129: same separator-safe stem law.
-                                            sample_stem_label(&sp)
-                                        );
-                                    }
-                                    None => {
-                                        self.status =
-                                            "drum kit: import wants an audio file".into();
-                                    }
-                                }
-                            }
-                        }
                         let before_v = kit[p].vel;
                         let rv = ui
                             .add_sized([52.0, 16.0], egui::Slider::new(&mut kit[p].vel, 1..=127))
@@ -29130,8 +29091,6 @@ impl App {
                     let mut assigned = 0usize;
                     let mut rest = Vec::new();
                     for path in paths {
-                        // v69 (S1): the SAME seam as the per-pad "wav"
-                        // button — the two entry points cannot drift.
                         if self.assign_pad_file(&mut kit, p, &path).is_some() {
                             assigned += 1;
                             continue;
@@ -82991,6 +82950,32 @@ mod tests {
     }
 
     #[test]
+    fn v1004_kit_pad_file_drop_keeps_import_without_wav_button() {
+        let tag = "v1004-kit-drop";
+        let (mut app, ctx) = v65_synth_win(tag);
+        assert!(app.kit_drop_rects.iter().any(|(t, p, _)| *t == 0 && *p == 0),
+            "first pad row in the open kit editor");
+        assert!(galley_centers(&mut app, &ctx, "wav", true).is_empty(),
+            "the kit editor still paints the redundant wav button");
+
+        // Create the file outside the scanned samples folder so this tests
+        // import as well as assignment, not just reuse of an existing asset.
+        let dir = std::env::temp_dir().join(format!("sp-uity-{tag}"));
+        let rim = dir.join("v1004-rim.wav");
+        std::fs::copy(dir.join("samples").join("kick.wav"), &rim).expect("new sound fixture");
+        assert!(!app.assets.iter().any(|a| a.path == rim));
+        let other_pad = app.kit(0)[1].asset_path.clone();
+        let row = app.kit_drop_rects.iter()
+            .find(|(t, p, _)| *t == 0 && *p == 0)
+            .expect("first pad row after the paint probe").2;
+        frame_files(&mut app, &ctx, vec![moved(row.center())], vec![rim.clone()]);
+        assert!(app.assets.iter().any(|a| a.path == rim), "the dropped file joined the rack");
+        assert_eq!(app.kit(0)[0].asset_path, rim.to_string_lossy());
+        assert_eq!(app.kit(0)[1].asset_path, other_pad, "only the target pad changed");
+        assert_eq!(app.status, "drum kit: pad 1 <- 1 dropped sample(s)");
+    }
+
+    #[test]
     fn v69_kit_preset_bar_paints() {
         // The piano window (non-sampler script synth) gets the full bar.
         let (mut app, ctx) = v65_synth_win("v69paint");
@@ -83001,11 +82986,6 @@ mod tests {
                 app.status
             );
         }
-        // R6: every pad row gained the import button.
-        assert!(
-            !galleys_all(&mut app, &ctx, "wav").is_empty(),
-            "per-pad wav import button missing"
-        );
         // R1 guard: the SAMPLER window must not stack a second kit bar
         // (the v56 key-map bar owns that window — v65 rule).
         let (mut app2, ctx2) = v56_open_sampler_map("v69paintsam");
@@ -83017,8 +82997,7 @@ mod tests {
 
     /// v69 R5 (kit bar hovers) — RETARGETED v77: the kit copy lives in
     /// the kit's PresetBarSpec, hover ATTACHMENT in the ONE renderer
-    /// (same shape as the v65 retarget). The per-pad "wav" import button
-    /// still lives in ui.rs and keeps its own statement-window check.
+    /// (same shape as the v65 retarget).
     #[test]
     fn v69_kit_bar_hovers() {
         let srcs = include_str!("ui.rs");
@@ -83064,20 +83043,6 @@ mod tests {
             renderer.contains("spec.row_hover"),
             "renderer dropped the spec.row_hover copy entirely"
         );
-        let mut checked = 1usize; // spec + renderer verified above
-        // The per-pad import button: hover between its creation and its
-        // clicked() (its statement lives in the pad-row loop, not here).
-        let w = srcs
-            .find("Button::new(\"wav\")")
-            .expect("wav import button present");
-        let seg = &srcs[w..w + 400.min(srcs.len() - w)];
-        let seg = &seg[..seg.find(".clicked()").expect("wav button clicked")];
-        assert!(
-            seg.contains("on_hover_text"),
-            "wav import button carries no hover explanation"
-        );
-        checked += 1;
-        assert_eq!(checked, 2, "broken scan");
     }
 
     #[test]
@@ -83326,10 +83291,8 @@ mod tests {
 
     #[test]
     fn v69_pad_import_assigns() {
-        // The seam the native dialog callback AND the OS-drop handler
-        // call (native rfd dialogs are unreachable headless — house
-        // precedent: the export_path pins; the real drop path drives the
-        // SAME helper via v34_drum_pad_drop_accepts_assets_and_os_files).
+        // Unit coverage for the import helper behind the real OS drop
+        // exercised by v1004_kit_pad_file_drop_keeps_import_without_wav_button.
         let mut app = headless_app("v69import");
         let samples = std::env::temp_dir().join("sp-uity-v69import/samples");
         let rim = samples.join("rim.wav");
@@ -112311,12 +112274,17 @@ mod tests {
                 .any(|(t, _)| t.starts_with("asset: ") && t.contains(&stem)),
             "the selected-asset readout must still carry the FULL stem (v178): {galleys:?}"
         );
-        // (b) the row's trailing control survived the fixed cell: the
-        // import button is painted (with EXTEND it was pushed away).
-        let texts = v129_texts(&mut app, &ctx);
+        // (b) The row tail survived the fixed picker cell: one remove
+        // control per painted pad row — the same census v180 pins for
+        // the kit rows (exact galleys only; a deduped text reader
+        // cannot count rows and a longer galley's '×' must not count).
+        let removes = galley_centers(&mut app, &ctx, "\u{d7}", true);
+        let mutes = galley_centers(&mut app, &ctx, "\u{b7}", true);
         assert!(
-            texts.iter().any(|t| t == "wav"),
-            "pad-row import button vanished behind the combo: {texts:?}"
+            !removes.is_empty() && removes.len() == mutes.len() && removes.len() >= 3,
+            "pad-row remove controls vanished behind the combo: {} remove vs {} mute",
+            removes.len(),
+            mutes.len()
         );
         // (c) hover -> identity tooltip. The combo label galley is the
         // LAST window paint; hover its center (it now fits, no clip edge).
