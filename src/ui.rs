@@ -47377,6 +47377,27 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                  this track's chain and starts loading it",
             );
         }
+        // v1015 (card t_5ffccd31): 'Add template' joins the add row — every
+        // append-to-this-chain action sits together (law 6). It never managed
+        // the folder: it writes a fresh script AND chains it here, so the
+        // folder row keeps only folder management (Browse / Apply / Rescan).
+        if ui
+            .button("Add template")
+            .on_hover_text("write a fresh script template into the folder and chain it here")
+            .clicked()
+        {
+            match app.fx_registry.add_template() {
+                Ok(stem) => {
+                    app.add_fx_script(loop_i, &stem);
+                    app.fx_note = if loop_i == FX_MASTER {
+                        format!("created {stem}.rs — added to the MASTER chain")
+                    } else {
+                        format!("created {stem}.rs — added to this track's chain")
+                    };
+                }
+                Err(e) => app.fx_note = e,
+            }
+        }
     });
     ui.separator();
 
@@ -47404,23 +47425,6 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         }
         if ui.button("Rescan").on_hover_text("reload all effect scripts").clicked() {
             app.rescan_fx();
-        }
-        if ui
-            .button("Add template")
-            .on_hover_text("write a fresh script template into the folder and chain it here")
-            .clicked()
-        {
-            match app.fx_registry.add_template() {
-                Ok(stem) => {
-                    app.add_fx_script(loop_i, &stem);
-                    app.fx_note = if loop_i == FX_MASTER {
-                        format!("created {stem}.rs — added to the MASTER chain")
-                    } else {
-                        format!("created {stem}.rs — added to this track's chain")
-                    };
-                }
-                Err(e) => app.fx_note = e,
-            }
         }
     });
     if !fx::rustc_available() {
@@ -130618,6 +130622,157 @@ mod tests {
     }
     // v680: transport keys (Space / Home / End) vs dialogs, roll focus, widget focus.
     include!("ui/v680_transport_keys_tests.rs");
+
+    // ================= v1015 (card t_5ffccd31): 'Add template' joins the add row
+    //
+    // The button moved out of the 'Effects folder (Rust scripts)' row: it
+    // writes a fresh script AND chains it (an append-to-this-chain action),
+    // so law 6 puts it beside the '+ effect' / '+ VST plugin' combos. The
+    // folder row keeps only folder management (Browse / Apply / Rescan).
+
+    /// v1015 geometry pin (law 10): 'Add template' paints in the ADD row —
+    /// its galley shares the '+ effect' combo's band, right of the last add
+    /// combo, strictly ABOVE the folder label — and is absent from the folder
+    /// row, at FX_MASTER and at a track chain (the button rides the shared
+    /// chain body, so both buses prove the one move).
+    #[test]
+    fn v1015_chain_add_template_row_paint() {
+        for (bus, tag) in [(FX_MASTER, "v1015gm"), (0usize, "v1015gt")] {
+            let mut app = headless_app(tag);
+            let ctx = egui::Context::default();
+            app.fx_window = Some(bus);
+            // v980 pattern: the open must not kick off the async plugin
+            // scan (a completed poll could rewrite status mid-pin).
+            app.vst_scanned = true;
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            // ONE pass collects every galley (v50 trap (a): never compare
+            // coordinates read across different frames/viewports).
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                time: Some(test_time()),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+            let mut hits: Vec<(String, egui::Pos2)> = Vec::new();
+            for cs in &out.shapes {
+                if let egui::epaint::Shape::Text(t) = &cs.shape {
+                    let txt = t.galley.text();
+                    if matches!(
+                        txt,
+                        "Add template" | "+ effect" | "+ VST plugin"
+                            | "Effects folder (Rust scripts):"
+                    ) && !hits.iter().any(|(w, _)| w == txt)
+                    {
+                        let local = t.galley.rect;
+                        hits.push((txt.to_string(), t.pos + local.center().to_vec2()));
+                    }
+                }
+            }
+            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            drop(prims);
+            out.textures_delta.clear();
+            let hit = |w: &str| hits.iter().find(|(k, _)| k.as_str() == w).map(|(_, p)| *p);
+            let at = hit("Add template")
+                .unwrap_or_else(|| panic!("{tag}: 'Add template' paints nowhere (clipped out of the add row?)"));
+            let eff = hit("+ effect").expect("'+ effect' combo paints");
+            let folder = hit("Effects folder (Rust scripts):").expect("folder label paints");
+            eprintln!("v1015 bus {bus}: at={at:?} eff={eff:?} folder={folder:?}");
+            // In the add row: same vertical band as the '+ effect' combo…
+            assert!(
+                (at.y - eff.y).abs() <= 10.0,
+                "bus {bus}: 'Add template' y={:.1} left the '+ effect' row band ({:.1})",
+                at.y,
+                eff.y
+            );
+            // …and strictly above the folder label (the old folder-row home
+            // sat BELOW it — that is the absence polarity).
+            assert!(
+                at.y < folder.y,
+                "bus {bus}: 'Add template' y={:.1} still sits in the folder row (label y={:.1})",
+                at.y,
+                folder.y
+            );
+            // Right of the LAST add combo (the card's "right after"): master
+            // carries the effect combo only (v272 script-only bus).
+            let last_combo = if bus == FX_MASTER {
+                eff
+            } else {
+                hit("+ VST plugin")
+                    .unwrap_or_else(|| panic!("bus {bus}: '+ VST plugin' combo paints"))
+            };
+            assert!(
+                at.x > last_combo.x,
+                "bus {bus}: 'Add template' x={:.1} does not follow the add combos (x={:.1})",
+                at.x,
+                last_combo.x
+            );
+        }
+    }
+
+    /// v1015 behavior pin (law 10): the relocated button still does the whole
+    /// job — writes template.rs into the effects folder, chains the fresh
+    /// script, echoes the UNCHANGED fx_note wording — at FX_MASTER ("MASTER
+    /// chain") and at a track chain ("this track's chain"). The fresh-folder
+    /// seed writes template.rs, so the pin removes it first: the happy path
+    /// (write + chain + echo) is the contract the move must not break.
+    #[test]
+    fn v1015_chain_add_template_click_chains_and_echoes() {
+        for (bus, tag, want_note, want_status) in [
+            (
+                FX_MASTER,
+                "v1015cm",
+                "created template.rs \u{2014} added to the MASTER chain",
+                "to the MASTER chain",
+            ),
+            (
+                0usize,
+                "v1015ct",
+                "created template.rs \u{2014} added to this track's chain",
+                "to track 1 chain",
+            ),
+        ] {
+            let mut app = headless_app(tag);
+            let ctx = egui::Context::default();
+            app.fx_window = Some(bus);
+            app.vst_scanned = true;
+            frame(&mut app, &ctx, vec![]);
+            frame(&mut app, &ctx, vec![]);
+            let tpl = app.fx_registry.dir().join("template.rs");
+            assert!(
+                tpl.is_file(),
+                "{tag}: the fresh-folder seed should have written template.rs"
+            );
+            std::fs::remove_file(&tpl).unwrap();
+            let rp = painted_text_rect(&ctx, &mut app, "Add template")
+                .unwrap_or_else(|| panic!("{tag}: 'Add template' does not paint"))
+                .center();
+            frame(&mut app, &ctx, vec![moved(rp)]);
+            frame(&mut app, &ctx, vec![btn(rp, egui::PointerButton::Primary, true)]);
+            frame(&mut app, &ctx, vec![btn(rp, egui::PointerButton::Primary, false)]);
+            frame(&mut app, &ctx, vec![]);
+            assert!(tpl.is_file(), "{tag}: the click did not write template.rs");
+            let (len, last) = if bus == FX_MASTER {
+                (app.master_fx_rows.len(), app.master_fx_rows.last().cloned())
+            } else {
+                (app.fx_rows[0].len(), app.fx_rows[0].last().cloned())
+            };
+            assert_eq!(len, 1, "{tag}: the click did not chain the fresh script");
+            assert!(
+                matches!(last.as_ref(), Some(ChainRow::Script { stem, .. }) if stem.as_str() == "template"),
+                "{tag}: the chained row is not the template script"
+            );
+            assert_eq!(app.fx_note, want_note, "{tag}: the fx_note echo changed");
+            assert!(
+                app.status.contains(want_status),
+                "{tag}: status echo missing {want_status:?}: {:?}",
+                app.status
+            );
+        }
+    }
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
