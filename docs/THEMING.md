@@ -540,8 +540,9 @@ theme stays data by design).
 
 An `image` `src` names a file inside the theme's OWN asset folder
 (`themes/<name>/`); names are validated (no traversal, lowercase, PNG,
-≤ 2048 px, ≤ 4 MiB per theme). A decode failure falls back to a flat
-fill + a diagnostic — never a crash.
+≤ 2048 px, ≤ 4 MiB DECODED per theme — the cap counts w*h*4 RGBA bytes
+per image, never the compressed file length). A decode failure falls back
+to a flat fill + a diagnostic — never a crash.
 
 ### The view-model `$vm.*` (read-only)
 
@@ -655,7 +656,8 @@ hover / pressed feedback back without changing what the control does.
 ### Budgets and the failure model (design § 11.5)
 
 Caps: 256 elements, 64 primitives per element, 1024 primitives total,
-512 edges, 256 binding nodes, 2048 px images, 4 MiB of assets per theme.
+512 edges, 256 binding nodes, 2048 px images, 4 MiB of DECODED image data
+per theme (w*h*4 RGBA bytes per image, v1019 — not compressed file bytes).
 A budget violation rejects the whole `overlay` block (tokens and skins
 survive); an element-level problem (malformed binding, unknown anchor,
 sub-floor text color) drops ONLY that element. Every diagnosis carries
