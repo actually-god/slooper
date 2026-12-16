@@ -44,6 +44,8 @@ pub(crate) const SEP_SOFT: Color32 = Color32::from_gray(48);
 /// tokens. Value = the main ruler's long-standing look (egui GRAY =
 /// 160): 6.05:1 on the ruler bed (34,34,40) and 7.37:1 on the roll's
 /// ruler band (the canvas under `SB_TRACK`) - both clear the 3:1 floor.
+/// v599: 7.27:1 on the sample waveform bed; its light window resolves
+/// this same tone through `legible` (see the sample-editor style pin).
 pub(crate) const RULER_NUM: Color32 = Color32::GRAY;
 pub(crate) const RULER_NUM_PX: f32 = 10.0;
 /// v582 (card t_0346d1f4, UI sweep roll-align): the ONE caption-in-a-control-row
@@ -136,6 +138,11 @@ pub(crate) const TB_PICK_W: f32 = 24.0;
 /// The ONE top-bar toggle label: 9 px (`TextStyle::Small`) bold caps.
 pub(crate) fn tb_toggle(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).strong().small()
+}
+/// Play/Stop emphasis for the main transport and the sample audition.
+/// The button itself keeps the current theme's normal padding, corners and states.
+pub(crate) fn transport_label(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong()
 }
 /// v513: the clip-properties strip's slider cell (gain / fade in / fade
 /// out). gain was 135 px and the fades 130 px - three twins of one slider
