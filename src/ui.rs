@@ -18801,6 +18801,8 @@ impl App {
             roll.pat.bends.clear();
             roll.pat.bend_segs.clear();
             roll.sel_notes.clear();
+            roll.sel_nb_pt = None;
+            roll.nb_pts.clear();
             roll.changed = true;
             // v38 R6: a destructive button says it landed.
             self.status = "pattern cleared \u{b7} the clip on the grid plays empty now too".into();
@@ -20465,6 +20467,8 @@ impl App {
         let sweep_step = |pat: &mut Pattern,
                           sel: &mut Vec<usize>,
                           sel_bend: &mut Option<usize>,
+                          sel_nb_pt: &mut Option<(usize, usize)>,
+                          nb_pts: &mut Vec<(usize, usize, egui::Pos2)>,
                           a: egui::Pos2,
                           b: egui::Pos2|
          -> (u32, u32) {
@@ -20481,7 +20485,7 @@ impl App {
                         }
                     }
                 } else if let Some((i, _, _)) = note_hit(&pat.notes, &pat.note_bends, p) {
-                    roll_remove_note_at(pat, sel, i);
+                    roll_remove_note_at(pat, sel, sel_nb_pt, nb_pts, i);
                     dn += 1;
                 }
             }
@@ -20729,13 +20733,10 @@ impl App {
                             );
                         } else {
                             let nm = note_name(roll.pat.notes[i].note);
-                            roll.pat.notes.remove(i);
-                            roll.sel_notes.retain(|s| *s != i);
-                            for s in roll.sel_notes.iter_mut() {
-                                if *s > i {
-                                    *s -= 1;
-                                }
-                            }
+                            roll_remove_note_at(
+                                &mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt,
+                                &mut roll.nb_pts, i,
+                            );
                             // v101 (pb-2): deleted note → its curve must
                             // leave the audible lane too (see delete-key).
                             // v105: unconditional bake — clearing the last
@@ -21158,6 +21159,8 @@ impl App {
                                 &mut roll.pat,
                                 &mut roll.sel_notes,
                                 &mut roll.sel_bend,
+                                &mut roll.sel_nb_pt,
+                                &mut roll.nb_pts,
                                 a,
                                 pt,
                             );
@@ -21565,6 +21568,8 @@ impl App {
                             &mut roll.pat,
                             &mut roll.sel_notes,
                             &mut roll.sel_bend,
+                            &mut roll.sel_nb_pt,
+                            &mut roll.nb_pts,
                             if live { prev } else { from },
                             pt,
                         );
@@ -22041,17 +22046,15 @@ impl App {
         ids.dedup();
         let k = ids.len();
         for i in ids.into_iter().rev() {
-            if i < roll.pat.notes.len() {
-                roll.pat.notes.remove(i);
-                // Indices after the hole shift down one.
-                for s in roll.sel_notes.iter_mut() {
-                    if *s > i {
-                        *s -= 1;
-                    }
-                }
-            }
+            roll_remove_note_at(
+                &mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt,
+                &mut roll.nb_pts, i,
+            );
         }
         roll.sel_notes.clear();
+        roll.sel_nb_pt = None;
+        roll.gesture = RollGesture::None;
+        roll.drag_notes.clear();
         roll.changed = true;
         // v101 (pb-2): a deleted note's pitch curve must leave the
         // audible lane too — re-bake it (curves merge with orphan
@@ -36331,23 +36334,29 @@ fn roll_paint_extend(
     laid
 }
 
-/// v386: remove note `i` keeping the selection indices honest (the
-/// sweep deletes mid-frame, so every later index shifts down).
+/// Remove note `i`, keeping the note and curve-point selections tied to
+/// their owners even if a different note moves into the deleted slot.
 fn roll_remove_note_at(
     pat: &mut Pattern,
     sel_notes: &mut Vec<usize>,
+    sel_nb_pt: &mut Option<(usize, usize)>,
+    nb_pts: &mut Vec<(usize, usize, egui::Pos2)>,
     i: usize,
 ) {
     if i >= pat.notes.len() {
         return;
     }
+    let remap = |j: usize| (j != i).then(|| j - usize::from(j > i));
     pat.notes.remove(i);
-    sel_notes.retain(|s| *s != i);
-    for s in sel_notes.iter_mut() {
-        if *s > i {
-            *s -= 1;
-        }
-    }
+    sel_notes.retain_mut(|j| {
+        let Some(next) = remap(*j) else { return false };
+        *j = next;
+        true
+    });
+    *sel_nb_pt = sel_nb_pt.and_then(|(j, point)| remap(j).map(|next| (next, point)));
+    // The wheel router uses the last paint's dots before the next draw.
+    // Discard those hit targets now; their indices/positions can be stale.
+    nb_pts.clear();
 }
 
 /// v386: the sample points of the segment `a`→`b`, about 1 px apart and
@@ -45242,22 +45251,9 @@ fn roll_rmb_menu(
                 )
                 .clicked()
             {
-                let mut ts = targets.clone();
-                ts.sort_unstable();
-                ts.dedup();
-                for &ix in ts.iter().rev() {
-                    if ix < roll.pat.notes.len() {
-                        roll.pat.notes.remove(ix);
-                    }
-                }
-                // v101 (pb-2): deleted notes → curves leave the audible
-                // lane too (see delete-key site).
-                roll.pat.bake_bends();
-                roll.pat.compact_note_bends();
-                roll.sel_notes.clear();
-                roll.changed = true;
+                let k = App::roll_delete_selected(roll);
                 roll.menu_anchor = None;
-                *status = format!("deleted {} note(s)", ts.len());
+                *status = format!("deleted {k} note(s)");
                 ui.close();
             }
             // v64 (S10): clipboard rows on the right-clicked note too —
@@ -77108,6 +77104,115 @@ mod tests {
             galley_at(&mut app, &ctx, "Delete note").is_none(),
             "no context menu opens at the end of a sweep"
         );
+    }
+
+    /// Real Shift+RMB gestures against a plain note followed by two
+    /// selected curved notes. Both curves have a second point, so stale
+    /// selection indices can still name a valid, but different, point.
+    fn v1001_curve_selection_after_delete(tag: &str, sweep: bool, delete_owner: bool) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        v386_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes = vec![v386_note(60, 480, 480), v386_note(64, 480, 480), v386_note(68, 480, 480)];
+            for (i, cents) in [(1, 100.0), (2, -100.0)] {
+                r.pat.notes[i].bend = Some(r.pat.note_bends.len() as u32);
+                r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, cents)]));
+            }
+            r.pat.bake_bends();
+            r.sel_notes = vec![1, 2];
+        }
+        frame(&mut app, &ctx, vec![]);
+        let dot = app.piano_roll.as_ref().unwrap().nb_pts.iter()
+            .find(|&&(note, point, _)| (note, point) == (1, 1))
+            .expect("owner's second point painted").2;
+        click_pt(&mut app, &ctx, dot);
+        assert!(galley_at_last(&mut app, &ctx, "curve type:").is_some());
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.sel_nb_pt, Some((1, 1)), "picked the original curve point");
+        assert_eq!(r.sel_notes, vec![1, 2]);
+        let undo_before = r.hist.undo_len();
+        let c = r.canvas_rect.unwrap();
+        let x = c.min.x + 58.0;
+        let y = v386_row_y(c, if delete_owner { 64 } else { 60 });
+        let hit = egui::pos2(x + 200.0, y);
+        let from = if sweep { egui::pos2(x + 120.0, y) } else { hit };
+        frame(&mut app, &ctx, vec![v386_shift(true), moved(from)]);
+        frame(&mut app, &ctx, vec![btn(from, egui::PointerButton::Secondary, true)]);
+        if sweep {
+            frame(&mut app, &ctx, vec![moved(hit)]);
+        }
+        frame(&mut app, &ctx, vec![btn(hit, egui::PointerButton::Secondary, false)]);
+        frame(&mut app, &ctx, vec![v386_shift(false)]);
+
+        let r = app.piano_roll.as_ref().unwrap();
+        let pitches: Vec<_> = r.pat.notes.iter().map(|n| n.note).collect();
+        assert_eq!(pitches, if delete_owner { vec![60, 68] } else { vec![64, 68] });
+        assert_eq!(r.hist.undo_len(), undo_before + 1, "one undo step for the deletion");
+        if delete_owner {
+            assert_eq!(r.sel_notes, vec![1]);
+            assert_eq!(r.sel_nb_pt, None, "a surviving note must not inherit the deleted note's point selection");
+            assert!(galley_at_last(&mut app, &ctx, "curve type:").is_none());
+        } else {
+            assert_eq!(r.sel_notes, vec![0, 1]);
+            click_last(&mut app, &ctx, "rush");
+            let p = &app.piano_roll.as_ref().unwrap().pat;
+            let shape = |i: usize| p.note_bends[p.notes[i].bend.unwrap() as usize].pts[1].c;
+            assert_eq!((shape(0), shape(1)), (Some(-0.75), None), "the strip must edit the original note (pitch 64), not its index successor (pitch 68)");
+        }
+    }
+
+    #[test]
+    fn v1001_roll_curve_point_follows_note_after_shift_rmb_click() {
+        v1001_curve_selection_after_delete("v1001click", false, false);
+    }
+
+    #[test]
+    fn v1001_roll_curve_point_follows_note_after_shift_rmb_sweep() {
+        v1001_curve_selection_after_delete("v1001sweep", true, false);
+    }
+
+    #[test]
+    fn v1001_roll_curve_point_clears_when_sweep_deletes_its_note() {
+        v1001_curve_selection_after_delete("v1001owner", true, true);
+    }
+
+    #[test]
+    fn v1001_roll_delete_cannot_retarget_a_cached_curve_dot() {
+        let mut app = headless_app("v1001delete");
+        let ctx = egui::Context::default();
+        v105_curve_rig(&mut app, &ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            let mut survivor = v386_note(68, 0, 480);
+            survivor.bend = Some(1);
+            r.pat.notes.push(survivor);
+            r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 100.0)]));
+            r.pat.bake_bends();
+        }
+        frame(&mut app, &ctx, vec![]);
+        let dot = app.piano_roll.as_ref().unwrap().nb_pts[1].2;
+        click_pt(&mut app, &ctx, dot);
+        assert_eq!(app.piano_roll.as_ref().unwrap().sel_nb_pt, Some((0, 1)));
+        // Keyboard processing precedes the dot-wheel router in roll_pass.
+        // A queued notch over the old dot can't target the surviving curve.
+        let mods = egui::Modifiers::NONE;
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::Delete, mods), key_up(egui::Key::Delete, mods),
+            moved(dot), egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: mods,
+            },
+        ]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.len(), 1);
+        assert_eq!(r.pat.notes[0].note, 68);
+        assert_eq!(r.sel_nb_pt, None);
+        let ci = r.pat.notes[0].bend.unwrap() as usize;
+        assert_eq!(r.pat.note_bends[ci].pts[1].c, None, "a wheel over the deleted dot must not edit the surviving note");
     }
 
     #[test]
