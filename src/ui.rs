@@ -107375,14 +107375,11 @@ mod tests {
             );
         }
         // (c) the clicks still move the playhead — through the real button.
-        // THE ORDER HERE IS LOAD-BEARING (measured this pass): the frame
-        // immediately before a v206_click frame must run at the CLICK's
-        // viewport — a 1440-px hover-probe frame right before the 2560-px
-        // click frame kills the press (goto_pos stayed None; the failure
-        // reproduced WITHOUT any tooltip open, and a 2560-px pointer park
-        // between repaired it). The v206 family idiom is therefore
-        // scan-then-click at ONE viewport: the clicks ride right after the
-        // 2560 scans, and the 1440 hover probe goes LAST.
+        // THE ORDER HERE IS LOAD-BEARING (measured this pass): the hover
+        // probe in (d) runs LAST — a click leaves the pointer ON the
+        // button (hovered → COL_SKIP_FG_HOVER, which the glyph scan
+        // filters out), and the hover probe parks the pointer on a glyph,
+        // so the clicks ride right after the 2560 scans.
         let end = app.total_len();
         v206_click(&mut app, &ctx, g[0].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
         assert_eq!(
@@ -107395,11 +107392,22 @@ mod tests {
         assert_eq!(app.goto_pos, Some(end), "go-to-end click jumps to the project end");
         // (d) the hover keeps the v206 LIVE key at the DEFAULT viewport
         // (the pair rides the top bar there too — no wrapped-strip death).
-        // The two clicks above leave the pointer at the 2560 seat (x≈616)
-        // — far right of both 1440-px glyphs (x≈375/403), so this fresh
-        // scan still sees both COL_SKIP_FG triangles (a hovered button
-        // paints COL_SKIP_FG_HOVER and drops out of the scan filter —
-        // the reason the v206 pins scan before they click).
+        // PARK THE POINTER FIRST (measured this pass): a frame WITHOUT a
+        // pointer event INHERITS the previous frame's hover state — the
+        // clicks above leave go-to-end hovered in its 2560 seat (x≈616),
+        // and a bare 1440-px scan inherits that hover even though the
+        // 1440 cell sits ~200 px away (x≈410): the hovered button paints
+        // COL_SKIP_FG_HOVER and drops out of the scan filter (seen: 1 of
+        // 2 glyphs). One moved() frame below the top bar at 1440
+        // recomputes the hover away (probe-verified: both triangles FG),
+        // and the fresh scan sees the pair.
+        v206_frame(
+            &mut app,
+            &ctx,
+            vec![moved(egui::pos2(g[1].0.center().x + 5.0, 100.0))],
+            1440.0,
+            853.0,
+        );
         let g1440 = v206_skip_glyphs(&mut app, &ctx, 1440.0, 853.0);
         let texts = hover_until_tip(&mut app, &ctx, g1440[0].0.center(), &["Go to start"]);
         assert!(
