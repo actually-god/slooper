@@ -15947,7 +15947,7 @@ impl App {
         // one-line status at the bottom of a fullscreen DAW was missed, and
         // the button "seemed to do nothing at all".
         if let Some(note) = self.drum_commit_note.clone() {
-            egui::Window::new("drums: commit to track")
+            egui::Window::new(crate::kit::dialog_title("drums: commit to track"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -27541,7 +27541,7 @@ impl App {
         let mut sel = self.load_sel;
         let mut import = false;
         let mut cancel = false;
-        egui::Window::new("Load project")
+        egui::Window::new(crate::kit::dialog_title("Load project"))
             .id(egui::Id::new("v42-load-opts"))
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .collapsible(false)
@@ -27562,13 +27562,11 @@ impl App {
                 ui.checkbox(&mut sel.bindings, "MIDI bindings");
                 if nbind > 0 {
                     ui.label(
-                        egui::RichText::new(format!(
+                        crate::kit::dialog_note(format!(
                             "{} binding(s) in the file; ones whose control is not \
                              loaded are skipped",
                             nbind
-                        ))
-                        .weak()
-                        .small(),
+                        )),
                     );
                 }
                 ui.checkbox(&mut sel.mixer, "Mixer levels (volume / gain / pan / on)");
@@ -27576,20 +27574,13 @@ impl App {
                 ui.checkbox(&mut sel.drum, "Drum machine + kits");
                 ui.checkbox(&mut sel.tempo, "Tempo, meter and grid");
                 ui.label(
-                    egui::RichText::new(
+                    crate::kit::dialog_note(
                         "Tracks, clips and assets always load \u{2014} these are the setup slices.",
-                    )
-                    .weak()
-                    .small(),
+                    ),
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("Import").strong())
-                                .min_size(egui::vec2(110.0, 0.0)),
-                        )
-                        .on_hover_text("import the checked setup slices")
+                    if crate::kit::dialog_primary(ui, "Import", "import the checked setup slices")
                         .clicked()
                     {
                         import = true;
@@ -30271,7 +30262,7 @@ impl App {
             // With it, a fresh request re-opens, and X-close clears the
             // field here so state and memory agree.
             let mut open = true;
-            let resp = egui::Window::new(crate::automation::describe_target(&target))
+            let resp = egui::Window::new(crate::kit::dialog_title(crate::automation::describe_target(&target)))
                 .id(egui::Id::new("value_menu"))
                 .open(&mut open)
                 .fixed_pos(pos)
@@ -30304,7 +30295,7 @@ impl App {
             let mut apply = false;
             let mut cancel = false;
             let mut open = true;
-            egui::Window::new("Rename asset")
+            egui::Window::new(crate::kit::dialog_title("Rename asset"))
                 .id(egui::Id::new("rack_rename_win"))
                 .default_pos([420.0, 300.0])
                 .default_size([300.0, 110.0])
@@ -30312,11 +30303,8 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(RichText::new(path.as_str()).weak().small());
-                    let re = ui.add_sized(
-                        egui::vec2(260.0, 22.0),
-                        egui::TextEdit::singleline(&mut draft).font(egui::TextStyle::Monospace),
-                    );
+                    ui.label(crate::kit::dialog_note(path.as_str()));
+                    let re = crate::kit::dialog_field(ui, &mut draft, 260.0, false, None);
                     if focus {
                         re.request_focus();
                         if let Some(d) = self.rack_rename.as_mut() {
@@ -30348,20 +30336,15 @@ impl App {
             let mut create = false;
             let mut cancel = false;
             let mut open = true;
-            egui::Window::new("New sub-folder")
+            egui::Window::new(crate::kit::dialog_title("New sub-folder"))
                 .id(egui::Id::new("rack_newsub_win"))
                 .resizable(false)
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     if let Some(root) = self.rack.get(fi).map(|f| f.path.clone()) {
-                        ui.label(RichText::new(root).weak().small());
+                        ui.label(crate::kit::dialog_note(root));
                     }
-                    let re = ui.add_sized(
-                        egui::vec2(260.0, 22.0),
-                        egui::TextEdit::singleline(&mut draft)
-                            .font(egui::TextStyle::Monospace)
-                            .hint_text("kit/greens ('/' nests)"),
-                    );
+                    let re = crate::kit::dialog_field(ui, &mut draft, 260.0, false, Some("kit/greens ('/' nests)"));
                     re.request_focus();
                     if ui.button("Create").on_hover_text("create the sub-folder").clicked() {
                         create = true;
@@ -30397,7 +30380,7 @@ impl App {
             let mut apply = false;
             let mut cancel = false;
             let mut open = true;
-            egui::Window::new(format!("Set value \u{b7} {title}"))
+            egui::Window::new(crate::kit::dialog_title(format!("Set value \u{b7} {title}")))
                 .id(egui::Id::new("value_dialog"))
                 .default_pos([420.0, 300.0])
                 .default_size([280.0, 90.0])
@@ -30405,15 +30388,10 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        RichText::new(format!("Value in {unit} \u{b7} Enter applies, Esc cancels"))
-                            .weak()
-                            .small(),
-                    );
-                    let re = ui.add_sized(
-                        egui::vec2(240.0, 22.0),
-                        egui::TextEdit::singleline(&mut txt).font(egui::TextStyle::Monospace),
-                    ).on_hover_text(format!(
+                    ui.label(crate::kit::dialog_note(format!(
+                        "Value in {unit} \u{b7} Enter applies, Esc cancels"
+                    )));
+                    let re = crate::kit::dialog_field(ui, &mut txt, 240.0, true, None).on_hover_text(format!(
                         "{title} \u{b7} type an exact value in {unit}; Enter applies, Esc cancels"
                     ));
                     if self.value_dialog_focus {
@@ -35196,6 +35174,9 @@ const PALETTE_MIN_LIST_H: f32 = 60.0;
 const WIN_MENU_CHROME_H: f32 = 48.0;
 const PALETTE_SCROLL_EXTENT: &str = "palette_scroll_extent";
 const WIN_MENU_SCROLL_EXTENT: &str = "win_menu_scroll_extent";
+/// v1038 (card t_5ee11138): file-dialog scroll extents the v1038 pins read.
+const EXPORT_SCROLL_EXTENT: &str = "export_scroll_extent";
+const LOAD_SCROLL_EXTENT: &str = "load_scroll_extent";
 /// v1036: publish (content size, viewport size) of a dialog's scroll area
 /// for the v1036 pins (the v596 SE_SCROLL_EXTENT idiom).
 pub(crate) fn publish_scroll_extent<R>(
@@ -35348,7 +35329,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     let vp = ui.ctx().input(|i| i.viewport_rect());
     let mut open = true;
     let mut click_run: Option<usize> = None;
-    let resp = egui::Window::new(RichText::new("commands \u{b7} Enter run \u{b7} Esc close"))
+    let resp = egui::Window::new(crate::kit::dialog_title("commands \u{b7} Enter run \u{b7} Esc close"))
         .id(egui::Id::new("slooper_palette"))
         .open(&mut open)
         .fixed_pos(egui::pos2(((vp.width() - 470.0) * 0.5).max(8.0), 80.0))
@@ -35496,7 +35477,7 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     app.win_menu_armed = true;
     let mut open = true;
     let mut done = false;
-    let resp = egui::Window::new(RichText::new("window menu").strong())
+    let resp = egui::Window::new(crate::kit::dialog_title("window menu"))
         .id(egui::Id::new("slooper_win_slot_menu"))
         .open(&mut open)
         .fixed_pos(egui::pos2(pos[0], pos[1]))
@@ -46580,7 +46561,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
     if app.knob_learn.is_none() {
         return;
     }
-    egui::Window::new("Learn knob")
+    egui::Window::new(crate::kit::dialog_title("Learn knob"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -46607,16 +46588,11 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                 let axis = kl.bind.axis_label();
                 if !kl.has_axis {
                     ui.label("1. Move the knob or slider you want to bind.");
-                    ui.label(
-                        RichText::new(
-                            "The axis is the message TYPE + CHANNEL; its data byte (0-127) \
-                             is the value that gets learned. Waiting for the control's \
-                             first message\u{2026}",
-                        )
-                        .weak()
-                        .small()
-                        .italics(),
-                    );
+                    ui.label(crate::kit::dialog_note(
+                        "The axis is the message TYPE + CHANNEL; its data byte (0-127) \
+                         is the value that gets learned. Waiting for the control's \
+                         first message\u{2026}",
+                    ));
                 } else if !kl.axis_locked {
                     ui.label(RichText::new(format!("1. Axis found: {axis}")).strong());
                     ui.label(
@@ -46624,25 +46600,17 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                             .monospace()
                             .small(),
                     );
-                    ui.label(
-                        RichText::new(
-                            "Wrong knob? Just move another one \u{2014} the axis follows the \
-                             most recent control until you lock it. Lock the axis when it \
-                             shows the type + channel you want.",
-                        )
-                        .weak()
-                        .small(),
-                    );
+                    ui.label(crate::kit::dialog_note(
+                        "Wrong knob? Just move another one \u{2014} the axis follows the \
+                         most recent control until you lock it. Lock the axis when it \
+                         shows the type + channel you want.",
+                    ));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.button("Lock axis").on_hover_text("freeze the detected control type and channel").clicked() {
                             act = Act::LockAxis;
                         }
-                        ui.label(
-                            RichText::new("then capture the minimum")
-                                .weak()
-                                .small(),
-                        );
+                        ui.label(crate::kit::dialog_note("then capture the minimum"));
                     });
                 } else if !kl.locked {
                     ui.label(RichText::new(format!("2. Axis locked: {axis}")).strong());
@@ -46652,22 +46620,14 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                             act = Act::LockMin;
                         }
                     });
-                    ui.label(
-                        RichText::new(
-                            "Move the control to its LOWEST position \u{2014} the number \
-                             follows every message on this axis (any 0-127 value) \u{2014} \
-                             then Lock min.",
-                        )
-                        .weak()
-                        .small(),
-                    );
+                    ui.label(crate::kit::dialog_note(
+                        "Move the control to its LOWEST position \u{2014} the number \
+                         follows every message on this axis (any 0-127 value) \u{2014} \
+                         then Lock min.",
+                    ));
                 } else {
                     ui.label(RichText::new(format!("3. Axis locked: {axis}")).strong());
-                    ui.label(
-                        RichText::new(format!("minimum raw value: {} (locked)", kl.lo))
-                            .weak()
-                            .small(),
-                    );
+                    ui.label(crate::kit::dialog_note(format!("minimum raw value: {} (locked)", kl.lo)));
                     ui.horizontal(|ui| {
                         ui.label(format!("maximum raw value: {}", kl.hi));
                         let ok = kl.hi != kl.lo;
@@ -46688,7 +46648,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                     } else {
                         "Move the control to its HIGHEST position, then Finish.".to_string()
                     };
-                    ui.label(RichText::new(hint).weak().small());
+                    ui.label(crate::kit::dialog_note(hint));
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -46862,10 +46822,23 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
     // window's open-state; written back after show.
     let mut open = app.show_export;
     let mut done = false;
-    egui::Window::new(RichText::new("EXPORT").strong())
+    egui::Window::new(crate::kit::dialog_title("EXPORT"))
         .open(&mut open)
-        .min_width(430.0)
+        // v1038: 430 -> 440 - the solid scrollbar (10 px) takes its width from
+        // the viewport, so the 408.8 px Destination row overflowed by ~3 px and
+        // grew a spurious horizontal bar beside the vertical one.
+        .min_width(440.0)
         .show(ui, |ui| {
+          // v1038 (card t_5ee11138, law 6): the whole body rides the shared
+          // `kit::solid_scroll` (the mixer/roll/sample-edit idiom). EXPORT is
+          // resizable: dragged smaller than its radios/destination rows the
+          // body used to clip with no way to reach it; the bars paint only
+          // while the content overflows. max_height keeps the window on screen.
+          let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
+          let sc = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt("export_scroll").max_height(max_h).auto_shrink([true, true]),
+            |ui| {
             // v1031: the "What to export:" caption row restated the EXPORT
             // title above the radios; the title + the radios say it.
             let n_sel = app.sel_clips.len();
@@ -46925,23 +46898,17 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             }
             if app.export_sel && n_sel == 0 {
                 ui.label(
-                    RichText::new("Nothing selected — click clips (Ctrl+click adds, Ctrl+A selects all).")
-                        .weak()
-                        .small(),
+                    crate::kit::dialog_note("Nothing selected — click clips (Ctrl+click adds, Ctrl+A selects all)."),
                 );
             }
             if app.export_whole {
                 ui.label(
-                    RichText::new("Whole project = every sounding track, all lanes, mixer trims, pans, effects and the master chain. Per-track and selection exports skip the master chain.")
-                        .weak()
-                        .small(),
+                    crate::kit::dialog_note("Whole project = every sounding track, all lanes, mixer trims, pans, effects and the master chain. Per-track and selection exports skip the master chain."),
                 );
             }
             if app.export_tracks {
                 ui.label(
-                    RichText::new("Every track that has clips: one file per track (track-1, track-2, ...) in the destination folder; empty tracks are skipped.")
-                        .weak()
-                        .small(),
+                    crate::kit::dialog_note("Every track that has clips: one file per track (track-1, track-2, ...) in the destination folder; empty tracks are skipped."),
                 );
             }
             ui.add_space(6.0);
@@ -46952,7 +46919,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 } else {
                     "Destination:"
                 });
-                ui.add(egui::TextEdit::singleline(&mut app.export_path).desired_width(220.0));
+                crate::kit::dialog_field(ui, &mut app.export_path, 220.0, false, None);
                 if ui.button("Browse…").on_hover_text("choose the destination file").clicked() {
                     if app.export_tracks {
                         // v212: the batch scope writes MANY files — the
@@ -47009,13 +46976,16 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                     });
             });
             if crate::audio_io::ExportFormat::ALL[app.export_fmt].needs_ffmpeg() {
-                ui.label(RichText::new("MP3 / OGG encoding needs ffmpeg on PATH.").weak().small());
+                ui.label(crate::kit::dialog_note("MP3 / OGG encoding needs ffmpeg on PATH."));
             }
             ui.add_space(8.0);
-            if ui.button("Export").on_hover_text("render the mix to the chosen file").clicked() {
+            if crate::kit::dialog_primary(ui, "Export", "render the mix to the chosen file").clicked() {
                 app.do_export();
                 done = true;
             }
+            },
+          );
+          publish_scroll_extent(ui.ctx(), EXPORT_SCROLL_EXTENT, &sc);
         });
     if !open && !done {
         // v181 R7: the title-bar X is the dismissal action; keep its echo.
@@ -49509,7 +49479,7 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
     let dir = app.projects_dir();
     let mut do_save = false;
     let mut enter_hit = false;
-    egui::Window::new(RichText::new("SAVE PROJECT").strong())
+    egui::Window::new(crate::kit::dialog_title("SAVE PROJECT"))
         .open(&mut open)
         .resizable(false)
         .collapsible(false)
@@ -49521,25 +49491,25 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
             let re = ui
                 .horizontal(|ui| {
                     ui.label("Project name:");
-                    ui.add(egui::TextEdit::singleline(&mut app.save_draft).desired_width(240.0))
+                    crate::kit::dialog_field(ui, &mut app.save_draft, 240.0, false, None)
                 })
                 .inner;
             enter_hit = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.label(
-                RichText::new(format!("as {}/<name>.{}", dir.display(), project::EXT))
-                    .weak()
-                    .small(),
+                crate::kit::dialog_note(format!("as {}/<name>.{}", dir.display(), project::EXT)),
             );
             ui.add_space(6.0);
-            if ui
-                .button("Save")
-                .on_hover_text(format!(
+            if crate::kit::dialog_primary(
+                ui,
+                "Save",
+                &format!(
                     "write \u{201c}<name>\u{201d}.{} into the projects \
                      folder \u{b7} an existing file is replaced only \
                      after you confirm",
                     project::EXT
-                ))
-                .clicked()
+                ),
+            )
+            .clicked()
             {
                 do_save = true;
             }
@@ -49566,7 +49536,7 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
     let mut apply: Option<String> = None;
     let mut del: Option<String> = None;
     let mut save_now = false;
-    egui::Window::new(RichText::new("TRACK TEMPLATES").strong())
+    egui::Window::new(crate::kit::dialog_title("TRACK TEMPLATES"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -49620,12 +49590,10 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
                 ui.label("no saved templates yet");
             }
             ui.label(
-                RichText::new(format!(
+                crate::kit::dialog_note(format!(
                     "Track {} - a template keeps the instrument, effects chain, mixer and clip color",
                     t + 1
-                ))
-                .weak()
-                .small(),
+                )),
             );
         });
     // Actions fire OUTSIDE the pass (rows read a snapshot of the list;
@@ -49651,7 +49619,7 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
     }
     let mut open = true;
     let mut load: Option<PathBuf> = None;
-    egui::Window::new(RichText::new("LOAD PROJECT").strong())
+    egui::Window::new(crate::kit::dialog_title("LOAD PROJECT"))
         .open(&mut open)
         .default_width(420.0)
         .show(ui, |ui| {
@@ -49660,9 +49628,24 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
             if list.is_empty() {
                 ui.label("No projects here yet — Ctrl+S saves the first one.");
             }
-            egui::ScrollArea::vertical()
-                .max_height(340.0)
-                .show(ui, |ui| {
+            // v1038 (card t_5ee11138, law 6): the list rides the shared
+            // `kit::solid_scroll` (visible solid bars, only while it overflows);
+            // it is BOTH-axis now - LOAD PROJECT is resizable and its 390 px
+            // rows clip sideways when the window is dragged narrower.
+                // v1033 (card t_fefd1954): the fixed 340px cap made
+                // title + list + footnote exceed the 560x380 minimum
+                // viewport — the folder footnote clipped at the screen
+                // edge. Size the area to the window's offered remaining
+                // height (footnote reserve 40 included) so the whole
+                // window fits; where the window fits, the cap still binds
+                // (min(340, offered) — the offered-height feedback settles
+                // the default-size list at 332px, 8px under the old cap;
+                // disclosed in the card, all pins green on this form).
+            let list_max_h = 340.0_f32.min((ui.available_height() - 40.0).max(120.0));
+            let sc = crate::kit::solid_scroll(
+                ui,
+                |a| a.id_salt("load_scroll").max_height(list_max_h),
+                |ui| {
                     for (name, path) in &list {
                         let cur = *name == app.proj_name;
                         let b = ui
@@ -49672,16 +49655,18 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
                             )
                             .on_hover_text(path.display().to_string());
                         if cur {
-                            ui.label(RichText::new("current project").weak().small());
+                            ui.label(crate::kit::dialog_note("current project"));
                         }
                         if b.clicked() {
                             load = Some(path.clone());
                         }
                     }
-                });
+                },
+            );
+            publish_scroll_extent(ui.ctx(), LOAD_SCROLL_EXTENT, &sc);
             // v1031: the folder path trails the list as a weak footnote
             // instead of stacking a second header row under the title.
-            ui.label(RichText::new(format!("{}", dir.display())).weak().small());
+            ui.label(crate::kit::dialog_note(format!("{}", dir.display())));
         });
     if let Some(p) = load {
         // v42: opening a project asks WHAT to import first.
@@ -131045,6 +131030,15 @@ mod tests {
     // v1036: small dialogs / popups scroll sweep (card t_433f7af3).
     include!("ui/v1036_dialogs_scroll_tests.rs");
 
+    // v1038: file dialogs scroll sweep (card t_5ee11138).
+    include!("ui/v1038_file_dialogs_scroll_tests.rs");
+
+    // v1037: small dialogs / popups control-style sweep (card t_7132832b).
+    include!("ui/v1037_dialogs_style_tests.rs");
+
+    // v1040: file dialogs control-style sweep (card t_12ee2fae).
+    include!("ui/v1040_file_dialogs_style_tests.rs");
+
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
     #[allow(clippy::type_complexity)]
@@ -131413,3 +131407,8 @@ mod v1008_header_pins;
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
 mod v1031_header_pins;
+
+// v1033: file-dialogs overlap sweep pins (card t_fefd1954).
+#[cfg(test)]
+#[path = "ui/v1033_file_dialogs_overlap_tests.rs"]
+mod v1033_overlap_pins;

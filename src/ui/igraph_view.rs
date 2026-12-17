@@ -505,7 +505,7 @@ impl App {
 pub(super) fn window(ui: &mut egui::Ui, app: &mut App) {
     let mut open = app.igraph_open;
     let ctx = ui.ctx().clone();
-    egui::Window::new("Instance routing")
+    egui::Window::new(kit::dialog_title("Instance routing"))
         .id(egui::Id::new("igraph_window"))
         .open(&mut open)
         .resizable(true)
@@ -610,7 +610,7 @@ fn degraded(ui: &mut egui::Ui, app: &mut App) {
         app.igraph_peers = degraded_peers(live, std::process::id());
         app.igraph_peers_at = Some(now);
     }
-    ui.label(egui::RichText::new(NO_GRAPH_COPY).small());
+    ui.label(egui::RichText::new(NO_GRAPH_COPY).small()); // v1037: explanatory paragraph - stays FULL tone (the weak tone is 2.70:1, law 8)
     ui.add_space(6.0);
     if let Some(snap) = &app.igraph {
         devices(ui, snap);
@@ -636,11 +636,11 @@ fn degraded(ui: &mut egui::Ui, app: &mut App) {
 
 /// v438: the Windows device list (four fixed groups, "none" when empty).
 fn devices(ui: &mut egui::Ui, snap: &GraphSnapshot) {
-    ui.label(egui::RichText::new(DEVICES_COPY).small());
+    ui.label(egui::RichText::new(DEVICES_COPY).small()); // v1037: explanatory paragraph - stays FULL tone (the weak tone is 2.70:1, law 8)
     for g in crate::igraph::device_groups(snap) {
         ui.label(egui::RichText::new(format!("{} ({})", g.title, g.items.len())).strong());
         if g.items.is_empty() {
-            ui.label(egui::RichText::new("none reported").weak().small());
+            ui.label(kit::dialog_note("none reported"));
         }
         for (name, detail) in &g.items {
             if detail.is_empty() {
@@ -654,13 +654,9 @@ fn devices(ui: &mut egui::Ui, snap: &GraphSnapshot) {
 
 fn empty_state(ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("No other slooper instances detected on this server").strong());
-    ui.label(
-        egui::RichText::new(
-            "start another slooper instance, or check that the audio server is running",
-        )
-        .weak()
-        .small(),
-    );
+    ui.label(kit::dialog_note(
+        "start another slooper instance, or check that the audio server is running",
+    ));
 }
 
 fn live(ui: &mut egui::Ui, app: &mut App) {
@@ -692,7 +688,7 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
     );
     super::publish_scroll_extent(ui.ctx(), IGRAPH_SCROLL_EXTENT, &out);
     ui.add_space(4.0);
-    ui.label(egui::RichText::new(LEGEND).weak().small());
+    ui.label(kit::dialog_note(LEGEND));
 }
 
 fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[EdgeGeo], size: egui::Vec2) {
