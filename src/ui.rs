@@ -131653,6 +131653,11 @@ mod v1008_header_pins;
 #[path = "ui/v1034_native_fx_header_tests.rs"]
 mod v1034_native_fx_header_pins;
 
+// v1045: native effect window overlap sweep pins (card t_32d82606).
+#[cfg(test)]
+#[path = "ui/v1045_native_fx_overlap_tests.rs"]
+mod v1045_native_fx_overlap_pins;
+
 // v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
