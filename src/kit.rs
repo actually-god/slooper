@@ -251,13 +251,15 @@ pub(crate) fn dialog_field(
 /// EXPORT `Export` plain natural width: one action role, three looks.
 pub(crate) const DIALOG_PRIMARY_MIN_W: f32 = 90.0;
 /// v1040: the ONE dialog primary-action button (strong label, 90 px floor, the
-/// theme's normal 13 px / 18 px-tall / 2 px-corner chrome). Callers chain
-/// `.on_hover_text` and test `.clicked()` exactly as on a plain button.
-pub(crate) fn dialog_primary(ui: &mut Ui, label: &str) -> Response {
+/// theme's normal 13 px / 18 px-tall / 2 px-corner chrome). Callers test
+/// `.clicked()` exactly as on a plain button; the hover text is a required
+/// argument (every action says what it does - law of the v173 hover audit).
+pub(crate) fn dialog_primary(ui: &mut Ui, label: &str, hover: &str) -> Response {
     ui.add(
         egui::Button::new(egui::RichText::new(label).strong())
             .min_size(egui::vec2(DIALOG_PRIMARY_MIN_W, 0.0)),
     )
+    .on_hover_text(hover)
 }
 /// v174: dim caption / bright readout header chrome of the MASTER OUT panel.
 pub(crate) const CAPTION: Color32 = Color32::from_rgb(150, 150, 158);
@@ -1118,8 +1120,7 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if dialog_primary(ui, ask.confirm_label)
-                    .on_hover_text("do it now \u{2014} this cannot be undone")
+                if dialog_primary(ui, ask.confirm_label, "do it now \u{2014} this cannot be undone")
                     .clicked()
                 {
                     verdict = Confirm::Yes;
