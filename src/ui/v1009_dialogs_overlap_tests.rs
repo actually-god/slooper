@@ -35,6 +35,15 @@ fn v1009_meshes(app: &mut App, ctx: &egui::Context, screen: egui::Vec2) -> Vec<V
         ..Default::default()
     };
     ctx.global_style_mut(|s| s.animation_time = 0.0);
+    // v1033-class freeze (card t_c3b4c283, mirrors v1033_shapes / 278e40bd): the
+    // topbar status strip is WALL-CLOCK dependent (STATUS_TTL_S = 12 s: fresh text
+    // -> idle summary) and its status_seen reset seam re-freshens status_at on the
+    // first frame after a status change. On a slow runner the baseline and open
+    // frames of the own-content diff straddle that state and the strip text leaks
+    // in (CI: "starting…"/"null audio…" <> the newsub dialog title). Freeze it
+    // aged-out for every frame so the diff can never see a status straddle.
+    app.status_seen = app.status.clone();
+    app.status_at = std::time::Instant::now() - std::time::Duration::from_secs(1200);
     let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
     let v: Vec<V1009Galley> = out
         .shapes
