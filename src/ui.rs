@@ -103234,7 +103234,8 @@ mod tests {
         app.export_path = rendered.to_string_lossy().into_owned();
         app.show_export = true;
         frame(&mut app, &ctx, vec![]);
-        assert!(galley_at_last(&mut app, &ctx, "What to export:").is_some());
+        // v1031: the "What to export:" caption is retired; the radios paint.
+        assert!(galley_at_last(&mut app, &ctx, "Whole project").is_some());
         assert!(
             galleys_all(&mut app, &ctx, "Cancel").is_empty(),
             "EXPORT still paints a redundant Cancel"
