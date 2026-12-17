@@ -131315,3 +131315,8 @@ mod v1006_config_save_pins;
 #[cfg(test)]
 #[path = "ui/v1008_header_tests.rs"]
 mod v1008_header_pins;
+
+// v1034: native effect window header-row consolidation pins (card t_11da752f).
+#[cfg(test)]
+#[path = "ui/v1034_native_fx_header_tests.rs"]
+mod v1034_native_fx_header_pins;
