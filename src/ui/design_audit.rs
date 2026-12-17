@@ -579,6 +579,9 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const TOOLBAR_ROW_H: f32 = 19.0;", 1), // v512 t_ffd1fbaf: grid-toolbar single home - one row height (pinned by v512), the scroll slot's constant height
     ("ui.rs", "const SE_WIN_W: f32 = 680.0;", 1), // v596 t_cc74bcbb: Edit-sample window single home - natural outer width (the historical default; a filling ScrollArea replaces the auto-sized window's content-min expand, same recipe as v512 TOOLBAR_NATURAL_W)
     ("ui.rs", "const SE_WIN_H: f32 = 556.0;", 1), // v596 t_cc74bcbb: Edit-sample window single home - natural outer height (v596 pin demands the laid-out content FITS inside it: no bar at the default open; below it the body scrolls on kit::solid_scroll)
+    ("ui.rs", "const PALETTE_BOTTOM_PAD: f32 = 16.0;", 1), // v1036 t_433f7af3: command-palette list single home - room kept under the scroll list for the window frame (the list clips to the viewport minus this; below the 320 px cap it scrolls on kit::solid_scroll)
+    ("ui.rs", "const PALETTE_MIN_LIST_H: f32 = 60.0;", 1), // v1036 t_433f7af3: command-palette list floor (also the window-menu max-height floor) - never collapses below ~3 rows
+    ("ui.rs", "const WIN_MENU_CHROME_H: f32 = 48.0;", 1), // v1036 t_433f7af3: window-menu single home - title bar + frame subtracted from the viewport for the scroll max-height
     ("ui.rs", "const TOPBAR_TAIL_COMPACT: f32 = 346.0;", 1), // v182 ts-026: topbar fold-tier single home
     ("ui.rs", "const TOPBAR_TAIL_FOLD: f32 = 600.0;", 1), // v182 ts-026: topbar fold-tier single home
     ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 1072.0;", 1), // v444: 972->1072 = +the COUNT-IN toggle (58px) + bars picker (24px) + gaps; v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row; v424: 920->972 = +the '+ time' add-time-section button + gap
