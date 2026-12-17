@@ -72,12 +72,19 @@ fn v1044_label<'a>(v: &'a V1044, prefix: &str) -> &'a egui::Rect {
 
 /// The painted widget frame enclosing a label's centre (button / text box /
 /// checkbox frame): the control's true left edge, not the glyph bearing.
+/// Width guard (same as `v1044_below` / the v1042 law): a control frame is a
+/// narrow widget rect; the main GUI behind the dialog paints WIDE background
+/// strips (the arrangement ruler bed, COL_RULER_BG, ~864 px) whose y-span can
+/// swallow a label centre too. Without the guard the `min_by(height)` pick is
+/// decided by a 1 px height margin (TextEdit 19 vs ruler 20) and flips on
+/// runners where that margin inverts - CI measured the ruler at x=8 for the
+/// newsub field. The guard excludes any background rect >= 400 px wide.
 fn v1044_frame_of(v: &V1044, label: &egui::Rect) -> egui::Rect {
     let c = label.center();
     v.1
         .iter()
         .map(|(_, r)| *r)
-        .filter(|r| r.min.x <= c.x && r.max.x >= c.x && r.min.y <= c.y && r.max.y >= c.y && r.height() < 40.0)
+        .filter(|r| r.min.x <= c.x && r.max.x >= c.x && r.min.y <= c.y && r.max.y >= c.y && r.height() < 40.0 && r.width() < 400.0)
         .min_by(|a, b| a.height().total_cmp(&b.height()))
         .unwrap_or_else(|| panic!("no control frame around {label:?}"))
 }
