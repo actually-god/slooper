@@ -47443,9 +47443,14 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.separator();
 
     // --- effects script folder ------------------------------------
-    ui.label("Effects folder (Rust scripts):");
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut app.fx_dir_edit).desired_width(330.0));
+    // v1027: the section caption SHARES the control row (zero added rows;
+    // was a caption row stacked above it). The path box takes the width the
+    // caption + the three buttons leave, so nothing clips at the default
+    // width and a narrow window wraps instead of overlapping.
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Effects folder (Rust scripts):");
+        let edit_w = (ui.max_rect().right() - ui.next_widget_position().x - 215.0).clamp(90.0, 330.0);
+        ui.add(egui::TextEdit::singleline(&mut app.fx_dir_edit).desired_width(edit_w));
         if ui.button("Browse…").on_hover_text("choose the user effects folder").clicked() {
             let mut dlg = rfd::FileDialog::new().set_title("Effects folder");
             if let Some(d) = app.pick_dir("effects") {
@@ -47504,29 +47509,11 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.separator();
 
     // --- plugin scan folders ---------------------------------------
-    ui.label("Plugin folders:");
-    if app.vst_dirs.is_empty() {
-        ui.label(
-            RichText::new("(standard system folders only)")
-                .weak()
-                .small(),
-        );
-    }
-    for (i, d) in app.vst_dirs.clone().iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(d).monospace().small());
-            if ui
-                .small_button("×")
-                .on_hover_text("Remove this folder")
-                .clicked()
-            {
-                app.vst_dirs.remove(i);
-                app.vst_scanned = false;
-                app.status = format!("plugin folder removed \u{b7} {d} \u{b7} rescanning");
-            }
-        });
-    }
-    ui.horizontal(|ui| {
+    // v1027: the "Plugin folders:" caption SHARES the Add/Rescan row (zero
+    // added rows; was a caption row stacked above the list AND a separate
+    // button row). The list + empty-state hint read below the header row.
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Plugin folders:");
         if ui
             .button("Add folder\u{2026}")
             .on_hover_text("add a script folder to the search path")
@@ -47555,6 +47542,27 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             app.vst_rescan();
         }
     });
+    if app.vst_dirs.is_empty() {
+        ui.label(
+            RichText::new("(standard system folders only)")
+                .weak()
+                .small(),
+        );
+    }
+    for (i, d) in app.vst_dirs.clone().iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(d).monospace().small());
+            if ui
+                .small_button("×")
+                .on_hover_text("Remove this folder")
+                .clicked()
+            {
+                app.vst_dirs.remove(i);
+                app.vst_scanned = false;
+                app.status = format!("plugin folder removed \u{b7} {d} \u{b7} rescanning");
+            }
+        });
+    }
     if !app.vst_note.is_empty() {
         ui.label(RichText::new(&app.vst_note).weak().small());
     }
@@ -131293,6 +131301,10 @@ mod v880_grid_resolver_tests {
 #[cfg(test)]
 #[path = "ui/v711_chain_latency_tests.rs"]
 mod v711_chain_latency_pins;
+// v1027: chain-window header consolidation pins (private App fields + frame()).
+#[cfg(test)]
+#[path = "ui/v1027_chain_header_tests.rs"]
+mod v1027_chain_header_pins;
 
 // v513: main-GUI control-style token pins (private App fields).
 #[cfg(test)]
