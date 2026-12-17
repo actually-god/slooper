@@ -1276,10 +1276,11 @@ processes the sum of everything routed to MASTER (see
 bundled **analog** theme), every track shows an OUT and an IN jack. Routes
 and sidechains are drawn as cables between tracks, each with a small label
 naming its kind and 1-based endpoints (`T2 -> T4`, `SC T3 -> T5`); cables
-stay visible while a Route or SC popup is open, and grow with track height
-(PR #395). To patch by hand, press a jack (OUT or IN), drag to another
-track — its jack, strip or column body — and release: a chooser opens at
-the drop point with **Route (audio)**, **Sidechain** (whole track) and one
+stay visible while a Route or SC popup is open (only a cable touching the
+open popup steps aside), and grow with track height (PR #395). To patch by
+hand, press a jack (OUT or IN), drag to another track — its jack, strip or
+column body — and release: a chooser opens at the drop point with
+**Route (audio)**, **Sidechain** (whole track) and one
 row per sidechain-capable effect on the receiving track. The OUT side is
 always the sender, whichever way you drag; `Esc`, dropping on the same
 track or on empty space changes nothing. The chooser uses the same rows and
