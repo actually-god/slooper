@@ -35182,6 +35182,9 @@ const PALETTE_MIN_LIST_H: f32 = 60.0;
 const WIN_MENU_CHROME_H: f32 = 48.0;
 const PALETTE_SCROLL_EXTENT: &str = "palette_scroll_extent";
 const WIN_MENU_SCROLL_EXTENT: &str = "win_menu_scroll_extent";
+/// v1038 (card t_5ee11138): file-dialog scroll extents the v1038 pins read.
+const EXPORT_SCROLL_EXTENT: &str = "export_scroll_extent";
+const LOAD_SCROLL_EXTENT: &str = "load_scroll_extent";
 /// v1036: publish (content size, viewport size) of a dialog's scroll area
 /// for the v1036 pins (the v596 SE_SCROLL_EXTENT idiom).
 pub(crate) fn publish_scroll_extent<R>(
@@ -46840,8 +46843,21 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
     let mut done = false;
     egui::Window::new(RichText::new("EXPORT").strong())
         .open(&mut open)
-        .min_width(430.0)
+        // v1038: 430 -> 440 - the solid scrollbar (10 px) takes its width from
+        // the viewport, so the 408.8 px Destination row overflowed by ~3 px and
+        // grew a spurious horizontal bar beside the vertical one.
+        .min_width(440.0)
         .show(ui, |ui| {
+          // v1038 (card t_5ee11138, law 6): the whole body rides the shared
+          // `kit::solid_scroll` (the mixer/roll/sample-edit idiom). EXPORT is
+          // resizable: dragged smaller than its radios/destination rows the
+          // body used to clip with no way to reach it; the bars paint only
+          // while the content overflows. max_height keeps the window on screen.
+          let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
+          let sc = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt("export_scroll").max_height(max_h).auto_shrink([true, true]),
+            |ui| {
             // v1031: the "What to export:" caption row restated the EXPORT
             // title above the radios; the title + the radios say it.
             let n_sel = app.sel_clips.len();
@@ -46992,6 +47008,9 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 app.do_export();
                 done = true;
             }
+            },
+          );
+          publish_scroll_extent(ui.ctx(), EXPORT_SCROLL_EXTENT, &sc);
         });
     if !open && !done {
         // v181 R7: the title-bar X is the dismissal action; keep its echo.
@@ -49628,7 +49647,10 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
             if list.is_empty() {
                 ui.label("No projects here yet — Ctrl+S saves the first one.");
             }
-            egui::ScrollArea::vertical()
+            // v1038 (card t_5ee11138, law 6): the list rides the shared
+            // `kit::solid_scroll` (visible solid bars, only while it overflows);
+            // it is BOTH-axis now - LOAD PROJECT is resizable and its 390 px
+            // rows clip sideways when the window is dragged narrower.
                 // v1033 (card t_fefd1954): the fixed 340px cap made
                 // title + list + footnote exceed the 560x380 minimum
                 // viewport — the folder footnote clipped at the screen
@@ -49638,8 +49660,11 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
                 // (min(340, offered) — the offered-height feedback settles
                 // the default-size list at 332px, 8px under the old cap;
                 // disclosed in the card, all pins green on this form).
-                .max_height(340.0_f32.min((ui.available_height() - 40.0).max(120.0)))
-                .show(ui, |ui| {
+            let list_max_h = 340.0_f32.min((ui.available_height() - 40.0).max(120.0));
+            let sc = crate::kit::solid_scroll(
+                ui,
+                |a| a.id_salt("load_scroll").max_height(list_max_h),
+                |ui| {
                     for (name, path) in &list {
                         let cur = *name == app.proj_name;
                         let b = ui
@@ -49655,7 +49680,9 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
                             load = Some(path.clone());
                         }
                     }
-                });
+                },
+            );
+            publish_scroll_extent(ui.ctx(), LOAD_SCROLL_EXTENT, &sc);
             // v1031: the folder path trails the list as a weak footnote
             // instead of stacking a second header row under the title.
             ui.label(RichText::new(format!("{}", dir.display())).weak().small());
@@ -130823,6 +130850,9 @@ mod tests {
 
     // v1036: small dialogs / popups scroll sweep (card t_433f7af3).
     include!("ui/v1036_dialogs_scroll_tests.rs");
+
+    // v1038: file dialogs scroll sweep (card t_5ee11138).
+    include!("ui/v1038_file_dialogs_scroll_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
