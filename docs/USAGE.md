@@ -276,7 +276,8 @@ the active theme (a `<id>.theme.jsonc` file in `~/.local/share/slooper/themes`,
 Windows `%LOCALAPPDATA%\slooper\themes`; `built-in` is the compiled-in look,
 and the bundled `minimal` theme ships with slooper). **reload** rescans the
 folder; a theme that fails validation is rejected with a stated reason and the
-built-in look stays active. Writing one:
+built-in look stays active. An agent can trigger the same rescan with the
+MCP tool `settings.reload_themes` ([docs/MCP.md](MCP.md)). Writing one:
 [docs/THEMING.md](THEMING.md).
 
 ## Modifier cursors
@@ -685,7 +686,9 @@ new asset:
   value is the curve's height at the bar's horizontal **midpoint**
   (start + length/2), interpolated between your drawn samples, rounded and
   kept within 1–127. Bars outside the stroke's horizontal extent are left
-  alone; with notes selected, only the selected notes are set. The whole
+  alone; with notes selected, only the selected notes are set, and the
+  status line says so ("3 of 7 bar(s) under the stroke set · selected notes
+  only — Ctrl+A or deselect for all"). The whole
   stroke is **one undo step** (Ctrl+Z). Hold **Z** while dragging in the lane
   to draw a curve without switching the toggle (the crosshair cursor tells
   you the lane is in curve mode). In **bars** mode the lane works exactly as
