@@ -5989,7 +5989,13 @@ impl App {
         });
         let t0 = if ed.snap_on {
             let u = quantize::unit_samples_denom(self.sample_rate.max(1), self.bpm(), ed.snap_denom());
-            (raw / u.max(1.0)).round() * u
+            let pitch = u.max(1.0);
+            if ed.snap_custom.is_some() {
+                // Match canvas placement: round the custom line before storing it.
+                ((raw / pitch).round() * pitch).round()
+            } else {
+                (raw / pitch).round() * u
+            }
         } else {
             raw.round()
         };
@@ -131015,6 +131021,33 @@ mod tests {
         assert!(app.status.contains("duplicated"), "{}", app.status);
         assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), before_clips, "no clip duplicated");
         assert!(app.auto_edit.as_ref().unwrap().nodes.windows(2).all(|w| w[0].t < w[1].t));
+    }
+
+    #[test]
+    fn v999_automation_paste_rounds_the_custom_snap_line() {
+        let (mut app, ctx, _) = v630_auto_app("v999autopaste");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_on = true;
+            ed.snap_custom = Some(7);
+            ed.nodes = vec![crate::automation::Node { t: 0, v: 0.5, c: 0.0 }];
+            ed.sel = 0;
+        }
+        frame(&mut app, &ctx, vec![]);
+        let rect = app.auto_canvas_rect.expect("canvas registered");
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        let near_line = egui::pos2(rect.min.x + rect.width() * 12_550.0 / len as f32, rect.center().y);
+        frame_keys(&mut app, &ctx, vec![moved(near_line)]);
+        v630_combo(&mut app, &ctx, egui::Key::C, None);
+        assert_eq!(app.auto_clip.as_ref().map(Vec::len), Some(1), "{}", app.status);
+        v630_combo(&mut app, &ctx, egui::Key::V, None);
+
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), 2, "{}", app.status);
+        assert_eq!(ed.nodes[ed.sel].t, 12_496, "paste lands on the first custom 1/7 line");
+        assert!(app.status.contains("pasted 1 node(s)"), "{}", app.status);
     }
 
     /// RC1 contract: the LAST node never leaves via cut (copied only), an
