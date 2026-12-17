@@ -124,7 +124,9 @@ disagree about where you are (v340):
 
 A project that fits the window shows no bar at all — nothing dead to
 grab. **Ctrl/Cmd + wheel** zooms time instead of panning; the full
-gesture table is under [Modifier cursors](#modifier-cursors).
+gesture table is under [Modifier cursors](#modifier-cursors). With
+windows overlapping, the wheel acts on the topmost surface under the
+pointer — see [the wheel routing rule](#modifier-cursors).
 
 ### The mixer layouts (F9)
 
@@ -165,7 +167,9 @@ layout** switch — linked (the default), docked strips mirror the main
 GUI's track heights and scroll; own layout gives the mixer uniform
 strips and its own scroll — and a thin scrollbar appears on its right
 edge when the strips overflow. Linking applies **only to left/right
-docks**: docked top/bottom or floating, the mixer runs on its own
+docks** (with windows overlapping, the wheel still goes to the topmost
+surface under the pointer — see [the wheel routing
+rule](#modifier-cursors)): docked top/bottom or floating, the mixer runs on its own
 layout automatically — the chip shows the effective state and says so
 on hover, while your stored choice is **remembered** and re-applies
 when you dock to a side. There is deliberately **no master column**:
@@ -715,7 +719,10 @@ new asset:
   asset's file in place — no new asset, no new clip.
 - Scrolling: the wheel scrolls the keyboard (up = higher notes), **Ctrl +
   wheel** zooms time, **Alt + wheel** zooms rows — the same as the two
-  **zoom time** / **zoom rows** sliders in the roll's toolbar.
+  **zoom time** / **zoom rows** sliders in the roll's toolbar. With the
+  roll stacked under another window, the wheel goes to the topmost
+  surface under the pointer — see [the wheel routing
+  rule](#modifier-cursors).
 - The roll **fills the window** with its own H/V scrollbars and takes
   keyboard focus when clicked — while it holds focus, main-window shortcuts
   (Space included) don't fire; the **X** in its title bar closes just the
