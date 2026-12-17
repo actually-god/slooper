@@ -8,6 +8,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **New MCP tool `settings.reload_themes`.** It rescans the themes folder like the "reload themes" command, so a theme file written after launch becomes a valid `ui_theme` choice, and it returns per-theme diagnostics (found / valid / rejected counts and each rejection's line, column and message). It never changes the active theme.
+
 - **Playback through a look-ahead plugin now stays on the beat.** A track whose plugin chain reports latency reads its clips that many samples early, so it lines up with plain tracks while you listen, not just in exports. The live monitor input can't be read ahead and is unchanged; tracks that feed another track or a sidechain keep their old timing.
 
 - **The mixer chain window shows the chain's total plugin latency.** A small "lat 100 smp (2.1 ms)" readout sits on the "Chain (top = first)" header row (hidden when no plugin reports latency, and it drops a bypassed slot's share as soon as you mute it), and the strip's FX chip hover carries the same line.
@@ -16,6 +18,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **On Windows, the Routing Graph window now lists every device Windows reports.** Playback and capture endpoints (with channel counts) and MIDI inputs and outputs are listed in four groups, with "none reported" for an empty group. Wires between devices cannot be observed under WASAPI, so none are drawn, and the window says so. The list is read only while the window is open.
 
 ### Fixed
+
+- **The velocity-curve status line now says when a selection limited the stroke.** With notes selected, a curve stroke sets only those notes; the line reads "velocity curve: 3 of 7 bar(s) under the stroke set · selected notes only — Ctrl+A or deselect for all" instead of a bare count.
 
 - **Volume settings no longer shift down on the first launch of a
   hand-edited or tool-written config.** A config that did not explicitly

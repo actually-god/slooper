@@ -276,7 +276,8 @@ the active theme (a `<id>.theme.jsonc` file in `~/.local/share/slooper/themes`,
 Windows `%LOCALAPPDATA%\slooper\themes`; `built-in` is the compiled-in look,
 and the bundled `minimal` theme ships with slooper). **reload** rescans the
 folder; a theme that fails validation is rejected with a stated reason and the
-built-in look stays active. Writing one:
+built-in look stays active. An agent can trigger the same rescan with the
+MCP tool `settings.reload_themes` ([docs/MCP.md](MCP.md)). Writing one:
 [docs/THEMING.md](THEMING.md).
 
 ## Modifier cursors
@@ -685,7 +686,9 @@ new asset:
   value is the curve's height at the bar's horizontal **midpoint**
   (start + length/2), interpolated between your drawn samples, rounded and
   kept within 1–127. Bars outside the stroke's horizontal extent are left
-  alone; with notes selected, only the selected notes are set. The whole
+  alone; with notes selected, only the selected notes are set, and the
+  status line says so ("3 of 7 bar(s) under the stroke set · selected notes
+  only — Ctrl+A or deselect for all"). The whole
   stroke is **one undo step** (Ctrl+Z). Hold **Z** while dragging in the lane
   to draw a curve without switching the toggle (the crosshair cursor tells
   you the lane is in curve mode). In **bars** mode the lane works exactly as
@@ -1218,6 +1221,22 @@ mute — while sidechain keys keep working. Routes are saved with the project
 processes the sum of everything routed to MASTER (see
 [Master out](#master-out--loudness)). Full law:
 [MIXER-ROUTING.md](MIXER-ROUTING.md).
+
+**Patch cables (analog theme).** With a theme that draws jack plates (the
+bundled **analog** theme), every track shows an OUT and an IN jack. Routes
+and sidechains are drawn as cables between tracks, each with a small label
+naming its kind and 1-based endpoints (`T2 -> T4`, `SC T3 -> T5`); cables
+stay visible while a Route or SC popup is open, and grow with track height
+(PR #395). To patch by hand, press a jack (OUT or IN), drag to another
+track — its jack, strip or column body — and release: a chooser opens at
+the drop point with **Route (audio)**, **Sidechain** (whole track) and one
+row per sidechain-capable effect on the receiving track. The OUT side is
+always the sender, whichever way you drag; `Esc`, dropping on the same
+track or on empty space changes nothing. The chooser uses the same rows and
+status line as the Route and SC popups. The normal track-to-master route
+has no cable — use the Route popup (PR #397;
+`src/ui/cable_drag.rs`). Not available with the built-in look. Cable and
+theme details: [themes/analog.md](themes/analog.md).
 
 ### Sidechain sends
 
