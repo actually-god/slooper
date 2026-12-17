@@ -2,35 +2,49 @@
 //! sweep over the NATIVE EFFECT EDITOR window — the user-preset strip, the
 //! description caption, the auto param rows (shared `fxgui::param_row`
 //! renderer) and the custom-GUI canvas chrome — across the card's size
-//! list: default size, minimum size (the 240x140 float floor), the 853 px
+//! list: default size, minimum size (240x140 forced float rect), the 853 px
 //! fold band, and the auto grid scrolled to each extreme.
 //!
-//! Method = the v1032/v1033 family: PAINTED GLYPH MESHES (galley.mesh_bounds
+//! Method = the v1032/v1033 family (PAINTED GLYPH MESHES, galley.mesh_bounds
 //! in absolute coords — never galley.rect: a wrapped label carries a
-//! leading-space indentation, the v598 measurement law), clip-VISIBILITY
-//! filtered (a row half-scrolled under a fold paints but is clipped away),
-//! ownership = clip_rect inside the window's outer rect (cross-window
-//! show-through is the shipped t_04f29349 family, NOT this card).
-//! SPILL category: a shape whose painted rect touches the window but whose
-//! clip rect leaves it — a control clipped at the window edge still paints
-//! its galley, so a raw-rect presence check cannot see the clipping.
-//! v1033 extension for the "widgets, labels, handles or painted assets"
-//! wording: the sweep ALSO collects the window's own non-text Rect shapes
-//! (widget backgrounds, separators, canvas) and flags PARTIAL intersections
-//! — two widget rects overlapping without either CONTAINING the other = a
-//! widget-on-widget defect; containment (window chrome over a widget, a
-//! widget's bg over its fill) is correct z-order and stays. Fully
-//! transparent rects (alpha 0) are interaction chrome (scrollbar strips),
-//! excluded from the assert, printed as evidence.
+//! leading-space indentation, the v598 measurement law; clip-VISIBILITY
+//! filtered), PLUS two v1045 extensions that make the verdict DECISIVE:
+//!
+//! 1. OWNERSHIP BY HIDE-DIFF. Run 1292's filter (clip_rect inside the
+//!    window's outer rect) MISCLASSIFIES main-window panel clips that fall
+//!    inside the floating window's rect — at the min screen the window
+//!    covers most of it, so transport/mixer galleys behind it read as
+//!    "owned" and pair up with FX text. Hiding via `set_visible` is NOT an
+//!    option for this surface: `dyn_set(Fx, false)` DESTROYS the editor
+//!    (v36: `fx_editor = None`, `true` is a no-op). The sweep instead
+//!    takes the editor OUT (`app.fx_editor.take()`), settles a frame with
+//!    it away, and puts it back — state-preserving (scroll, position and
+//!    the forced floor rect all survive; nothing in the main UI paints
+//!    off the editor's state). A galley/rect present at the same
+//!    (text, rounded rect) in the hidden frame belongs to the MAIN window;
+//!    the rest belongs to the FX window.
+//! 2. Z-ORDER BY SHAPE INDEX. Windows paint after the central panel, so a
+//!    MAIN glyph under an FX glyph (fx idx > main idx) is COVERED by the
+//!    floating window — correct z-order, the shipped t_04f29349 family,
+//!    NOT a defect of this surface. An FX–FX intersecting pair is the real
+//!    defect class this card hunts; a wrong-order MAIN–FX pair is too.
+//!
+//! SPILL category (kept as evidence): an FX galley whose visible rect is
+//! smaller than its full mesh rect. ScrollViewport clipping is normal
+//! scroll behavior; the one clipping DEFECT class this surface can have —
+//! a horizontal row past its width clipping trailing widgets OUT of
+//! existence — is checked by the STRIP PRESENT/ABSENT dump and gets its own
+//! pin (`v1045_native_fx_preset_strip_no_clip_at_floor`).
 use super::tests::{frame, headless_app, test_time};
 use super::*;
 
-/// (text, visible rect = mesh ∩ clip, clip rect, FULL mesh rect).
-type G = (String, egui::Rect, egui::Rect, egui::Rect);
-/// (fill-tag, absolute rect, clip) for the window's own non-text shapes.
-type R = (String, egui::Rect, egui::Rect);
+/// (text, visible rect = mesh ∩ clip, FULL mesh rect, shape index).
+type G = (String, egui::Rect, egui::Rect, usize);
+/// (fill-tag, absolute rect, shape index) for the screen's non-text shapes.
+type R = (String, egui::Rect, usize);
 
-/// One frame -> visible text galleys + non-text rect shapes of the screen.
+/// One frame -> visible text galleys + non-text rect shapes, with shape
+/// indices (draw order = z-order ground truth).
 fn meshes(app: &mut App, ctx: &egui::Context, sz: egui::Vec2, events: Vec<egui::Event>) -> (Vec<G>, Vec<R>) {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
@@ -42,7 +56,7 @@ fn meshes(app: &mut App, ctx: &egui::Context, sz: egui::Vec2, events: Vec<egui::
     let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
     let mut glyphs: Vec<G> = Vec::new();
     let mut rects: Vec<R> = Vec::new();
-    for cs in &out.shapes {
+    for (i, cs) in out.shapes.iter().enumerate() {
         match &cs.shape {
             egui::epaint::Shape::Text(t) => {
                 let mb = t.galley.mesh_bounds;
@@ -55,13 +69,13 @@ fn meshes(app: &mut App, ctx: &egui::Context, sz: egui::Vec2, events: Vec<egui::
                 if vis.is_negative() || vis.width() < 0.5 || vis.height() < 0.5 {
                     continue;
                 }
-                glyphs.push((t.galley.text().trim().to_string(), vis, cs.clip_rect, full));
+                glyphs.push((t.galley.text().trim().to_string(), vis, full, i));
             }
             egui::epaint::Shape::Rect(cr) => {
                 if cr.rect.width() < 0.5 || cr.rect.height() < 0.5 {
                     continue;
                 }
-                rects.push((format!("rect:{:?}", cr.fill), cr.rect, cs.clip_rect));
+                rects.push((format!("rect:{:?}", cr.fill), cr.rect, i));
             }
             _ => {}
         }
@@ -92,78 +106,180 @@ fn wheel(p: egui::Pos2, dy: f32) -> Vec<egui::Event> {
     ]
 }
 
-/// Owned galleys + rects of one surface; overlap evidence dump. Returns
-/// (owned glyph count, glyph overlap pairs, rect partial pairs).
-fn report(tag: &str, t: &(Vec<G>, Vec<R>), outer: egui::Rect) -> (usize, usize, usize) {
-    let (glyphs, rects) = t;
-    let owned: Vec<&G> = glyphs
-        .iter()
-        .filter(|(_, _, c, _)| outer.expand(1.0).contains_rect(*c))
-        .collect();
-    let spill: Vec<&G> = glyphs
-        .iter()
-        .filter(|(s, v, c, f)| {
-            !outer.expand(1.0).contains_rect(*c)
-                && !f.intersect(outer.expand(4.0)).is_negative()
-                && !v.is_negative()
-        })
-        .collect();
-    let owned_r: Vec<&R> = rects
-        .iter()
-        .filter(|(_, _, c)| outer.expand(1.0).contains_rect(*c))
-        .collect();
-    let mut pairs = 0;
-    for i in 0..owned.len() {
-        for j in (i + 1)..owned.len() {
-            let (sa, ra, _, _) = owned[i];
-            let (sb, rb, _, _) = owned[j];
+/// Rounded identity key: (text, vis rect) for a galley, (fill tag, rect)
+/// for a shape — must match between the base and the shifted frame for the
+/// item to count as MAIN-window content.
+fn gkey(g: &G) -> (String, [i32; 4]) {
+    (
+        g.0.clone(),
+        [
+            g.1.min.x.round() as i32,
+            g.1.min.y.round() as i32,
+            g.1.max.x.round() as i32,
+            g.1.max.y.round() as i32,
+        ],
+    )
+}
+
+fn rkey(r: &R) -> (String, [i32; 4]) {
+    (
+        r.0.clone(),
+        [
+            r.1.min.x.round() as i32,
+            r.1.min.y.round() as i32,
+            r.1.max.x.round() as i32,
+            r.1.max.y.round() as i32,
+        ],
+    )
+}
+
+/// Ownership split of one settled frame against the shifted frame:
+/// (fx galleys, main galleys, fx rects, main rects).
+fn split<'a>(
+    open: &'a (Vec<G>, Vec<R>),
+    shifted: &'a (Vec<G>, Vec<R>),
+) -> (Vec<&'a G>, Vec<&'a G>, Vec<&'a R>, Vec<&'a R>) {
+    let hkeys: std::collections::HashSet<_> = shifted.0.iter().map(gkey).collect();
+    let rkeys: std::collections::HashSet<_> = shifted.1.iter().map(rkey).collect();
+    let mut fx_g: Vec<&G> = Vec::new();
+    let mut main_g: Vec<&G> = Vec::new();
+    for g in &open.0 {
+        if hkeys.contains(&gkey(g)) {
+            main_g.push(g);
+        } else {
+            fx_g.push(g);
+        }
+    }
+    let mut fx_r: Vec<&R> = Vec::new();
+    let mut main_r: Vec<&R> = Vec::new();
+    for r in &open.1 {
+        if rkeys.contains(&rkey(r)) {
+            main_r.push(r);
+        } else {
+            fx_r.push(r);
+        }
+    }
+    (fx_g, main_g, fx_r, main_r)
+}
+
+fn alpha_of(tag: &str) -> u8 {
+    tag.split("a: ")
+        .nth(1)
+        .and_then(|s| s.split(|c| c == '}' || c == ' ' || c == ',').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(255)
+}
+
+/// Classify one settled frame. Returns (fx-galley count, defects). Defects
+/// are DECISIVE findings only: FX–FX intersecting glyph pairs, wrong-order
+/// MAIN–FX pairs, opaque FX–FX rect partials. Everything else prints as
+/// evidence (COVERED z-order pairs, transparent chrome, SPILL galleys,
+/// STRIP presence) for the card's pair table.
+fn audit(tag: &str, open: &(Vec<G>, Vec<R>), shifted: &(Vec<G>, Vec<R>)) -> (usize, Vec<String>) {
+    let (fx_g, main_g, fx_r, main_r) = split(open, shifted);
+    let mut defects: Vec<String> = Vec::new();
+
+    for i in 0..fx_g.len() {
+        for j in (i + 1)..fx_g.len() {
+            let (sa, ra, _, _) = fx_g[i];
+            let (sb, rb, _, _) = fx_g[j];
             if ra.shrink(0.5).intersects(rb.shrink(0.5)) {
-                pairs += 1;
-                eprintln!("v1045 OVERLAP {tag}: {sa:?} {ra:?} <> {sb:?} {rb:?}");
+                defects.push(format!("FX-FX glyphs {sa:?} {ra:?} <> {sb:?} {rb:?}"));
             }
         }
     }
-    // v1033 partial-intersection law: both rects intersect (shrunk 0.5) and
-    // NEITHER contains the other = widget-on-widget defect. Transparent
-    // rects (alpha 0) are interaction chrome (scrollbar strips) -> evidence
-    // only, never asserted.
-    let alpha_of = |tag: &str| -> u8 {
-        tag.split("a: ")
-            .nth(1)
-            .and_then(|s| s.split(|c| c == '}' || c == ' ' || c == ',').next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(255)
-    };
-    let mut partial = 0;
-    for i in 0..owned_r.len() {
-        for j in (i + 1)..owned_r.len() {
-            let (ta, ra, _) = owned_r[i];
-            let (tb, rb, _) = owned_r[j];
+    for a in main_g.iter().copied() {
+        for b in fx_g.iter().copied() {
+            let (sa, ra, _, ia) = a;
+            let (sb, rb, _, ib) = b;
+            if ra.shrink(0.5).intersects(rb.shrink(0.5)) {
+                if *ib > *ia {
+                    eprintln!(
+                        "v1045 COVERED {tag}: main {sa:?} {ra:?} (idx {}) under fx {sb:?} {rb:?} (idx {})",
+                        ia, ib
+                    );
+                } else {
+                    defects.push(format!(
+                        "z-order: main {sa:?} {ra:?} (idx {ia}) paints OVER fx {sb:?} {rb:?} (idx {ib})"
+                    ));
+                }
+            }
+        }
+    }
+
+    // v1033 partial-intersection law: intersect (shrunk 0.5) + neither
+    // contains the other = widget-on-widget defect. Alpha-0 rects are
+    // interaction chrome (scrollbar strips) -> evidence only.
+    for i in 0..fx_r.len() {
+        for j in (i + 1)..fx_r.len() {
+            let (ta, ra, _) = fx_r[i];
+            let (tb, rb, _) = fx_r[j];
             let a = ra.shrink(0.5);
             let b = rb.shrink(0.5);
             if !a.intersects(b) || a.contains_rect(*rb) || b.contains_rect(*ra) {
                 continue;
             }
             if alpha_of(ta) == 0 || alpha_of(tb) == 0 {
-                eprintln!("v1045 TRANSP {tag}: {ta} {ra:?} <> {tb} {rb:?} (interaction chrome, evidence only)");
+                eprintln!("v1045 TRANSP {tag}: {ta} {ra:?} <> {tb} {rb:?} (chrome, evidence)");
                 continue;
             }
-            partial += 1;
-            eprintln!("v1045 PARTIAL {tag}: {ta} {ra:?} <> {tb} {rb:?}");
+            defects.push(format!("FX-FX rect partial {ta} {ra:?} <> {tb} {rb:?}"));
         }
     }
-    for (s, v, _, f) in &owned {
-        eprintln!("v1045 GALLEY {tag} | owned | {s:?} | vis {v:?} | full {f:?}");
+    for a in main_r.iter().copied() {
+        for b in fx_r.iter().copied() {
+            let (ta, ra, ia) = a;
+            let (tb, rb, ib) = b;
+            let a2 = ra.shrink(0.5);
+            let b2 = rb.shrink(0.5);
+            if !a2.intersects(b2) || a2.contains_rect(*rb) || b2.contains_rect(*ra) {
+                continue;
+            }
+            if alpha_of(ta) == 0 || alpha_of(tb) == 0 {
+                continue;
+            }
+            if *ib > *ia {
+                eprintln!(
+                    "v1045 COVERED {tag}: main rect {ta} {ra:?} (idx {}) under fx {tb} {rb:?} (idx {})",
+                    ia, ib
+                );
+            } else {
+                defects.push(format!(
+                    "z-order rect: main {ta} {ra:?} (idx {ia}) over fx {tb} {rb:?} (idx {ib})"
+                ));
+            }
+        }
     }
-    for (s, v, c, f) in &spill {
-        eprintln!("v1045 GALLEY {tag} | SPILL | {s:?} | vis {v:?} | clip {c:?} | full {f:?}");
+
+    for (s, v, f, _) in &fx_g {
+        if *v != *f {
+            eprintln!("v1045 SPILL {tag} | {s:?} | vis {v:?} | full {f:?}");
+        }
     }
-    eprintln!(
-        "v1045 {tag}: {} owned, {} spill, {pairs} glyph pairs, {partial} rect-partials, outer {outer:?}",
-        owned.len(),
-        spill.len()
-    );
-    (owned.len(), pairs, partial)
+    // Preset-strip presence evidence: a horizontal row past its width clips
+    // trailing widgets OUT of existence (no galley at all), so their absence
+    // IS the clipping defect signature.
+    for want in ["Save", "Delete"] {
+        let present = fx_g.iter().any(|(s, _, _, _)| s == want);
+        eprintln!("v1045 STRIP {tag}: {want} {}", if present { "PRESENT" } else { "ABSENT" });
+    }
+    if fx_g.len() < 4 {
+        // DIAG: ownership floor failed — dump both frames' galley inventory.
+        eprintln!(
+            "v1045 DIAG {tag}: open={} shifted={} fx={} main={}",
+            open.0.len(),
+            shifted.0.len(),
+            fx_g.len(),
+            main_g.len()
+        );
+        for (s, v, _, i) in open.0.iter().take(14) {
+            eprintln!("v1045 DIAG {tag} open galley {s:?} idx {i} vis {v:?}");
+        }
+        for (s, v, _, i) in shifted.0.iter().take(14) {
+            eprintln!("v1045 DIAG {tag} shifted galley {s:?} idx {i} vis {v:?}");
+        }
+    }
+    (fx_g.len(), defects)
 }
 
 fn fx_slot(app: &App) -> usize {
@@ -182,14 +298,31 @@ fn seed_stem(app: &mut App, stem: &str, src: &str) {
     }
 }
 
+/// v305 law: the STORE is the source of truth — write the rect into the
+/// store first, THEN stage the request (run 1292 staged only and the floor
+/// never applied).
+fn force_rect(app: &mut App, idx: usize, r: [f32; 4]) {
+    *win_rect_mut(app, idx) = r;
+    app.request_float_rect(idx, r);
+}
+
+/// Settle one frame with the FX editor taken out (MAIN-only reference),
+/// then put it back. State-preserving hide — see the module doc.
+fn hide_settle(app: &mut App, ctx: &egui::Context, sz: egui::Vec2) -> (Vec<G>, Vec<R>) {
+    let saved = app.fx_editor.take();
+    let t = settle(app, ctx, sz);
+    app.fx_editor = saved;
+    t
+}
+
 const SIZES: [(&str, f32, f32); 3] =
     [("default", 1440.0, 853.0), ("fold853", 853.0, 600.0), ("min", 560.0, 380.0)];
 
 /// The card's size list over both bundled flavours: an AUTO effect (chorus,
 /// 9 params incl. a log-scale tone) and a CUSTOM-GUI effect (autopan, enum
-/// params, script-painted canvas). Probe build: dumps every owned/spill
-/// galley, every overlap and every rect partial, and COLLECTS all failures
-/// so one run yields the full evidence (assert only at the end).
+/// params, script-painted canvas). Probe build: dumps COVERED/TRANSP/SPILL/
+/// STRIP evidence and COLLECTS all decisive defects so one run yields the
+/// full pair table (assert only at the end).
 #[test]
 fn v1045_probe_native_fx_overlap_sweep() {
     let mut failures: Vec<String> = Vec::new();
@@ -211,44 +344,53 @@ fn v1045_probe_native_fx_overlap_sweep() {
                 frame(&mut app, &ctx, vec![]);
                 app.open_fx_editor(0, 0);
                 let sz = egui::vec2(w, h);
-                let t = settle(&mut app, &ctx, sz);
+                let mut t = settle(&mut app, &ctx, sz);
                 let idx = fx_slot(&app);
-                let t = if ww > 0.0 {
-                    let r = app.dyn_wins[idx - 4].rect;
-                    app.request_float_rect(idx, [r[0], r[1], ww, wh]);
-                    settle(&mut app, &ctx, sz)
-                } else {
-                    t
-                };
-                let outer = {
+                let base = {
                     let r = app.dyn_rect(idx).expect("fx window rect");
-                    egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+                    if ww > 0.0 {
+                        let forced = [r[0], r[1], ww, wh];
+                        force_rect(&mut app, idx, forced);
+                        t = settle(&mut app, &ctx, sz);
+                        let r2 = app.dyn_rect(idx).expect("fx window rect");
+                        assert!(
+                            (r2[2] - ww).abs() < 1.0 && (r2[3] - wh).abs() < 1.0,
+                            "floor resize did not apply: {r2:?} wanted w={ww} h={wh}"
+                        );
+                        r2
+                    } else {
+                        r
+                    }
                 };
+                // TOP state: base frame + hidden reference frame.
+                let hidden = hide_settle(&mut app, &ctx, sz);
                 let tag = format!("{stem}-{label}-{wl}-top");
-                let (n, pairs, partial) = report(&tag, &t, outer);
-                assert!(n >= 8, "{tag}: ownership floor, got {n}");
-                if pairs > 0 || partial > 0 {
-                    failures.push(format!("{tag}: {pairs} glyph pairs, {partial} rect-partials"));
-                }
+                let (n, mut defs) = audit(&tag, &t, &hidden);
+                assert!(n >= 8, "{tag}: fx-ownership floor, got {n}");
+                failures.append(&mut defs);
+
+                // Wheel over the WINDOW (not the screen centre — at the
+                // default/fold screens the window sits top-left and a
+                // centre-pointer wheel would scroll the MAIN window).
+                let outer = egui::Rect::from_min_size(
+                    egui::pos2(base[0], base[1]),
+                    egui::vec2(base[2], base[3]),
+                );
                 for _ in 0..30 {
                     meshes(&mut app, &ctx, sz, wheel(outer.center(), -120.0));
                 }
+                // BOTTOM state: scrolled base frame + hidden reference.
                 let t = settle(&mut app, &ctx, sz);
-                let outer = {
-                    let r = app.dyn_rect(idx).expect("fx window rect");
-                    egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
-                };
+                let hidden = hide_settle(&mut app, &ctx, sz);
                 let tag = format!("{stem}-{label}-{wl}-bottom");
-                let (n, pairs, partial) = report(&tag, &t, outer);
-                assert!(n >= 4, "{tag}: ownership floor, got {n}");
-                if pairs > 0 || partial > 0 {
-                    failures.push(format!("{tag}: {pairs} glyph pairs, {partial} rect-partials"));
-                }
+                let (n, mut defs) = audit(&tag, &t, &hidden);
+                assert!(n >= 4, "{tag}: fx-ownership floor, got {n}");
+                failures.append(&mut defs);
             }
         }
     }
     assert!(
         failures.is_empty(),
-        "v1045 overlap failures (see the OVERLAP/PARTIAL dumps above): {failures:?}"
+        "v1045 overlap failures (see the dumps above): {failures:?}"
     );
 }
