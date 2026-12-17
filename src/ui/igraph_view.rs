@@ -570,10 +570,30 @@ fn body(ui: &mut egui::Ui, app: &mut App) {
     });
     ui.separator();
     match mode {
-        GraphMode::NoGraph => degraded(ui, app),
+        // v1036: the WASAPI sibling/device lists are unbounded (one row per
+        // device / instance) - the same shared scroll, vertical only (the
+        // copy wraps), no bar while the lists fit.
+        GraphMode::NoGraph => {
+            let max_h = ui.available_height().max(80.0);
+            let out = kit::solid_scroll(
+                ui,
+                |a| {
+                    a.id_salt("igraph_degraded_scroll")
+                        .max_height(max_h)
+                        .hscroll(false)
+                        .auto_shrink([false, true])
+                },
+                |ui| degraded(ui, app),
+            );
+            super::publish_scroll_extent(ui.ctx(), IGRAPH_DEGRADED_EXTENT, &out);
+        }
         GraphMode::Live => live(ui, app),
     }
 }
+
+/// v1036: scroll-extent keys for the v1036 pins (content, viewport).
+pub(super) const IGRAPH_SCROLL_EXTENT: &str = "igraph_scroll_extent";
+pub(super) const IGRAPH_DEGRADED_EXTENT: &str = "igraph_degraded_extent";
 
 /// WASAPI degraded view (doc § 10): sibling list + the honest explanation.
 fn degraded(ui: &mut egui::Ui, app: &mut App) {
@@ -663,11 +683,14 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
     let (placed, geos, size) = layout(&snap, cols, show_midi);
     let legend_h = ui.text_style_height(&egui::TextStyle::Small) * 3.0;
     let avail = (ui.available_height() - legend_h).max(80.0);
-    egui::ScrollArea::both()
-        .id_salt("igraph_scroll")
-        .max_height(avail)
-        .auto_shrink([false, true])
-        .show(ui, |ui| canvas(ui, &snap, &placed, &geos, size));
+    // v1036 (card t_433f7af3, law 6): the shared `kit::solid_scroll` (was a
+    // themed raw ScrollArea::both) - bars only while the canvas overflows.
+    let out = kit::solid_scroll(
+        ui,
+        |a| a.id_salt("igraph_scroll").max_height(avail).auto_shrink([false, true]),
+        |ui| canvas(ui, &snap, &placed, &geos, size),
+    );
+    super::publish_scroll_extent(ui.ctx(), IGRAPH_SCROLL_EXTENT, &out);
     ui.add_space(4.0);
     ui.label(egui::RichText::new(LEGEND).weak().small());
 }

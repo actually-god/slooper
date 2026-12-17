@@ -35186,6 +35186,31 @@ fn native_member_container(app: &App, idx: usize) -> Option<u64> {
 /// Enter runs the selected row, Up/Down move, Esc or a click outside
 /// closes. Same v18 authority rule as `win_menu_pass`: the App flag is the
 /// state, the egui Window merely renders it.
+/// v1036 (card t_433f7af3): small-dialog scroll geometry, single homes.
+/// Palette list: never taller than the room under its cursor (minus this
+/// pad for the window frame) and never shorter than the floor.
+const PALETTE_BOTTOM_PAD: f32 = 16.0;
+const PALETTE_MIN_LIST_H: f32 = 60.0;
+/// Window menu: the body scrolls once it outgrows the viewport minus the
+/// title bar + frame.
+const WIN_MENU_CHROME_H: f32 = 48.0;
+const PALETTE_SCROLL_EXTENT: &str = "palette_scroll_extent";
+const WIN_MENU_SCROLL_EXTENT: &str = "win_menu_scroll_extent";
+/// v1036: publish (content size, viewport size) of a dialog's scroll area
+/// for the v1036 pins (the v596 SE_SCROLL_EXTENT idiom).
+pub(crate) fn publish_scroll_extent<R>(
+    ctx: &egui::Context,
+    key: &str,
+    o: &egui::scroll_area::ScrollAreaOutput<R>,
+) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(key), (o.content_size, o.inner_rect.size()));
+        // the wheel probe of the v1036 pins: where the viewport sits and how
+        // far it has scrolled (proves the area is SCROLLABLE, not merely clipped)
+        d.insert_temp(egui::Id::new((key, "probe")), (o.inner_rect.center(), o.state.offset));
+    });
+}
+
 fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     enum Act {
         ToggleWin(usize),
@@ -35342,10 +35367,22 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 *s = nsel;
             }
             ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+            // v1036 (card t_433f7af3, law 6): the list rides the shared
+            // `kit::solid_scroll` (was a themed raw ScrollArea) and its
+            // height is capped by the room BELOW the cursor as well as the
+            // old 320 px: at the 780x480 window floor the fixed 320 ended
+            // at 482 px - the last rows sat off-screen with no bar.
+            let list_h = (ui.ctx().content_rect().max.y - ui.cursor().min.y - PALETTE_BOTTOM_PAD)
+                .clamp(PALETTE_MIN_LIST_H, 320.0);
+            let out = crate::kit::solid_scroll(
+                ui,
+                |a| {
+                    a.id_salt("palette_scroll")
+                        .max_height(list_h)
+                        .hscroll(false)
+                        .auto_shrink([false, false])
+                },
+                |ui| {
                     for (n, (label, hint, _)) in rows.iter().enumerate() {
                         let row = ui.add(
                             egui::Button::selectable(n == nsel, format!("{label}  \u{b7}  {hint}"))
@@ -35358,7 +35395,9 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                     if rows.is_empty() {
                         ui.label(RichText::new("no matching command").weak());
                     }
-                });
+                },
+            );
+            publish_scroll_extent(ui.ctx(), PALETTE_SCROLL_EXTENT, &out);
         });
     if let Some(r) = resp {
         let rect = r.response.rect;
@@ -35464,7 +35503,22 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
         .collapsible(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
-            window_slot_menu(ui, app, idx, &mut done);
+            // v1036 (card t_433f7af3, law 6): the entries scroll on the
+            // shared `kit::solid_scroll` once they outgrow the viewport
+            // (dock edges + tab-merge rows grow with the window count);
+            // no bar while they fit.
+            let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
+            let out = crate::kit::solid_scroll(
+                ui,
+                |a| {
+                    a.id_salt("win_menu_scroll")
+                        .max_height(max_h)
+                        .hscroll(false)
+                        .auto_shrink([true, true])
+                },
+                |ui| window_slot_menu(ui, app, idx, &mut done),
+            );
+            publish_scroll_extent(ui.ctx(), WIN_MENU_SCROLL_EXTENT, &out);
         });
     if let Some(r) = resp {
         let rect = r.response.rect;
@@ -130987,6 +131041,9 @@ mod tests {
 
     // v1011: hosted-plugin PARAMETERS window header consolidation.
     include!("ui/v1011_params_header_tests.rs");
+
+    // v1036: small dialogs / popups scroll sweep (card t_433f7af3).
+    include!("ui/v1036_dialogs_scroll_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
