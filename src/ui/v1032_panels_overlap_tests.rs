@@ -31,7 +31,13 @@ fn meshes(app: &mut App, ctx: &egui::Context, sz: egui::Vec2, events: Vec<egui::
                     return None;
                 }
                 let r = egui::Rect::from_min_max(t.pos + mb.min.to_vec2(), t.pos + mb.max.to_vec2());
-                Some((t.galley.text().trim().to_string(), r, cs.clip_rect))
+                // VISIBLE glyphs only: a row half-scrolled under a ScrollArea
+                // fold paints (egui emits the shape) but is clipped away.
+                let vis = r.intersect(cs.clip_rect);
+                if vis.is_negative() || vis.width() < 0.5 || vis.height() < 0.5 {
+                    return None;
+                }
+                Some((t.galley.text().trim().to_string(), vis, cs.clip_rect))
             }
             _ => None,
         })
@@ -206,6 +212,15 @@ fn v1032_asset_rack_overlap_sweep() {
         f.rescan();
         app.rack.push(f);
         app.rack_files_gen = app.rack_files_gen.wrapping_add(1);
+        // A long-named PROJECT asset (pinned section row, same badge seam).
+        let pa = crate::assets::Asset::audio(
+            app.assets.len() as u32,
+            "a-very-long-project-asset-take-name-that-overflows-the-rack-row-width".into(),
+            std::path::PathBuf::from("/nonexistent/proj-take.wav"),
+            Arc::from(vec![0.0f32; 16]),
+            true,
+        );
+        app.assets.push(pa.mark_project());
         app.show_rack = true;
         let sz = egui::vec2(w, h);
         let t = settle(&mut app, &ctx, sz);
