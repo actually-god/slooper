@@ -15947,7 +15947,7 @@ impl App {
         // one-line status at the bottom of a fullscreen DAW was missed, and
         // the button "seemed to do nothing at all".
         if let Some(note) = self.drum_commit_note.clone() {
-            egui::Window::new("drums: commit to track")
+            egui::Window::new(crate::kit::dialog_title("drums: commit to track"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -30268,7 +30268,7 @@ impl App {
             // With it, a fresh request re-opens, and X-close clears the
             // field here so state and memory agree.
             let mut open = true;
-            let resp = egui::Window::new(crate::automation::describe_target(&target))
+            let resp = egui::Window::new(crate::kit::dialog_title(crate::automation::describe_target(&target)))
                 .id(egui::Id::new("value_menu"))
                 .open(&mut open)
                 .fixed_pos(pos)
@@ -30301,7 +30301,7 @@ impl App {
             let mut apply = false;
             let mut cancel = false;
             let mut open = true;
-            egui::Window::new("Rename asset")
+            egui::Window::new(crate::kit::dialog_title("Rename asset"))
                 .id(egui::Id::new("rack_rename_win"))
                 .default_pos([420.0, 300.0])
                 .default_size([300.0, 110.0])
@@ -30309,11 +30309,8 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(RichText::new(path.as_str()).weak().small());
-                    let re = ui.add_sized(
-                        egui::vec2(260.0, 22.0),
-                        egui::TextEdit::singleline(&mut draft).font(egui::TextStyle::Monospace),
-                    );
+                    ui.label(crate::kit::dialog_note(path.as_str()));
+                    let re = crate::kit::dialog_field(ui, &mut draft, 260.0, false, None);
                     if focus {
                         re.request_focus();
                         if let Some(d) = self.rack_rename.as_mut() {
@@ -30345,20 +30342,15 @@ impl App {
             let mut create = false;
             let mut cancel = false;
             let mut open = true;
-            egui::Window::new("New sub-folder")
+            egui::Window::new(crate::kit::dialog_title("New sub-folder"))
                 .id(egui::Id::new("rack_newsub_win"))
                 .resizable(false)
                 .open(&mut open)
                 .show(ui.ctx(), |ui| {
                     if let Some(root) = self.rack.get(fi).map(|f| f.path.clone()) {
-                        ui.label(RichText::new(root).weak().small());
+                        ui.label(crate::kit::dialog_note(root));
                     }
-                    let re = ui.add_sized(
-                        egui::vec2(260.0, 22.0),
-                        egui::TextEdit::singleline(&mut draft)
-                            .font(egui::TextStyle::Monospace)
-                            .hint_text("kit/greens ('/' nests)"),
-                    );
+                    let re = crate::kit::dialog_field(ui, &mut draft, 260.0, false, Some("kit/greens ('/' nests)"));
                     re.request_focus();
                     if ui.button("Create").on_hover_text("create the sub-folder").clicked() {
                         create = true;
@@ -30394,7 +30386,7 @@ impl App {
             let mut apply = false;
             let mut cancel = false;
             let mut open = true;
-            egui::Window::new(format!("Set value \u{b7} {title}"))
+            egui::Window::new(crate::kit::dialog_title(format!("Set value \u{b7} {title}")))
                 .id(egui::Id::new("value_dialog"))
                 .default_pos([420.0, 300.0])
                 .default_size([280.0, 90.0])
@@ -30402,15 +30394,10 @@ impl App {
                 .collapsible(false)
                 .resizable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.label(
-                        RichText::new(format!("Value in {unit} \u{b7} Enter applies, Esc cancels"))
-                            .weak()
-                            .small(),
-                    );
-                    let re = ui.add_sized(
-                        egui::vec2(240.0, 22.0),
-                        egui::TextEdit::singleline(&mut txt).font(egui::TextStyle::Monospace),
-                    ).on_hover_text(format!(
+                    ui.label(crate::kit::dialog_note(format!(
+                        "Value in {unit} \u{b7} Enter applies, Esc cancels"
+                    )));
+                    let re = crate::kit::dialog_field(ui, &mut txt, 240.0, true, None).on_hover_text(format!(
                         "{title} \u{b7} type an exact value in {unit}; Enter applies, Esc cancels"
                     ));
                     if self.value_dialog_focus {
@@ -35331,7 +35318,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     let vp = ui.ctx().input(|i| i.viewport_rect());
     let mut open = true;
     let mut click_run: Option<usize> = None;
-    let resp = egui::Window::new(RichText::new("commands \u{b7} Enter run \u{b7} Esc close"))
+    let resp = egui::Window::new(crate::kit::dialog_title("commands \u{b7} Enter run \u{b7} Esc close"))
         .id(egui::Id::new("slooper_palette"))
         .open(&mut open)
         .fixed_pos(egui::pos2(((vp.width() - 470.0) * 0.5).max(8.0), 80.0))
@@ -35479,7 +35466,7 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     app.win_menu_armed = true;
     let mut open = true;
     let mut done = false;
-    let resp = egui::Window::new(RichText::new("window menu").strong())
+    let resp = egui::Window::new(crate::kit::dialog_title("window menu"))
         .id(egui::Id::new("slooper_win_slot_menu"))
         .open(&mut open)
         .fixed_pos(egui::pos2(pos[0], pos[1]))
@@ -46553,7 +46540,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
     if app.knob_learn.is_none() {
         return;
     }
-    egui::Window::new("Learn knob")
+    egui::Window::new(crate::kit::dialog_title("Learn knob"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -46580,16 +46567,11 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                 let axis = kl.bind.axis_label();
                 if !kl.has_axis {
                     ui.label("1. Move the knob or slider you want to bind.");
-                    ui.label(
-                        RichText::new(
-                            "The axis is the message TYPE + CHANNEL; its data byte (0-127) \
-                             is the value that gets learned. Waiting for the control's \
-                             first message\u{2026}",
-                        )
-                        .weak()
-                        .small()
-                        .italics(),
-                    );
+                    ui.label(crate::kit::dialog_note(
+                        "The axis is the message TYPE + CHANNEL; its data byte (0-127) \
+                         is the value that gets learned. Waiting for the control's \
+                         first message\u{2026}",
+                    ));
                 } else if !kl.axis_locked {
                     ui.label(RichText::new(format!("1. Axis found: {axis}")).strong());
                     ui.label(
@@ -46597,25 +46579,17 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                             .monospace()
                             .small(),
                     );
-                    ui.label(
-                        RichText::new(
-                            "Wrong knob? Just move another one \u{2014} the axis follows the \
-                             most recent control until you lock it. Lock the axis when it \
-                             shows the type + channel you want.",
-                        )
-                        .weak()
-                        .small(),
-                    );
+                    ui.label(crate::kit::dialog_note(
+                        "Wrong knob? Just move another one \u{2014} the axis follows the \
+                         most recent control until you lock it. Lock the axis when it \
+                         shows the type + channel you want.",
+                    ));
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.button("Lock axis").on_hover_text("freeze the detected control type and channel").clicked() {
                             act = Act::LockAxis;
                         }
-                        ui.label(
-                            RichText::new("then capture the minimum")
-                                .weak()
-                                .small(),
-                        );
+                        ui.label(crate::kit::dialog_note("then capture the minimum"));
                     });
                 } else if !kl.locked {
                     ui.label(RichText::new(format!("2. Axis locked: {axis}")).strong());
@@ -46625,22 +46599,14 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                             act = Act::LockMin;
                         }
                     });
-                    ui.label(
-                        RichText::new(
-                            "Move the control to its LOWEST position \u{2014} the number \
-                             follows every message on this axis (any 0-127 value) \u{2014} \
-                             then Lock min.",
-                        )
-                        .weak()
-                        .small(),
-                    );
+                    ui.label(crate::kit::dialog_note(
+                        "Move the control to its LOWEST position \u{2014} the number \
+                         follows every message on this axis (any 0-127 value) \u{2014} \
+                         then Lock min.",
+                    ));
                 } else {
                     ui.label(RichText::new(format!("3. Axis locked: {axis}")).strong());
-                    ui.label(
-                        RichText::new(format!("minimum raw value: {} (locked)", kl.lo))
-                            .weak()
-                            .small(),
-                    );
+                    ui.label(crate::kit::dialog_note(format!("minimum raw value: {} (locked)", kl.lo)));
                     ui.horizontal(|ui| {
                         ui.label(format!("maximum raw value: {}", kl.hi));
                         let ok = kl.hi != kl.lo;
@@ -46661,7 +46627,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                     } else {
                         "Move the control to its HIGHEST position, then Finish.".to_string()
                     };
-                    ui.label(RichText::new(hint).weak().small());
+                    ui.label(crate::kit::dialog_note(hint));
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -130790,6 +130756,9 @@ mod tests {
 
     // v1036: small dialogs / popups scroll sweep (card t_433f7af3).
     include!("ui/v1036_dialogs_scroll_tests.rs");
+
+    // v1037: small dialogs / popups control-style sweep (card t_7132832b).
+    include!("ui/v1037_dialogs_style_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
