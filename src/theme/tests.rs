@@ -971,7 +971,7 @@ fn v302_theme_builtin_palette_equals_consts() {
 #[test]
 fn v302_theme_empty_resolved_apply_is_noop() {
     // Law 9: an empty theme (no tokens) leaves the Style bit-identical.
-    let ctx = Context::default();
+    let ctx = Context::default(); ctx.set_visuals(kit::dark_visuals());
     let before: Style = (*ctx.global_style()).clone();
     let mut st = before.clone();
     apply(&mut st, &empty_resolved());
@@ -994,7 +994,7 @@ fn v302_theme_apply_then_restore_style_equal() {
     let flat = entries.iter().find(|e| e.id == "flat").expect("flat discovered");
     assert!(flat.valid, "{:?}", flat.first_error());
 
-    let ctx = Context::default();
+    let ctx = Context::default(); ctx.set_visuals(kit::dark_visuals());
     let before: Style = (*ctx.global_style()).clone();
     let mut ts = ThemeState::default();
     assert!(ts.sync(&ctx, false, "flat").is_none(), "valid theme applies silently");
@@ -1342,7 +1342,7 @@ fn v302_theme_unavailable_keeps_builtin() {
     // built-in with a stated message.
     let _dir = ThemesDir::new("unavail");
     set_registry(vec![]);
-    let ctx = Context::default();
+    let ctx = Context::default(); ctx.set_visuals(kit::dark_visuals());
     let before: Style = (*ctx.global_style()).clone();
     let mut ts = ThemeState::default();
     let msg = ts.sync(&ctx, false, "ghost");
@@ -1527,7 +1527,7 @@ fn v302_theme_no_theme_env() {
     )
     .unwrap();
     rescan(&d);
-    let ctx = Context::default();
+    let ctx = Context::default(); ctx.set_visuals(kit::dark_visuals());
     let before: Style = (*ctx.global_style()).clone();
     let mut ts = ThemeState::with_no_theme(true);
     assert!(ts.sync(&ctx, false, "x").is_none());
