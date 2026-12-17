@@ -131152,9 +131152,8 @@ mod tests {
     // v1042: file dialogs label/control alignment sweep (card t_0b6e014d).
     include!("ui/v1042_file_dialogs_align_tests.rs");
 
-    // v1044: TEMP measurement probe (dialogs-misc-align card).
-    include!("ui/v1044_probe_tests.rs");
-    include!("ui/v1044_probe2_tests.rs");
+    // v1044: dialogs-misc label/control alignment sweep (card t_8c1a4cd6).
+    include!("ui/v1044_dialogs_misc_align_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
