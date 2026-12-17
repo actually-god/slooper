@@ -11979,7 +11979,7 @@ impl App {
                         .on_hover_text("play forward, then the mirror, back-to-back");
                 });
                 ui.horizontal(|ui| {
-                    crate::kit::caption(ui, "pitch", false);
+                    crate::kit::caption_cell(ui, "pitch", crate::kit::SE_CAPTION_COL_W);
                     ui.add(
                         egui::DragValue::new(&mut ed.pitch_cents)
                             .range(-2400.0..=2400.0)
@@ -12003,7 +12003,7 @@ impl App {
                         .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
                 });
                 ui.horizontal(|ui| {
-                    crate::kit::caption(ui, "bend start", false);
+                    crate::kit::caption_cell(ui, "bend start", crate::kit::SE_CAPTION_COL_W);
                     ui.add(
                         egui::DragValue::new(&mut ed.bend_start_cents)
                             .range(-2400.0..=2400.0)
@@ -12025,7 +12025,7 @@ impl App {
                 ui.separator();
                 let fade_ui = |ui: &mut egui::Ui, label: &str, ms: &mut f32, c: &mut SeCurve| {
                     ui.horizontal(|ui| {
-                        crate::kit::caption(ui, label, false);
+                        crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W);
                         ui.add(
                             egui::DragValue::new(ms)
                                 .range(0.0..=60_000.0)
@@ -12110,7 +12110,7 @@ impl App {
                     );
                 });
                 ui.horizontal(|ui| {
-                    crate::kit::caption(ui, "attack skip", false);
+                    crate::kit::caption_cell(ui, "attack skip", crate::kit::SE_CAPTION_COL_W);
                     ui.add(
                         egui::DragValue::new(&mut ed.attack_offset_ms)
                             .range(0.0..=60_000.0)
@@ -12136,7 +12136,7 @@ impl App {
                     ed.pitch_cents
                 ));
                 ui.horizontal(|ui| {
-                    crate::kit::caption(ui, "save as", false);
+                    crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
                     ui.add(egui::TextEdit::singleline(&mut self.se_name).desired_width(140.0))
                         // v178 (TS-023): leave it empty for the auto
                         // "<name> (edit)" stem — the box never said so.
@@ -82145,7 +82145,11 @@ mod tests {
 
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 9, "ten captions, including the shared fade row");
+        // v1030: five leading captions moved to the shared caption cell
+        // (pitch / bend start / attack skip / save as + the shared fade row);
+        // the four mid-row captions keep the natural-width kit caption.
+        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 4, "mid-row captions stay natural width");
+        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 5, "five leading captions ride the cell, including the shared fade row");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
@@ -82319,6 +82323,122 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         assert!(body.contains(concat!("kit::solid_", "scroll(")), "body uses the shared helper");
         assert!(body.contains(concat!("se_body_", "scroll")), "the ONE scroll id_salt");
+    }
+
+    /// v1030 (card t_6ccb67dc, UI sweep sampleedit-align): the Edit sample
+    /// window's labelled rows lay their leading caption in ONE fixed cell
+    /// (`kit::caption_cell`, SE_CAPTION_COL_W), so at every screen size (default
+    /// 1440x853, 853 fold, 780x480 app floor) (a) the six captions share one
+    /// left edge, (b) their FIRST control shares one x, (c) the second-column
+    /// captions (stretch / end / tail cut) and the fade curve pickers share one
+    /// x, (d) every caption sits on its control's vertical centre line, and
+    /// (e) no control in a row overlaps its neighbour. Measured from the
+    /// painted frame, never by re-calling the implementer.
+    #[test]
+    fn v1030_sample_edit_label_control_columns_align() {
+        for scr in [egui::vec2(1440.0, 853.0), egui::vec2(853.0, 853.0), egui::vec2(780.0, 480.0)] {
+            let mut app = headless_app("v1030al");
+            let ctx = egui::Context::default();
+            let _key = v63_open_editor(&mut app, &ctx, "v1030al");
+            app.sample_rate = 48_000;
+            ctx.global_style_mut(|s| s.animation_time = 0.0);
+            let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+            let mut rects: Vec<egui::Rect> = Vec::new();
+            for _ in 0..6 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, scr)),
+                    time: Some(test_time()),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+                texts.clear();
+                rects.clear();
+                for cs in out.shapes.iter() {
+                    match &cs.shape {
+                        egui::epaint::Shape::Rect(r) if r.rect.height() > 14.0 && r.rect.height() < 22.0 => rects.push(r.rect),
+                        egui::epaint::Shape::Text(t) => {
+                            let g = t.galley.rect;
+                            texts.push((
+                                t.galley.text().trim().to_string(),
+                                egui::Rect::from_min_max(t.pos + g.min.to_vec2(), t.pos + g.max.to_vec2()),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+                out.textures_delta.clear();
+            }
+            let cap = |name: &str| -> egui::Rect {
+                texts
+                    .iter()
+                    .find(|(t, r)| t == name && r.height() <= 11.0)
+                    .unwrap_or_else(|| panic!("caption {name:?} paints at {scr:?}"))
+                    .1
+            };
+            let names = ["pitch", "bend start", "fade in", "fade out", "attack skip", "save as"];
+            let x0 = cap("pitch").min.x;
+            let mut first_x: Option<f32> = None;
+            for n in names {
+                let c = cap(n);
+                // (a) one left edge
+                assert!((c.min.x - x0).abs() <= 1.0, "{n}: caption x {} vs {x0} at {scr:?}", c.min.x);
+                // the row's controls, left to right, on this caption's centre line
+                let mut row: Vec<egui::Rect> = rects
+                    .iter()
+                    .copied()
+                    .filter(|r| r.min.x > c.min.x + 1.0 && (r.center().y - c.center().y).abs() <= 3.0)
+                    .collect();
+                row.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+                let first = row.first().unwrap_or_else(|| panic!("{n}: a control follows at {scr:?}"));
+                // (b) one first-control column
+                let fx = *first_x.get_or_insert(first.min.x);
+                assert!((first.min.x - fx).abs() <= 1.0, "{n}: first control x {} vs {fx} at {scr:?}", first.min.x);
+                // (d) caption and control share a centre line
+                assert!(
+                    (first.center().y - c.center().y).abs() <= 2.0,
+                    "{n}: caption cy {} vs control cy {} at {scr:?}",
+                    c.center().y,
+                    first.center().y
+                );
+                // (e) no overlap between sibling controls
+                for w in row.windows(2) {
+                    if w[0].contains_rect(w[1]) || w[1].contains_rect(w[0]) {
+                        continue;
+                    }
+                    assert!(w[0].max.x <= w[1].min.x + 0.5, "{n}: controls overlap {:?} / {:?} at {scr:?}", w[0], w[1]);
+                }
+            }
+            // (c) second column: stretch / end / tail cut + both fade curve pickers
+            let sx = cap("stretch").min.x;
+            for n in ["end", "tail cut"] {
+                assert!((cap(n).min.x - sx).abs() <= 1.0, "{n}: second-column x {} vs {sx} at {scr:?}", cap(n).min.x);
+            }
+            let combos: Vec<egui::Rect> = [cap("fade in"), cap("fade out")]
+                .iter()
+                .map(|c| {
+                    *rects
+                        .iter()
+                        .find(|r| (r.width() - 100.0).abs() < 1.0 && (r.center().y - c.center().y).abs() <= 3.0)
+                        .unwrap_or_else(|| panic!("fade curve combo paints at {scr:?}"))
+                })
+                .collect();
+            assert!((combos[0].min.x - combos[1].min.x).abs() <= 1.0, "fade curve pickers share x: {combos:?} at {scr:?}");
+            assert!((combos[0].min.x - sx).abs() <= 1.0, "fade combos sit in the second column: {} vs {sx} at {scr:?}", combos[0].min.x);
+        }
+        // Source polarity (concat-split needles): the six captions ride the cell.
+        let prod = v178_prod();
+        let body = v86_fn_region(prod, "fn sample_edit_window(");
+        for lab in ["\"pitch\"", "\"bend start\"", "\"attack skip\"", "\"save as\"", "label"] {
+            assert!(
+                body.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
+                "{lab} caption rides caption_cell"
+            );
+            assert!(
+                !body.contains(&format!("{}{}", concat!("kit::capt", "ion(ui, "), lab)),
+                "{lab} must not use the natural-width caption"
+            );
+        }
     }
 
     // ================= v64: roll retarget + note clipboard across tracks ====
