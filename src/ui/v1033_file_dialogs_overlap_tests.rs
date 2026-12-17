@@ -27,8 +27,28 @@
 //! Cross-window show-through is a separate, already-shipped family
 //! (t_04f29349) — the sweep isolates each surface.
 
-use super::tests::{headless_app, test_time};
+use super::tests::{headless_app as v1033_headless_raw, test_time};
 use super::*;
+
+/// Headless app with the null-audio boot event DRAINED. The null-audio
+/// manager thread posts `Evt::Unavailable("null audio ...")` ASYNCHRONOUSLY;
+/// under CI load it lands in the status text of whichever frame is running,
+/// so the open app painted the status (top bar, overlapping the 560x380
+/// EXPORT window title) while the closed baseline did not - the diff then
+/// counted it as the float's OWN content (CI red 12-17, load-dependent).
+/// Observe the event (bounded 10 s) so BOTH apps carry the same status.
+fn v1033_app(tag: &str) -> App {
+    let mut app = v1033_headless_raw(tag);
+    let t0 = std::time::Instant::now();
+    while !app.status.contains("null audio") && t0.elapsed() < std::time::Duration::from_secs(10) {
+        while let Ok(evt) = app.backend.evt_rx.try_recv() {
+            app.handle_evt(evt);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(app.status.contains("null audio"), "boot Unavailable never arrived: {:?}", app.status);
+    app
+}
 
 type V1033Galley = (String, egui::Rect, egui::Rect);
 /// (fill-tag, absolute rect, clip) for the float's own non-text shapes.
@@ -138,12 +158,12 @@ fn v1033_own(
     base: &dyn Fn(&mut App),
 ) -> (Vec<V1033Galley>, Vec<V1033Rect>) {
     let ctx = egui::Context::default();
-    let mut closed = headless_app(&format!("v1033c-{label}"));
+    let mut closed = v1033_app(&format!("v1033c-{label}"));
     v1033_isolate(&mut closed);
     base(&mut closed);
     let (bg, br) = v1033_settle(&mut closed, &ctx, sz);
     let ctx2 = egui::Context::default();
-    let mut open = headless_app(&format!("v1033o-{label}"));
+    let mut open = v1033_app(&format!("v1033o-{label}"));
     v1033_isolate(&mut open);
     seed(&mut open);
     let (g, r) = v1033_settle(&mut open, &ctx2, sz);
@@ -408,11 +428,11 @@ fn v1033_load_footnote_fits_min_size() {
     let sz = egui::vec2(560.0, 380.0);
     let dir = v1033_projects_dir("footmin");
     for i in 0..16 {
-        let mut app0 = headless_app("v1033footseed");
+        let mut app0 = v1033_app("v1033footseed");
         app0.project_dir = dir.to_string_lossy().into_owned();
         app0.do_save(&format!("v1033proj{i:02}"));
     }
-    let mut app = headless_app("v1033foot");
+    let mut app = v1033_app("v1033foot");
     v1033_isolate(&mut app);
     app.project_dir = dir.to_string_lossy().into_owned();
     app.show_load = true;
@@ -518,7 +538,7 @@ fn v1033_file_dialogs_overlap_sweep() {
         {
             let dir = v1033_projects_dir("load");
             for i in 0..16 {
-                let mut app0 = headless_app("v1033loadseed");
+                let mut app0 = v1033_app("v1033loadseed");
                 app0.project_dir = dir.to_string_lossy().into_owned();
                 app0.do_save(&format!("v1033proj{i:02}"));
             }
@@ -531,7 +551,7 @@ fn v1033_file_dialogs_overlap_sweep() {
                 app.project_dir = dir.to_string_lossy().into_owned();
                 app.show_load = false;
             };
-            let mut open = headless_app("v1033load");
+            let mut open = v1033_app("v1033load");
             v1033_isolate(&mut open);
             seed(&mut open);
             let ctx = egui::Context::default();
@@ -559,7 +579,7 @@ fn v1033_file_dialogs_overlap_sweep() {
                 let t = v1033_settle(&mut open, &ctx, sz);
                 // recompute own vs the same baseline
                 let ctx2 = egui::Context::default();
-                let mut closed = headless_app("v1033loadc");
+                let mut closed = v1033_app("v1033loadc");
                 v1033_isolate(&mut closed);
                 base(&mut closed);
                 let (bg, _) = v1033_settle(&mut closed, &ctx2, sz);
@@ -607,7 +627,7 @@ fn v1033_file_dialogs_overlap_sweep() {
                 lo: 0,
                 hi: 127,
             };
-            let mut app0 = headless_app("v1033slicessave");
+            let mut app0 = v1033_app("v1033slicessave");
             app0.project_dir = dir.to_string_lossy().into_owned();
             app0.value_binds.push(mk("track.vol", 1, 5, 0));
             app0.value_binds.push(mk("track.mute", 1, 20, 1));
