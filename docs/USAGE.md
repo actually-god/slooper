@@ -746,11 +746,12 @@ new asset:
   headless voice, it never starts the transport, never feeds the track's
   live synth, and goes silent the moment you release (or stop the
   playback preview) — no stuck notes, ever.
-- The toolbar carries **−bar / +bar** (pattern length), **quantize** (snap
-  every note start onto the NEAREST quantize grid line — ties round up — and
-  each length to the nearest step, never below one step), **▶ preview**, **clear**, and
-  **save**. The status shows `notes · bars · bpm` — the tempo **is** the
-  metronome's; change the bpm up top and the roll follows.
+- The toolbar carries **quantize** (snap every note start onto the NEAREST
+  quantize grid line — ties round up — and each length to the nearest step,
+  never below one step), **preview** (reads **STOP** while auditioning),
+  **clear**, and **save**. The pattern has no length control — it ends at
+  the last note's tail. The status shows `notes · seconds · bpm` — the tempo
+  **is** the metronome's; change the bpm up top and the roll follows.
 - **Same-pitch notes never overlap** (a `.mid` file cannot hold two
   overlapping notes of one pitch): when a **paste**, a **move/resize** drag, an
   **octave nudge** or the `midi.note.set` MCP tool lands a note on top of
