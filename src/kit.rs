@@ -576,6 +576,20 @@ pub(crate) fn light_visuals() -> Visuals {
     v
 }
 
+/// The DARK builtin/base visuals: identical to `Visuals::dark()` except
+/// `weak_text_alpha` 0.6 -> 0.75 (card t_6daab3c7). egui's default dims
+/// gray140 text to (84,84,84)@0.6, which composites on the dialog window fill
+/// (27,27,27) to 2.70:1 - below law 8's 3:1 floor for EVERY `.weak()` caption.
+/// At 0.75 the tone measures 3.48:1 vs window_fill AND panel_fill (pin
+/// `v1037_dialog_note_tone_is_the_shared_weak_tone`). Paint-only; the ONE home
+/// for dark visuals (theme seam, `Base::Dark`, legacy no-theme path).
+pub(crate) const DARK_WEAK_TEXT_ALPHA: f32 = 0.75;
+pub(crate) fn dark_visuals() -> Visuals {
+    let mut v = Visuals::dark();
+    v.weak_text_alpha = DARK_WEAK_TEXT_ALPHA;
+    v
+}
+
 /// v317: the piano-roll preview button's two states, hoisted from ui.rs
 /// literals (values byte-frozen; idle green / running red). Painters read
 /// them through [`legible`] so light visuals stay >= 3:1.
