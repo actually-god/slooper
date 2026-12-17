@@ -261,6 +261,42 @@ pub(crate) fn dialog_primary(ui: &mut Ui, label: &str, hover: &str) -> Response 
     )
     .on_hover_text(hover)
 }
+/// v1042 (card t_0b6e014d, UI sweep dialogs-file-align): the width of one
+/// dialog's LABEL COLUMN = the widest of the captions its stacked rows paint
+/// (measured with the body font, so it tracks the theme - no geometry const).
+/// EXPORT's `Destination:` row and `Format:` row each laid out their caption at
+/// natural width, so the path box began 25 px right of the format picker.
+pub(crate) fn dialog_label_col(ui: &Ui, labels: &[&str]) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    labels
+        .iter()
+        .map(|t| {
+            ui.painter()
+                .layout_no_wrap((*t).to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+}
+/// v1042: one row caption in the shared label column - LEFT-aligned at the
+/// column's left edge (`Ui::add_sized` would centre it), vertically centred in
+/// the row, advancing the cursor by exactly `col_w` so the control that follows
+/// starts on the column's right edge for every row of the group.
+pub(crate) fn dialog_label(ui: &mut Ui, text: &str, col_w: f32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(col_w, ui.spacing().interact_size.y),
+        egui::Sense::hover(),
+    );
+    // `new_child`, NOT `scope_builder`: a scope re-allocates its USED rect in
+    // the parent, and the left-to-right placer then rewinds the cursor to the
+    // label's own right edge - the column width would be lost (measured).
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.label(text);
+}
 /// v174: dim caption / bright readout header chrome of the MASTER OUT panel.
 pub(crate) const CAPTION: Color32 = Color32::from_rgb(150, 150, 158);
 pub(crate) const READOUT: Color32 = Color32::from_rgb(178, 178, 186);
