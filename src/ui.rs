@@ -46913,12 +46913,16 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             }
             ui.add_space(6.0);
             // v1031: caption + path box + Browse share ONE row.
+            // v1042 (card t_0b6e014d): the Destination and Format rows share ONE
+            // label column, so the path box and the format picker start on one x.
+            let dest_cap = if app.export_tracks {
+                "Destination folder:"
+            } else {
+                "Destination:"
+            };
+            let cap_w = crate::kit::dialog_label_col(ui, &[dest_cap, "Format:"]);
             ui.horizontal(|ui| {
-                ui.label(if app.export_tracks {
-                    "Destination folder:"
-                } else {
-                    "Destination:"
-                });
+                crate::kit::dialog_label(ui, dest_cap, cap_w);
                 crate::kit::dialog_field(ui, &mut app.export_path, 220.0, false, None);
                 if ui.button("Browse…").on_hover_text("choose the destination file").clicked() {
                     if app.export_tracks {
@@ -46966,7 +46970,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             });
             // v1031: "Format:" shares its row with the picker.
             ui.horizontal(|ui| {
-                ui.label("Format:");
+                crate::kit::dialog_label(ui, "Format:", cap_w);
                 egui::ComboBox::from_id_salt("export_fmt")
                     .selected_text(crate::audio_io::ExportFormat::ALL[app.export_fmt].label())
                     .show_ui(ui, |ui| {
@@ -131038,6 +131042,9 @@ mod tests {
 
     // v1040: file dialogs control-style sweep (card t_12ee2fae).
     include!("ui/v1040_file_dialogs_style_tests.rs");
+
+    // v1042: file dialogs label/control alignment sweep (card t_0b6e014d).
+    include!("ui/v1042_file_dialogs_align_tests.rs");
 
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
