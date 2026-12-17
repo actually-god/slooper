@@ -396,6 +396,18 @@ plugins without a SC input behave exactly as before (no bus, no key).
   REMOVED (v204), and its read-only replacement line went with it
   (v437, 2026-12-14 ruling) — the chain window offers no sidechain
   surface at all.
+* **Drag-to-patch (v387, PR #397).** With an analog-style theme active
+  (one that draws jack plates), press a track's jack plate, drag to
+  another track's plate and release: a chooser opens at the drop point
+  with a `Route (audio)` row, then a `Sidechain` group — `whole track`
+  plus one row per sidechain-capable effect on the receiver
+  (`src/ui/cable_drag.rs` `chooser_items`). The OUT half of a plate is
+  the sender and the IN half the receiver, whichever end you start from.
+  The rows are the same ones the strip `SC` popup shows, so a pick
+  writes the same keys and echoes the same status line; clicking a
+  checked row removes the route. The built-in theme draws no jack
+  plates and has no cable gesture — use the strip `SC` popup there. The
+  master track's normalled route stays on the `Route` popup.
 * Per-effect overrides (v189) are edited from the MIXER, never on the
   effect row: the strip `SC` popup carries one scope group per
   sidechain-capable effect (v436) and the cable chooser paints the same
