@@ -259,7 +259,7 @@ fn v1009_dialogs_overlap_sweep_clean() {
             ("setvalue", 3, &setvalue_seed, &none),
             ("valuemenu", 3, &valuemenu_seed, &none),
             ("learn", 5, &learn_seed, &none),
-            ("palette", 16, &palette_seed, &none),
+            ("palette", 12, &palette_seed, &none), // v1036: list clips to the room under it at 380 px, fewer rows paint; 12 is far above a vacuous diff
             ("winmenu", 7, &winmenu_seed, &winmenu_base),
             ("igraph", 5, &igraph_seed, &none),
             ("drums", 3, &drums_seed, &drums_base),

@@ -27547,16 +27547,12 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .show(ui.ctx(), |ui| {
+                // v1031: the weak "always load" note moved below the slice
+                // checkboxes (footnote) so the header is title + ONE question
+                // row; the two stacked text rows wrapped to 2 lines anyway.
                 ui.label(format!(
                     "\u{201c}{name}\u{201d} \u{2014} what should be imported?"
                 ));
-                ui.label(
-                    egui::RichText::new(
-                        "Tracks, clips and assets always load \u{2014} these are the setup slices.",
-                    )
-                    .weak()
-                    .small(),
-                );
                 ui.separator();
                 ui.checkbox(&mut sel.instruments, "Main instruments (track synths)");
                 ui.checkbox(
@@ -27579,6 +27575,13 @@ impl App {
                 ui.checkbox(&mut sel.fx, "Effects setup (track chains)");
                 ui.checkbox(&mut sel.drum, "Drum machine + kits");
                 ui.checkbox(&mut sel.tempo, "Tempo, meter and grid");
+                ui.label(
+                    egui::RichText::new(
+                        "Tracks, clips and assets always load \u{2014} these are the setup slices.",
+                    )
+                    .weak()
+                    .small(),
+                );
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui
@@ -35183,6 +35186,31 @@ fn native_member_container(app: &App, idx: usize) -> Option<u64> {
 /// Enter runs the selected row, Up/Down move, Esc or a click outside
 /// closes. Same v18 authority rule as `win_menu_pass`: the App flag is the
 /// state, the egui Window merely renders it.
+/// v1036 (card t_433f7af3): small-dialog scroll geometry, single homes.
+/// Palette list: never taller than the room under its cursor (minus this
+/// pad for the window frame) and never shorter than the floor.
+const PALETTE_BOTTOM_PAD: f32 = 16.0;
+const PALETTE_MIN_LIST_H: f32 = 60.0;
+/// Window menu: the body scrolls once it outgrows the viewport minus the
+/// title bar + frame.
+const WIN_MENU_CHROME_H: f32 = 48.0;
+const PALETTE_SCROLL_EXTENT: &str = "palette_scroll_extent";
+const WIN_MENU_SCROLL_EXTENT: &str = "win_menu_scroll_extent";
+/// v1036: publish (content size, viewport size) of a dialog's scroll area
+/// for the v1036 pins (the v596 SE_SCROLL_EXTENT idiom).
+pub(crate) fn publish_scroll_extent<R>(
+    ctx: &egui::Context,
+    key: &str,
+    o: &egui::scroll_area::ScrollAreaOutput<R>,
+) {
+    ctx.data_mut(|d| {
+        d.insert_temp(egui::Id::new(key), (o.content_size, o.inner_rect.size()));
+        // the wheel probe of the v1036 pins: where the viewport sits and how
+        // far it has scrolled (proves the area is SCROLLABLE, not merely clipped)
+        d.insert_temp(egui::Id::new((key, "probe")), (o.inner_rect.center(), o.state.offset));
+    });
+}
+
 fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     enum Act {
         ToggleWin(usize),
@@ -35339,10 +35367,22 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                 *s = nsel;
             }
             ui.separator();
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
+            // v1036 (card t_433f7af3, law 6): the list rides the shared
+            // `kit::solid_scroll` (was a themed raw ScrollArea) and its
+            // height is capped by the room BELOW the cursor as well as the
+            // old 320 px: at the 780x480 window floor the fixed 320 ended
+            // at 482 px - the last rows sat off-screen with no bar.
+            let list_h = (ui.ctx().content_rect().max.y - ui.cursor().min.y - PALETTE_BOTTOM_PAD)
+                .clamp(PALETTE_MIN_LIST_H, 320.0);
+            let out = crate::kit::solid_scroll(
+                ui,
+                |a| {
+                    a.id_salt("palette_scroll")
+                        .max_height(list_h)
+                        .hscroll(false)
+                        .auto_shrink([false, false])
+                },
+                |ui| {
                     for (n, (label, hint, _)) in rows.iter().enumerate() {
                         let row = ui.add(
                             egui::Button::selectable(n == nsel, format!("{label}  \u{b7}  {hint}"))
@@ -35355,7 +35395,9 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                     if rows.is_empty() {
                         ui.label(RichText::new("no matching command").weak());
                     }
-                });
+                },
+            );
+            publish_scroll_extent(ui.ctx(), PALETTE_SCROLL_EXTENT, &out);
         });
     if let Some(r) = resp {
         let rect = r.response.rect;
@@ -35461,7 +35503,22 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
         .collapsible(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
-            window_slot_menu(ui, app, idx, &mut done);
+            // v1036 (card t_433f7af3, law 6): the entries scroll on the
+            // shared `kit::solid_scroll` once they outgrow the viewport
+            // (dock edges + tab-merge rows grow with the window count);
+            // no bar while they fit.
+            let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
+            let out = crate::kit::solid_scroll(
+                ui,
+                |a| {
+                    a.id_salt("win_menu_scroll")
+                        .max_height(max_h)
+                        .hscroll(false)
+                        .auto_shrink([true, true])
+                },
+                |ui| window_slot_menu(ui, app, idx, &mut done),
+            );
+            publish_scroll_extent(ui.ctx(), WIN_MENU_SCROLL_EXTENT, &out);
         });
     if let Some(r) = resp {
         let rect = r.response.rect;
@@ -46809,7 +46866,8 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
         .open(&mut open)
         .min_width(430.0)
         .show(ui, |ui| {
-            ui.label(RichText::new("What to export:").strong());
+            // v1031: the "What to export:" caption row restated the EXPORT
+            // title above the radios; the title + the radios say it.
             let n_sel = app.sel_clips.len();
             // v122: three radios, two bools — checked flags computed
             // explicitly per row (track mode = NEITHER bool) and EVERY
@@ -46887,13 +46945,14 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 );
             }
             ui.add_space(6.0);
-            ui.label(if app.export_tracks {
-                "Destination folder:"
-            } else {
-                "Destination:"
-            });
+            // v1031: caption + path box + Browse share ONE row.
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut app.export_path).desired_width(290.0));
+                ui.label(if app.export_tracks {
+                    "Destination folder:"
+                } else {
+                    "Destination:"
+                });
+                ui.add(egui::TextEdit::singleline(&mut app.export_path).desired_width(220.0));
                 if ui.button("Browse…").on_hover_text("choose the destination file").clicked() {
                     if app.export_tracks {
                         // v212: the batch scope writes MANY files — the
@@ -46938,14 +46997,17 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                     }
                 }
             });
-            ui.label("Format:");
-            egui::ComboBox::from_id_salt("export_fmt")
-                .selected_text(crate::audio_io::ExportFormat::ALL[app.export_fmt].label())
-                .show_ui(ui, |ui| {
-                    for (k, f) in crate::audio_io::ExportFormat::ALL.iter().enumerate() {
-                        ui.selectable_value(&mut app.export_fmt, k, f.label());
-                    }
-                });
+            // v1031: "Format:" shares its row with the picker.
+            ui.horizontal(|ui| {
+                ui.label("Format:");
+                egui::ComboBox::from_id_salt("export_fmt")
+                    .selected_text(crate::audio_io::ExportFormat::ALL[app.export_fmt].label())
+                    .show_ui(ui, |ui| {
+                        for (k, f) in crate::audio_io::ExportFormat::ALL.iter().enumerate() {
+                            ui.selectable_value(&mut app.export_fmt, k, f.label());
+                        }
+                    });
+            });
             if crate::audio_io::ExportFormat::ALL[app.export_fmt].needs_ffmpeg() {
                 ui.label(RichText::new("MP3 / OGG encoding needs ffmpeg on PATH.").weak().small());
             }
@@ -47443,9 +47505,14 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.separator();
 
     // --- effects script folder ------------------------------------
-    ui.label("Effects folder (Rust scripts):");
-    ui.horizontal(|ui| {
-        ui.add(egui::TextEdit::singleline(&mut app.fx_dir_edit).desired_width(330.0));
+    // v1027: the section caption SHARES the control row (zero added rows;
+    // was a caption row stacked above it). The path box takes the width the
+    // caption + the three buttons leave, so nothing clips at the default
+    // width and a narrow window wraps instead of overlapping.
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Effects folder (Rust scripts):");
+        let edit_w = (ui.max_rect().right() - ui.next_widget_position().x - 215.0).clamp(90.0, 330.0);
+        ui.add(egui::TextEdit::singleline(&mut app.fx_dir_edit).desired_width(edit_w));
         if ui.button("Browse…").on_hover_text("choose the user effects folder").clicked() {
             let mut dlg = rfd::FileDialog::new().set_title("Effects folder");
             if let Some(d) = app.pick_dir("effects") {
@@ -47504,29 +47571,11 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.separator();
 
     // --- plugin scan folders ---------------------------------------
-    ui.label("Plugin folders:");
-    if app.vst_dirs.is_empty() {
-        ui.label(
-            RichText::new("(standard system folders only)")
-                .weak()
-                .small(),
-        );
-    }
-    for (i, d) in app.vst_dirs.clone().iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(d).monospace().small());
-            if ui
-                .small_button("×")
-                .on_hover_text("Remove this folder")
-                .clicked()
-            {
-                app.vst_dirs.remove(i);
-                app.vst_scanned = false;
-                app.status = format!("plugin folder removed \u{b7} {d} \u{b7} rescanning");
-            }
-        });
-    }
-    ui.horizontal(|ui| {
+    // v1027: the "Plugin folders:" caption SHARES the Add/Rescan row (zero
+    // added rows; was a caption row stacked above the list AND a separate
+    // button row). The list + empty-state hint read below the header row.
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Plugin folders:");
         if ui
             .button("Add folder\u{2026}")
             .on_hover_text("add a script folder to the search path")
@@ -47555,6 +47604,27 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             app.vst_rescan();
         }
     });
+    if app.vst_dirs.is_empty() {
+        ui.label(
+            RichText::new("(standard system folders only)")
+                .weak()
+                .small(),
+        );
+    }
+    for (i, d) in app.vst_dirs.clone().iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(d).monospace().small());
+            if ui
+                .small_button("×")
+                .on_hover_text("Remove this folder")
+                .clicked()
+            {
+                app.vst_dirs.remove(i);
+                app.vst_scanned = false;
+                app.status = format!("plugin folder removed \u{b7} {d} \u{b7} rescanning");
+            }
+        });
+    }
     if !app.vst_note.is_empty() {
         ui.label(RichText::new(&app.vst_note).weak().small());
     }
@@ -49446,8 +49516,14 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ui, |ui| {
             ui.set_width(360.0);
-            ui.label("Project name:");
-            let re = ui.add(egui::TextEdit::singleline(&mut app.save_draft).desired_width(320.0));
+            // v1031: the caption and its name box share ONE row (the label
+            // used to stack above the box as a second header row).
+            let re = ui
+                .horizontal(|ui| {
+                    ui.label("Project name:");
+                    ui.add(egui::TextEdit::singleline(&mut app.save_draft).desired_width(240.0))
+                })
+                .inner;
             enter_hit = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.label(
                 RichText::new(format!("as {}/<name>.{}", dir.display(), project::EXT))
@@ -49495,10 +49571,9 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
         .collapsible(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
-            ui.label(format!(
-                "Track {} - a template keeps the instrument, effects chain, mixer and clip color",
-                t + 1
-            ));
+            // v1031: the description line used to stack above the preset
+            // bar as a second header row; it now trails the bar as a weak
+            // footnote (below), so the title bar + the bar are the header.
             // v77 (TS-003): the ONE preset bar renderer. The v61 row-list
             // (an apply/delete button pair per template) becomes the
             // standard picker: rows apply, "delete template" removes the
@@ -49544,6 +49619,14 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
             if names.is_empty() {
                 ui.label("no saved templates yet");
             }
+            ui.label(
+                RichText::new(format!(
+                    "Track {} - a template keeps the instrument, effects chain, mixer and clip color",
+                    t + 1
+                ))
+                .weak()
+                .small(),
+            );
         });
     // Actions fire OUTSIDE the pass (rows read a snapshot of the list;
     // mutating mid-list would desync it).
@@ -49573,7 +49656,6 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
         .default_width(420.0)
         .show(ui, |ui| {
             let dir = app.projects_dir();
-            ui.label(RichText::new(format!("{}", dir.display())).weak().small());
             let list = project::list_projects(&dir);
             if list.is_empty() {
                 ui.label("No projects here yet — Ctrl+S saves the first one.");
@@ -49597,6 +49679,9 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 });
+            // v1031: the folder path trails the list as a weak footnote
+            // instead of stacking a second header row under the title.
+            ui.label(RichText::new(format!("{}", dir.display())).weak().small());
         });
     if let Some(p) = load {
         // v42: opening a project asks WHAT to import first.
@@ -103358,7 +103443,8 @@ mod tests {
         app.export_path = rendered.to_string_lossy().into_owned();
         app.show_export = true;
         frame(&mut app, &ctx, vec![]);
-        assert!(galley_at_last(&mut app, &ctx, "What to export:").is_some());
+        // v1031: the "What to export:" caption is retired; the radios paint.
+        assert!(galley_at_last(&mut app, &ctx, "Whole project").is_some());
         assert!(
             galleys_all(&mut app, &ctx, "Cancel").is_empty(),
             "EXPORT still paints a redundant Cancel"
@@ -130956,6 +131042,9 @@ mod tests {
     // v1011: hosted-plugin PARAMETERS window header consolidation.
     include!("ui/v1011_params_header_tests.rs");
 
+    // v1036: small dialogs / popups scroll sweep (card t_433f7af3).
+    include!("ui/v1036_dialogs_scroll_tests.rs");
+
     /// v555 (card t_1d9ec2bf, UI sweep mixer-style): one painted frame ->
     /// every text (string, size, colour) + the smallest filled rect under it.
     #[allow(clippy::type_complexity)]
@@ -131293,6 +131382,10 @@ mod v880_grid_resolver_tests {
 #[cfg(test)]
 #[path = "ui/v711_chain_latency_tests.rs"]
 mod v711_chain_latency_pins;
+// v1027: chain-window header consolidation pins (private App fields + frame()).
+#[cfg(test)]
+#[path = "ui/v1027_chain_header_tests.rs"]
+mod v1027_chain_header_pins;
 
 // v513: main-GUI control-style token pins (private App fields).
 #[cfg(test)]
@@ -131315,3 +131408,8 @@ mod v1006_config_save_pins;
 #[cfg(test)]
 #[path = "ui/v1008_header_tests.rs"]
 mod v1008_header_pins;
+
+// v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
+#[cfg(test)]
+#[path = "ui/v1031_file_header_tests.rs"]
+mod v1031_header_pins;
