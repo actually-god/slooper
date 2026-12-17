@@ -24,7 +24,7 @@
 > this table's "alternate path" column as it ships. **v398 (S4):** the fader / pan / master
 > sliders, the mute / solo switches and the REC lamp are now REPLACING skins (the skin is the
 > whole paint, the base rail / handle / frame are suppressed — not covered) and carry their
-> own printed scale; the `ticks` overlay is retired. The MASTER spectrum skins (S7) are still to come.
+> own printed scale; the `ticks` overlay is retired. **v397 (S7):** the MASTER spectrum and meter housings are skins too (`skins.spectrum` / `skins.meter`, PR #424), so every analog overhaul slice has shipped.
 
 ## The look, piece by piece (each → its alternate path)
 
@@ -161,8 +161,9 @@ frame is measured far inside the engine's 2 ms budget
 **Limits (stated).** Static curves (no time in the grammar → no cable
 motion/swing; the curve itself is smooth — see Curve); cables never block, reorder or hit-test; no cable for the
 master-bound route; no cable for plugin-internal sidechain pins (only the
-edges the routing table holds); dragging a plug is **not** possible (a
-future opt-in `on: { click }` card, by decision not capability).
+edges the routing table holds); the cable layer itself takes no input — the
+drag gesture is App-side (v387, § Interactivity above), not a theme `on: { click }`
+hook, which the theme engine still lacks by decision, not capability.
 
 ## Accessibility (law 8)
 
