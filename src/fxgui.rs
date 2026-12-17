@@ -1350,9 +1350,17 @@ fn custom_ui(ui: &mut Ui, ed: &mut FxEditor, height: f32) {
 
 /// The default editor: label | slider | value, one row per param.
 fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
+    // v1034 (card t_11da752f, UI sweep native-fx-header): the header was
+    // FOUR stacked bands above the first slider — preset strip, separator,
+    // description caption, SECOND separator. The caption stays under the
+    // strip's separator (inside the scroll body, so it never pins vertical
+    // space at the 240x140 floor — merging it INTO the strip row was
+    // measured +9 px: the 2-line caption wraps to 3 in the narrower row)
+    // and the redundant second separator retires: the weak caption already
+    // reads as a header line (v594/v1008/v1011 family: stacked separators
+    // retire with the rows they bracketed).
     if let Some(d) = ed.desc.description.as_deref() {
         ui.label(RichText::new(d).weak().small());
-        ui.separator();
     }
     if ed.desc.params.is_empty() {
         ui.label(RichText::new("This effect has no parameters.").weak());

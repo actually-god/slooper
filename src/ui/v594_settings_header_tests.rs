@@ -216,7 +216,10 @@ fn v594_bindings_search_combo_bind_share_one_row() {
 fn v594_header_source_shape() {
     let src = include_str!("../ui.rs");
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
-    let b0 = prod.find(concat!("fn value_binds_", "body(")).expect("binds body");
+    // v1028 retarget (mirror rule): the binds body's CONTENT moved into
+    // `value_binds_inner` when the wrapper adopted kit::solid_scroll (card
+    // t_940aba7f); the search-shape contract is asserted on the inner body.
+    let b0 = prod.find(concat!("fn value_binds_", "inner(")).expect("binds inner");
     let binds = &prod[b0..b0 + 2500];
     assert!(binds.contains(concat!("target_search_", "inline(ui, \"filter binding target\")")));
     assert!(!binds.contains(concat!("target_search_", "box(")), "no own search row");
