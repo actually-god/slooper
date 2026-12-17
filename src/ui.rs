@@ -37048,6 +37048,49 @@ fn rack_tree_model(
     }
 }
 
+/// v1032 (card t_60f958bf, UI sweep panels-overlap): width a rack row's name
+/// gives up so it never runs under the kind badge. Row buttons CENTRE their
+/// text, so the budget is symmetric: the badge ("AUDIO", 9 px, the widest
+/// word, ~27 px) is painted right-aligned at row.max.x - 5, i.e. it reaches
+/// 32 px in from the right edge; the name needs that on BOTH sides plus a
+/// 4 px gap each: 2 x (5 + 27 + 4) = 72. (The pre-v1032 budget was `rw - 28`:
+/// a name filling it ended ~18 px INSIDE the badge.) ONE home for the file
+/// rows, the project-assets rows and the projects list.
+const RACK_BADGE_RESERVE: f32 = 72.0;
+
+/// v76 R4b one-line HARD truncation of a rack row name against `max_w`
+/// (Button::truncate() and RichText wrapping are both word-based and keep a
+/// 70-char space-less name whole). Moved out of `rack_file_row` unchanged so
+/// the project rows share it (v1032).
+fn rack_short_name(ui: &egui::Ui, name: &str, max_w: f32) -> String {
+    let fid = egui::TextStyle::Small.resolve(ui.style());
+    let col = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    let wide = name.chars().count() > 10;
+    ui.ctx().fonts_mut(|fb| {
+        let mut mk = |s: &str| {
+            let mut j = egui::epaint::text::LayoutJob::simple(
+                s.to_string(),
+                fid.clone(),
+                col,
+                f32::INFINITY,
+            );
+            j.wrap.max_rows = 1;
+            fb.layout_job(j).size().x
+        };
+        if !wide || mk(name) <= max_w {
+            return name.to_string();
+        }
+        let mut cs: Vec<char> = name.chars().collect();
+        loop {
+            cs.pop();
+            let cand: String = cs.iter().collect::<String>() + "\u{2026}";
+            if cs.len() < 3 || mk(&cand) <= max_w {
+                return cand;
+            }
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)] // the row already threads folder/file/geo/kind
 fn rack_file_row(
     ui: &mut egui::Ui,
@@ -37116,36 +37159,7 @@ fn rack_file_row(
             // space-less name survives them whole (v76 pin proved it).
             // Cut the string here using egui's own metrics; the row hover
             // carries the FULL path.
-            let short = {
-                let fid = egui::TextStyle::Small.resolve(ui.style());
-                let col = ui.visuals().widgets.noninteractive.fg_stroke.color;
-                let max_w = (rw - 28.0).max(60.0);
-                let wide = name.chars().count() > 10;
-                ui.ctx().fonts_mut(|fb| {
-                    let mut mk = |s: &str| {
-                        let mut j = egui::epaint::text::LayoutJob::simple(
-                            s.to_string(),
-                            fid.clone(),
-                            col,
-                            f32::INFINITY,
-                        );
-                        j.wrap.max_rows = 1;
-                        fb.layout_job(j).size().x
-                    };
-                    if !wide || mk(name) <= max_w {
-                        return name.to_string();
-                    }
-                    let mut cs: Vec<char> = name.chars().collect();
-                    loop {
-                        cs.pop();
-                        let cand: String =
-                            cs.iter().collect::<String>() + "\u{2026}";
-                        if cs.len() < 3 || mk(&cand) <= max_w {
-                            return cand;
-                        }
-                    }
-                })
-            };
+            let short = rack_short_name(ui, name, (rw - RACK_BADGE_RESERVE).max(60.0));
             let b = ui.add_sized(
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
@@ -38443,10 +38457,14 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 egui::vec2(ui.available_width(), 20.0),
                                 egui::Button::selectable(
                                     false,
-                                    RichText::new(format!(
-                                        "{}{}",
-                                        name,
-                                        if cur { "  (current)" } else { "" }
+                                    RichText::new(rack_short_name(
+                                        ui,
+                                        &format!(
+                                            "{}{}",
+                                            name,
+                                            if cur { "  (current)" } else { "" }
+                                        ),
+                                        (ui.available_width() - RACK_BADGE_RESERVE).max(60.0),
                                     ))
                                     .small(),
                                 ),
@@ -38550,10 +38568,10 @@ fn rack_project_row(
                     egui::vec2((w - chip_w).max(24.0), 20.0),
                     egui::Button::selectable(
                         sel,
-                        RichText::new(format!(
-                            "{}{}",
-                            name,
-                            if dirty { " *" } else { "" }
+                        RichText::new(rack_short_name(
+                            ui,
+                            &format!("{}{}", name, if dirty { " *" } else { "" }),
+                            ((w - chip_w).max(24.0) - RACK_BADGE_RESERVE).max(60.0),
                         ))
                         .small(),
                     )
@@ -131386,6 +131404,10 @@ mod v711_chain_latency_pins;
 #[cfg(test)]
 #[path = "ui/v1027_chain_header_tests.rs"]
 mod v1027_chain_header_pins;
+// v1032: chain / synth picker / rack overlap sweep pins.
+#[cfg(test)]
+#[path = "ui/v1032_panels_overlap_tests.rs"]
+mod v1032_panels_overlap_pins;
 
 // v513: main-GUI control-style token pins (private App fields).
 #[cfg(test)]
