@@ -100,7 +100,13 @@ fn v1037_dialog_controls_share_one_style() {
         a.win_menu = Some((0, [300.0, 120.0]));
         a.win_menu_armed = true;
     };
-    let igraph = |a: &mut App| a.set_igraph_open(true);
+    let igraph = |a: &mut App| {
+        // pin the LIVE graph view (it owns the Refresh button): the host default is the
+        // WASAPI degraded view on Windows (igraph_os_windows = cfg!(windows)), which has none.
+        a.igraph_os_windows = false;
+        a.win_backend = "jack".into();
+        a.set_igraph_open(true);
+    };
     let drums = |a: &mut App| {
         a.show_drums = true;
         a.drum_commit_note = Some("kick - step 3".into());
