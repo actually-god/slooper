@@ -42641,7 +42641,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         // from ahead of the snap group (see the head comment). ----
         if ui
             .checkbox(&mut app.auto_quantize, "auto-quantize new recordings")
-            .on_hover_text("Quantize each fresh recording's content onto the metronome grid")
+            .on_hover_text("Quantize each fresh recording's content onto the grid the quantize dropdown selects")
             .changed()
         {
             app.status = format!(
@@ -42674,7 +42674,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.save_config();
         }
         qresp.response.on_hover_text(
-            "The subdivision auto-quantize snaps a fresh recording's notes onto \u{b7} pair it \
+            "The subdivision auto-quantize snaps a fresh recording's content onto \u{b7} pair it \
              with the checkbox to the left \u{b7} type a 1/N under the list to add your own \
              (shared with the snap selectors)",
         );
@@ -121471,7 +121471,7 @@ mod tests {
     #[test]
     fn inapp_copy_stale_claims_retired() {
         let prod = inapp_prod_src();
-        let gone: [(&str, &str); 9] = [
+        let gone: [(&str, &str); 11] = [
             // Export hover advertised Ctrl+E; the bound key is a bare E
             // (keybound actions never fire with Ctrl/Cmd held).
             (concat!("export dialog (Ctrl", "+E)"), "export hover"),
@@ -121489,16 +121489,23 @@ mod tests {
             (concat!("The FIRST folder also receives ", "every recording"), "rack hint"),
             // the sampler map is an inline KEY MAP section, not a window.
             (concat!("sampler map ", "window"), "sampler map window"),
+            // auto-quantize re-grids fresh takes with q_unit() — the QUANTIZE
+            // grid the dropdown selects; metro_sub is a separate click setting.
+            (concat!("onto the metronome", " grid"), "auto-quantize hover"),
+            // auto-quantize re-grids the recorded audio CONTENT, never notes.
+            (concat!("a fresh recording's", " notes onto"), "quantize combo hover"),
         ];
         for (needle, what) in gone {
             assert!(!prod.contains(needle), "{what}: stale copy {needle:?} is back");
         }
-        let fresh: [&str; 5] = [
+        let fresh: [&str; 7] = [
             "default key: E, rebindable in Settings",
             "0 dB sits at 115 of 127 on the slider",
             "[vst2] / [vst3] / [clap] plugin instrument",
             "VST2 / VST3 / CLAP plugins mix",
             "sampler's KEY MAP section",
+            "Quantize each fresh recording's content onto the grid the quantize dropdown selects",
+            "snaps a fresh recording's content onto",
         ];
         for needle in fresh {
             assert!(
