@@ -205,6 +205,46 @@ pub(crate) const CLIP_LED: Color32 = Color32::from_rgb(235, 60, 50);
 pub(crate) fn chip(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).small()
 }
+/// v1037 (card t_7132832b, UI sweep dialogs-misc-style): the ONE small-dialog
+/// chrome. Measured on the painted frames: the file dialogs (SAVE PROJECT /
+/// EXPORT / LOAD PROJECT) and the window menu title in 18 px STRONG, while the
+/// small dialogs (Rename asset, New sub-folder, Set value, the value menu,
+/// Learn knob, the command palette, the drums notice, Instance routing) wore
+/// 18 px regular; their text boxes were 22 px tall monospace `add_sized` cells
+/// against the 19 px proportional SAVE PROJECT name box; the Learn knob's
+/// first hint was italic next to non-italic siblings.
+/// Title = the file dialogs' look (text case is the dialog's own).
+pub(crate) fn dialog_title(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong()
+}
+/// v1037: the ONE dialog note / hint line (weak 9 px) - the look Rename /
+/// New sub-folder / Set value / SAVE PROJECT already shared as a spelled-out
+/// `.weak().small()` recipe. Tone = `weak_text_color` UNCHANGED (no new tone):
+/// measured 2.70:1 on the dark dialog fill (pre-existing app-wide `.weak()`
+/// shortfall vs law 8's 3:1, filed as its own card; v1037 pins the number).
+pub(crate) fn dialog_note(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).weak().small()
+}
+/// v1037: the ONE single-line text box of a small dialog - the SAVE PROJECT
+/// name box recipe (default row height 19 px, desired width only). `mono` is
+/// for exact NUMERIC entry (Set value, like the time-section boxes); names
+/// stay proportional. Replaces the 22 px `add_sized` + Monospace twins.
+pub(crate) fn dialog_field(
+    ui: &mut Ui,
+    text: &mut String,
+    width: f32,
+    mono: bool,
+    hint: Option<&str>,
+) -> Response {
+    let mut te = egui::TextEdit::singleline(text).desired_width(width);
+    if mono {
+        te = te.font(TextStyle::Monospace);
+    }
+    if let Some(h) = hint {
+        te = te.hint_text(h);
+    }
+    ui.add(te)
+}
 /// v174: dim caption / bright readout header chrome of the MASTER OUT panel.
 pub(crate) const CAPTION: Color32 = Color32::from_rgb(150, 150, 158);
 pub(crate) const READOUT: Color32 = Color32::from_rgb(178, 178, 186);
