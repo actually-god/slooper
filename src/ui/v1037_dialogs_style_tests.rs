@@ -203,8 +203,8 @@ fn v1037_dialog_controls_share_one_style() {
 
 /// Law 8 honesty pin: `kit::dialog_note` adds NO new tone - it is the app-wide
 /// `.weak()` caption tone the reference dialogs (SAVE PROJECT, Rename, Set
-/// value) already wore. Measured 2026-12-16: weak (84,84,84)@0.6 composited on
-/// the dark dialog fill (27,27,27) = 2.70:1, i.e. BELOW the 3:1 floor for the
+/// value) already wore. Measured 2026-12-16 BEFORE t_6daab3c7: weak (84,84,84)@0.6 composited on
+/// the dark dialog fill (27,27,27) = 2.70:1 (fixed by kit::dark_visuals, now 4.07:1), i.e. was BELOW the 3:1 floor for the
 /// whole `.weak()` family on the dark theme (rack hints, strip counters too).
 /// That shortfall is app-wide, not dialog drift: this card unifies the dialogs
 /// on the reference tone and does not retune it (law 1/7 - a global tone move
@@ -218,7 +218,7 @@ fn v1037_dialog_note_tone_is_the_shared_weak_tone() {
     let v = ctx.global_style().visuals.clone();
     let ratio = crate::kit::composited_contrast_ratio(v.weak_text_color(), v.window_fill);
     eprintln!("v1037 dialog_note weak-on-window ratio = {ratio:.2}");
-    assert!((ratio - 2.70).abs() < 0.05, "weak tone moved: {ratio:.2}:1 (card baseline 2.70:1 - retune goes through its own card)");
+    assert!(ratio >= 3.0 && (ratio - 4.07).abs() < 0.1, "weak tone moved: {ratio:.2}:1 (t_6daab3c7 baseline 4.07:1, floor 3.0)");
 }
 
 /// Law 6/7 source pin: the dialogs spell NO twin of the shared chrome. Needles
