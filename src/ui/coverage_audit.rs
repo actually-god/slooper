@@ -1041,8 +1041,8 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "hov", site: "ui.rs\trec_group_button\tlet g_btn = egui::Button::new(", n: 1, why: "skip:response-hover — hover + disabled-reason text chain on the .add(g_btn) response (v182_rec_group_empty_disabled pins the reason)" },
     Ex { kind: "hov", site: "ui.rs\tsynth_sliders_body\tegui::ComboBox::from_id_salt((\"sampler_asset_pick\", t))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\ttarget_search_inline\tif !q2.is_empty() && ui.small_button(\"×\").clicked() {", n: 1, why: "skip:self-explaining-glyph — standard clear glyph, shown only when non-empty (v76 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tvalue_binds_body\t.selectable_value(&mut target, id.clone(), label)", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tvalue_binds_body\tegui::ComboBox::from_id_salt(\"vb_target\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tvalue_binds_inner\t.selectable_value(&mut target, id.clone(), label)", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tvalue_binds_inner\tegui::ComboBox::from_id_salt(\"vb_target\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
 ];
 
 /// Split gaps vs the table: unmatched gap sites (NEW) + stale rows +

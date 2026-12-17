@@ -32968,6 +32968,12 @@ const TOOLBAR_NATURAL_W: f32 = 1256.0;
 const TOOLBAR_ROW_H: f32 = 19.0;
 /// v596: ctx temp-data key of the sample-editor body scroll extent (content, viewport).
 const SE_SCROLL_EXTENT: &str = "se_scroll_extent";
+/// v1028 (card t_940aba7f, UI sweep settings-scroll): ctx temp-data keys of
+/// the MIDI BINDINGS / MIDI MONITOR body scroll extents (content, viewport),
+/// read by the v1028 pins. (SETTINGS keeps its pre-existing plain area —
+/// no extent to publish there; see `settings_panel`.)
+const VB_SCROLL_EXTENT: &str = "vb_scroll_extent";
+const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
 /// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
 /// window's natural OUTER size. The body's scroll wrapper replaces the
 /// content-min auto-expand a plain auto-sized `egui::Window` relied on
@@ -36338,7 +36344,53 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
 /// picker (searchable `auto_targets` list for the selected track); then
 /// the right widget for the value's nature: knobs run the three-step
 /// axis wizard, booleans capture one message as a switch.
+/// v1028 (card t_940aba7f, UI sweep settings-scroll): the MIDI BINDINGS body
+/// used to be a bare `body_clipped` list — at the minimum float size the
+/// last row's relearn/× buttons never painted (the v598 sweep's routed
+/// finding). The whole body now rides the shared `kit::solid_scroll`
+/// (law 6, the v505/v587/v596/v512 idiom): bars paint only on overflow,
+/// none when the content fits. An unbounded region (auto-sized float) has
+/// no frame to scroll inside, so it paints straight through (the
+/// `body_clipped` rule).
 fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
+    if !ui.available_size().is_finite() {
+        value_binds_inner(ui, app);
+        // v342 (card t_8d973f5d): the body ALWAYS fills the rect it was
+        // offered. An empty/short bindings list used to collapse the
+        // content-sized frame onto the content — the docked panel follows
+        // (egui stores the content-sized frame in PanelState), so the window
+        // could not be grown past its content: the user's report "doesn't
+        // let you extend it when there's nothing further bound". The v305
+        // filler idiom, ONE home with `forced_body` (law 6): growing the
+        // window now shows empty space, and the size the divider realizes is
+        // what `remember_dock_size` persists (v98/v337 contract). No-op when
+        // the body already fills (the stacked-edge members: gap = 0, no
+        // allocate, no ratchet).
+        fill_offered_gap(ui);
+        return;
+    }
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| a.id_salt("vb_body_scroll").auto_shrink([false, false]),
+        |ui| {
+            ui.set_max_width(w);
+            value_binds_inner(ui, app);
+        },
+    );
+    // Published for the v1028 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(VB_SCROLL_EXTENT),
+            (out.content_size, out.inner_rect.size()),
+        )
+    });
+    // v342 fill (comment above): the scroll area already fills the offered
+    // rect, so this is its no-op branch.
+    fill_offered_gap(ui);
+}
+
+fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
     ui.label(
         RichText::new("project value bindings \u{b7} always linked to the main GUI")
             .weak()
@@ -36491,18 +36543,6 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
     if let Some(i) = unbind {
         app.unbind_value_bind(i);
     }
-    // v342 (card t_8d973f5d): the body ALWAYS fills the rect it was
-    // offered. An empty/short bindings list used to collapse the
-    // content-sized frame onto the content — the docked panel follows
-    // (egui stores the content-sized frame in PanelState), so the window
-    // could not be grown past its content: the user's report "doesn't
-    // let you extend it when there's nothing further bound". The v305
-    // filler idiom, ONE home with `forced_body` (law 6): growing the
-    // window now shows empty space, and the size the divider realizes is
-    // what `remember_dock_size` persists (v98/v337 contract). No-op when
-    // the body already fills (the stacked-edge members: gap = 0, no
-    // allocate, no ratchet).
-    fill_offered_gap(ui);
 }
 
 impl App {
@@ -47979,7 +48019,38 @@ fn midi_msg_row(
     }
 }
 
+/// v1028 (card t_940aba7f, UI sweep settings-scroll): the MIDI MONITOR body
+/// used to keep its status row + Clear button OUTSIDE the log's own
+/// default-style ScrollArea — at the minimum float size those top controls
+/// clipped out of reach (the v598 sweep's routed finding). The whole body
+/// now rides ONE shared `kit::solid_scroll` (law 6, the v505/v587/v596/v512
+/// idiom): bars paint only on overflow, none when the content fits; the
+/// inner log-only area is retired into it (no twin, no nested areas). An
+/// unbounded region (auto-sized float) paints straight through.
 fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
+    let wide = ui.available_width() >= 430.0;
+    if !ui.available_size().is_finite() {
+        return monitor_inner(ui, app, wide);
+    }
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| a.id_salt("midi_monitor_scroll").auto_shrink([false, false]),
+        |ui| {
+            ui.set_max_width(w);
+            monitor_inner(ui, app, wide)
+        },
+    );
+    // Published for the v1028 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(MON_SCROLL_EXTENT),
+            (out.content_size, out.inner_rect.size()),
+        )
+    });
+}
+
+fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
     // v25: ONE honest state line instead of a static paragraph.
     // It says what the monitor sees RIGHT NOW; the pw-link
     // instructions moved to its tooltip so the dock stops reading
@@ -47998,7 +48069,8 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
     // ride midi_msg_row — the describe truncates on the measured
     // remainder, and a row that cannot carry its prefix stacks in two
     // lines. The fold ORDER above is untouched.
-    let wide = ui.available_width() >= 430.0;
+    // ORDER above is untouched. (`wide` now arrives as a parameter —
+    // v1028: the fold threshold keys off the pre-scroll viewport width.)
     ui.horizontal_wrapped(|ui| {
         let (state, warn) = match (&app.last_midi, app.midi_sources.is_empty()) {
             (Some(_), false) => (
@@ -48103,48 +48175,54 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
         }
     }
 
-    egui::ScrollArea::vertical()
-        // v22: `.min_scrolled_height(f32::INFINITY)` (its original
-        // 0.1 idiom) makes egui 0.36.2's scrollbar math debug-assert
-        // ("from.start()/end() should not be equal" — an infinite
-        // remap range), which killed 15 UI harness tests. It was
-        // always redundant: `auto_shrink([false; 2])` below already
-        // pins the area to the full available height.
-        .auto_shrink([false; 2])
-        .show(ui, |ui| {
-            // Newest first (log is push_front).
-            for line in app.midi_log.iter() {
-                // v339: ONE row painter for every row — ts + name are
-                // sacred, describe truncates on the measured remainder,
-                // hex rides only when wide (v44 R1), and a row too narrow
-                // for its fixed prefix STACKS in two lines instead of
-                // clipping to blank (the "shows empty" fix).
-                midi_msg_row(
-                    ui,
-                    &line.ts,
-                    line.type_name,
-                    &line.describe,
-                    &line.raw_hex,
-                    wide,
-                    false,
-                )
-                // v177 (ts-022 AC2 + the v160 truth law): every row states
-                // where it came from and what consumes such messages —
-                // TRUE for any message class and any synth class (stock
-                // script or hosted): the LOG itself feeds nothing; it is a
-                // display mirror of the live stream.
-                .on_hover_text(
-                    "arrived on slooper:midi_in \u{b7} the log is a display \
-                     mirror \u{b7} bindable messages (CC / note / program) \
-                     drive bound controls and the track's instrument live, \
-                     newest rows on top",
-                );
-            }
-        });
+    // v1028: the log rows ride the ONE shared body scroll (see
+    // `monitor_body`) — the inner default-style ScrollArea is RETIRED
+    // into it (law 6: no twin, no nested scroll areas; the v22
+    // min_scrolled_height trap dies with the area).
+    // Newest first (log is push_front).
+    for line in app.midi_log.iter() {
+        // v339: ONE row painter for every row — ts + name are
+        // sacred, describe truncates on the measured remainder,
+        // hex rides only when wide (v44 R1), and a row too narrow
+        // for its fixed prefix STACKS in two lines instead of
+        // clipping to blank (the "shows empty" fix).
+        midi_msg_row(
+            ui,
+            &line.ts,
+            line.type_name,
+            &line.describe,
+            &line.raw_hex,
+            wide,
+            false,
+        )
+        // v177 (ts-022 AC2 + the v160 truth law): every row states
+        // where it came from and what consumes such messages —
+        // TRUE for any message class and any synth class (stock
+        // script or hosted): the LOG itself feeds nothing; it is a
+        // display mirror of the live stream.
+        .on_hover_text(
+            "arrived on slooper:midi_in \u{b7} the log is a display \
+             mirror \u{b7} bindable messages (CC / note / program) \
+             drive bound controls and the track's instrument live, \
+             newest rows on top",
+        );
+    }
 }
 
 fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
     egui::Panel::left("settings").resizable(true).default_size(410.0).min_size(330.0).show(ui, |ui| {
+        // v1028 (card t_940aba7f, UI sweep settings-scroll): the settings
+        // panel KEEPS its pre-existing vertical ScrollArea. The shared
+        // kit::solid_scroll wrapper was tried here and REVERTED: the
+        // helper's both() area clamps to the panel band (footer clip
+        // right 392.5 px measured), while this vertical-only area runs
+        // to the content's desired width (~508 px, past the band edge) —
+        // the v302 slack law measures against that width and the
+        // keybinding rows' click contract (v210/v307) depends on its
+        // geometry. Settings content was never unreachable (v598: all
+        // clipped findings were scroll-fold artifacts), so this surface's
+        // ask is the reachability contract — pinned by
+        // v1028_settings_footer_reaches_wheel.
         egui::ScrollArea::vertical().show(ui, |ui| {
 
             // ---- v43 R5: navigation -----------------------------------------
@@ -131042,6 +131120,9 @@ mod tests {
 
     // v598: SETTINGS / MIDI BINDINGS / MIDI MONITOR overlap sweep.
     include!("ui/v598_settings_overlap_tests.rs");
+
+    // v1028: SETTINGS / MIDI BINDINGS / MIDI MONITOR scroll-axis sweep.
+    include!("ui/v1028_settings_scroll_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
