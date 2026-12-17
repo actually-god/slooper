@@ -55,6 +55,13 @@ fn v1033_shapes(
         ..Default::default()
     };
     ctx.global_style_mut(|s| s.animation_time = 0.0);
+    // The topbar status strip is WALL-CLOCK dependent (STATUS_TTL_S = 12 s:
+    // fresh text -> idle summary). On a slow runner the open frame and its
+    // same-seed baseline straddle the TTL and the strip text leaks into the
+    // float's "own content" diff (CI: "starting..." <> LOAD PROJECT title at
+    // load-min-bottom). Freeze it aged-out for every frame of the sweep.
+    app.status_seen = app.status.clone();
+    app.status_at = std::time::Instant::now() - std::time::Duration::from_secs(1200);
     let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
     let mut glyphs: Vec<V1033Galley> = Vec::new();
     let mut rects: Vec<V1033Rect> = Vec::new();
