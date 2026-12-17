@@ -131386,6 +131386,10 @@ mod v711_chain_latency_pins;
 #[cfg(test)]
 #[path = "ui/v1027_chain_header_tests.rs"]
 mod v1027_chain_header_pins;
+// v1032: chain / synth picker / rack overlap sweep pins.
+#[cfg(test)]
+#[path = "ui/v1032_panels_overlap_tests.rs"]
+mod v1032_panels_overlap_pins;
 
 // v513: main-GUI control-style token pins (private App fields).
 #[cfg(test)]
