@@ -47425,7 +47425,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // width and a narrow window wraps instead of overlapping.
     ui.horizontal_wrapped(|ui| {
         ui.label("Effects folder (Rust scripts):");
-        let edit_w = (ui.available_width() - 190.0).clamp(90.0, 330.0);
+        let edit_w = (ui.max_rect().right() - ui.next_widget_position().x - 215.0).clamp(90.0, 330.0);
         ui.add(egui::TextEdit::singleline(&mut app.fx_dir_edit).desired_width(edit_w));
         if ui.button("Browse…").on_hover_text("choose the user effects folder").clicked() {
             let mut dlg = rfd::FileDialog::new().set_title("Effects folder");
