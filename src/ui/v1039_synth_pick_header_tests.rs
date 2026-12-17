@@ -97,6 +97,7 @@ fn v1039_synth_pick_scan_note_shares_caption_row() {
     for (label, sz) in SCREENS {
         let (mut app, ctx, _tx) = open(true, "v1039scan");
         let t = texts(&mut app, &ctx, sz);
+        set_win(&app);
         let cap = last_contains(&t, "Synthesizers (click binds").expect("caption");
         let note = last_contains(&t, "scanning plugin folders").expect("scan note");
         let first = last_contains(&t, "[rust]  piano").expect("first list row");
@@ -125,6 +126,7 @@ fn v1039_synth_pick_idle_header_one_band_height_bounded() {
     for (label, sz) in SCREENS {
         let (mut app, ctx, _tx) = open(false, "v1039idle");
         let t = texts(&mut app, &ctx, sz);
+        set_win(&app);
         let cap = last_contains(&t, "Synthesizers (click binds").expect("caption");
         let first = last_contains(&t, "[rust]  piano").expect("first list row");
         assert!(last_contains(&t, "scanning plugin folders").is_none());
@@ -143,8 +145,10 @@ fn v1039_synth_pick_scan_adds_no_row_at_default() {
     let (mut a, ca, _t1) = open(false, "v1039d0");
     let (mut b, cb, _t2) = open(true, "v1039d1");
     let ta = texts(&mut a, &ca, sz);
-    let tb = texts(&mut b, &cb, sz);
+    set_win(&a);
     let da = last_contains(&ta, "[rust]  piano").unwrap().min.y - last_contains(&ta, "Synthesizers (click binds").unwrap().min.y;
+    let tb = texts(&mut b, &cb, sz);
+    set_win(&b);
     let db = last_contains(&tb, "[rust]  piano").unwrap().min.y - last_contains(&tb, "Synthesizers (click binds").unwrap().min.y;
     eprintln!("v1039 idle {da:.1} px vs scanning {db:.1} px");
     assert!(db - da < 4.0 && db >= da, "the scan note re-stacked a row (was +13 px before v1039): idle {da:.1} vs scanning {db:.1}");
@@ -156,6 +160,7 @@ fn v1039_synth_pick_scan_adds_no_row_at_default() {
 fn v1039_synth_pick_controls_and_legend_reachable() {
     let (mut app, ctx, _tx) = open(true, "v1039reach");
     let t = texts(&mut app, &ctx, SCREENS[0].1);
+    set_win(&app);
     for n in ["Synthesizers (click binds", "[rust]  piano", "scanning plugin folders"] {
         assert!(last_contains(&t, n).is_some(), "{n:?} no longer paints");
     }
