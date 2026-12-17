@@ -49575,7 +49575,16 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
                 ui.label("No projects here yet — Ctrl+S saves the first one.");
             }
             egui::ScrollArea::vertical()
-                .max_height(340.0)
+                // v1033 (card t_fefd1954): the fixed 340px cap made
+                // title + list + footnote exceed the 560x380 minimum
+                // viewport — the folder footnote clipped at the screen
+                // edge. Size the area to the window's offered remaining
+                // height (footnote reserve 40 included) so the whole
+                // window fits; where the window fits, the cap still binds
+                // (min(340, offered) — the offered-height feedback settles
+                // the default-size list at 332px, 8px under the old cap;
+                // disclosed in the card, all pins green on this form).
+                .max_height(340.0_f32.min((ui.available_height() - 40.0).max(120.0)))
                 .show(ui, |ui| {
                     for (name, path) in &list {
                         let cur = *name == app.proj_name;
@@ -131122,3 +131131,8 @@ mod v1008_header_pins;
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
 mod v1031_header_pins;
+
+// v1033: file-dialogs overlap sweep pins (card t_fefd1954).
+#[cfg(test)]
+#[path = "ui/v1033_file_dialogs_overlap_tests.rs"]
+mod v1033_overlap_pins;
