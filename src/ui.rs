@@ -37453,7 +37453,13 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
             app.del_hover = Some(DelHover::RackAsset(k));
         }
     }
-    ui.horizontal(|ui| {
+    // v1041 (card t_0bc54562): the rack body header used to stack THREE
+    // rows — the "+ folder" button row, the collapse/expand/group row, and
+    // (when empty) the hint label. The four buttons now SHARE one row (the
+    // v1027 caption-shares-its-row idiom); horizontal_wrapped keeps narrow
+    // panels WRAPPING instead of clipping the trailing buttons (v30/v32
+    // horizontal-row law). Actions, labels and hovers are unchanged.
+    ui.horizontal_wrapped(|ui| {
         if ui
             .button("+ folder")
             .on_hover_text("Add an audio folder to the rack")
@@ -37477,11 +37483,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                 app.save_config();
             }
         }
-    });
-    // v29: whole-rack view controls — collapse/expand every
-    // sub-folder group, and flip the grouping mode (by asset type,
-    // the historical default, vs by sub-folder). All persisted.
-    ui.horizontal_wrapped(|ui| {
+        // v29: whole-rack view controls — collapse/expand every
+        // sub-folder group, and flip the grouping mode (by asset type,
+        // the historical default, vs by sub-folder). All persisted.
                 if ui
                     .small_button("collapse all")
                     .on_hover_text("Collapse every sub-folder group")
@@ -37533,6 +37537,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     app.save_config();
                 }
             });
+    // v1041: the empty-rack hint is body prose, not header chrome — it
+    // trails the consolidated toolbar as the v1031 weak-footnote idiom
+    // (unchanged text; it used to be a third stacked header row).
     if app.rack.is_empty() {
         ui.label(
             RichText::new(
@@ -131413,3 +131420,8 @@ mod v1008_header_pins;
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
 mod v1031_header_pins;
+
+// v1041 (card t_0bc54562): asset rack body-header consolidation pins.
+#[cfg(test)]
+#[path = "ui/v1041_rack_header_tests.rs"]
+mod v1041_rack_header_pins;
