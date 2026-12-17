@@ -205,6 +205,98 @@ pub(crate) const CLIP_LED: Color32 = Color32::from_rgb(235, 60, 50);
 pub(crate) fn chip(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).small()
 }
+/// v1037 (card t_7132832b, UI sweep dialogs-misc-style): the ONE small-dialog
+/// chrome. Measured on the painted frames: the file dialogs (SAVE PROJECT /
+/// EXPORT / LOAD PROJECT) and the window menu title in 18 px STRONG, while the
+/// small dialogs (Rename asset, New sub-folder, Set value, the value menu,
+/// Learn knob, the command palette, the drums notice, Instance routing) wore
+/// 18 px regular; their text boxes were 22 px tall monospace `add_sized` cells
+/// against the 19 px proportional SAVE PROJECT name box; the Learn knob's
+/// first hint was italic next to non-italic siblings.
+/// Title = the file dialogs' look (text case is the dialog's own).
+pub(crate) fn dialog_title(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong()
+}
+/// v1037: the ONE dialog note / hint line (weak 9 px) - the look Rename /
+/// New sub-folder / Set value / SAVE PROJECT already shared as a spelled-out
+/// `.weak().small()` recipe. Tone = `weak_text_color` UNCHANGED (no new tone):
+/// measured 2.70:1 on the dark dialog fill (pre-existing app-wide `.weak()`
+/// shortfall vs law 8's 3:1, filed as its own card; v1037 pins the number).
+pub(crate) fn dialog_note(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).weak().small()
+}
+/// v1037: the ONE single-line text box of a small dialog - the SAVE PROJECT
+/// name box recipe (default row height 19 px, desired width only). `mono` is
+/// for exact NUMERIC entry (Set value, like the time-section boxes); names
+/// stay proportional. Replaces the 22 px `add_sized` + Monospace twins.
+pub(crate) fn dialog_field(
+    ui: &mut Ui,
+    text: &mut String,
+    width: f32,
+    mono: bool,
+    hint: Option<&str>,
+) -> Response {
+    let mut te = egui::TextEdit::singleline(text).desired_width(width);
+    if mono {
+        te = te.font(TextStyle::Monospace);
+    }
+    if let Some(h) = hint {
+        te = te.hint_text(h);
+    }
+    ui.add(te)
+}
+/// v1040 (card t_12ee2fae, UI sweep dialogs-file-style): width floor of a
+/// dialog's PRIMARY action button. `kit::confirm`'s confirm button was 90 px
+/// (strong), the Load project `Import` 110 px (strong), SAVE PROJECT `Save` and
+/// EXPORT `Export` plain natural width: one action role, three looks.
+pub(crate) const DIALOG_PRIMARY_MIN_W: f32 = 90.0;
+/// v1040: the ONE dialog primary-action button (strong label, 90 px floor, the
+/// theme's normal 13 px / 18 px-tall / 2 px-corner chrome). Callers test
+/// `.clicked()` exactly as on a plain button; the hover text is a required
+/// argument (every action says what it does - law of the v173 hover audit).
+pub(crate) fn dialog_primary(ui: &mut Ui, label: &str, hover: &str) -> Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).strong())
+            .min_size(egui::vec2(DIALOG_PRIMARY_MIN_W, 0.0)),
+    )
+    .on_hover_text(hover)
+}
+/// v1042 (card t_0b6e014d, UI sweep dialogs-file-align): the width of one
+/// dialog's LABEL COLUMN = the widest of the captions its stacked rows paint
+/// (measured with the body font, so it tracks the theme - no geometry const).
+/// EXPORT's `Destination:` row and `Format:` row each laid out their caption at
+/// natural width, so the path box began 25 px right of the format picker.
+pub(crate) fn dialog_label_col(ui: &Ui, labels: &[&str]) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    labels
+        .iter()
+        .map(|t| {
+            ui.painter()
+                .layout_no_wrap((*t).to_string(), font.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max)
+}
+/// v1042: one row caption in the shared label column - LEFT-aligned at the
+/// column's left edge (`Ui::add_sized` would centre it), vertically centred in
+/// the row, advancing the cursor by exactly `col_w` so the control that follows
+/// starts on the column's right edge for every row of the group.
+pub(crate) fn dialog_label(ui: &mut Ui, text: &str, col_w: f32) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(col_w, ui.spacing().interact_size.y),
+        egui::Sense::hover(),
+    );
+    // `new_child`, NOT `scope_builder`: a scope re-allocates its USED rect in
+    // the parent, and the left-to-right placer then rewinds the cursor to the
+    // label's own right edge - the column width would be lost (measured).
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.label(text);
+}
 /// v174: dim caption / bright readout header chrome of the MASTER OUT panel.
 pub(crate) const CAPTION: Color32 = Color32::from_rgb(150, 150, 158);
 pub(crate) const READOUT: Color32 = Color32::from_rgb(178, 178, 186);
@@ -533,6 +625,20 @@ pub fn composited_contrast_ratio(fg: Color32, bg: Color32) -> f32 {
 pub(crate) fn light_visuals() -> Visuals {
     let mut v = Visuals::light();
     v.weak_text_alpha = 0.75;
+    v
+}
+
+/// The DARK builtin/base visuals: identical to `Visuals::dark()` except
+/// `weak_text_alpha` 0.6 -> 0.85 (card t_6daab3c7). egui's default dims
+/// gray140 text to (84,84,84)@0.6, which composites on the dialog window fill
+/// (27,27,27) to 2.70:1 - below law 8's 3:1 floor for EVERY `.weak()` caption.
+/// At 0.85 the tone measures 4.07:1 vs window_fill AND panel_fill, >=3:1 on the 9% strip tint of every swatch (pin
+/// `v1037_dialog_note_tone_is_the_shared_weak_tone`). Paint-only; the ONE home
+/// for dark visuals (theme seam, `Base::Dark`, legacy no-theme path).
+pub(crate) const DARK_WEAK_TEXT_ALPHA: f32 = 0.85;
+pub(crate) fn dark_visuals() -> Visuals {
+    let mut v = Visuals::dark();
+    v.weak_text_alpha = DARK_WEAK_TEXT_ALPHA;
     v
 }
 
@@ -1064,12 +1170,7 @@ pub(crate) fn confirm(ui: &Ui, ask: &mut ConfirmAsk) -> Confirm {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui
-                    .add(
-                        egui::Button::new(egui::RichText::new(ask.confirm_label).strong())
-                            .min_size(egui::vec2(90.0, 0.0)),
-                    )
-                    .on_hover_text("do it now \u{2014} this cannot be undone")
+                if dialog_primary(ui, ask.confirm_label, "do it now \u{2014} this cannot be undone")
                     .clicked()
                 {
                     verdict = Confirm::Yes;
