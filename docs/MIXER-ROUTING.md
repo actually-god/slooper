@@ -41,6 +41,12 @@ destinations as it likes, and sidechain listening decoupled from routing."*
 > is an additive stage downstream of every destination law (the 255
 > semantics, the § 4 tap law, the § 7 default route).
 
+> **AMENDED 2026-12-17 (docs reconcile, card t_e93fa8b6)** — the shipped UI
+> gained a second way to set routes: **drag-to-patch** (PR #397, v387) and
+> its Route / Sidechain / per-effect **chooser**. It adds no routing law —
+> it is another front end on the same setters. § 10 gains the
+> *Drag-to-patch* bullet; §§ 1–9 and 11–13 are unchanged.
+
 No product code in this document's PR. Every decision below is stated as a
 law ("MUST / never / exactly"), so the downstream cards implement rather
 than re-decide. Terms: **track** = the existing clip/FX/fader container;
@@ -346,6 +352,37 @@ that stood here is revoked. The clauses below are the current law.)*
   the gaps compress exactly as the v218 law did, so the 96pt band is
   byte-identical. A theme can opt back into the proportional law with
   `layout.scale_interactables` (docs/THEMING.md ▸ `layout.*`).
+* **Drag-to-patch (second entry point; PR #397, `src/ui/cable_drag.rs`):**
+  with a theme that draws jack plates (the bundled **analog** theme), each
+  track shows an OUT and an IN jack. Press a jack, drag onto another track
+  — its jack plate or its strip / column body — and release: a chooser
+  opens at the drop point. The **OUT side is always the sender**, whichever
+  jack you pressed (`roles`). Esc, dropping on the same track or on empty
+  space opens nothing and changes nothing (status `patch: cancelled ·
+  nothing changed`). Dropping onto a track hidden under a floating window
+  cancels the same way (PR #642). The chooser lists:
+  * **Route (audio)** — sender → receiver, the SAME row as a Route popup
+    entry (`route_track_row`), so § 6.2 cycle refusal (disabled + reason
+    tooltip), click-toggle and the echo line are identical;
+  * **Sidechain · whole track** — the sender keys the receiver's whole
+    chain (`sc_track_row`);
+  * one **effect N · name** row per sidechain-capable effect on the
+    receiver (`sc_slot_row`; scripted effects with a sidechain input and
+    hosted plugins that expose a sidechain bus — `fx_row_sc_capable`);
+    with none, the chooser says `no sidechain-capable effects on Track N`.
+
+  A row that is already on shows checked and a click removes it; a pick
+  writes through the normal seams (`route_apply_toggle`, `sc_apply_toggle`,
+  `sc_slot_apply_toggle`), echoes their one status line and closes the
+  chooser. Routing and sidechain stay decoupled (§ 9): the chooser offers
+  both but a Route pick never writes an SC table and vice versa. The
+  default track → MASTER route has no cable and no jack target — set it
+  from the Route popup (`None` / `Master`, § 7). With the built-in look
+  (no jack plates) the gesture does not exist; the Route popup and strip
+  `SC` popup (which also carries the per-effect scopes, PR #466) are the
+  whole surface. While the chooser is open, placed cables and their labels
+  step aside so they never cover its rows (PR #600). Walkthrough for
+  users: USAGE.md and themes/analog.md.
 * **Fan-out state visible at a glance (MIX-RT-2 AC):** the strip shows a
   compact `R<n>` badge beside the full Route control (ASCII, e.g. `R2`)
   whenever the destination set is non-default, hover-text listing the
