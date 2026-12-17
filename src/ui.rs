@@ -27547,16 +27547,12 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .show(ui.ctx(), |ui| {
+                // v1031: the weak "always load" note moved below the slice
+                // checkboxes (footnote) so the header is title + ONE question
+                // row; the two stacked text rows wrapped to 2 lines anyway.
                 ui.label(format!(
                     "\u{201c}{name}\u{201d} \u{2014} what should be imported?"
                 ));
-                ui.label(
-                    egui::RichText::new(
-                        "Tracks, clips and assets always load \u{2014} these are the setup slices.",
-                    )
-                    .weak()
-                    .small(),
-                );
                 ui.separator();
                 ui.checkbox(&mut sel.instruments, "Main instruments (track synths)");
                 ui.checkbox(
@@ -27579,6 +27575,13 @@ impl App {
                 ui.checkbox(&mut sel.fx, "Effects setup (track chains)");
                 ui.checkbox(&mut sel.drum, "Drum machine + kits");
                 ui.checkbox(&mut sel.tempo, "Tempo, meter and grid");
+                ui.label(
+                    egui::RichText::new(
+                        "Tracks, clips and assets always load \u{2014} these are the setup slices.",
+                    )
+                    .weak()
+                    .small(),
+                );
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui
@@ -46785,7 +46788,8 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
         .open(&mut open)
         .min_width(430.0)
         .show(ui, |ui| {
-            ui.label(RichText::new("What to export:").strong());
+            // v1031: the "What to export:" caption row restated the EXPORT
+            // title above the radios; the title + the radios say it.
             let n_sel = app.sel_clips.len();
             // v122: three radios, two bools — checked flags computed
             // explicitly per row (track mode = NEITHER bool) and EVERY
@@ -46863,13 +46867,14 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 );
             }
             ui.add_space(6.0);
-            ui.label(if app.export_tracks {
-                "Destination folder:"
-            } else {
-                "Destination:"
-            });
+            // v1031: caption + path box + Browse share ONE row.
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut app.export_path).desired_width(290.0));
+                ui.label(if app.export_tracks {
+                    "Destination folder:"
+                } else {
+                    "Destination:"
+                });
+                ui.add(egui::TextEdit::singleline(&mut app.export_path).desired_width(220.0));
                 if ui.button("Browse…").on_hover_text("choose the destination file").clicked() {
                     if app.export_tracks {
                         // v212: the batch scope writes MANY files — the
@@ -46914,14 +46919,17 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                     }
                 }
             });
-            ui.label("Format:");
-            egui::ComboBox::from_id_salt("export_fmt")
-                .selected_text(crate::audio_io::ExportFormat::ALL[app.export_fmt].label())
-                .show_ui(ui, |ui| {
-                    for (k, f) in crate::audio_io::ExportFormat::ALL.iter().enumerate() {
-                        ui.selectable_value(&mut app.export_fmt, k, f.label());
-                    }
-                });
+            // v1031: "Format:" shares its row with the picker.
+            ui.horizontal(|ui| {
+                ui.label("Format:");
+                egui::ComboBox::from_id_salt("export_fmt")
+                    .selected_text(crate::audio_io::ExportFormat::ALL[app.export_fmt].label())
+                    .show_ui(ui, |ui| {
+                        for (k, f) in crate::audio_io::ExportFormat::ALL.iter().enumerate() {
+                            ui.selectable_value(&mut app.export_fmt, k, f.label());
+                        }
+                    });
+            });
             if crate::audio_io::ExportFormat::ALL[app.export_fmt].needs_ffmpeg() {
                 ui.label(RichText::new("MP3 / OGG encoding needs ffmpeg on PATH.").weak().small());
             }
@@ -49422,8 +49430,14 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ui, |ui| {
             ui.set_width(360.0);
-            ui.label("Project name:");
-            let re = ui.add(egui::TextEdit::singleline(&mut app.save_draft).desired_width(320.0));
+            // v1031: the caption and its name box share ONE row (the label
+            // used to stack above the box as a second header row).
+            let re = ui
+                .horizontal(|ui| {
+                    ui.label("Project name:");
+                    ui.add(egui::TextEdit::singleline(&mut app.save_draft).desired_width(240.0))
+                })
+                .inner;
             enter_hit = re.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             ui.label(
                 RichText::new(format!("as {}/<name>.{}", dir.display(), project::EXT))
@@ -49471,10 +49485,9 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
         .collapsible(false)
         .resizable(false)
         .show(ui.ctx(), |ui| {
-            ui.label(format!(
-                "Track {} - a template keeps the instrument, effects chain, mixer and clip color",
-                t + 1
-            ));
+            // v1031: the description line used to stack above the preset
+            // bar as a second header row; it now trails the bar as a weak
+            // footnote (below), so the title bar + the bar are the header.
             // v77 (TS-003): the ONE preset bar renderer. The v61 row-list
             // (an apply/delete button pair per template) becomes the
             // standard picker: rows apply, "delete template" removes the
@@ -49520,6 +49533,14 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
             if names.is_empty() {
                 ui.label("no saved templates yet");
             }
+            ui.label(
+                RichText::new(format!(
+                    "Track {} - a template keeps the instrument, effects chain, mixer and clip color",
+                    t + 1
+                ))
+                .weak()
+                .small(),
+            );
         });
     // Actions fire OUTSIDE the pass (rows read a snapshot of the list;
     // mutating mid-list would desync it).
@@ -49549,7 +49570,6 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
         .default_width(420.0)
         .show(ui, |ui| {
             let dir = app.projects_dir();
-            ui.label(RichText::new(format!("{}", dir.display())).weak().small());
             let list = project::list_projects(&dir);
             if list.is_empty() {
                 ui.label("No projects here yet — Ctrl+S saves the first one.");
@@ -49573,6 +49593,9 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 });
+            // v1031: the folder path trails the list as a weak footnote
+            // instead of stacking a second header row under the title.
+            ui.label(RichText::new(format!("{}", dir.display())).weak().small());
         });
     if let Some(p) = load {
         // v42: opening a project asks WHAT to import first.
@@ -130973,3 +130996,8 @@ mod v1006_config_save_pins;
 #[cfg(test)]
 #[path = "ui/v1008_header_tests.rs"]
 mod v1008_header_pins;
+
+// v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
+#[cfg(test)]
+#[path = "ui/v1031_file_header_tests.rs"]
+mod v1031_header_pins;
