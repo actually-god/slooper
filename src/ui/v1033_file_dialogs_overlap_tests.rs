@@ -131,7 +131,7 @@ fn v1033_isolate(app: &mut App) {
 /// The float's OWN content: open frame minus same-seed baseline frame with the
 /// float closed (v1009 diff method). Glyphs match on text + rect; rect shapes
 /// match on rect + fill tag.
-fn v1033_own(
+pub(super) fn v1033_own(
     label: &str,
     sz: egui::Vec2,
     seed: &dyn Fn(&mut App),
