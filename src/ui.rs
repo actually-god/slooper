@@ -6002,9 +6002,9 @@ impl App {
         self.auto_insert_clip(t0.clamp(0.0, len as f64) as i64);
     }
 
-    /// v630: Ctrl+D on the automation canvas - duplicate the selected node
-    /// one snap unit later (the curve has no playhead: the v363 nudge unit -
-    /// snap denominator, else a beat in bars mode, else 10 ms).
+    /// v630/v1000: Ctrl+D on the automation canvas - duplicate at the next
+    /// custom snap line, or one relative unit later (built-in subdivision,
+    /// else a beat in bars mode, else 10 ms).
     fn auto_duplicate_node(&mut self) {
         if !self.auto_copy_node() {
             return;
@@ -6022,7 +6022,17 @@ impl App {
         } else {
             sr as f64 / 100.0
         };
-        let at = ed.nodes[ed.sel].t + unit.round().max(1.0) as i64;
+        let start = ed.nodes[ed.sel].t;
+        let at = if ed.snap_on && ed.snap_custom.is_some() {
+            // Match custom arrow-nudge: compare the rounded sample, not
+            // the float line, so a freehand start never skips a line.
+            let pitch = unit.max(1.0);
+            let k = (start as f64 / pitch).round();
+            let line = (k * pitch).round() as i64;
+            if line > start { line } else { ((k + 1.0) * pitch).round() as i64 }
+        } else {
+            start + unit.round().max(1.0) as i64
+        };
         self.auto_insert_clip(at);
         if self.status.starts_with("automation: pasted") {
             self.status = self.status.replacen("pasted", "duplicated", 1);
@@ -124792,6 +124802,84 @@ mod tests {
         }
         let r = app.auto_canvas_rect.expect("canvas registered");
         (app, ctx, r)
+    }
+
+    #[test]
+    fn v1000_automation_ctrl_d_walks_custom_sample_grid() {
+        let (mut app, ctx, canvas) = v406_rig("v1000-auto-duplicate", true, "volume");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        let pitch = 60.0 * 44_100.0 * 4.0 / (121.0 * 7.0);
+        let line = |k: i32| (f64::from(k) * pitch).round() as i64;
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_custom = Some(7);
+            ed.len_samples = line(9);
+            ed.nodes[0].c = 0.25;
+            ed.nodes[1].t = line(8); // occupy the next line after the free run
+        }
+        frame_keys(&mut app, &ctx, vec![moved(canvas.center())]);
+        let duplicate = |app: &mut App| v630_combo(app, &ctx, egui::Key::D, None);
+        let selected_time = |app: &App| {
+            let ed = app.auto_edit.as_ref().unwrap();
+            ed.nodes[ed.sel].t
+        };
+
+        for k in 1..=7 {
+            duplicate(&mut app);
+            assert_eq!(selected_time(&app), line(k), "Ctrl+D to custom grid line {k}");
+            assert_eq!(v630_n_nodes(&app), k as usize + 2);
+        }
+        assert_eq!(selected_time(&app), 87_471);
+
+        // An off-grid source just before the occupied line still starts the
+        // search at that line; the old insertion policy advances one sample.
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.nodes[ed.sel].t = line(8) - 1;
+            ed.nodes[ed.sel + 1].v = 0.75;
+        }
+        duplicate(&mut app);
+        assert_eq!(selected_time(&app), line(8) + 1);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes[ed.sel - 1].t, line(8));
+        assert_eq!(ed.nodes[ed.sel - 1].v, 0.75);
+        assert_eq!(ed.nodes[ed.sel].v, 0.5);
+        assert_eq!(ed.nodes[ed.sel].c, 0.25);
+        let clip = app.auto_clip.as_ref().unwrap();
+        assert_eq!(clip.len(), 1);
+        assert_eq!((clip[0].t, clip[0].v, clip[0].c), (0, 0.5, 0.25));
+        assert!(app.status.starts_with("automation: duplicated 1 node(s)"));
+
+        duplicate(&mut app);
+        assert_eq!(selected_time(&app), line(9));
+        duplicate(&mut app);
+        assert_eq!(selected_time(&app), line(9));
+        assert_eq!(v630_n_nodes(&app), 11);
+        assert!(app.status.starts_with("automation: no room past the curve end"));
+    }
+
+    #[test]
+    fn v1000_automation_ctrl_d_keeps_relative_legacy_steps() {
+        let (mut app, ctx, canvas) = v406_rig("v1000-auto-duplicate-legacy", true, "volume");
+        frame_keys(&mut app, &ctx, vec![moved(canvas.center())]);
+        for (snap_on, snap_custom, len_bars, step) in [
+            (true, None, false, 6_000),
+            (false, Some(7), true, 24_000),
+            (false, Some(7), false, 480),
+        ] {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_on = snap_on;
+            ed.snap_custom = snap_custom;
+            ed.len_bars = len_bars;
+            ed.nodes.truncate(1);
+            ed.nodes[0].t = 137; // deliberately not on any grid line
+            ed.sel = 0;
+            v630_combo(&mut app, &ctx, egui::Key::D, None);
+            let ed = app.auto_edit.as_ref().unwrap();
+            assert_eq!(ed.nodes.len(), 2, "snap={snap_on}, bars={len_bars}");
+            assert_eq!(ed.nodes[ed.sel].t, 137 + step, "snap={snap_on}, bars={len_bars}");
+        }
     }
 
     fn v406_z(down: bool) -> egui::Event {
