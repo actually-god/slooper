@@ -843,6 +843,7 @@ The response carries `xruns`, `midi_drops`, `blocks`, `sample_rate`, `block_fram
 
 ## See also
 
+- [docs/SCRIPTING.md](SCRIPTING.md) — `.slscript` automation over these same tools, with an agent prompt skeleton.
 - [docs/MCP-DESIGN.md](MCP-DESIGN.md) — the internal architecture and its
   decision list (transport, threading, threat model).
 - [docs/AGENT-GUIDE.md](AGENT-GUIDE.md) — the code-level map of the repo.
