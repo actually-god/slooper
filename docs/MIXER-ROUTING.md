@@ -390,8 +390,9 @@ that stood here is revoked. The clauses below are the current law.)*
   `R0` and its hover reads "sends to nowhere yet" (v254). No new lane
   furniture in the arrangement — routing is a mixer concern in v1.
 * **Echo:** every toggled destination writes one status-strip line naming
-  the raw ids (`route 3 → master off`, `route 3 → bus 1 on`), ts-018
-  echo law; a `None` click echoes `route 3 → None` (v254). A no-op
+  the raw ids (`route 3 > master off`, `route 3 > track 2 on` — several
+  destinations join with ` + `; `route_apply_toggle`), ts-018
+  echo law; a `None` click echoes `route 3 > None` (v254). A no-op
   echoes nothing (clicking `None` while already nowhere changes
   nothing and says nothing — the refusal class died with the
   never-empty law).
