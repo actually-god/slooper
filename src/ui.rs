@@ -27580,8 +27580,7 @@ impl App {
                 );
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if crate::kit::dialog_primary(ui, "Import")
-                        .on_hover_text("import the checked setup slices")
+                    if crate::kit::dialog_primary(ui, "Import", "import the checked setup slices")
                         .clicked()
                     {
                         import = true;
@@ -46980,7 +46979,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 ui.label(crate::kit::dialog_note("MP3 / OGG encoding needs ffmpeg on PATH."));
             }
             ui.add_space(8.0);
-            if crate::kit::dialog_primary(ui, "Export").on_hover_text("render the mix to the chosen file").clicked() {
+            if crate::kit::dialog_primary(ui, "Export", "render the mix to the chosen file").clicked() {
                 app.do_export();
                 done = true;
             }
@@ -49500,14 +49499,17 @@ fn save_prompt_window(ui: &mut egui::Ui, app: &mut App) {
                 crate::kit::dialog_note(format!("as {}/<name>.{}", dir.display(), project::EXT)),
             );
             ui.add_space(6.0);
-            if crate::kit::dialog_primary(ui, "Save")
-                .on_hover_text(format!(
+            if crate::kit::dialog_primary(
+                ui,
+                "Save",
+                &format!(
                     "write \u{201c}<name>\u{201d}.{} into the projects \
                      folder \u{b7} an existing file is replaced only \
                      after you confirm",
                     project::EXT
-                ))
-                .clicked()
+                ),
+            )
+            .clicked()
             {
                 do_save = true;
             }

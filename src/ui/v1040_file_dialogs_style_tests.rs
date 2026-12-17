@@ -145,5 +145,5 @@ fn v1040_file_dialogs_use_the_kit_chrome() {
     assert!(body.contains(".strong()") && body.contains("DIALOG_PRIMARY_MIN_W"), "{body}");
     let c0 = kit.find(concat!("pub(crate) fn con", "firm(")).unwrap();
     let conf = &kit[c0..c0 + kit[c0..].find("\n}\n").unwrap()];
-    assert!(conf.contains(concat!("dialog_", "primary(ui, ask.confirm_label)")), "kit::confirm rides the primary");
+    assert!(conf.contains(concat!("dialog_", "primary(ui, ask.confirm_label,")), "kit::confirm rides the primary");
 }
