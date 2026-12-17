@@ -42119,15 +42119,20 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.vst_rescan();
     }
     let cur = app.track_synth[t].clone().unwrap_or_default();
-    ui.label(RichText::new("Synthesizers (click binds to this track):").strong());
-    // v76 R1a: an in-flight scan says so even when cached rows already
-    // fill the list.
+    // v1039 (card t_780376a4): the caption and the conditional scan-status
+    // note SHARE one row (was two stacked rows while a scan runs). The note
+    // is the SHORT form; the long form rides its hover. Idle = the bare
+    // caption label (a wrapped row would add its 18 px min height for
+    // nothing). v76 R1a: an in-flight scan says so even when cached rows
+    // already fill the list.
     if app.vst_scan_rx.is_some() {
-        ui.label(
-            RichText::new("scanning plugin folders\u{2026} instruments appear as they are found")
-                .weak()
-                .small(),
-        );
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Synthesizers (click binds to this track):").strong());
+            ui.label(RichText::new("scanning plugin folders\u{2026}").weak().small())
+                .on_hover_text("instruments appear as they are found");
+        });
+    } else {
+        ui.label(RichText::new("Synthesizers (click binds to this track):").strong());
     }
     // (tag, label, stem-to-bind, on-disk file for the row's identity) for
     // every choice: the default, every script synth, every scanned plugin
@@ -85690,7 +85695,7 @@ mod tests {
         frame(&mut app2, &ctx2, vec![]);
         frame(&mut app2, &ctx2, vec![]);
         assert!(
-            painted_text_rect(&ctx2, &mut app2, "instruments appear as they are found").is_some(),
+            painted_text_rect(&ctx2, &mut app2, "scanning plugin folders").is_some(),
             "synth picker must show the in-flight scan even with cached rows"
         );
         assert!(
@@ -131315,3 +131320,8 @@ mod v1006_config_save_pins;
 #[cfg(test)]
 #[path = "ui/v1008_header_tests.rs"]
 mod v1008_header_pins;
+
+// v1039 (card t_780376a4): SYNTHS picker caption + scan-status share one row.
+#[cfg(test)]
+#[path = "ui/v1039_synth_pick_header_tests.rs"]
+mod v1039_synth_pick_header_pins;
