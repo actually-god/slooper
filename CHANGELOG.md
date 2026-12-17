@@ -8,6 +8,64 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Analog theme: drag a patch cable to route.** With the bundled `analog`
+  theme, press a track's jack plate (OUT or IN half) and drag to another
+  track — its jack plate, strip or column body is the target — and a
+  chooser opens at the drop point offering **Route** (audio) or
+  **Sidechain** (the whole track, or each sidechain-capable effect on the
+  target). Direction normalizes: the sender is the OUT side, the receiver
+  the IN side, whichever way the cable is dragged. The normalled
+  track→master route stays on the Route popup, themes without jack plates
+  get no gesture, and every write rides the existing Route/SC toggles and
+  their one status line. See docs/themes/analog.md § Patch cables.
+  (PR #397)
+
+- **The wheel goes to the window under the cursor.** Where windows
+  overlap, the wheel acts on the topmost surface at the pointer — a synth
+  window over the piano roll scrolls the synth while the roll stays put,
+  and the roll's exposed part still scrolls the roll. The same rule guards
+  the arrangement timeline (a floating window covering the pointer blocks
+  its Ctrl/Shift+wheel gestures), and clicking a window's title hands the
+  wheel over to it on the next frame. (PR #393)
+
+- **The bundled analog theme's controls are now full replacement skins.**
+  Faders, pan, mute/solo and REC draw as hardware — scale marks at unity,
+  state readable by shape rather than color alone, knurled caps, lever
+  switches, a REC bezel with lens and glow — and the master spectrum and
+  meters gain a bezel, an LED-ladder mask and a phosphor trace, with the
+  VU needle re-anchored clear of the dB labels. Every slider parameter row
+  (stock FX editor, hosted plugin parameter windows, script `tr_slider`
+  rows) shows a knob face under analog. Paint only: hit-tests, ranges,
+  hover text and labels are untouched, and the built-in look is unchanged.
+  See docs/themes/analog.md. (PRs #403, #419, #424, #427)
+
+- **Theme skins paint into the host's own layer and take more inputs.**
+  Skins clip to their rect ∩ the host clip and follow the host's z-order —
+  a clipped strip no longer bleeds over the MASTER OUT header, and a
+  floating window now covers a skin beneath it. Skin values bind `$hover`,
+  `$active`, `$kind`, `$unity` and `$rect.x/.y/.w/.h` (a `sel($hover, …)`
+  fill changes under the pointer), and `skins.<kind>.paint` adds up to 12
+  primitives per skin; `"replace": true` suppresses the base rail/handle
+  paint on faders, mute/solo and REC. Hit-testing and ranges are
+  unchanged, and a theme without skins paints exactly as before. See
+  docs/THEMING.md. (PRs #399, #404, #412)
+
+- **Custom snap fractions in the grid header.** The snap and quantize
+  combos end with a `1 / [N] save` row: type a denominator (1–1024) and
+  press Enter to add the fraction to the saved list — shared by both
+  combos, capped at 32, deduped and sorted — and the grid's snapping and
+  nudges follow the pick, painting a custom 1/N grid tier of its own.
+  Rejected input (empty, 0, non-numeric, outside 1–1024, or a fraction
+  shorter than one sample) echoes "custom fraction rejected: …" and
+  changes nothing. Picks persist across restarts and old configs load
+  unchanged. (PRs #400, #406, #411)
+
+- **Saved snap fractions can be deleted.** Every saved `1/N` row in the
+  snap, quantize, piano-roll and automation selectors carries a ×; delete
+  removes it from the one shared list and the config, and any selector
+  still holding it falls back to its built-in, the status line naming each
+  fallback. Built-in rows have no ×. (PR #417)
+
 - **New MCP tool `settings.reload_themes`.** It rescans the themes folder like the "reload themes" command, so a theme file written after launch becomes a valid `ui_theme` choice, and it returns per-theme diagnostics (found / valid / rejected counts and each rejection's line, column and message). It never changes the active theme.
 
 - **Playback through a look-ahead plugin now stays on the beat.** A track whose plugin chain reports latency reads its clips that many samples early, so it lines up with plain tracks while you listen, not just in exports. The live monitor input can't be read ahead and is unchanged; tracks that feed another track or a sidechain keep their old timing.
@@ -213,9 +271,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   Kinds read by plug shape as well as color (route = disc, sidechain =
   ring, per-effect = square); the selected or hovered track's cables go
   thicker with a halo. Past 32 cables only the selected/hovered track's
-  cables draw. Cables are decoration — they never intercept a click, hide
-  while the Route/SC menus are open, and the Route/SC buttons stay the
-  way to edit routing. See docs/themes/analog.md.
+  cables draw. The wires stay decoration — they never intercept a click
+  and hide while the Route/SC menus are open — but each jack plate is a
+  routing handle: press a plate and drag to another track to patch
+  without opening a menu, and the Route/SC buttons remain the menu way.
+  See docs/themes/analog.md § Patch cables — Interactivity.
 - **Undo / redo.** `Ctrl+Z` undoes and `Ctrl+Shift+Z` (or `Ctrl+Y`) redoes
   — clip delete / cut / paste / split / merge / move and trims, the bare-`C`
   clear-track, lane add/remove, and MIDI / key binding clears. A whole drag
