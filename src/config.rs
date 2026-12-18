@@ -1268,6 +1268,16 @@ pub struct Config {
     /// pitch and the ladder fans out from it; inert at N = 12.
     #[serde(default = "default_edo_root")]
     pub edo_root: u8,
+    /// v1055 (card t_fbce4948): the A4 REFERENCE in Hz — the frequency
+    /// the tuning model calls A4 (default 440.0, the shipped standard;
+    /// 432/415/442 or any custom value). Every runtime note→frequency
+    /// conversion derives from it (`crate::tune` is the single home: the
+    /// script synths take it through the `a4_hz` host callback, hosted
+    /// plugins through the staged residual). CONTINUOUS f64, sanitized
+    /// to [tune::A4_MIN_HZ, tune::A4_MAX_HZ]. Runtime truth is the
+    /// `tune` atomic; this is persistence (Settings ▸ Tuning).
+    #[serde(default = "default_a4_ref")]
+    pub a4_ref: f64,
     /// v172 (card t_7ca820d3, edo-3): EDO -> notation font pack bindings
     /// (pack = folder or loose font under `<data_dir>/edo-fonts`; see
     /// `crate::tune`'s pack section). v336 (card t_76bb6854): an ABSENT 24
@@ -1535,6 +1545,7 @@ impl Default for Config {
             track_bend_ranges: Vec::new(),
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
             edo_packs: std::collections::BTreeMap::new(),
             show_rack: true,
             show_mixer: true,
@@ -1614,6 +1625,12 @@ pub(crate) fn default_edo_n() -> u32 {
 /// v164: root C4 = MIDI 60 serde default for Config and Project.
 pub(crate) fn default_edo_root() -> u8 {
     crate::tune::EDO_DEFAULT_ROOT
+}
+
+/// v1055 (card t_fbce4948): the 440 Hz standard serde default for
+/// Config and Project.
+pub(crate) fn default_a4_ref() -> f64 {
+    crate::tune::A4_DEFAULT_HZ
 }
 
 /// Convert a pre-0.3 MIDI-linear fader (0 = silence, 127 = 0 dB, plain
@@ -3187,6 +3204,29 @@ mod tests {
             (legacy.edo_n, legacy.edo_root),
             (crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT),
             "pre-v164 file defaults to standard tuning"
+        );
+    }
+
+    // v1055 (card t_fbce4948): the A4 reference round-trips through the
+    // serialized Config, and a pre-v1055 file (key stripped) defaults to
+    // the 440 standard — old files keep loading bit-identically.
+    #[test]
+    fn v1055_ref_config_roundtrip_and_legacy_default() {
+        let cfg = Config {
+            a4_ref: 432.0,
+            ..Config::default()
+        };
+        let s = serde_json::to_string(&cfg).unwrap();
+        assert!(s.contains("\"a4_ref\":432.0"), "the key is written: {s}");
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.a4_ref.to_bits(), 432.0f64.to_bits());
+        let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
+        j.as_object_mut().unwrap().remove("a4_ref");
+        let legacy: Config = serde_json::from_str(&j.to_string()).unwrap();
+        assert_eq!(
+            legacy.a4_ref.to_bits(),
+            crate::tune::A4_DEFAULT_HZ.to_bits(),
+            "pre-v1055 file defaults to the 440 standard"
         );
     }
 
