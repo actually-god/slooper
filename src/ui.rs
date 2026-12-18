@@ -22191,7 +22191,7 @@ impl App {
                     )
                     .on_hover_text(
                         "Shift+drag PAINTS a line of notes along the row you pressed (one per snap step) \
-                         \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away \
+                         \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away (plus any glides it crosses in the legacy glide lane) \
                          \u{b7} Ctrl+click / Ctrl+drag selects (Shift no longer does) \
                          \u{b7} one Ctrl+Z undoes a whole stroke",
                     );
@@ -131754,3 +131754,8 @@ mod v1041_rack_header_pins;
 #[cfg(test)]
 #[path = "ui/v1033_file_dialogs_overlap_tests.rs"]
 mod v1033_overlap_pins;
+
+// v1054 (card t_f94e8b7f): roll hint hover names the sweep's legacy-glide case.
+#[cfg(test)]
+#[path = "ui/v1054_sweep_hover_tests.rs"]
+mod v1054_sweep_hover_pins;
