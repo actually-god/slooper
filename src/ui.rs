@@ -124217,6 +124217,234 @@ mod tests {
         crate::theme::set_active_theme(None);
     }
 
+    // ---- v1056 (card t_b0be63af): the mix-page surfaces (head tape +
+    // walnut cheeks) ride the mixer window's layer like every other
+    // window-side surface — a FLOATING column mixer used to hide them
+    // under itself (they rode the Background l1 layer) --------------
+
+    /// One frame; per layer, every Rect shape that layer holds THAT frame
+    /// as (bounds, fill) — read inside the run, before egui drains the
+    /// graphics (the v820_layers pattern, fill-preserving). The three
+    /// directly-indexed layers get an empty entry when the frame painted
+    /// nothing into them.
+    fn v1056_layer_rects(
+        app: &mut App,
+        ctx: &egui::Context,
+    ) -> (
+        Vec<egui::LayerId>,
+        std::collections::HashMap<egui::LayerId, Vec<(egui::Rect, egui::Color32)>>,
+    ) {
+        let mut order = Vec::new();
+        let mut shapes = std::collections::HashMap::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 853.0),
+                )),
+                events: vec![],
+                time: Some(test_time()),
+                ..Default::default()
+            },
+            |ui| {
+                app.ui_root(ui);
+                order = ui.ctx().memory(|m| m.layer_ids().collect());
+                for lid in &order {
+                    let b: Vec<(egui::Rect, egui::Color32)> = ui.ctx().graphics(|g| {
+                        g.get(*lid)
+                            .map(|pl| {
+                                pl.all_entries()
+                                    .filter_map(|c| match &c.shape {
+                                        egui::epaint::Shape::Rect(r) => Some((
+                                            c.shape.visual_bounding_rect(),
+                                            r.fill,
+                                        )),
+                                        _ => None,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    shapes.insert(*lid, b);
+                }
+                for l1 in [
+                    egui::LayerId::new(egui::Order::Middle, egui::Id::new("slooper-theme-l1")),
+                    egui::LayerId::new(egui::Order::Background, egui::Id::new("slooper-theme-l1")),
+                    egui::LayerId::background(),
+                ] {
+                    shapes.entry(l1).or_default();
+                }
+            },
+        );
+        out.textures_delta.clear();
+        (order, shapes)
+    }
+
+    /// The walnut cheek fill of the analog theme (the `cheeks` element —
+    /// the ONLY theme fill using it; the other #4a3524 sites are strokes).
+    fn v1056_walnut() -> egui::Color32 {
+        egui::Color32::from_rgb(0x4a, 0x35, 0x24)
+    }
+
+    /// A Rect shape sits in the cheek band of `col` (the 3 px edge bands,
+    /// full column height — the cheeks' geometry, v1056).
+    fn v1056_cheek_hit(shapes: &[(egui::Rect, egui::Color32)], col: egui::Rect) -> bool {
+        shapes.iter().any(|(r, f)| {
+            *f == v1056_walnut()
+                && r.height() > col.height() * 0.9
+                && ((r.min.x - col.min.x).abs() < 1.0 || (r.max.x - col.max.x).abs() < 1.0)
+        })
+    }
+
+    /// AC (the card): with analog active and the mixer FLOATED in the
+    /// column view, the identity tape (anchor `mixer.head`) and the walnut
+    /// cheeks (anchor `mixer.column`) paint on the mixer window's OWN
+    /// layer — the Background l1 layer they used to ride sits UNDER the
+    /// floating window, which is why the tape/cheeks never showed. The v820
+    /// occlusion contract holds for them too: a window stacked over the
+    /// mixer draws after them (occludes — no punch-through), the mixer on
+    /// top keeps them visible, and nothing rides the shared area-less
+    /// Middle l1 layer.
+    #[test]
+    fn v1056_floating_column_tape_and_cheeks_ride_the_mixer_window_layer() {
+        let (mut app, ctx) = v358_rig("v1056col", true);
+        // A deterministic track color — the theme fills the tape with the
+        // track's OWN painted color (the v338 identity-read rule).
+        let vis = (0..app.mix_geom.head.len())
+            .find(|t| {
+                let h = app.mix_geom.head[*t];
+                let c = app.mix_geom.column.get(*t).copied().unwrap_or(egui::Rect::NOTHING);
+                h.is_finite() && h.width() > 1.0 && h.height() > 1.0 && c.is_finite() && c.width() > 1.0
+            })
+            .expect("control: the floated column mixer records a visible column");
+        app.set_trk_color(vis, Some(3));
+        for _ in 0..4 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let mixer = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 3u8)));
+        let rack = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        let legacy = egui::LayerId::new(egui::Order::Middle, egui::Id::new("slooper-theme-l1"));
+        let bg = egui::LayerId::new(egui::Order::Background, egui::Id::new("slooper-theme-l1"));
+        let want_tape = crate::ui::CLIP_PALETTE[3];
+        let col = app.mix_geom.column[vis];
+        let head = app.mix_geom.head[vis];
+        let (order, shapes) = v1056_layer_rects(&mut app, &ctx);
+        assert!(
+            v1056_cheek_hit(&shapes[&mixer], col),
+            "the walnut cheeks (mixer.column) paint on the mixer window's layer: {:?}",
+            shapes[&mixer]
+        );
+        assert!(
+            shapes[&mixer].iter().any(|(r, f)| {
+                *f == want_tape
+                    && r.height() < 4.0
+                    && (r.min.y - head.min.y).abs() < 1.0
+                    && r.width() > head.width() - 1.0
+            }),
+            "the identity tape (mixer.head, track color, 3 px at the head's top edge) paints on the mixer window's layer"
+        );
+        assert!(
+            !v1056_cheek_hit(&shapes[&bg], col),
+            "the cheeks no longer ride the Background l1 layer a floating window hides them under"
+        );
+        assert!(
+            shapes[&legacy].is_empty(),
+            "nothing rides the shared area-less Middle l1 layer: {:?}",
+            shapes[&legacy]
+        );
+        // The v820 occlusion contract: a window STACKED OVER the mixer
+        // draws after the mixer's layer (occludes the tape/cheeks).
+        let mut bb = egui::Rect::NOTHING;
+        for t in 0..app.mix_geom.column.len() {
+            let c = app.mix_geom.column[t];
+            if c.is_finite() && c.width() > 1.0 {
+                bb.extend_with(c.center());
+            }
+        }
+        let c = bb.center();
+        v421_place_rack(&mut app, &ctx, [c.x - 120.0, c.y - 100.0, 400.0, 300.0]);
+        ctx.move_to_top(rack);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let (order, shapes) = v1056_layer_rects(&mut app, &ctx);
+        assert!(
+            v820_pos(&order, mixer) < v820_pos(&order, rack),
+            "a window stacked over the mixer draws AFTER its tape/cheeks (occludes them)"
+        );
+        assert!(
+            v1056_cheek_hit(&shapes[&mixer], col),
+            "the cheeks stay on the mixer window's layer under the covering window"
+        );
+        // Control: the mixer ON TOP draws after the rack — the
+        // tape/cheeks stay visible over it.
+        ctx.move_to_top(mixer);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let (order, _) = v1056_layer_rects(&mut app, &ctx);
+        assert!(
+            v820_pos(&order, rack) < v820_pos(&order, mixer),
+            "the mixer on top keeps its tape/cheeks visible"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
+    /// AC (the card's unchecked docked case + the regression guard): with
+    /// the mixer DOCKED (right edge, column view), the cheeks keep riding
+    /// the Background l1 layer — ABOVE the docked panel content (the root
+    /// UI layer registers first within Order::Background) and strictly
+    /// BELOW every floating window. The v1056 routing leaves this case
+    /// unchanged: docked, the owner window has no visible area, so the
+    /// window-side surfaces fall through to Background exactly as before.
+    #[test]
+    fn v1056_docked_column_tape_stays_below_floating_windows() {
+        let mut app = headless_app("v1056dock");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_mixer = true;
+        // The classic layout docks the mixer RIGHT-OUTER (edge 1); the
+        // side-edge view class picks COLUMNS (v335 memory law).
+        app.mixer_view.side = MixerView::Columns;
+        app.ui_theme = "analog".to_string();
+        for _ in 0..4 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let vis = (0..app.mix_geom.head.len())
+            .find(|t| {
+                let h = app.mix_geom.head[*t];
+                h.is_finite() && h.width() > 1.0 && h.height() > 1.0
+            })
+            .expect("control: the docked column mixer records a visible column");
+        let col = app.mix_geom.column[vis];
+        let bg = egui::LayerId::new(egui::Order::Background, egui::Id::new("slooper-theme-l1"));
+        let root = egui::LayerId::background();
+        let rack = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        v421_place_rack(&mut app, &ctx, [100.0, 100.0, 400.0, 300.0]);
+        for _ in 0..3 {
+            let _ = v338_frame(&mut app, &ctx, vec![]);
+        }
+        let (order, shapes) = v1056_layer_rects(&mut app, &ctx);
+        assert!(
+            v1056_cheek_hit(&shapes[&bg], col),
+            "the docked cheeks paint (Background l1): {:?}",
+            shapes[&bg]
+        );
+        assert!(order.contains(&root), "control: the root UI layer is in the stack");
+        assert!(
+            v820_pos(&order, root) < v820_pos(&order, bg),
+            "the docked dressing paints ABOVE the docked panel content"
+        );
+        assert!(
+            v820_pos(&order, bg) < v820_pos(&order, rack),
+            "floating windows draw above the docked tape/cheeks"
+        );
+        crate::kit::set_active_palette(None);
+        crate::theme::set_active_theme(None);
+    }
+
     /// AC (docked mixer): the same yield holds when the mixer is the DOCKED
     /// strip panel — a floating window over it occludes the cables
     /// (every visible floating window is above a docked panel).
