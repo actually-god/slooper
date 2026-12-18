@@ -1,4 +1,4 @@
-//! v1049 (card t_f94e8b7f, copy-audit follow-up from t_758d69ae): the roll
+//! v1054 (card t_f94e8b7f, copy-audit follow-up from t_758d69ae): the roll
 //! hint's HOVER must name the legacy-glide case the sweep ALSO removes.
 //!
 //! The sweep commit path (`sweep_step`'s bend-lane branch -> `roll_delete_glide`
@@ -17,7 +17,7 @@
 //! cannot fire; the active-line filter still rejects a comment echo.
 
 #[test]
-fn v1049_sweep_hover_names_the_legacy_glide_case() {
+fn v1054_sweep_hover_names_the_legacy_glide_case() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"))
         .expect("own source");
     let prod = src
