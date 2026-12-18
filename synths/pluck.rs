@@ -109,7 +109,7 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
     let p = unsafe { &mut *(s as *mut Pluck) };
     let sr = p.sr;
     let amp = (vel.max(1) as f64 / 127.0).powf(0.6);
-    let f = 440.0f64
+    let f = slooper_a4_hz()
         * (2.0f64).powf((slooper_vnote(note) - 69.0 + p.bend_st) / 12.0); // v100: glide lane
     let idx = p.next;
     p.next = (p.next + 1) % VOICES;
