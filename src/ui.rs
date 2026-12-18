@@ -131672,3 +131672,8 @@ mod v1041_rack_header_pins;
 #[cfg(test)]
 #[path = "ui/v1033_file_dialogs_overlap_tests.rs"]
 mod v1033_overlap_pins;
+
+// v1049 (card t_f94e8b7f): roll hint hover names the sweep's legacy-glide case.
+#[cfg(test)]
+#[path = "ui/v1049_sweep_hover_tests.rs"]
+mod v1049_sweep_hover_pins;
