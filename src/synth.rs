@@ -435,6 +435,12 @@ extern "C" fn host_tune_key(note: u8) -> f64 {
     crate::tune::tune_key(note)
 }
 
+/// v1055 (card t_fbce4948): host trampoline for the live A4 reference —
+/// lock-free read of the process-wide atomic (see [`crate::tune`]).
+extern "C" fn host_a4_hz() -> f64 {
+    crate::tune::get_ref()
+}
+
 /// v190 (card t_22ddd221): the EFFECTIVE attack/tail trim window of
 /// asset `id` in FRAMES into the `load_asset` buffer — start inclusive,
 /// end exclusive, the same boundary convention as [`host_load_loop`].
@@ -517,6 +523,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_xf: host_load_xf,
     load_loop_xf: host_load_loop_xf,
     load_env: host_load_env,
+    a4_hz: host_a4_hz,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -2039,6 +2046,193 @@ mod tests {
             );
         }
         inst.all_off();
+    }
+
+    // ---- v1055 (card t_fbce4948): the A4 reference through the script ABI ----
+
+    /// Guard: the reference atomic is process state — every pin restores it.
+    struct V1055RefGuard(f64);
+    impl V1055RefGuard {
+        fn new() -> Self {
+            Self(crate::tune::get_ref())
+        }
+    }
+    impl Drop for V1055RefGuard {
+        fn drop(&mut self) {
+            crate::tune::set_ref(self.0);
+        }
+    }
+
+    #[test]
+    fn v1055_ref_host_a4hz() {
+        let _g = V1055RefGuard::new();
+        // The vtable answers the live atomic (lock-free, RT-safe).
+        crate::tune::set_ref(432.0);
+        assert_eq!((HOST.a4_hz)().to_bits(), 432.0f64.to_bits());
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        assert_eq!((HOST.a4_hz)().to_bits(), 440.0f64.to_bits());
+        // The field is a plain extern "C" fn pointer — callable as one.
+        let f: extern "C" fn() -> f64 = HOST.a4_hz;
+        crate::tune::set_ref(415.0);
+        assert_eq!(f().to_bits(), 415.0f64.to_bits());
+    }
+
+    /// v1055 (card t_fbce4948): every bundled oscillator formula takes
+    /// the reference from the host vtable — no bare 440 in a runtime
+    /// pitch path. Positive needle AND the old shape's absence per file
+    /// (needles concat!-split; both polarities sabotage-proved).
+    #[test]
+    fn v1055_ref_script_formula_sites() {
+        let pad = include_str!("../synths/pad.rs");
+        assert!(
+            pad.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "pad formula rewired"
+        );
+        assert!(
+            !pad.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "pad kept a bare 440 base"
+        );
+        let fm = include_str!("../synths/fm.rs");
+        assert!(
+            fm.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "fm formula rewired"
+        );
+        assert!(
+            !fm.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "fm kept a bare 440 base"
+        );
+        let additive = include_str!("../synths/additive.rs");
+        assert!(
+            additive.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "additive formula rewired"
+        );
+        assert!(
+            additive.contains(concat!("k as f64 * slooper_", "a4_hz()")),
+            "additive formant reference follows the A4 reference"
+        );
+        assert!(
+            !additive.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "additive kept a bare 440 base"
+        );
+        assert!(
+            !additive.contains(concat!("k as f64 * ", "440.0")),
+            "additive formant kept 440"
+        );
+        let pluck = include_str!("../synths/pluck.rs");
+        assert!(
+            pluck.contains(concat!("let f = slooper_", "a4_hz()")),
+            "pluck formula rewired"
+        );
+        assert!(
+            !pluck.contains(concat!("let f = ", "440.0f64")),
+            "pluck kept a bare 440 base"
+        );
+        let drums = include_str!("../synths/drums.rs");
+        assert!(
+            drums.contains(concat!(
+                "slooper_a4_hz() ",
+                "* (2.0f64).powf((slooper_vnote(note) - 60.0 - 24.0)"
+            )),
+            "drums tom formula rewired"
+        );
+        assert!(
+            !drums.contains(concat!("(440.0 ", "* (2.0f64).powf((slooper_vnote(note) - 60.0 - 24.0)")),
+            "drums kept a bare 440 base"
+        );
+        let tri = include_str!("../synths/tri_osc.rs");
+        assert!(
+            tri.contains(concat!("last_freq: slooper_", "a4_hz()")),
+            "tri_osc glide origin rewired"
+        );
+        assert!(
+            tri.contains(concat!("v.target = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "tri_osc target rewired"
+        );
+        assert!(
+            !tri.contains(concat!("last_freq: ", "440.0")),
+            "tri_osc kept 440 glide origin"
+        );
+        assert!(
+            !tri.contains(concat!("v.target = ", "440.0 * (2.0f64).powf((slooper_vnote")),
+            "tri_osc kept a bare 440 base"
+        );
+    }
+
+    /// v1055 (card t_fbce4948, AC): a non-default reference measurably
+    /// shifts pitch — the native synth's MIDI-69 fundamental lands at
+    /// the configured A4 (432 Hz here), NOT the 440 grid. Measured with
+    /// the v332 Goertzel tooling on a real rendered note.
+    #[test]
+    fn v1055_ref_native_synth_432hz() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let _g = V1055RefGuard::new();
+        let tune_back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v1055ref");
+        let inst = reg
+            .create_instance("pad", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("pad instance — errors: {:?}", reg.errors()));
+        let desc = reg.desc("pad").unwrap().clone();
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        let sr = 48_000.0f64;
+        let render = |note: u8| -> Vec<f32> {
+            inst.all_off();
+            inst.note_on(0, note, 110);
+            let n = (0.30 * sr) as usize;
+            let mut out = vec![0.0f32; n];
+            let mut at = 0usize;
+            while at < n {
+                let end = (at + 1024).min(n);
+                let mut blk = vec![0.0f32; end - at];
+                unsafe { inst.process_into(&mut blk, &p) };
+                out[at..end].copy_from_slice(&blk);
+                at = end;
+            }
+            inst.note_off(0, note);
+            out
+        };
+        let a = (0.06 * sr) as usize;
+        let b = (0.28 * sr) as usize;
+        let rms_of = |out: &Vec<f32>| -> f64 {
+            (a..b).map(|i| out[i] as f64 * out[i] as f64).sum::<f64>() / (b - a) as f64
+        };
+        // CONTROL at the default reference: MIDI 69 reads ~0 cents rel A4.
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let out = render(69);
+        assert!(rms_of(&out) > 1e-6, "default ref: pad must make sound");
+        let (est, score) = v332_dominant_cents(&out, sr, a, b, 440.0);
+        let floor = v332_floor_power(&out, sr, a, b, 440.0);
+        assert!(score >= 3.0 * floor, "default ref: no dominant line at 440");
+        assert!(est.abs() <= 15.0, "default ref: MIDI 69 read {est:.1} c rel 440");
+        // THE AC: reference 432 -> the same key sounds 432 Hz
+        // (= 12·log2(432/440) ≈ -31.77 cents relative to the 440 grid).
+        crate::tune::set_ref(432.0);
+        let want = 1200.0 * (432.0f64 / 440.0).log2();
+        let out = render(69);
+        assert!(rms_of(&out) > 1e-6, "ref 432: pad must make sound");
+        let (est, score) = v332_dominant_cents(&out, sr, a, b, 432.0);
+        let floor = v332_floor_power(&out, sr, a, b, 432.0);
+        eprintln!(
+            "v1055 ref432 note 69: dom {est:.1} c (want {want:.1} rel 440) ratio {:.1}",
+            score / floor.max(1e-30)
+        );
+        assert!(score >= 3.0 * floor, "ref 432: no dominant line at 432 Hz");
+        assert!(
+            (est - want).abs() <= 15.0,
+            "ref 432: MIDI 69 fundamental {est:.1} c rel 440 = {:.1} Hz, \
+             want 432 Hz ({want:.1} c)",
+            440.0 * (2.0f64).powf(est / 1200.0)
+        );
+        assert!(
+            est.abs() > 15.0,
+            "ref 432: the render must NOT sit on the 440 grid (read {est:.1} c)"
+        );
+        crate::tune::set(tune_back.0, tune_back.1);
     }
 
     /// v404 (card t_e2e79ccf): one piano note rendered to 0.30 s.
