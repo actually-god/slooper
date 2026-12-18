@@ -15141,10 +15141,15 @@ impl App {
     /// v174 (TS-020): ONE hover copy for the spectrum panel (both
     /// placements ride it — a forked tooltip drifts, doctrine). v276
     /// (card t_b79d33a3): the copy carries the inspect tools; it YIELDS
-    /// to the hold-click readout while the pointer is armed.
+    /// to the hold-click readout while the pointer is armed. v1053
+    /// (card t_72e54bdc): the legend is HUE-NEUTRAL — v390/S6 made the
+    /// ramp theme-owned (`data.spec_*`) and themes/theme_schema.jsonc
+    /// enforces a strictly luminance-monotone ramp, so the copy speaks
+    /// luminance ("dim = quiet · bright = loud"), never a hue a theme
+    /// may not carry (the shipped analog ramp is amber→cream, no teal).
     const SPEC_HOVER: &str = "live master spectrum \u{b7} 30 Hz\u{2026}20 kHz \
                               (log) \u{d7} equal-width bars \u{d7} \u{2212}120\u{2026}0 dBFS \
-                              \u{b7} teal = quiet \u{b7} warm = loud \
+                              \u{b7} dim = quiet \u{b7} bright = loud \
                               \u{b7} hold left click: freq + level at the cursor \
                               \u{b7} keep peaks: permanent max-hold \u{b7} clear: wipe held peaks";
     /// v39/v44 R4: MASTER OUT — THE master section (the mixer no longer
@@ -94595,6 +94600,76 @@ mod tests {
         );
         // And the seam is idempotent (the double-fire law).
         assert!(!app.set_spec_peak_hold(true), "same-state seam no-ops");
+    }
+
+    // ---- v1053 (card t_72e54bdc): the spectrum hover legend is
+    // HUE-NEUTRAL — the ramp is theme-owned (v390/S6) and the theme
+    // schema enforces a luminance-monotone ramp, so the copy speaks
+    // luminance, never a hue. -----------------------------------------
+
+    /// The defect class this retires: v390/S6 moved the spectrum ramp
+    /// onto the `data.spec_*` tokens; the shipped analog ramp is
+    /// amber→cream, so the frozen "teal = quiet · warm = loud" legend
+    /// named a hue that is not on the panel. The schema ENFORCES
+    /// spec_lo < spec_mid < spec_hi strictly luminance-monotone ("a
+    /// theme cannot make loud look quiet"), so the legend reads "dim =
+    /// quiet · bright = loud" — true for EVERY valid theme, BUILTIN
+    /// included. Three legs: no hue word in the copy (negative), the
+    /// luminance legend present (positive), the schema law that
+    /// justifies it still in force (grounding).
+    #[test]
+    fn v1053_spec_hover_hue_neutral_luminance_legend() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        // The ONE const both spectrum placements ride (v174 law).
+        let start = prod
+            .find("const SPEC_HOVER")
+            .expect("SPEC_HOVER const exists");
+        // The statement's first `;` terminates the const — the string
+        // literal itself carries no semicolon.
+        let stop = prod[start..]
+            .find(';')
+            .map(|i| start + i + 1)
+            .expect("SPEC_HOVER statement terminates");
+        let hover = &prod[start..stop];
+        // Negative leg: the copy names NO hue — the palette is
+        // theme-owned, so any hue name can lie on some theme (the old
+        // "teal = quiet · warm = loud" IS the defect class).
+        const HUES: [&str; 26] = [
+            "teal", "warm", "cool", "amber", "gold", "lime", "rose", "sky",
+            "azure", "violet", "magenta", "slate", "cyan", "cream", "red",
+            "green", "blue", "brown", "orange", "purple", "pink", "gray",
+            "grey", "black", "white", "aqua",
+        ];
+        let words: Vec<&str> = hover
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for h in HUES {
+            assert!(
+                !words.contains(&h),
+                "SPEC_HOVER names the hue {h:?} — the ramp is theme-owned; \
+                 the legend must speak luminance (dim/bright), never a hue"
+            );
+        }
+        // Positive leg: the luminance legend teaches the reading.
+        assert!(
+            hover.contains("dim = quiet") && hover.contains("bright = loud"),
+            "the legend must teach the luminance reading"
+        );
+        // Grounding leg: the schema still ENFORCES the monotone law the
+        // copy relies on — if that law is ever dropped, this pin fires
+        // and the copy must be re-justified.
+        let schema = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("themes/theme_schema.jsonc"),
+        )
+        .expect("theme schema readable");
+        assert!(
+            schema.contains("strictly luminance-monotone")
+                && schema.contains("spec_lo < spec_mid < spec_hi"),
+            "the schema's luminance-monotone law — the copy's justification \
+             — must survive"
+        );
     }
 
     // ---- v328 (card t_9e97f5cb): the keep-peaks toggle is a visible,
