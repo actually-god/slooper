@@ -48293,7 +48293,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "GUI",
-                "gui scale zoom interface tracks panel visible dock float layout theme light dark latency record latency_ms spectrum smooth line curve",
+                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -48594,38 +48594,13 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 .small(),
             );
 
-            // ---- latency compensation -------------------------------------
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("latency (ms):");
-                ui.add(egui::TextEdit::singleline(&mut app.latency_ms).desired_width(60.0));
-                if ui.button("Apply").on_hover_text("send the offset to the audio engine").clicked() {
-                    let ms = app.latency_ms.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1000.0);
-                    app.latency_ms = format!("{ms}");
-                    app.backend.cmd(Cmd::SetLatency { ms });
-                    app.save_config();
-                    app.status = format!("latency compensation: {ms} ms");
-                }
-            });
-            ui.label(
-                RichText::new(
-                    "Each fresh recording discards its first this-many milliseconds of \
-                     input, trimming the silence gap between pressing REC and that button \
-                     click reaching your mic. Set it to your system's capture latency and \
-                     the take begins with the hit, not with dead air. Monitoring and the \
-                     output mix are never delayed.",
-                )
-                    .weak()
-                    .small(),
-            );
-
             // ---- monitoring -------------------------------------------------
             }
             if settings_sect(
                 ui,
                 &app.sett_filter,
                 "MONITORING",
-                "monitor monitoring live input mic direct synth",
+                "monitor monitoring live input mic direct synth latency latency_ms record",
             ) {
                 any = true;
             if ui
@@ -48660,6 +48635,33 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 app.backend.engine.set_midi_live(app.midi_live);
                 app.save_config();
             }
+
+            // v1050 (card t_8c2b289d): relocated here from the GUI section
+            // foot - capture/recording config lives with monitoring.
+            // ---- latency compensation -------------------------------------
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("latency (ms):");
+                ui.add(egui::TextEdit::singleline(&mut app.latency_ms).desired_width(60.0));
+                if ui.button("Apply").on_hover_text("send the offset to the audio engine").clicked() {
+                    let ms = app.latency_ms.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1000.0);
+                    app.latency_ms = format!("{ms}");
+                    app.backend.cmd(Cmd::SetLatency { ms });
+                    app.save_config();
+                    app.status = format!("latency compensation: {ms} ms");
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Each fresh recording discards its first this-many milliseconds of \
+                     input, trimming the silence gap between pressing REC and that button \
+                     click reaching your mic. Set it to your system's capture latency and \
+                     the take begins with the hit, not with dead air. Monitoring and the \
+                     output mix are never delayed.",
+                )
+                    .weak()
+                    .small(),
+            );
 
             // ---- asset preview --------------------------------------------
             }
@@ -64790,7 +64792,8 @@ mod tests {
     /// per-theme "theme issues (N)" list is RETIRED from Settings. (a) with
     /// diagnostics in the registry Settings paints no "theme issues" text and
     /// no diag row, and the latency row sits at EXACTLY the y it has with a
-    /// clean registry (nothing sits between the theme rows and it any more);
+    /// clean registry (v1050 moved the row under MONITORING - what sits above
+    /// it is constant across registry states);
     /// (b) the diagnostics are not silent: `reload` and selecting the failing
     /// theme both echo `<file>:<line>:<col>: <msg>` into `app.status`, and a
     /// valid theme's warning is named on apply.
@@ -131569,6 +131572,85 @@ mod tests {
                 app.status
             );
         }
+    }
+
+    /// v1050 (card t_8c2b289d, user-approved relocation): the
+    /// latency compensation row (field + Apply + help text) lives under the
+    /// MONITORING heading — capture/recording config (trims the head of each
+    /// take) belongs with live input monitoring, not at the foot of the GUI
+    /// section. Pure relocation: same widgets, same Cmd::SetLatency seam,
+    /// same status echo; the section filter keys ("latency latency_ms
+    /// record") traveled with it. (a) full-panel tall scan: the row paints
+    /// exactly once inside the MONITORING band (below the MONITORING heading,
+    /// above ASSET PREVIEW — so NOT in the GUI section any more); (b) under
+    /// the monitoring chip's own query the whole section fits the 853-px
+    /// viewport and a real Apply click echoes + normalises through the
+    /// unchanged seam; (c) the GUI filter no longer carries the row.
+    #[test]
+    fn v1050_latency_row_under_monitoring() {
+        let mut app = headless_app("v1050lat");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        // (a) the row sits below the 853-px fold: tall scan, panel band.
+        let hits = v91_scan(&mut app, &ctx, 3600.0);
+        let band: Vec<(String, egui::Rect)> = hits
+            .into_iter()
+            .filter(|(_, r)| {
+                r.center().x < 410.0 && r.center().y > TOPBAR_H && r.center().y < 3500.0
+            })
+            .collect();
+        let y = |needle: &str| {
+            let v: Vec<f32> = band
+                .iter()
+                .filter(|(t, _)| t.contains(needle))
+                .map(|(_, r)| r.center().y)
+                .collect();
+            assert_eq!(v.len(), 1, "{needle} paints exactly once in the panel band: {v:?}");
+            v[0]
+        };
+        let mon = y("MONITORING");
+        let lat = y("latency (ms):");
+        let preview = y("ASSET PREVIEW");
+        assert!(
+            mon < lat && lat < preview,
+            "the row sits inside the MONITORING band: MONITORING {mon} < row {lat} < ASSET PREVIEW {preview}"
+        );
+        // (b) functional leg: the monitoring query shows the whole section
+        // inside the 853 viewport; Apply still rides the same seam.
+        app.sett_filter = "monitoring".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "latency (ms):").is_some(),
+            "the monitoring query paints the row"
+        );
+        app.latency_ms = "12.5".into();
+        let apply = galley_at(&mut app, &ctx, "Apply").expect("Apply button paints");
+        click_pt(&mut app, &ctx, apply.center());
+        assert_eq!(app.status, "latency compensation: 12.5 ms");
+        assert_eq!(
+            app.latency_ms, "12.5",
+            "the field normalises to the clamped value"
+        );
+        // (c) the GUI filter no longer carries the row (its keys moved).
+        app.sett_filter = "gui".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "latency (ms):").is_none(),
+            "the GUI filter shows no latency row"
+        );
+        // (d) the keys traveled: a "latency" search now finds the row
+        // (the GUI section's old keys must not carry it).
+        app.sett_filter = "latency".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "latency (ms):").is_some(),
+            "a 'latency' search finds the row under MONITORING"
+        );
     }
 }
 
