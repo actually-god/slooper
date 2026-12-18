@@ -22191,7 +22191,7 @@ impl App {
                     )
                     .on_hover_text(
                         "Shift+drag PAINTS a line of notes along the row you pressed (one per snap step) \
-                         \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away \
+                         \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away (plus any glides it crosses in the legacy glide lane) \
                          \u{b7} Ctrl+click / Ctrl+drag selects (Shift no longer does) \
                          \u{b7} one Ctrl+Z undoes a whole stroke",
                     );
