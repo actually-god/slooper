@@ -246,6 +246,13 @@ pub struct Project {
     pub edo_n: u32,
     #[serde(default = "crate::config::default_edo_root")]
     pub edo_root: u8,
+    /// v1055 (card t_fbce4948): the program's A4 reference in Hz
+    /// (default 440.0 — the shipped standard). Per-project on top of the
+    /// Settings default, like the EDO pair: loading re-publishes the
+    /// reference, saving writes what the app currently plays. See the
+    /// config.rs twin.
+    #[serde(default = "crate::config::default_a4_ref")]
+    pub a4_ref: f64,
     /// v29 R7: MIDI bindings to values (mixer / plugin controls) —
     /// per-project, managed from the automation manager's bindings rack.
     #[serde(default)]
@@ -594,6 +601,7 @@ mod tests {
             track_bend_ranges: vec![],
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
 
             value_binds: Vec::new(),
             drum: None,
@@ -886,6 +894,7 @@ mod tests {
             track_bend_ranges: Vec::new(),
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
             value_binds: Vec::new(),
             drum: None,
             drum_kits: Vec::new(),
@@ -954,6 +963,7 @@ mod tests {
             track_bend_ranges: vec![0, 5],
             edo_n: 19,
             edo_root: 62,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
             value_binds: Vec::new(),
             drum: None,
             drum_kits: Vec::new(),
@@ -1095,6 +1105,34 @@ mod tests {
             (legacy.edo_n, legacy.edo_root),
             (crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT),
             "legacy project defaults to standard tuning"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1055 (card t_fbce4948): the A4 reference rides the project file —
+    /// save/load round-trips it; a pre-v1055 project (key stripped)
+    /// defaults to the 440 standard.
+    #[test]
+    fn v1055_ref_persist_project_file() {
+        let dir = std::env::temp_dir().join(format!("v1055-a4proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a4.slooper");
+        let mut pr = sample();
+        pr.a4_ref = 415.0;
+        save(&p, &pr).expect("save");
+        let back = load(&p).expect("load");
+        assert_eq!(back.a4_ref.to_bits(), 415.0f64.to_bits(), "A4 round-trip");
+        let s = serde_json::to_string(&pr).unwrap();
+        let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
+        j.as_object_mut().unwrap().remove("a4_ref");
+        let older = dir.join("older.slooper");
+        std::fs::write(&older, j.to_string()).unwrap();
+        let legacy = load(&older).expect("pre-v1055 file loads");
+        assert_eq!(
+            legacy.a4_ref.to_bits(),
+            crate::tune::A4_DEFAULT_HZ.to_bits(),
+            "legacy project defaults to the 440 standard"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
