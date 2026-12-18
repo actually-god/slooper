@@ -3864,6 +3864,12 @@ pub struct App {
     /// runtime truth), and both persist to Config AND the saved project.
     edo_n: u32,
     edo_root: u8,
+    /// v1055 (card t_fbce4948): the app's A4 reference in Hz — sanitized
+    /// on every seam (`tune::sanitize_ref`). The Settings ▸ Tuning input
+    /// (sibling card t_b621b593) edits this; every change republishes
+    /// `crate::tune::set_ref` (the runtime truth) and both persist to
+    /// Config AND the saved project, like the EDO pair above.
+    a4_ref: f64,
     /// v172 (card t_7ca820d3, edo-3): notation font packs. `edo_packs` =
     /// persisted EDO -> pack-name bindings (Config mirror); v336
     /// (card t_76bb6854): an ABSENT 24 falls back to the bundled
@@ -4180,6 +4186,9 @@ impl App {
         // script host callback and the Settings widgets all read this ONE
         // runtime truth (clamped by tune::set).
         crate::tune::set(cfg.edo_n, cfg.edo_root);
+        // v1055 (card t_fbce4948): the saved A4 reference publishes with
+        // it — the same one runtime truth (sanitized by tune::set_ref).
+        crate::tune::set_ref(cfg.a4_ref);
         // v336 (card t_76bb6854): seed the bundled 24-EDO notation pack
         // BEFORE the boot scan (seed law: absent -> seed, stamped ->
         // refresh on difference, the user's own pack -> never touch), then
@@ -4799,6 +4808,7 @@ impl App {
                 .collect(),
             edo_n: cfg.edo_n.clamp(crate::tune::EDO_MIN, crate::tune::EDO_MAX),
             edo_root: cfg.edo_root,
+            a4_ref: crate::tune::sanitize_ref(cfg.a4_ref),
             edo_packs: cfg.edo_packs.clone(),
             edo_pack_infos,
             edo_pack_note,
@@ -11035,6 +11045,7 @@ impl App {
             track_bend_ranges: self.track_bend_range.clone(),
             edo_n: self.edo_n,
             edo_root: self.edo_root,
+            a4_ref: self.a4_ref,
             edo_packs: self.edo_packs.clone(),
         }
     }
@@ -11261,6 +11272,12 @@ impl App {
             "edo_root" => {
                 self.edo_root = cfg.edo_root;
                 crate::tune::set(self.edo_n, self.edo_root);
+            }
+            // v1055 (card t_fbce4948): the A4 reference republishes the
+            // live atomic (MCP/apply path = same one truth as the widgets).
+            "a4_ref" => {
+                self.a4_ref = crate::tune::sanitize_ref(cfg.a4_ref);
+                crate::tune::set_ref(self.a4_ref);
             }
             // v172 (card t_7ca820d3): font-pack bindings — re-publish the
             // tune registry lookup (all valid packs are font-installed
@@ -26676,6 +26693,7 @@ impl App {
             track_bend_ranges: self.track_bend_range.clone(),
             edo_n: self.edo_n,
             edo_root: self.edo_root,
+            a4_ref: self.a4_ref,
             value_binds: self.value_binds.clone(),
             drum: Some(self.drum.to_save()),
             drum_kits: self.kits_for_save(),
@@ -27197,6 +27215,10 @@ impl App {
         self.edo_n = pr.edo_n.clamp(crate::tune::EDO_MIN, crate::tune::EDO_MAX);
         self.edo_root = pr.edo_root;
         crate::tune::set(self.edo_n, self.edo_root);
+        // v1055 (card t_fbce4948): the project's A4 reference republishes
+        // with it (sanitized — one truth as the widgets).
+        self.a4_ref = crate::tune::sanitize_ref(pr.a4_ref);
+        crate::tune::set_ref(self.a4_ref);
         if sel.instruments || sel.synth_setup {
             self.rebuild_all_synths();
         }
@@ -49258,6 +49280,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 any = true;
                 let n_before = app.edo_n;
                 let root_before = app.edo_root;
+                let a4_before = app.a4_ref;
                 ui.horizontal(|ui| {
                     ui.label("octave divisions (EDO):");
                     ui.add(
@@ -49435,9 +49458,13 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     .weak()
                     .small(),
                 );
-                if app.edo_n != n_before || app.edo_root != root_before {
+                if app.edo_n != n_before || app.edo_root != root_before || app.a4_ref != a4_before {
                     app.edo_n = app.edo_n.clamp(crate::tune::EDO_MIN, crate::tune::EDO_MAX);
                     crate::tune::set(app.edo_n, app.edo_root);
+                    // v1055 (card t_fbce4948): the reference rides the
+                    // same publish+save (sanitized — one truth).
+                    app.a4_ref = crate::tune::sanitize_ref(app.a4_ref);
+                    crate::tune::set_ref(app.a4_ref);
                     app.save_config();
                     app.status = format!(
                         "tuning: {}-EDO, root {} ({:.2} cents/step) \u{2014} saved",
