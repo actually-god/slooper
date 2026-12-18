@@ -29508,12 +29508,21 @@ impl App {
             .pointer_hover_pos()
             .is_some_and(|p| prev_mix_rect.contains(p));
         // v575 (card t_04a64130): shift+wheel is the horizontal pan of
-        // WHATEVER surface is under the pointer — the timeline claims it
-        // only where no docked window hosts its own content. Docked
-        // windows paint on the Background layer (same as the grid), so
-        // the layer-aware `covered` test below cannot see them; the
-        // rect test uses LAST frame's dock rects (this router runs
-        // before any panel paints, same as `prev_mix_rect`).
+        // WHATEVER surface is under the pointer. v1057 (card t_80caad3d)
+        // COMPLETED the law: the timeline claims it only where NO docked
+        // window is under the pointer at all — `over_docked` (the v580
+        // gate, computed below) now guards the shift branch too. v575
+        // had yielded only the docked windows that host their own
+        // horizontal content (`over_docked_win`, kept as a now-subsumed
+        // condition), leaving rack / bindings / MIDI monitor / master /
+        // automation / chain / fx answering the timeline behind them —
+        // against the documented rule ("the wheel goes to the window
+        // under the cursor"; USAGE.md: "Docked windows own the gesture
+        // over their own body — it never pans the timeline behind
+        // them"). Docked windows paint on the Background layer (same as
+        // the grid), so the layer-aware `covered` test below cannot see
+        // them; the rect tests use LAST frame's dock rects (this router
+        // runs before any panel paints, same as `prev_mix_rect`).
         let over_docked_win = ui
             .ctx()
             .pointer_hover_pos()
@@ -29724,6 +29733,7 @@ impl App {
                     } else if modifiers.shift
                         && !over_mix
                         && !over_docked_win
+                        && !over_docked
                         && !covered
                         && !(modifiers.command || modifiers.ctrl)
                     {
@@ -130749,6 +130759,92 @@ mod tests {
                 assert_eq!(app.px_per_sec, z0, "{label} docked={docked}: timeline zoom untouched");
                 assert_eq!(app.hscroll, h0, "{label} docked={docked}: timeline pan untouched");
             }
+        }
+    }
+
+    /// v1057 (card t_80caad3d) matrix pin: Shift+wheel over ANY docked
+    /// window never pans (or zooms) the arrangement timeline behind it.
+    /// v575 yielded the gesture only for the docked windows that host
+    /// their own horizontal content (roll, drums, params, synths,
+    /// hosted frames) plus the mixer (`over_mix`); rack / bindings /
+    /// MIDI monitor / master / automation / chain / fx kept answering
+    /// the timeline, against the documented rule — "the wheel goes to
+    /// the window under the cursor" (USAGE.md: "Docked windows own the
+    /// gesture over their own body — it never pans the timeline behind
+    /// them"). v580 closed the same class for Ctrl+wheel; this
+    /// completes it for Shift (one added `!over_docked` gate). Positive
+    /// control: the SAME gesture over the bare grid still pans.
+    #[test]
+    fn v1057_shift_wheel_over_docked_panel_does_not_pan_timeline() {
+        type Open = fn(&mut App);
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let cases: Vec<(&str, usize, Option<DynKind>, Open)> = vec![
+            ("rack", 0, None, |a| a.show_rack = true),
+            ("bindings", 1, None, |a| a.show_binds = true),
+            ("midi monitor", 2, None, |a| a.show_midi = true),
+            ("mixer", 3, None, |a| a.show_mixer = true),
+            ("drums", 99, Some(DynKind::Drums), |a| a.show_drums = true),
+            ("master", 99, Some(DynKind::Master), |a| a.show_master = true),
+            ("automation", 99, Some(DynKind::Auto), |a| a.open_auto_editor(None)),
+            ("chain", 99, Some(DynKind::Chain(0)), |a| a.fx_window = Some(0)),
+            ("synths", 99, Some(DynKind::Synths(0)), |a| a.synth_pick = Some(0)),
+        ];
+        for (name, prim, kind, open) in cases {
+            let mut app = headless_app("v1057dock");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            open(&mut app);
+            for _ in 0..6 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let idx = match kind {
+                None => prim,
+                Some(k) => 4 + app
+                    .dyn_wins
+                    .iter()
+                    .position(|w| w.kind == k)
+                    .unwrap_or_else(|| panic!("{name}: window slot not registered")),
+            };
+            dock_at(&mut app, idx, 1, egui::pos2(1380.0, 300.0));
+            for _ in 0..8 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            assert!(is_docked(&app, idx), "{name}: docked");
+            let r = app.dock_rects[idx];
+            assert!(r[2] > 8.0, "{name}: docked panel painted ({r:?})");
+            let p = egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+            // Park the pan away from the 0 clamp so a stolen notch can
+            // never hide behind it (the v385 dy lesson).
+            app.hscroll = 300.0;
+            let (z0, h0) = (app.px_per_sec, app.hscroll);
+            v580_notch(&mut app, &ctx, shift, p, -3.0);
+            assert_eq!(
+                app.hscroll, h0,
+                "{name}: shift+wheel over the docked panel panned the timeline"
+            );
+            assert_eq!(
+                app.px_per_sec, z0,
+                "{name}: shift+wheel must not zoom the timeline either"
+            );
+            // Positive control: the same gesture over the bare grid pans.
+            let gp = app
+                .lane_rects
+                .first()
+                .map(|(_, r)| r.center())
+                .expect("a lane to stand on");
+            assert!(
+                !docked_panel_at(&app, gp),
+                "{name}: control point is clear of the docked panel"
+            );
+            v580_notch(&mut app, &ctx, shift, gp, -3.0);
+            assert_ne!(
+                app.hscroll, h0,
+                "{name}: shift+wheel over the grid still pans (control)"
+            );
         }
     }
 
