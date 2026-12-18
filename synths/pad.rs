@@ -120,7 +120,7 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
     let mut v = Voice::DEAD;
     v.alive = true;
     v.note = note;
-    v.freq = 440.0 * (2.0f64).powf((slooper_vnote(note) - 69.0) / 12.0);
+    v.freq = slooper_a4_hz() * (2.0f64).powf((slooper_vnote(note) - 69.0) / 12.0);
     v.vel = (vel.max(1) as f64 / 127.0).powf(0.8);
     v.press = 0.0;
     v.stage = Stage::Attack;
