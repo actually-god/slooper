@@ -136,6 +136,9 @@ pub const LIVE: &[&str] = &[
     // v164 (card t_0c73850c): EDO tuning — apply republishes the atomic.
     "edo_n",
     "edo_root",
+    // v1055 (card t_fbce4948): A4 reference (Hz) — apply republishes the
+    // tune atomic (sanitized by tune::set_ref), like the EDO pair.
+    "a4_ref",
     // v172 (card t_7ca820d3): notation font-pack bindings — a UI-side
     // lookup table; applying it republishes the tune registry live.
     "edo_packs",
