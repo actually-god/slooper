@@ -46,7 +46,9 @@ fn v1079_set_source(app: &mut App, ctx: &egui::Context) {
     click_pt(app, ctx, item);
 }
 
-fn v1079_five(e: &SampleEdit) -> (Option<f32>, Option<f32>, Option<f32>, Option<f32>, Option<u8>) {
+type Five = (Option<f32>, Option<f32>, Option<f32>, Option<f32>, Option<u8>);
+
+fn v1079_five(e: &SampleEdit) -> Five {
     (e.env_attack_ms, e.env_decay_ms, e.env_sustain, e.env_release_ms, e.env_curve)
 }
 
