@@ -90,6 +90,9 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run
     let kind = DynKind::Chain(0);
     let at = app.dyn_wins.iter().position(|d| d.kind == kind).expect("chain registered");
     if let Some(r) = rect {
+        // v305: the STORE is the source of truth (the staged request is only
+        // the trigger) — write both, as a geometry writer does.
+        app.dyn_wins[at].rect = r;
         app.request_float_rect(4 + at, r);
     }
     let mut last = (Vec::new(), Vec::new());
@@ -104,13 +107,13 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run
             "the forced rect landed: live {w:?} vs requested {r:?}"
         );
     }
-    // wheel anchor = a painted galley inside the window (its clip is the band)
+    // wheel anchor = the body's own header galley (its clip is the scroll band)
     let anchor = last
         .0
         .iter()
-        .find(|(_, _, c)| outer.expand(1.0).contains_rect(*c))
+        .find(|(t, _, c)| t == "Chain (top = first):" && outer.expand(1.0).contains_rect(*c))
         .map(|(_, g, c)| g.center().clamp(c.min, c.max))
-        .unwrap_or(outer.center());
+        .expect("chain header galley painted");
     for _ in 0..wheel_v {
         last = run_frame(&mut app, &ctx, sz, wheel(anchor, egui::vec2(0.0, -60.0)));
     }
@@ -134,17 +137,21 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run
         .copied()
         .filter(|b| b.width() >= viewport.x - 2.0 && b.height() <= 20.0 && region.contains_rect(*b))
         .collect();
+    if std::env::var("V1071_DUMP").is_ok() {
+        for (t, g, c) in &last.0 {
+            eprintln!("V1071DUMP {tag} {t:?} g={g:?} clip={c:?}");
+        }
+    }
     let texts = last.0.into_iter().filter(|(_, _, c)| outer.expand(1.0).contains_rect(*c)).collect();
     Run { content, viewport, vbars, hbars, texts, outer }
 }
 
 fn shown_prefix(t: &[G], needle: &str) -> bool {
+    // VERTICAL reachability (this pin's axis): the galley's rows sit inside
+    // its clip band; its x spill (an unwrapped line wider than the floor)
+    // is the horizontal bar's job (v1071_chain_floor_scrolls_horizontally).
     t.iter().any(|(s, g, c)| {
-        s.starts_with(needle)
-            && g.min.x >= c.min.x - 0.5
-            && g.max.x <= c.max.x + 0.5
-            && g.min.y >= c.min.y - 0.5
-            && g.max.y <= c.max.y + 0.5
+        s.starts_with(needle) && g.min.y >= c.min.y - 0.5 && g.max.y <= c.max.y + 0.5
     })
 }
 
@@ -188,7 +195,7 @@ fn v1071_chain_floor_reaches_last_control() {
     assert!(
         shown_prefix(&end.texts, "Chain slots run top-down"),
         "wheel-to-end brings the footer note fully into the viewport: {:?}",
-        end.texts.iter().map(|(s, _, _)| s.as_str()).collect::<Vec<_>>()
+        end.texts.iter().filter(|(s, _, _)| s.starts_with("Chain slots")).collect::<Vec<_>>()
     );
 }
 
