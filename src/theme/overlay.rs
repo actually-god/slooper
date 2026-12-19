@@ -2803,16 +2803,32 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
 /// included), and the window's close/collapse/dock simply removes it.
 /// While the owner is docked/hidden the surface lives in a panel, so it
 /// goes to the `Background` l1 layer — below every floating window.
+///
+/// v1056 (card t_b0be63af): the mix-page surfaces join the same routing —
+/// `mixer.head` (the column-header identity tape) and `mixer.column` (the
+/// walnut end cheeks) are the SAME window's surfaces (the column view OF
+/// the mixer window). Without them the tape/cheeks rode `Background`
+/// under a floated mixer window and never showed (the docked strip tape
+/// always did — `mixer.strip` was window_side).
 fn l1_layer(frame: &OverlayFrame, surface: &str) -> LayerId {
     let owner = match surface {
-        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" => frame.mixer_win,
+        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" | "mixer.head" | "mixer.column" => {
+            frame.mixer_win
+        }
         "master.meter" | "master.fader" => frame.master_win,
         "param.row" => frame.params_win,
         _ => None,
     };
     let window_side = matches!(
         surface,
-        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" | "master.meter" | "master.fader" | "param.row"
+        "mixer.strip"
+            | "mixer.strip_jack"
+            | "mixer.column_jack"
+            | "mixer.head"
+            | "mixer.column"
+            | "master.meter"
+            | "master.fader"
+            | "param.row"
     );
     if window_side {
         if let Some(id) = owner {
