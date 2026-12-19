@@ -40445,6 +40445,13 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// Place a column caption or readout on the tray's x axis. This child is
+/// outside the row flow: only the reserved band contributes to layout.
+fn mix_tray_label(ui: &mut egui::Ui, cell: egui::Rect, x: f32, text: RichText) {
+    let rect = cell.translate(egui::vec2(x - cell.center().x, 0.0));
+    ui.place(rect, egui::Label::new(text.monospace().small()).selectable(false));
+}
+
 /// One channel column of the mix page. All rows FIXED size and
 /// identical in every column → headers, faders and pan rows align
 /// across the page exactly (goal 4).
@@ -40621,37 +40628,13 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     let (vshow, vauto) = level_shown(app, t, KIND_VOL);
     let (gshow, gauto) = level_shown(app, t, KIND_GAIN);
     let auto_col = crate::kit::active_palette().auto;
-    ui.horizontal(|ui| {
+    // Reserve the existing caption band. The fader responses below supply
+    // the x anchors for both label rows without changing the trays or their
+    // clipping at short heights (v388).
+    let caps = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add_sized(
-            [52.0, 12.0],
-            egui::Label::new(
-                RichText::new(if vauto { "auto" } else { "vol" })
-                    .monospace()
-                    .small()
-                    .color(if vauto {
-                        auto_col
-                    } else {
-                        ui.visuals().noninteractive().text_color()
-                    }),
-            )
-            .selectable(false),
-        );
-        ui.add_sized(
-            [36.0, 12.0],
-            egui::Label::new(
-                RichText::new(if gauto { "auto" } else { "gain" })
-                    .monospace()
-                    .small()
-                    .color(if gauto {
-                        auto_col
-                    } else {
-                        ui.visuals().noninteractive().text_color()
-                    }),
-            )
-            .selectable(false),
-        );
-    });
+        [52.0, 36.0].map(|width| ui.allocate_space(egui::vec2(width, 12.0)).1)
+    }).inner;
     // Reserve the rows that come AFTER the faders: dB readouts (14) +
     // pan slider (18) + pan readout (14) + send gain row (18) + send pan
     // row (18) [v99] + chips (20) + route row (18) [v197] + spacing slack.
@@ -40728,39 +40711,25 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         );
     }
     let tcol = ui.visuals().noninteractive().text_color();
-    ui.horizontal(|ui| {
+    let readouts = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let vtxt = if vauto {
-            "auto".to_string()
-        } else {
-            format!("{:>5}", db_num(vol_amp(vshow)))
-        };
-        let gtxt = if gauto {
-            "auto".to_string()
-        } else {
-            format!("{:>3}", db_num(gain_amp(gshow)))
-        };
-        ui.add_sized(
-            [52.0, 14.0],
-            egui::Label::new(
-                RichText::new(vtxt)
-                    .monospace()
-                    .small()
-                    .color(if vauto { auto_col } else { tcol }),
-            )
-            .selectable(false),
-        );
-        ui.add_sized(
-            [36.0, 14.0],
-            egui::Label::new(
-                RichText::new(gtxt)
-                    .monospace()
-                    .small()
-                    .color(if gauto { auto_col } else { tcol }),
-            )
-            .selectable(false),
-        );
-    });
+        [52.0, 36.0].map(|width| ui.allocate_space(egui::vec2(width, 14.0)).1)
+    }).inner;
+    let [vol_x, gain_x] = [rv.rect.center().x, rg.rect.center().x];
+    for (cell, x, text, auto) in [
+        (caps[0], vol_x, if vauto { "auto" } else { "vol" }, vauto),
+        (caps[1], gain_x, if gauto { "auto" } else { "gain" }, gauto),
+    ] {
+        mix_tray_label(ui, cell, x, RichText::new(text).color(if auto { auto_col } else { tcol }));
+    }
+    let vtxt = if vauto { "auto".to_string() } else { db_num(vol_amp(vshow)) };
+    let gtxt = if gauto { "auto".to_string() } else { db_num(gain_amp(gshow)) };
+    for (cell, x, text, auto) in [
+        (readouts[0], vol_x, vtxt, vauto),
+        (readouts[1], gain_x, gtxt, gauto),
+    ] {
+        mix_tray_label(ui, cell, x, RichText::new(text).color(if auto { auto_col } else { tcol }));
+    }
     let (pshow, pauto) = level_shown(app, t, KIND_PAN);
     let mut pv = pshow;
     let rp = App::skin_scope(ui, "fader", |ui| {
@@ -46751,6 +46720,17 @@ fn level_hover(kind: u8) -> &'static str {
     }
 }
 
+/// Keep the whole cell (including the readout's hit rect), but anchor its
+/// galley at an edge instead of centring it inside the cell.
+fn mix_strip_label(ui: &mut egui::Ui, size: [f32; 2], align: egui::Align, label: egui::Label) -> egui::Response {
+    ui.add_sized(size, |ui: &mut egui::Ui| {
+        let layout = egui::Layout::left_to_right(egui::Align::Center)
+            .with_main_align(align)
+            .with_main_justify(true);
+        ui.with_layout(layout, |ui| ui.add(label.halign(align))).inner
+    })
+}
+
 fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
     let label = ["vol ", "gain", "pan "][kind as usize];
     let midi = match kind {
@@ -46769,23 +46749,17 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
         // label + value columns keep every slider the same length, so the
         // three tracks of a strip line up (they never did with boxes whose
         // text made rows differ).
-        ui.add_sized(
-            egui::vec2(30.0, h),
-            egui::Label::new(
-                RichText::new(if automated { "auto" } else { label })
-                    .monospace()
-                    .small()
-                    .color(if automated {
-                        crate::kit::active_palette().auto
-                    } else {
-                        // v555: the theme's own caption tone (the mix columns'
-                        // twin already reads ui.visuals()); `Visuals::dark()`
-                        // pinned this label dark-grey on a light theme.
-                        ui.visuals().noninteractive().text_color()
-                    }),
-            )
-            .selectable(false),
-        );
+        // v1085 (card t_12a13b16): name label LEFT-anchored in its fixed
+        // 30px cell; the real Label keeps census + hover + v555 tone.
+        let caption = RichText::new(if automated { "auto" } else { label })
+            .monospace()
+            .small()
+            .color(if automated {
+                crate::kit::active_palette().auto
+            } else {
+                ui.visuals().noninteractive().text_color()
+            });
+        mix_strip_label(ui, [30.0, h], egui::Align::LEFT, egui::Label::new(caption).selectable(false));
         let mut v = shown;
         // v327 (card t_ef7c20a4) FIXED-INTERACTABLES: the slider width
         // rides the FIXED 296pt content budget — a wider dock adds blank
@@ -46814,36 +46788,32 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             )
             .on_hover_text(hover)
         });
-        let mut vr = ui.add_sized(
-            egui::vec2(52.0, h),
-            egui::Label::new(
-                RichText::new(if kind == KIND_PAN {
-                    format!("{:>4}", pan_text(shown))
-                } else {
-                    format!(
-                        "{:>5}",
-                        db_num(match kind {
-                            KIND_VOL => vol_amp(shown),
-                            KIND_GAIN => gain_amp(shown),
-                            _ => 1.0,
-                        })
-                    )
-                })
-                .monospace()
-                .small(),
-            )
-            .selectable(false)
-            .sense(egui::Sense::click()),
+        // v1085 (card t_12a13b16): the value is RIGHT-anchored in its
+        // fixed 52px cell (a numeric readout aligns on its right edge);
+        // pan used to sit 4.2px right. Still the real clickable Label.
+        let value = if kind == KIND_PAN {
+            pan_text(shown).to_string()
+        } else {
+            db_num(if kind == KIND_VOL { vol_amp(shown) } else { gain_amp(shown) })
+        };
+        let mut vr = mix_strip_label(
+            ui,
+            [52.0, h],
+            egui::Align::RIGHT,
+            egui::Label::new(RichText::new(value).monospace().small())
+                .selectable(false)
+                .sense(egui::Sense::click()),
         );
-        ui.add(
-            egui::Label::new(
-                RichText::new(if kind == KIND_PAN { "" } else { "dB" })
-                    .monospace()
-                    .weak()
-                    .small(),
-            )
-            .selectable(false),
-        );
+        // Reserve the same dB slot on the pan row, so the reset buttons align.
+        let unit = RichText::new("dB").monospace().weak().small();
+        if kind == KIND_PAN {
+            let width = egui::WidgetText::from(unit)
+                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+                .size().x;
+            ui.add_space(width + ui.spacing().item_spacing.x);
+        } else {
+            ui.add(egui::Label::new(unit).selectable(false));
+        }
         let mut echo_lv = false;
         if p_changed(&r, before, &mut v) {
             // v35 R1: dragging THIS fader owns the control this frame —
@@ -59794,7 +59764,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         // Paint order in the mixer: master strip first, then track 1.
-        let readout = format!("{:>5}", db_num(1.0));
+        let readout = db_num(1.0);
         let hits = galleys_all(&mut app, &ctx, &readout);
         assert!(!hits.is_empty(), "dB readouts painted: {hits:?}");
         // v218 (MIX-DENSE): vol AND gain readouts render "+0.0", and the
@@ -61429,7 +61399,16 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let before = app.assets.len();
         let lab = galley_at(&mut app, &ctx, "vol ").expect("mixer strip draws a vol row");
-        let p = egui::pos2(lab.max.x + 12.0, lab.center().y);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let rail_fill = ctx.global_style().visuals.widgets.inactive.bg_fill;
+        let p = out.shapes.iter().filter_map(|cs| {
+            let egui::Shape::Rect(r) = &cs.shape else { return None };
+            let rect = r.rect;
+            (r.fill == rail_fill && (rect.width() - ctx.global_style().spacing.slider_width).abs() <= 1.0
+                && rect.min.x >= lab.max.x && rect.min.y <= lab.center().y && lab.center().y <= rect.max.y
+                && cs.clip_rect.contains(rect.center())).then_some(rect)
+        }).min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .expect("painted volume groove on caption row").center();
         frame_keys(
             &mut app,
             &ctx,
@@ -131180,7 +131159,7 @@ mod tests {
         for cs in &shapes {
             match &cs.shape {
                 egui::Shape::Text(t) => {
-                    let r = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(cs.clip_rect);
+                    let r = t.galley.rect.translate(t.pos.to_vec2()).intersect(cs.clip_rect);
                     if r.is_positive() && !t.galley.text().trim().is_empty() {
                         texts.push((t.galley.text().to_string(), r));
                     }
@@ -132534,6 +132513,8 @@ mod tests {
 
     // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
     include!("ui/v1072_midi_monitor_style_tests.rs");
+    // v1085: include v1085 mixer align tests
+    include!("ui/v1085_mixer_align_tests.rs");
     // v1080: MIDI MONITOR label/control alignment (card t_06d0acb9).
     include!("ui/v1080_midi_monitor_align_tests.rs");
 
