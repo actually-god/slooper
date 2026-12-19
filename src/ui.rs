@@ -667,9 +667,16 @@ impl AutoEdit {
 /// notes) win equal-start ties. Takes the roll's fields DISJOINTLY (the
 /// roll body holds closures borrowing other fields). Remaps the selection
 /// across removals and returns the status clause (empty = nothing adjusted).
+/// v1062 (card t_f304a315): the SAME remap also moves the selected curve
+/// point (`sel_nb_pt`: owner removed -> selection dropped, else re-pointed at
+/// the owner's new slot) and discards the prior paint's dot hit targets
+/// (`nb_pts`) — the explicit-delete law of `roll_remove_note_at`, for the
+/// implicit removal inside overlap cleanup.
 fn roll_fix_overlaps(
     pat: &mut Pattern,
     sel_notes: &mut Vec<usize>,
+    sel_nb_pt: &mut Option<(usize, usize)>,
+    nb_pts: &mut Vec<(usize, usize, egui::Pos2)>,
     drag_notes: &mut Vec<(usize, crate::midipat::Note)>,
     changed: &mut bool,
     newest: &[usize],
@@ -680,6 +687,8 @@ fn roll_fix_overlaps(
     }
     if !fix.remap.is_empty() {
         *sel_notes = sel_notes.iter().filter_map(|i| fix.remap.get(*i).copied().flatten()).collect();
+        *sel_nb_pt = sel_nb_pt.and_then(|(j, point)| fix.remap.get(j).copied().flatten().map(|next| (next, point)));
+        nb_pts.clear();
         drag_notes.clear();
     }
     *changed = true;
@@ -5916,6 +5925,8 @@ impl App {
         let adj = roll_fix_overlaps(
             &mut roll.pat,
             &mut roll.sel_notes,
+            &mut roll.sel_nb_pt,
+            &mut roll.nb_pts,
             &mut roll.drag_notes,
             &mut roll.changed,
             &newest,
@@ -18605,7 +18616,7 @@ impl App {
                     }
                 }
                 roll.changed = true;
-                let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &nw) };
+                let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &nw) };
                 self.status = format!(
                     "octave {} \u{b7} {} note(s){}",
                     if octave > 0 { "up" } else { "down" },
@@ -21992,7 +22003,7 @@ impl App {
                 } else if was_move && roll.changed {
                     // v308: the dropped notes win same-pitch ties.
                     let newest = roll.sel_notes.clone();
-                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &newest);
+                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = if was_fresh {
                         "note placed \u{b7} wheel over it = velocity".into()
                     } else {
@@ -22003,7 +22014,7 @@ impl App {
                     }
                 } else if was_resize && roll.changed {
                     let newest = roll.sel_notes.clone();
-                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &newest);
+                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = "note length changed \u{b7} drag the yellow caps".into();
                     if !adj.is_empty() {
                         self.status.push_str(&format!(" \u{b7} {adj}"));
@@ -22405,7 +22416,7 @@ impl App {
         }
         roll.sel_notes = idxs.clone();
         roll.changed = true;
-        let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &idxs);
+        let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &idxs);
         self.status = format!("pasted {} note(s) at the playhead", clip.len());
         if !adj.is_empty() {
             self.status.push_str(&format!(" \u{b7} {adj}"));
@@ -77805,6 +77816,83 @@ mod tests {
         assert_eq!(r.sel_nb_pt, None);
         let ci = r.pat.notes[0].bend.unwrap() as usize;
         assert_eq!(r.pat.note_bends[ci].pts[1].c, None, "a wheel over the deleted dot must not edit the surviving note");
+    }
+
+    /// v1062 (card t_f304a315) rig: notes 52/64/68 on ONE tick, the two upper
+    /// ones carrying curves (2nd points +100 / -100 cents), both selected,
+    /// pitch 64's second point grabbed. Returns the grabbed dot's center.
+    fn v1062_rig(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+        v386_rig(app, ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes = vec![v386_note(52, 0, 480), v386_note(64, 0, 480), v386_note(68, 0, 480)];
+            for (i, cents) in [(1, 100.0), (2, -100.0)] {
+                r.pat.notes[i].bend = Some(r.pat.note_bends.len() as u32);
+                r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, cents)]));
+            }
+            r.pat.bake_bends();
+            r.sel_notes = vec![1, 2];
+        }
+        frame(app, ctx, vec![]);
+        let dot = app.piano_roll.as_ref().unwrap().nb_pts.iter()
+            .find(|&&(note, point, _)| (note, point) == (1, 1))
+            .expect("pitch 64's second point painted").2;
+        click_pt(app, ctx, dot);
+        let r = app.piano_roll.as_mut().unwrap();
+        assert_eq!(r.sel_nb_pt, Some((1, 1)), "grabbed pitch 64's second point");
+        assert_eq!(r.sel_notes, vec![1, 2]);
+        r.focused = true;
+        dot
+    }
+
+    #[test]
+    fn v1062_roll_curve_point_follows_note_after_overlap_removal() {
+        let mut app = headless_app("v1062follow");
+        let ctx = egui::Context::default();
+        v1062_rig(&mut app, &ctx);
+        // PageDown: 64 -> 52 ties the resident 52 on the same tick; the moved
+        // note wins, the old slot 0 is removed, both movers shift down a slot.
+        let mods = egui::Modifiers::NONE;
+        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::PageDown, mods), key_up(egui::Key::PageDown, mods)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let pitches: Vec<_> = r.pat.notes.iter().map(|n| n.note).collect();
+        assert_eq!(pitches, vec![52, 56], "the resident 52 lost its tie: {}", app.status);
+        assert!(app.status.contains("replaced 1 overlapping"), "overlap echo kept: {}", app.status);
+        assert_eq!(r.sel_notes, vec![0, 1]);
+        assert_eq!(r.sel_nb_pt, Some((0, 1)), "the point stays on the MOVED note (slot 0), not the other moved curve");
+        assert!(galley_at_last(&mut app, &ctx, "curve type:").is_some(), "the curve-type strip stays up");
+        click_last(&mut app, &ctx, "rush");
+        let p = &app.piano_roll.as_ref().unwrap().pat;
+        let shape = |i: usize| p.note_bends[p.notes[i].bend.unwrap() as usize].pts[1].c;
+        assert_eq!((shape(0), shape(1)), (Some(-0.75), None), "the strip edits the moved 52 (old 64), not the 56 (old 68)");
+        assert_eq!(p.note_bends[p.notes[0].bend.unwrap() as usize].pts[1].cents, 100.0, "curves travel with their notes");
+    }
+
+    #[test]
+    fn v1062_overlap_removal_invalidates_stale_curve_dots() {
+        let mut app = headless_app("v1062dots");
+        let ctx = egui::Context::default();
+        let dot = v1062_rig(&mut app, &ctx);
+        // Keyboard processing precedes the dot-wheel router in roll_pass: a
+        // notch queued over the OLD dot in the same frame as the nudge must
+        // find no stale hit target (slot 1 now holds a different note's curve).
+        let mods = egui::Modifiers::NONE;
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::PageDown, mods), key_up(egui::Key::PageDown, mods),
+            moved(dot), egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: mods,
+            },
+        ]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.iter().map(|n| n.note).collect::<Vec<_>>(), vec![52, 56]);
+        for i in 0..2 {
+            let ci = r.pat.notes[i].bend.unwrap() as usize;
+            assert_eq!(r.pat.note_bends[ci].pts[1].c, None, "slot {i}: a wheel over a stale dot must not bend a curve");
+        }
     }
 
     #[test]
