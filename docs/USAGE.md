@@ -689,6 +689,41 @@ xf curve. Loop and trim settings travel with the project and apply at once.
 A rack row whose sample carries a project-side edit wears a violet **edit**
 chip.
 
+### Sampler envelope (declick)
+
+A sample that does not start or end at silence jumps at the edge of every
+note — the speaker goes from 0 to the sample's first value in one step and
+you hear a click (the same at the end, or at note-off). The **envelope** row
+in the sample editor ramps each note in and out to hide that step. It is
+**per recording** (each sample keeps its own), applies to **sampler playback
+only** (clips on the timeline are unaffected), and is saved with the project.
+It is separate from **attack skip**, which moves where the sample starts.
+
+The controls, in the window's *envelope* rows:
+
+- **attack** — ramp up at each note start, in ms.
+- **decay** — time from the attack peak down to the sustain level, in ms.
+- **sustain** — the level held after the decay, 0 to 1.
+- **release** — ramp out on note-off, tail cut and sample end, in ms.
+- **curve** picker — the shape of the attack, decay and release ramps
+  (linear, sine, cosine, exp in, exp out, log).
+
+**Auto is the default.** A control you have not touched shows `(auto)` and
+follows the sample: the attack and release are the shortest ramp that hides
+the edge step (at most 5 ms attack, 10 ms release), and a sample that
+already starts or ends near silence, or rises sharply through its first
+samples like a drum hit, gets none, so its attack is kept. Auto decay is 0,
+sustain 1 and the curve linear (no audible decay stage). Moving a control
+sets that one value; the **auto** button returns all five to automatic.
+
+**apply to all** copies the five envelope values (including any left on
+auto) onto every other recording in the project, overwriting their own
+envelope settings; their fades, pitch, loop and trims are untouched. It asks
+first — the confirmation names how many recordings it will change and the
+values it will copy. `Ctrl+Z` does not cover sample edits, so use a
+recording's own **auto** button to put it back. The button is greyed out
+when the project has only one recording.
+
 ## Piano roll
 
 The grid toolbar's **♫ Piano roll** opens a full-window MIDI note editor.
