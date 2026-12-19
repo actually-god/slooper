@@ -108,9 +108,13 @@ fn v1027_chain_header_stack_height_bounded() {
     // horizontal row (never a bare `ui.label` on its own row).
     let src = include_str!("../ui.rs");
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
+    // v1066: the "Plugin folders:" caption now lives in the shared
+    // plugin_folders_block (fn follows synth_pick_body); the effects-folder
+    // caption stays in chain_win_body. Scan both regions.
     let s = prod.find("fn chain_win_body(").unwrap();
     let e = prod.find("fn arrow_button(").unwrap();
-    let body = &prod[s..e];
+    let ps = prod.find("fn plugin_folders_block(").unwrap();
+    let body = format!("{}\n{}", &prod[s..e], &prod[ps..ps + 2500]);
     for c in ["Effects folder (Rust scripts):", "Plugin folders:"] {
         let needle = format!("ui.label(\"{c}\");");
         let at = body.find(&needle).unwrap_or_else(|| panic!("{c} label call gone"));
