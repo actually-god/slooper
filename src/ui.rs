@@ -132175,6 +132175,8 @@ mod tests {
 
     // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
     include!("ui/v1072_midi_monitor_style_tests.rs");
+    // v1080: MIDI MONITOR label/control alignment (card t_06d0acb9).
+    include!("ui/v1080_midi_monitor_align_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
