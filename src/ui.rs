@@ -68851,15 +68851,17 @@ mod tests {
         v182_topbar_rows(&mut app, &ctx, 780.0, vec![moved(m), btn(m, egui::PointerButton::Primary, true)], 320.0);
         v182_topbar_rows(&mut app, &ctx, 780.0, vec![btn(m, egui::PointerButton::Primary, false)], 320.0);
         let rows = v182_topbar_rows(&mut app, &ctx, 780.0, vec![], 320.0);
-        let x = |n: &str| rows.iter().find(|(t, _)| t == n).map(|(_, r)| r.center().x);
+        // The hub stacks its rows vertically: order reads on the y axis.
+        let y = |n: &str| rows.iter().find(|(t, _)| t == n).map(|(_, r)| r.center().y);
         let pos = rows
             .iter()
             .find(|(t, _)| t.contains("  ") && t.contains(':') && t.starts_with(|c: char| c.is_ascii_digit()))
-            .map(|(_, r)| r.center().x)
+            .map(|(_, r)| r.center().y)
             .expect("playhead label painted in the hub");
-        assert!(x("REC GROUP").unwrap() < x("LOOP REC").unwrap(), "cluster first");
-        assert!(x("LOOP REC").unwrap() < x("COUNT-IN").unwrap(), "cluster intact");
-        assert!(x("COUNT-IN").unwrap() < pos, "then the playhead, as inline");
+        assert!(y("REC GROUP").unwrap() < y("LOOP REC").unwrap(), "cluster first");
+        assert!(y("LOOP REC").unwrap() < y("COUNT-IN").unwrap(), "cluster intact");
+        assert!(y("COUNT-IN").unwrap() < pos, "then the playhead, as inline");
+        assert!(pos < y("bpm").unwrap(), "then the grid boxes");
     }
 
     // ---- v424 (card t_8009db5f): add-time-section button + per-section editors ----
