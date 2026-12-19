@@ -5,7 +5,9 @@
 //! `win_min_size` chain/synths floor). Pins drive the real float through
 //! ui_root: the default open overflows and NOW paints a bar; a tall open fits
 //! and paints NO bar ("no scrollbar when nothing overflows"); at the floor the
-//! wheel sweep brings EVERY control into the viewport and the published extent
+//! two-axis wheel sweep brings EVERY control into the viewport (the path row
+//! with the Rescan-scripts button is ~458 px wide, so that button needs the
+//! HORIZONTAL bar — the v1071 chain add-row case) and the published extent
 //! covers the full natural content. Source split-needle pin: the shared helper
 //! is the only scroll idiom and docked + floating entries both route through
 //! it.
@@ -72,8 +74,8 @@ struct Run {
 }
 
 /// Open the SYNTHS picker (track 0), optionally force it to `rect`, then wheel
-/// `wheel_v` frames vertically.
-fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize) -> Run {
+/// `wheel_v` frames vertically then `wheel_h` frames horizontally.
+fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
     let sz = egui::vec2(1440.0, 853.0);
@@ -107,21 +109,24 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize) -> Run {
         .find(|(t, _, c)| t == "Synthesizers (click binds to this track):" && outer.expand(1.0).contains_rect(*c))
         .map(|(_, g, c)| g.center().clamp(c.min, c.max))
         .expect("synth header galley painted");
-    for _ in 0..wheel_v {
-        run_frame(&mut app, &ctx, sz, wheel(anchor, egui::vec2(0.0, -60.0)));
+    for i in 0..(wheel_v + wheel_h) {
+        // 1-line steps: a big delta saturates the scroll in ONE frame and the
+        // sweep would only ever sample the two ends.
+        let d = if i < wheel_v { egui::vec2(0.0, -1.0) } else { egui::vec2(-1.0, 0.0) };
+        run_frame(&mut app, &ctx, sz, wheel(anchor, d));
     }
     last = run_frame(&mut app, &ctx, sz, vec![]);
     let (content, viewport): (egui::Vec2, egui::Vec2) = ctx
         .data(|d| d.get_temp(egui::Id::new(SYNTPICK_SCROLL_EXTENT)))
         .expect("synth scroll extent published");
     let region = outer.expand(4.0);
-    let vbars = last
+    let vbars: Vec<egui::Rect> = last
         .1
         .iter()
         .copied()
         .filter(|b| b.height() >= viewport.y - 2.0 && b.width() <= 20.0 && region.contains_rect(*b))
         .collect();
-    let hbars = last
+    let hbars: Vec<egui::Rect> = last
         .1
         .iter()
         .copied()
@@ -129,25 +134,30 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize) -> Run {
         .collect();
     if std::env::var("V1074_DUMP").is_ok() {
         for (t, g, c) in &last.0 {
-            eprintln!("V1074DUMP {tag} {t:?} g={g:?} clip={c:?}");
+            eprintln!("V1074DUMP {tag} v={wheel_v} h={wheel_h} {t:?} g={g:?} clip={c:?}");
         }
     }
-    let texts = last.0.into_iter().filter(|(_, _, c)| outer.expand(1.0).contains_rect(*c)).collect();
+    let texts: Vec<G> = last.0.into_iter().filter(|(_, _, c)| outer.expand(1.0).contains_rect(*c)).collect();
     Run { content, viewport, vbars, hbars, texts, outer }
 }
 
-/// The galley shows if its rows sit inside its clip band (the vertical-reach
-/// axis this pin family owns).
+/// The galley shows if its CENTER sits inside its clip band — a control is
+/// reachable when a user can see and click its middle (an edge-straddling
+/// galley is mid-scroll, not yet landed).
 fn shown(t: &[G], needle: &str) -> bool {
-    t.iter().any(|(s, g, c)| s.contains(needle) && g.min.y >= c.min.y - 0.5 && g.max.y <= c.max.y + 0.5)
+    t.iter().any(|(s, g, c)| s.contains(needle) && c.contains(g.center()))
 }
 
-/// The controls that used to clip below the fixed-height list with no bar.
-const NEEDLES: [&str; 4] = [
-    "piano \u{2014} default",  // first row (inside the list viewport)
-    "Rescan scripts",           // button below the list
-    "Plugin folders:",          // folder-section label
-    "add your own folders",     // footer hint (the last control)
+const FLOOR: [f32; 4] = [40.0, 40.0, 240.0, 120.0];
+
+/// The vertical-axis controls that used to clip below the fixed-height list
+/// with no bar. (The Rescan-scripts button is the horizontal-axis case.)
+/// v1066 restructured the folder block: "Add folder\u{2026}" + the dir labels
+/// are the tail controls now (the old v980 footer hint is gone).
+const VNEEDLES: [&str; 3] = [
+    "piano \u{2014} default", // first row (inside the list viewport)
+    "Plugin folders:",        // folder-section label
+    "Add folder\u{2026}",     // folder-section button (v1066)
 ];
 
 /// ACCEPTANCE PIN 1 (polarity pair): the default 460 px open overflows (the
@@ -155,7 +165,7 @@ const NEEDLES: [&str; 4] = [
 /// a tall open fits and paints NO bar ("no scrollbar when nothing overflows").
 #[test]
 fn v1074_synth_pick_overflow_polarity() {
-    let d = run("v1074def", None, 0);
+    let d = run("v1074def", None, 0, 0);
     eprintln!("v1074 default: content {:?} viewport {:?} outer {:?} vbars {:?}", d.content, d.viewport, d.outer, d.vbars);
     assert!(
         d.content.y > d.viewport.y + 1.0,
@@ -164,7 +174,7 @@ fn v1074_synth_pick_overflow_polarity() {
         d.viewport
     );
     assert!(!d.vbars.is_empty(), "the overflowing default open paints a vertical bar");
-    let t = run("v1074tall", Some([40.0, 40.0, 560.0, 1100.0]), 0);
+    let t = run("v1074tall", Some([40.0, 40.0, 560.0, 760.0]), 0, 0);
     eprintln!("v1074 tall: content {:?} viewport {:?}", t.content, t.viewport);
     assert!(
         t.content.y <= t.viewport.y + 1.0 && t.content.x <= t.viewport.x + 1.0,
@@ -176,13 +186,14 @@ fn v1074_synth_pick_overflow_polarity() {
 }
 
 /// ACCEPTANCE PIN 2 (the card's ask): at the 240x120 float floor every
-/// control is reachable through the visible vertical bar — the wheel sweep
-/// shows each NEEDLE inside the viewport at some scroll position, the footer
-/// starts below the fold (it NEEDS the scroll), and the published extent
-/// covers the full natural content measured at the default open.
+/// control is reachable through the visible bars — the vertical sweep shows
+/// each VNEEDLE inside the viewport at some scroll position, the two-axis
+/// sweep lands the Rescan-scripts button (behind the h bar, the wide path
+/// row), the folder block starts below the fold at rest (it NEEDS the scroll),
+/// and the published extent covers the full natural content.
 #[test]
 fn v1074_synth_pick_floor_reaches_every_control() {
-    let top = run("v1074top", Some([40.0, 40.0, 240.0, 120.0]), 0);
+    let top = run("v1074top", Some(FLOOR), 0, 0);
     eprintln!("v1074 floor: content {:?} viewport {:?} outer {:?}", top.content, top.viewport, top.outer);
     assert!(
         top.content.y > top.viewport.y + 1.0,
@@ -192,33 +203,45 @@ fn v1074_synth_pick_floor_reaches_every_control() {
     );
     assert!(!top.vbars.is_empty(), "the overflowing floor paints a vertical bar");
     assert!(
-        !shown(&top.texts, "add your own folders"),
-        "the footer starts below the fold at the floor (proves it needs the scroll)"
+        !shown(&top.texts, "Add folder\u{2026}"),
+        "the folder block starts below the fold at the floor (proves it needs the scroll)"
     );
-    let d = run("v1074def", None, 0);
-    let mut hit = [false; 4];
-    for wheels in [0usize, 6, 12, 18, 24, 30, 36, 44] {
-        let r = run("v1074swp", Some([40.0, 40.0, 240.0, 120.0]), wheels);
-        for (n, h) in NEEDLES.iter().zip(hit.iter_mut()) {
+    let mut hit_v = [false; 3];
+    for wheels in 0usize..=16 {
+        let r = run("v1074v", Some(FLOOR), wheels, 0);
+        for (n, h) in VNEEDLES.iter().zip(hit_v.iter_mut()) {
             if shown(&r.texts, n) {
                 *h = true;
             }
         }
-        if std::env::var("V1074_DUMP").is_ok() {
-            eprintln!("V1074SWP wheels={wheels} hit={hit:?}");
+    }
+    for (n, h) in VNEEDLES.iter().zip(hit_v.iter()) {
+        assert!(*h, "the control {n:?} never became visible across the floor vertical sweep");
+    }
+    // The path row's Rescan-scripts button sits at content x ~350-450, past
+    // the 216 px floor viewport: the h bar is the ONLY way in.
+    assert!(top.content.x > top.viewport.x + 1.0, "floor overflows horizontally: {:?} vs {:?}", top.content, top.viewport);
+    assert!(!top.hbars.is_empty(), "the overflowing floor paints a horizontal bar");
+    let mut hit_h = false;
+    'h_sweep: for wv in 4usize..=14 {
+        for wh in [0usize, 2, 4, 6, 8, 12] {
+            let r = run("v1074h", Some(FLOOR), wv, wh);
+            if shown(&r.texts, "Rescan scripts") {
+                hit_h = true;
+                break 'h_sweep;
+            }
         }
     }
-    for (n, h) in NEEDLES.iter().zip(hit.iter()) {
-        assert!(*h, "the control {n:?} never became visible across the floor scroll sweep");
-    }
-    let end = run("v1074end", Some([40.0, 40.0, 240.0, 120.0]), 44);
+    assert!(hit_h, "the Rescan-scripts button never became visible across the floor two-axis sweep");
+    let d = run("v1074def", None, 0, 0);
+    let end = run("v1074end", Some(FLOOR), 24, 0);
     assert!(
         end.content.y >= d.content.y - 2.0,
         "extent {:?} covers the full natural content {:?}",
         end.content,
         d.content
     );
-    assert!(shown(&end.texts, "add your own folders"), "wheel-to-end lands the footer hint");
+    assert!(shown(&end.texts, "Add folder\u{2026}"), "wheel-to-end lands the folder block");
 }
 
 /// SOURCE pin (law 6, no twin): both entries (floating `synth_pick_window` +
