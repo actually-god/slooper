@@ -49008,12 +49008,13 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             let bind_lab_w = {
                 let mut caps: Vec<String> = SETTINGS_GLOBAL_ROWS.iter().map(|a| a.label()).collect();
                 caps.extend(SETTINGS_EDITING_ROWS.iter().map(|a| a.label()));
+                let sel = app.bind_loop_sel;
                 for a in [
-                    MidiAction::RecLoop(app.bind_loop_sel),
-                    MidiAction::ClearLoop(app.bind_loop_sel),
-                    MidiAction::PlayLoop(app.bind_loop_sel),
-                    MidiAction::Select(app.bind_loop_sel),
-                    MidiAction::MidiRec(app.bind_loop_sel),
+                    MidiAction::RecLoop(sel),
+                    MidiAction::ClearLoop(sel),
+                    MidiAction::PlayLoop(sel),
+                    MidiAction::Select(sel),
+                    MidiAction::MidiRec(sel),
                 ] {
                     caps.push(a.label());
                 }
@@ -49403,13 +49404,17 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                                 }
                             }
                         });
-                    ui.label(
-                        crate::kit::dialog_note(
-                            "the key the ladder starts on; it sounds its \
-                             exact pitch and the steps fan out from it",
-                        ),
-                    );
                 });
+                // v1076: the note rides its own line (like the EDO/A4 notes
+                // below): inline it was the widest element in the panel, and
+                // aligning the combo to the shared label column pushed it 73 px
+                // right and grew the whole panel (515 -> 588 px).
+                ui.label(
+                    crate::kit::dialog_note(
+                        "the key the ladder starts on; it sounds its \
+                         exact pitch and the steps fan out from it",
+                    ),
+                );
                 // v1058 (card t_b621b593): the A4 reference — same row idiom
                 // as the EDO divisions above (DragValue, drag or type); the
                 // clamp authority is `tune::sanitize_ref` (commit block below).

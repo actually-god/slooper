@@ -89,6 +89,20 @@ fn v1076_settings_row_groups_share_label_and_control_columns() {
         caps.push("Track".to_string());
         assert_eq!(caps.len(), 12 + 18 + 5 + 1, "the whole bindings group is measured");
         v1076_group(&run, &format!("{tag}/BINDINGS"), &caps);
+        // no new growth: the root-note hint rode the combo's row and made it
+        // the widest row (panel 515.06 px; 588 px once the combo moved to the
+        // shared column) - it now sits on its own line at the left edge, and
+        // the panel measures 482.1 px (v594 chip-reachability pin stays green).
+        let hint = run
+            .1
+             .0
+            .iter()
+            .find(|(s, _)| s.starts_with("the key the ladder starts on"))
+            .map(|(_, r)| *r)
+            .expect("root-note hint painted");
+        let root = *v1042_label(&run.1, "root note:");
+        assert!((hint.min.x - root.min.x).abs() <= 1.0, "{tag}: hint on the caption's left edge");
+        assert!(hint.min.y > root.max.y - 1.0, "{tag}: hint below the combo row, not beside it");
         // single-row groups stay on their baseline (unchanged, <= 1 px).
         for c in ["latency (ms):", "preview length (s):", "folder:", "port"] {
             v1076_group(&run, &format!("{tag}/single"), &[c.to_string()]);
