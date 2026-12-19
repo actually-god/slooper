@@ -132503,6 +132503,9 @@ mod tests {
     // v1078: MIXER CHAIN control-style sweep (card t_23749165).
     include!("ui/v1078_chain_style_tests.rs");
 
+    // v1081: MIXER CHAIN label/control alignment (card t_0db40abf).
+    include!("ui/v1081_chain_align_tests.rs");
+
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
 
