@@ -126213,9 +126213,13 @@ mod tests {
     #[test]
     fn v1067_vel_curve_sits_after_vel_step_before_draw_mode() {
         let (mut app, ctx) = v166_open_roll("v1067order");
-        let step = format!("{} vel", app.roll_vel_step);
-        let vel = v382_exact(&mut app, &ctx, &step).expect("N vel DragValue paints");
+        // The DragValue paints number + suffix as one galley ("5 vel" is
+        // not a text-exact hit); take the " vel" galley on the vel-curve row.
         let vc = v382_exact(&mut app, &ctx, "vel curve").expect("vel curve paints");
+        let vel = galley_centers(&mut app, &ctx, " vel", false)
+            .into_iter()
+            .find(|p| (p.y - vc.y).abs() < 4.0 && p.x < vc.x)
+            .expect("N vel DragValue paints left of vel curve");
         let dm = v382_exact(&mut app, &ctx, "draw mode:").expect("draw mode caption paints");
         let cont = v382_exact(&mut app, &ctx, "continuous").expect("continuous paints");
         let simple = v382_exact(&mut app, &ctx, "simple").expect("simple paints");
