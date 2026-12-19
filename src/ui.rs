@@ -33071,8 +33071,6 @@ const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
 /// (content, viewport) extent read by the v1073 pin.
 const RACK_VIEWPORT_H: &str = "rack_viewport_h";
 const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
-/// v1073: the folder list's minimum height under the rack's outer scroll.
-const RACK_FOLDER_MIN_H: f32 = 120.0;
 /// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
 /// window's natural OUTER size. The body's scroll wrapper replaces the
 /// content-min auto-expand a plain auto-sized `egui::Window` relied on
@@ -37819,13 +37817,13 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     ui.add_space(2.0);
     // v1073 (card t_fb491afb): under the rack's shared outer scroll
     // (`rack_win_scrolled`) the folder list keeps the height the viewport has
-    // left, floored at RACK_FOLDER_MIN_H - at the minimum window the header +
+    // left, floored at 120 - at the minimum window the header +
     // pinned section eat the viewport and this floor overflows INTO the outer
     // bar instead of clipping out of reach.
     let mut folder_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
     if let Some(vh) = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(RACK_VIEWPORT_H))) {
         let used = ui.cursor().top() - ui.min_rect().top();
-        let h = (vh - used - ui.spacing().item_spacing.y).max(RACK_FOLDER_MIN_H);
+        let h = (vh - used - ui.spacing().item_spacing.y).max(120.0);
         folder_area = folder_area.max_height(h).min_scrolled_height(h);
     }
     let folder_out = folder_area

@@ -144,7 +144,7 @@ fn v1073_rack_default_fits_min_overflows() {
     assert!(m.content.y > m.viewport.y + 1.0, "min overflows: {:?} vs {:?}", m.content, m.viewport);
     assert!(!m.vbars.is_empty(), "the overflowing rack paints a vertical bar");
     assert!(
-        m.content.y >= RACK_FOLDER_MIN_H + 60.0,
+        m.content.y >= 120.0 + 60.0,
         "extent {:?} covers the folder-list floor + header/pinned/toolbar",
         m.content
     );
