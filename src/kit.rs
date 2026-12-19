@@ -225,6 +225,21 @@ pub(crate) fn dialog_title(text: impl Into<String>) -> egui::RichText {
 pub(crate) fn dialog_note(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).weak().small()
 }
+/// v1064 (card t_b407654f, UI sweep settings-style): the monospace twin of
+/// `dialog_note` - the weak 9 px caption in the monospace family (SETTINGS port
+/// paths / disabled-card ids). Same tone and size as `dialog_note`, only the
+/// family differs; no new colour (law 8: weak tone UNCHANGED, 2.70:1 on the
+/// dark panel - the shared pre-existing shortfall pinned by v1037).
+pub(crate) fn note_mono(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).weak().small().monospace()
+}
+/// v1064: the ONE in-panel section title - 13 px (`TextStyle::Body`) STRONG.
+/// The SETTINGS section headings (`settings_sect`), the INPUTS / OUTPUTS port
+/// lists and the MIDI DEVICES list each re-spelled `RichText::new(t).strong()`;
+/// one constructor now (zero px / tone change: strong_text_color, 13 px).
+pub(crate) fn section_title(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).strong()
+}
 /// v1037: the ONE single-line text box of a small dialog - the SAVE PROJECT
 /// name box recipe (default row height 19 px, desired width only). `mono` is
 /// for exact NUMERIC entry (Set value, like the time-section boxes); names
