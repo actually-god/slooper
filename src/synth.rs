@@ -1018,6 +1018,12 @@ impl Registry {
         &self.dir
     }
 
+    /// Set the directory label for a layout-only pin without seeding or rescanning.
+    #[cfg(test)]
+    pub(crate) fn set_dir_for_layout_test(&mut self, dir: PathBuf) {
+        self.dir = dir;
+    }
+
     pub fn stems(&self) -> Vec<String> {
         self.items
             .iter()
