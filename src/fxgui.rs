@@ -446,9 +446,13 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
         // own 3 px track) still wins.
         let old_fill = ui.visuals().slider_trailing_fill;
         ui.visuals_mut().slider_trailing_fill = true;
+        // v1066: value box on ONE width so every row's caption shares a left edge.
+        let old_box = ui.spacing().interact_size.x;
+        ui.spacing_mut().interact_size.x = crate::kit::FX_VALUE_BOX_W;
         let r = crate::ui::App::skin_scope_readout(ui, "knob", |ui| {
             ui.add_sized(Vec2::new(150.0, crate::kit::CLIP_SLIDER_H), sl.text(spec.label))
         });
+        ui.spacing_mut().interact_size.x = old_box;
         ui.visuals_mut().slider_trailing_fill = old_fill;
         probe_record(spec.label, r.rect);
         let tip = if spec.gestures {

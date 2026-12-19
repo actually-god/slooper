@@ -841,7 +841,7 @@ extern "C" fn gui_draw(
         // the reverb carrying the tail (echo low, verb full).
         let py = canvas_h + 96.0;
         let s = std::ffi::CString::new("presets:").unwrap();
-        (api.text)(c, 8.0, py + 5.0, 10.0, 0, 0.7, 0.7, 0.75, 1.0, s.as_ptr());
+        (api.text)(c, 8.0, py + 10.0, 10.0, 0, 0.7, 0.7, 0.75, 1.0, s.as_ptr());
         for (pi, (name, vals)) in PRESETS.iter().enumerate() {
             let s = std::ffi::CString::new(*name).unwrap();
             if (api.button)(c, 62.0 + pi as f32 * 122.0, py, 118.0, s.as_ptr()) != 0 {
