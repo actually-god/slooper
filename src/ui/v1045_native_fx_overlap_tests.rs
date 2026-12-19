@@ -176,7 +176,12 @@ fn alpha_of(tag: &str) -> u8 {
 /// MAIN–FX pairs, opaque FX–FX rect partials. Everything else prints as
 /// evidence (COVERED z-order pairs, transparent chrome, SPILL galleys,
 /// STRIP presence) for the card's pair table.
-fn audit(tag: &str, open: &(Vec<G>, Vec<R>), shifted: &(Vec<G>, Vec<R>)) -> (usize, Vec<String>) {
+fn audit(
+    tag: &str,
+    open: &(Vec<G>, Vec<R>),
+    shifted: &(Vec<G>, Vec<R>),
+    strip_must_paint: bool,
+) -> (usize, Vec<String>) {
     let (fx_g, main_g, fx_r, main_r) = split(open, shifted);
     let mut defects: Vec<String> = Vec::new();
 
@@ -297,7 +302,12 @@ fn audit(tag: &str, open: &(Vec<G>, Vec<R>), shifted: &(Vec<G>, Vec<R>)) -> (usi
     for want in ["Save", "Delete"] {
         let present = fx_g.iter().any(|(s, _, _, _)| s == want);
         eprintln!("v1045 STRIP {tag}: {want} {}", if present { "PRESENT" } else { "ABSENT" });
-        if !present {
+        // v1046 (card t_e3f1c6f5): the strip now lives INSIDE the body's
+        // shared scroll area — at the forced minimum the strip row overflows
+        // the viewport and Save/Delete are reachable through the horizontal
+        // bar instead of painting (the v1046 pin asserts that extent). The
+        // presence contract stays decisive whenever the content FITS.
+        if !present && strip_must_paint {
             defects.push(format!("strip control {want:?} ABSENT (clipped out of the row?)"));
         }
     }
@@ -318,6 +328,14 @@ fn audit(tag: &str, open: &(Vec<G>, Vec<R>), shifted: &(Vec<G>, Vec<R>)) -> (usi
         }
     }
     (fx_g.len(), defects)
+}
+
+/// v1046: does the FX body's content fit its scroll viewport (no bar)?
+fn fx_fits(ctx: &egui::Context) -> bool {
+    let (c, v) = ctx
+        .data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(egui::Id::new(crate::fxgui::FX_SCROLL_EXTENT)))
+        .expect("fx scroll extent published");
+    c.x <= v.x + 1.0 && c.y <= v.y + 1.0
 }
 
 fn fx_slot(app: &App) -> usize {
@@ -416,8 +434,9 @@ fn v1045_native_fx_overlap_sweep() {
                 eprintln!("v1045 SIZE {stem}-{label}-{wl}: base {base:?} screen {w}x{h}");
                 let hidden = hide_settle(&mut app, &ctx, sz);
                 let tag = format!("{stem}-{label}-{wl}-top");
-                let (n, mut defs) = audit(&tag, &t, &hidden);
-                assert!(n >= 8, "{tag}: fx-ownership floor, got {n}");
+                let fits = fx_fits(&ctx);
+                let (n, mut defs) = audit(&tag, &t, &hidden, fits);
+                assert!(n >= if fits { 8 } else { 4 }, "{tag}: fx-ownership floor, got {n}");
                 failures.append(&mut defs);
 
                 // Wheel over the WINDOW (not the screen centre — at the
@@ -434,7 +453,8 @@ fn v1045_native_fx_overlap_sweep() {
                 let t = settle(&mut app, &ctx, sz);
                 let hidden = hide_settle(&mut app, &ctx, sz);
                 let tag = format!("{stem}-{label}-{wl}-bottom");
-                let (n, mut defs) = audit(&tag, &t, &hidden);
+                let fits = fx_fits(&ctx);
+                let (n, mut defs) = audit(&tag, &t, &hidden, fits);
                 assert!(n >= 4, "{tag}: fx-ownership floor, got {n}");
                 failures.append(&mut defs);
             }

@@ -142,9 +142,11 @@ impl FxEditor {
     pub fn size_hint(&self) -> (f32, f32) {
         match &self.custom {
             Some(c) => c.gui.size_hint(),
+            // v1046: the strip now lives INSIDE the scroll body, so the
+            // opening size must cover strip + rows (no bar at the default).
             None => (
                 360.0,
-                (28.0 * self.desc.params.len() as f32 + 56.0).clamp(80.0, 460.0),
+                (28.0 * self.desc.params.len() as f32 + 112.0).clamp(80.0, 520.0),
             ),
         }
     }
@@ -1099,6 +1101,9 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
     // a 2 px margin so an exactly-fitting body never trips the bar.
     let view_h = ui.available_height();
     let salt = ("fxbody-scroll", ed.loop_i, ed.slot);
+    // Reserve the solid bar's band (the v596 se_body idiom) so the custom
+    // canvas (`available_width - 8`) never sizes itself UNDER a vertical bar.
+    let body_w = (ui.available_width() - egui::style::ScrollStyle::solid().allocated_width()).max(40.0);
     let out = crate::kit::solid_scroll(
         ui,
         |a| {
@@ -1106,6 +1111,7 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
                 .auto_shrink([false, false])
         },
         |ui| {
+            ui.set_max_width(body_w);
             let y0 = ui.cursor().min.y;
             preset_strip(ui, ed);
             ui.separator();
@@ -1135,6 +1141,9 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
     });
 }
 
+/// v1046: the preset strip's natural row width (398.5 px measured) plus the
+/// solid-bar band: the opening width floor so the default window shows NO bar.
+pub(crate) const FX_BODY_MIN_W: f32 = 412.0;
 /// v1046: the native FX editor body's published scroll extent key.
 pub(crate) const FX_SCROLL_EXTENT: &str = "fx_scroll_extent";
 
@@ -1533,7 +1542,8 @@ mod v461_repaint_tests {
                     time: Some(k as f64 * 0.5),
                     ..Default::default()
                 };
-                let out = ctx.run_ui(raw, |ui| body(ui, &mut ed));
+                let mut out = ctx.run_ui(raw, |ui| body(ui, &mut ed));
+                out.textures_delta.clear();
                 let delay = out
                     .viewport_output
                     .get(&egui::ViewportId::ROOT)
