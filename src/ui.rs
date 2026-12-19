@@ -11724,6 +11724,14 @@ impl App {
             .unwrap_or_else(|| data.len());
         let out_len = data.len();
         let playing = self.preview_playing.as_deref() == Some(key.as_str());
+        // v1079 (card t_9a17215d): how many OTHER audio recordings an
+        // "apply to all" would overwrite (the editor's own is the source).
+        let n_env_targets = self
+            .assets
+            .iter()
+            .filter(|a| a.path != p && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty())
+            .count();
+        let mut env_apply_all = false;
 
         egui::Window::new(format!("Edit sample \u{2014} {aname}"))
             .id(egui::Id::new(("sewin", key.clone())))
@@ -12183,6 +12191,130 @@ impl App {
                     )
                     .on_hover_text("cut this much off the end: voices STOP here and the loop wraps before it (the loop can never reach into the cut tail); clips are unaffected");
                 });
+                // ---- v1075 (card t_11f2375d, sampler envelope series): per-recording
+                // amplitude ENVELOPE (declick) ----
+                // The five `env_*` runtime fields (v442) in the fade-row
+                // language: Option fields, so an UNSET one paints the AUTO
+                // value the engine will use (`se_auto_env`, the v445 rule)
+                // with an "(auto)" suffix; touching a control writes an
+                // explicit value; ONE `auto` button returns all five to
+                // unset. Same commit home as the rows above (`ed != cur`),
+                // so persistence + push_project (HostEnv table) are free.
+                ui.separator();
+                let (auto_a, auto_r) = se_auto_env(&data, sr, &ed);
+                let env_set = ed.env_attack_ms.is_some()
+                    || ed.env_decay_ms.is_some()
+                    || ed.env_sustain.is_some()
+                    || ed.env_release_ms.is_some()
+                    || ed.env_curve.is_some();
+                ui.horizontal(|ui| {
+                    crate::kit::caption_cell(ui, "envelope", crate::kit::SE_CAPTION_COL_W);
+                    let mut a = ed.env_attack_ms.unwrap_or(auto_a as f32);
+                    let r = ui.add(
+                        egui::DragValue::new(&mut a)
+                            .range(0.0..=crate::synth::ENV_MAX_MS)
+                            .speed(0.1)
+                            .max_decimals(1)
+                            .prefix("attack ")
+                            .suffix(if ed.env_attack_ms.is_some() { " ms" } else { " ms (auto)" }),
+                    )
+                    .on_hover_text("amplitude attack ramp at each note start (sampler playback only \u{b7} clips unaffected); auto = the shortest ramp that hides a start click and keeps a sharp attack; NOT the attack skip below");
+                    if r.changed() {
+                        ed.env_attack_ms = Some(a);
+                    }
+                    let mut d = ed.env_decay_ms.unwrap_or(0.0);
+                    let r = ui.add(
+                        egui::DragValue::new(&mut d)
+                            .range(0.0..=crate::synth::ENV_MAX_MS)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .prefix("decay ")
+                            .suffix(if ed.env_decay_ms.is_some() { " ms" } else { " ms (auto)" }),
+                    )
+                    .on_hover_text("time from the attack peak down to the sustain level (auto = 0: no decay stage)");
+                    if r.changed() {
+                        ed.env_decay_ms = Some(d);
+                    }
+                    let mut s = ed.env_sustain.unwrap_or(1.0);
+                    let r = ui.add(
+                        egui::DragValue::new(&mut s)
+                            .range(0.0..=1.0)
+                            .speed(0.005)
+                            .max_decimals(2)
+                            .prefix("sustain ")
+                            .suffix(if ed.env_sustain.is_some() { "" } else { " (auto)" }),
+                    )
+                    .on_hover_text("level held after the decay, 0..1 (auto = 1: full level, no audible decay)");
+                    if r.changed() {
+                        ed.env_sustain = Some(s);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
+                    let mut rl = ed.env_release_ms.unwrap_or(auto_r as f32);
+                    let r = ui.add(
+                        egui::DragValue::new(&mut rl)
+                            .range(0.0..=crate::synth::ENV_MAX_MS)
+                            .speed(0.5)
+                            .max_decimals(1)
+                            .prefix("release ")
+                            .suffix(if ed.env_release_ms.is_some() { " ms" } else { " ms (auto)" }),
+                    )
+                    .on_hover_text("ramp-out on note-off, tail cut and sample end (sampler playback only); auto = the shortest end-click ramp");
+                    if r.changed() {
+                        ed.env_release_ms = Some(rl);
+                    }
+                    let cur_id = ed.env_curve.unwrap_or(0);
+                    let mut picked_env: Option<crate::xfcurve::XfCurve> = None;
+                    egui::ComboBox::from_id_salt("se_env_curve")
+                        .selected_text(crate::xfcurve::XfCurve::from_id(cur_id).label())
+                        .show_ui(ui, |ui| {
+                            for k in [
+                                crate::xfcurve::XfCurve::Linear,
+                                crate::xfcurve::XfCurve::Sine,
+                                crate::xfcurve::XfCurve::Cosine,
+                                crate::xfcurve::XfCurve::ExpIn,
+                                crate::xfcurve::XfCurve::ExpOut,
+                                crate::xfcurve::XfCurve::Log,
+                            ] {
+                                if ui
+                                    .selectable_label(cur_id == k.id(), RichText::new(k.label()).small())
+                                    .on_hover_text("envelope curve shape: how the attack / decay / release ramps move")
+                                    .clicked()
+                                {
+                                    picked_env = Some(k);
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("envelope curve shape for the attack, decay and release ramps (auto = linear)");
+                    if let Some(k) = picked_env {
+                        ed.env_curve = Some(k.id());
+                    }
+                    if ui
+                        .add_enabled(env_set, egui::Button::new("auto").small())
+                        .on_hover_text("return all five envelope controls to the automatic declick values")
+                        .on_disabled_hover_text("the envelope already follows the automatic declick values")
+                        .clicked()
+                    {
+                        ed.env_attack_ms = None;
+                        ed.env_decay_ms = None;
+                        ed.env_sustain = None;
+                        ed.env_release_ms = None;
+                        ed.env_curve = None;
+                    }
+                    // v1079 (card t_9a17215d): copy THIS envelope (shape +
+                    // amounts) onto every other recording, behind the
+                    // standard confirmation (kit::confirm, the v170 seam).
+                    if ui
+                        .add_enabled(n_env_targets > 0, egui::Button::new("apply to all").small())
+                        .on_hover_text("copy this recording's envelope (attack, decay, sustain, release, curve) to every other recording \u{b7} asks first \u{b7} overwrites their own envelope settings")
+                        .on_disabled_hover_text("this is the only recording \u{2014} there is nothing else to apply the envelope to")
+                        .clicked()
+                    {
+                        env_apply_all = true;
+                    }
+                });
                 ui.separator();
                 ui.label(format!(
                     "source {:.2} s > {:.2} s \u{b7} \u{d7}{:.2} \u{b7} {:+.0} ct",
@@ -12320,6 +12452,31 @@ impl App {
                 if (ed.tail_cut_ms - cur.tail_cut_ms).abs() > 0.01 {
                     v.push(format!("tail cut {:.0} ms", ed.tail_cut_ms));
                 }
+                // v1075: the envelope rows share the commit home, so they
+                // share the verb family (auto = unset, named as such).
+                let envf = |o: Option<f32>, unit: &str, dec: usize| match o {
+                    Some(x) => format!("{x:.dec$}{unit}"),
+                    None => "auto".to_string(),
+                };
+                if ed.env_attack_ms != cur.env_attack_ms {
+                    v.push(format!("env attack {}", envf(ed.env_attack_ms, " ms", 1)));
+                }
+                if ed.env_decay_ms != cur.env_decay_ms {
+                    v.push(format!("env decay {}", envf(ed.env_decay_ms, " ms", 1)));
+                }
+                if ed.env_sustain != cur.env_sustain {
+                    v.push(format!("env sustain {}", envf(ed.env_sustain, "", 2)));
+                }
+                if ed.env_release_ms != cur.env_release_ms {
+                    v.push(format!("env release {}", envf(ed.env_release_ms, " ms", 1)));
+                }
+                if ed.env_curve != cur.env_curve {
+                    v.push(format!(
+                        "env curve \u{b7} {}",
+                        ed.env_curve
+                            .map_or("auto", |c| crate::xfcurve::XfCurve::from_id(c).label())
+                    ));
+                }
                 if ed.loop_xf_curve != cur.loop_xf_curve {
                     v.push(format!(
                         "seam curve \u{b7} {}",
@@ -12344,6 +12501,105 @@ impl App {
             let k = ai;
             self.preview_asset(k);
         }
+        if env_apply_all {
+            // The values come from the COMMITTED record (this frame's edit
+            // already landed above), so the popup names what will be copied.
+            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
+            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
+        }
+    }
+
+    /// v1079 (card t_9a17215d): the ONE route from the sample editor's
+    /// "apply to all" button into `do_env_apply_all`. Standard
+    /// confirmation (v170 seam): names the count, the values and what is
+    /// overwritten; no never-warn latch (it overwrites user settings, and
+    /// sample edits are outside the project undo history).
+    pub(crate) fn request_env_apply_all(&mut self, key: &str, name: &str, src: &SampleEdit, n: usize) {
+        if self.pending_confirm.is_some() {
+            return;
+        }
+        let f = |o: Option<f32>, unit: &str, dec: usize| match o {
+            Some(x) => format!("{x:.dec$}{unit}"),
+            None => "auto".to_string(),
+        };
+        let env = EnvCopy {
+            attack_ms: src.env_attack_ms,
+            decay_ms: src.env_decay_ms,
+            sustain: src.env_sustain,
+            release_ms: src.env_release_ms,
+            curve: src.env_curve,
+        };
+        self.pending_confirm = Some(PendingConfirm {
+            ask: crate::kit::ConfirmAsk {
+                kind: "env_apply_all",
+                title: "Apply envelope to all recordings?",
+                body: format!(
+                    "\u{201c}{name}\u{201d}\u{2019}s envelope \u{2014} attack {}, decay {}, \
+                     sustain {}, release {}, curve {} \u{2014} will be copied onto the {n} \
+                     other recording{}. Each one\u{2019}s own envelope settings are \
+                     overwritten (fields left on auto go back to auto).",
+                    f(env.attack_ms, " ms", 1),
+                    f(env.decay_ms, " ms", 1),
+                    f(env.sustain, "", 2),
+                    f(env.release_ms, " ms", 1),
+                    env.curve
+                        .map_or("auto", |c| crate::xfcurve::XfCurve::from_id(c).label()),
+                    if n == 1 { "" } else { "s" }
+                ),
+                note: Some(
+                    "Their other edits (fades, pitch, loop, trims) are untouched. \
+                     Ctrl+Z does not cover sample edits \u{2014} restore a recording \
+                     from its own editor (auto button)."
+                        .into(),
+                ),
+                confirm_label: "Apply",
+                alt_label: None,
+                alt_hover: None,
+                never_warn_label: None,
+                never_warn: false,
+            },
+            effect: ConfirmEffect::EnvApplyAll { src: PathBuf::from(key), env },
+        });
+    }
+
+    /// v1079: write `env` onto every audio recording except `src`, then
+    /// publish ONCE. The five `env_*` fields are runtime-only (`render`
+    /// never reads them), so no buffer is re-rendered; a target left with
+    /// no edit at all (identity) drops its record like `se_apply` does.
+    pub(crate) fn do_env_apply_all(&mut self, src: &std::path::Path, env: &EnvCopy) {
+        let targets: Vec<(usize, String)> = self
+            .assets
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                a.path != src && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty()
+            })
+            .map(|(i, a)| (i, a.path.to_string_lossy().into_owned()))
+            .collect();
+        let n = targets.len();
+        for (idx, k) in targets {
+            let mut e = self.sample_edits.get(&k).cloned().unwrap_or_default();
+            e.env_attack_ms = env.attack_ms;
+            e.env_decay_ms = env.decay_ms;
+            e.env_sustain = env.sustain;
+            e.env_release_ms = env.release_ms;
+            e.env_curve = env.curve;
+            if e.is_identity() {
+                if let Some(p) = self.se_source.remove(&k) {
+                    self.assets[idx].data = p;
+                }
+                self.sample_edits.remove(&k);
+            } else {
+                let cur = self.assets[idx].data.clone();
+                self.se_source.entry(k.clone()).or_insert(cur);
+                self.sample_edits.insert(k, e);
+            }
+        }
+        self.push_project();
+        self.status = format!(
+            "envelope applied to {n} other recording{} \u{b7} their own envelope settings were overwritten",
+            if n == 1 { "" } else { "s" }
+        );
     }
 
     /// v122: every piece of App state keyed by an asset's PATH string must
@@ -33083,9 +33339,30 @@ const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
 /// the default open). Measured on the painter: content 656x483 (canvas+
 /// strip 231, the six control rows, the save-as row), window chrome
 /// (title+frame) 48, +25 px platform-metric margin. 680 keeps the
-/// historical default width.
+/// historical default width. v1075 (t_11f2375d): the envelope section added
+/// two rows + a separator (content 483 -> 534), so H 556 -> 586 = 534 + 48
+/// chrome + 4 margin: the no-bar-at-default-open law holds AND the window
+/// still fits the 853x600 fold case (v592) without a clamp shift.
 const SE_WIN_W: f32 = 680.0;
-const SE_WIN_H: f32 = 556.0;
+const SE_WIN_H: f32 = 586.0;
+
+/// v1075 (card t_11f2375d): the AUTO envelope the engine will use for the
+/// recording shown in the editor, as `(attack_ms, release_ms)` — the SAME
+/// rule the sampler voice evaluates at note-on (`slooper_auto_env` on the
+/// playable window: attack skip .. tail cut), so an unset field paints
+/// the value that actually plays. Pure; non-finite/short input folds to 0.
+fn se_auto_env(buf: &[f32], sr: f64, ed: &SampleEdit) -> (f64, f64) {
+    let fpm = sr / 1000.0;
+    let n = buf.len();
+    let a = ((ed.attack_offset_ms.max(0.0) as f64) * fpm) as usize;
+    let t = ((ed.tail_cut_ms.max(0.0) as f64) * fpm) as usize;
+    let b = n.saturating_sub(1).saturating_sub(t);
+    if a < b && b <= n {
+        crate::synth_api::slooper_auto_env(&buf[a..b], sr)
+    } else {
+        (0.0, 0.0)
+    }
+}
 /// v385: the automation manager's floating-window id (same law).
 const AUTO_WIN_ID: &str = "dynwin-auto";
 
@@ -50033,6 +50310,21 @@ pub(crate) enum ConfirmEffect {
     /// (and its clips go with it) but the file stays on disk. Only
     /// raised when clips reference the asset.
     RemoveAssetFromProject { asset: usize },
+    /// v1079 (card t_9a17215d): the sample editor's "apply to all" gate —
+    /// `Yes` copies `env` (the values the popup named) onto every OTHER
+    /// audio recording. No never-warn latch.
+    EnvApplyAll { src: PathBuf, env: EnvCopy },
+}
+
+/// v1079: the five per-recording envelope fields as a value, captured when
+/// the confirmation is raised (what the popup said is what gets applied).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct EnvCopy {
+    attack_ms: Option<f32>,
+    decay_ms: Option<f32>,
+    sustain: Option<f32>,
+    release_ms: Option<f32>,
+    curve: Option<u8>,
 }
 
 /// A modal request parked between frames: the dialog content + the
@@ -50326,6 +50618,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 // test/e2e use — the file leaves disk only through
                 // this accepted verdict.
                 ConfirmEffect::RackDeleteFile { path } => app.rack_del(&path),
+                ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
                     if asset < app.assets.len() {
                         let name = app.assets[asset].name.clone();
@@ -50366,6 +50659,9 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                         .unwrap_or_default()
                         .to_string_lossy()
                 ),
+                ConfirmEffect::EnvApplyAll { .. } => {
+                    "kept every recording\u{2019}s own envelope \u{2014} nothing was applied".into()
+                }
                 ConfirmEffect::RemoveAssetFromProject { asset } => format!(
                     "kept asset \u{201c}{}\u{201d} \u{2014} its clips are intact",
                     app.assets
@@ -82745,7 +83041,7 @@ mod tests {
         // (pitch / bend start / attack skip / save as + the shared fade row);
         // the four mid-row captions keep the natural-width kit caption.
         assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 4, "mid-row captions stay natural width");
-        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 5, "five leading captions ride the cell, including the shared fade row");
+        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 7, "seven leading captions ride the cell (v1075: + envelope row caption + its blank alignment cell), including the shared fade row");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
@@ -102162,11 +102458,11 @@ mod tests {
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
             ("checkboxes: reverse, ping-pong, keep pitch, loop", "ui.checkbox(", 4usize),
-            ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut", "egui::DragValue::new(", 6),
+            ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 10),
             ("slider: stretch", "egui::Slider::new(", 1),
-            ("combos: fade-curve row, loop seam curve", "egui::ComboBox::from_id_salt(", 2),
+            ("combos: fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
-            ("buttons: play/stop", concat!("egui::Bu", "tton::new("), 1),
+            ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
@@ -132207,8 +132503,17 @@ mod tests {
     // v1070: MIDI BINDINGS control-style sweep (card t_1eafaaad).
     include!("ui/v1070_midi_bindings_style_tests.rs");
 
+    // v1075: sample-editor per-recording envelope section (card t_11f2375d).
+    include!("ui/v1075_sampleedit_envelope_tests.rs");
+
+    // v1079: sample-editor envelope "apply to all" (card t_9a17215d).
+    include!("ui/v1079_env_apply_all_tests.rs");
+
     // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
     include!("ui/v1072_midi_monitor_style_tests.rs");
+
+    // v1077: MIDI BINDINGS label/control alignment (card t_de363e58).
+    include!("ui/v1077_midi_bindings_align_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
