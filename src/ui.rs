@@ -42867,9 +42867,7 @@ fn plugin_folders_block(
         }
     } else if app.vst_dirs.is_empty() {
         ui.label(
-            RichText::new("(standard system folders only)")
-                .weak()
-                .small(),
+            crate::kit::dialog_note("(standard system folders only)"),
         );
     }
     for (i, d) in app.vst_dirs.clone().iter().enumerate() {
@@ -42887,7 +42885,7 @@ fn plugin_folders_block(
         });
     }
     if !app.vst_note.is_empty() {
-        ui.label(RichText::new(&app.vst_note).weak().small());
+        ui.label(crate::kit::dialog_note(&app.vst_note));
     }
 }
 
@@ -47678,12 +47676,12 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     };
     // v711: the latency readout SHARES the header row (zero added height).
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Chain (top = first):").strong());
+        ui.label(crate::kit::section_title("Chain (top = first):"));
         if let Some(t) = chain_latency_text(
             chain_rows_latency(&rows),
             app.backend.engine.sample_rate(),
         ) {
-            ui.label(RichText::new(t).small().weak()).on_hover_text(
+            ui.label(crate::kit::dialog_note(t)).on_hover_text(
                 "Total reported latency of this chain's non-bypassed plugins \
                  (VST2 initialDelay / VST3 / CLAP). Offline renders compensate it.",
             );
@@ -47817,33 +47815,30 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                         // v16: loading on the plugin thread — the
                         // UI stayed live; the entry lands via
                         // `poll_vst_opens` and repaints.
-                        ui.label(RichText::new("loading…").weak().small());
+                        ui.label(crate::kit::dialog_note("loading…"));
                     } else if dead {
                         // v80: the parked bridge names itself — a row is
                         // never silently wrong (v76 honesty doctrine).
                         ui.label(
-                            RichText::new("× bridge lost — firewall-muted (remove or replace)")
-                                .color(crate::kit::active_palette().danger)
-                                .small(),
+                            crate::kit::dialog_note("× bridge lost — firewall-muted (remove or replace)")
+                                .color(crate::kit::active_palette().danger),
                         );
                     } else if matches!(row, ChainRow::Vst { entry: None, .. }) {
                         ui.label(
-                            RichText::new("× not loaded (Rescan Plugins below)")
-                                .color(crate::kit::active_palette().danger)
-                                .small(),
+                            crate::kit::dialog_note("× not loaded (Rescan Plugins below)")
+                                .color(crate::kit::active_palette().danger),
                         );
                     } else if !loaded {
                         ui.label(
-                            RichText::new("× script missing (Rescan effects below)")
-                                .color(crate::kit::active_palette().danger)
-                                .small(),
+                            crate::kit::dialog_note("× script missing (Rescan effects below)")
+                                .color(crate::kit::active_palette().danger),
                         );
                     } else if bypassed {
-                        ui.label(RichText::new("muted — audio passes through").weak().small());
+                        ui.label(crate::kit::dialog_note("muted — audio passes through"));
                     } else if editor_open {
-                        ui.label(RichText::new("editor open").weak().small());
+                        ui.label(crate::kit::dialog_note("editor open"));
                     } else {
-                        ui.label(RichText::new("click to open controls").weak().small());
+                        ui.label(crate::kit::dialog_note("click to open controls"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -47871,14 +47866,12 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             }
             if rows.is_empty() {
                 ui.label(
-                    RichText::new(if loop_i == FX_MASTER {
+                    crate::kit::dialog_note(if loop_i == FX_MASTER {
                         "(chain empty — add an effect below · plugin hosting on \
                          the master bus is future work)"
                     } else {
                         "(chain empty — add an effect or a plugin below)"
-                    })
-                    .weak()
-                    .small(),
+                    }),
                 );
             }
         });
@@ -47960,21 +47953,13 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                 // while a cached list is painted below it.
                 if app.vst_scan_rx.is_some() {
                     ui.label(
-                        RichText::new(
-                            "scanning plugin folders\u{2026} (list = previous scan)",
-                        )
-                        .weak()
-                        .small(),
+                        crate::kit::dialog_note("scanning plugin folders\u{2026} (list = previous scan)",),
                     );
                 } else if app.vst_scan.is_empty() {
                     ui.label(
-                        RichText::new(
-                            "no plugins found \u{2014} add the folder your plugins live \
+                        crate::kit::dialog_note("no plugins found \u{2014} add the folder your plugins live \
                                      in (drag-and-drop installs included) and press \
-                                     Rescan Plugins below",
-                        )
-                        .weak()
-                        .small(),
+                                     Rescan Plugins below",),
                     );
                 }
                 egui::ScrollArea::vertical()
@@ -47988,7 +47973,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                                 // silent skip).
                                 let lbl = format!("\u{d7} {} \u{b7} failed to open", e.name);
                                 // A plain weak label: dimmed, inert.
-                                let rr = ui.label(RichText::new(lbl).weak().small());
+                                let rr = ui.label(crate::kit::dialog_note(lbl));
                                 rr.on_hover_text(format!("{} \u{b7} {err}", e.path.display()));
                                 continue;
                             }
@@ -48058,7 +48043,7 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Effects folder (Rust scripts):");
         let edit_w = (ui.max_rect().right() - ui.next_widget_position().x - 215.0).clamp(90.0, 330.0);
-        ui.add(egui::TextEdit::singleline(&mut app.fx_dir_edit).desired_width(edit_w));
+        crate::kit::dialog_field(ui, &mut app.fx_dir_edit, edit_w, false, None);
         if ui.button("Browse…").on_hover_text("choose the user effects folder").clicked() {
             let mut dlg = rfd::FileDialog::new().set_title("Effects folder");
             if let Some(d) = app.pick_dir("effects") {
@@ -48087,7 +48072,10 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                 "rustc is not on PATH \u{2014} effect scripts cannot compile \u{2014} {}.",
                 fx::rustc_install_hint()
             ))
-            .color(Color32::YELLOW),
+            .color(crate::kit::legible(
+                ui.visuals(),
+                crate::kit::active_palette().warn,
+            )),
         );
     }
     // Scripts that failed to compile or load: dimmed rows with the
@@ -48104,15 +48092,14 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             let t = it.error.clone().unwrap_or_else(|| "invalid".into());
             let short: String = t.chars().take(140).collect();
             ui.label(
-                RichText::new(format!("× {}", short.replace('\n', " · ")))
-                    .color(crate::kit::active_palette().danger)
-                    .small(),
+                crate::kit::dialog_note(format!("× {}", short.replace('\n', " · ")))
+                    .color(crate::kit::active_palette().danger),
             )
             .on_hover_text(t);
         });
     }
     if !app.fx_note.is_empty() {
-        ui.label(RichText::new(&app.fx_note).weak().small());
+        ui.label(crate::kit::dialog_note(&app.fx_note));
     }
     ui.separator();
 
@@ -48131,13 +48118,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     });
     ui.separator();
     ui.label(
-        RichText::new(
-            "Chain slots run top-down on this track's signal, after gain and volume, \
+        crate::kit::dialog_note("Chain slots run top-down on this track's signal, after gain and volume, \
                      before pan. Effects scripts and VST2 / VST3 / CLAP plugins mix \
-                     freely in any order; click a slot to open its controls.",
-        )
-        .weak()
-        .small(),
+                     freely in any order; click a slot to open its controls.",),
     );
 }
 
@@ -132514,6 +132497,9 @@ mod tests {
 
     // v1077: MIDI BINDINGS label/control alignment (card t_de363e58).
     include!("ui/v1077_midi_bindings_align_tests.rs");
+
+    // v1078: MIXER CHAIN control-style sweep (card t_23749165).
+    include!("ui/v1078_chain_style_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
