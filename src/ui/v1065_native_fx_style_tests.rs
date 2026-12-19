@@ -18,6 +18,7 @@
 //!   * param-row + script sliders: no trailing fill, while the clip-properties
 //!     sliders (gain / fades) paint it -> `slider_trailing_fill` on, row height
 //!     `kit::CLIP_SLIDER_H` (18 px; value box measured 18 px - zero layout move).
+//!
 //! Buttons / combo (13 px default chrome, 2 px corners, 60-gray fill) already
 //! matched the main GUI and are asserted so they stay that way.
 use super::tests::{frame, headless_app, test_time};
