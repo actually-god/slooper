@@ -70,12 +70,27 @@ fn wheel(p: egui::Pos2, dy: f32) -> Vec<egui::Event> {
 
 /// Owned galleys of one surface + (overlap pair count); evidence on stderr.
 fn report(tag: &str, t: &[G], outer: egui::Rect) -> (usize, usize) {
-    let owned: Vec<&G> = t.iter().filter(|(_, _, c)| outer.expand(1.0).contains_rect(*c)).collect();
+    report_ex(tag, t, outer, &[])
+}
+
+/// `bg`: galleys that paint with the surface CLOSED (the main GUI under a
+/// float) - never the surface's own (v1071: a scrolled chain body now leaves
+/// the mixer strip's header galleys inside its rect).
+fn report_ex(tag: &str, t: &[G], outer: egui::Rect, bg: &[G]) -> (usize, usize) {
+    // v1071 (card t_6011f1f7): the chain body now scrolls, so a float parked
+    // at a small size no longer pushes the MAIN GUI's mixer-strip galleys out
+    // of its rect; galleys that ALSO paint with the surface closed (`bg`,
+    // identical text+rect+clip) are the main GUI's, never the surface's own.
+    let owned: Vec<&G> = t
+        .iter()
+        .filter(|(s, r, c)| outer.contains_rect(*c) && !bg.iter().any(|(bs, br, bc)| bs == s && br == r && bc == c))
+        .collect();
     let mut pairs = 0;
-    for i in 0..owned.len() {
-        for j in (i + 1)..owned.len() {
-            let (sa, ra, _) = owned[i];
-            let (sb, rb, _) = owned[j];
+    let own: Vec<&G> = owned.clone();
+    for i in 0..own.len() {
+        for j in (i + 1)..own.len() {
+            let (sa, ra, _) = own[i];
+            let (sb, rb, _) = own[j];
             if ra.shrink(0.5).intersects(rb.shrink(0.5)) {
                 pairs += 1;
                 eprintln!("v1032 OVERLAP {tag}: {sa:?} {ra:?} <> {sb:?} {rb:?}");
@@ -142,8 +157,14 @@ fn v1032_chain_window_overlap_sweep() {
                 }
                 let t = settle(&mut app, &ctx, sz);
                 let outer = dyn_outer(&app, kind);
+                let bg = {
+                    let mut bgapp = headless_app("v1032chainbg");
+                    let bgctx = egui::Context::default();
+                    bgapp.vst_scanned = true;
+                    settle(&mut bgapp, &bgctx, sz)
+                };
                 let tag = format!("chain{bus}-{label}-{wl}-top");
-                let (n, pairs) = report(&tag, &t, outer);
+                let (n, pairs) = report_ex(&tag, &t, outer, &bg);
                 assert!(n >= 12, "{tag}: ownership floor, got {n}");
                 assert_eq!(pairs, 0, "{tag}: overlapping painted glyphs");
                 for _ in 0..30 {
@@ -151,7 +172,7 @@ fn v1032_chain_window_overlap_sweep() {
                 }
                 let t = settle(&mut app, &ctx, sz);
                 let tag = format!("chain{bus}-{label}-{wl}-bottom");
-                let (n, pairs) = report(&tag, &t, dyn_outer(&app, kind));
+                let (n, pairs) = report_ex(&tag, &t, dyn_outer(&app, kind), &bg);
                 assert!(n >= 8, "{tag}: ownership floor, got {n}");
                 assert_eq!(pairs, 0, "{tag}: overlapping painted glyphs");
             }

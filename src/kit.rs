@@ -161,6 +161,12 @@ pub(crate) fn transport_label(text: impl Into<String>) -> egui::RichText {
 /// kind, five pixels apart; all three read this size now.
 pub(crate) const CLIP_SLIDER_W: f32 = 130.0;
 pub(crate) const CLIP_SLIDER_H: f32 = 18.0;
+/// v1066 (card t_82fc8c0e, UI sweep native-fx-align): the FX param-row slider's
+/// value box width. egui sizes the box to its text (25..45 px), so each row's
+/// caption started where ITS box ended (convolver: 179.0 vs 183.7 px). One
+/// floor wider than the longest default readout (`14000` = 44.7 px measured)
+/// puts every caption of every row on one left edge.
+pub(crate) const FX_VALUE_BOX_W: f32 = 48.0;
 /// v514: the clip-properties strip's ONE row height (the slider cell's value
 /// box measures 18 px); `set_row_height` pins every cell's centre to one line
 /// (was a 1.75 px drift label -> gain -> fade in -> fade out -> reset).
@@ -297,7 +303,7 @@ pub(crate) fn dialog_label_col(ui: &Ui, labels: &[&str]) -> f32 {
 /// column's left edge (`Ui::add_sized` would centre it), vertically centred in
 /// the row, advancing the cursor by exactly `col_w` so the control that follows
 /// starts on the column's right edge for every row of the group.
-pub(crate) fn dialog_label(ui: &mut Ui, text: &str, col_w: f32) {
+pub(crate) fn dialog_label(ui: &mut Ui, text: impl Into<egui::WidgetText>, col_w: f32) {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(col_w, ui.spacing().interact_size.y),
         egui::Sense::hover(),
