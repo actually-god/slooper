@@ -8,6 +8,17 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Sampler: per-recording envelope, with automatic click removal.** A
+  recording that doesn't start or end at zero no longer clicks at the start
+  or end of a note: slooper measures each recording's edges and fades over
+  the shortest ramp that removes the step (at most 5 ms in, 10 ms out), so
+  the attack stays intact. **Edit sample** gains an envelope section —
+  attack, decay, sustain, release and curve per recording. A field you
+  haven't set shows the automatic value marked "(auto)", and **auto**
+  returns all five to automatic. **apply to all** copies the five values
+  onto every other recording after a confirmation that lists them; sample
+  edits are not covered by Ctrl+Z. (PRs #477, #478, #810, #813)
+
 - **Analog theme: drag a patch cable to route.** With the bundled `analog`
   theme, press a track's jack plate (OUT or IN half) and drag to another
   track — its jack plate, strip or column body is the target — and a
