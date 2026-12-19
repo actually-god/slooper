@@ -46927,11 +46927,13 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
 /// Continuous (knob) actions bind differently: they need the axis minimum
 /// and maximum, so their button opens the two-step learn window instead of
 /// grabbing the first message that arrives.
-fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction) {
+fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
     let idx = MidiAction::idx(a);
     ui.horizontal(|ui| {
-        ui.set_min_width(150.0);
-        ui.label(RichText::new(a.label()).weak());
+        // v1076 (card t_fd8120ba, UI sweep settings-align): the caption sits in
+        // the section's ONE shared label column (kit::dialog_label), so every
+        // MIDI cell starts on one x (was: natural label width, 24 rows ragged).
+        crate::kit::dialog_label(ui, RichText::new(a.label()).weak(), lab_w);
 
         // MIDI binding: live capture (no dropdown — the controller is the
         // menu). Knobs get the calibrated two-step flow.
@@ -48428,8 +48430,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             ui.label(crate::kit::dialog_note("Scales the whole interface; applied live."));
+            // v1076: `tracks:` and `theme:` share ONE label column, so the
+            // DragValue and the theme combo start on one x.
+            let gui_lab_w = crate::kit::dialog_label_col(ui, &["tracks:", "theme:"]);
             ui.horizontal(|ui| {
-                ui.label("tracks:");
+                crate::kit::dialog_label(ui, "tracks:", gui_lab_w);
                 let mut n = app.n_tracks as i64;
                 let before = n;
                 let r = ui.add(
@@ -48559,7 +48564,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // from the published registry snapshot; a rejected theme stays
             // listed so its error remains visible.
             ui.horizontal_wrapped(|ui| {
-                ui.label("theme:");
+                crate::kit::dialog_label(ui, "theme:", gui_lab_w);
                 // THEME-3 (v304, design D4): while a valid theme is active the
                 // EFFECTIVE variant is the theme's base — the combo renders
                 // DISABLED (greyed, popup closed) with the hover naming the
@@ -48998,15 +49003,33 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                      focus.",
                 ),
             );
+            // v1076: ONE label column for the whole bindings group (global +
+            // per-track + editing rows): the widest caption any row paints.
+            let bind_lab_w = {
+                let mut caps: Vec<String> = SETTINGS_GLOBAL_ROWS.iter().map(|a| a.label()).collect();
+                caps.extend(SETTINGS_EDITING_ROWS.iter().map(|a| a.label()));
+                for a in [
+                    MidiAction::RecLoop(app.bind_loop_sel),
+                    MidiAction::ClearLoop(app.bind_loop_sel),
+                    MidiAction::PlayLoop(app.bind_loop_sel),
+                    MidiAction::Select(app.bind_loop_sel),
+                    MidiAction::MidiRec(app.bind_loop_sel),
+                ] {
+                    caps.push(a.label());
+                }
+                caps.push("Track".to_string());
+                let refs: Vec<&str> = caps.iter().map(|c| c.as_str()).collect();
+                crate::kit::dialog_label_col(ui, &refs)
+            };
             ui.label(crate::kit::dialog_note("global"));
             // v210: the row set lives in SETTINGS_GLOBAL_ROWS (law-pinned),
             // so the completeness pin and the menu can never drift apart.
             for a in SETTINGS_GLOBAL_ROWS.iter().copied() {
-                bind_row(ui, app, a);
+                bind_row(ui, app, a, bind_lab_w);
             }
             ui.label(crate::kit::dialog_note("per-track transport bindings"));
             ui.horizontal(|ui| {
-                ui.label("Track");
+                crate::kit::dialog_label(ui, "Track", bind_lab_w);
                 egui::ComboBox::from_id_salt("bind_loop_sel")
                     .selected_text(format!("{}", app.bind_loop_sel + 1))
                     .show_ui(ui, |ui| {
@@ -49023,7 +49046,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     3 => MidiAction::Select(app.bind_loop_sel),
                     _ => MidiAction::MidiRec(app.bind_loop_sel),
                 };
-                bind_row(ui, app, a);
+                bind_row(ui, app, a, bind_lab_w);
             }
             // v210 (card t_7f56fc97): the edit commands finally joined the
             // list — every action that used to ship only as a hardcoded
@@ -49031,7 +49054,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // keys themselves stay, see SETTINGS_EDITING_ROWS doc).
             ui.label(crate::kit::dialog_note("editing"));
             for a in SETTINGS_EDITING_ROWS.iter().copied() {
-                bind_row(ui, app, a);
+                bind_row(ui, app, a, bind_lab_w);
             }
             // v32: the per-track volume/gain/pan KNOB rows are gone from
             // this menu — they were always deprecated by the project MIDI
@@ -49350,8 +49373,14 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 let n_before = app.edo_n;
                 let root_before = app.edo_root;
                 let a4_before = app.a4_ref;
+                // v1076: the four Tuning rows share ONE label column (the
+                // widest caption), so every control starts on one x.
+                let tun_lab_w = crate::kit::dialog_label_col(
+                    ui,
+                    &["octave divisions (EDO):", "root note:", "A4 reference:", "notation font pack:"],
+                );
                 ui.horizontal(|ui| {
-                    ui.label("octave divisions (EDO):");
+                    crate::kit::dialog_label(ui, "octave divisions (EDO):", tun_lab_w);
                     ui.add(
                         egui::DragValue::new(&mut app.edo_n)
                             .range(1..=128)
@@ -49361,7 +49390,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     ui.label(format!("(1 step = {:.2} cents)", 1200.0 / app.edo_n.max(1) as f64));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("root note:");
+                    crate::kit::dialog_label(ui, "root note:", tun_lab_w);
                     egui::ComboBox::from_id_salt("edo_root_pick")
                         .selected_text(crate::tune::std_name(app.edo_root as i32))
                         .show_ui(ui, |ui| {
@@ -49385,7 +49414,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 // as the EDO divisions above (DragValue, drag or type); the
                 // clamp authority is `tune::sanitize_ref` (commit block below).
                 ui.horizontal(|ui| {
-                    ui.label("A4 reference:");
+                    crate::kit::dialog_label(ui, "A4 reference:", tun_lab_w);
                     ui.add(
                         egui::DragValue::new(&mut app.a4_ref)
                             .range(crate::tune::A4_MIN_HZ..=crate::tune::A4_MAX_HZ)
@@ -49432,7 +49461,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 let pack_infos = app.edo_pack_infos.clone();
                 let mut pack_pick: Option<Option<String>> = None;
                 ui.horizontal(|ui| {
-                    ui.label("notation font pack:");
+                    crate::kit::dialog_label(ui, "notation font pack:", tun_lab_w);
                     egui::ComboBox::from_id_salt("edo_pack_pick")
                         .selected_text(bound_now.clone().unwrap_or_else(|| "(default)".to_owned()))
                         .show_ui(ui, |ui| {
@@ -132147,6 +132176,9 @@ mod tests {
 
     // v1042: file dialogs label/control alignment sweep (card t_0b6e014d).
     include!("ui/v1042_file_dialogs_align_tests.rs");
+
+    // v1076: SETTINGS window label/control alignment sweep (card t_fd8120ba).
+    include!("ui/v1076_settings_align_tests.rs");
 
     // v1044: dialogs-misc label/control alignment sweep (card t_8c1a4cd6).
     include!("ui/v1044_dialogs_misc_align_tests.rs");
