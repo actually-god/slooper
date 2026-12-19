@@ -33066,6 +33066,14 @@ const SE_SCROLL_EXTENT: &str = "se_scroll_extent";
 /// no extent to publish there; see `settings_panel`.)
 const VB_SCROLL_EXTENT: &str = "vb_scroll_extent";
 const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
+/// v1071 (card t_6011f1f7): ctx temp-data key of the MIXER CHAIN body scroll
+/// extent (content, viewport), read by the v1071 pin.
+const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
+/// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
+/// outer viewport height published for the folder list's fill height, and the
+/// (content, viewport) extent read by the v1073 pin.
+const RACK_VIEWPORT_H: &str = "rack_viewport_h";
+const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
 /// v1074 (card t_2d212502): ctx temp-data key of the SYNTHS picker body
 /// scroll extent (content, viewport), read by the v1074 pin.
 const SYNTPICK_SCROLL_EXTENT: &str = "synthpick_scroll_extent";
@@ -34782,7 +34790,7 @@ fn mixer_window_body(ui: &mut egui::Ui, app: &mut App) {
 
 fn window_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     body_clipped(ui, |ui| match idx {
-        0 => rack_body(ui, app),
+        0 => rack_win_scrolled(ui, app),
         1 => value_binds_body(ui, app),
         2 => monitor_body(ui, app),
         3 => mixer_window_body(ui, app),
@@ -34796,7 +34804,7 @@ fn window_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 /// function with its floating twin, so docked and floating cannot drift.
 fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     match app.dyn_wins[idx - 4].kind {
-        DynKind::Chain(loop_i) => chain_win_body(ui, app, loop_i),
+        DynKind::Chain(loop_i) => chain_win_scrolled(ui, app, loop_i),
         DynKind::Synths(loop_i) => synth_pick_scrolled(ui, app, loop_i),
         // v35 take/restore windows: the *_pass fn owns the take→paint→
         // restore cycle; `true` = no floating chrome (the dock paints).
@@ -36486,11 +36494,12 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
-    ui.label(
-        RichText::new("project value bindings \u{b7} always linked to the main GUI")
-            .weak()
-            .small(),
-    );
+    // v1070 (card t_1eafaaad, law 6/7): the caption rides kit::dialog_note —
+    // the v1037 weak-9px note the file dialogs and SETTINGS (v1064) already
+    // share. Zero px/tone change: dialog_note IS this recipe.
+    ui.label(crate::kit::dialog_note(
+        "project value bindings \u{b7} always linked to the main GUI",
+    ));
     // v594 (card t_957d44de, UI sweep settings-header): the separator that
     // sat under this caption is gone and search + target picker + bind
     // button share ONE wrapped row (was three stacked rows). Laws 3/6.
@@ -36549,7 +36558,8 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
         }
     });
     ui.separator();
-    ui.label(RichText::new("bound controls").weak().small());
+    // v1070 (law 6/7): one kit note constructor, like the caption above.
+    ui.label(crate::kit::dialog_note("bound controls"));
     let mut unbind: Option<usize> = None;
     let mut learn: Option<usize> = None;
     for (i, vb) in app.value_binds.clone().iter().enumerate() {
@@ -37565,6 +37575,39 @@ pub(crate) fn rack_arm_extent(paths: &[&str]) {
 pub(crate) static RACK_ROWS_CULLED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// v1073 (card t_fb491afb, UI sweep panels-scroll-c): the ASSET RACK body rides
+/// ONE shared `kit::solid_scroll` (law 6, the v1071 chain idiom): at the
+/// window floor the header row, pinned project section, folder list and
+/// selected-asset toolbar used to clip out of reach with no bar. Bars paint
+/// ONLY on overflow (none at the default open - the folder list takes the
+/// viewport's remaining height, `rack_body`); the width is fenced by the bar's
+/// allocated width so rows truncate instead of sliding under it. The inner
+/// areas (pinned list, folder list) keep their own pre-existing bar style. An
+/// unbounded region paints straight through (the `body_clipped` rule).
+fn rack_win_scrolled(ui: &mut egui::Ui, app: &mut App) {
+    if !ui.available_size().is_finite() {
+        ui.ctx().data_mut(|d| d.remove::<f32>(egui::Id::new(RACK_VIEWPORT_H)));
+        return rack_body(ui, app);
+    }
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    let vh = ui.available_height();
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(RACK_VIEWPORT_H), vh));
+    let inner_scroll = ui.spacing().scroll;
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| a.id_salt("rack_body_scroll").auto_shrink([false, false]),
+        |ui| {
+            ui.spacing_mut().scroll = inner_scroll;
+            ui.set_max_width(w);
+            rack_body(ui, app)
+        },
+    );
+    // Published for the v1073 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new(RACK_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
+    });
+}
+
 /// The asset rack: folders (primary first = recordings land there), one
 /// draggable row per audio file, project-only assets below, and the
 /// selected-asset toolbar (quantize / trim / remove).
@@ -37780,8 +37823,18 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
             });
     }
     ui.add_space(2.0);
-    egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+    // v1073 (card t_fb491afb): under the rack's shared outer scroll
+    // (`rack_win_scrolled`) the folder list keeps the height the viewport has
+    // left, floored at 120 - at the minimum window the header +
+    // pinned section eat the viewport and this floor overflows INTO the outer
+    // bar instead of clipping out of reach.
+    let mut folder_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    if let Some(vh) = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(RACK_VIEWPORT_H))) {
+        let used = ui.cursor().top() - ui.min_rect().top();
+        let h = (vh - used - ui.spacing().item_spacing.y).max(120.0);
+        folder_area = folder_area.max_height(h).min_scrolled_height(h);
+    }
+    let folder_out = folder_area
                 .show(ui, |ui| {
                     // Snapshot so rows can call &mut App methods (ensure_asset).
                     let snap: Vec<RackRow> = app
@@ -38653,6 +38706,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 });
+    if std::env::var("V1073_FOLDER").is_ok() { eprintln!("V1073FOLDER inner {:?} content {:?} offset {:?}", folder_out.inner_rect, folder_out.content_size, folder_out.state.offset); }
 }
 
 /// v200 (card t_f8d94d5c): ONE renderer for a row of the PINNED project-assets
@@ -46958,11 +47012,13 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
 /// Continuous (knob) actions bind differently: they need the axis minimum
 /// and maximum, so their button opens the two-step learn window instead of
 /// grabbing the first message that arrives.
-fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction) {
+fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
     let idx = MidiAction::idx(a);
     ui.horizontal(|ui| {
-        ui.set_min_width(150.0);
-        ui.label(RichText::new(a.label()).weak());
+        // v1076 (card t_fd8120ba, UI sweep settings-align): the caption sits in
+        // the section's ONE shared label column (kit::dialog_label), so every
+        // MIDI cell starts on one x (was: natural label width, 24 rows ragged).
+        crate::kit::dialog_label(ui, RichText::new(a.label()).weak(), lab_w);
 
         // MIDI binding: live capture (no dropdown — the controller is the
         // menu). Knobs get the calibrated two-step flow.
@@ -47273,7 +47329,7 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
         // opening size. Users may now shrink freely below it (R1).
         |w| w.default_size([617.0, 630.0]),
         true,
-        |app, ui| chain_win_body(ui, app, loop_i),
+        |app, ui| chain_win_scrolled(ui, app, loop_i),
     );
     if !open {
         app.fx_window = None;
@@ -47343,6 +47399,33 @@ fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
     })
 }
 
+/// v1071 (card t_6011f1f7, UI sweep panels-scroll-a): the MIXER CHAIN body
+/// (`chain_win_body`, the real controls) rides ONE shared `kit::solid_scroll` (law 6, the v1028 binds/monitor
+/// idiom): at the 240x120 float floor the add rows, folder rows and footer
+/// used to clip out of reach with no bar. Bars paint ONLY on overflow (none
+/// at the default open); the width is fenced by the bar's allocated width so
+/// rows wrap instead of sliding under it. An unbounded region (auto-sized
+/// float) paints straight through (the `body_clipped` rule). Floating window
+/// AND docked panel share this one entry (`dyn_body`).
+fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
+    if !ui.available_size().is_finite() {
+        return chain_win_body(ui, app, loop_i);
+    }
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| a.id_salt(("chain_body_scroll", loop_i)).auto_shrink([false, false]),
+        |ui| {
+            ui.set_max_width(w);
+            chain_win_body(ui, app, loop_i)
+        },
+    );
+    // Published for the v1071 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new(CHAIN_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
+    });
+}
+
 fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // --- chain (audio order, top first) ---------------------------
     let mut act: Option<(u8, usize)> = None; // 0 open, 1 up, 2 down, 3 remove, 4 bypass
@@ -47366,8 +47449,12 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         }
     });
     let n_rows = rows.len();
+    // v1071: the slot list keeps its 210 px viewport INSIDE the body's shared
+    // scroll (min_scrolled_height) - without it the nested area shrank to the
+    // outer viewport's remaining height (64 px at the float floor).
     egui::ScrollArea::vertical()
         .max_height(210.0)
+        .min_scrolled_height(210.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (k, row) in rows.iter().enumerate() {
@@ -48225,12 +48312,20 @@ fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
                 true,
             ),
         };
-        let r = ui.label(RichText::new(state).weak().small().color(if warn {
-            // v177: the ONE warning-indicator token (ts-028 filed row).
-            crate::kit::active_palette().warn
-        } else {
-            COL_BIND_IDLE_TXT
-        }));
+        // v1072 (card t_b0d23e4c, law 6/7): the base recipe was the
+        // spelled-out weak+small twin of kit::dialog_note (v1037) —
+        // the same swap sibling v1070 did on the BINDINGS window. The state
+        // colour override stays: warn = the ONE warning-indicator token
+        // (v177, ts-028 filed row), idle = COL_BIND_IDLE_TXT (the v540 named
+        // home, design_audit-frozen). Paint-identical: dialog_note IS the
+        // recipe, so the status line keeps its exact pixels.
+        let r = ui.label(
+            crate::kit::dialog_note(state).color(if warn {
+                crate::kit::active_palette().warn
+            } else {
+                COL_BIND_IDLE_TXT
+            }),
+        );
         r.on_hover_text(
             "the audio thread reads the JACK port slooper:midi_in and listens on \
                      every channel; every remote MIDI port that appears is linked to it \
@@ -48288,14 +48383,14 @@ fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
 
     if !app.midi_sources.is_empty() && wide {
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("sources auto-linked to slooper:midi_in")
-                .weak()
-                .small(),
-        );
+        // v1072 (law 6/7): one kit note constructor, like the BINDINGS
+        // captions (sibling v1070). Zero px/tone change: dialog_note IS
+        // this recipe.
+        ui.label(crate::kit::dialog_note("sources auto-linked to slooper:midi_in"));
         for s in &app.midi_sources {
-            ui.label(RichText::new(format!("  {s}")).weak().small().monospace())
-                .on_hover_text(
+            // v1072 (law 6/7): the monospace twin of dialog_note (v1064) —
+            // zero px/tone change: note_mono IS this recipe.
+            ui.label(crate::kit::note_mono(format!("  {s}"))).on_hover_text(
                     "remote MIDI port auto-linked to slooper:midi_in by \
                      the audio thread \u{b7} messages from it land in the \
                      log below AND drive bindings live",
@@ -48420,8 +48515,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             ui.label(crate::kit::dialog_note("Scales the whole interface; applied live."));
+            // v1076: `tracks:` and `theme:` share ONE label column, so the
+            // DragValue and the theme combo start on one x.
+            let gui_lab_w = crate::kit::dialog_label_col(ui, &["tracks:", "theme:"]);
             ui.horizontal(|ui| {
-                ui.label("tracks:");
+                crate::kit::dialog_label(ui, "tracks:", gui_lab_w);
                 let mut n = app.n_tracks as i64;
                 let before = n;
                 let r = ui.add(
@@ -48551,7 +48649,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // from the published registry snapshot; a rejected theme stays
             // listed so its error remains visible.
             ui.horizontal_wrapped(|ui| {
-                ui.label("theme:");
+                crate::kit::dialog_label(ui, "theme:", gui_lab_w);
                 // THEME-3 (v304, design D4): while a valid theme is active the
                 // EFFECTIVE variant is the theme's base — the combo renders
                 // DISABLED (greyed, popup closed) with the hover naming the
@@ -48990,15 +49088,34 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                      focus.",
                 ),
             );
+            // v1076: ONE label column for the whole bindings group (global +
+            // per-track + editing rows): the widest caption any row paints.
+            let bind_lab_w = {
+                let mut caps: Vec<String> = SETTINGS_GLOBAL_ROWS.iter().map(|a| a.label()).collect();
+                caps.extend(SETTINGS_EDITING_ROWS.iter().map(|a| a.label()));
+                let sel = app.bind_loop_sel;
+                for a in [
+                    MidiAction::RecLoop(sel),
+                    MidiAction::ClearLoop(sel),
+                    MidiAction::PlayLoop(sel),
+                    MidiAction::Select(sel),
+                    MidiAction::MidiRec(sel),
+                ] {
+                    caps.push(a.label());
+                }
+                caps.push("Track".to_string());
+                let refs: Vec<&str> = caps.iter().map(|c| c.as_str()).collect();
+                crate::kit::dialog_label_col(ui, &refs)
+            };
             ui.label(crate::kit::dialog_note("global"));
             // v210: the row set lives in SETTINGS_GLOBAL_ROWS (law-pinned),
             // so the completeness pin and the menu can never drift apart.
             for a in SETTINGS_GLOBAL_ROWS.iter().copied() {
-                bind_row(ui, app, a);
+                bind_row(ui, app, a, bind_lab_w);
             }
             ui.label(crate::kit::dialog_note("per-track transport bindings"));
             ui.horizontal(|ui| {
-                ui.label("Track");
+                crate::kit::dialog_label(ui, "Track", bind_lab_w);
                 egui::ComboBox::from_id_salt("bind_loop_sel")
                     .selected_text(format!("{}", app.bind_loop_sel + 1))
                     .show_ui(ui, |ui| {
@@ -49015,7 +49132,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     3 => MidiAction::Select(app.bind_loop_sel),
                     _ => MidiAction::MidiRec(app.bind_loop_sel),
                 };
-                bind_row(ui, app, a);
+                bind_row(ui, app, a, bind_lab_w);
             }
             // v210 (card t_7f56fc97): the edit commands finally joined the
             // list — every action that used to ship only as a hardcoded
@@ -49023,7 +49140,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // keys themselves stay, see SETTINGS_EDITING_ROWS doc).
             ui.label(crate::kit::dialog_note("editing"));
             for a in SETTINGS_EDITING_ROWS.iter().copied() {
-                bind_row(ui, app, a);
+                bind_row(ui, app, a, bind_lab_w);
             }
             // v32: the per-track volume/gain/pan KNOB rows are gone from
             // this menu — they were always deprecated by the project MIDI
@@ -49342,8 +49459,14 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 let n_before = app.edo_n;
                 let root_before = app.edo_root;
                 let a4_before = app.a4_ref;
+                // v1076: the four Tuning rows share ONE label column (the
+                // widest caption), so every control starts on one x.
+                let tun_lab_w = crate::kit::dialog_label_col(
+                    ui,
+                    &["octave divisions (EDO):", "root note:", "A4 reference:", "notation font pack:"],
+                );
                 ui.horizontal(|ui| {
-                    ui.label("octave divisions (EDO):");
+                    crate::kit::dialog_label(ui, "octave divisions (EDO):", tun_lab_w);
                     ui.add(
                         egui::DragValue::new(&mut app.edo_n)
                             .range(1..=128)
@@ -49353,7 +49476,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     ui.label(format!("(1 step = {:.2} cents)", 1200.0 / app.edo_n.max(1) as f64));
                 });
                 ui.horizontal(|ui| {
-                    ui.label("root note:");
+                    crate::kit::dialog_label(ui, "root note:", tun_lab_w);
                     egui::ComboBox::from_id_salt("edo_root_pick")
                         .selected_text(crate::tune::std_name(app.edo_root as i32))
                         .show_ui(ui, |ui| {
@@ -49366,18 +49489,22 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                                 }
                             }
                         });
-                    ui.label(
-                        crate::kit::dialog_note(
-                            "the key the ladder starts on; it sounds its \
-                             exact pitch and the steps fan out from it",
-                        ),
-                    );
                 });
+                // v1076: the note rides its own line (like the EDO/A4 notes
+                // below): inline it was the widest element in the panel, and
+                // aligning the combo to the shared label column pushed it 73 px
+                // right and grew the whole panel (515 -> 588 px).
+                ui.label(
+                    crate::kit::dialog_note(
+                        "the key the ladder starts on; it sounds its \
+                         exact pitch and the steps fan out from it",
+                    ),
+                );
                 // v1058 (card t_b621b593): the A4 reference — same row idiom
                 // as the EDO divisions above (DragValue, drag or type); the
                 // clamp authority is `tune::sanitize_ref` (commit block below).
                 ui.horizontal(|ui| {
-                    ui.label("A4 reference:");
+                    crate::kit::dialog_label(ui, "A4 reference:", tun_lab_w);
                     ui.add(
                         egui::DragValue::new(&mut app.a4_ref)
                             .range(crate::tune::A4_MIN_HZ..=crate::tune::A4_MAX_HZ)
@@ -49424,7 +49551,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 let pack_infos = app.edo_pack_infos.clone();
                 let mut pack_pick: Option<Option<String>> = None;
                 ui.horizontal(|ui| {
-                    ui.label("notation font pack:");
+                    crate::kit::dialog_label(ui, "notation font pack:", tun_lab_w);
                     egui::ComboBox::from_id_salt("edo_pack_pick")
                         .selected_text(bound_now.clone().unwrap_or_else(|| "(default)".to_owned()))
                         .show_ui(ui, |ui| {
@@ -132113,6 +132240,12 @@ mod tests {
     include!("ui/v1028_settings_scroll_tests.rs");
     include!("ui/v1064_settings_style_tests.rs");
 
+    // v1070: MIDI BINDINGS control-style sweep (card t_1eafaaad).
+    include!("ui/v1070_midi_bindings_style_tests.rs");
+
+    // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
+    include!("ui/v1072_midi_monitor_style_tests.rs");
+
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
 
@@ -132133,6 +132266,9 @@ mod tests {
 
     // v1042: file dialogs label/control alignment sweep (card t_0b6e014d).
     include!("ui/v1042_file_dialogs_align_tests.rs");
+
+    // v1076: SETTINGS window label/control alignment sweep (card t_fd8120ba).
+    include!("ui/v1076_settings_align_tests.rs");
 
     // v1044: dialogs-misc label/control alignment sweep (card t_8c1a4cd6).
     include!("ui/v1044_dialogs_misc_align_tests.rs");
@@ -132565,6 +132701,14 @@ mod v1066_plugin_folders_pins;
 #[cfg(test)]
 #[path = "ui/v1032_panels_overlap_tests.rs"]
 mod v1032_panels_overlap_pins;
+// v1071: chain window shared-scroll pins.
+#[cfg(test)]
+#[path = "ui/v1071_chain_scroll_tests.rs"]
+mod v1071_chain_scroll_pins;
+// v1073: asset rack shared-scroll pins.
+#[cfg(test)]
+#[path = "ui/v1073_rack_scroll_tests.rs"]
+mod v1073_rack_scroll_pins;
 
 // v513: main-GUI control-style token pins (private App fields).
 #[cfg(test)]
@@ -132608,6 +132752,11 @@ mod v1046_native_fx_scroll_pins;
 #[path = "ui/v1065_native_fx_style_tests.rs"]
 mod v1065_native_fx_style_pins;
 
+// v1066: native effect window label/control alignment pins (card t_82fc8c0e).
+#[cfg(test)]
+#[path = "ui/v1066_native_fx_align_tests.rs"]
+mod v1066_native_fx_align_pins;
+
 // v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
@@ -132627,6 +132776,11 @@ mod v1033_overlap_pins;
 #[cfg(test)]
 #[path = "ui/v1054_sweep_hover_tests.rs"]
 mod v1054_sweep_hover_pins;
+
+// v1068 (card t_aa6b2b50): space_echo knob captions never overlap.
+#[cfg(test)]
+#[path = "ui/v1068_space_echo_caption_tests.rs"]
+mod v1068_space_echo_caption_pins;
 
 // v1074 (card t_2d212502): synth picker shared-scroll pins.
 #[cfg(test)]
