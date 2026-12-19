@@ -95,9 +95,12 @@ fn v1082_open(tag: &str, select: bool, empty_rack: bool) -> V1082Paint {
         let mut f = RackFolder::new(dir.to_string_lossy().into_owned());
         f.rescan();
         app.rack.push(f);
-        // a second, vanished folder: its rescan error paints the danger row.
-        let bad = RackFolder::new(dir.join("gone").to_string_lossy().into_owned());
-                app.rack.push(bad);
+        // Style probes need the completed scan state before the first frame;
+        // live fingerprint + scan jobs may not land during the paint probe.
+        let mut bad = RackFolder::new(dir.join("gone").to_string_lossy().into_owned());
+        bad.rescan();
+        assert!(bad.err.is_some(), "missing-folder fixture must start with a scan error");
+        app.rack.push(bad);
     }
     app.rack_files_gen = app.rack_files_gen.wrapping_add(1);
     let pa = crate::assets::Asset::audio(
@@ -184,6 +187,9 @@ fn v1082_rack_controls_share_one_style() {
         .expect("length readout painted");
     assert_eq!(len.1, small_px, "length readout: the kit note size");
     assert_eq!(len.2, weak, "length readout: the shared weak tone");
+    // The missing-folder fixture starts with a synchronous scan (above),
+    // so its error note is paintable even with indexing parked; no
+    // localized I/O text, just the marker and the shared note chrome.
     let err = v.iter().find(|(s, ..)| s.starts_with("\u{d7} ")).expect("folder error row painted");
     assert_eq!(err.1, small_px, "folder error: the kit note size");
     assert_eq!(err.2, crate::kit::active_palette().danger, "folder error: the palette danger token");
@@ -205,6 +211,25 @@ fn v1082_rack_controls_share_one_style() {
     let sel = v1082_find(&e, "select an asset to quantize, trim or remove");
     assert_eq!(sel.1, small_px, "no-selection note: the kit note size");
     assert_eq!(sel.2, weak, "no-selection note: the shared weak tone");
+}
+
+/// This is a paint pin, not a test of the live index's scheduling. The
+/// missing-folder note must already be available while the worker is parked.
+#[test]
+fn v1090_rack_folder_error_style_without_index_worker() {
+    use crate::assets::RACK_WORKER_GATE;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    struct RestoreWorkerGate(bool);
+    impl Drop for RestoreWorkerGate {
+        fn drop(&mut self) {
+            RACK_WORKER_GATE.store(self.0, Relaxed);
+        }
+    }
+    let _restore = RestoreWorkerGate(RACK_WORKER_GATE.swap(true, Relaxed));
+    let painted = v1082_open("v1090-no-index", true, false);
+    let err = painted.iter().find(|(s, ..)| s.starts_with("\u{d7} ")).expect("folder error row painted");
+    assert_eq!(err.2, crate::kit::active_palette().danger, "folder error keeps the shared danger tone");
 }
 
 /// Law 6/7 source pin: the RACK surface spells NO twin of the shared note
