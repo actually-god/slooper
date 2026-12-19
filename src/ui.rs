@@ -49292,7 +49292,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "Tuning",
-                "tuning edo microtonal divisions octave root scale font pack notation glyph",
+                "tuning edo microtonal divisions octave root scale font pack notation glyph a4 reference pitch hz concert",
             ) {
                 any = true;
                 let n_before = app.edo_n;
@@ -49330,6 +49330,25 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                         .weak()
                         .small(),
                     );
+                });
+                // v1058 (card t_b621b593): the A4 reference — same row idiom
+                // as the EDO divisions above (DragValue, drag or type); the
+                // clamp authority is `tune::sanitize_ref` (commit block below).
+                ui.horizontal(|ui| {
+                    ui.label("A4 reference:");
+                    ui.add(
+                        egui::DragValue::new(&mut app.a4_ref)
+                            .range(crate::tune::A4_MIN_HZ..=crate::tune::A4_MAX_HZ)
+                            .speed(0.1)
+                            .fixed_decimals(1)
+                            .suffix(" Hz"),
+                    )
+                    .on_hover_text(format!(
+                        "the pitch of A4 in Hz ({}\u{2013}{}) \u{b7} drag or type \u{b7} default {:.1} (concert pitch); retunes every note live",
+                        crate::tune::A4_MIN_HZ,
+                        crate::tune::A4_MAX_HZ,
+                        crate::tune::A4_DEFAULT_HZ
+                    ));
                 });
                 if app.edo_n == 12 {
                     ui.label(
@@ -49484,10 +49503,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     crate::tune::set_ref(app.a4_ref);
                     app.save_config();
                     app.status = format!(
-                        "tuning: {}-EDO, root {} ({:.2} cents/step) \u{2014} saved",
+                        "tuning: {}-EDO, root {} ({:.2} cents/step), A4 {:.1} Hz \u{2014} saved",
                         app.edo_n,
                         crate::tune::std_name(app.edo_root as i32),
-                        1200.0 / app.edo_n.max(1) as f64
+                        1200.0 / app.edo_n.max(1) as f64,
+                        app.a4_ref
                     );
                 }
             }
@@ -96878,6 +96898,49 @@ mod tests {
         app.mcp_apply_setting("edo_n", &cfg).unwrap();
         assert_eq!(crate::tune::get().0, crate::tune::EDO_MAX, "clamp via set");
         crate::tune::set(back.0, back.1);
+    }
+
+    // ---- v1058 (card t_b621b593): Settings ▸ Tuning ▸ A4 reference input ----
+
+    #[test]
+    fn v1058_settings_a4_reference_input_renders_commits_and_persists() {
+        // THE gesture through the real widget: the row paints with the
+        // default 440.0 Hz, a click + typed "432" + Enter commits through
+        // the section's save flow -> app field, the live atomic (the one
+        // truth every synth/plugin seam reads), Config snapshot, and the
+        // status echo. Filter keywords reach the section; garbage clamps.
+        let back = crate::tune::get_ref();
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let mut app = headless_app("v1058a4");
+        let ctx = egui::Context::default();
+        app.show_settings = true;
+        app.sett_filter = "tuning".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "A4 reference:").is_some(), "label paints");
+        let at = galley_at(&mut app, &ctx, "440.0").expect("default 440.0 renders");
+        assert_eq!(app.a4_ref, 440.0, "default model value");
+        // click -> focus the DragValue's text edit, type, commit
+        v172_click(&mut app, &ctx, at.center());
+        type_into_focused(&mut app, &ctx, "432");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.a4_ref, 432.0, "typed edit commits to the app field");
+        assert_eq!(crate::tune::get_ref(), 432.0, "live atomic republished (audible)");
+        assert_eq!(app.config_snapshot().a4_ref, 432.0, "Config carries it (persists)");
+        assert!(app.status.contains("A4 432.0 Hz"), "status echo: {}", app.status);
+        assert!(
+            galley_at(&mut app, &ctx, "432.0").is_some(),
+            "the box now shows the edited value"
+        );
+        assert!(galley_at(&mut app, &ctx, " Hz").is_some(), "the unit suffix paints");
+        // the filter keywords reach the row from the pitch vocabulary
+        app.sett_filter = "a4".into();
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "A4 reference:").is_some(), "found by 'a4'");
+        app.sett_filter = "zzqtuning".into();
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "A4 reference:").is_none(), "hides with the section");
+        crate::tune::set_ref(back);
     }
 
     // ---- v166 (card t_cdca60c1): EDO note labels on every surface ----
