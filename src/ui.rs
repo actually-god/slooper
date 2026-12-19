@@ -36483,11 +36483,12 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
-    ui.label(
-        RichText::new("project value bindings \u{b7} always linked to the main GUI")
-            .weak()
-            .small(),
-    );
+    // v1070 (card t_1eafaaad, law 6/7): the caption rides kit::dialog_note —
+    // the v1037 weak-9px note the file dialogs and SETTINGS (v1064) already
+    // share. Zero px/tone change: dialog_note IS this recipe.
+    ui.label(crate::kit::dialog_note(
+        "project value bindings \u{b7} always linked to the main GUI",
+    ));
     // v594 (card t_957d44de, UI sweep settings-header): the separator that
     // sat under this caption is gone and search + target picker + bind
     // button share ONE wrapped row (was three stacked rows). Laws 3/6.
@@ -36546,7 +36547,8 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
         }
     });
     ui.separator();
-    ui.label(RichText::new("bound controls").weak().small());
+    // v1070 (law 6/7): one kit note constructor, like the caption above.
+    ui.label(crate::kit::dialog_note("bound controls"));
     let mut unbind: Option<usize> = None;
     let mut learn: Option<usize> = None;
     for (i, vb) in app.value_binds.clone().iter().enumerate() {
@@ -132084,6 +132086,9 @@ mod tests {
     // v1028: SETTINGS / MIDI BINDINGS / MIDI MONITOR scroll-axis sweep.
     include!("ui/v1028_settings_scroll_tests.rs");
     include!("ui/v1064_settings_style_tests.rs");
+
+    // v1070: MIDI BINDINGS control-style sweep (card t_1eafaaad).
+    include!("ui/v1070_midi_bindings_style_tests.rs");
 
     // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
     include!("ui/v1072_midi_monitor_style_tests.rs");
