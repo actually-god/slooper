@@ -30582,8 +30582,9 @@ impl App {
 }
 
 /// v182 (TS-026): the top-bar geometry homes, measured off the real painter
-/// (probe): the FULL row (title · strip · PLAY · skip · REC GROUP · position ·
-/// METRO · bpm/beat ‖ Export Windows Load Save as Save) needs
+/// (probe): the FULL row (title · strip · PLAY · skip · REC GROUP · LOOP REC ·
+/// COUNT-IN · position · METRO · bpm/beat ‖ Export Windows Load Save as Save)
+/// needs
 /// ≈1350 px while the window floor is 780 px (`with_min_inner_size`). Below
 /// `TOPBAR_FOLD_AVAIL` the grid zone (REC GROUP / position / bpm / beat)
 /// folds into the More… popup; below `TOPBAR_COMPACT_AVAIL` the view
@@ -30864,8 +30865,15 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // recording it becomes STOP GROUP and bounces them together.
                 // v182: rendered through ONE seam (also shown in the More…
                 // popup when the grid zone folds).
+                // v1061 (card t_e535fb6a): the record cluster reads as ONE
+                // group — [REC GROUP][LOOP REC][COUNT-IN] — left of the
+                // playhead label; METRO stays with the grid boxes (same
+                // widgets, same seams, same total width: the v182 tail
+                // budgets are untouched). v411/v444 own the two buttons.
                 if !fold {
                     rec_group_button(ui, app);
+                    loop_rec_button(ui, app);
+                    count_in_button(ui, app, false);
                     ui.label(RichText::new(pos_label(app)).monospace())
                         .on_hover_text(
                             "playhead \u{2014} bar.beat + m:ss; click or drag \
@@ -30899,14 +30907,11 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // the single source of truth whichever way it changed.
                     app.toggle_metro();
                 }
-                // v411: the ONE global loop-record toggle, right beside METRO
-                // (rides the same selectable-button family; at the fold tier
-                // it moves into the More… hub with the other grid-zone
-                // controls, so the fold/compact tail budgets stay frozen).
-                if !fold {
-                    loop_rec_button(ui, app);
-                    count_in_button(ui, app, false);
-                }
+                // v411: the ONE global loop-record toggle (rides the same
+                // selectable-button family; at the fold tier it moves into the
+                // More… hub with the other grid-zone controls, so the
+                // fold/compact tail budgets stay frozen). v1061: it now sits
+                // in the record cluster beside REC GROUP (above), not here.
                 if !fold {
                     grid_boxes(ui, app);
                 } else {
@@ -31178,10 +31183,12 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 // inline row (law 6) — horizontal pair row,
                                 // the count_in idiom.
                                 ui.horizontal(|ui| skip_button_pair(ui, app));
+                                // v1061: hub order mirrors the inline row —
+                                // record cluster first, then the playhead.
                                 rec_group_button(ui, app);
-                                ui.label(RichText::new(pos_label(app)).monospace());
                                 loop_rec_button(ui, app);
                                 ui.horizontal(|ui| count_in_button(ui, app, true));
+                                ui.label(RichText::new(pos_label(app)).monospace());
                                 grid_boxes(ui, app);
                             });
                     }
@@ -31200,8 +31207,9 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
         });
 }
 
-/// v444 (card t_d5e05f6c): the top-bar COUNT-IN control, right beside METRO /
-/// LOOP REC (same selectable-button family, law 6/7: no new chrome). A lit
+/// v444 (card t_d5e05f6c): the top-bar COUNT-IN control — since v1061 (card
+/// t_e535fb6a) it rides the record cluster beside REC GROUP / LOOP REC (same
+/// selectable-button family, law 6/7: no new chrome). A lit
 /// toggle (restores the last bars) + a small bars picker. Full tier: the
 /// picker is a popup; inside the More... popup (`nested`) it is a segmented
 /// 1/2/4 row - a nested popup would close its CloseOnClickOutside parent.
@@ -68685,7 +68693,8 @@ mod tests {
         assert_eq!(app.config_snapshot().count_in_bars, 0);
     }
 
-    /// v411: the ONE global LOOP REC toggle (top bar, beside METRO). The
+    /// v411: the ONE global LOOP REC toggle (top bar; since v1061 it sits in
+    /// the record cluster beside REC GROUP). The
     /// click drives the real button; REC on every armed audio track then
     /// feeds `set_rec_loop(i, true)` without any per-track tick; a MIDI-only
     /// track is untouched; hover + status echo + config persistence hold.
@@ -68823,6 +68832,60 @@ mod tests {
         v182_topbar_rows(&mut app2, &ctx, 780.0, vec![btn(four, egui::PointerButton::Primary, false)], 320.0);
         assert_eq!(app2.count_in_bars, 4, "More… segmented row picks 4 bars");
         assert!(app2.status.contains("count-in: 4 bars"), "{:?}", app2.status);
+    }
+
+    /// v1061 (card t_e535fb6a): the record cluster reads as ONE group —
+    /// [REC GROUP][LOOP REC][COUNT-IN] — immediately left of the playhead
+    /// label, with METRO still beside the grid boxes. Order-only change: the
+    /// same seams, the same widths, the v182 tail budgets untouched.
+    #[test]
+    fn v1061_record_cluster_sits_left_of_the_playhead() {
+        let mut app = headless_app("v1061rec");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let rows = v182_topbar_rows(&mut app, &ctx, 1440.0, vec![], TOPBAR_H);
+        let x = |n: &str| rows.iter().find(|(t, _)| t == n).map(|(_, r)| r.center().x);
+        // The playhead label is the "bar.beat  m:ss.t" galley (pos_label).
+        let pos = rows
+            .iter()
+            .find(|(t, _)| t.contains("  ") && t.contains(':') && t.starts_with(|c: char| c.is_ascii_digit()))
+            .map(|(_, r)| r.center().x)
+            .expect("playhead label painted");
+        let rg = x("REC GROUP").expect("REC GROUP painted");
+        let lr = x("LOOP REC").expect("LOOP REC painted");
+        let ci = x("COUNT-IN").expect("COUNT-IN painted");
+        assert!(rg < lr, "LOOP REC sits right of REC GROUP (record cluster)");
+        assert!(lr < ci, "COUNT-IN sits right of LOOP REC (record cluster)");
+        assert!(ci < pos, "the cluster closes immediately before the playhead label");
+        // METRO stays with the grid boxes, past the playhead.
+        let metro = x("METRO").expect("METRO painted");
+        assert!(pos < metro, "METRO stays right of the playhead, beside the grid");
+        assert!(metro < x("bpm").expect("bpm painted"), "METRO stays beside the grid boxes");
+    }
+
+    /// Fold tier: the More… hub mirrors the inline order — record cluster
+    /// first, then the playhead (one order, both surfaces; law 6).
+    #[test]
+    fn v1061_more_hub_mirrors_the_record_cluster_order() {
+        let mut app = headless_app("v1061hub");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let rows = v182_topbar_rows(&mut app, &ctx, 780.0, vec![], TOPBAR_H);
+        let m = rows.iter().find(|(t, _)| t.contains("More")).expect("More…").1.center();
+        v182_topbar_rows(&mut app, &ctx, 780.0, vec![moved(m), btn(m, egui::PointerButton::Primary, true)], 320.0);
+        v182_topbar_rows(&mut app, &ctx, 780.0, vec![btn(m, egui::PointerButton::Primary, false)], 320.0);
+        let rows = v182_topbar_rows(&mut app, &ctx, 780.0, vec![], 320.0);
+        // The hub stacks its rows vertically: order reads on the y axis.
+        let y = |n: &str| rows.iter().find(|(t, _)| t == n).map(|(_, r)| r.center().y);
+        let pos = rows
+            .iter()
+            .find(|(t, _)| t.contains("  ") && t.contains(':') && t.starts_with(|c: char| c.is_ascii_digit()))
+            .map(|(_, r)| r.center().y)
+            .expect("playhead label painted in the hub");
+        assert!(y("REC GROUP").unwrap() < y("LOOP REC").unwrap(), "cluster first");
+        assert!(y("LOOP REC").unwrap() < y("COUNT-IN").unwrap(), "cluster intact");
+        assert!(y("COUNT-IN").unwrap() < pos, "then the playhead, as inline");
+        assert!(pos < y("bpm").unwrap(), "then the grid boxes");
     }
 
     // ---- v424 (card t_8009db5f): add-time-section button + per-section editors ----
