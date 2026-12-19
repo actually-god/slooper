@@ -30873,12 +30873,16 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 ui.separator();
                 // Start/stop button (was a checkbox): lights up while the
                 // click runs, like the transport button next to it.
+                // v1060 (card t_65cdc303): the label stays METRO in BOTH
+                // states — the transport button beside it owns the bar's
+                // only "STOP"; the lit selectable state + the status echo
+                // ("metronome: on/off") carry running-vs-stopped.
                 let metro_btn = ui
                     .add_sized(
                         [crate::kit::TB_TOGGLE_W, crate::kit::TB_BTN_H],
                         egui::Button::selectable(
                             app.metro_on,
-                            crate::kit::tb_toggle(if app.metro_on { "STOP" } else { "METRO" }),
+                            crate::kit::tb_toggle("METRO"),
                         ),
                     )
                     .on_hover_text(
@@ -51766,7 +51770,9 @@ mod tests {
     }
 
     /// The metro checkbox became a start/stop button: clicking it toggles
-    /// the click and relabels (METRO → STOP → METRO).
+    /// the click. v1060 (card t_65cdc303): the label stays METRO in both
+    /// states (the transport button owns the bar's only STOP) — the lit
+    /// selectable state + the status echo carry on/off.
     #[test]
     fn metro_button_starts_and_stops() {
         let mut app = headless_app("metrobtn");
@@ -51783,7 +51789,9 @@ mod tests {
             vec![btn(p, egui::PointerButton::Primary, false)],
         );
         assert!(app.metro_on, "click starts the click track");
-        let p = label_center(&mut app, &ctx, "STOP").expect("running button reads STOP");
+        // v1060: the running button keeps the METRO label (no STOP relabel
+        // beside the transport STOP) — same galley, same slot.
+        let p = label_center(&mut app, &ctx, "METRO").expect("METRO label stable while running");
         frame(
             &mut app,
             &ctx,
@@ -51795,6 +51803,57 @@ mod tests {
             vec![btn(p, egui::PointerButton::Primary, false)],
         );
         assert!(!app.metro_on, "clicking again stops it");
+    }
+
+    /// v1060 (card t_65cdc303): the METRO button keeps ONE label in both
+    /// states — the transport button beside it owns the bar's only "STOP",
+    /// and the lit selectable state + the status echo carry on/off.
+    /// Real clicks through frame(); the button galley must not move
+    /// between states (the status strip is fixed-width, v18).
+    #[test]
+    fn v1060_topbar_metro_label_stable() {
+        let mut app = headless_app("v1060metro");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        // Off state: METRO painted, and NO exact "STOP" galley anywhere —
+        // the transport is stopped, so a STOP on this bar could only be a
+        // metro relabel (the card t_65cdc303 complaint).
+        let p0 = label_center(&mut app, &ctx, "METRO").expect("METRO button painted (off)");
+        assert!(
+            label_center(&mut app, &ctx, "STOP").is_none(),
+            "no STOP galley while the transport is stopped"
+        );
+        // On: click METRO -> the click runs.
+        click_pt(&mut app, &ctx, p0);
+        assert!(app.metro_on, "click starts the click track");
+        assert!(
+            app.status.contains("metronome: on"),
+            "status echo carries on: {:?}",
+            app.status
+        );
+        // Running: the SAME galley still reads METRO, at the SAME slot —
+        // and the bar still shows no STOP relabel.
+        let p1 = label_center(&mut app, &ctx, "METRO").expect("METRO label stable while running");
+        assert!(
+            (p1 - p0).length() < 0.5,
+            "the button does not move between states: {p0:?} vs {p1:?}"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "STOP").is_none(),
+            "no STOP relabel while the metronome runs (card t_65cdc303)"
+        );
+        // Off again through the same galley; METRO reads METRO after stop.
+        click_pt(&mut app, &ctx, p1);
+        assert!(!app.metro_on, "clicking METRO again stops it");
+        assert!(
+            app.status.contains("metronome: off"),
+            "status echo carries off: {:?}",
+            app.status
+        );
+        assert!(
+            label_center(&mut app, &ctx, "METRO").is_some(),
+            "METRO reads METRO after stopping too"
+        );
     }
 
     // ---- regression pins: asset preview, master widgets, snap grid ----
