@@ -303,7 +303,7 @@ pub(crate) fn dialog_label_col(ui: &Ui, labels: &[&str]) -> f32 {
 /// column's left edge (`Ui::add_sized` would centre it), vertically centred in
 /// the row, advancing the cursor by exactly `col_w` so the control that follows
 /// starts on the column's right edge for every row of the group.
-pub(crate) fn dialog_label(ui: &mut Ui, text: &str, col_w: f32) {
+pub(crate) fn dialog_label(ui: &mut Ui, text: impl Into<egui::WidgetText>, col_w: f32) {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(col_w, ui.spacing().interact_size.y),
         egui::Sense::hover(),
