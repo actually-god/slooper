@@ -132494,6 +132494,8 @@ mod tests {
 
     // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
     include!("ui/v1072_midi_monitor_style_tests.rs");
+    // v1080: MIDI MONITOR label/control alignment (card t_06d0acb9).
+    include!("ui/v1080_midi_monitor_align_tests.rs");
 
     // v1077: MIDI BINDINGS label/control alignment (card t_de363e58).
     include!("ui/v1077_midi_bindings_align_tests.rs");
