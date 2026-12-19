@@ -36488,11 +36488,12 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
-    ui.label(
-        RichText::new("project value bindings \u{b7} always linked to the main GUI")
-            .weak()
-            .small(),
-    );
+    // v1070 (card t_1eafaaad, law 6/7): the caption rides kit::dialog_note —
+    // the v1037 weak-9px note the file dialogs and SETTINGS (v1064) already
+    // share. Zero px/tone change: dialog_note IS this recipe.
+    ui.label(crate::kit::dialog_note(
+        "project value bindings \u{b7} always linked to the main GUI",
+    ));
     // v594 (card t_957d44de, UI sweep settings-header): the separator that
     // sat under this caption is gone and search + target picker + bind
     // button share ONE wrapped row (was three stacked rows). Laws 3/6.
@@ -36551,7 +36552,8 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
         }
     });
     ui.separator();
-    ui.label(RichText::new("bound controls").weak().small());
+    // v1070 (law 6/7): one kit note constructor, like the caption above.
+    ui.label(crate::kit::dialog_note("bound controls"));
     let mut unbind: Option<usize> = None;
     let mut learn: Option<usize> = None;
     for (i, vb) in app.value_binds.clone().iter().enumerate() {
@@ -132126,6 +132128,9 @@ mod tests {
     include!("ui/v1028_settings_scroll_tests.rs");
     include!("ui/v1064_settings_style_tests.rs");
 
+    // v1070: MIDI BINDINGS control-style sweep (card t_1eafaaad).
+    include!("ui/v1070_midi_bindings_style_tests.rs");
+
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
 
@@ -132625,6 +132630,11 @@ mod v1046_native_fx_scroll_pins;
 #[path = "ui/v1065_native_fx_style_tests.rs"]
 mod v1065_native_fx_style_pins;
 
+// v1066: native effect window label/control alignment pins (card t_82fc8c0e).
+#[cfg(test)]
+#[path = "ui/v1066_native_fx_align_tests.rs"]
+mod v1066_native_fx_align_pins;
+
 // v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
@@ -132644,3 +132654,8 @@ mod v1033_overlap_pins;
 #[cfg(test)]
 #[path = "ui/v1054_sweep_hover_tests.rs"]
 mod v1054_sweep_hover_pins;
+
+// v1068 (card t_aa6b2b50): space_echo knob captions never overlap.
+#[cfg(test)]
+#[path = "ui/v1068_space_echo_caption_tests.rs"]
+mod v1068_space_echo_caption_pins;
