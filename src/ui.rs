@@ -19407,6 +19407,38 @@ impl App {
                             self.roll_vel_step
                         );
                     }
+                    // v1067 (card t_142eec18, UI sweep): MOVED to sit right after
+                    // the `N vel` wheel-step box so the two velocity controls
+                    // group and the draw-mode pair below stays a clean 2-way
+                    // choice (it read as a THIRD draw-mode option). Order only.
+                    // v382 (card t_5acd5b6c): the velocity-lane EDIT-MODE
+                    // toggle — same top config row + selectable family as
+                    // the draw-mode pair (law 3: flow layout, never a
+                    // canvas band, so it cannot overlap the lane at any
+                    // height). ONE widget, not a labelled pair: the toolbar
+                    // already fills the default window width, and a
+                    // 3-widget pair widened the window past the screen
+                    // (scrollbar off-screen, census pins red). Lit = curve;
+                    // the hover names the other entry. Persisted in Config
+                    // `vel_edit_mode`.
+                    {
+                        let active = self.vel_edit_mode == 1;
+                        let tip = if active {
+                            "velocity lane: CURVE mode \u{2014} drag across the lane to draw ONE freehand curve; on release every bar under the stroke snaps to it (each bar's top = the curve's height at the bar's horizontal MIDPOINT; only the selected notes when a selection exists). One undo step per stroke. Click to switch back to bars (drag one bar at a time)."
+                        } else {
+                            "velocity lane: BARS mode \u{2014} drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it); or hold Z while dragging in the lane."
+                        };
+                        if ui.selectable_label(active, "vel curve").on_hover_text(tip).clicked() {
+                            self.vel_edit_mode = u8::from(!active);
+                            self.save_config();
+                            self.status = if self.vel_edit_mode == 1 {
+                                "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it".to_string()
+                            } else {
+                                "velocity lane: bars \u{b7} drag a bar to set its velocity".to_string()
+                            };
+                        }
+                    }
+
                     // v273 (t_001da578): the pitch-curve DRAW-MODE selector
                     // — MOVED here from the canvas-bottom band (v268): that
                     // band overlapped the velocity lane (the user report:
@@ -19439,34 +19471,6 @@ impl App {
                                 "pitch-curve draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
                             } else {
                                 "pitch-curve draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
-                            };
-                        }
-                    }
-
-                    // v382 (card t_5acd5b6c): the velocity-lane EDIT-MODE
-                    // toggle — same top config row + selectable family as
-                    // the draw-mode pair above (law 3: flow layout, never a
-                    // canvas band, so it cannot overlap the lane at any
-                    // height). ONE widget, not a labelled pair: the toolbar
-                    // already fills the default window width, and a
-                    // 3-widget pair widened the window past the screen
-                    // (scrollbar off-screen, census pins red). Lit = curve;
-                    // the hover names the other entry. Persisted in Config
-                    // `vel_edit_mode`.
-                    {
-                        let active = self.vel_edit_mode == 1;
-                        let tip = if active {
-                            "velocity lane: CURVE mode \u{2014} drag across the lane to draw ONE freehand curve; on release every bar under the stroke snaps to it (each bar's top = the curve's height at the bar's horizontal MIDPOINT; only the selected notes when a selection exists). One undo step per stroke. Click to switch back to bars (drag one bar at a time)."
-                        } else {
-                            "velocity lane: BARS mode \u{2014} drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it); or hold Z while dragging in the lane."
-                        };
-                        if ui.selectable_label(active, "vel curve").on_hover_text(tip).clicked() {
-                            self.vel_edit_mode = u8::from(!active);
-                            self.save_config();
-                            self.status = if self.vel_edit_mode == 1 {
-                                "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it".to_string()
-                            } else {
-                                "velocity lane: bars \u{b7} drag a bar to set its velocity".to_string()
                             };
                         }
                     }
@@ -126199,6 +126203,42 @@ mod tests {
         let last = *pts.last().unwrap();
         frame(app, ctx, vec![moved(last), btn(last, egui::PointerButton::Primary, false)]);
         frame(app, ctx, vec![]);
+    }
+
+    /// v1067 (card t_142eec18, UI sweep): the roll toolbar's `vel curve`
+    /// toggle sits RIGHT AFTER the `N vel` wheel-step box (the two velocity
+    /// controls group) and LEFT of the `draw mode:` caption, so the draw-mode
+    /// pair stays a clean 2-way choice ending the row before `preview`.
+    /// Drives the real roll through `ui_root`; click still toggles + echoes.
+    #[test]
+    fn v1067_vel_curve_sits_after_vel_step_before_draw_mode() {
+        let (mut app, ctx) = v166_open_roll("v1067order");
+        let step = format!("{} vel", app.roll_vel_step);
+        let vel = v382_exact(&mut app, &ctx, &step).expect("N vel DragValue paints");
+        let vc = v382_exact(&mut app, &ctx, "vel curve").expect("vel curve paints");
+        let dm = v382_exact(&mut app, &ctx, "draw mode:").expect("draw mode caption paints");
+        let cont = v382_exact(&mut app, &ctx, "continuous").expect("continuous paints");
+        let simple = v382_exact(&mut app, &ctx, "simple").expect("simple paints");
+        let prev = v382_exact(&mut app, &ctx, "preview").expect("preview paints");
+        for (a, b, what) in [
+            (vel.x, vc.x, "vel DragValue < vel curve"),
+            (vc.x, dm.x, "vel curve < draw mode:"),
+            (dm.x, cont.x, "draw mode: < continuous"),
+            (cont.x, simple.x, "continuous < simple"),
+            (simple.x, prev.x, "simple < preview"),
+        ] {
+            assert!(a < b, "{what}: {a} !< {b}");
+        }
+        for p in [vc, dm, cont, simple, prev] {
+            assert!((p.y - vel.y).abs() < 4.0, "one toolbar row: {p:?} vs {vel:?}");
+        }
+        // Behavior unchanged: click toggles + echoes + rides the Config.
+        assert_eq!(app.vel_edit_mode, 0);
+        frame(&mut app, &ctx, vec![moved(vc)]);
+        frame(&mut app, &ctx, vec![btn(vc, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(vc, egui::PointerButton::Primary, false)]);
+        assert_eq!(app.vel_edit_mode, 1, "click selects curve (status {})", app.status);
+        assert!(app.status.starts_with("velocity lane: curve"), "echo: {}", app.status);
     }
 
     /// Center of the LAST painted galley whose text is EXACTLY `needle`
