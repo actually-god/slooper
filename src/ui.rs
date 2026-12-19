@@ -37991,16 +37991,12 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     // trails the consolidated toolbar as the v1031 weak-footnote idiom
     // (unchanged text; it used to be a third stacked header row).
     if app.rack.is_empty() {
-        ui.label(
-            RichText::new(
-                "Add a folder: its audio files become clips you can \
+        ui.label(crate::kit::dialog_note(
+            "Add a folder: its audio files become clips you can \
                          drag onto tracks. New recordings land in the folder marked \
                          \"use for recordings\" (right-click a folder), else in the \
                          top sub-folder of the first folder.",
-            )
-            .weak()
-            .small(),
-        );
+        ));
     }
     // v200 (card t_f8d94d5c): PINNED project-assets section. These assets
     // (recordings with no rack folder, dirty edits, files whose folder left
@@ -38081,14 +38077,10 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
          visible whatever the folders do",
     );
     if n_extra == 0 {
-        ui.label(
-            RichText::new(
-                "no project assets yet \u{2014} recordings and edits \
+        ui.label(crate::kit::dialog_note(
+            "no project assets yet \u{2014} recordings and edits \
                  appear here",
-            )
-            .weak()
-            .small(),
-        );
+        ));
     } else {
         egui::ScrollArea::vertical()
             .max_height(132.0)
@@ -38302,9 +38294,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         });
                         if let Some(e) = err {
                             ui.label(
-                                RichText::new(format!("\u{d7} {}", e))
-                                    .color(crate::kit::active_palette().danger)
-                                    .small(),
+                                crate::kit::dialog_note(format!("\u{d7} {}", e))
+                                    .color(crate::kit::active_palette().danger),
                             );
                         }
                         // v29: sub-folders in DISPLAY order (user order
@@ -38707,7 +38698,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                     _ => "audio",
                                 };
                                 let col = rack_kind_color(ui, kind);
-                                ui.label(RichText::new(label).weak().small().color(col));
+                                ui.label(crate::kit::dialog_note(label).color(col));
                                 let roots: Vec<&RackFile> =
                                     entries.iter().cloned().filter(|r| r.dir.is_empty()).collect();
                                 for r in roots {
@@ -38899,9 +38890,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         ui.add_space(3.0);
                         ui.separator();
                         ui.label(
-                            RichText::new("projects")
-                                .weak()
-                                .small()
+                            crate::kit::dialog_note("projects")
                                 .color(rack_kind_color(ui, 3)),
                         );
                         for (name, pth) in projs.iter().take(32) {
@@ -38942,7 +38931,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 app.asset_len(k as u32) as f64 / app.sample_rate.max(1) as f64,
                             );
                             ui.label(RichText::new(format!("asset: {}", nm)).small());
-                            ui.label(RichText::new(format!("{:.2} s", secs)).weak().small());
+                            ui.label(crate::kit::dialog_note(format!("{:.2} s", secs)));
                             ui.horizontal(|ui| {
                                 if ui
                                     .small_button("Quantize")
@@ -38976,9 +38965,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         }
                         _ => {
                             ui.label(
-                                RichText::new("select an asset to quantize, trim or remove")
-                                    .weak()
-                                    .small(),
+                                crate::kit::dialog_note("select an asset to quantize, trim or remove"),
                             );
                         }
                     }
@@ -132538,6 +132525,9 @@ mod tests {
 
     // v1078: MIXER CHAIN control-style sweep (card t_23749165).
     include!("ui/v1078_chain_style_tests.rs");
+
+    // v1082: ASSET RACK control-style sweep (card t_11dd20ed).
+    include!("ui/v1082_rack_style_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
