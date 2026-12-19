@@ -33066,6 +33066,9 @@ const SE_SCROLL_EXTENT: &str = "se_scroll_extent";
 /// no extent to publish there; see `settings_panel`.)
 const VB_SCROLL_EXTENT: &str = "vb_scroll_extent";
 const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
+/// v1071 (card t_6011f1f7): ctx temp-data key of the MIXER CHAIN body scroll
+/// extent (content, viewport), read by the v1071 pin.
+const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
 /// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
 /// window's natural OUTER size. The body's scroll wrapper replaces the
 /// content-min auto-expand a plain auto-sized `egui::Window` relied on
@@ -34793,7 +34796,7 @@ fn window_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 /// function with its floating twin, so docked and floating cannot drift.
 fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     match app.dyn_wins[idx - 4].kind {
-        DynKind::Chain(loop_i) => chain_win_body(ui, app, loop_i),
+        DynKind::Chain(loop_i) => chain_win_scrolled(ui, app, loop_i),
         DynKind::Synths(loop_i) => synth_pick_body(ui, app, loop_i),
         // v35 take/restore windows: the *_pass fn owns the take→paint→
         // restore cycle; `true` = no floating chrome (the dock paints).
@@ -47237,7 +47240,7 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
         // opening size. Users may now shrink freely below it (R1).
         |w| w.default_size([617.0, 630.0]),
         true,
-        |app, ui| chain_win_body(ui, app, loop_i),
+        |app, ui| chain_win_scrolled(ui, app, loop_i),
     );
     if !open {
         app.fx_window = None;
@@ -47307,6 +47310,33 @@ fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
     })
 }
 
+/// v1071 (card t_6011f1f7, UI sweep panels-scroll-a): the MIXER CHAIN body
+/// (`chain_win_body`, the real controls) rides ONE shared `kit::solid_scroll` (law 6, the v1028 binds/monitor
+/// idiom): at the 240x120 float floor the add rows, folder rows and footer
+/// used to clip out of reach with no bar. Bars paint ONLY on overflow (none
+/// at the default open); the width is fenced by the bar's allocated width so
+/// rows wrap instead of sliding under it. An unbounded region (auto-sized
+/// float) paints straight through (the `body_clipped` rule). Floating window
+/// AND docked panel share this one entry (`dyn_body`).
+fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
+    if !ui.available_size().is_finite() {
+        return chain_win_body(ui, app, loop_i);
+    }
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| a.id_salt(("chain_body_scroll", loop_i)).auto_shrink([false, false]),
+        |ui| {
+            ui.set_max_width(w);
+            chain_win_body(ui, app, loop_i)
+        },
+    );
+    // Published for the v1071 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new(CHAIN_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
+    });
+}
+
 fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // --- chain (audio order, top first) ---------------------------
     let mut act: Option<(u8, usize)> = None; // 0 open, 1 up, 2 down, 3 remove, 4 bypass
@@ -47330,8 +47360,12 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         }
     });
     let n_rows = rows.len();
+    // v1071: the slot list keeps its 210 px viewport INSIDE the body's shared
+    // scroll (min_scrolled_height) - without it the nested area shrank to the
+    // outer viewport's remaining height (64 px at the float floor).
     egui::ScrollArea::vertical()
         .max_height(210.0)
+        .min_scrolled_height(210.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (k, row) in rows.iter().enumerate() {
@@ -132529,6 +132563,10 @@ mod v1066_plugin_folders_pins;
 #[cfg(test)]
 #[path = "ui/v1032_panels_overlap_tests.rs"]
 mod v1032_panels_overlap_pins;
+// v1071: chain window shared-scroll pins.
+#[cfg(test)]
+#[path = "ui/v1071_chain_scroll_tests.rs"]
+mod v1071_chain_scroll_pins;
 
 // v513: main-GUI control-style token pins (private App fields).
 #[cfg(test)]
