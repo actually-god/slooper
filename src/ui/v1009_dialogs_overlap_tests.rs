@@ -270,7 +270,17 @@ fn v1009_dialogs_overlap_sweep_clean() {
             ("learn", 5, &learn_seed, &none),
             ("palette", 12, &palette_seed, &none), // v1036: list clips to the room under it at 380 px, fewer rows paint; 12 is far above a vacuous diff
             ("winmenu", 7, &winmenu_seed, &winmenu_base),
-            ("igraph", 5, &igraph_seed, &none),
+            // igraph floor 4 (card t_3b5f5961): platform-split content. Linux
+            // renders GraphMode::Live (5 own galleys: title, Refresh, MIDI
+            // wires, all slots, "reading the audio server…"); the Windows CI
+            // runner renders the WASAPI degraded view (igraph_os_windows =
+            // cfg!(windows) + resolve_backend -> Wasapi): 4 own galleys (title,
+            // NO_GRAPH_COPY, empty-state label + note; app.igraph is None under
+            // headless NULL audio so the devices section never paints).
+            // Pre-b4177b63 the TTL-straddling status strip leaked +1 galley
+            // into every own set and masked the split; the freeze removed it.
+            // The floor stays a vacuous-diff guard (a dead seed paints 0-2).
+            ("igraph", 4, &igraph_seed, &none),
             ("drums", 3, &drums_seed, &drums_base),
         ];
         for (label, floor, seed, base) in cases {
