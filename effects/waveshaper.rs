@@ -241,7 +241,7 @@ extern "C" fn gui_draw(
         }
         let mut on = gp(P_DC as u32);
         let s = std::ffi::CString::new("dc-removal").unwrap();
-        if (api.checkbox)(c, 250.0, ky + 8.0, s.as_ptr(), &mut on) != 0 {
+        if (api.checkbox)(c, 250.0, ky + 12.0, s.as_ptr(), &mut on) != 0 {
             sp(P_DC as u32, on);
         }
 
