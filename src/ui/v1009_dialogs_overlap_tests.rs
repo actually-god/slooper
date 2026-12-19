@@ -35,6 +35,15 @@ fn v1009_meshes(app: &mut App, ctx: &egui::Context, screen: egui::Vec2) -> Vec<V
         ..Default::default()
     };
     ctx.global_style_mut(|s| s.animation_time = 0.0);
+    // v1033-class freeze (card t_c3b4c283, mirrors v1033_shapes / 278e40bd): the
+    // topbar status strip is WALL-CLOCK dependent (STATUS_TTL_S = 12 s: fresh text
+    // -> idle summary) and its status_seen reset seam re-freshens status_at on the
+    // first frame after a status change. On a slow runner the baseline and open
+    // frames of the own-content diff straddle that state and the strip text leaks
+    // in (CI: "starting…"/"null audio…" <> the newsub dialog title). Freeze it
+    // aged-out for every frame so the diff can never see a status straddle.
+    app.status_seen = app.status.clone();
+    app.status_at = std::time::Instant::now() - std::time::Duration::from_secs(1200);
     let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
     let v: Vec<V1009Galley> = out
         .shapes
@@ -261,7 +270,17 @@ fn v1009_dialogs_overlap_sweep_clean() {
             ("learn", 5, &learn_seed, &none),
             ("palette", 12, &palette_seed, &none), // v1036: list clips to the room under it at 380 px, fewer rows paint; 12 is far above a vacuous diff
             ("winmenu", 7, &winmenu_seed, &winmenu_base),
-            ("igraph", 5, &igraph_seed, &none),
+            // igraph floor 4 (card t_3b5f5961): platform-split content. Linux
+            // renders GraphMode::Live (5 own galleys: title, Refresh, MIDI
+            // wires, all slots, "reading the audio server…"); the Windows CI
+            // runner renders the WASAPI degraded view (igraph_os_windows =
+            // cfg!(windows) + resolve_backend -> Wasapi): 4 own galleys (title,
+            // NO_GRAPH_COPY, empty-state label + note; app.igraph is None under
+            // headless NULL audio so the devices section never paints).
+            // Pre-b4177b63 the TTL-straddling status strip leaked +1 galley
+            // into every own set and masked the split; the freeze removed it.
+            // The floor stays a vacuous-diff guard (a dead seed paints 0-2).
+            ("igraph", 4, &igraph_seed, &none),
             ("drums", 3, &drums_seed, &drums_base),
         ];
         for (label, floor, seed, base) in cases {
