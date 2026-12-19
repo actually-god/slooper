@@ -427,6 +427,7 @@ const COLOR_BASE: &[(&str, &str, usize)] = &[
 ];
 
 const GEOM_BASE: &[(&str, &str, usize)] = &[
+    ("fxgui.rs", "pub(crate) const FX_BODY_MIN_W: f32 = 412.0;", 1), // v1046 (t_e3f1c6f5, UI sweep native-fx-scroll): the preset strip's natural row width (398.5 measured) + margin — the native FX window's opening-width floor so the shared solid bars stay dormant until the user shrinks the window; pinned by v1046_native_fx_default_window_shows_no_bar
     ("ui.rs", "const AUTO_WIN_W: f32 = 685.0;", 1), // v179 TS-024 automation geometry home (values frozen; tripwired by v179_auto_geometry_home)
     ("ui.rs", "const AUTO_WIN_H: f32 = 460.0;", 1), // v179 TS-024 automation geometry home (values frozen; tripwired by v179_auto_geometry_home)
     ("ui.rs", "const AUTO_CANVAS_W: f32 = 596.0;", 1), // v179 TS-024 automation geometry home (values frozen; tripwired by v179_auto_geometry_home)
