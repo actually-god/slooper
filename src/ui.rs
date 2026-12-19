@@ -87077,7 +87077,11 @@ mod tests {
             "chain-window buttons without hover:\n{}",
             offenders.join("\n")
         );
-        assert!(checked >= 7, "chain region scan found only {checked} \u{b7} broken scan");
+        // v1066 retarget: "Add folder…" moved into the shared
+        // plugin_folders_block (its own-hover statement is pinned by
+        // v86_plugin_hover_region_scan, region added there); the chain
+        // region keeps 6 hovered buttons. Floor = broken-scan detector.
+        assert!(checked >= 6, "chain region scan found only {checked} \u{b7} broken scan");
     }
 
     /// v80 contract scan (source): the v68 word pair + reserved slot,
