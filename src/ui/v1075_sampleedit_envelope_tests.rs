@@ -127,34 +127,60 @@ fn v1075_env_auto_values_painted_and_reset_to_auto() {
     let (aa, ar) = se_auto_env(&app.assets[ia].data, 48_000.0, &SampleEdit::default());
     assert!(aa > 0.0 && aa <= 5.0 && ar > 0.0 && ar <= 10.0, "offset recording needs a declick: {aa} {ar}");
     // The `auto` button is DISABLED while nothing is set: a click is a no-op.
-    let ab = v1075_at(&mut app, &ctx, "auto");
-    let _ = ab; // first left-most "auto" galley is a value suffix; the button is below
-    let env_y = v1075_env_y(&mut app, &ctx);
-    let btn = galley_centers(&mut app, &ctx, "auto", true)
-        .into_iter()
-        .find(|p| p.y > env_y + 4.0 && p.y < env_y + 44.0)
-        .expect("auto button on the second envelope row");
-    click_pt(&mut app, &ctx, btn);
+    // RIGHT-most on the button's row: the release value's "(auto)" suffix is
+    // an exact "auto" galley too and sits LEFT of the button - the first pass
+    // of this pin hit the suffix and the button reset went unproven (S2).
+    // RIGHT-most on the button's row: the release value's "(auto)" suffix is
+    // an exact "auto" galley too and sits LEFT of the button.
+    let auto_btn = |app: &mut App, ctx: &egui::Context| {
+        let env_y = v1075_env_y(app, ctx);
+        galley_centers(app, ctx, "auto", true)
+            .into_iter()
+            .filter(|p| p.y > env_y + 4.0 && p.y < env_y + 44.0)
+            .max_by(|a, b| a.x.total_cmp(&b.x))
+            .expect("auto button on the second envelope row")
+    };
+    let ab = auto_btn(&mut app, &ctx);
+    click_pt(&mut app, &ctx, ab);
     assert!(!app.sample_edits.contains_key(&ka), "disabled auto does not create a record");
-    // Touching one field drops ITS (auto); the others keep theirs.
+    // Touching fields drops THEIR (auto); the others keep theirs.
     v1075_type(&mut app, &ctx, "attack ", "2");
     assert_eq!(v1075_n_auto(&mut app, &ctx), 3, "attack now explicit; three still auto");
     v1075_type(&mut app, &ctx, "sustain ", "0.8");
     assert_eq!(v1075_n_auto(&mut app, &ctx), 2);
+    v1075_type(&mut app, &ctx, "decay ", "5");
+    v1075_type(&mut app, &ctx, "release ", "9");
+    let cb = v1075_at(&mut app, &ctx, "linear");
+    click_pt(&mut app, &ctx, cb);
+    let item = galley_at_last(&mut app, &ctx, "exp in").expect("curve popup row").center();
+    click_pt(&mut app, &ctx, item);
+    // NON-VACUITY: all five must be SET before the reset - the first pass of
+    // this pin only set two, its release typing silently did not commit, and
+    // the S2 sabotage (auto never clears release) stayed GREEN.
+    let pre = app.sample_edits[&ka].clone();
+    assert_eq!(
+        (pre.env_attack_ms, pre.env_decay_ms, pre.env_sustain, pre.env_release_ms, pre.env_curve),
+        (Some(2.0), Some(5.0), Some(0.8), Some(9.0), Some(3)),
+        "all five env controls are set before the reset"
+    );
+    assert_eq!(v1075_n_auto(&mut app, &ctx), 0, "nothing paints (auto) any more");
     // `auto` (enabled now) returns ALL five fields to unset and says so.
-    let env_y = v1075_env_y(&mut app, &ctx);
-    let btn = galley_centers(&mut app, &ctx, "auto", true)
-        .into_iter()
-        .find(|p| p.y > env_y + 4.0 && p.y < env_y + 44.0)
-        .expect("auto button");
-    click_pt(&mut app, &ctx, btn);
+    let ab = auto_btn(&mut app, &ctx);
+    click_pt(&mut app, &ctx, ab);
     let ed = app.sample_edits.get(&ka).cloned().unwrap_or_default();
     assert_eq!(
         (ed.env_attack_ms, ed.env_decay_ms, ed.env_sustain, ed.env_release_ms, ed.env_curve),
         (None, None, None, None, None),
         "reset to auto clears every env field"
     );
-    assert!(app.status.contains("env attack auto") && app.status.contains("env sustain auto"), "{:?}", app.status);
+    let echo = [
+        app.status.contains("env attack auto"),
+        app.status.contains("env decay auto"),
+        app.status.contains("env sustain auto"),
+        app.status.contains("env release auto"),
+        app.status.contains("env curve \u{b7} auto"),
+    ];
+    assert_eq!(echo, [true; 5], "every field echoes as auto: {:?}", app.status);
     assert_eq!(v1075_n_auto(&mut app, &ctx), 4, "all four paint (auto) again");
     v1075_host_clear();
 }
