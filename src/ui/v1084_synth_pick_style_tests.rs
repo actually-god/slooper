@@ -187,13 +187,10 @@ fn v1084_synth_pick_controls_share_one_style() {
 
     // notes: kit::dialog_note = weak 9 px (the legend; the "(only script
     // synths found…)" twin paints only at <=2 rows and the sandbox has more).
-    for note in [
-        "[rust] native synth script (compiled Rust, in the script folder) — [vst2] / [vst3] / [clap] plugin instrument (a plugin file in one of the plugin folders). A border marks the synth this track is playing.",
-    ] {
-        let n = v1084_find(&v, note);
-        assert_eq!(n.1, small_px, "{note:?}: the kit note size");
-        assert_eq!(n.2, weak, "{note:?}: the shared weak tone");
-    }
+    let note = "[rust] native synth script (compiled Rust, in the script folder) — [vst2] / [vst3] / [clap] plugin instrument (a plugin file in one of the plugin folders). A border marks the synth this track is playing.";
+    let n = v1084_find(&v, note);
+    assert_eq!(n.1, small_px, "{note:?}: the kit note size");
+    assert_eq!(n.2, weak, "{note:?}: the shared weak tone");
 
     // window-action buttons: the plain chrome - 13 px label, 18 px frame,
     // 2 px rounding (the side-window chrome buttons' own idiom; "Add folder…"
