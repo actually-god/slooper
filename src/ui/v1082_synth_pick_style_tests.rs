@@ -293,7 +293,7 @@ fn v1082_synth_pick_uses_the_kit_chrome() {
         "every picker note rides the ONE constructor"
     );
     assert_eq!(
-        flat.matches(concat!("small_", "button(\"Rescan scripts\"))")).count(),
+        flat.matches(concat!("small_", "button(\"Rescanscripts\")")).count(),
         0,
         "the window action is the plain button chrome"
     );
