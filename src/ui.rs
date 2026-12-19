@@ -1239,8 +1239,10 @@ fn snap_popup_h() -> f32 {
 /// quantize selector renders (law 6 — the roll and automation selectors
 /// adopt it in slice 4). Rows: the six built-ins, then the shared saved
 /// fractions (`1/N`), then the entry row — a FIXED, non-editable `1`, a `/`
-/// and a text field for the denominator N, committed by Enter, focus loss
-/// or the save button. A rejected value (empty, zero, non-digits, > 1024,
+/// and a text field for the denominator N, committed by Enter or the save
+/// button ONLY (v1052: focus loss never commits — a half-typed draft is
+/// abandoned, not saved, when the user clicks a row or closes the popup).
+/// A rejected value (empty, zero, non-digits, > 1024,
 /// shorter than one sample, list full) echoes on `status` and leaves every
 /// selection and the preset list untouched. `fit` = (sample rate, bpm).
 /// v395: a saved row's `\u{d7}` reports its N through `deleted`; the caller
@@ -1263,6 +1265,8 @@ fn snap_selector_body(
         let on = custom.is_none() && *sub == n;
         if ui.selectable_label(on, s.1).clicked() {
             ui.close();
+            // v1052: picking a row abandons any half-typed draft.
+            draft.clear();
             if !on {
                 *sub = n;
                 *custom = None;
@@ -1286,6 +1290,8 @@ fn snap_selector_body(
                 ui.horizontal(|ui| {
                     if ui.selectable_label(on, format!("1/{n}")).clicked() {
                         ui.close();
+                        // v1052: picking a saved row abandons any draft.
+                        draft.clear();
                         if !on {
                             *custom = Some(n);
                             *status = echo(&format!("1/{n}"));
@@ -1320,12 +1326,18 @@ fn snap_selector_body(
                  Enter or save keeps it for every snap and quantize selector",
             );
         let entered = te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let left = te.lost_focus() && !draft.trim().is_empty();
+        // v1052 (card t_16c03439): NO focus-loss commit. The old `left` term
+        // fired after the built-in/saved row loop above in the SAME frame, so
+        // a click that left the field AND picked a row silently saved and
+        // selected the half-typed draft over the user's click (and an outside
+        // click-to-close committed the leftover). Enter and the save button
+        // are the only commit paths — the field's hover text always promised
+        // exactly that.
         let saved = ui
             .small_button("save")
             .on_hover_text("Save 1/N as a custom fraction and select it")
             .clicked();
-        commit = entered || left || saved;
+        commit = entered || saved;
     });
     if commit {
         match quantize::parse_denominator(draft) {
@@ -128231,6 +128243,82 @@ mod tests {
         let app2 = v93_reboot("v393-relaunch");
         assert_eq!(app2.snap_custom_presets, vec![7]);
         assert_eq!(app2.snap_custom, Some(7));
+    }
+
+    // ---- v1052 (card t_16c03439): focus loss never commits a draft -----
+
+    /// The FINDING repro, end to end: type 7 in the N field of the header
+    /// SNAP popup, then click the "eighth note" built-in row — the row must
+    /// WIN. The old focus-loss commit ran after the row loop in the same
+    /// frame and saved 1/7 over the user's click (`snap_custom=Some(7)`,
+    /// `presets=[7]`, status "snap grid: 1/7 (saved)").
+    #[test]
+    fn v1052_snap_row_click_beats_typed_draft() {
+        let mut app = headless_app("v1052row");
+        let ctx = egui::Context::default();
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.snap_on = true;
+        v393_open(&mut app, &ctx, 1);
+        // real typing: focus the field, then the digit event
+        let field = galley_centers(&mut app, &ctx, "N", true);
+        assert!(!field.is_empty(), "the entry row paints its N hint");
+        click_pt(&mut app, &ctx, *field.last().unwrap());
+        frame(&mut app, &ctx, vec![egui::Event::Text("7".into())]);
+        assert_eq!(app.snap_draft, "7", "typing reaches the shared draft");
+        // the user picks a built-in row instead of pressing Enter or save
+        let rows = galley_centers(&mut app, &ctx, "eighth note", true);
+        assert!(!rows.is_empty(), "the built-in row paints");
+        click_pt(&mut app, &ctx, *rows.last().unwrap());
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(
+            SUBDIVISIONS[app.snap_sub].1, "eighth note",
+            "the clicked row is the selection"
+        );
+        assert_eq!(app.snap_custom, None, "the draft never steals the selection");
+        assert!(
+            app.snap_custom_presets.is_empty(),
+            "nothing is saved behind the user's back"
+        );
+        assert_eq!(app.status, "snap grid: eighth note", "the row's echo stands");
+        assert!(
+            app.snap_draft.is_empty(),
+            "the abandoned draft is cleared with the pick"
+        );
+    }
+
+    /// The popup's outside click-to-close (CloseOnClickOutside) with a
+    /// leftover draft must NOT save, select or echo anything — the draft is
+    /// abandoned, not committed. It survives as inert scratch text (visible
+    /// when reopened; only Enter or save can act on it).
+    #[test]
+    fn v1052_snap_outside_click_close_never_commits() {
+        let mut app = headless_app("v1052close");
+        let ctx = egui::Context::default();
+        app.sample_rate = 48_000;
+        app.metro_bpm = "120".into();
+        app.snap_on = true;
+        v393_open(&mut app, &ctx, 1);
+        let field = galley_centers(&mut app, &ctx, "N", true);
+        assert!(!field.is_empty(), "the entry row paints its N hint");
+        click_pt(&mut app, &ctx, *field.last().unwrap());
+        frame(&mut app, &ctx, vec![egui::Event::Text("7".into())]);
+        assert_eq!(app.snap_draft, "7", "typing reaches the shared draft");
+        let status_before = app.status.clone();
+        // click far below/right of the popup (empty canvas — v393_open
+        // cleared it): the popup closes and focus leaves the field
+        click_pt(&mut app, &ctx, egui::pos2(720.0, 600.0));
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            app.snap_custom_presets.is_empty(),
+            "a closing popup never saves the leftover draft"
+        );
+        assert_eq!(app.snap_custom, None, "nor selects a custom fraction");
+        assert_eq!(app.status, status_before, "nor echoes a commit");
+        // the draft survives as inert scratch text in the shared buffer
+        assert_eq!(app.snap_draft, "7");
     }
 
     // ---- v394 (custom snap fractions 4/4): roll + automation selectors ----
