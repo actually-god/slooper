@@ -54901,6 +54901,9 @@ mod tests {
         );
     }
 
+    // v1081: MIXER CHAIN label/control alignment (card t_0db40abf).
+    include!("ui/v1081_chain_align_tests.rs");
+
     /// Mixer chain regression pin: the "FX" chip opens the unified per-track
     /// chain window, the "+ VST plugin" picker lists the folder-scanned
     /// plugin, and clicking its row appends a loaded plugin slot to the
@@ -132538,9 +132541,6 @@ mod tests {
 
     // v1078: MIXER CHAIN control-style sweep (card t_23749165).
     include!("ui/v1078_chain_style_tests.rs");
-
-    // v1081: MIXER CHAIN label/control alignment (card t_0db40abf).
-    include!("ui/v1081_chain_align_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
