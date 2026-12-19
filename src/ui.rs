@@ -33330,6 +33330,9 @@ const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
 /// (content, viewport) extent read by the v1073 pin.
 const RACK_VIEWPORT_H: &str = "rack_viewport_h";
 const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
+/// v1074 (card t_2d212502): ctx temp-data key of the SYNTHS picker body
+/// scroll extent (content, viewport), read by the v1074 pin.
+const SYNTPICK_SCROLL_EXTENT: &str = "synthpick_scroll_extent";
 /// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
 /// window's natural OUTER size. The body's scroll wrapper replaces the
 /// content-min auto-expand a plain auto-sized `egui::Window` relied on
@@ -35079,7 +35082,7 @@ fn window_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     match app.dyn_wins[idx - 4].kind {
         DynKind::Chain(loop_i) => chain_win_scrolled(ui, app, loop_i),
-        DynKind::Synths(loop_i) => synth_pick_body(ui, app, loop_i),
+        DynKind::Synths(loop_i) => synth_pick_scrolled(ui, app, loop_i),
         // v35 take/restore windows: the *_pass fn owns the take→paint→
         // restore cycle; `true` = no floating chrome (the dock paints).
         DynKind::Roll => app.roll_pass(ui, idx, true),
@@ -42631,11 +42634,40 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
         egui::Id::new(("dynwin-synthpick", t)),
         |w| w.default_height(460.0),
         true,
-        |app, ui| synth_pick_body(ui, app, t),
+        |app, ui| synth_pick_scrolled(ui, app, t),
     );
     if !open {
         app.synth_pick = None;
     }
+}
+
+/// v1074 (card t_2d212502, UI sweep panels-scroll-b): the SYNTHS picker body
+/// (`synth_pick_body`, the real controls) rides ONE shared `kit::solid_scroll`
+/// (law 6, the v1071 chain idiom): the folder section used to sit below the
+/// fixed 340 px list and clip out of reach with no bar — unreachable at the
+/// 460 px default open (v1066's own settle note) AND at the 240x120 float
+/// floor (the `win_min_size` chain/synths floor). Bars paint ONLY on overflow
+/// (none at a tall open); the width is fenced by the bar's allocated width so
+/// rows wrap instead of sliding under it. An unbounded region (auto-sized
+/// float) paints straight through (the `body_clipped` rule). Floating window
+/// AND docked panel share this one entry (`dyn_body`).
+fn synth_pick_scrolled(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    if !ui.available_size().is_finite() {
+        return synth_pick_body(ui, app, t);
+    }
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| a.id_salt(("synthpick_body_scroll", t)).auto_shrink([false, false]),
+        |ui| {
+            ui.set_max_width(w);
+            synth_pick_body(ui, app, t)
+        },
+    );
+    // Published for the v1074 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new(SYNTPICK_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
+    });
 }
 
 /// v35: SYNTHS picker body — ONE body shared by the floating window and
@@ -42699,6 +42731,10 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // hid the plugin rows below the fold. The window itself is still
         // resizable and the area keeps scrolling past ~14 rows.
         .max_height(340.0)
+        // v1074: the list keeps its 340 px viewport INSIDE the body's shared
+        // scroll (min_scrolled_height) — without it the nested area shrank to
+        // the outer viewport's remaining height (the v1071 chain trap).
+        .min_scrolled_height(340.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let full_w = ui.available_width();
@@ -133038,3 +133074,8 @@ mod v1054_sweep_hover_pins;
 #[cfg(test)]
 #[path = "ui/v1068_space_echo_caption_tests.rs"]
 mod v1068_space_echo_caption_pins;
+
+// v1074 (card t_2d212502): synth picker shared-scroll pins.
+#[cfg(test)]
+#[path = "ui/v1074_synth_pick_scroll_tests.rs"]
+mod v1074_synth_pick_scroll_pins;
