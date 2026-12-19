@@ -1085,29 +1085,58 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
             crate::ui::PAINT_MS_ACTIVE,
         ));
     }
-    preset_strip(ui, ed);
-    ui.separator();
-    if ed.is_custom() {
-        // v36: the canvas FOLLOWS THE WINDOW (both axes). The script
-        // receives the real size through GuiFrameV1.width/height, so a
-        // resizable window is all a well-behaved custom GUI ever needed;
-        // the hint height is only the opening floor.
-        let hh = ed.size_hint().1;
-        let avail = ui.available_height();
-        let h = if avail.is_finite() {
-            avail.clamp(80.0, 4000.0)
-        } else {
-            hh.clamp(80.0, 4000.0)
-        };
-        custom_ui(ui, ed, h);
-    } else {
-        // v36: docked/short panels scroll instead of clipping rows.
-        egui::ScrollArea::vertical()
-            .id_salt(("fxauto-scroll", ed.loop_i, ed.slot))
-            .auto_shrink([false, false])
-            .show(ui, |ui| auto_ui(ui, ed));
-    }
+    // v1046 (card t_e3f1c6f5, UI sweep native-fx-scroll): the WHOLE body
+    // (preset strip + auto rows / custom canvas) rides ONE shared
+    // `kit::solid_scroll` (law 6, the v505/v512/v596 idiom): below the
+    // content's natural size (the strip's ~412 px row, the 150 px slider +
+    // label + readout row, the custom canvas' 220 px floor) every control
+    // stays reachable through a visible bar; the bars paint ONLY while the
+    // content overflows. This replaces the v36 vertical-only auto-grid
+    // scroll (the strip + custom canvas had none, and the content floor
+    // pinned the float window at ~412x152). The custom canvas height is
+    // taken from the viewport BEFORE entering the area (inside it
+    // `available_height` is unbounded), minus the strip rows above it and
+    // a 2 px margin so an exactly-fitting body never trips the bar.
+    let view_h = ui.available_height();
+    let salt = ("fxbody-scroll", ed.loop_i, ed.slot);
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| {
+            a.id_salt(salt)
+                .auto_shrink([false, false])
+        },
+        |ui| {
+            let y0 = ui.cursor().min.y;
+            preset_strip(ui, ed);
+            ui.separator();
+            if ed.is_custom() {
+                // v36: the canvas FOLLOWS THE WINDOW (both axes). The script
+                // receives the real size through GuiFrameV1.width/height, so a
+                // resizable window is all a well-behaved custom GUI ever needed;
+                // the hint height is only the opening floor.
+                let hh = ed.size_hint().1;
+                let h = if view_h.is_finite() {
+                    (view_h - (ui.cursor().min.y - y0) - 2.0).clamp(80.0, 4000.0)
+                } else {
+                    hh.clamp(80.0, 4000.0)
+                };
+                custom_ui(ui, ed, h);
+            } else {
+                auto_ui(ui, ed);
+            }
+        },
+    );
+    // Published for the v1046 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(FX_SCROLL_EXTENT),
+            (out.content_size, out.inner_rect.size()),
+        )
+    });
 }
+
+/// v1046: the native FX editor body's published scroll extent key.
+pub(crate) const FX_SCROLL_EXTENT: &str = "fx_scroll_extent";
 
 // ---------------------------------------------------------------------------
 // User preset strip
