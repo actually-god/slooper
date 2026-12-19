@@ -102,12 +102,13 @@ fn v1065_native_fx_controls_wear_the_shared_style_tokens() {
     assert_eq!(del.2, pal.destroy, "Delete wears the kit DESTROY identity (as presetbar's)");
     assert_ne!(save.2, pal.destroy, "Save keeps the plain widget tone");
     // Button chrome = the main GUI's 2 px / 60-gray fill, equal heights.
+    let btn_fill = ctx.global_style().visuals.widgets.inactive.weak_bg_fill;
     for (n, b) in [("Save", save), ("Delete", del)] {
         let c = b.3.center();
         let chrome = rects
             .iter()
-            .find(|(fill, rad, r)| *fill == egui::Color32::from_gray(60) && *rad == 2.0 && r.contains(c))
-            .unwrap_or_else(|| panic!("{n}: button chrome (60-gray, 2 px) not painted"));
+            .find(|(fill, rad, r)| *fill == btn_fill && *rad == 2.0 && r.contains(c))
+            .unwrap_or_else(|| panic!("{n}: button chrome (theme fill, 2 px) not painted"));
         assert!((chrome.2.height() - 18.0).abs() < 0.6, "{n} chrome 18 px tall: {:?}", chrome.2);
     }
 
