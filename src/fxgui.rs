@@ -1367,8 +1367,20 @@ fn custom_ui(ui: &mut Ui, ed: &mut FxEditor, height: f32) {
 
     // Split-borrow: every field touched here is distinct.
     let custom = ed.custom.as_mut().expect("custom_ui only when custom");
+    // v1046: the script draws into a CHILD ui fenced to the canvas rect —
+    // `ui.put` widgets whose label text outgrows their slot (autopan's
+    // "host 0 free / 1 song") would otherwise stretch the enclosing scroll
+    // body past the canvas and paint a bar with nothing to reach. Overflow
+    // is clipped at the canvas edge (it already was, by the window).
+    let mut canvas = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("fxcanvas", ed.loop_i, ed.slot))
+            .max_rect(rect)
+            .layout(*ui.layout()),
+    );
+    canvas.set_clip_rect(rect.intersect(ui.clip_rect()));
     let mut bridge = Bridge {
-        ui,
+        ui: &mut canvas,
         base: rect.min,
         inst: &ed.inst,
         params: &ed.desc.params,
