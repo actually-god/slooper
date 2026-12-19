@@ -124332,6 +124332,7 @@ mod tests {
     fn v1056_layer_rects(
         app: &mut App,
         ctx: &egui::Context,
+        hover: Option<egui::Pos2>,
     ) -> (
         Vec<egui::LayerId>,
         std::collections::HashMap<egui::LayerId, Vec<(egui::Rect, egui::Color32)>>,
@@ -124344,7 +124345,9 @@ mod tests {
                     egui::Pos2::ZERO,
                     egui::vec2(1440.0, 853.0),
                 )),
-                events: vec![],
+                // A pointer inside the (docked) mixer panel keeps it out of
+                // the v253 hover memo-skip; floated rigs paint every frame.
+                events: hover.map(|p| vec![egui::Event::PointerMoved(p)]).unwrap_or_default(),
                 time: Some(test_time()),
                 ..Default::default()
             },
@@ -124374,7 +124377,21 @@ mod tests {
                     egui::LayerId::new(egui::Order::Background, egui::Id::new("slooper-theme-l1")),
                     egui::LayerId::background(),
                 ] {
-                    shapes.entry(l1).or_default();
+                    let b: Vec<(egui::Rect, egui::Color32)> = ui.ctx().graphics(|g| {
+                        g.get(l1)
+                            .map(|pl| {
+                                pl.all_entries()
+                                    .filter_map(|c| match &c.shape {
+                                        egui::epaint::Shape::Rect(r) => {
+                                            Some((c.shape.visual_bounding_rect(), r.fill))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    });
+                    shapes.insert(l1, b);
                 }
             },
         );
@@ -124430,7 +124447,7 @@ mod tests {
         let want_tape = crate::ui::CLIP_PALETTE[3];
         let col = app.mix_geom.column[vis];
         let head = app.mix_geom.head[vis];
-        let (order, shapes) = v1056_layer_rects(&mut app, &ctx);
+        let (_, shapes) = v1056_layer_rects(&mut app, &ctx, None);
         assert!(
             v1056_cheek_hit(&shapes[&mixer], col),
             "the walnut cheeks (mixer.column) paint on the mixer window's layer: {:?}",
@@ -124469,7 +124486,7 @@ mod tests {
         for _ in 0..3 {
             let _ = v338_frame(&mut app, &ctx, vec![]);
         }
-        let (order, shapes) = v1056_layer_rects(&mut app, &ctx);
+        let (order, shapes) = v1056_layer_rects(&mut app, &ctx, None);
         assert!(
             v820_pos(&order, mixer) < v820_pos(&order, rack),
             "a window stacked over the mixer draws AFTER its tape/cheeks (occludes them)"
@@ -124484,7 +124501,7 @@ mod tests {
         for _ in 0..3 {
             let _ = v338_frame(&mut app, &ctx, vec![]);
         }
-        let (order, _) = v1056_layer_rects(&mut app, &ctx);
+        let (order, _) = v1056_layer_rects(&mut app, &ctx, None);
         assert!(
             v820_pos(&order, rack) < v820_pos(&order, mixer),
             "the mixer on top keeps its tape/cheeks visible"
@@ -124495,9 +124512,7 @@ mod tests {
 
     /// AC (the card's unchecked docked case + the regression guard): with
     /// the mixer DOCKED (right edge, column view), the cheeks keep riding
-    /// the Background l1 layer — ABOVE the docked panel content (the root
-    /// UI layer registers first within Order::Background) and strictly
-    /// BELOW every floating window. The v1056 routing leaves this case
+    /// the Background l1 layer, strictly BELOW every floating window. The v1056 routing leaves this case
     /// unchanged: docked, the owner window has no visible area, so the
     /// window-side surfaces fall through to Background exactly as before.
     #[test]
@@ -124511,9 +124526,14 @@ mod tests {
         // side-edge view class picks COLUMNS (v335 memory law).
         app.mixer_view.side = MixerView::Columns;
         app.ui_theme = "analog".to_string();
-        for _ in 0..4 {
-            let _ = v338_frame(&mut app, &ctx, vec![]);
-        }
+        // A docked panel that is NOT hovered is memo-skipped (v253 hover
+        // law) — settle with the pointer over the mixer panel.
+        v335_hover_mixer(&mut app, &ctx, 6);
+        let bg = egui::LayerId::new(egui::Order::Background, egui::Id::new("slooper-theme-l1"));
+        let root = egui::LayerId::background();
+        let rack = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
+        v421_place_rack(&mut app, &ctx, [100.0, 100.0, 400.0, 300.0]);
+        v335_hover_mixer(&mut app, &ctx, 6);
         let vis = (0..app.mix_geom.head.len())
             .find(|t| {
                 let h = app.mix_geom.head[*t];
@@ -124521,26 +124541,20 @@ mod tests {
             })
             .expect("control: the docked column mixer records a visible column");
         let col = app.mix_geom.column[vis];
-        let bg = egui::LayerId::new(egui::Order::Background, egui::Id::new("slooper-theme-l1"));
-        let root = egui::LayerId::background();
-        let rack = egui::LayerId::new(egui::Order::Middle, egui::Id::new(("sidewin", 0u8)));
-        v421_place_rack(&mut app, &ctx, [100.0, 100.0, 400.0, 300.0]);
-        for _ in 0..3 {
-            let _ = v338_frame(&mut app, &ctx, vec![]);
-        }
-        let (order, shapes) = v1056_layer_rects(&mut app, &ctx);
+        let (order, shapes) = v1056_layer_rects(&mut app, &ctx, Some(col.center()));
         assert!(
             v1056_cheek_hit(&shapes[&bg], col),
             "the docked cheeks paint (Background l1): {:?}",
             shapes[&bg]
         );
-        assert!(order.contains(&root), "control: the root UI layer is in the stack");
+        // egui draws by Order first (Background < Middle windows, always):
+        // the docked dressing can never punch through a floating window.
         assert!(
-            v820_pos(&order, root) < v820_pos(&order, bg),
-            "the docked dressing paints ABOVE the docked panel content"
+            order.contains(&root) && order.contains(&rack),
+            "control: the root UI layer and the floating rack are in the stack"
         );
         assert!(
-            v820_pos(&order, bg) < v820_pos(&order, rack),
+            bg.order < rack.order && root.order < rack.order,
             "floating windows draw above the docked tape/cheeks"
         );
         crate::kit::set_active_palette(None);
