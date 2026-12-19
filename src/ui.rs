@@ -19407,6 +19407,38 @@ impl App {
                             self.roll_vel_step
                         );
                     }
+                    // v1067 (card t_142eec18, UI sweep): MOVED to sit right after
+                    // the `N vel` wheel-step box so the two velocity controls
+                    // group and the draw-mode pair below stays a clean 2-way
+                    // choice (it read as a THIRD draw-mode option). Order only.
+                    // v382 (card t_5acd5b6c): the velocity-lane EDIT-MODE
+                    // toggle — same top config row + selectable family as
+                    // the draw-mode pair (law 3: flow layout, never a
+                    // canvas band, so it cannot overlap the lane at any
+                    // height). ONE widget, not a labelled pair: the toolbar
+                    // already fills the default window width, and a
+                    // 3-widget pair widened the window past the screen
+                    // (scrollbar off-screen, census pins red). Lit = curve;
+                    // the hover names the other entry. Persisted in Config
+                    // `vel_edit_mode`.
+                    {
+                        let active = self.vel_edit_mode == 1;
+                        let tip = if active {
+                            "velocity lane: CURVE mode \u{2014} drag across the lane to draw ONE freehand curve; on release every bar under the stroke snaps to it (each bar's top = the curve's height at the bar's horizontal MIDPOINT; only the selected notes when a selection exists). One undo step per stroke. Click to switch back to bars (drag one bar at a time)."
+                        } else {
+                            "velocity lane: BARS mode \u{2014} drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it); or hold Z while dragging in the lane."
+                        };
+                        if ui.selectable_label(active, "vel curve").on_hover_text(tip).clicked() {
+                            self.vel_edit_mode = u8::from(!active);
+                            self.save_config();
+                            self.status = if self.vel_edit_mode == 1 {
+                                "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it".to_string()
+                            } else {
+                                "velocity lane: bars \u{b7} drag a bar to set its velocity".to_string()
+                            };
+                        }
+                    }
+
                     // v273 (t_001da578): the pitch-curve DRAW-MODE selector
                     // — MOVED here from the canvas-bottom band (v268): that
                     // band overlapped the velocity lane (the user report:
@@ -19439,34 +19471,6 @@ impl App {
                                 "pitch-curve draw mode: simple \u{b7} strokes commit as ONE curve point".to_string()
                             } else {
                                 "pitch-curve draw mode: continuous \u{b7} strokes commit as a smart-fit curve".to_string()
-                            };
-                        }
-                    }
-
-                    // v382 (card t_5acd5b6c): the velocity-lane EDIT-MODE
-                    // toggle — same top config row + selectable family as
-                    // the draw-mode pair above (law 3: flow layout, never a
-                    // canvas band, so it cannot overlap the lane at any
-                    // height). ONE widget, not a labelled pair: the toolbar
-                    // already fills the default window width, and a
-                    // 3-widget pair widened the window past the screen
-                    // (scrollbar off-screen, census pins red). Lit = curve;
-                    // the hover names the other entry. Persisted in Config
-                    // `vel_edit_mode`.
-                    {
-                        let active = self.vel_edit_mode == 1;
-                        let tip = if active {
-                            "velocity lane: CURVE mode \u{2014} drag across the lane to draw ONE freehand curve; on release every bar under the stroke snaps to it (each bar's top = the curve's height at the bar's horizontal MIDPOINT; only the selected notes when a selection exists). One undo step per stroke. Click to switch back to bars (drag one bar at a time)."
-                        } else {
-                            "velocity lane: BARS mode \u{2014} drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it); or hold Z while dragging in the lane."
-                        };
-                        if ui.selectable_label(active, "vel curve").on_hover_text(tip).clicked() {
-                            self.vel_edit_mode = u8::from(!active);
-                            self.save_config();
-                            self.status = if self.vel_edit_mode == 1 {
-                                "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it".to_string()
-                            } else {
-                                "velocity lane: bars \u{b7} drag a bar to set its velocity".to_string()
                             };
                         }
                     }
@@ -30578,8 +30582,9 @@ impl App {
 }
 
 /// v182 (TS-026): the top-bar geometry homes, measured off the real painter
-/// (probe): the FULL row (title · strip · PLAY · skip · REC GROUP · position ·
-/// METRO · bpm/beat ‖ Export Windows Load Save as Save) needs
+/// (probe): the FULL row (title · strip · PLAY · skip · REC GROUP · LOOP REC ·
+/// COUNT-IN · position · METRO · bpm/beat ‖ Export Windows Load Save as Save)
+/// needs
 /// ≈1350 px while the window floor is 780 px (`with_min_inner_size`). Below
 /// `TOPBAR_FOLD_AVAIL` the grid zone (REC GROUP / position / bpm / beat)
 /// folds into the More… popup; below `TOPBAR_COMPACT_AVAIL` the view
@@ -30860,8 +30865,15 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // recording it becomes STOP GROUP and bounces them together.
                 // v182: rendered through ONE seam (also shown in the More…
                 // popup when the grid zone folds).
+                // v1061 (card t_e535fb6a): the record cluster reads as ONE
+                // group — [REC GROUP][LOOP REC][COUNT-IN] — left of the
+                // playhead label; METRO stays with the grid boxes (same
+                // widgets, same seams, same total width: the v182 tail
+                // budgets are untouched). v411/v444 own the two buttons.
                 if !fold {
                     rec_group_button(ui, app);
+                    loop_rec_button(ui, app);
+                    count_in_button(ui, app, false);
                     ui.label(RichText::new(pos_label(app)).monospace())
                         .on_hover_text(
                             "playhead \u{2014} bar.beat + m:ss; click or drag \
@@ -30873,12 +30885,16 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 ui.separator();
                 // Start/stop button (was a checkbox): lights up while the
                 // click runs, like the transport button next to it.
+                // v1060 (card t_65cdc303): the label stays METRO in BOTH
+                // states — the transport button beside it owns the bar's
+                // only "STOP"; the lit selectable state + the status echo
+                // ("metronome: on/off") carry running-vs-stopped.
                 let metro_btn = ui
                     .add_sized(
                         [crate::kit::TB_TOGGLE_W, crate::kit::TB_BTN_H],
                         egui::Button::selectable(
                             app.metro_on,
-                            crate::kit::tb_toggle(if app.metro_on { "STOP" } else { "METRO" }),
+                            crate::kit::tb_toggle("METRO"),
                         ),
                     )
                     .on_hover_text(
@@ -30891,14 +30907,11 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // the single source of truth whichever way it changed.
                     app.toggle_metro();
                 }
-                // v411: the ONE global loop-record toggle, right beside METRO
-                // (rides the same selectable-button family; at the fold tier
-                // it moves into the More… hub with the other grid-zone
-                // controls, so the fold/compact tail budgets stay frozen).
-                if !fold {
-                    loop_rec_button(ui, app);
-                    count_in_button(ui, app, false);
-                }
+                // v411: the ONE global loop-record toggle (rides the same
+                // selectable-button family; at the fold tier it moves into the
+                // More… hub with the other grid-zone controls, so the
+                // fold/compact tail budgets stay frozen). v1061: it now sits
+                // in the record cluster beside REC GROUP (above), not here.
                 if !fold {
                     grid_boxes(ui, app);
                 } else {
@@ -31170,10 +31183,12 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 // inline row (law 6) — horizontal pair row,
                                 // the count_in idiom.
                                 ui.horizontal(|ui| skip_button_pair(ui, app));
+                                // v1061: hub order mirrors the inline row —
+                                // record cluster first, then the playhead.
                                 rec_group_button(ui, app);
-                                ui.label(RichText::new(pos_label(app)).monospace());
                                 loop_rec_button(ui, app);
                                 ui.horizontal(|ui| count_in_button(ui, app, true));
+                                ui.label(RichText::new(pos_label(app)).monospace());
                                 grid_boxes(ui, app);
                             });
                     }
@@ -31192,8 +31207,9 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
         });
 }
 
-/// v444 (card t_d5e05f6c): the top-bar COUNT-IN control, right beside METRO /
-/// LOOP REC (same selectable-button family, law 6/7: no new chrome). A lit
+/// v444 (card t_d5e05f6c): the top-bar COUNT-IN control — since v1061 (card
+/// t_e535fb6a) it rides the record cluster beside REC GROUP / LOOP REC (same
+/// selectable-button family, law 6/7: no new chrome). A lit
 /// toggle (restores the last bars) + a small bars picker. Full tier: the
 /// picker is a popup; inside the More... popup (`nested`) it is a segmented
 /// 1/2/4 row - a nested popup would close its CloseOnClickOutside parent.
@@ -42401,8 +42417,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                         "scanning plugin folders\u{2026}"
                     } else {
                         "(only script synths found \u{2014} drop a VST instrument into \
-                                 one of the folders below and press Rescan Plugins in \
-                                 the MIXER CHAIN window)"
+                                 one of the folders below, or add its folder there)"
                     })
                     .weak()
                     .small(),
@@ -42465,29 +42480,81 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
             .color(Color32::YELLOW),
         );
     }
-    ui.label(RichText::new("Plugin folders:").strong());
-    for d in crate::vsthost::default_vst_dirs() {
+    // v1066 (card t_add6f3ce): the plugin-folder list is managed IN PLACE —
+    // the same renderer the MIXER CHAIN window paints (Add folder… and a
+    // per-folder ×); the system defaults list read-only. No rescan button
+    // here (v980: the chain window owns that seam) — add/remove trigger one.
+    plugin_folders_block(ui, app, true, |_, _| {});
+}
+
+/// v1066 (card t_add6f3ce): THE plugin-folder list renderer, shared by the
+/// MIXER CHAIN window and the synth picker (both scan the same
+/// `app.vst_dirs`). Caption row = "Plugin folders:" + "Add folder…" + whatever
+/// the caller puts in `extra` (the chain window's Rescan Plugins); below it the
+/// read-only system defaults (`show_defaults`), the editable user list with a
+/// per-folder ×, and the scan note. Add/remove echo `plugin folder
+/// added/removed · <dir> · rescanning` and clear `vst_scanned`.
+fn plugin_folders_block(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    show_defaults: bool,
+    extra: impl FnOnce(&mut egui::Ui, &mut App),
+) {
+    // v1027: the caption SHARES the Add/Rescan row (zero added rows).
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Plugin folders:");
+        if ui
+            .button("Add folder\u{2026}")
+            .on_hover_text("add a script folder to the search path")
+            .clicked()
+        {
+            let mut dlg = rfd::FileDialog::new().set_title("VST folder");
+            if let Some(d) = app.pick_dir("vst") {
+                dlg = dlg.set_directory(d);
+            }
+            if let Some(p) = dlg.pick_folder() {
+                app.note_dir("vst", &p);
+                let d = p.to_string_lossy().into_owned();
+                if !app.vst_dirs.contains(&d) {
+                    app.status =
+                        format!("plugin folder added \u{b7} {d} \u{b7} rescanning");
+                    app.vst_dirs.push(d);
+                    app.vst_scanned = false;
+                }
+            }
+        }
+        extra(ui, app);
+    });
+    if show_defaults {
+        for d in crate::vsthost::default_vst_dirs() {
+            ui.label(
+                RichText::new(d.display().to_string())
+                    .monospace()
+                    .small()
+                    .weak(),
+            );
+        }
+    } else if app.vst_dirs.is_empty() {
         ui.label(
-            RichText::new(d.display().to_string())
-                .monospace()
-                .small()
-                .weak(),
+            RichText::new("(standard system folders only)")
+                .weak()
+                .small(),
         );
     }
-    for d in &app.vst_dirs {
-        ui.label(RichText::new(d.as_str()).monospace().small().weak());
+    for (i, d) in app.vst_dirs.clone().iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(d).monospace().small());
+            if ui
+                .small_button("\u{d7}")
+                .on_hover_text("Remove this folder")
+                .clicked()
+            {
+                app.vst_dirs.remove(i);
+                app.vst_scanned = false;
+                app.status = format!("plugin folder removed \u{b7} {d} \u{b7} rescanning");
+            }
+        });
     }
-    // v980 (card t_9f063755): the picker's duplicate "Rescan Plugins"
-    // button is RETIRED — the MIXER CHAIN window's Rescan Plugins is the
-    // one rescan seam (same app.vst_rescan() Cmd), and this window already
-    // delegates plugin-folder management there (the hint below).
-    ui.label(
-        RichText::new(
-            "add your own folders to the list in the MIXER CHAIN window \u{b7} rescan plugins there",
-        )
-        .weak()
-        .small(),
-    );
     if !app.vst_note.is_empty() {
         ui.label(RichText::new(&app.vst_note).weak().small());
     }
@@ -47686,31 +47753,10 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.separator();
 
     // --- plugin scan folders ---------------------------------------
-    // v1027: the "Plugin folders:" caption SHARES the Add/Rescan row (zero
-    // added rows; was a caption row stacked above the list AND a separate
-    // button row). The list + empty-state hint read below the header row.
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Plugin folders:");
-        if ui
-            .button("Add folder\u{2026}")
-            .on_hover_text("add a script folder to the search path")
-            .clicked()
-        {
-            let mut dlg = rfd::FileDialog::new().set_title("VST folder");
-            if let Some(d) = app.pick_dir("vst") {
-                dlg = dlg.set_directory(d);
-            }
-            if let Some(p) = dlg.pick_folder() {
-                app.note_dir("vst", &p);
-                let d = p.to_string_lossy().into_owned();
-                if !app.vst_dirs.contains(&d) {
-                    app.status =
-                        format!("plugin folder added \u{b7} {d} \u{b7} rescanning");
-                    app.vst_dirs.push(d);
-                    app.vst_scanned = false;
-                }
-            }
-        }
+    // v1066: ONE shared renderer (plugin_folders_block) — the synth picker
+    // paints the same block. Only the chain window adds its Rescan Plugins
+    // button (the one rescan seam, v980) into the caption row.
+    plugin_folders_block(ui, app, false, |ui, app| {
         if ui
             .button("Rescan Plugins")
             .on_hover_text("re-scan the plugin folders \u{b7} use after installing or removing one")
@@ -47719,30 +47765,6 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             app.vst_rescan();
         }
     });
-    if app.vst_dirs.is_empty() {
-        ui.label(
-            RichText::new("(standard system folders only)")
-                .weak()
-                .small(),
-        );
-    }
-    for (i, d) in app.vst_dirs.clone().iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(d).monospace().small());
-            if ui
-                .small_button("×")
-                .on_hover_text("Remove this folder")
-                .clicked()
-            {
-                app.vst_dirs.remove(i);
-                app.vst_scanned = false;
-                app.status = format!("plugin folder removed \u{b7} {d} \u{b7} rescanning");
-            }
-        });
-    }
-    if !app.vst_note.is_empty() {
-        ui.label(RichText::new(&app.vst_note).weak().small());
-    }
     ui.separator();
     ui.label(
         RichText::new(
@@ -51721,7 +51743,9 @@ mod tests {
     }
 
     /// The metro checkbox became a start/stop button: clicking it toggles
-    /// the click and relabels (METRO → STOP → METRO).
+    /// the click. v1060 (card t_65cdc303): the label stays METRO in both
+    /// states (the transport button owns the bar's only STOP) — the lit
+    /// selectable state + the status echo carry on/off.
     #[test]
     fn metro_button_starts_and_stops() {
         let mut app = headless_app("metrobtn");
@@ -51738,7 +51762,9 @@ mod tests {
             vec![btn(p, egui::PointerButton::Primary, false)],
         );
         assert!(app.metro_on, "click starts the click track");
-        let p = label_center(&mut app, &ctx, "STOP").expect("running button reads STOP");
+        // v1060: the running button keeps the METRO label (no STOP relabel
+        // beside the transport STOP) — same galley, same slot.
+        let p = label_center(&mut app, &ctx, "METRO").expect("METRO label stable while running");
         frame(
             &mut app,
             &ctx,
@@ -51750,6 +51776,57 @@ mod tests {
             vec![btn(p, egui::PointerButton::Primary, false)],
         );
         assert!(!app.metro_on, "clicking again stops it");
+    }
+
+    /// v1060 (card t_65cdc303): the METRO button keeps ONE label in both
+    /// states — the transport button beside it owns the bar's only "STOP",
+    /// and the lit selectable state + the status echo carry on/off.
+    /// Real clicks through frame(); the button galley must not move
+    /// between states (the status strip is fixed-width, v18).
+    #[test]
+    fn v1060_topbar_metro_label_stable() {
+        let mut app = headless_app("v1060metro");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        // Off state: METRO painted, and NO exact "STOP" galley anywhere —
+        // the transport is stopped, so a STOP on this bar could only be a
+        // metro relabel (the card t_65cdc303 complaint).
+        let p0 = label_center(&mut app, &ctx, "METRO").expect("METRO button painted (off)");
+        assert!(
+            label_center(&mut app, &ctx, "STOP").is_none(),
+            "no STOP galley while the transport is stopped"
+        );
+        // On: click METRO -> the click runs.
+        click_pt(&mut app, &ctx, p0);
+        assert!(app.metro_on, "click starts the click track");
+        assert!(
+            app.status.contains("metronome: on"),
+            "status echo carries on: {:?}",
+            app.status
+        );
+        // Running: the SAME galley still reads METRO, at the SAME slot —
+        // and the bar still shows no STOP relabel.
+        let p1 = label_center(&mut app, &ctx, "METRO").expect("METRO label stable while running");
+        assert!(
+            (p1 - p0).length() < 0.5,
+            "the button does not move between states: {p0:?} vs {p1:?}"
+        );
+        assert!(
+            label_center(&mut app, &ctx, "STOP").is_none(),
+            "no STOP relabel while the metronome runs (card t_65cdc303)"
+        );
+        // Off again through the same galley; METRO reads METRO after stop.
+        click_pt(&mut app, &ctx, p1);
+        assert!(!app.metro_on, "clicking METRO again stops it");
+        assert!(
+            app.status.contains("metronome: off"),
+            "status echo carries off: {:?}",
+            app.status
+        );
+        assert!(
+            label_center(&mut app, &ctx, "METRO").is_some(),
+            "METRO reads METRO after stopping too"
+        );
     }
 
     // ---- regression pins: asset preview, master widgets, snap grid ----
@@ -68616,7 +68693,8 @@ mod tests {
         assert_eq!(app.config_snapshot().count_in_bars, 0);
     }
 
-    /// v411: the ONE global LOOP REC toggle (top bar, beside METRO). The
+    /// v411: the ONE global LOOP REC toggle (top bar; since v1061 it sits in
+    /// the record cluster beside REC GROUP). The
     /// click drives the real button; REC on every armed audio track then
     /// feeds `set_rec_loop(i, true)` without any per-track tick; a MIDI-only
     /// track is untouched; hover + status echo + config persistence hold.
@@ -68754,6 +68832,60 @@ mod tests {
         v182_topbar_rows(&mut app2, &ctx, 780.0, vec![btn(four, egui::PointerButton::Primary, false)], 320.0);
         assert_eq!(app2.count_in_bars, 4, "More… segmented row picks 4 bars");
         assert!(app2.status.contains("count-in: 4 bars"), "{:?}", app2.status);
+    }
+
+    /// v1061 (card t_e535fb6a): the record cluster reads as ONE group —
+    /// [REC GROUP][LOOP REC][COUNT-IN] — immediately left of the playhead
+    /// label, with METRO still beside the grid boxes. Order-only change: the
+    /// same seams, the same widths, the v182 tail budgets untouched.
+    #[test]
+    fn v1061_record_cluster_sits_left_of_the_playhead() {
+        let mut app = headless_app("v1061rec");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let rows = v182_topbar_rows(&mut app, &ctx, 1440.0, vec![], TOPBAR_H);
+        let x = |n: &str| rows.iter().find(|(t, _)| t == n).map(|(_, r)| r.center().x);
+        // The playhead label is the "bar.beat  m:ss.t" galley (pos_label).
+        let pos = rows
+            .iter()
+            .find(|(t, _)| t.contains("  ") && t.contains(':') && t.starts_with(|c: char| c.is_ascii_digit()))
+            .map(|(_, r)| r.center().x)
+            .expect("playhead label painted");
+        let rg = x("REC GROUP").expect("REC GROUP painted");
+        let lr = x("LOOP REC").expect("LOOP REC painted");
+        let ci = x("COUNT-IN").expect("COUNT-IN painted");
+        assert!(rg < lr, "LOOP REC sits right of REC GROUP (record cluster)");
+        assert!(lr < ci, "COUNT-IN sits right of LOOP REC (record cluster)");
+        assert!(ci < pos, "the cluster closes immediately before the playhead label");
+        // METRO stays with the grid boxes, past the playhead.
+        let metro = x("METRO").expect("METRO painted");
+        assert!(pos < metro, "METRO stays right of the playhead, beside the grid");
+        assert!(metro < x("bpm").expect("bpm painted"), "METRO stays beside the grid boxes");
+    }
+
+    /// Fold tier: the More… hub mirrors the inline order — record cluster
+    /// first, then the playhead (one order, both surfaces; law 6).
+    #[test]
+    fn v1061_more_hub_mirrors_the_record_cluster_order() {
+        let mut app = headless_app("v1061hub");
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let rows = v182_topbar_rows(&mut app, &ctx, 780.0, vec![], TOPBAR_H);
+        let m = rows.iter().find(|(t, _)| t.contains("More")).expect("More…").1.center();
+        v182_topbar_rows(&mut app, &ctx, 780.0, vec![moved(m), btn(m, egui::PointerButton::Primary, true)], 320.0);
+        v182_topbar_rows(&mut app, &ctx, 780.0, vec![btn(m, egui::PointerButton::Primary, false)], 320.0);
+        let rows = v182_topbar_rows(&mut app, &ctx, 780.0, vec![], 320.0);
+        // The hub stacks its rows vertically: order reads on the y axis.
+        let y = |n: &str| rows.iter().find(|(t, _)| t == n).map(|(_, r)| r.center().y);
+        let pos = rows
+            .iter()
+            .find(|(t, _)| t.contains("  ") && t.contains(':') && t.starts_with(|c: char| c.is_ascii_digit()))
+            .map(|(_, r)| r.center().y)
+            .expect("playhead label painted in the hub");
+        assert!(y("REC GROUP").unwrap() < y("LOOP REC").unwrap(), "cluster first");
+        assert!(y("LOOP REC").unwrap() < y("COUNT-IN").unwrap(), "cluster intact");
+        assert!(y("COUNT-IN").unwrap() < pos, "then the playhead, as inline");
+        assert!(pos < y("bpm").unwrap(), "then the grid boxes");
     }
 
     // ---- v424 (card t_8009db5f): add-time-section button + per-section editors ----
@@ -87026,7 +87158,11 @@ mod tests {
             "chain-window buttons without hover:\n{}",
             offenders.join("\n")
         );
-        assert!(checked >= 7, "chain region scan found only {checked} \u{b7} broken scan");
+        // v1066 retarget: "Add folder…" moved into the shared
+        // plugin_folders_block (its own-hover statement is pinned by
+        // v86_plugin_hover_region_scan, region added there); the chain
+        // region keeps 6 hovered buttons. Floor = broken-scan detector.
+        assert!(checked >= 6, "chain region scan found only {checked} \u{b7} broken scan");
     }
 
     /// v80 contract scan (source): the v68 word pair + reserved slot,
@@ -87574,8 +87710,9 @@ mod tests {
     fn v86_plugin_hover_region_scan() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 8] = [
+        const REGIONS: [&str; 9] = [
             "fn chain_win_body(",
+            "fn plugin_folders_block(",
             "fn arrow_button(",
             "fn synth_pick_body(",
             "fn strip_synth_row(",
@@ -126156,6 +126293,46 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
+    /// v1067 (card t_142eec18, UI sweep): the roll toolbar's `vel curve`
+    /// toggle sits RIGHT AFTER the `N vel` wheel-step box (the two velocity
+    /// controls group) and LEFT of the `draw mode:` caption, so the draw-mode
+    /// pair stays a clean 2-way choice ending the row before `preview`.
+    /// Drives the real roll through `ui_root`; click still toggles + echoes.
+    #[test]
+    fn v1067_vel_curve_sits_after_vel_step_before_draw_mode() {
+        let (mut app, ctx) = v166_open_roll("v1067order");
+        // The DragValue paints number + suffix as one galley ("5 vel" is
+        // not a text-exact hit); take the " vel" galley on the vel-curve row.
+        let vc = v382_exact(&mut app, &ctx, "vel curve").expect("vel curve paints");
+        let vel = galley_centers(&mut app, &ctx, " vel", false)
+            .into_iter()
+            .find(|p| (p.y - vc.y).abs() < 4.0 && p.x < vc.x)
+            .expect("N vel DragValue paints left of vel curve");
+        let dm = v382_exact(&mut app, &ctx, "draw mode:").expect("draw mode caption paints");
+        let cont = v382_exact(&mut app, &ctx, "continuous").expect("continuous paints");
+        let simple = v382_exact(&mut app, &ctx, "simple").expect("simple paints");
+        let prev = v382_exact(&mut app, &ctx, "preview").expect("preview paints");
+        for (a, b, what) in [
+            (vel.x, vc.x, "vel DragValue < vel curve"),
+            (vc.x, dm.x, "vel curve < draw mode:"),
+            (dm.x, cont.x, "draw mode: < continuous"),
+            (cont.x, simple.x, "continuous < simple"),
+            (simple.x, prev.x, "simple < preview"),
+        ] {
+            assert!(a < b, "{what}: {a} !< {b}");
+        }
+        for p in [vc, dm, cont, simple, prev] {
+            assert!((p.y - vel.y).abs() < 4.0, "one toolbar row: {p:?} vs {vel:?}");
+        }
+        // Behavior unchanged: click toggles + echoes + rides the Config.
+        assert_eq!(app.vel_edit_mode, 0);
+        frame(&mut app, &ctx, vec![moved(vc)]);
+        frame(&mut app, &ctx, vec![btn(vc, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![btn(vc, egui::PointerButton::Primary, false)]);
+        assert_eq!(app.vel_edit_mode, 1, "click selects curve (status {})", app.status);
+        assert!(app.status.starts_with("velocity lane: curve"), "echo: {}", app.status);
+    }
+
     /// Center of the LAST painted galley whose text is EXACTLY `needle`
     /// ("curve" substring-matches 'clear curve' and the hint line).
     fn v382_exact(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Pos2> {
@@ -132344,6 +132521,10 @@ mod v711_chain_latency_pins;
 #[cfg(test)]
 #[path = "ui/v1027_chain_header_tests.rs"]
 mod v1027_chain_header_pins;
+// v1066: shared plugin-folders renderer pins (chain window + synth picker).
+#[cfg(test)]
+#[path = "ui/v1066_plugin_folders_tests.rs"]
+mod v1066_plugin_folders_pins;
 // v1032: chain / synth picker / rack overlap sweep pins.
 #[cfg(test)]
 #[path = "ui/v1032_panels_overlap_tests.rs"]
