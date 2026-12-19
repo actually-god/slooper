@@ -38,12 +38,12 @@
 //     chain window paints it.
 // No sliders or combos exist on this window.
 
-type V1082Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
+type V1084Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
 
 /// (text, font px, colour, rect) of every painted galley inside the synth
 /// picker window after settling, plus chrome rects as ("R", radius, fill,
 /// rect) - the v1078 paint idiom, window-clipped.
-fn v1084_paint(app: &mut App, ctx: &egui::Context, outer: egui::Rect) -> V1082Paint {
+fn v1084_paint(app: &mut App, ctx: &egui::Context, outer: egui::Rect) -> V1084Paint {
     let mut v = Vec::new();
     for _ in 0..4 {
         let raw = egui::RawInput {
@@ -90,7 +90,7 @@ fn v1084_paint(app: &mut App, ctx: &egui::Context, outer: egui::Rect) -> V1082Pa
 
 /// Open the SYNTHS picker (track 0) at a wide float rect with the scan done;
 /// `extra` injects the fake scan rows / flags the tests need.
-fn v1084_open(tag: &str, extra: impl FnOnce(&mut App)) -> V1082Paint {
+fn v1084_open(tag: &str, extra: impl FnOnce(&mut App)) -> V1084Paint {
     let ctx = egui::Context::default();
     let mut app = headless_app(tag);
     app.vst_scanned = true;
@@ -116,7 +116,7 @@ fn v1084_open(tag: &str, extra: impl FnOnce(&mut App)) -> V1082Paint {
     v1084_paint(&mut app, &ctx, outer)
 }
 
-fn v1084_find<'a>(v: &'a V1082Paint, text: &str) -> &'a (String, f32, egui::Color32, egui::Rect) {
+fn v1084_find<'a>(v: &'a V1084Paint, text: &str) -> &'a (String, f32, egui::Color32, egui::Rect) {
     v.iter()
         .find(|(s, ..)| s == text)
         .unwrap_or_else(|| panic!("galley {text:?} not painted; have {v:?}"))
@@ -124,7 +124,7 @@ fn v1084_find<'a>(v: &'a V1082Paint, text: &str) -> &'a (String, f32, egui::Colo
 
 /// The button frame under a galley: the smallest chrome rect containing its
 /// centre (the v1070/v1072/v1078 idiom).
-fn v1084_frame_of(v: &V1082Paint, g: &(String, f32, egui::Color32, egui::Rect)) -> (f32, egui::Rect) {
+fn v1084_frame_of(v: &V1084Paint, g: &(String, f32, egui::Color32, egui::Rect)) -> (f32, egui::Rect) {
     let c = g.3.center();
     v.iter()
         .filter(|(s, _, _, r)| {
@@ -154,10 +154,14 @@ fn v1084_synth_pick_controls_share_one_style() {
     frame(&mut probe, &ctx, vec![]);
     let (weak, strong, small_px, body_px) = v1084_weak(&ctx);
 
-    let v = v1084_open("v1084-pick", |_| {});
-    if std::env::var("V1082_DUMP").is_ok() {
+    let mut script_path = String::new();
+    let v = v1084_open("v1084-pick", |app| {
+        script_path = app.synth_registry.dir().display().to_string();
+        app.vst_dirs = vec!["v1084 user plugin folder".into()];
+    });
+    if std::env::var("V1084_DUMP").is_ok() {
         for (t, px, c, r) in &v {
-            eprintln!("V1082DUMP {t:?} px={px} c={c:?} r={r:?}");
+            eprintln!("V1084DUMP {t:?} px={px} c={c:?} r={r:?}");
         }
     }
 
@@ -212,13 +216,19 @@ fn v1084_synth_pick_controls_share_one_style() {
         assert_eq!(g.2, weak, "the system folder row wears the weak tone");
     }
 
-    // script-folder path: 9 px monospace regular (the folder-block rows).
-    let p = v
-        .iter()
-        .find(|(s, ..)| s.starts_with('/') && s.ends_with("synths"))
-        .unwrap_or_else(|| panic!("script folder path not painted"));
-    assert_eq!(p.1, small_px, "the script path is the 9 px path-row size (same as the user folder rows)");
-    assert_ne!(p.2, weak, "a path row is a row identity: regular tone, not the weak note tone");
+    let remove = v1084_find(&v, "×");
+    assert_eq!(remove.1, body_px, "remove uses the standard body font");
+    let (rounding, rect) = v1084_frame_of(&v, remove);
+    assert_eq!(rounding, 2.0, "remove uses standard button rounding");
+    assert!(rect.height() < 18.0, "remove is the compact row action");
+
+    // Editable paths are regular small labels, not weak help notes. Match
+    // the exact script registry path, including native Windows separators.
+    for path in [&script_path, "v1084 user plugin folder"] {
+        let p = v1084_find(&v, path);
+        assert_eq!(p.1, small_px, "{path}: small path-row size");
+        assert_ne!(p.2, weak, "{path}: regular tone, not the weak note tone");
+    }
 
     // ---- the in-flight scan note: the same kit constructor ----
     let s = v1084_open("v1084-scan", |a| {
@@ -230,7 +240,7 @@ fn v1084_synth_pick_controls_share_one_style() {
 
     // ---- the failed-plugin count: kit note + the palette danger token ----
     let f = v1084_open("v1084-fail", |a| {
-        a.vst_scan = vec![v76_entry("V1082Bad", Some("v1084: probe failed"))];
+        a.vst_scan = vec![v76_entry("V1084Bad", Some("v1084: probe failed"))];
     });
     let fail = f
         .iter()
