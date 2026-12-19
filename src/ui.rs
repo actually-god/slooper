@@ -12515,7 +12515,7 @@ impl App {
     /// overwritten; no never-warn latch (it overwrites user settings, and
     /// sample edits are outside the project undo history).
     pub(crate) fn request_env_apply_all(&mut self, key: &str, name: &str, src: &SampleEdit, n: usize) {
-        if n == 0 || self.pending_confirm.is_some() {
+        if self.pending_confirm.is_some() {
             return;
         }
         let f = |o: Option<f32>, unit: &str, dec: usize| match o {
@@ -102428,7 +102428,7 @@ mod tests {
             ("slider: stretch", "egui::Slider::new(", 1),
             ("combos: fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
-            ("buttons: play/stop, env auto (v1075)", concat!("egui::Bu", "tton::new("), 2),
+            ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
