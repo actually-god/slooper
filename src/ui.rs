@@ -11724,6 +11724,14 @@ impl App {
             .unwrap_or_else(|| data.len());
         let out_len = data.len();
         let playing = self.preview_playing.as_deref() == Some(key.as_str());
+        // v1079 (card t_9a17215d): how many OTHER audio recordings an
+        // "apply to all" would overwrite (the editor's own is the source).
+        let n_env_targets = self
+            .assets
+            .iter()
+            .filter(|a| a.path != p && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty())
+            .count();
+        let mut env_apply_all = false;
 
         egui::Window::new(format!("Edit sample \u{2014} {aname}"))
             .id(egui::Id::new(("sewin", key.clone())))
@@ -12295,6 +12303,17 @@ impl App {
                         ed.env_release_ms = None;
                         ed.env_curve = None;
                     }
+                    // v1079 (card t_9a17215d): copy THIS envelope (shape +
+                    // amounts) onto every other recording, behind the
+                    // standard confirmation (kit::confirm, the v170 seam).
+                    if ui
+                        .add_enabled(n_env_targets > 0, egui::Button::new("apply to all").small())
+                        .on_hover_text("copy this recording's envelope (attack, decay, sustain, release, curve) to every other recording \u{b7} asks first \u{b7} overwrites their own envelope settings")
+                        .on_disabled_hover_text("this is the only recording \u{2014} there is nothing else to apply the envelope to")
+                        .clicked()
+                    {
+                        env_apply_all = true;
+                    }
                 });
                 ui.separator();
                 ui.label(format!(
@@ -12482,6 +12501,105 @@ impl App {
             let k = ai;
             self.preview_asset(k);
         }
+        if env_apply_all {
+            // The values come from the COMMITTED record (this frame's edit
+            // already landed above), so the popup names what will be copied.
+            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
+            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
+        }
+    }
+
+    /// v1079 (card t_9a17215d): the ONE route from the sample editor's
+    /// "apply to all" button into `do_env_apply_all`. Standard
+    /// confirmation (v170 seam): names the count, the values and what is
+    /// overwritten; no never-warn latch (it overwrites user settings, and
+    /// sample edits are outside the project undo history).
+    pub(crate) fn request_env_apply_all(&mut self, key: &str, name: &str, src: &SampleEdit, n: usize) {
+        if self.pending_confirm.is_some() {
+            return;
+        }
+        let f = |o: Option<f32>, unit: &str, dec: usize| match o {
+            Some(x) => format!("{x:.dec$}{unit}"),
+            None => "auto".to_string(),
+        };
+        let env = EnvCopy {
+            attack_ms: src.env_attack_ms,
+            decay_ms: src.env_decay_ms,
+            sustain: src.env_sustain,
+            release_ms: src.env_release_ms,
+            curve: src.env_curve,
+        };
+        self.pending_confirm = Some(PendingConfirm {
+            ask: crate::kit::ConfirmAsk {
+                kind: "env_apply_all",
+                title: "Apply envelope to all recordings?",
+                body: format!(
+                    "\u{201c}{name}\u{201d}\u{2019}s envelope \u{2014} attack {}, decay {}, \
+                     sustain {}, release {}, curve {} \u{2014} will be copied onto the {n} \
+                     other recording{}. Each one\u{2019}s own envelope settings are \
+                     overwritten (fields left on auto go back to auto).",
+                    f(env.attack_ms, " ms", 1),
+                    f(env.decay_ms, " ms", 1),
+                    f(env.sustain, "", 2),
+                    f(env.release_ms, " ms", 1),
+                    env.curve
+                        .map_or("auto", |c| crate::xfcurve::XfCurve::from_id(c).label()),
+                    if n == 1 { "" } else { "s" }
+                ),
+                note: Some(
+                    "Their other edits (fades, pitch, loop, trims) are untouched. \
+                     Ctrl+Z does not cover sample edits \u{2014} restore a recording \
+                     from its own editor (auto button)."
+                        .into(),
+                ),
+                confirm_label: "Apply",
+                alt_label: None,
+                alt_hover: None,
+                never_warn_label: None,
+                never_warn: false,
+            },
+            effect: ConfirmEffect::EnvApplyAll { src: PathBuf::from(key), env },
+        });
+    }
+
+    /// v1079: write `env` onto every audio recording except `src`, then
+    /// publish ONCE. The five `env_*` fields are runtime-only (`render`
+    /// never reads them), so no buffer is re-rendered; a target left with
+    /// no edit at all (identity) drops its record like `se_apply` does.
+    pub(crate) fn do_env_apply_all(&mut self, src: &std::path::Path, env: &EnvCopy) {
+        let targets: Vec<(usize, String)> = self
+            .assets
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                a.path != src && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty()
+            })
+            .map(|(i, a)| (i, a.path.to_string_lossy().into_owned()))
+            .collect();
+        let n = targets.len();
+        for (idx, k) in targets {
+            let mut e = self.sample_edits.get(&k).cloned().unwrap_or_default();
+            e.env_attack_ms = env.attack_ms;
+            e.env_decay_ms = env.decay_ms;
+            e.env_sustain = env.sustain;
+            e.env_release_ms = env.release_ms;
+            e.env_curve = env.curve;
+            if e.is_identity() {
+                if let Some(p) = self.se_source.remove(&k) {
+                    self.assets[idx].data = p;
+                }
+                self.sample_edits.remove(&k);
+            } else {
+                let cur = self.assets[idx].data.clone();
+                self.se_source.entry(k.clone()).or_insert(cur);
+                self.sample_edits.insert(k, e);
+            }
+        }
+        self.push_project();
+        self.status = format!(
+            "envelope applied to {n} other recording{} \u{b7} their own envelope settings were overwritten",
+            if n == 1 { "" } else { "s" }
+        );
     }
 
     /// v122: every piece of App state keyed by an asset's PATH string must
@@ -50192,6 +50310,21 @@ pub(crate) enum ConfirmEffect {
     /// (and its clips go with it) but the file stays on disk. Only
     /// raised when clips reference the asset.
     RemoveAssetFromProject { asset: usize },
+    /// v1079 (card t_9a17215d): the sample editor's "apply to all" gate —
+    /// `Yes` copies `env` (the values the popup named) onto every OTHER
+    /// audio recording. No never-warn latch.
+    EnvApplyAll { src: PathBuf, env: EnvCopy },
+}
+
+/// v1079: the five per-recording envelope fields as a value, captured when
+/// the confirmation is raised (what the popup said is what gets applied).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct EnvCopy {
+    attack_ms: Option<f32>,
+    decay_ms: Option<f32>,
+    sustain: Option<f32>,
+    release_ms: Option<f32>,
+    curve: Option<u8>,
 }
 
 /// A modal request parked between frames: the dialog content + the
@@ -50485,6 +50618,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 // test/e2e use — the file leaves disk only through
                 // this accepted verdict.
                 ConfirmEffect::RackDeleteFile { path } => app.rack_del(&path),
+                ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
                     if asset < app.assets.len() {
                         let name = app.assets[asset].name.clone();
@@ -50525,6 +50659,9 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                         .unwrap_or_default()
                         .to_string_lossy()
                 ),
+                ConfirmEffect::EnvApplyAll { .. } => {
+                    "kept every recording\u{2019}s own envelope \u{2014} nothing was applied".into()
+                }
                 ConfirmEffect::RemoveAssetFromProject { asset } => format!(
                     "kept asset \u{201c}{}\u{201d} \u{2014} its clips are intact",
                     app.assets
@@ -102325,7 +102462,7 @@ mod tests {
             ("slider: stretch", "egui::Slider::new(", 1),
             ("combos: fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
-            ("buttons: play/stop, env auto (v1075)", concat!("egui::Bu", "tton::new("), 2),
+            ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
@@ -132368,6 +132505,9 @@ mod tests {
 
     // v1075: sample-editor per-recording envelope section (card t_11f2375d).
     include!("ui/v1075_sampleedit_envelope_tests.rs");
+
+    // v1079: sample-editor envelope "apply to all" (card t_9a17215d).
+    include!("ui/v1079_env_apply_all_tests.rs");
 
     // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
     include!("ui/v1072_midi_monitor_style_tests.rs");
