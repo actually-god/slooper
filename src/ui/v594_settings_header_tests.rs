@@ -226,7 +226,8 @@ fn v594_header_source_shape() {
     let s0 = prod.find(concat!("fn settings_", "panel(")).expect("settings_panel");
     let s1 = prod.find(concat!("fn settings_", "sect(")).expect("settings_sect");
     let sp = &prod[s0..s1];
-    let needle = concat!("ui.heading(RichText::new(\"SET", "TINGS\")");
+    // v1064 retarget (mirror rule): the heading now rides kit::dialog_title.
+    let needle = concat!("ui.heading(crate::kit::dialog_title(\"SET", "TINGS\")");
     assert_eq!(sp.matches(needle).count(), 1);
     let h = sp.find(needle).unwrap();
     let r = sp.find("horizontal_wrapped(|ui| {").unwrap();

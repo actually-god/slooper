@@ -240,7 +240,7 @@ fn v1037_dialogs_use_the_kit_chrome() {
     assert_eq!(kl.matches(".italics()").count(), 0, "Learn knob: no italic twin of the hint style");
     assert_eq!(kl.matches(concat!(".weak()", "\n")).count() + kl.matches(".weak().small()").count(), 0, "Learn knob: notes ride kit::dialog_note");
     assert_eq!(kl.matches(concat!("kit::dialog_", "title(")).count(), 1);
-    assert_eq!(prod.matches(concat!("kit::dialog_", "title(")).count(), 13, "value menu, rename, new sub-folder, set value, palette, window menu, drums, learn + v1040: EXPORT, SAVE PROJECT, TRACK TEMPLATES, LOAD PROJECT, Load project");
+    assert_eq!(prod.matches(concat!("kit::dialog_", "title(")).count(), 14, "value menu, rename, new sub-folder, set value, palette, window menu, drums, learn + v1040: EXPORT, SAVE PROJECT, TRACK TEMPLATES, LOAD PROJECT, Load project + v1064: the SETTINGS heading");
     // the shared constructors themselves: title strong, note weak+small and NEVER italic.
     let kit = include_str!("../kit.rs");
     let body = |name: &str| {

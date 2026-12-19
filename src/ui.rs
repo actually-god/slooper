@@ -47833,9 +47833,7 @@ fn io_health_rows(ui: &mut egui::Ui, app: &mut App) {
                 .strong(),
         );
         ui.label(
-            RichText::new("your sound cards are switched off in the system audio settings — enable one below, or in the system sound settings, then Refresh")
-                .weak()
-                .small(),
+            crate::kit::dialog_note("your sound cards are switched off in the system audio settings — enable one below, or in the system sound settings, then Refresh"),
         );
     }
     let n = app.disabled_devices.len();
@@ -47851,20 +47849,15 @@ fn io_health_rows(ui: &mut egui::Ui, app: &mut App) {
     let list = app.disabled_devices.clone();
     let header = egui::CollapsingHeader::new(RichText::new(head).weak()).show(ui, |ui| {
         ui.label(
-            RichText::new(
+            crate::kit::dialog_note(
                 "these sound cards have their profile set to \"off\", so their ports are hidden here",
-            )
-            .weak()
-            .small(),
+            ),
         );
         for (i, d) in list.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&d.name).strong().small());
                 ui.label(
-                    RichText::new(format!("  {}", d.card))
-                        .weak()
-                        .small()
-                        .monospace(),
+                    crate::kit::note_mono(format!("  {}", d.card)),
                 );
                 if ui
                     .small_button("Enable")
@@ -47902,8 +47895,8 @@ fn port_list(
     avail: &[PortInfo],
     sel: &mut HashSet<String>,
 ) {
-    ui.label(RichText::new(format!("{}  ({})", title, avail.len())).strong());
-    ui.label(RichText::new(hint).weak().small());
+    ui.label(crate::kit::section_title(format!("{}  ({})", title, avail.len())));
+    ui.label(crate::kit::dialog_note(hint));
     if avail.is_empty() {
         ui.label(RichText::new("no remote audio ports found").weak());
         return;
@@ -47925,10 +47918,7 @@ fn port_list(
             }
         }
         ui.label(
-            RichText::new(format!("  {}", p.name))
-                .weak()
-                .small()
-                .monospace(),
+            crate::kit::note_mono(format!("  {}", p.name)),
         );
     }
 }
@@ -47944,8 +47934,8 @@ fn port_list_lr(
     avail: &[PortInfo],
     sel: &mut HashMap<String, u8>,
 ) {
-    ui.label(RichText::new(format!("{}  ({})", title, avail.len())).strong());
-    ui.label(RichText::new(hint).weak().small());
+    ui.label(crate::kit::section_title(format!("{}  ({})", title, avail.len())));
+    ui.label(crate::kit::dialog_note(hint));
     if avail.is_empty() {
         ui.label(RichText::new("no remote audio ports found").weak());
         return;
@@ -47967,10 +47957,7 @@ fn port_list_lr(
                 .on_hover_text("play the RIGHT side");
             ui.label(RichText::new(short).strong().small());
             ui.label(
-                RichText::new(format!("  {}", p.name))
-                    .weak()
-                    .small()
-                    .monospace(),
+                crate::kit::note_mono(format!("  {}", p.name)),
             );
             if rl.changed() || rr.changed() {
                 let bits = (l as u8) | ((r as u8) << 1);
@@ -48321,11 +48308,13 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // the search box share ONE row (the heading used to sit alone on
             // its own row above the search row); the chip row is unchanged.
             ui.horizontal_wrapped(|ui| {
-                ui.heading(RichText::new("SETTINGS").strong());
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.sett_filter)
-                        .hint_text("search settings\u{2026}")
-                        .desired_width(190.0),
+                ui.heading(crate::kit::dialog_title("SETTINGS"));
+                crate::kit::dialog_field(
+                    ui,
+                    &mut app.sett_filter,
+                    190.0,
+                    false,
+                    Some("search settings\u{2026}"),
                 );
             });
             ui.horizontal_wrapped(|ui| {
@@ -48358,14 +48347,21 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 any = true;
             ui.horizontal(|ui| {
                 let before = app.gui_scale;
+                // v1064: the clip-properties slider cell (kit CLIP_SLIDER_W x
+                // CLIP_SLIDER_H, trailing fill) - was a bare default Slider.
                 let r = ui
-                    .add(egui::Slider::new(&mut app.gui_scale, 0.7..=1.6).suffix("×"))
+                    .add_sized(
+                        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
+                        egui::Slider::new(&mut app.gui_scale, 0.7..=1.6)
+                            .suffix("×")
+                            .trailing_fill(true),
+                    )
                     .on_hover_text("interface scale 0.7\u{d7} \u{2013} 1.6\u{d7} \u{b7} drag or type to resize the whole UI \u{b7} applied live and saved");
                 if p_changed(&r, before, &mut app.gui_scale) {
                     app.save_config();
                 }
             });
-            ui.label(RichText::new("Scales the whole interface; applied live.").weak().small());
+            ui.label(crate::kit::dialog_note("Scales the whole interface; applied live."));
             ui.horizontal(|ui| {
                 ui.label("tracks:");
                 let mut n = app.n_tracks as i64;
@@ -48390,17 +48386,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             ui.label(
-                RichText::new(
+                crate::kit::dialog_note(
                     "How many tracks the program shows (up to 128 — the engine \
                      capacity). Per-track bindings for hidden tracks are kept — \
                      raise the number again and they return exactly as bound.",
-                )
-                .weak()
-                .small(),
+                ),
             );
 
             // ---- v25: panel visibility + theme ---------------------------
-            ui.label(RichText::new("visible panels:").weak().small());
+            ui.label(crate::kit::dialog_note("visible panels:"));
             ui.horizontal_wrapped(|ui| {
                 if ui.checkbox(&mut app.show_rack, "asset rack").changed() {
                     app.save_config();
@@ -48432,12 +48426,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             ui.label(
-                RichText::new(
+                crate::kit::dialog_note(
                     "Untick to hide a panel for a cleaner window — hidden panels \
                      take no space and can be brought back the same way.",
-                )
-                .weak()
-                .small(),
+                ),
             );
             // v163 (card t_5cf0f288): the master spectrum trace mode. The
             // MASTER OUT panel carries the same toggle inline directly
@@ -48645,13 +48637,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 }
             }
             ui.label(
-                RichText::new(
+                crate::kit::dialog_note(
                     "Panels and windows switch immediately. The ui theme combo \
                      restyles chrome; the canvas and piano roll keep their fixed \
                      studio palette.",
-                )
-                .weak()
-                .small(),
+                ),
             );
 
             // ---- monitoring -------------------------------------------------
@@ -48702,7 +48692,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("latency (ms):");
-                ui.add(egui::TextEdit::singleline(&mut app.latency_ms).desired_width(60.0));
+                crate::kit::dialog_field(ui, &mut app.latency_ms, 60.0, true, None);
                 if ui.button("Apply").on_hover_text("send the offset to the audio engine").clicked() {
                     let ms = app.latency_ms.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1000.0);
                     app.latency_ms = format!("{ms}");
@@ -48712,15 +48702,13 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             ui.label(
-                RichText::new(
+                crate::kit::dialog_note(
                     "Each fresh recording discards its first this-many milliseconds of \
                      input, trimming the silence gap between pressing REC and that button \
                      click reaching your mic. Set it to your system's capture latency and \
                      the take begins with the hit, not with dead air. Monitoring and the \
                      output mix are never delayed.",
-                )
-                    .weak()
-                    .small(),
+                ),
             );
 
             // ---- asset preview --------------------------------------------
@@ -48741,8 +48729,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             }
             ui.horizontal(|ui| {
                 ui.label("preview length (s):");
-                let prt = ui
-                    .add(egui::TextEdit::singleline(&mut app.preview_secs).desired_width(60.0))
+                let prt = crate::kit::dialog_field(ui, &mut app.preview_secs, 60.0, true, None)
                     .on_hover_text("Seconds of audio to audition: shorter entries play in full, longer ones are cut after this many seconds.");
                 if prt.lost_focus() {
                     let v = app.preview_secs_f();
@@ -48751,12 +48738,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             ui.label(
-                RichText::new(
+                crate::kit::dialog_note(
                     "Entries at most this long play in full; longer ones are auditioned \
                      from the start for exactly this many seconds.",
-                )
-                .weak()
-                .small(),
+                ),
             );
 
             // ---- projects --------------------------------------------------
@@ -48770,10 +48755,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 any = true;
             ui.horizontal(|ui| {
                 ui.label("folder:");
-                if ui
-                    .add(egui::TextEdit::singleline(&mut app.project_dir).desired_width(220.0))
-                    .lost_focus()
-                {
+                if crate::kit::dialog_field(ui, &mut app.project_dir, 220.0, false, None).lost_focus() {
                     app.save_config();
                 }
                 if ui.button("Browse…").on_hover_text("choose the projects folder").clicked() {
@@ -48789,13 +48771,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             ui.label(
-                RichText::new(format!(
+                crate::kit::dialog_note(format!(
                     "Projects ({} files) save into this folder: “{}” — empty means ~/slooper-projects. Each project keeps its audio next to it in “<name> audio”.",
                     project::EXT,
                     app.projects_dir().display()
-                ))
-                .weak()
-                .small(),
+                )),
             );
 
             // ---- v42: MPE ----------------------------------------------------
@@ -48908,14 +48888,12 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // truth about which keys remain fixed (only the zoom trio and
             // the convention Ctrl keys).
             ui.label(
-                RichText::new(
+                crate::kit::dialog_note(
                     "F9 still flips the grid \u{b7} full-page MIX PAGE, and the \
                      flip now has a rebindable row below \u{b7} the Ctrl +/- / \
                      Ctrl+0 zoom keys stay fixed, like the Ctrl+S save and the \
                      Ctrl+C/V clipboard convention keys.",
-                )
-                .weak()
-                .small(),
+                ),
             );
             // v184 (card t_ef31d00d / MIX-SCR-1): the SETTINGS home for the
             // scroll mode (v163 spectrum_line precedent: the mix-page header
@@ -48941,7 +48919,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             }
 
             ui.label(
-                RichText::new(
+                crate::kit::dialog_note(
                     "Click a MIDI cell, then send a NOTE ON / CC / PROGRAM \
                      CHANGE from your controller — the first matching message \
                      becomes that binding (click again or Esc to cancel; while \
@@ -48952,17 +48930,15 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                      cancels); Delete clears that cell's binding and is never \
                      bindable itself. Keys are ignored while a text field has \
                      focus.",
-                )
-                .weak()
-                .small(),
+                ),
             );
-            ui.label(RichText::new("global").weak().small());
+            ui.label(crate::kit::dialog_note("global"));
             // v210: the row set lives in SETTINGS_GLOBAL_ROWS (law-pinned),
             // so the completeness pin and the menu can never drift apart.
             for a in SETTINGS_GLOBAL_ROWS.iter().copied() {
                 bind_row(ui, app, a);
             }
-            ui.label(RichText::new("per-track transport bindings").weak().small());
+            ui.label(crate::kit::dialog_note("per-track transport bindings"));
             ui.horizontal(|ui| {
                 ui.label("Track");
                 egui::ComboBox::from_id_salt("bind_loop_sel")
@@ -48987,7 +48963,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // list — every action that used to ship only as a hardcoded
             // Ctrl/F9 key has a rebindable slot row here (the convention
             // keys themselves stay, see SETTINGS_EDITING_ROWS doc).
-            ui.label(RichText::new("editing").weak().small());
+            ui.label(crate::kit::dialog_note("editing"));
             for a in SETTINGS_EDITING_ROWS.iter().copied() {
                 bind_row(ui, app, a);
             }
@@ -48999,13 +48975,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // fully live: this removed the menu rows, not the action
             // slots, so existing configs keep driving the same values.
             ui.label(
-                RichText::new(
+                crate::kit::dialog_note(
                     "track values (vol / gain / pan / mute / synth & plugin knobs) \
                      bind in the MIDI BINDINGS window \u{2014} those bindings travel \
                      with the project; the rows above are app-global.",
-                )
-                .weak()
-                .small(),
+                ),
             );
 
             // ---- audio ports -------------------------------------------------
@@ -49145,7 +49119,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                             or set SLOOPER_JACK_DLL; WASAPI stays in use"
                         .to_string(),
                 };
-                ui.label(RichText::new(line).weak().small());
+                ui.label(crate::kit::dialog_note(line));
             }
             // ---- MIDI inputs (Windows only) --------------------------------
             // W9: WinMM device picker, same shape as the audio port lists.
@@ -49160,16 +49134,14 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 )
             {
                 any = true;
+                ui.label(crate::kit::section_title(format!(
+                    "DEVICES  ({})",
+                    app.avail_midi.len()
+                )));
                 ui.label(
-                    RichText::new(format!("DEVICES  ({})", app.avail_midi.len()))
-                        .strong(),
-                );
-                ui.label(
-                    RichText::new(
+                    crate::kit::dialog_note(
                         "tick devices, then Apply Selection; after hot-plugging, Refresh + re-Apply",
-                    )
-                    .weak()
-                    .small(),
+                    ),
                 );
                 if app.avail_midi.is_empty() {
                     ui.label(RichText::new("no MIDI input devices found").weak());
@@ -49230,10 +49202,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui.horizontal(|ui| {
                     ui.label("port");
                     let before = app.mcp_port_edit.clone();
-                    ui.add(
-                        egui::TextEdit::singleline(&mut app.mcp_port_edit)
-                            .desired_width(64.0),
-                    )
+                    crate::kit::dialog_field(ui, &mut app.mcp_port_edit, 64.0, true, None)
                     .on_hover_text(
                         "loopback port to listen on; 0 picks any free port. The \
                          port actually used is always written to the endpoint \
@@ -49292,20 +49261,16 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     });
                 }
                 ui.label(
-                    RichText::new(format!(
+                    crate::kit::dialog_note(format!(
                         "endpoint: {}",
                         crate::mcp::bridge::endpoint_path().display()
-                    ))
-                    .weak()
-                    .small(),
+                    )),
                 );
                 ui.label(
-                    RichText::new(
+                    crate::kit::dialog_note(
                         "stdio clients: run  slooper --mcp-bridge  (it finds the \
                          port + token in that file)",
-                    )
-                    .weak()
-                    .small(),
+                    ),
                 );
             }
             // ---- TUNING (v164 card t_0c73850c): the EDO scale ----
@@ -49344,12 +49309,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                             }
                         });
                     ui.label(
-                        RichText::new(
+                        crate::kit::dialog_note(
                             "the key the ladder starts on; it sounds its \
                              exact pitch and the steps fan out from it",
-                        )
-                        .weak()
-                        .small(),
+                        ),
                     );
                 });
                 // v1058 (card t_b621b593): the A4 reference — same row idiom
@@ -49373,21 +49336,17 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 });
                 if app.edo_n == 12 {
                     ui.label(
-                        RichText::new(
+                        crate::kit::dialog_note(
                             "12-EDO = standard keyboard tuning (the default)",
-                        )
-                        .weak()
-                        .small(),
+                        ),
                     );
                 } else {
                     ui.label(
-                        RichText::new(format!(
+                        crate::kit::dialog_note(format!(
                             "every key is one {}-EDO step: {} keys span \
                              one octave",
                             app.edo_n, app.edo_n
-                        ))
-                        .weak()
-                        .small(),
+                        )),
                     );
                 }
                 // v172 (card t_7ca820d3, edo-3): bind a notation font pack
@@ -49494,26 +49453,22 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     if let Some(b) = app.edo_packs.get(&app.edo_n).filter(|s| !s.is_empty()) {
                         if !app.edo_pack_infos.iter().any(|p| &p.name == b) {
                             ui.label(
-                                RichText::new(
+                                crate::kit::dialog_note(
                                     "bound pack not found on disk \u{2014} default labels",
-                                )
-                                .weak()
-                                .small(),
+                                ),
                             );
                         }
                     }
                 });
                 if !app.edo_pack_note.is_empty() {
-                    ui.label(RichText::new(format!("pack scan: {}", app.edo_pack_note)).weak().small());
+                    ui.label(crate::kit::dialog_note(format!("pack scan: {}", app.edo_pack_note)));
                 }
                 ui.label(
-                    RichText::new(
+                    crate::kit::dialog_note(
                         "a pack paints its glyphs for the intermediate steps of this \
                          EDO; standard anchor names and every unbound EDO keep the \
                          default text labels",
-                    )
-                    .weak()
-                    .small(),
+                    ),
                 );
                 if app.edo_n != n_before || app.edo_root != root_before || app.a4_ref != a4_before {
                     app.edo_n = app.edo_n.clamp(crate::tune::EDO_MIN, crate::tune::EDO_MAX);
@@ -49586,7 +49541,7 @@ fn settings_sect(ui: &mut egui::Ui, filt: &str, title: &str, keys: &str) -> bool
         || f.split_whitespace().all(|w| keys.contains(w));
     if hit {
         ui.separator();
-        ui.label(RichText::new(title).strong());
+        ui.label(crate::kit::section_title(title));
     }
     hit
 }
@@ -131943,6 +131898,7 @@ mod tests {
 
     // v1028: SETTINGS / MIDI BINDINGS / MIDI MONITOR scroll-axis sweep.
     include!("ui/v1028_settings_scroll_tests.rs");
+    include!("ui/v1064_settings_style_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
@@ -132429,6 +132385,11 @@ mod v1045_native_fx_overlap_pins;
 #[cfg(test)]
 #[path = "ui/v1046_native_fx_scroll_tests.rs"]
 mod v1046_native_fx_scroll_pins;
+
+// v1065: native effect window control-style pins (card t_747a4ba4).
+#[cfg(test)]
+#[path = "ui/v1065_native_fx_style_tests.rs"]
+mod v1065_native_fx_style_pins;
 
 // v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
 #[cfg(test)]
