@@ -48721,7 +48721,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "GUI",
-                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve",
+                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve mixer scroll strips together linked per-strip",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -48799,6 +48799,24 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     .changed()
                 {
                     app.set_mixer_follow_tracks(follow_on);
+                }
+                // v1087: this is a mixer layout preference, not a binding.
+                // Keep it beside the mixer options in their existing wrapped row.
+                let mut linked_on = app.mixer_scroll_linked;
+                if ui
+                    .checkbox(&mut linked_on, "mixer scroll: all strips together")
+                    .on_hover_text(
+                        "On (default): the mixer scroller (shift+wheel / \
+                         trackpad-x, plus the plain wheel vertically on a \
+                         short mix page) moves every strip/column together. \
+                         Off: the same gestures scroll ONLY the strip under \
+                         the cursor \u{2014} each one on its own. The \
+                         docked mixer's vertical follow-tracks scroll is a \
+                         separate setting (MIXER dock panel).",
+                    )
+                    .changed()
+                {
+                    app.set_mixer_scroll_linked(linked_on);
                 }
                 if ui.checkbox(&mut app.show_midi, "MIDI monitor").changed() {
                     app.save_config();
@@ -49221,7 +49239,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "MIDI + KEYBOARD BINDINGS",
-                "midi keyboard keys shortcut binding bindings reset defaults global track transport mixer scroll strips linked per-strip split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
+                "midi keyboard keys shortcut binding bindings reset defaults global track transport mixer split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -49277,28 +49295,6 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                      Ctrl+C/V clipboard convention keys.",
                 ),
             );
-            // v184 (card t_ef31d00d / MIX-SCR-1): the SETTINGS home for the
-            // scroll mode (v163 spectrum_line precedent: the mix-page header
-            // carries the inline toggle, SETTINGS the mirror). Rides the ONE
-            // seam. Placed BELOW the reset button (Windows parity: a row
-            // inserted above it pushed "Reset to Defaults" past the 853-px
-            // click fold — the tall-probe/853-mismatch trap, v50 (a)).
-            let mut linked_on = app.mixer_scroll_linked;
-            if ui
-                .checkbox(&mut linked_on, "mixer scroll: all strips together")
-                .on_hover_text(
-                    "On (default): the mixer scroller (shift+wheel / \
-                     trackpad-x, plus the plain wheel vertically on a \
-                     short mix page) moves every strip/column together. \
-                     Off: the same gestures scroll ONLY the strip under \
-                     the cursor \u{2014} each one on its own. The \
-                     docked mixer's vertical follow-tracks scroll is a \
-                     separate setting (MIXER dock panel).",
-                )
-                .changed()
-            {
-                app.set_mixer_scroll_linked(linked_on);
-            }
 
             ui.label(
                 crate::kit::dialog_note(
@@ -104567,15 +104563,17 @@ mod tests {
             !crate::config::Config::load().mixer_scroll_linked,
             "the seam persisted the flip"
         );
-        // SETTINGS carries the searchable mirror.
+        // Settings > GUI carries the searchable mirror (v1087).
         app.show_settings = true;
+        app.sett_filter = "gui".into();
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
-            !galleys_all(&mut app, &ctx, "mixer scroll: all strips together").is_empty(),
-            "SETTINGS mirrors the mode"
+            label_center(&mut app, &ctx, "mixer scroll: all strips together").is_some(),
+            "Settings > GUI mirrors the mode within the normal viewport"
         );
+        app.sett_filter.clear();
         // Flip back: the shared-position echo names LINKED again.
         let p2 = galley_centers(&mut app, &ctx, "scroll: per-strip", true);
         click_pt(&mut app, &ctx, *p2.first().expect("toggle galley (flipped)"));
@@ -132498,6 +132496,9 @@ mod tests {
     // v1028: SETTINGS / MIDI BINDINGS / MIDI MONITOR scroll-axis sweep.
     include!("ui/v1028_settings_scroll_tests.rs");
     include!("ui/v1064_settings_style_tests.rs");
+
+    // v1087: mixer-scroll preference home and Reset click fold (t_d70bb424).
+    include!("ui/v1087_mixer_scroll_setting_tests.rs");
 
     // v1070: MIDI BINDINGS control-style sweep (card t_1eafaaad).
     include!("ui/v1070_midi_bindings_style_tests.rs");
