@@ -255,9 +255,9 @@ fn v1084_synth_pick_controls_share_one_style() {
 }
 
 /// Law 6/7 source pin: the SYNTHS picker surface (including the shared
-/// folder block it paints) spells NO twin of the shared chrome - notes ride
-/// kit::dialog_note, the headers kit::section_title, the mono note
-/// kit::note_mono, the warning the kit warn tone, no raw colour literal.
+/// folder block it paints) spells NO twin of the shared chrome - notes and
+/// the system-folder list ride kit::dialog_note, the headers
+/// kit::section_title, the warning the kit warn tone, no raw colour literal.
 /// Needles are concat-split so this file's own literals cannot satisfy them.
 #[test]
 fn v1084_synth_pick_uses_the_kit_chrome() {
