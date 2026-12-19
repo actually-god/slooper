@@ -132430,6 +132430,11 @@ mod v1045_native_fx_overlap_pins;
 #[path = "ui/v1046_native_fx_scroll_tests.rs"]
 mod v1046_native_fx_scroll_pins;
 
+// v1065: native effect window control-style pins (card t_747a4ba4).
+#[cfg(test)]
+#[path = "ui/v1065_native_fx_style_tests.rs"]
+mod v1065_native_fx_style_pins;
+
 // v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
