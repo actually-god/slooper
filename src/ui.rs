@@ -31288,6 +31288,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                             let roster: Vec<usize> = (4..win_count(app))
                                 .filter(|&i| {
                                     !matches!(app.dyn_wins[i - 4].kind, DynKind::Drums | DynKind::Master)
+                                        // v1083 (card t_d703de12): a CLOSED row with no
+                                        // reopen route is a dead unchecked box — hide it;
+                                        // open rows keep their close checkbox.
+                                        && !win_unreachable(app, i)
                                 })
                                 .collect();
                             if !roster.is_empty() {
@@ -33161,6 +33165,17 @@ fn win_visible(app: &App, idx: usize) -> bool {
         3 => app.show_mixer,
         _ => dyn_open(app, app.dyn_wins[idx - 4].kind),
     }
+}
+/// v1083 (card t_d703de12): a CLOSED dynamic window that no toggle can
+/// reopen (needs its live plugin/editor instance, which is gone). The ONE
+/// predicate behind both the Ctrl+K roster and the Windows popup roster.
+fn win_unreachable(app: &App, idx: usize) -> bool {
+    if idx < 4 || win_visible(app, idx) {
+        return false;
+    }
+    let key = app.dyn_wins[idx - 4].kind.key();
+    let head = key.split(':').next().unwrap_or("");
+    !crate::config::WinLayout::reopenable(head)
 }
 fn set_visible(app: &mut App, idx: usize, v: bool) {
     let changed = win_visible(app, idx) != v;
@@ -35601,14 +35616,11 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     for i in 0..win_count(app) {
         let vis = win_visible(app, i);
         let t = win_title(app, i);
-        if i >= 4 {
-            let key = app.dyn_wins[i - 4].kind.key();
-            let head = key.split(':').next().unwrap_or("");
-            // Opening a plugin-specific window needs its live target —
-            // only offer what a toggle can honestly deliver.
-            if !vis && !crate::config::WinLayout::reopenable(head) {
-                continue;
-            }
+        // Opening a plugin-specific window needs its live target — only
+        // offer what a toggle can honestly deliver (v1081: the Windows
+        // popup roster shares this one predicate).
+        if win_unreachable(app, i) {
+            continue;
         }
         cmds.push((
             format!("{} {t}", if vis { "hide window" } else { "show window" }),
@@ -132527,6 +132539,9 @@ mod tests {
 
     // v1079: sample-editor envelope "apply to all" (card t_9a17215d).
     include!("ui/v1079_env_apply_all_tests.rs");
+
+    // v1083: Windows popup hides unreachable closed dynamic rows (card t_d703de12).
+    include!("ui/v1083_windows_roster_tests.rs");
 
     // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
     include!("ui/v1072_midi_monitor_style_tests.rs");
