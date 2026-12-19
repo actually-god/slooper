@@ -42689,15 +42689,13 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.vst_rescan();
     }
     let cur = app.track_synth[t].clone().unwrap_or_default();
-    ui.label(RichText::new("Synthesizers (click binds to this track):").strong());
+    ui.label(crate::kit::section_title("Synthesizers (click binds to this track):"));
     // v76 R1a: an in-flight scan says so even when cached rows already
     // fill the list.
     if app.vst_scan_rx.is_some() {
-        ui.label(
-            RichText::new("scanning plugin folders\u{2026} instruments appear as they are found")
-                .weak()
-                .small(),
-        );
+        ui.label(crate::kit::dialog_note(
+            "scanning plugin folders\u{2026} instruments appear as they are found",
+        ));
     }
     // (tag, label, stem-to-bind, on-disk file for the row's identity) for
     // every choice: the default, every script synth, every scanned plugin
@@ -42791,16 +42789,12 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 }
             }
             if n_rows <= 2 {
-                ui.label(
-                    RichText::new(if scanning {
-                        "scanning plugin folders\u{2026}"
-                    } else {
-                        "(only script synths found \u{2014} drop a VST instrument into \
+                ui.label(crate::kit::dialog_note(if scanning {
+                    "scanning plugin folders\u{2026}"
+                } else {
+                    "(only script synths found \u{2014} drop a VST instrument into \
                                  one of the folders below, or add its folder there)"
-                    })
-                    .weak()
-                    .small(),
-                );
+                }));
             }
             if let Some(stem) = pick {
                 // set_track_synth_stem auto-opens the plugin's GUI
@@ -42813,27 +42807,22 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let failed = app.vst_scan.iter().filter(|e| e.error.is_some()).count();
     if failed > 0 {
         ui.label(
-            RichText::new(format!(
+            crate::kit::dialog_note(format!(
                 "{failed} plugin file(s) failed to open \u{2014} the MIXER CHAIN \
                  window\u{2019}s \"+ VST plugin\" list names them"
             ))
-            .color(crate::kit::active_palette().danger)
-            .small(),
+            .color(crate::kit::active_palette().danger),
         );
     }
-    ui.label(
-        RichText::new(
-            "[rust] native synth script (compiled Rust, in the script folder) \u{2014} \
+    ui.label(crate::kit::dialog_note(
+        "[rust] native synth script (compiled Rust, in the script folder) \u{2014} \
                      [vst2] / [vst3] / [clap] plugin instrument (a plugin file in one of the plugin \
                      folders). A border marks the synth this track is playing.",
-        )
-        .weak()
-        .small(),
-    );
+    ));
     ui.separator();
 
     // --- where synthesizers live ----------------------------------
-    ui.label(RichText::new("Synth script folder (native Rust):").strong());
+    ui.label(crate::kit::section_title("Synth script folder (native Rust):"));
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(app.synth_registry.dir().display().to_string())
@@ -42841,7 +42830,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 .small(),
         );
         if ui
-            .small_button("Rescan scripts")
+            .button("Rescan scripts")
             .on_hover_text("Re-scan and re-compile the synth script folder")
             .clicked()
         {
@@ -42856,7 +42845,10 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                  {}.",
                 fx::rustc_install_hint()
             ))
-            .color(Color32::YELLOW),
+            .color(crate::kit::legible(
+                ui.visuals(),
+                crate::kit::active_palette().warn,
+            )),
         );
     }
     // v1066 (card t_add6f3ce): the plugin-folder list is managed IN PLACE —
@@ -42906,12 +42898,7 @@ fn plugin_folders_block(
     });
     if show_defaults {
         for d in crate::vsthost::default_vst_dirs() {
-            ui.label(
-                RichText::new(d.display().to_string())
-                    .monospace()
-                    .small()
-                    .weak(),
-            );
+            ui.label(crate::kit::dialog_note(d.display().to_string()));
         }
     } else if app.vst_dirs.is_empty() {
         ui.label(
@@ -132553,6 +132540,9 @@ mod tests {
 
     // v1078: MIXER CHAIN control-style sweep (card t_23749165).
     include!("ui/v1078_chain_style_tests.rs");
+
+    // v1084: SYNTHS picker control-style sweep (card t_98630301).
+    include!("ui/v1084_synth_pick_style_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
