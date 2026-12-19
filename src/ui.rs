@@ -42401,8 +42401,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                         "scanning plugin folders\u{2026}"
                     } else {
                         "(only script synths found \u{2014} drop a VST instrument into \
-                                 one of the folders below and press Rescan Plugins in \
-                                 the MIXER CHAIN window)"
+                                 one of the folders below, or add its folder there)"
                     })
                     .weak()
                     .small(),
@@ -42465,29 +42464,81 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
             .color(Color32::YELLOW),
         );
     }
-    ui.label(RichText::new("Plugin folders:").strong());
-    for d in crate::vsthost::default_vst_dirs() {
+    // v1066 (card t_add6f3ce): the plugin-folder list is managed IN PLACE —
+    // the same renderer the MIXER CHAIN window paints (Add folder… and a
+    // per-folder ×); the system defaults list read-only. No rescan button
+    // here (v980: the chain window owns that seam) — add/remove trigger one.
+    plugin_folders_block(ui, app, true, |_, _| {});
+}
+
+/// v1066 (card t_add6f3ce): THE plugin-folder list renderer, shared by the
+/// MIXER CHAIN window and the synth picker (both scan the same
+/// `app.vst_dirs`). Caption row = "Plugin folders:" + "Add folder…" + whatever
+/// the caller puts in `extra` (the chain window's Rescan Plugins); below it the
+/// read-only system defaults (`show_defaults`), the editable user list with a
+/// per-folder ×, and the scan note. Add/remove echo `plugin folder
+/// added/removed · <dir> · rescanning` and clear `vst_scanned`.
+fn plugin_folders_block(
+    ui: &mut egui::Ui,
+    app: &mut App,
+    show_defaults: bool,
+    extra: impl FnOnce(&mut egui::Ui, &mut App),
+) {
+    // v1027: the caption SHARES the Add/Rescan row (zero added rows).
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Plugin folders:");
+        if ui
+            .button("Add folder\u{2026}")
+            .on_hover_text("add a script folder to the search path")
+            .clicked()
+        {
+            let mut dlg = rfd::FileDialog::new().set_title("VST folder");
+            if let Some(d) = app.pick_dir("vst") {
+                dlg = dlg.set_directory(d);
+            }
+            if let Some(p) = dlg.pick_folder() {
+                app.note_dir("vst", &p);
+                let d = p.to_string_lossy().into_owned();
+                if !app.vst_dirs.contains(&d) {
+                    app.status =
+                        format!("plugin folder added \u{b7} {d} \u{b7} rescanning");
+                    app.vst_dirs.push(d);
+                    app.vst_scanned = false;
+                }
+            }
+        }
+        extra(ui, app);
+    });
+    if show_defaults {
+        for d in crate::vsthost::default_vst_dirs() {
+            ui.label(
+                RichText::new(d.display().to_string())
+                    .monospace()
+                    .small()
+                    .weak(),
+            );
+        }
+    } else if app.vst_dirs.is_empty() {
         ui.label(
-            RichText::new(d.display().to_string())
-                .monospace()
-                .small()
-                .weak(),
+            RichText::new("(standard system folders only)")
+                .weak()
+                .small(),
         );
     }
-    for d in &app.vst_dirs {
-        ui.label(RichText::new(d.as_str()).monospace().small().weak());
+    for (i, d) in app.vst_dirs.clone().iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(d).monospace().small());
+            if ui
+                .small_button("\u{d7}")
+                .on_hover_text("Remove this folder")
+                .clicked()
+            {
+                app.vst_dirs.remove(i);
+                app.vst_scanned = false;
+                app.status = format!("plugin folder removed \u{b7} {d} \u{b7} rescanning");
+            }
+        });
     }
-    // v980 (card t_9f063755): the picker's duplicate "Rescan Plugins"
-    // button is RETIRED — the MIXER CHAIN window's Rescan Plugins is the
-    // one rescan seam (same app.vst_rescan() Cmd), and this window already
-    // delegates plugin-folder management there (the hint below).
-    ui.label(
-        RichText::new(
-            "add your own folders to the list in the MIXER CHAIN window \u{b7} rescan plugins there",
-        )
-        .weak()
-        .small(),
-    );
     if !app.vst_note.is_empty() {
         ui.label(RichText::new(&app.vst_note).weak().small());
     }
@@ -47686,31 +47737,10 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     ui.separator();
 
     // --- plugin scan folders ---------------------------------------
-    // v1027: the "Plugin folders:" caption SHARES the Add/Rescan row (zero
-    // added rows; was a caption row stacked above the list AND a separate
-    // button row). The list + empty-state hint read below the header row.
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Plugin folders:");
-        if ui
-            .button("Add folder\u{2026}")
-            .on_hover_text("add a script folder to the search path")
-            .clicked()
-        {
-            let mut dlg = rfd::FileDialog::new().set_title("VST folder");
-            if let Some(d) = app.pick_dir("vst") {
-                dlg = dlg.set_directory(d);
-            }
-            if let Some(p) = dlg.pick_folder() {
-                app.note_dir("vst", &p);
-                let d = p.to_string_lossy().into_owned();
-                if !app.vst_dirs.contains(&d) {
-                    app.status =
-                        format!("plugin folder added \u{b7} {d} \u{b7} rescanning");
-                    app.vst_dirs.push(d);
-                    app.vst_scanned = false;
-                }
-            }
-        }
+    // v1066: ONE shared renderer (plugin_folders_block) — the synth picker
+    // paints the same block. Only the chain window adds its Rescan Plugins
+    // button (the one rescan seam, v980) into the caption row.
+    plugin_folders_block(ui, app, false, |ui, app| {
         if ui
             .button("Rescan Plugins")
             .on_hover_text("re-scan the plugin folders \u{b7} use after installing or removing one")
@@ -47719,30 +47749,6 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             app.vst_rescan();
         }
     });
-    if app.vst_dirs.is_empty() {
-        ui.label(
-            RichText::new("(standard system folders only)")
-                .weak()
-                .small(),
-        );
-    }
-    for (i, d) in app.vst_dirs.clone().iter().enumerate() {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(d).monospace().small());
-            if ui
-                .small_button("×")
-                .on_hover_text("Remove this folder")
-                .clicked()
-            {
-                app.vst_dirs.remove(i);
-                app.vst_scanned = false;
-                app.status = format!("plugin folder removed \u{b7} {d} \u{b7} rescanning");
-            }
-        });
-    }
-    if !app.vst_note.is_empty() {
-        ui.label(RichText::new(&app.vst_note).weak().small());
-    }
     ui.separator();
     ui.label(
         RichText::new(
@@ -87619,8 +87625,9 @@ mod tests {
     fn v86_plugin_hover_region_scan() {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        const REGIONS: [&str; 8] = [
+        const REGIONS: [&str; 9] = [
             "fn chain_win_body(",
+            "fn plugin_folders_block(",
             "fn arrow_button(",
             "fn synth_pick_body(",
             "fn strip_synth_row(",
@@ -132388,6 +132395,10 @@ mod v711_chain_latency_pins;
 #[cfg(test)]
 #[path = "ui/v1027_chain_header_tests.rs"]
 mod v1027_chain_header_pins;
+// v1066: shared plugin-folders renderer pins (chain window + synth picker).
+#[cfg(test)]
+#[path = "ui/v1066_plugin_folders_tests.rs"]
+mod v1066_plugin_folders_pins;
 // v1032: chain / synth picker / rack overlap sweep pins.
 #[cfg(test)]
 #[path = "ui/v1032_panels_overlap_tests.rs"]
