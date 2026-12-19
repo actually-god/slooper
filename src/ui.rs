@@ -132526,8 +132526,8 @@ mod tests {
     // v1078: MIXER CHAIN control-style sweep (card t_23749165).
     include!("ui/v1078_chain_style_tests.rs");
 
-    // v1082: SYNTHS picker control-style sweep (card t_98630301).
-    include!("ui/v1082_synth_pick_style_tests.rs");
+    // v1084: SYNTHS picker control-style sweep (card t_98630301).
+    include!("ui/v1084_synth_pick_style_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
