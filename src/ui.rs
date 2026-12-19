@@ -132596,3 +132596,8 @@ mod v1033_overlap_pins;
 #[cfg(test)]
 #[path = "ui/v1054_sweep_hover_tests.rs"]
 mod v1054_sweep_hover_pins;
+
+// v1068 (card t_aa6b2b50): space_echo knob captions never overlap.
+#[cfg(test)]
+#[path = "ui/v1068_space_echo_caption_tests.rs"]
+mod v1068_space_echo_caption_pins;
