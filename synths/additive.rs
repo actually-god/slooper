@@ -194,7 +194,7 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
     v.note = note;
     v.held = true;
     v.stage = Stage::Attack;
-    v.freq = 440.0 * (2.0f64).powf((slooper_vnote(note) - 69.0) / 12.0);
+    v.freq = slooper_a4_hz() * (2.0f64).powf((slooper_vnote(note) - 69.0) / 12.0);
     v.vel = (vel.max(1) as f64 / 127.0).powf(0.6);
     v.press = 0.0;
     // Random start phases: stacked sines at phase 0 sum to a huge transient.
@@ -314,7 +314,7 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             if form_amt > 0.001 && form_hz > 1.0 {
                 // Gaussian formant bell; profile-space reference pitch is
                 // A4 so the bell sits at a fixed reference frequency.
-                let f = k as f64 * 440.0;
+                let f = k as f64 * slooper_a4_hz();
                 let w = (form_hz / 3.0).max(40.0);
                 let d = (f - form_hz) / w;
                 l *= (1.0 + (form_amt * 4.0) * (-d * d).exp()) as f32;
