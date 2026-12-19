@@ -76,6 +76,30 @@ fn v1009_isolate(app: &mut App) {
     app.show_drums = false;
 }
 
+/// Settle the ASYNCHRONOUS boot notice before diffing (v251/v1006 flake
+/// class, card t_872a6396): under `SLOOPER_NULL_AUDIO` the audio manager
+/// thread sends ONE `Evt::Unavailable("null audio ...")` and exits; the
+/// construction drain can miss it under CI load, so it lands in `status`
+/// during a later frame of ONE of the two diffed apps and its status-bar
+/// glyph then counts as the float's "own" content (PR #776 CI: it overlapped
+/// "New sub-folder" at 1440x853). Drain until observed (bounded 10 s) so both
+/// apps paint the same, final status line.
+fn v1009_settle_boot_notice(app: &mut App) {
+    let t0 = std::time::Instant::now();
+    loop {
+        app.drain_events();
+        if app.status.contains("null audio") {
+            return;
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(10),
+            "boot `Unavailable` event never arrived: {:?}",
+            app.status
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// The float's own galleys: open frame minus baseline frame.
 fn v1009_own(
     label: &str,
@@ -86,11 +110,13 @@ fn v1009_own(
     let ctx = egui::Context::default();
     let mut closed = headless_app(&format!("v1009c-{label}"));
     v1009_isolate(&mut closed);
+    v1009_settle_boot_notice(&mut closed);
     base(&mut closed);
     let base_t = v1009_settle(&mut closed, &ctx, sz);
     let ctx2 = egui::Context::default();
     let mut open = headless_app(&format!("v1009o-{label}"));
     v1009_isolate(&mut open);
+    v1009_settle_boot_notice(&mut open);
     seed(&mut open);
     let t = v1009_settle(&mut open, &ctx2, sz);
     t.into_iter()
