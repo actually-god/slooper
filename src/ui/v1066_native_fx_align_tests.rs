@@ -139,13 +139,19 @@ fn spread(v: &[f64]) -> f64 {
 #[test]
 fn v1066_native_fx_stock_rows_share_one_column() {
     let mut checked = 0;
-    for sz in [egui::vec2(1440.0, 853.0), egui::vec2(853.0, 853.0)] {
+    // default (1440), the 853 px window, and the FX body floor (412 = FX_BODY_MIN_W).
+    for sz in [egui::vec2(1440.0, 853.0), egui::vec2(853.0, 853.0), egui::vec2(412.0, 853.0)] {
         for (stem, src) in bundled() {
             let Some((rail_x, box_x, cap_x)) = stock_cols(&stem, &src, sz) else { continue };
             if rail_x.len() < 2 {
                 continue;
             }
             checked += 1;
+            // No overlap along the row: rail (100 px) < value box (48 px) < caption.
+            let rail_r = rail_x[0] + 100.0;
+            assert!(rail_r <= box_x[0] + 0.5, "{stem}@{}: rail ends {rail_r} before the value box {:?}", sz.x, box_x[0]);
+            assert!(box_x[0] + f64::from(crate::kit::FX_VALUE_BOX_W) <= cap_x[0] + 0.5, "{stem}@{}: value box clear of its caption (box {:?}, caption {:?})", sz.x, box_x[0], cap_x[0]);
+            eprintln!("DIAG {stem}@{}: rail_x={:.1} box_x={:.1} cap_x={:.1} rows={} spreads rail/box/cap = {:.2}/{:.2}/{:.2}", sz.x, rail_x[0], box_x[0], cap_x[0], rail_x.len(), spread(&rail_x), spread(&box_x), spread(&cap_x));
             assert!(spread(&rail_x) <= 1.0, "{stem}@{}: rails one column: {rail_x:?}", sz.x);
             assert!(spread(&box_x) <= 1.0, "{stem}@{}: value boxes one column: {box_x:?}", sz.x);
             assert_eq!(cap_x.len(), rail_x.len(), "{stem}@{}: every row has a caption: {cap_x:?}", sz.x);
