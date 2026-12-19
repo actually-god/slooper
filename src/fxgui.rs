@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use egui::{
     Align2, Checkbox, Color32, ComboBox, FontId, Id, Painter, Pos2, Rect, RichText, Sense, Slider,
-    Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::fx::{self, EffectDesc, GuiApiV1, GuiFrameV1, ParamDesc};
@@ -440,9 +440,16 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
         }
         // v29/v53 contract: fixed-width slider, kit tooltip, raw click
         // gestures instead of the drag-killing same-id click union.
+        // v1065: the clip-properties sliders (gain / fades) paint the
+        // trailing fill; the FX rows did not. Set on the visuals BEFORE the
+        // knob skin scope so a `replace` skin (which forces it off for its
+        // own 3 px track) still wins.
+        let old_fill = ui.visuals().slider_trailing_fill;
+        ui.visuals_mut().slider_trailing_fill = true;
         let r = crate::ui::App::skin_scope_readout(ui, "knob", |ui| {
-            ui.add_sized(Vec2::new(150.0, 0.0), sl.text(spec.label))
+            ui.add_sized(Vec2::new(150.0, crate::kit::CLIP_SLIDER_H), sl.text(spec.label))
         });
+        ui.visuals_mut().slider_trailing_fill = old_fill;
         probe_record(spec.label, r.rect);
         let tip = if spec.gestures {
             kit_tip(spec.label, *v, spec.v_min, spec.v_max, spec.unit)
@@ -787,7 +794,11 @@ extern "C" fn tr_slider(
     // mapping drag to value ("sliders fixed in place"). Click gestures
     // come from raw input under the hover guard instead; the slider
     // never senses clicks, so neither gesture can double-fire.
+    // v1065: trailing fill like the clip sliders / param rows (see param_row).
+    let old_fill = br.ui.visuals().slider_trailing_fill;
+    br.ui.visuals_mut().slider_trailing_fill = true;
     let r = crate::ui::App::skin_scope_readout(br.ui, "knob", |ui| ui.put(rect, sl));
+    br.ui.visuals_mut().slider_trailing_fill = old_fill;
     let (rmb, dbl) = if r.hovered() {
         br.ui.input(|i| {
             (
@@ -968,10 +979,10 @@ fn with_no_wrap<T>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> T) -> T {
 
 extern "C" fn tr_button(ctx: *mut c_void, x: f32, y: f32, w: f32, label: *const c_char) -> u32 {
     let br = unsafe { &mut *(ctx as *mut Bridge) };
-    let rect = Rect::from_min_size(br.pos(x, y), Vec2::new(w.max(24.0), 20.0));
+    let rect = Rect::from_min_size(br.pos(x, y), Vec2::new(w.max(24.0), crate::kit::TB_BTN_H));
     let label = cstr(label);
     let r = with_no_wrap(br.ui, |ui| {
-        ui.put(rect, egui::Button::new(RichText::new(label.clone()).small()))
+        ui.put(rect, egui::Button::new(crate::kit::chip(label.clone())))
     });
     probe_record(&label, r.rect);
     if r.hovered() {
@@ -1004,7 +1015,7 @@ extern "C" fn tr_checkbox(
     // "checkboxes overlap and are misaligned" report. The strip contract is
     // a TOP-LEFT anchor, like `button`: lay the checkbox out left-to-right,
     // vertically centred, inside a 20 px band starting at (x, y).
-    let row = Rect::from_min_size(br.pos(x, y), Vec2::new(320.0, 20.0));
+    let row = Rect::from_min_size(br.pos(x, y), Vec2::new(320.0, crate::kit::TB_BTN_H));
     let r = with_no_wrap(br.ui, |ui| {
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -1162,7 +1173,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
         // own text ("select…" / "— none saved —") and the Save/Delete
         // hovers still name what the row is.
         if crate::theme::surface_bool("fx.preset_label", true) {
-            ui.label(RichText::new("user preset").weak().small());
+            ui.label(crate::kit::dialog_note("user preset"));
         }
         let status = if ed.preset_list.is_empty() {
             "— none saved —".to_string()
@@ -1193,14 +1204,13 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
                 }
             });
         });
-        ui.add_sized(
-            [110.0, 0.0],
-            TextEdit::singleline(&mut ed.preset_name)
-                .hint_text("new preset name")
-                .font(egui::TextStyle::Small),
-        );
+        // v1065 (card t_747a4ba4, UI sweep native-fx-style, law 6/7): the name
+        // box is the shared `kit::dialog_field` (13 px like the hosted
+        // PARAMETERS preset bar and every dialog box). It was a Small-font
+        // twin: the typed text painted 9 px while its own hint painted 13 px.
+        crate::kit::dialog_field(ui, &mut ed.preset_name, 110.0, false, Some("new preset name"));
         if ui
-            .button(RichText::new("Save").small())
+            .button(crate::kit::chip("Save"))
             .on_hover_text("save current settings as a new preset")
             .clicked()
         {
@@ -1210,7 +1220,10 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
         // Keep Delete hoverable; without a selection it explains what to do.
         let have_sel = ed.preset_sel.is_some();
         if ui
-            .button(RichText::new("Delete").small())
+            // v1065: the destructive slot wears the kit DESTROY identity,
+            // exactly like presetbar's in-picker delete (v181 TS-025 R6 —
+            // twins must not drift). 4.31:1 on the 60-gray button fill.
+            .button(crate::kit::chip("Delete").color(crate::kit::active_palette().destroy))
             .on_hover_text(if have_sel {
                 "delete the selected preset file"
             } else {
@@ -1231,7 +1244,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
     // seeded into the user-preset folder (fx::seed_builtin_presets) and
     // arrive in the very combo above, load/save/delete like any preset.
     if !ed.preset_msg.is_empty() {
-        ui.label(RichText::new(&ed.preset_msg).weak().small());
+        ui.label(crate::kit::dialog_note(&ed.preset_msg));
     }
 }
 
@@ -1410,7 +1423,7 @@ fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
     // reads as a header line (v594/v1008/v1011 family: stacked separators
     // retire with the rows they bracketed).
     if let Some(d) = ed.desc.description.as_deref() {
-        ui.label(RichText::new(d).weak().small());
+        ui.label(crate::kit::dialog_note(d));
     }
     if ed.desc.params.is_empty() {
         ui.label(RichText::new("This effect has no parameters.").weak());
