@@ -48225,12 +48225,20 @@ fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
                 true,
             ),
         };
-        let r = ui.label(RichText::new(state).weak().small().color(if warn {
-            // v177: the ONE warning-indicator token (ts-028 filed row).
-            crate::kit::active_palette().warn
-        } else {
-            COL_BIND_IDLE_TXT
-        }));
+        // v1072 (card t_b0d23e4c, law 6/7): the base recipe was the
+        // spelled-out weak+small twin of kit::dialog_note (v1037) —
+        // the same swap sibling v1070 did on the BINDINGS window. The state
+        // colour override stays: warn = the ONE warning-indicator token
+        // (v177, ts-028 filed row), idle = COL_BIND_IDLE_TXT (the v540 named
+        // home, design_audit-frozen). Paint-identical: dialog_note IS the
+        // recipe, so the status line keeps its exact pixels.
+        let r = ui.label(
+            crate::kit::dialog_note(state).color(if warn {
+                crate::kit::active_palette().warn
+            } else {
+                COL_BIND_IDLE_TXT
+            }),
+        );
         r.on_hover_text(
             "the audio thread reads the JACK port slooper:midi_in and listens on \
                      every channel; every remote MIDI port that appears is linked to it \
@@ -48288,14 +48296,14 @@ fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
 
     if !app.midi_sources.is_empty() && wide {
         ui.add_space(4.0);
-        ui.label(
-            RichText::new("sources auto-linked to slooper:midi_in")
-                .weak()
-                .small(),
-        );
+        // v1072 (law 6/7): one kit note constructor, like the BINDINGS
+        // captions (sibling v1070). Zero px/tone change: dialog_note IS
+        // this recipe.
+        ui.label(crate::kit::dialog_note("sources auto-linked to slooper:midi_in"));
         for s in &app.midi_sources {
-            ui.label(RichText::new(format!("  {s}")).weak().small().monospace())
-                .on_hover_text(
+            // v1072 (law 6/7): the monospace twin of dialog_note (v1064) —
+            // zero px/tone change: note_mono IS this recipe.
+            ui.label(crate::kit::note_mono(format!("  {s}"))).on_hover_text(
                     "remote MIDI port auto-linked to slooper:midi_in by \
                      the audio thread \u{b7} messages from it land in the \
                      log below AND drive bindings live",
@@ -132115,6 +132123,9 @@ mod tests {
 
     // v1070: MIDI BINDINGS control-style sweep (card t_1eafaaad).
     include!("ui/v1070_midi_bindings_style_tests.rs");
+
+    // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
+    include!("ui/v1072_midi_monitor_style_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");

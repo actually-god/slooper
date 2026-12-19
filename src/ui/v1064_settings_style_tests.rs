@@ -265,7 +265,7 @@ fn v1064_settings_use_the_kit_chrome() {
     );
     assert_eq!(
         prod.matches(concat!("kit::note_", "mono(")).count(),
-        3,
-        "disabled-device ids + the two port lists"
+        4,
+        "disabled-device ids + the two port lists + the MIDI MONITOR source rows (v1072)"
     );
 }
