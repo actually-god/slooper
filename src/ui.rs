@@ -131651,7 +131651,7 @@ mod tests {
 
     // v1028: SETTINGS / MIDI BINDINGS / MIDI MONITOR scroll-axis sweep.
     include!("ui/v1028_settings_scroll_tests.rs");
-    include!("ui/vtmp_settings_style_inventory.rs"); // TEMP v1064
+    include!("ui/v1064_settings_style_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
