@@ -667,9 +667,16 @@ impl AutoEdit {
 /// notes) win equal-start ties. Takes the roll's fields DISJOINTLY (the
 /// roll body holds closures borrowing other fields). Remaps the selection
 /// across removals and returns the status clause (empty = nothing adjusted).
+/// v1062 (card t_f304a315): the SAME remap also moves the selected curve
+/// point (`sel_nb_pt`: owner removed -> selection dropped, else re-pointed at
+/// the owner's new slot) and discards the prior paint's dot hit targets
+/// (`nb_pts`) — the explicit-delete law of `roll_remove_note_at`, for the
+/// implicit removal inside overlap cleanup.
 fn roll_fix_overlaps(
     pat: &mut Pattern,
     sel_notes: &mut Vec<usize>,
+    sel_nb_pt: &mut Option<(usize, usize)>,
+    nb_pts: &mut Vec<(usize, usize, egui::Pos2)>,
     drag_notes: &mut Vec<(usize, crate::midipat::Note)>,
     changed: &mut bool,
     newest: &[usize],
@@ -680,6 +687,8 @@ fn roll_fix_overlaps(
     }
     if !fix.remap.is_empty() {
         *sel_notes = sel_notes.iter().filter_map(|i| fix.remap.get(*i).copied().flatten()).collect();
+        *sel_nb_pt = sel_nb_pt.and_then(|(j, point)| fix.remap.get(j).copied().flatten().map(|next| (next, point)));
+        nb_pts.clear();
         drag_notes.clear();
     }
     *changed = true;
@@ -5928,6 +5937,8 @@ impl App {
         let adj = roll_fix_overlaps(
             &mut roll.pat,
             &mut roll.sel_notes,
+            &mut roll.sel_nb_pt,
+            &mut roll.nb_pts,
             &mut roll.drag_notes,
             &mut roll.changed,
             &newest,
@@ -8605,7 +8616,7 @@ impl App {
             true,
             RichText::new(title).strong(),
             egui::Id::new(("fxeditor", t, r)),
-            |w| w.resizable(true).default_size([hw + 16.0, hh + 64.0]),
+            |w| w.resizable(true).default_size([hw.max(crate::fxgui::FX_BODY_MIN_W) + 16.0 + egui::style::ScrollStyle::solid().allocated_width(), hh + 64.0]),
             false,
             |app, ui| app.fx_editor_body(ui, t, r),
         );
@@ -18617,7 +18628,7 @@ impl App {
                     }
                 }
                 roll.changed = true;
-                let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &nw) };
+                let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &nw) };
                 self.status = format!(
                     "octave {} \u{b7} {} note(s){}",
                     if octave > 0 { "up" } else { "down" },
@@ -22004,7 +22015,7 @@ impl App {
                 } else if was_move && roll.changed {
                     // v308: the dropped notes win same-pitch ties.
                     let newest = roll.sel_notes.clone();
-                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &newest);
+                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = if was_fresh {
                         "note placed \u{b7} wheel over it = velocity".into()
                     } else {
@@ -22015,7 +22026,7 @@ impl App {
                     }
                 } else if was_resize && roll.changed {
                     let newest = roll.sel_notes.clone();
-                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &newest);
+                    let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = "note length changed \u{b7} drag the yellow caps".into();
                     if !adj.is_empty() {
                         self.status.push_str(&format!(" \u{b7} {adj}"));
@@ -22417,7 +22428,7 @@ impl App {
         }
         roll.sel_notes = idxs.clone();
         roll.changed = true;
-        let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.drag_notes, &mut roll.changed, &idxs);
+        let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &idxs);
         self.status = format!("pasted {} note(s) at the playhead", clip.len());
         if !adj.is_empty() {
             self.status.push_str(&format!(" \u{b7} {adj}"));
@@ -49302,7 +49313,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "Tuning",
-                "tuning edo microtonal divisions octave root scale font pack notation glyph",
+                "tuning edo microtonal divisions octave root scale font pack notation glyph a4 reference pitch hz concert",
             ) {
                 any = true;
                 let n_before = app.edo_n;
@@ -49340,6 +49351,25 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                         .weak()
                         .small(),
                     );
+                });
+                // v1058 (card t_b621b593): the A4 reference — same row idiom
+                // as the EDO divisions above (DragValue, drag or type); the
+                // clamp authority is `tune::sanitize_ref` (commit block below).
+                ui.horizontal(|ui| {
+                    ui.label("A4 reference:");
+                    ui.add(
+                        egui::DragValue::new(&mut app.a4_ref)
+                            .range(crate::tune::A4_MIN_HZ..=crate::tune::A4_MAX_HZ)
+                            .speed(0.1)
+                            .fixed_decimals(1)
+                            .suffix(" Hz"),
+                    )
+                    .on_hover_text(format!(
+                        "the pitch of A4 in Hz ({}\u{2013}{}) \u{b7} drag or type \u{b7} default {:.1} (concert pitch); retunes every note live",
+                        crate::tune::A4_MIN_HZ,
+                        crate::tune::A4_MAX_HZ,
+                        crate::tune::A4_DEFAULT_HZ
+                    ));
                 });
                 if app.edo_n == 12 {
                     ui.label(
@@ -49494,10 +49524,11 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     crate::tune::set_ref(app.a4_ref);
                     app.save_config();
                     app.status = format!(
-                        "tuning: {}-EDO, root {} ({:.2} cents/step) \u{2014} saved",
+                        "tuning: {}-EDO, root {} ({:.2} cents/step), A4 {:.1} Hz \u{2014} saved",
                         app.edo_n,
                         crate::tune::std_name(app.edo_root as i32),
-                        1200.0 / app.edo_n.max(1) as f64
+                        1200.0 / app.edo_n.max(1) as f64,
+                        app.a4_ref
                     );
                 }
             }
@@ -77829,6 +77860,83 @@ mod tests {
         assert_eq!(r.pat.note_bends[ci].pts[1].c, None, "a wheel over the deleted dot must not edit the surviving note");
     }
 
+    /// v1062 (card t_f304a315) rig: notes 52/64/68 on ONE tick, the two upper
+    /// ones carrying curves (2nd points +100 / -100 cents), both selected,
+    /// pitch 64's second point grabbed. Returns the grabbed dot's center.
+    fn v1062_rig(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+        v386_rig(app, ctx);
+        {
+            let r = app.piano_roll.as_mut().unwrap();
+            r.pat.notes = vec![v386_note(52, 0, 480), v386_note(64, 0, 480), v386_note(68, 0, 480)];
+            for (i, cents) in [(1, 100.0), (2, -100.0)] {
+                r.pat.notes[i].bend = Some(r.pat.note_bends.len() as u32);
+                r.pat.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, cents)]));
+            }
+            r.pat.bake_bends();
+            r.sel_notes = vec![1, 2];
+        }
+        frame(app, ctx, vec![]);
+        let dot = app.piano_roll.as_ref().unwrap().nb_pts.iter()
+            .find(|&&(note, point, _)| (note, point) == (1, 1))
+            .expect("pitch 64's second point painted").2;
+        click_pt(app, ctx, dot);
+        let r = app.piano_roll.as_mut().unwrap();
+        assert_eq!(r.sel_nb_pt, Some((1, 1)), "grabbed pitch 64's second point");
+        assert_eq!(r.sel_notes, vec![1, 2]);
+        r.focused = true;
+        dot
+    }
+
+    #[test]
+    fn v1062_roll_curve_point_follows_note_after_overlap_removal() {
+        let mut app = headless_app("v1062follow");
+        let ctx = egui::Context::default();
+        v1062_rig(&mut app, &ctx);
+        // PageDown: 64 -> 52 ties the resident 52 on the same tick; the moved
+        // note wins, the old slot 0 is removed, both movers shift down a slot.
+        let mods = egui::Modifiers::NONE;
+        frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::PageDown, mods), key_up(egui::Key::PageDown, mods)]);
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let pitches: Vec<_> = r.pat.notes.iter().map(|n| n.note).collect();
+        assert_eq!(pitches, vec![52, 56], "the resident 52 lost its tie: {}", app.status);
+        assert!(app.status.contains("replaced 1 overlapping"), "overlap echo kept: {}", app.status);
+        assert_eq!(r.sel_notes, vec![0, 1]);
+        assert_eq!(r.sel_nb_pt, Some((0, 1)), "the point stays on the MOVED note (slot 0), not the other moved curve");
+        assert!(galley_at_last(&mut app, &ctx, "curve type:").is_some(), "the curve-type strip stays up");
+        click_last(&mut app, &ctx, "rush");
+        let p = &app.piano_roll.as_ref().unwrap().pat;
+        let shape = |i: usize| p.note_bends[p.notes[i].bend.unwrap() as usize].pts[1].c;
+        assert_eq!((shape(0), shape(1)), (Some(-0.75), None), "the strip edits the moved 52 (old 64), not the 56 (old 68)");
+        assert_eq!(p.note_bends[p.notes[0].bend.unwrap() as usize].pts[1].cents, 100.0, "curves travel with their notes");
+    }
+
+    #[test]
+    fn v1062_overlap_removal_invalidates_stale_curve_dots() {
+        let mut app = headless_app("v1062dots");
+        let ctx = egui::Context::default();
+        let dot = v1062_rig(&mut app, &ctx);
+        // Keyboard processing precedes the dot-wheel router in roll_pass: a
+        // notch queued over the OLD dot in the same frame as the nudge must
+        // find no stale hit target (slot 1 now holds a different note's curve).
+        let mods = egui::Modifiers::NONE;
+        frame_keys(&mut app, &ctx, vec![
+            key_ev(egui::Key::PageDown, mods), key_up(egui::Key::PageDown, mods),
+            moved(dot), egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: mods,
+            },
+        ]);
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!(r.pat.notes.iter().map(|n| n.note).collect::<Vec<_>>(), vec![52, 56]);
+        for i in 0..2 {
+            let ci = r.pat.notes[i].bend.unwrap() as usize;
+            assert_eq!(r.pat.note_bends[ci].pts[1].c, None, "slot {i}: a wheel over a stale dot must not bend a curve");
+        }
+    }
+
     #[test]
     fn v1002_roll_sweep_crosses_one_tick_notes_between_pixel_samples() {
         let mut app = headless_app("v1002thin");
@@ -96888,6 +96996,49 @@ mod tests {
         app.mcp_apply_setting("edo_n", &cfg).unwrap();
         assert_eq!(crate::tune::get().0, crate::tune::EDO_MAX, "clamp via set");
         crate::tune::set(back.0, back.1);
+    }
+
+    // ---- v1058 (card t_b621b593): Settings ▸ Tuning ▸ A4 reference input ----
+
+    #[test]
+    fn v1058_settings_a4_reference_input_renders_commits_and_persists() {
+        // THE gesture through the real widget: the row paints with the
+        // default 440.0 Hz, a click + typed "432" + Enter commits through
+        // the section's save flow -> app field, the live atomic (the one
+        // truth every synth/plugin seam reads), Config snapshot, and the
+        // status echo. Filter keywords reach the section; garbage clamps.
+        let back = crate::tune::get_ref();
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let mut app = headless_app("v1058a4");
+        let ctx = egui::Context::default();
+        app.show_settings = true;
+        app.sett_filter = "tuning".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "A4 reference:").is_some(), "label paints");
+        let at = galley_at(&mut app, &ctx, "440.0").expect("default 440.0 renders");
+        assert_eq!(app.a4_ref, 440.0, "default model value");
+        // click -> focus the DragValue's text edit, type, commit
+        v172_click(&mut app, &ctx, at.center());
+        type_into_focused(&mut app, &ctx, "432");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.a4_ref, 432.0, "typed edit commits to the app field");
+        assert_eq!(crate::tune::get_ref(), 432.0, "live atomic republished (audible)");
+        assert_eq!(app.config_snapshot().a4_ref, 432.0, "Config carries it (persists)");
+        assert!(app.status.contains("A4 432.0 Hz"), "status echo: {}", app.status);
+        assert!(
+            galley_at(&mut app, &ctx, "432.0").is_some(),
+            "the box now shows the edited value"
+        );
+        assert!(galley_at(&mut app, &ctx, " Hz").is_some(), "the unit suffix paints");
+        // the filter keywords reach the row from the pitch vocabulary
+        app.sett_filter = "a4".into();
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "A4 reference:").is_some(), "found by 'a4'");
+        app.sett_filter = "zzqtuning".into();
+        frame(&mut app, &ctx, vec![]);
+        assert!(galley_at(&mut app, &ctx, "A4 reference:").is_none(), "hides with the section");
+        crate::tune::set_ref(back);
     }
 
     // ---- v166 (card t_cdca60c1): EDO note labels on every surface ----
@@ -132273,6 +132424,11 @@ mod v1034_native_fx_header_pins;
 #[cfg(test)]
 #[path = "ui/v1045_native_fx_overlap_tests.rs"]
 mod v1045_native_fx_overlap_pins;
+
+// v1046: native effect window scroll pins (card t_e3f1c6f5).
+#[cfg(test)]
+#[path = "ui/v1046_native_fx_scroll_tests.rs"]
+mod v1046_native_fx_scroll_pins;
 
 // v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
 #[cfg(test)]
