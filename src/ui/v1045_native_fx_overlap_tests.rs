@@ -455,7 +455,9 @@ fn v1045_native_fx_overlap_sweep() {
                 let tag = format!("{stem}-{label}-{wl}-bottom");
                 let fits = fx_fits(&ctx);
                 let (n, mut defs) = audit(&tag, &t, &hidden, fits);
-                assert!(n >= 4, "{tag}: fx-ownership floor, got {n}");
+                // v1046: scrolled to the bottom of an overflowing body only
+                // the last rows remain in the viewport.
+                assert!(n >= if fits { 4 } else { 2 }, "{tag}: fx-ownership floor, got {n}");
                 failures.append(&mut defs);
             }
         }
