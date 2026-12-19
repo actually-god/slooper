@@ -1135,6 +1135,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// v1069 (card t_c09e8520, doc § 9 law 9.3a): the ORDER contract the
+    /// `placed[]` indices in `v301_igraph_layout_geometry_and_edges_anchor_on_rows`
+    /// lean on, stated explicitly — a future layout change that reorders
+    /// columns fails HERE instead of passing silently. `layout()` places
+    /// [source devices | instances (Self first, then snapshot order) | sink
+    /// devices], each group stable in snapshot order, and the placed order
+    /// matches the painted left→right x order. The v1063 pin covers
+    /// anchors/side-of-instances; nothing covered the full column order.
+    #[test]
+    fn v1069_igraph_column_order_contract() {
+        use crate::igraph::{NodePort, PortKind};
+        let np = |s: &str, out: bool, kind| NodePort { short: s.into(), is_output: out, kind, physical: true };
+        let mut snap = mock_snapshot();
+        // carla (2): audio INPUTS only -> sink side; kbd (3): MIDI OUT -> source side.
+        snap.nodes[2].ports = vec![np("in_1", false, PortKind::Audio)];
+        snap.nodes[3].ports = vec![np("out", true, PortKind::Midi)];
+        snap.edges.push(edge(2, "in_1", 1, "in1", EdgeKind::Audio)); // carla wired -> owns a device column
+        let mut cols = columns(&snap, true, false);
+        cols.extend(device_columns(&snap, true));
+        let (placed, _, _) = layout(&snap, cols, false);
+        // 9.3a order: source device (3), instances Self-then-snapshot (0, 1), sink (2).
+        let order = placed.iter().map(|p| p.col.node).collect::<Vec<_>>();
+        assert_eq!(order, [3, 0, 1, 2], "law 9.3a column order: source devices, Self first, snapshot order, sink devices");
+        // the placed order IS the painted order: left-to-right non-decreasing x.
+        for w in placed.windows(2) {
+            assert!(w[0].rect.min.x <= w[1].rect.min.x, "placed[] order matches the left→right paint order");
+        }
+        // instance-only model (what the v301 geometry pin lays out): instances
+        // keep Self-first + snapshot order, never interleaved with devices.
+        let (placed, _, _) = layout(&snap, columns(&snap, false, false), false);
+        assert_eq!(placed.iter().map(|p| p.col.node).collect::<Vec<_>>(), [0, 1], "instance-only order: Self first, then snapshot order");
+        // stability: a new sibling appended to the snapshot lands AFTER the
+        // existing instances (group order is stable, not reordered).
+        snap.nodes.push(node("slooper-300", NodeKind::Sibling, 300));
+        snap.edges.push(edge(1, "out1", 4, "in0", EdgeKind::Audio));
+        let mut cols = columns(&snap, false, false);
+        cols.extend(device_columns(&snap, false));
+        let (placed, _, _) = layout(&snap, cols, false);
+        let inst = placed.iter().filter(|p| snap.nodes[p.col.node].kind != NodeKind::External).map(|p| p.col.node).collect::<Vec<_>>();
+        assert_eq!(inst, [0, 1, 4], "snapshot order is stable within the instance group");
+    }
+
     /// Hover: the nearest edge within the pick radius wins; the tooltip
     /// names the FULL ports (ASCII arrow — arrows are tofu glyphs).
     #[test]
