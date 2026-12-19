@@ -124324,6 +124324,12 @@ mod tests {
     // window-side surface — a FLOATING column mixer used to hide them
     // under itself (they rode the Background l1 layer) --------------
 
+    /// (egui's back-to-front layer order, per-layer (bounds, fill) rects).
+    type V1056Layers = (
+        Vec<egui::LayerId>,
+        std::collections::HashMap<egui::LayerId, Vec<(egui::Rect, egui::Color32)>>,
+    );
+
     /// One frame; per layer, every Rect shape that layer holds THAT frame
     /// as (bounds, fill) — read inside the run, before egui drains the
     /// graphics (the v820_layers pattern, fill-preserving). The three
@@ -124333,10 +124339,7 @@ mod tests {
         app: &mut App,
         ctx: &egui::Context,
         hover: Option<egui::Pos2>,
-    ) -> (
-        Vec<egui::LayerId>,
-        std::collections::HashMap<egui::LayerId, Vec<(egui::Rect, egui::Color32)>>,
-    ) {
+    ) -> V1056Layers {
         let mut order = Vec::new();
         let mut shapes = std::collections::HashMap::new();
         let mut out = ctx.run_ui(
