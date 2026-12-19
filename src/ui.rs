@@ -33069,6 +33069,11 @@ const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
 /// v1071 (card t_6011f1f7): ctx temp-data key of the MIXER CHAIN body scroll
 /// extent (content, viewport), read by the v1071 pin.
 const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
+/// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
+/// outer viewport height published for the folder list's fill height, and the
+/// (content, viewport) extent read by the v1073 pin.
+const RACK_VIEWPORT_H: &str = "rack_viewport_h";
+const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
 /// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
 /// window's natural OUTER size. The body's scroll wrapper replaces the
 /// content-min auto-expand a plain auto-sized `egui::Window` relied on
@@ -34782,7 +34787,7 @@ fn mixer_window_body(ui: &mut egui::Ui, app: &mut App) {
 
 fn window_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     body_clipped(ui, |ui| match idx {
-        0 => rack_body(ui, app),
+        0 => rack_win_scrolled(ui, app),
         1 => value_binds_body(ui, app),
         2 => monitor_body(ui, app),
         3 => mixer_window_body(ui, app),
@@ -37567,6 +37572,39 @@ pub(crate) fn rack_arm_extent(paths: &[&str]) {
 pub(crate) static RACK_ROWS_CULLED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// v1073 (card t_fb491afb, UI sweep panels-scroll-c): the ASSET RACK body rides
+/// ONE shared `kit::solid_scroll` (law 6, the v1071 chain idiom): at the
+/// window floor the header row, pinned project section, folder list and
+/// selected-asset toolbar used to clip out of reach with no bar. Bars paint
+/// ONLY on overflow (none at the default open - the folder list takes the
+/// viewport's remaining height, `rack_body`); the width is fenced by the bar's
+/// allocated width so rows truncate instead of sliding under it. The inner
+/// areas (pinned list, folder list) keep their own pre-existing bar style. An
+/// unbounded region paints straight through (the `body_clipped` rule).
+fn rack_win_scrolled(ui: &mut egui::Ui, app: &mut App) {
+    if !ui.available_size().is_finite() {
+        ui.ctx().data_mut(|d| d.remove::<f32>(egui::Id::new(RACK_VIEWPORT_H)));
+        return rack_body(ui, app);
+    }
+    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+    let vh = ui.available_height();
+    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(RACK_VIEWPORT_H), vh));
+    let inner_scroll = ui.spacing().scroll;
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| a.id_salt("rack_body_scroll").auto_shrink([false, false]),
+        |ui| {
+            ui.spacing_mut().scroll = inner_scroll;
+            ui.set_max_width(w);
+            rack_body(ui, app)
+        },
+    );
+    // Published for the v1073 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new(RACK_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
+    });
+}
+
 /// The asset rack: folders (primary first = recordings land there), one
 /// draggable row per audio file, project-only assets below, and the
 /// selected-asset toolbar (quantize / trim / remove).
@@ -37782,8 +37820,18 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
             });
     }
     ui.add_space(2.0);
-    egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+    // v1073 (card t_fb491afb): under the rack's shared outer scroll
+    // (`rack_win_scrolled`) the folder list keeps the height the viewport has
+    // left, floored at 120 - at the minimum window the header +
+    // pinned section eat the viewport and this floor overflows INTO the outer
+    // bar instead of clipping out of reach.
+    let mut folder_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+    if let Some(vh) = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(RACK_VIEWPORT_H))) {
+        let used = ui.cursor().top() - ui.min_rect().top();
+        let h = (vh - used - ui.spacing().item_spacing.y).max(120.0);
+        folder_area = folder_area.max_height(h).min_scrolled_height(h);
+    }
+    let folder_out = folder_area
                 .show(ui, |ui| {
                     // Snapshot so rows can call &mut App methods (ensure_asset).
                     let snap: Vec<RackRow> = app
@@ -38655,6 +38703,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
                 });
+    if std::env::var("V1073_FOLDER").is_ok() { eprintln!("V1073FOLDER inner {:?} content {:?} offset {:?}", folder_out.inner_rect, folder_out.content_size, folder_out.state.offset); }
 }
 
 /// v200 (card t_f8d94d5c): ONE renderer for a row of the PINNED project-assets
@@ -132583,6 +132632,10 @@ mod v1032_panels_overlap_pins;
 #[cfg(test)]
 #[path = "ui/v1071_chain_scroll_tests.rs"]
 mod v1071_chain_scroll_pins;
+// v1073: asset rack shared-scroll pins.
+#[cfg(test)]
+#[path = "ui/v1073_rack_scroll_tests.rs"]
+mod v1073_rack_scroll_pins;
 
 // v513: main-GUI control-style token pins (private App fields).
 #[cfg(test)]
