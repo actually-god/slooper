@@ -47293,8 +47293,12 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         }
     });
     let n_rows = rows.len();
+    // v1071: the slot list keeps its 210 px viewport INSIDE the body's shared
+    // scroll (min_scrolled_height) - without it the nested area shrank to the
+    // outer viewport's remaining height (64 px at the float floor).
     egui::ScrollArea::vertical()
         .max_height(210.0)
+        .min_scrolled_height(210.0)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             for (k, row) in rows.iter().enumerate() {
