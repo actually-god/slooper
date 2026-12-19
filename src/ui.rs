@@ -132435,6 +132435,11 @@ mod v1046_native_fx_scroll_pins;
 #[path = "ui/v1065_native_fx_style_tests.rs"]
 mod v1065_native_fx_style_pins;
 
+// v1066: native effect window label/control alignment pins (card t_82fc8c0e).
+#[cfg(test)]
+#[path = "ui/v1066_native_fx_align_tests.rs"]
+mod v1066_native_fx_align_pins;
+
 // v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
