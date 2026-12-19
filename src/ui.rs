@@ -8593,7 +8593,7 @@ impl App {
             true,
             RichText::new(title).strong(),
             egui::Id::new(("fxeditor", t, r)),
-            |w| w.resizable(true).default_size([hw + 16.0, hh + 64.0]),
+            |w| w.resizable(true).default_size([hw.max(crate::fxgui::FX_BODY_MIN_W) + 16.0 + egui::style::ScrollStyle::solid().allocated_width(), hh + 64.0]),
             false,
             |app, ui| app.fx_editor_body(ui, t, r),
         );

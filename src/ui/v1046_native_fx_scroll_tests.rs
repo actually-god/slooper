@@ -81,3 +81,23 @@ fn v1046_native_fx_body_scrolls_when_it_cannot_fit() {
         }
     }
 }
+
+/// The DEFAULT-opened window shows NO bar: the opening size (strip floor
+/// `FX_BODY_MIN_W` + body-height hint) covers the whole natural body for
+/// both flavours, so the bars stay dormant until the user shrinks it.
+#[test]
+fn v1046_native_fx_default_window_shows_no_bar() {
+    for (stem, src) in [
+        ("chorus", include_str!("../../effects/chorus.rs")),
+        ("autopan", include_str!("../../effects/autopan.rs")),
+    ] {
+        let (mut app, ctx, idx) = rig(&format!("v1046d-{stem}"), stem, src);
+        let win = app.dyn_rect(idx).expect("fx window rect");
+        let (c, v) = extent(&mut app, &ctx, win);
+        eprintln!("v1046 {stem} default: win {win:?} content {c:?} viewport {v:?}");
+        assert!(
+            c.x <= v.x + 1.0 && c.y <= v.y + 1.0,
+            "{stem}: default-open window fits its body, no bar: {c:?} vs {v:?}"
+        );
+    }
+}
