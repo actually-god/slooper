@@ -82,10 +82,12 @@ numbers drift).
 |---|---|---|
 | arrangement + topbar | 26 / 6 | 15 / 6 |
 | mixer | 100 / 18 | 97 / 18 |
-| plugin editor | 25 / 3 | 19 / 3 |
+| plugin editor | 28 / 3 | 24 / 3 |
 | piano roll (config rows) | 32 / 52 | 31 / 50 |
 
 _v1034 (card t_11da752f, 2026-12-16): plugin editor 24/4 → 25/3 (built-in) and 19/4 → 19/3 (minimal) — the effect window's second header separator retired (one fewer separator; the description caption now sits in the census's control band).
+
+_v1046 (card t_e3f1c6f5, UI sweep native-fx-scroll): plugin editor 25/3 → 28/3 (built-in) and 19/3 → 24/3 (minimal) — the effect window now opens tall enough (and wide enough) for the whole body inside its shared scroll area, so rows the old default height scrolled out of view paint at once; no control was added (measured on the same project state)._
 
 _v1025 (card t_29d2b1d7, 2026-12-16): piano-roll minimal 30→31 — the go-to-start/end
 pair left the grid toolbar for the top bar, freeing ~56 px of that row; under
