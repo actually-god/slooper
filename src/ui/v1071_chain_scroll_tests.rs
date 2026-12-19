@@ -116,7 +116,7 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run
         .expect("chain header galley painted");
     for i in 0..(wheel_v + wheel_h) {
         let d = if i < wheel_v { egui::vec2(0.0, -60.0) } else { egui::vec2(-60.0, 0.0) };
-        last = run_frame(&mut app, &ctx, sz, wheel(anchor, d));
+        run_frame(&mut app, &ctx, sz, wheel(anchor, d));
     }
     last = run_frame(&mut app, &ctx, sz, vec![]);
     let (content, viewport): (egui::Vec2, egui::Vec2) = ctx
