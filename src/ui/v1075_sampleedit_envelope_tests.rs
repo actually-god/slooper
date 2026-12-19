@@ -241,9 +241,9 @@ fn v1075_env_section_rides_kit_chrome() {
         1,
         "ONE curve combo"
     );
-    // 4 values + combo row + closed combo + auto button = 7 hovers; the auto
-    // button's disabled-state hover is its own needle.
-    assert_eq!(active.matches(concat!("on_hover_", "text(")).count(), 7, "every control explains itself");
-    assert_eq!(active.matches(concat!("on_disabled_hover_", "text(")).count(), 1, "disabled auto explains itself");
+    // 4 values + combo row + closed combo + auto button = 7 hovers; v1079
+    // adds the `apply to all` button (+1 hover, +1 disabled hover).
+    assert_eq!(active.matches(concat!("on_hover_", "text(")).count(), 8, "every control explains itself");
+    assert_eq!(active.matches(concat!("on_disabled_hover_", "text(")).count(), 2, "disabled buttons explain themselves");
     assert!(active.contains(concat!("se_auto_", "env(&data")), "auto values come from the shared v445 rule");
 }
