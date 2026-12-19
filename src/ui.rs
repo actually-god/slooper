@@ -3864,6 +3864,12 @@ pub struct App {
     /// runtime truth), and both persist to Config AND the saved project.
     edo_n: u32,
     edo_root: u8,
+    /// v1055 (card t_fbce4948): the app's A4 reference in Hz — sanitized
+    /// on every seam (`tune::sanitize_ref`). The Settings ▸ Tuning input
+    /// (sibling card t_b621b593) edits this; every change republishes
+    /// `crate::tune::set_ref` (the runtime truth) and both persist to
+    /// Config AND the saved project, like the EDO pair above.
+    a4_ref: f64,
     /// v172 (card t_7ca820d3, edo-3): notation font packs. `edo_packs` =
     /// persisted EDO -> pack-name bindings (Config mirror); v336
     /// (card t_76bb6854): an ABSENT 24 falls back to the bundled
@@ -4180,6 +4186,9 @@ impl App {
         // script host callback and the Settings widgets all read this ONE
         // runtime truth (clamped by tune::set).
         crate::tune::set(cfg.edo_n, cfg.edo_root);
+        // v1055 (card t_fbce4948): the saved A4 reference publishes with
+        // it — the same one runtime truth (sanitized by tune::set_ref).
+        crate::tune::set_ref(cfg.a4_ref);
         // v336 (card t_76bb6854): seed the bundled 24-EDO notation pack
         // BEFORE the boot scan (seed law: absent -> seed, stamped ->
         // refresh on difference, the user's own pack -> never touch), then
@@ -4799,6 +4808,7 @@ impl App {
                 .collect(),
             edo_n: cfg.edo_n.clamp(crate::tune::EDO_MIN, crate::tune::EDO_MAX),
             edo_root: cfg.edo_root,
+            a4_ref: crate::tune::sanitize_ref(cfg.a4_ref),
             edo_packs: cfg.edo_packs.clone(),
             edo_pack_infos,
             edo_pack_note,
@@ -5989,16 +5999,22 @@ impl App {
         });
         let t0 = if ed.snap_on {
             let u = quantize::unit_samples_denom(self.sample_rate.max(1), self.bpm(), ed.snap_denom());
-            (raw / u.max(1.0)).round() * u
+            let pitch = u.max(1.0);
+            if ed.snap_custom.is_some() {
+                // Match canvas placement: round the custom line before storing it.
+                ((raw / pitch).round() * pitch).round()
+            } else {
+                (raw / pitch).round() * u
+            }
         } else {
             raw.round()
         };
         self.auto_insert_clip(t0.clamp(0.0, len as f64) as i64);
     }
 
-    /// v630: Ctrl+D on the automation canvas - duplicate the selected node
-    /// one snap unit later (the curve has no playhead: the v363 nudge unit -
-    /// snap denominator, else a beat in bars mode, else 10 ms).
+    /// v630/v1000: Ctrl+D on the automation canvas - duplicate at the next
+    /// custom snap line, or one relative unit later (built-in subdivision,
+    /// else a beat in bars mode, else 10 ms).
     fn auto_duplicate_node(&mut self) {
         if !self.auto_copy_node() {
             return;
@@ -6016,7 +6032,17 @@ impl App {
         } else {
             sr as f64 / 100.0
         };
-        let at = ed.nodes[ed.sel].t + unit.round().max(1.0) as i64;
+        let start = ed.nodes[ed.sel].t;
+        let at = if ed.snap_on && ed.snap_custom.is_some() {
+            // Match custom arrow-nudge: compare the rounded sample, not
+            // the float line, so a freehand start never skips a line.
+            let pitch = unit.max(1.0);
+            let k = (start as f64 / pitch).round();
+            let line = (k * pitch).round() as i64;
+            if line > start { line } else { ((k + 1.0) * pitch).round() as i64 }
+        } else {
+            start + unit.round().max(1.0) as i64
+        };
         self.auto_insert_clip(at);
         if self.status.starts_with("automation: pasted") {
             self.status = self.status.replacen("pasted", "duplicated", 1);
@@ -11019,6 +11045,7 @@ impl App {
             track_bend_ranges: self.track_bend_range.clone(),
             edo_n: self.edo_n,
             edo_root: self.edo_root,
+            a4_ref: self.a4_ref,
             edo_packs: self.edo_packs.clone(),
         }
     }
@@ -11245,6 +11272,12 @@ impl App {
             "edo_root" => {
                 self.edo_root = cfg.edo_root;
                 crate::tune::set(self.edo_n, self.edo_root);
+            }
+            // v1055 (card t_fbce4948): the A4 reference republishes the
+            // live atomic (MCP/apply path = same one truth as the widgets).
+            "a4_ref" => {
+                self.a4_ref = crate::tune::sanitize_ref(cfg.a4_ref);
+                crate::tune::set_ref(self.a4_ref);
             }
             // v172 (card t_7ca820d3): font-pack bindings — re-publish the
             // tune registry lookup (all valid packs are font-installed
@@ -15125,10 +15158,15 @@ impl App {
     /// v174 (TS-020): ONE hover copy for the spectrum panel (both
     /// placements ride it — a forked tooltip drifts, doctrine). v276
     /// (card t_b79d33a3): the copy carries the inspect tools; it YIELDS
-    /// to the hold-click readout while the pointer is armed.
+    /// to the hold-click readout while the pointer is armed. v1053
+    /// (card t_72e54bdc): the legend is HUE-NEUTRAL — v390/S6 made the
+    /// ramp theme-owned (`data.spec_*`) and themes/theme_schema.jsonc
+    /// enforces a strictly luminance-monotone ramp, so the copy speaks
+    /// luminance ("dim = quiet · bright = loud"), never a hue a theme
+    /// may not carry (the shipped analog ramp is amber→cream, no teal).
     const SPEC_HOVER: &str = "live master spectrum \u{b7} 30 Hz\u{2026}20 kHz \
                               (log) \u{d7} equal-width bars \u{d7} \u{2212}120\u{2026}0 dBFS \
-                              \u{b7} teal = quiet \u{b7} warm = loud \
+                              \u{b7} dim = quiet \u{b7} bright = loud \
                               \u{b7} hold left click: freq + level at the cursor \
                               \u{b7} keep peaks: permanent max-hold \u{b7} clear: wipe held peaks";
     /// v39/v44 R4: MASTER OUT — THE master section (the mixer no longer
@@ -22175,7 +22213,7 @@ impl App {
                     )
                     .on_hover_text(
                         "Shift+drag PAINTS a line of notes along the row you pressed (one per snap step) \
-                         \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away \
+                         \u{b7} Shift+right-DRAG sweeps every note the pointer crosses away (plus any glides it crosses in the legacy glide lane) \
                          \u{b7} Ctrl+click / Ctrl+drag selects (Shift no longer does) \
                          \u{b7} one Ctrl+Z undoes a whole stroke",
                     );
@@ -26660,6 +26698,7 @@ impl App {
             track_bend_ranges: self.track_bend_range.clone(),
             edo_n: self.edo_n,
             edo_root: self.edo_root,
+            a4_ref: self.a4_ref,
             value_binds: self.value_binds.clone(),
             drum: Some(self.drum.to_save()),
             drum_kits: self.kits_for_save(),
@@ -27181,6 +27220,10 @@ impl App {
         self.edo_n = pr.edo_n.clamp(crate::tune::EDO_MIN, crate::tune::EDO_MAX);
         self.edo_root = pr.edo_root;
         crate::tune::set(self.edo_n, self.edo_root);
+        // v1055 (card t_fbce4948): the project's A4 reference republishes
+        // with it (sanitized — one truth as the widgets).
+        self.a4_ref = crate::tune::sanitize_ref(pr.a4_ref);
+        crate::tune::set_ref(self.a4_ref);
         if sel.instruments || sel.synth_setup {
             self.rebuild_all_synths();
         }
@@ -42648,7 +42691,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         // from ahead of the snap group (see the head comment). ----
         if ui
             .checkbox(&mut app.auto_quantize, "auto-quantize new recordings")
-            .on_hover_text("Quantize each fresh recording's content onto the metronome grid")
+            .on_hover_text("Quantize each fresh recording's content onto the grid the quantize dropdown selects")
             .changed()
         {
             app.status = format!(
@@ -42681,7 +42724,7 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.save_config();
         }
         qresp.response.on_hover_text(
-            "The subdivision auto-quantize snaps a fresh recording's notes onto \u{b7} pair it \
+            "The subdivision auto-quantize snaps a fresh recording's content onto \u{b7} pair it \
              with the checkbox to the left \u{b7} type a 1/N under the list to add your own \
              (shared with the snap selectors)",
         );
@@ -48277,7 +48320,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "GUI",
-                "gui scale zoom interface tracks panel visible dock float layout theme light dark latency record latency_ms spectrum smooth line curve",
+                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -48578,38 +48621,13 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 .small(),
             );
 
-            // ---- latency compensation -------------------------------------
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("latency (ms):");
-                ui.add(egui::TextEdit::singleline(&mut app.latency_ms).desired_width(60.0));
-                if ui.button("Apply").on_hover_text("send the offset to the audio engine").clicked() {
-                    let ms = app.latency_ms.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1000.0);
-                    app.latency_ms = format!("{ms}");
-                    app.backend.cmd(Cmd::SetLatency { ms });
-                    app.save_config();
-                    app.status = format!("latency compensation: {ms} ms");
-                }
-            });
-            ui.label(
-                RichText::new(
-                    "Each fresh recording discards its first this-many milliseconds of \
-                     input, trimming the silence gap between pressing REC and that button \
-                     click reaching your mic. Set it to your system's capture latency and \
-                     the take begins with the hit, not with dead air. Monitoring and the \
-                     output mix are never delayed.",
-                )
-                    .weak()
-                    .small(),
-            );
-
             // ---- monitoring -------------------------------------------------
             }
             if settings_sect(
                 ui,
                 &app.sett_filter,
                 "MONITORING",
-                "monitor monitoring live input mic direct synth",
+                "monitor monitoring live input mic direct synth latency latency_ms record",
             ) {
                 any = true;
             if ui
@@ -48644,6 +48662,33 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 app.backend.engine.set_midi_live(app.midi_live);
                 app.save_config();
             }
+
+            // v1050 (card t_8c2b289d): relocated here from the GUI section
+            // foot - capture/recording config lives with monitoring.
+            // ---- latency compensation -------------------------------------
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("latency (ms):");
+                ui.add(egui::TextEdit::singleline(&mut app.latency_ms).desired_width(60.0));
+                if ui.button("Apply").on_hover_text("send the offset to the audio engine").clicked() {
+                    let ms = app.latency_ms.trim().parse::<f32>().unwrap_or(0.0).clamp(0.0, 1000.0);
+                    app.latency_ms = format!("{ms}");
+                    app.backend.cmd(Cmd::SetLatency { ms });
+                    app.save_config();
+                    app.status = format!("latency compensation: {ms} ms");
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "Each fresh recording discards its first this-many milliseconds of \
+                     input, trimming the silence gap between pressing REC and that button \
+                     click reaching your mic. Set it to your system's capture latency and \
+                     the take begins with the hit, not with dead air. Monitoring and the \
+                     output mix are never delayed.",
+                )
+                    .weak()
+                    .small(),
+            );
 
             // ---- asset preview --------------------------------------------
             }
@@ -49240,6 +49285,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 any = true;
                 let n_before = app.edo_n;
                 let root_before = app.edo_root;
+                let a4_before = app.a4_ref;
                 ui.horizontal(|ui| {
                     ui.label("octave divisions (EDO):");
                     ui.add(
@@ -49417,9 +49463,13 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     .weak()
                     .small(),
                 );
-                if app.edo_n != n_before || app.edo_root != root_before {
+                if app.edo_n != n_before || app.edo_root != root_before || app.a4_ref != a4_before {
                     app.edo_n = app.edo_n.clamp(crate::tune::EDO_MIN, crate::tune::EDO_MAX);
                     crate::tune::set(app.edo_n, app.edo_root);
+                    // v1055 (card t_fbce4948): the reference rides the
+                    // same publish+save (sanitized — one truth).
+                    app.a4_ref = crate::tune::sanitize_ref(app.a4_ref);
+                    crate::tune::set_ref(app.a4_ref);
                     app.save_config();
                     app.status = format!(
                         "tuning: {}-EDO, root {} ({:.2} cents/step) \u{2014} saved",
@@ -64774,7 +64824,8 @@ mod tests {
     /// per-theme "theme issues (N)" list is RETIRED from Settings. (a) with
     /// diagnostics in the registry Settings paints no "theme issues" text and
     /// no diag row, and the latency row sits at EXACTLY the y it has with a
-    /// clean registry (nothing sits between the theme rows and it any more);
+    /// clean registry (v1050 moved the row under MONITORING - what sits above
+    /// it is constant across registry states);
     /// (b) the diagnostics are not silent: `reload` and selecting the failing
     /// theme both echo `<file>:<line>:<col>: <msg>` into `app.status`, and a
     /// valid theme's warning is named on apply.
@@ -94578,6 +94629,76 @@ mod tests {
         assert!(!app.set_spec_peak_hold(true), "same-state seam no-ops");
     }
 
+    // ---- v1053 (card t_72e54bdc): the spectrum hover legend is
+    // HUE-NEUTRAL — the ramp is theme-owned (v390/S6) and the theme
+    // schema enforces a luminance-monotone ramp, so the copy speaks
+    // luminance, never a hue. -----------------------------------------
+
+    /// The defect class this retires: v390/S6 moved the spectrum ramp
+    /// onto the `data.spec_*` tokens; the shipped analog ramp is
+    /// amber→cream, so the frozen "teal = quiet · warm = loud" legend
+    /// named a hue that is not on the panel. The schema ENFORCES
+    /// spec_lo < spec_mid < spec_hi strictly luminance-monotone ("a
+    /// theme cannot make loud look quiet"), so the legend reads "dim =
+    /// quiet · bright = loud" — true for EVERY valid theme, BUILTIN
+    /// included. Three legs: no hue word in the copy (negative), the
+    /// luminance legend present (positive), the schema law that
+    /// justifies it still in force (grounding).
+    #[test]
+    fn v1053_spec_hover_hue_neutral_luminance_legend() {
+        let srcs = include_str!("ui.rs");
+        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
+        // The ONE const both spectrum placements ride (v174 law).
+        let start = prod
+            .find("const SPEC_HOVER")
+            .expect("SPEC_HOVER const exists");
+        // The statement's first `;` terminates the const — the string
+        // literal itself carries no semicolon.
+        let stop = prod[start..]
+            .find(';')
+            .map(|i| start + i + 1)
+            .expect("SPEC_HOVER statement terminates");
+        let hover = &prod[start..stop];
+        // Negative leg: the copy names NO hue — the palette is
+        // theme-owned, so any hue name can lie on some theme (the old
+        // "teal = quiet · warm = loud" IS the defect class).
+        const HUES: [&str; 26] = [
+            "teal", "warm", "cool", "amber", "gold", "lime", "rose", "sky",
+            "azure", "violet", "magenta", "slate", "cyan", "cream", "red",
+            "green", "blue", "brown", "orange", "purple", "pink", "gray",
+            "grey", "black", "white", "aqua",
+        ];
+        let words: Vec<&str> = hover
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        for h in HUES {
+            assert!(
+                !words.contains(&h),
+                "SPEC_HOVER names the hue {h:?} — the ramp is theme-owned; \
+                 the legend must speak luminance (dim/bright), never a hue"
+            );
+        }
+        // Positive leg: the luminance legend teaches the reading.
+        assert!(
+            hover.contains("dim = quiet") && hover.contains("bright = loud"),
+            "the legend must teach the luminance reading"
+        );
+        // Grounding leg: the schema still ENFORCES the monotone law the
+        // copy relies on — if that law is ever dropped, this pin fires
+        // and the copy must be re-justified.
+        let schema = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("themes/theme_schema.jsonc"),
+        )
+        .expect("theme schema readable");
+        assert!(
+            schema.contains("strictly luminance-monotone")
+                && schema.contains("spec_lo < spec_mid < spec_hi"),
+            "the schema's luminance-monotone law — the copy's justification \
+             — must survive"
+        );
+    }
+
     // ---- v328 (card t_9e97f5cb): the keep-peaks toggle is a visible,
     // labelled, persisted control on the spectrum config row -------------
 
@@ -121478,7 +121599,7 @@ mod tests {
     #[test]
     fn inapp_copy_stale_claims_retired() {
         let prod = inapp_prod_src();
-        let gone: [(&str, &str); 9] = [
+        let gone: [(&str, &str); 11] = [
             // Export hover advertised Ctrl+E; the bound key is a bare E
             // (keybound actions never fire with Ctrl/Cmd held).
             (concat!("export dialog (Ctrl", "+E)"), "export hover"),
@@ -121496,16 +121617,23 @@ mod tests {
             (concat!("The FIRST folder also receives ", "every recording"), "rack hint"),
             // the sampler map is an inline KEY MAP section, not a window.
             (concat!("sampler map ", "window"), "sampler map window"),
+            // auto-quantize re-grids fresh takes with q_unit() — the QUANTIZE
+            // grid the dropdown selects; metro_sub is a separate click setting.
+            (concat!("onto the metronome", " grid"), "auto-quantize hover"),
+            // auto-quantize re-grids the recorded audio CONTENT, never notes.
+            (concat!("a fresh recording's", " notes onto"), "quantize combo hover"),
         ];
         for (needle, what) in gone {
             assert!(!prod.contains(needle), "{what}: stale copy {needle:?} is back");
         }
-        let fresh: [&str; 5] = [
+        let fresh: [&str; 7] = [
             "default key: E, rebindable in Settings",
             "0 dB sits at 115 of 127 on the slider",
             "[vst2] / [vst3] / [clap] plugin instrument",
             "VST2 / VST3 / CLAP plugins mix",
             "sampler's KEY MAP section",
+            "Quantize each fresh recording's content onto the grid the quantize dropdown selects",
+            "snaps a fresh recording's content onto",
         ];
         for needle in fresh {
             assert!(
@@ -124779,6 +124907,84 @@ mod tests {
         }
         let r = app.auto_canvas_rect.expect("canvas registered");
         (app, ctx, r)
+    }
+
+    #[test]
+    fn v1000_automation_ctrl_d_walks_custom_sample_grid() {
+        let (mut app, ctx, canvas) = v406_rig("v1000-auto-duplicate", true, "volume");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        let pitch = 60.0 * 44_100.0 * 4.0 / (121.0 * 7.0);
+        let line = |k: i32| (f64::from(k) * pitch).round() as i64;
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_custom = Some(7);
+            ed.len_samples = line(9);
+            ed.nodes[0].c = 0.25;
+            ed.nodes[1].t = line(8); // occupy the next line after the free run
+        }
+        frame_keys(&mut app, &ctx, vec![moved(canvas.center())]);
+        let duplicate = |app: &mut App| v630_combo(app, &ctx, egui::Key::D, None);
+        let selected_time = |app: &App| {
+            let ed = app.auto_edit.as_ref().unwrap();
+            ed.nodes[ed.sel].t
+        };
+
+        for k in 1..=7 {
+            duplicate(&mut app);
+            assert_eq!(selected_time(&app), line(k), "Ctrl+D to custom grid line {k}");
+            assert_eq!(v630_n_nodes(&app), k as usize + 2);
+        }
+        assert_eq!(selected_time(&app), 87_471);
+
+        // An off-grid source just before the occupied line still starts the
+        // search at that line; the old insertion policy advances one sample.
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.nodes[ed.sel].t = line(8) - 1;
+            ed.nodes[ed.sel + 1].v = 0.75;
+        }
+        duplicate(&mut app);
+        assert_eq!(selected_time(&app), line(8) + 1);
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes[ed.sel - 1].t, line(8));
+        assert_eq!(ed.nodes[ed.sel - 1].v, 0.75);
+        assert_eq!(ed.nodes[ed.sel].v, 0.5);
+        assert_eq!(ed.nodes[ed.sel].c, 0.25);
+        let clip = app.auto_clip.as_ref().unwrap();
+        assert_eq!(clip.len(), 1);
+        assert_eq!((clip[0].t, clip[0].v, clip[0].c), (0, 0.5, 0.25));
+        assert!(app.status.starts_with("automation: duplicated 1 node(s)"));
+
+        duplicate(&mut app);
+        assert_eq!(selected_time(&app), line(9));
+        duplicate(&mut app);
+        assert_eq!(selected_time(&app), line(9));
+        assert_eq!(v630_n_nodes(&app), 11);
+        assert!(app.status.starts_with("automation: no room past the curve end"));
+    }
+
+    #[test]
+    fn v1000_automation_ctrl_d_keeps_relative_legacy_steps() {
+        let (mut app, ctx, canvas) = v406_rig("v1000-auto-duplicate-legacy", true, "volume");
+        frame_keys(&mut app, &ctx, vec![moved(canvas.center())]);
+        for (snap_on, snap_custom, len_bars, step) in [
+            (true, None, false, 6_000),
+            (false, Some(7), true, 24_000),
+            (false, Some(7), false, 480),
+        ] {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_on = snap_on;
+            ed.snap_custom = snap_custom;
+            ed.len_bars = len_bars;
+            ed.nodes.truncate(1);
+            ed.nodes[0].t = 137; // deliberately not on any grid line
+            ed.sel = 0;
+            v630_combo(&mut app, &ctx, egui::Key::D, None);
+            let ed = app.auto_edit.as_ref().unwrap();
+            assert_eq!(ed.nodes.len(), 2, "snap={snap_on}, bars={len_bars}");
+            assert_eq!(ed.nodes[ed.sel].t, 137 + step, "snap={snap_on}, bars={len_bars}");
+        }
     }
 
     fn v406_z(down: bool) -> egui::Event {
@@ -131010,6 +131216,33 @@ mod tests {
         assert!(app.auto_edit.as_ref().unwrap().nodes.windows(2).all(|w| w[0].t < w[1].t));
     }
 
+    #[test]
+    fn v999_automation_paste_rounds_the_custom_snap_line() {
+        let (mut app, ctx, _) = v630_auto_app("v999autopaste");
+        app.sample_rate = 44_100;
+        app.metro_bpm = "121".into();
+        {
+            let ed = app.auto_edit.as_mut().unwrap();
+            ed.snap_on = true;
+            ed.snap_custom = Some(7);
+            ed.nodes = vec![crate::automation::Node { t: 0, v: 0.5, c: 0.0 }];
+            ed.sel = 0;
+        }
+        frame(&mut app, &ctx, vec![]);
+        let rect = app.auto_canvas_rect.expect("canvas registered");
+        let len = app.auto_edit.as_ref().unwrap().len_samples;
+        let near_line = egui::pos2(rect.min.x + rect.width() * 12_550.0 / len as f32, rect.center().y);
+        frame_keys(&mut app, &ctx, vec![moved(near_line)]);
+        v630_combo(&mut app, &ctx, egui::Key::C, None);
+        assert_eq!(app.auto_clip.as_ref().map(Vec::len), Some(1), "{}", app.status);
+        v630_combo(&mut app, &ctx, egui::Key::V, None);
+
+        let ed = app.auto_edit.as_ref().unwrap();
+        assert_eq!(ed.nodes.len(), 2, "{}", app.status);
+        assert_eq!(ed.nodes[ed.sel].t, 12_496, "paste lands on the first custom 1/7 line");
+        assert!(app.status.contains("pasted 1 node(s)"), "{}", app.status);
+    }
+
     /// RC1 contract: the LAST node never leaves via cut (copied only), an
     /// empty node clipboard paste answers loudly, and pointer OFF the canvas
     /// the clip branch is byte-for-byte what it was (cut deletes the clip).
@@ -131445,6 +131678,85 @@ mod tests {
             );
         }
     }
+
+    /// v1050 (card t_8c2b289d, user-approved relocation): the
+    /// latency compensation row (field + Apply + help text) lives under the
+    /// MONITORING heading — capture/recording config (trims the head of each
+    /// take) belongs with live input monitoring, not at the foot of the GUI
+    /// section. Pure relocation: same widgets, same Cmd::SetLatency seam,
+    /// same status echo; the section filter keys ("latency latency_ms
+    /// record") traveled with it. (a) full-panel tall scan: the row paints
+    /// exactly once inside the MONITORING band (below the MONITORING heading,
+    /// above ASSET PREVIEW — so NOT in the GUI section any more); (b) under
+    /// the monitoring chip's own query the whole section fits the 853-px
+    /// viewport and a real Apply click echoes + normalises through the
+    /// unchanged seam; (c) the GUI filter no longer carries the row.
+    #[test]
+    fn v1050_latency_row_under_monitoring() {
+        let mut app = headless_app("v1050lat");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        app.show_settings = true;
+        frame(&mut app, &ctx, vec![]);
+        // (a) the row sits below the 853-px fold: tall scan, panel band.
+        let hits = v91_scan(&mut app, &ctx, 3600.0);
+        let band: Vec<(String, egui::Rect)> = hits
+            .into_iter()
+            .filter(|(_, r)| {
+                r.center().x < 410.0 && r.center().y > TOPBAR_H && r.center().y < 3500.0
+            })
+            .collect();
+        let y = |needle: &str| {
+            let v: Vec<f32> = band
+                .iter()
+                .filter(|(t, _)| t.contains(needle))
+                .map(|(_, r)| r.center().y)
+                .collect();
+            assert_eq!(v.len(), 1, "{needle} paints exactly once in the panel band: {v:?}");
+            v[0]
+        };
+        let mon = y("MONITORING");
+        let lat = y("latency (ms):");
+        let preview = y("ASSET PREVIEW");
+        assert!(
+            mon < lat && lat < preview,
+            "the row sits inside the MONITORING band: MONITORING {mon} < row {lat} < ASSET PREVIEW {preview}"
+        );
+        // (b) functional leg: the monitoring query shows the whole section
+        // inside the 853 viewport; Apply still rides the same seam.
+        app.sett_filter = "monitoring".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "latency (ms):").is_some(),
+            "the monitoring query paints the row"
+        );
+        app.latency_ms = "12.5".into();
+        let apply = galley_at(&mut app, &ctx, "Apply").expect("Apply button paints");
+        click_pt(&mut app, &ctx, apply.center());
+        assert_eq!(app.status, "latency compensation: 12.5 ms");
+        assert_eq!(
+            app.latency_ms, "12.5",
+            "the field normalises to the clamped value"
+        );
+        // (c) the GUI filter no longer carries the row (its keys moved).
+        app.sett_filter = "gui".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "latency (ms):").is_none(),
+            "the GUI filter shows no latency row"
+        );
+        // (d) the keys traveled: a "latency" search now finds the row
+        // (the GUI section's old keys must not carry it).
+        app.sett_filter = "latency".into();
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(
+            galley_at(&mut app, &ctx, "latency (ms):").is_some(),
+            "a 'latency' search finds the row under MONITORING"
+        );
+    }
 }
 
 // v405: the `.slscript` runner pins seed private App fields, so they live under ui.
@@ -131528,6 +131840,11 @@ mod v1008_header_pins;
 #[path = "ui/v1034_native_fx_header_tests.rs"]
 mod v1034_native_fx_header_pins;
 
+// v1045: native effect window overlap sweep pins (card t_32d82606).
+#[cfg(test)]
+#[path = "ui/v1045_native_fx_overlap_tests.rs"]
+mod v1045_native_fx_overlap_pins;
+
 // v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
 #[cfg(test)]
 #[path = "ui/v1031_file_header_tests.rs"]
@@ -131542,3 +131859,8 @@ mod v1041_rack_header_pins;
 #[cfg(test)]
 #[path = "ui/v1033_file_dialogs_overlap_tests.rs"]
 mod v1033_overlap_pins;
+
+// v1054 (card t_f94e8b7f): roll hint hover names the sweep's legacy-glide case.
+#[cfg(test)]
+#[path = "ui/v1054_sweep_hover_tests.rs"]
+mod v1054_sweep_hover_pins;

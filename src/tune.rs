@@ -9,8 +9,11 @@
 //! the *fractional 12-EDO key position relative to A4*, so every consumer
 //! keeps working in the units it already knows:
 //!
-//! * pitch(k) = 440 · 2^(tune_key/12) ≡ root_freq · 2^(k/N) — the card's
-//!   model, with root_freq = 440·2^((root−69)/12);
+//! * pitch(k) = a4_ref · 2^(tune_key/12) ≡ root_freq · 2^(k/N) — the
+//!   card's model, with root_freq = a4_ref·2^((root−69)/12). v1055
+//!   (card t_fbce4948) made the A4 reference `a4_ref` a field (default
+//!   440.0 Hz — at it every formula here is bit-identical to the old
+//!   440 literal);
 //! * scripted synths fetch it through the append-only
 //!   [`crate::synth_api::SynthHostV1::tune_key`] host callback and just add
 //!   69.0 to get a "virtual note number" (`note as f64` today);
@@ -34,6 +37,14 @@
 //! lock-free (`set` clamps N into [1, 128]; 1 = octave drone, 128 ≈ 9.4 ¢).
 //! Persistence lives in Config/Project (`edo_n`/`edo_root`); whoever loads
 //! state calls [`set`] — the atomics are the single runtime truth.
+//!
+//! v1055 (card t_fbce4948): the A4 REFERENCE (`a4_ref`, Hz) rides the
+//! same law — a second process-wide atomic ([`A4_REF`]), default 440.0,
+//! sanitized by [`sanitize_ref`], published by [`set_ref`], persisted in
+//! Config/Project (`a4_ref`). Every runtime note→frequency conversion
+//! derives from it: script synths through the `a4_hz` host callback,
+//! hosted plugins through [`ref_offset_st`] folded into the staged
+//! residual. At the default nothing changes bit-for-bit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,6 +79,64 @@ pub fn set(n: u32, root: u8) {
 pub fn get() -> (u32, u8) {
     let p = TUNE.load(Ordering::Relaxed);
     (p >> 8, (p & 0xFF) as u8)
+}
+
+// ---------------------------------------------------------------------------
+// v1055 (card t_fbce4948): the A4 REFERENCE — the ONE home of the note→
+// frequency standard. Every runtime conversion derives from it; nothing
+// else in the repo may hardcode the reference (the PR's grep audit).
+// ---------------------------------------------------------------------------
+
+/// The shipped default reference: the 440 Hz standard (the pre-v1055
+/// literal, one home). Also the Config/Project serde default.
+pub const A4_DEFAULT_HZ: f64 = 440.0;
+/// Sanity band for the reference: the full audible range — NOT a musical
+/// narrowing (every historical pitch standard, 415 Baroque up to 466+,
+/// sits inside it; the card's reading check demands a CONTINUOUS value,
+/// 440/432/415/442 or any custom Hz, never an enum).
+pub const A4_MIN_HZ: f64 = 16.0;
+pub const A4_MAX_HZ: f64 = 4096.0;
+
+/// The live A4 reference as f64 bits — one relaxed atomic read answers
+/// any pitch question, RT-safe on any thread (the [`TUNE`] packed
+/// atomic's pattern, widened to carry a float).
+static A4_REF: AtomicU64 = AtomicU64::new(A4_DEFAULT_HZ.to_bits());
+
+/// Sanitize a raw reference: non-finite folds to the default, everything
+/// else clamps into [A4_MIN_HZ, A4_MAX_HZ]. THE clamp authority — every
+/// publish seam (config load, project load, MCP apply, Settings widget)
+/// goes through here, so the atomic never holds a poison value.
+#[inline]
+pub fn sanitize_ref(hz: f64) -> f64 {
+    if !hz.is_finite() {
+        A4_DEFAULT_HZ
+    } else {
+        hz.clamp(A4_MIN_HZ, A4_MAX_HZ)
+    }
+}
+
+/// Publish the live A4 reference in Hz (sanitized — see [`sanitize_ref`]).
+#[inline]
+pub fn set_ref(hz: f64) {
+    A4_REF.store(sanitize_ref(hz).to_bits(), Ordering::Relaxed);
+}
+
+/// Read the live A4 reference in Hz.
+#[inline]
+pub fn get_ref() -> f64 {
+    f64::from_bits(A4_REF.load(Ordering::Relaxed))
+}
+
+/// The reference offset in SEMITONES from the 440 standard:
+/// `12·log2(ref/440)` — EXACTLY 0.0 at the default (`1.0.log2()` is
+/// bit-exact zero, so every identity path is untouched). The delivery
+/// seams add it to what they stage for a note: the plugin bend/carrier
+/// residual ([`crate::audio::stage_edo`]); the script synths take the
+/// reference itself through the `a4_hz` host callback (they multiply,
+/// they do not shift).
+#[inline]
+pub fn ref_offset_st() -> f64 {
+    12.0 * (get_ref() / A4_DEFAULT_HZ).log2()
 }
 
 /// Pure primitive (see the module doc). NOT clamped: `n` must already be
@@ -1763,5 +1832,46 @@ mod tests {
             j -= 1;
         }
         assert_eq!(prod[j - 1].trim(), concat!("#[cfg(", "test)]"));
+    }
+
+    // ---- v1055 (card t_fbce4948): the configurable A4 reference ----
+
+    #[test]
+    fn v1055_ref_model_law() {
+        let back = get_ref();
+        // The shipped default IS the 440 standard, and at it the offset
+        // is EXACTLY zero — the identity path every consumer relied on
+        // pre-v1055 (bit-exact, not approximately).
+        assert_eq!(A4_DEFAULT_HZ, 440.0);
+        set_ref(A4_DEFAULT_HZ);
+        assert_eq!(get_ref().to_bits(), 440.0f64.to_bits());
+        assert_eq!(ref_offset_st().to_bits(), 0.0f64.to_bits());
+        // Round-trip through the atomic (continuous values, not an enum).
+        for hz in [432.0, 415.0, 442.0, 466.163, 220.5] {
+            set_ref(hz);
+            assert_eq!(get_ref().to_bits(), hz.to_bits(), "round-trip {hz}");
+        }
+        // The offset law: 440 · 2^(off/12) == ref, and the closed form
+        // 12·log2(ref/440) agrees with it.
+        for hz in [432.0, 415.0, 442.0, 466.163] {
+            set_ref(hz);
+            let off = ref_offset_st();
+            assert!(
+                (440.0 * (2.0f64).powf(off / 12.0) - hz).abs() < 1e-9,
+                "offset law {hz}: {off}"
+            );
+            assert!((off - 12.0 * (hz / 440.0).log2()).abs() < 1e-12);
+        }
+        // Sanitize: non-finite folds to the default; out-of-band clamps.
+        set_ref(f64::NAN);
+        assert_eq!(get_ref().to_bits(), A4_DEFAULT_HZ.to_bits(), "NaN -> default");
+        set_ref(f64::INFINITY);
+        assert_eq!(get_ref().to_bits(), A4_DEFAULT_HZ.to_bits(), "inf -> default");
+        set_ref(-100.0);
+        assert_eq!(get_ref().to_bits(), A4_MIN_HZ.to_bits(), "low clamp");
+        set_ref(1e9);
+        assert_eq!(get_ref().to_bits(), A4_MAX_HZ.to_bits(), "high clamp");
+        set_ref(back);
+        assert_eq!(get_ref().to_bits(), back.to_bits());
     }
 }

@@ -284,6 +284,49 @@ built-in look stays active. An agent can trigger the same rescan with the
 MCP tool `settings.reload_themes` ([docs/MCP.md](MCP.md)). Writing one:
 [docs/THEMING.md](THEMING.md).
 
+**The bundled `analog` theme** — the hardware-console look — sits in the
+same **ui theme** combo (and is an MCP `ui_theme` choice,
+`src/mcp_settings/mod.rs`): warm charcoal panels, amber accents, patch
+cables between the mixer's jack plates, and console skins for the level
+controls, switches, lamp and the MASTER OUT analyzer. It is compiled into
+the binary (the `BUNDLED` list in `src/theme/mod.rs`, beside `minimal`),
+so it is always offered — with no themes folder at all — and survives a
+deleted disk copy. Everything it does is PAINT-ONLY: hit-tests, drags,
+ranges, hover text and status echoes stay the base control's, and
+selecting **built-in** restores the pre-theme look byte-for-byte (pin
+`v338_analog_live_restyle`, `src/ui.rs`). The December 2026 overhaul
+slices that shipped it:
+
+- **Replacing skins for the console controls** (v398, PR #427): every
+  fader (mix page, dock strips, master), the pan control and the REC/STOP
+  lamp are fully replaced paints, not covers — a printed scale with a
+  unity / centre notch, a knurled cap, lever-style mute / solo switches, a
+  REC bezel with lens and armed glow. The old `ticks` overlay is retired.
+- **Knob faces on every FX parameter row** (v396, PR #419): stock effect
+  editors, hosted PARAMETERS windows and script `tr_slider` rows share one
+  knob seam (`fxgui::param_row`, `src/fxgui.rs`) — the knob face replaces
+  the slider rail / handle while the value box, label and drag stay; enum
+  picker rows keep their old look.
+- **MASTER OUT spectrum + meter, console treatment** (v390 tokens,
+  PR #403; v397 skins, PR #424): an amber/cream level ramp on the console
+  bed through the `data.*` tokens (`themes/theme_schema.jsonc`), walnut
+  bezel rings, an LED-ladder mask inside the lit bars and a phosphor
+  trace under the LINE curve (`skins.spectrum` / `skins.meter`,
+  `src/theme/overlay.rs`). Tones and housing only: bar geometry, the dB /
+  frequency mapping and the −12 / −3 dB band edges are the engine's and
+  unchanged, and the VU needle no longer covers the dB scale numbers.
+- **The skin engine underneath** — skins paint into the host's own layer,
+  clipped to it, so nothing bleeds over a neighbouring header and a
+  floating window covers them (v388, PR #399); they read the control's
+  live state — `$hover` / `$active` / `$kind` / `$unity` / `$rect.*` — so
+  rims brighten under the pointer and marks sit at the real unity point
+  (v390, PR #404); and `skins.<kind>.paint` (up to 12 primitives,
+  `SKIN_PRIM_CAP`) with `"replace": true` suppresses the base rail /
+  handle paint entirely (v392, PR #412).
+
+The piece-by-piece table — every skin and its alternate path — and the
+patch-cable gestures live in [docs/themes/analog.md](themes/analog.md).
+
 ## Modifier cursors
 
 Holding a modifier that changes what the surface under your pointer does
@@ -703,11 +746,12 @@ new asset:
   headless voice, it never starts the transport, never feeds the track's
   live synth, and goes silent the moment you release (or stop the
   playback preview) — no stuck notes, ever.
-- The toolbar carries **−bar / +bar** (pattern length), **quantize** (snap
-  every note start onto the NEAREST quantize grid line — ties round up — and
-  each length to the nearest step, never below one step), **▶ preview**, **clear**, and
-  **save**. The status shows `notes · bars · bpm` — the tempo **is** the
-  metronome's; change the bpm up top and the roll follows.
+- The toolbar carries **quantize** (snap every note start onto the NEAREST
+  quantize grid line — ties round up — and each length to the nearest step,
+  never below one step), **preview** (reads **STOP** while auditioning),
+  **clear**, and **save**. The pattern has no length control — it ends at
+  the last note's tail. The status shows `notes · seconds · bpm` — the tempo
+  **is** the metronome's; change the bpm up top and the roll follows.
 - **Same-pitch notes never overlap** (a `.mid` file cannot hold two
   overlapping notes of one pitch): when a **paste**, a **move/resize** drag, an
   **octave nudge** or the `midi.note.set` MCP tool lands a note on top of
@@ -1233,10 +1277,11 @@ processes the sum of everything routed to MASTER (see
 bundled **analog** theme), every track shows an OUT and an IN jack. Routes
 and sidechains are drawn as cables between tracks, each with a small label
 naming its kind and 1-based endpoints (`T2 -> T4`, `SC T3 -> T5`); cables
-stay visible while a Route or SC popup is open, and grow with track height
-(PR #395). To patch by hand, press a jack (OUT or IN), drag to another
-track — its jack, strip or column body — and release: a chooser opens at
-the drop point with **Route (audio)**, **Sidechain** (whole track) and one
+stay visible while a Route or SC popup is open (only a cable touching the
+open popup steps aside), and grow with track height (PR #395). To patch by
+hand, press a jack (OUT or IN), drag to another track — its jack, strip or
+column body — and release: a chooser opens at the drop point with
+**Route (audio)**, **Sidechain** (whole track) and one
 row per sidechain-capable effect on the receiving track. The OUT side is
 always the sender, whichever way you drag; `Esc`, dropping on the same
 track or on empty space changes nothing. The chooser uses the same rows and
