@@ -7730,6 +7730,7 @@ impl App {
                 &spec,
                 &mut self.params_preset_name,
                 &self.params_presets,
+                |_| {},
             ) {
                 match act {
                     crate::presetbar::PresetBarAction::Save => do_save = true,
@@ -24152,6 +24153,7 @@ impl App {
                 &spec,
                 &mut self.smap_preset_name,
                 &presets,
+                |_| {},
             ) {
                 match act {
                     crate::presetbar::PresetBarAction::Save => self.sampler_preset_save(t),
@@ -24914,6 +24916,7 @@ impl App {
                 &spec,
                 &mut self.synth_preset_name,
                 &self.synth_presets,
+                |_| {},
             ) {
                 match act {
                     crate::presetbar::PresetBarAction::Save => self.synth_preset_save(t),
@@ -25113,12 +25116,23 @@ impl App {
             compact: false,
             label_width: 0.0,
         };
+        let full = self.kit(t).len() >= DRUM_MAX_PADS;
+        let mut add_pad = false;
         if let Some(act) = crate::presetbar::render(
             ui,
             egui::Id::new(("kit_preset_pick", t)),
             &spec,
             &mut self.kit_preset_name,
             &self.kit_presets,
+            |ui| {
+                // v1086: keep the action outside the clipped pad list,
+                // in the same flow row as the other kit controls.
+                add_pad = ui
+                    .add_enabled(!full, egui::Button::new("+ add pad"))
+                    .on_hover_text("Add a drum track row (max 16)")
+                    .on_disabled_hover_text("kit is full (16 pads maximum)")
+                    .clicked();
+            },
         ) {
             match act {
                 crate::presetbar::PresetBarAction::Save => self.kit_preset_save(t),
@@ -25143,13 +25157,7 @@ impl App {
         let mut kit_changed = false;
         let mut remove_pad: Option<usize> = None;
         self.kit_drop_rects.retain(|(tt, _, _)| *tt != t);
-        // v44 R1: the pad list SCROLLS so the "+ add pad" control stays
-        // reachable when the window is too small for every row (HEAD let
-        // the whole window auto-grow instead). Inside a window body the
-        // available extent is INFINITE (the window's own scroll), so the
-        // viewport is bounded explicitly: everything but the label row,
-        // the toolbar and the add-row, floored so tiny frames still show
-        // a strip of pads.
+        // Bound the scrollable pad list independently of the toolbar.
         let pad_list_h = (ui.available_height() - 150.0).max(88.0);
         egui::ScrollArea::vertical()
             .id_salt(("kitlist", t))
@@ -25359,39 +25367,28 @@ impl App {
                     }
                 }
             });
-        ui.horizontal(|ui| {
-            let full = kit.len() >= DRUM_MAX_PADS;
-            if ui
-                .add_enabled(!full, egui::Button::new("+ add pad"))
-                .on_hover_text(if full {
-                    "kit is full (16 pads maximum)"
-                } else {
-                    "Add a drum track row (max 16)"
-                })
-                .clicked()
-                && !full
-            {
-                kit.push(DrumPad {
-                    name: format!("Pad {}", kit.len() + 1),
-                    asset_path: String::new(),
-                    asset: None,
-                    vel: 100,
-                    muted: false,
-                });
-                kit_changed = true;
-                // v178 (TS-023): a silent new row at the list bottom can
-                // sit below the fold — echo the add + the pad count.
-                self.status = format!(
-                    "drum kit: added a pad \u{b7} {} of {DRUM_MAX_PADS}",
-                    kit.len()
-                );
-            }
-            ui.label(
-                RichText::new(format!("{} / {DRUM_MAX_PADS} pads", kit.len()))
-                    .weak()
-                    .small(),
+        // Apply the staged click after painting the list, as before.
+        if add_pad && kit.len() < DRUM_MAX_PADS {
+            kit.push(DrumPad {
+                name: format!("Pad {}", kit.len() + 1),
+                asset_path: String::new(),
+                asset: None,
+                vel: 100,
+                muted: false,
+            });
+            kit_changed = true;
+            // v178 (TS-023): a silent new row at the list bottom can
+            // sit below the fold — echo the add + the pad count.
+            self.status = format!(
+                "drum kit: added a pad \u{b7} {} of {DRUM_MAX_PADS}",
+                kit.len()
             );
-        });
+        }
+        ui.label(
+            RichText::new(format!("{} / {DRUM_MAX_PADS} pads", kit.len()))
+                .weak()
+                .small(),
+        );
         if let Some(p) = remove_pad {
             // v178 (TS-023): a whole row vanishing needs naming (which
             // pad left, and that its grid row went with it).
@@ -50186,6 +50183,7 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
                 &spec,
                 &mut app.tpl_name,
                 &names,
+                |_| {},
             ) {
                 match act {
                     crate::presetbar::PresetBarAction::Save => save_now = true,
@@ -85009,10 +85007,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("{field} literal unterminated"));
             assert!(q2 > 4, "{field} carries empty/placeholder hover copy");
         }
-        assert!(
-            !bar.contains("on_hover_text"),
-            "hover markup must stay retired from per-site bars (TS-003)"
-        );
+        // The kit's surface-specific + add pad action now trails the
+        // shared bar. Only that action may attach hover in this call site.
+        let (preset, trailing) = bar.split_once("// v1086: keep the action")
+            .expect("kit toolbar extension");
+        assert!(!preset.contains("on_hover_text"), "preset controls use the shared hover renderer");
+        let hovers: Vec<_> = trailing.lines().filter(|l| l.contains("on_hover_text")).collect();
+        assert_eq!(hovers.len(), 1, "only the kit add action attaches its own hover");
+        assert!(hovers[0].contains("Add a drum track row"));
         let renderer = include_str!("presetbar.rs");
         for attach in [
             "on_hover_text(spec.save_hover)",
@@ -133079,3 +133081,8 @@ mod v1068_space_echo_caption_pins;
 #[cfg(test)]
 #[path = "ui/v1074_synth_pick_scroll_tests.rs"]
 mod v1074_synth_pick_scroll_pins;
+
+// v1086: native synth kit toolbar overlap pin (t_a17e16ce).
+#[cfg(test)]
+#[path = "ui/v1086_synth_kit_tests.rs"]
+mod v1086_synth_kit_pins;
