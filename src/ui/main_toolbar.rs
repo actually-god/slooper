@@ -37,7 +37,31 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
         run: App::duplicate_selection,
     },
+    Action {
+        id: "nudge_later",
+        label: "Nudge later",
+        help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
+        default_visible: false,
+        paint: paint_nudge_later,
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(key_display),
+        disabled_reason: |app| if app.sel_clips.is_empty() {
+            Some("Select clips first.")
+        } else if app.drag_clip.is_some() || app.clip_resize.is_some() {
+            Some("Finish the current clip drag first.")
+        } else {
+            None
+        },
+        // Arranger seam, not nudge_selection: that one retargets a focused roll.
+        run: |app| app.nudge_clips(1, false),
+    },
 ];
+
+fn paint_nudge_later(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    p.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], stroke);
+    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y - 4.0)], stroke);
+    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y + 4.0)], stroke);
+}
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
