@@ -161,6 +161,18 @@ pub(crate) fn transport_label(text: impl Into<String>) -> egui::RichText {
 /// kind, five pixels apart; all three read this size now.
 pub(crate) const CLIP_SLIDER_W: f32 = 130.0;
 pub(crate) const CLIP_SLIDER_H: f32 = 18.0;
+/// The main clip gain/fade slider's theme chrome, also used by native
+/// instrument sliders. Width, range, label and gestures belong to the caller.
+pub(crate) fn filled_slider<N: egui::emath::Numeric>(
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> egui::Slider<'_> {
+    egui::Slider::new(value, range).trailing_fill(true)
+}
+/// The drum transport reserves enough room for both play and stop labels.
+pub(crate) const DRUM_TRANSPORT_W: f32 = 56.0;
+/// Compact track-kit velocity cell; not a full-width parameter row.
+pub(crate) const KIT_VELOCITY_W: f32 = 52.0;
 /// v1066 (card t_82fc8c0e, UI sweep native-fx-align): the FX param-row slider's
 /// value box width. egui sizes the box to its text (25..45 px), so each row's
 /// caption started where ITS box ended (convolver: 179.0 vs 183.7 px). One
@@ -696,21 +708,26 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
 }
 
 /// A labeled vector icon in the existing button chrome, on one square
-/// interact-height cell. The caller supplies only the glyph geometry.
-pub(crate) fn square_icon_button(
-    ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
+/// interact-height cell; the caller supplies only the glyph geometry.
+/// `selected` (v1121, toggle actions such as Rack) adds the existing
+/// selected-button fill, the `icon_tone` active tone and a toggled
+/// accessibility flag - distinct from disabled and hidden.
+pub(crate) fn square_icon_toggle(
+    ui: &mut Ui, label: &str, selected: bool, hover: impl FnOnce(&mut Ui),
     paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let response = ui.add(egui::Button::new(()).min_size(size));
+    let response = ui.add(egui::Button::new(()).min_size(size).selected(selected));
     let response = if response.enabled() {
         response.on_hover_ui(hover)
     } else {
         response.on_disabled_hover_ui(hover)
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), selected, label)
+    });
     if ui.is_rect_visible(response.rect) {
-        let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
+        let tone = icon_tone(ui.visuals(), response.hovered(), selected || response.is_pointer_button_down_on());
         paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
     }
     response
