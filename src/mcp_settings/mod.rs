@@ -101,6 +101,9 @@ pub const LIVE: &[&str] = &[
     // v382 (card t_5acd5b6c): velocity-lane edit mode (0=bars, 1=curve) —
     // pure UI gate read at the next lane press, live is correct.
     "vel_edit_mode",
+    // v1117 (card t_fc0c5e07): enabled header sample tool IDs - pure UI
+    // visibility read every frame, live is correct.
+    "sample_header_tools",
     // v408 (card t_63650ba8): automation-manager draw mode (0=continuous,
     // 1=simple) — pure UI gate read at the next stroke commit, live is
     // correct.
