@@ -3,8 +3,8 @@
 //! controls with STABLE ids; the user right-clicks the group to show/hide
 //! each one. Membership is pure visibility (the checklist never edits a
 //! value); every tool draws through the SAME renderer the editor window
-//! uses and commits through `App::se_commit`, so header and editor are one
-//! state (`App.sample_edits`, keyed by the asset path).
+//! uses. Edits commit through `App::se_commit`, and export uses the same
+//! per-asset name draft and save action as the editor.
 
 use super::App;
 use crate::sample_edit::SampleEdit;
@@ -18,17 +18,33 @@ pub(super) struct Tool {
     /// Width to reserve before drawing a composite control. A single widget
     /// can report its own width to the wrapping row (`None`).
     width: Option<f32>,
-    /// Draw the control against the edit record; the response signals changes.
-    draw: fn(&mut Ui, &mut SampleEdit) -> Response,
+    draw: ToolDraw,
 }
 
-pub(super) const TOOLS: &[Tool] = &[Tool {
-    id: "reverse",
-    label: "Reverse",
-    help: "Play the sample backwards",
-    width: None,
-    draw: reverse_toggle,
-}];
+enum ToolDraw {
+    Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
+    Export,
+}
+
+const EXPORT_LABEL: &str = "save as new asset";
+const EXPORT_HELP: &str = "render into the recordings folder (right-click a folder to set it); existing files are kept";
+
+pub(super) const TOOLS: &[Tool] = &[
+    Tool {
+        id: "reverse",
+        label: "Reverse",
+        help: "Play the sample backwards",
+        width: None,
+        draw: ToolDraw::Edit(reverse_toggle),
+    },
+    Tool {
+        id: "save-as-new-asset",
+        label: "Save as new asset",
+        help: EXPORT_HELP,
+        width: None,
+        draw: ToolDraw::Export,
+    },
+];
 
 #[cfg(test)]
 pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
@@ -43,10 +59,10 @@ pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
     // are intentionally not in lexical order.
     const FIXTURE_W: f32 = 2.25 * crate::kit::CLIP_SLIDER_W;
     let tools: &'static [Tool] = &[
-        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control one", "Fixture value one") },
-        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control two", "Fixture value two") },
-        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control three", "Fixture value three") },
-        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control four", "Fixture value four") },
+        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control one", "Fixture value one")) },
+        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control two", "Fixture value two")) },
+        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control three", "Fixture value three")) },
+        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control four", "Fixture value four")) },
     ];
     ctx.data_mut(|d| d.insert_temp(Id::new("sample-header-wrap-fixture"), tools));
     tools
@@ -68,6 +84,39 @@ pub(super) fn reverse_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
         .on_hover_text("play the sample backwards")
 }
 
+pub(super) fn export_default_name(asset_name: &str) -> String {
+    format!("{asset_name} (edit)")
+}
+
+/// The editor and header use the same input and action (law 6).
+pub(super) fn export_controls(ui: &mut Ui, key: &str, name: &mut String) -> (Response, Response) {
+    let name = ui.add(egui::TextEdit::singleline(name)
+        .id_salt(("sample-export-name", key))
+        .desired_width(crate::kit::SE_EXPORT_NAME_W))
+        .on_hover_text("new asset name (empty = original name + \" (edit)\")");
+    let save = ui.button(EXPORT_LABEL).on_hover_text(EXPORT_HELP);
+    (name, save)
+}
+
+fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
+    let sp = ui.spacing();
+    let button_text = ui.painter().layout_no_wrap(
+        EXPORT_LABEL.to_owned(), egui::TextStyle::Button.resolve(ui.style()), ui.visuals().text_color(),
+    );
+    let button_w = (button_text.size().x.ceil() + 2.0 * sp.button_padding.x).max(sp.interact_size.x);
+    let width = crate::kit::SE_EXPORT_NAME_W + sp.item_spacing.x + button_w;
+    let name = app.se_export_name(key, asset_name);
+    let (field, button) = ui.allocate_ui_with_layout(
+        egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| export_controls(ui, key, name),
+    ).inner;
+    if button.clicked() {
+        app.se_save_draft(key);
+    }
+    field.secondary_clicked() || button.secondary_clicked()
+}
+
 /// Config ids -> the live set: unknown/duplicate ids drop (an id from a
 /// newer build or a hand edit never errors); `[]` stays empty.
 pub(super) fn load_ids(ids: &[String]) -> std::collections::BTreeSet<String> {
@@ -81,15 +130,18 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
     app.sample_header_tools.contains(id)
 }
 
-/// The enabled tools, drawn against the asset's committed edit record; a
-/// change commits through `se_commit` (the editor's own path). Returns
-/// true when any tool was right-clicked (opens the checklist).
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, fence: egui::Rect) -> bool {
+/// Draw the enabled tools for this asset. Values commit through `se_commit`;
+/// export uses its own action. A right-click opens the toolbar checklist.
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
             continue;
         }
+        let ToolDraw::Edit(draw) = tool.draw else {
+            right |= header_export(ui, app, key, asset_name, fence);
+            continue;
+        };
         let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
         // A composite renderer may open its own horizontal UI. Reserve its
         // cell before calling it, so its children move to the next row as
@@ -97,10 +149,10 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, fence: egui::R
         let r = if let Some(width) = tool.width {
             let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
             ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                (tool.draw)(ui, &mut ed)
+                draw(ui, &mut ed)
             }).inner
         } else {
-            (tool.draw)(ui, &mut ed)
+            draw(ui, &mut ed)
         };
         right |= r.secondary_clicked();
         if r.changed() {
