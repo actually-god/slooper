@@ -37512,6 +37512,17 @@ fn rack_short_name(ui: &egui::Ui, name: &str, max_w: f32) -> String {
     })
 }
 
+/// v1099: keep the full-width rack button and its native padding, but align
+/// the text at the leading edge rather than centering it with `add_sized`.
+fn rack_aligned_button(ui: &mut egui::Ui, size: egui::Vec2, button: egui::Button<'_>) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+        |ui| ui.add(button.min_size(size)),
+    )
+    .inner
+}
+
 #[allow(clippy::too_many_arguments)] // the row already threads folder/file/geo/kind
 fn rack_file_row(
     ui: &mut egui::Ui,
@@ -37581,7 +37592,8 @@ fn rack_file_row(
             // Cut the string here using egui's own metrics; the row hover
             // carries the FULL path.
             let short = rack_short_name(ui, name, (rw - RACK_BADGE_RESERVE).max(60.0));
-            let b = ui.add_sized(
+            let b = rack_aligned_button(
+                ui,
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
             );
@@ -38415,7 +38427,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         ))
                                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 );
-                                let hr = hchild.add_sized(
+                                let hr = rack_aligned_button(
+                                    &mut hchild,
                                     egui::vec2(hw, 18.0),
                                     egui::Button::new(
                                         // ASCII +/- only (tofu trap).
@@ -38913,21 +38926,16 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         );
                         for (name, pth) in projs.iter().take(32) {
                             let cur = *name == app.proj_name;
-                            let prow = ui.add_sized(
-                                egui::vec2(ui.available_width(), 20.0),
-                                egui::Button::selectable(
-                                    false,
-                                    RichText::new(rack_short_name(
-                                        ui,
-                                        &format!(
-                                            "{}{}",
-                                            name,
-                                            if cur { "  (current)" } else { "" }
-                                        ),
-                                        (ui.available_width() - RACK_BADGE_RESERVE).max(60.0),
-                                    ))
-                                    .small(),
-                                ),
+                            let pw = ui.available_width();
+                            let short = rack_short_name(
+                                ui,
+                                &format!("{}{}", name, if cur { "  (current)" } else { "" }),
+                                (pw - RACK_BADGE_RESERVE).max(60.0),
+                            );
+                            let prow = rack_aligned_button(
+                                ui,
+                                egui::vec2(pw, 20.0),
+                                egui::Button::selectable(false, RichText::new(short).small()),
                             );
                             rack_kind_badge(ui, prow.rect, 3);
                             if prow.clicked() {
@@ -39023,18 +39031,16 @@ fn rack_project_row(
         let chip_w = if edited { 34.0 } else { 0.0 };
         let row = ui
             .horizontal(|ui| {
-                let b = ui.add_sized(
-                    egui::vec2((w - chip_w).max(24.0), 20.0),
-                    egui::Button::selectable(
-                        sel,
-                        RichText::new(rack_short_name(
-                            ui,
-                            &format!("{}{}", name, if dirty { " *" } else { "" }),
-                            ((w - chip_w).max(24.0) - RACK_BADGE_RESERVE).max(60.0),
-                        ))
-                        .small(),
-                    )
-                    .truncate(),
+                let rw = (w - chip_w).max(24.0);
+                let short = rack_short_name(
+                    ui,
+                    &format!("{}{}", name, if dirty { " *" } else { "" }),
+                    (rw - RACK_BADGE_RESERVE).max(60.0),
+                );
+                let b = rack_aligned_button(
+                    ui,
+                    egui::vec2(rw, 20.0),
+                    egui::Button::selectable(sel, RichText::new(short).small()).truncate(),
                 );
                 if edited {
                     ui.label(
@@ -112733,6 +112739,7 @@ mod tests {
 
     // v1082: ASSET RACK control-style sweep (card t_11dd20ed).
     include!("ui/v1082_rack_style_tests.rs");
+    include!("ui/v1099_rack_align_tests.rs");
 
     // ================= v286 (card t_8fc836c2) =================
     // The rack-folder freeze: a 16k-file import used to walk the tree
