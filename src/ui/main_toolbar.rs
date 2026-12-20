@@ -40,6 +40,19 @@ const ACTIONS: &[Action] = &[
         run: App::clipboard_paste,
     },
     Action {
+        id: "redo",
+        label: "Redo",
+        help: "Redo the latest undone project edit (clips, tempo, bindings). The piano roll and curve editors keep their own redo.",
+        default_visible: false,
+        paint: paint_redo,
+        // The history pair is a Ctrl/Cmd combo on the rebindable Redo key.
+        shortcut: |app| {
+            app.short_keys[MidiAction::idx(MidiAction::Redo)].map(|k| format!("Ctrl+{}", key_display(k)))
+        },
+        disabled_reason: |app| app.redo_unavailable().then_some("Nothing to redo."),
+        run: App::redo_project,
+    },
+    Action {
         id: "select_all_clips",
         label: "Select all clips",
         help: "Replace the selection with every placed clip on every arranger track.",
@@ -61,6 +74,23 @@ const ACTIONS: &[Action] = &[
         shortcut: |_| Some("Ctrl+D".into()),
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
         run: App::duplicate_selection,
+    },
+    Action {
+        id: "nudge_later",
+        label: "Nudge later",
+        help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
+        default_visible: false,
+        paint: paint_nudge_later,
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(key_display),
+        disabled_reason: |app| if app.sel_clips.is_empty() {
+            Some("Select clips first.")
+        } else if app.drag_clip.is_some() || app.clip_resize.is_some() {
+            Some("Finish the current clip drag first.")
+        } else {
+            None
+        },
+        // Arranger seam, not nudge_selection: that one retargets a focused roll.
+        run: |app| app.nudge_clips(1, false),
     },
     Action {
         id: "rack",
@@ -110,6 +140,13 @@ fn paint_rack(p: &Painter, r: Rect, stroke: Stroke) {
     for y in [-2.0, 1.0] {
         p.line_segment([at(-4.5, y), at(-3.5, y)], stroke);
     }
+}
+
+fn paint_nudge_later(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    p.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], stroke);
+    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y - 4.0)], stroke);
+    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y + 4.0)], stroke);
 }
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
@@ -168,6 +205,19 @@ fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
     for y in [0.0, 2.5] {
         p.line_segment([at(-2.5, y), at(2.5, y)], stroke);
     }
+}
+
+/// Curved arrow pointing forward (right), vector strokes only; the mirror of
+/// the Undo icon.
+fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    let path = [(6.0, -2.0), (-3.0, -2.0), (-6.0, 0.0), (-6.0, 3.0), (-3.0, 5.0), (2.0, 5.0)];
+    for w in path.windows(2) {
+        p.line_segment([v(w[0].0, w[0].1), v(w[1].0, w[1].1)], stroke);
+    }
+    p.line_segment([v(6.0, -2.0), v(3.0, -5.0)], stroke);
+    p.line_segment([v(6.0, -2.0), v(3.0, 1.0)], stroke);
 }
 
 fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
