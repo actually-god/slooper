@@ -701,16 +701,28 @@ pub(crate) fn square_icon_button(
     ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
     paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
+    square_icon_toggle(ui, label, false, hover, paint)
+}
+
+/// [`square_icon_button`] with a SELECTED state (v1121, toggle actions such
+/// as Rack): the existing selected-button fill + the `icon_tone` active tone,
+/// and a selected accessibility flag - distinct from disabled and hidden.
+pub(crate) fn square_icon_toggle(
+    ui: &mut Ui, label: &str, selected: bool, hover: impl FnOnce(&mut Ui),
+    paint: impl FnOnce(&Painter, Rect, Stroke),
+) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let response = ui.add(egui::Button::new(()).min_size(size));
+    let response = ui.add(egui::Button::new(()).min_size(size).selected(selected));
     let response = if response.enabled() {
         response.on_hover_ui(hover)
     } else {
         response.on_disabled_hover_ui(hover)
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), selected, label)
+    });
     if ui.is_rect_visible(response.rect) {
-        let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
+        let tone = icon_tone(ui.visuals(), response.hovered(), selected || response.is_pointer_button_down_on());
         paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
     }
     response
