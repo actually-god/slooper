@@ -161,6 +161,18 @@ pub(crate) fn transport_label(text: impl Into<String>) -> egui::RichText {
 /// kind, five pixels apart; all three read this size now.
 pub(crate) const CLIP_SLIDER_W: f32 = 130.0;
 pub(crate) const CLIP_SLIDER_H: f32 = 18.0;
+/// The main clip gain/fade slider's theme chrome, also used by native
+/// instrument sliders. Width, range, label and gestures belong to the caller.
+pub(crate) fn filled_slider<N: egui::emath::Numeric>(
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> egui::Slider<'_> {
+    egui::Slider::new(value, range).trailing_fill(true)
+}
+/// The drum transport reserves enough room for both play and stop labels.
+pub(crate) const DRUM_TRANSPORT_W: f32 = 56.0;
+/// Compact track-kit velocity cell; not a full-width parameter row.
+pub(crate) const KIT_VELOCITY_W: f32 = 52.0;
 /// v1066 (card t_82fc8c0e, UI sweep native-fx-align): the FX param-row slider's
 /// value box width. egui sizes the box to its text (25..45 px), so each row's
 /// caption started where ITS box ended (convolver: 179.0 vs 183.7 px). One
