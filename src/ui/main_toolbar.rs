@@ -50,6 +50,17 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
         run: App::duplicate_selection,
     },
+    Action {
+        id: "add_lane",
+        label: "Add child lane",
+        help: "Add a child lane to the selected track. Stacked lanes play additively through the same instrument and effect chain.",
+        default_visible: false,
+        paint: paint_add_lane,
+        shortcut: |_| None,
+        disabled_reason: |app| (app.n_tracks == 0 || app.selected >= app.n_tracks)
+            .then_some("No track selected."),
+        run: |app| app.add_child_lane(app.selected),
+    },
 ];
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
@@ -81,6 +92,16 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([pos2(outer, c.y - 3.5), pos2(outer, c.y + 3.5)], stroke);
     }
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
+}
+
+fn paint_add_lane(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Parent lane on top, a shorter child lane below, plus mark beside it.
+    p.rect_stroke(Rect::from_min_max(at(-6.0, -6.0), at(6.0, -2.5)), 0.0, stroke, egui::StrokeKind::Inside);
+    p.rect_stroke(Rect::from_min_max(at(-6.0, 1.5), at(-0.5, 6.0)), 0.0, stroke, egui::StrokeKind::Inside);
+    p.line_segment([at(3.5, 2.0), at(3.5, 6.0)], stroke);
+    p.line_segment([at(1.5, 4.0), at(5.5, 4.0)], stroke);
 }
 
 fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
