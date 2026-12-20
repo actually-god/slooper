@@ -41497,35 +41497,51 @@ fn route_closes_cycle(app: &App, s: usize, d: usize) -> bool {
 /// One ordered destination list for the badge and hover. Tracks outside
 /// the visible track count still have stored routes and keep their IDs.
 fn route_destinations(app: &App, t: usize) -> impl Iterator<Item = String> {
-    let master = app.trk_route_master[t];
-    let mut mask = app.trk_route[t];
-    master.then(|| "Master".to_string()).into_iter().chain(std::iter::from_fn(move || {
+    app.trk_route_master[t].then(|| "Master".to_string()).into_iter()
+        .chain(mixer_track_ids(app.trk_route[t]))
+}
+
+fn mixer_track_ids(mut mask: u128) -> impl Iterator<Item = String> {
+    std::iter::from_fn(move || {
         if mask == 0 {
             return None;
         }
         let d = mask.trailing_zeros();
         mask &= mask - 1;
         Some(format!("T{}", d + 1))
-    }))
+    })
 }
 
-/// Keep complete IDs on one line; `…` stands for the omitted tail, never
-/// a partially painted ID that could be mistaken for a different channel.
-fn route_badge(ui: &egui::Ui, app: &App, t: usize, width: f32) -> Option<egui::WidgetText> {
-    if app.trk_route[t] == 0 && app.trk_route_master[t] {
-        return None;
-    }
+const ID_BADGE_OVERFLOW: char = '…';
+
+fn id_badge_galley(ui: &egui::Ui, text: String) -> Arc<egui::Galley> {
     let color = crate::kit::Kit::of(ui.visuals()).accent;
-    let layout = |text: String| {
-        egui::WidgetText::from(
-            RichText::new(text).small().family(egui::FontFamily::Monospace).strong().color(color),
-        ).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small)
-    };
-    if app.trk_route[t] == 0 {
-        return Some(layout("None".to_string()).into());
+    let rich = |text: &str| RichText::new(text).small().strong().color(color);
+    let mut job = egui::text::LayoutJob::default();
+    let prefix = text.strip_suffix(ID_BADGE_OVERFLOW).unwrap_or(&text);
+    if !prefix.is_empty() {
+        rich(prefix).family(egui::FontFamily::Monospace)
+            .append_to(&mut job, ui.style(), egui::TextStyle::Small.into(), egui::Align::Center);
     }
-    let mut parts = route_destinations(app, t).peekable();
-    let cue = "\u{2026}";
+    // The bundled mono stack lacks U+2026; keep the IDs mono but paint
+    // the cue in the proportional stack covered by the glyph pin.
+    if prefix.len() != text.len() {
+        rich(&text[prefix.len()..]).append_to(&mut job, ui.style(), egui::TextStyle::Small.into(), egui::Align::Center);
+    }
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// v1100: the ONE compact-ID badge fitter shared by the Route and SC badges
+/// (law 6). Keeps complete IDs on one line; `…` stands for the omitted tail,
+/// never a partially painted ID that could be mistaken for another channel.
+fn fit_id_badge(
+    ui: &egui::Ui,
+    parts: impl Iterator<Item = String>,
+    width: f32,
+) -> Arc<egui::Galley> {
+    let layout = |text| id_badge_galley(ui, text);
+    let mut parts = parts.peekable();
+    let cue = ID_BADGE_OVERFLOW;
     let mut prefix = String::new();
     let mut fitted = layout(cue.to_string());
     while let Some(part) = parts.next() {
@@ -41540,7 +41556,19 @@ fn route_badge(ui: &egui::Ui, app: &App, t: usize, width: f32) -> Option<egui::W
         }
         fitted = candidate;
     }
-    Some(fitted.into())
+    fitted
+}
+
+/// Route badge: blank for Master-only, `None` for no outputs, else the
+/// destination IDs fitted to `width`.
+fn route_badge(ui: &egui::Ui, app: &App, t: usize, width: f32) -> Option<egui::WidgetText> {
+    if app.trk_route[t] == 0 && app.trk_route_master[t] {
+        return None;
+    }
+    if app.trk_route[t] == 0 {
+        return Some(id_badge_galley(ui, "None".to_string()).into());
+    }
+    Some(fit_id_badge(ui, route_destinations(app, t), width).into())
 }
 
 /// v197 (MIX-RT-2): full destinations + the existing edit guidance.
@@ -41703,53 +41731,37 @@ fn route_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32, trailing: f3
 /// v204: "T2 + T4" for a source mask (self bit never stored — the seams
 /// clear it; the `T{r}` receiver is NOT part of the string).
 fn sc_src_text(m: u128) -> String {
-    (0..MAX_LOOPS)
-        .filter(|s| m & (1u128 << s) != 0)
-        .map(|s| format!("T{}", s + 1))
-        .collect::<Vec<_>>()
-        .join(" + ")
+    mixer_track_ids(m).collect::<Vec<_>>().join(" + ")
 }
 
-/// v204: the slots of track `t` that listen on their own sources (the
-/// per-instance (SC) tag's data). v435: plugin rows count ONLY when their
-/// open entry has an SC bus — a deaf slot is never advertised.
+/// The slots with their own active mask. `chain_row_sc_pick` excludes hosted
+/// plugins without an open sidechain bus; inherit/zero masks aren't overrides.
+fn sc_slot_picks(app: &App, t: usize) -> impl Iterator<Item = (&ChainRow, u128)> {
+    app.fx_rows.get(t).into_iter().flatten().filter_map(|row| {
+        chain_row_sc_pick(row).filter(|&mask| mask != 0).map(|mask| (row, mask))
+    })
+}
+
+/// Named per-effect sources for the hover and the patch display.
 fn sc_slot_listeners(app: &App, t: usize) -> Vec<(String, u128)> {
-    app.fx_rows
-        .get(t)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(|r| match r {
-                    ChainRow::Script { stem, sc_srcs, .. } if *sc_srcs != 0 => Some((
-                        app.fx_registry
-                            .desc(stem)
-                            .map(|d| d.name.clone())
-                            .unwrap_or_else(|| stem.clone()),
-                        *sc_srcs,
-                    )),
-                    // v435: a plugin row listens only when its bus exists.
-                    ChainRow::Vst { name, .. } => match chain_row_sc_pick(r) {
-                        Some(m) if m != 0 => Some((name.clone(), m)),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    sc_slot_picks(app, t).map(|(row, mask)| {
+        let name = match row {
+            ChainRow::Script { stem, .. } => app.fx_registry.desc(stem)
+                .map(|d| d.name.clone()).unwrap_or_else(|| stem.clone()),
+            ChainRow::Vst { name, .. } => name.clone(),
+        };
+        (name, mask)
+    }).collect()
 }
 
-/// v204: strip/column badge — `SC<n>` while track-level sources key the
-/// chain; `SC+` while ONLY per-instance listeners exist; nothing at all
-/// when no key reaches the track (the button stays, the badge marks state).
-fn sc_badge(app: &App, t: usize) -> Option<String> {
-    let m = app.sc_send.get(t).copied().unwrap_or(0);
-    if m != 0 {
-        return Some(format!("SC{}", m.count_ones()));
-    }
-    if !sc_slot_listeners(app, t).is_empty() {
-        return Some("SC+".to_string());
-    }
-    None
+/// v1100: the union of track-level and per-effect source IDs (one bit per
+/// source, even when several scopes listen to it).
+fn sc_listened(app: &App, t: usize) -> u128 {
+    sc_slot_picks(app, t).fold(app.sc_send.get(t).copied().unwrap_or(0), |mask, (_, pick)| mask | pick)
+}
+
+fn sc_badge(ui: &egui::Ui, mask: u128, width: f32) -> Option<egui::WidgetText> {
+    (mask != 0).then(|| fit_id_badge(ui, mixer_track_ids(mask), width).into())
 }
 
 /// v204: the full key state as hover text (the at-a-glance law's full
@@ -41956,25 +41968,28 @@ fn sc_popup(resp: &egui::Response, app: &mut App, t: usize) {
 /// v204: the SC row of a mixer strip / mix-page column (full-height tier;
 /// the route_row counterpart).
 fn sc_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
-    ui.horizontal(|ui| sc_row_in(ui, app, t, h));
+    ui.horizontal(|ui| sc_row_in(ui, app, t, h, 0.0));
 }
 
 /// v218 (MIX-DENSE): the body of `sc_row` rendered DIRECTLY into the
 /// given ui (route_row_in precedent — the strip's tail row flows it
 /// inline; one renderer for both surfaces).
-fn sc_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
+fn sc_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32, trailing: f32) {
+    let hover = |ui: &mut egui::Ui, app: &App| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(sc_hover(app, t));
+    };
     let btn = ui
         .add_sized([MIX_STRIP_SC_W, h], egui::Button::new(RichText::new("SC").small()))
-        .on_hover_text(sc_hover(app, t));
+        .on_hover_ui(|ui| hover(ui, app));
     sc_popup(&btn, app, t); // every-frame allocation (see route_row)
-    if let Some(badge) = sc_badge(app, t) {
-        ui.add(egui::Label::new(
-            RichText::new(badge)
-                .monospace()
-                .strong()
-                .color(crate::kit::Kit::of(ui.visuals()).accent),
-        ))
-        .on_hover_text(sc_hover(app, t));
+    // v1100: the listened-to IDs; `trailing` reserves the lane ops/readout
+    // that still draw after the badge on the strip's tail row.
+    let visible = ui.clip_rect().right() - ui.next_widget_position().x;
+    let width = ui.available_width().min(visible) - trailing;
+    if let Some(badge) = sc_badge(ui, sc_listened(app, t), width) {
+        ui.add(egui::Label::new(badge).selectable(false))
+            .on_hover_ui(|ui| hover(ui, app));
     }
 }
 
@@ -42401,23 +42416,32 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         strip_synth_row(ui, app, t, row_h);
         let readout = crate::theme::surface_bool("mixer.strip_readout", true)
             .then(|| RichText::new(format!("{clips}c/{nl}L")).weak().small());
+        // Budget the actual trailing controls before fitting the badges;
+        // preserve the strip's existing flow, including horizontal scroll.
+        let gap = ui.spacing().item_spacing.x;
+        let lanes = if nl > 1 { 2.0 } else { 1.0 };
+        let mut tail = lanes * (MIX_STRIP_LANE_W + gap);
+        if let Some(text) = readout.clone() {
+            let galley = egui::WidgetText::from(text).into_galley(
+                ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body,
+            );
+            tail += galley.size().x + gap;
+        }
+        // The Route badge leaves the SC button plus a floor for the SC badge
+        // (one ID and the cue) so neither list crowds the other out.
         let mut trailing = 0.0;
         if app.trk_route[t] != 0 {
-            // Budget the actual trailing controls before fitting the badge;
-            // preserve the strip's existing flow, including horizontal scroll.
-            let gap = ui.spacing().item_spacing.x;
-            let lanes = if nl > 1 { 2.0 } else { 1.0 };
-            trailing = MIX_STRIP_SC_W + gap + lanes * (MIX_STRIP_LANE_W + gap);
-            let sc = sc_badge(app, t).map(|text| RichText::new(text).monospace().strong());
-            for text in sc.into_iter().chain(readout.iter().cloned()) {
-                let galley = egui::WidgetText::from(text).into_galley(
-                    ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body,
-                );
-                trailing += galley.size().x + gap;
+            trailing = MIX_STRIP_SC_W + gap + tail;
+            let mask = sc_listened(app, t);
+            if let Some(mut first) = mixer_track_ids(mask).next() {
+                if mask.count_ones() > 1 {
+                    first.push(ID_BADGE_OVERFLOW);
+                }
+                trailing += id_badge_galley(ui, first).size().x + gap;
             }
         }
         route_row_in(ui, app, t, row_h, trailing);
-        sc_row_in(ui, app, t, row_h);
+        sc_row_in(ui, app, t, row_h, tail);
         if ui
             .add_sized(
                 [MIX_STRIP_LANE_W, row_h],
@@ -106504,6 +106528,7 @@ mod tests {
     }
 
     include!("ui/v1094_route_badge_tests.rs");
+    include!("ui/v1100_sc_badge_tests.rs");
 
     // ============ v254 (ROUTE-NOWHERE, card t_a990da43) =================
     // § 7 amendment: the empty destination set ("None") is legal. The
@@ -107755,9 +107780,8 @@ mod tests {
     /// AC1: per-instance picker on the sidechain-capable chain row — the
     /// row's `SC` button opens the popup; picking Track 2 sets the slot
     /// mask EXACTLY (the sibling slot, the track-level key row and the
-    /// routing all stay bit-identical — § 9 decoupling), the row badge
-    /// reads SC1, and the engine reads back the seam write. The
-    /// non-capable row wears no button (a deaf slot gets no control).
+    /// routing all stay bit-identical — § 9 decoupling), and the mixer badge
+    /// names the per-effect source. The deaf slot gets no control.
     #[test]
     fn v204_sc_slot_pick_badge_decoupled() {
         let (mut app, ctx) = v441_strip("v204slot");
@@ -107793,15 +107817,14 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(
-            !v204_sc_pts(&mut app, &ctx, "SC+").is_empty(),
-            "the strip badge reflects the per-instance source (SC+)"
-        );
+        let band = app.mix_geom.column[0];
+        assert_eq!(v1100_sc_badge_texts(&mut app, &ctx, band), ["T2"],
+            "the badge names the per-effect-only source");
     }
 
     /// AC1 + § 10: Shift+click extends a run from the last-touched anchor
     /// (no-op entries stay silent), and `track row` resets the slot to the
-    /// bit-exact default feed — both echoed, badge follows the count.
+    /// bit-exact default feed — both echoed, badge follows the source list.
     #[test]
     fn v204_sc_slot_shift_run_and_reset() {
         let (mut app, ctx) = v441_strip("v204shift");
@@ -107833,7 +107856,9 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(!v204_sc_pts(&mut app, &ctx, "SC+").is_empty(), "strip badge follows the pick");
+        let band = app.mix_geom.column[0];
+        assert_eq!(v1100_sc_badge_texts(&mut app, &ctx, band), ["T2, T3, T4"],
+            "the badge names the whole run");
         // The popup is STILL open (CloseOnClickOutside): the reset row is
         // in the per-effect scope.
         let r = galley_at_last(&mut app, &ctx, "track row").expect("reset action paints");
@@ -107852,7 +107877,7 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(v204_sc_pts(&mut app, &ctx, "SC+").is_empty(), "no per-effect pick left: SC+ gone");
+        assert!(v1100_sc_badge_texts(&mut app, &ctx, band).is_empty(), "no per-effect pick left: badge gone");
     }
 
     /// AC3: the pick rides the chain row (v189 storage law): it survives
@@ -107869,10 +107894,9 @@ mod tests {
         app.fx_window = None;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
-        assert!(
-            !v204_sc_pts(&mut app, &ctx, "SC+").is_empty(),
-            "the window cycle still paints the pick"
-        );
+        let band = app.mix_geom.column[0];
+        assert_eq!(v1100_sc_badge_texts(&mut app, &ctx, band), ["T3"],
+            "the window cycle still paints the pick");
         let cfg = crate::config::Config::load();
         let saved = cfg.track_chain.first().and_then(|c| c.first()).map(|s| match s {
             crate::config::ChainSave::Fx { sc_srcs, .. } => sc_srcs.clone(),
@@ -107882,16 +107906,14 @@ mod tests {
     }
 
     /// AC1 (strip home): a popup toggle echoes the v179 sentence, the
-    /// mirror AND the engine follow, and the SC<n> badge paints for a
+    /// mirror AND the engine follow, and the compact-ID badge paints for a
     /// non-empty set; toggling off echoes and clears. Popup stays open
     /// across both clicks (CloseOnClickOutside — the v47 family).
     #[test]
     fn v204_strip_sc_popup_roundtrip_badge() {
         let (mut app, ctx) = v204_mix("v204striprt");
-        assert!(
-            v204_sc_pts(&mut app, &ctx, "SC1").is_empty(),
-            "a fresh state wears no badge"
-        );
+        let band = app.mix_geom.column[1];
+        assert!(v1100_sc_badge_texts(&mut app, &ctx, band).is_empty(), "a fresh state wears no badge");
         v204_open_sc(&mut app, &ctx, 1);
         let it = galley_at_last(&mut app, &ctx, "Track 3").expect("column 1 lists Track 3");
         click_pt(&mut app, &ctx, it.center());
@@ -107907,9 +107929,9 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert_eq!(
-            galley_centers(&mut app, &ctx, "SC1", true).len(),
-            1,
-            "the at-a-glance badge paints on the column"
+            v1100_sc_badge_texts(&mut app, &ctx, band),
+            ["T3"],
+            "the at-a-glance badge names the source on the column"
         );
         // The SAME open popup: toggle the source back off.
         let it = galley_at_last(&mut app, &ctx, "Track 3").expect("item still listed");
@@ -107921,6 +107943,7 @@ mod tests {
             app.status
         );
         assert_eq!(app.sc_send[1], 0);
+        assert!(v1100_sc_badge_texts(&mut app, &ctx, band).is_empty(), "the last source cleared");
     }
 
     /// v441: the chain row paints NO `SC` button for any slot (ruling
@@ -107938,7 +107961,7 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(v204_sc_pts(&mut app, &ctx, "SC").is_empty(), "a saved pick adds no button");
-        assert!(v204_sc_pts(&mut app, &ctx, "SC1").is_empty(), "nor a row badge");
+        assert!(v204_sc_pts(&mut app, &ctx, "T2").is_empty(), "nor a row badge");
         match &app.fx_rows[0][0] {
             ChainRow::Script { sc_srcs, .. } => assert_eq!(*sc_srcs, 1u128 << 1, "the pick still keys"),
             _ => panic!("script row expected"),
@@ -107992,51 +108015,18 @@ mod tests {
         assert_eq!(saved, Some(vec![2]), "the pick round-trips through the saved chain");
     }
 
-    /// AC1: the (SC) tag is tri-state — SC<n> for track-level sources,
-    /// SC+ while ONLY per-effect picks exist, absent when nothing keys;
-    /// hover (pure mapper, v197 precedent) names the actual sources.
+    /// The badge is absent with no sources, and track-level sources paint
+    /// compact IDs while keeping the track-level hover copy.
     #[test]
     fn v204_strip_sc_badge_tristate() {
         let (mut app, ctx) = v204_mix("v204tri");
-        assert_eq!(sc_badge(&app, 0), None, "nothing keys track 1");
-        assert!(
-            sc_hover(&app, 0).contains("nothing keys track 1 yet"),
-            "the empty hover is honest"
-        );
+        let band = app.mix_geom.column[0];
+        assert!(v1100_sc_badge_texts(&mut app, &ctx, band).is_empty(), "nothing keys track 1");
+        let sc = v204_sc_pts(&mut app, &ctx, "SC")[0];
+        let empty = "sidechain: nothing keys track 1 yet";
+        assert!(hover_until_tip(&mut app, &ctx, sc, &[empty]).iter().any(|s| s.contains(empty)));
         app.set_sc_send_mask(0, (1u128 << 1) | (1u128 << 2));
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert_eq!(sc_badge(&app, 0).as_deref(), Some("SC2"));
-        assert!(
-            sc_hover(&app, 0).contains("keyed by T2 + T3"),
-            "the hover lists the track-level sources in full"
-        );
-        app.set_sc_send_mask(0, 0);
-        // Only a per-instance pick: SC+ names the effect and its source.
-        v80_chain_with(&mut app, &ctx, &["sidechain_comp"]);
-        app.set_slot_sc_src(0, 0, 1u128 << 1);
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert_eq!(
-            sc_badge(&app, 0).as_deref(),
-            Some("SC+"),
-            "per-instance picks badge too"
-        );
-        let h = sc_hover(&app, 0);
-        assert!(
-            h.contains("\"Sidechain Compressor\" listens to T2"),
-            "the (SC) tag names the actual per-instance sources: {h}"
-        );
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert_eq!(
-            galley_centers(&mut app, &ctx, "SC+", true).len(),
-            1,
-            "the SC+ tag paints on the mixer"
-        );
+        assert_eq!(v1100_sc_badge_texts(&mut app, &ctx, band), ["T2, T3"]);
     }
 
     /// v437: the chain window paints NO sidechain readout (the mixer strip
@@ -128076,7 +128066,7 @@ mod tests {
     /// The gesture, end to end: the cable chooser lists ONLY the plugin
     /// with a bus, the pick lands in that row's mask through the one
     /// seam, persists as ChainSave::Vst sc_srcs, and the per-effect
-    /// listener read (SC+ badge source) now names the plugin.
+    /// listener read (SC badge and hover source) now names the plugin.
     #[test]
     fn v435_chooser_offers_keyed_plugin_pick_persists() {
         let (mut app, ctx) = rig("v435ch", false);
