@@ -77,7 +77,7 @@
             assert_eq!(label, part, "never paint a partial destination: {row:?}");
         }
         let mut prior = badge.1;
-        for label in ["SC", "SC1", "+", "-", "0c/2L"] {
+        for label in ["SC", "T7", "+", "-", "0c/2L"] {
             let r = row.iter().find(|(text, _)| text == label).unwrap_or_else(|| {
                 panic!("{label} stayed visible at the strip floor: {row:?}");
             }).1;
