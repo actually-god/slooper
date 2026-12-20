@@ -6299,6 +6299,13 @@ impl App {
         }
     }
 
+    /// True when Redo has nothing to replay: the project redo stack is empty.
+    /// A finished-but-uncommitted edit counts as unavailable too: the command
+    /// commits it first, which forks history and drops the redo stack.
+    fn redo_unavailable(&self) -> bool {
+        self.hist.redo_len() == 0 || self.hist_dirty()
+    }
+
     pub(crate) fn redo_project(&mut self) {
         self.history_observe(false, true);
         match self.hist.redo().cloned() {
@@ -132807,8 +132814,10 @@ mod tests {
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
+    include!("ui/v1116_toolbar_redo_tests.rs");
     include!("ui/v1121_toolbar_rack_tests.rs");
     include!("ui/v1123_toolbar_palette_tests.rs");
+    include!("ui/v1125_toolbar_nudge_later_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
