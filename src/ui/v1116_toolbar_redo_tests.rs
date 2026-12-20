@@ -109,17 +109,26 @@ fn v1116_redo_icon_hover_names_the_live_binding() {
 
 #[test]
 fn v1116_redo_picker_hides_the_icon_but_not_the_command() {
-    use egui::PointerButton::{Primary, Secondary};
+    use egui::PointerButton::Primary;
     let (mut app, ctx) = v1116_app("v1116-picker");
+    app.main_toolbar_visibility.remove("redo");
     v1116_add_clip_then_undo(&mut app, &ctx);
-    let (r, _, _) = v1116_redo_icon(&mut app, &ctx).expect("Redo icon");
-    v1116_click(&mut app, &ctx, r.center(), Secondary);
+    assert!(v1116_redo_icon(&mut app, &ctx).is_none(), "Redo is opt-in");
+    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools button");
+    v1116_click(&mut app, &ctx, tools.center(), Primary);
     frame(&mut app, &ctx, vec![]);
     let row = painted_text_rect(&ctx, &mut app, "Redo").expect("checklist row for Redo");
     v1116_click(&mut app, &ctx, row.center(), Primary);
+    assert!(v1116_redo_icon(&mut app, &ctx).is_some(), "Redo shown");
+    assert_eq!(app.status, "Toolbar: Redo shown");
+    assert_eq!(app.hist.redo_len(), 1, "showing Redo does not replay the edit");
+
+    let row = painted_text_rect(&ctx, &mut app, "Redo").expect("picker remains open");
+    v1116_click(&mut app, &ctx, row.center(), Primary);
     assert!(v1116_redo_icon(&mut app, &ctx).is_none(), "Redo hidden");
-    assert_eq!(n_clips(&app), 0, "neither RMB nor the checkbox redoes");
-    assert!(app.status.contains("Redo hidden"), "visibility echo: {:?}", app.status);
+    assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "Split visibility is independent");
+    assert_eq!(n_clips(&app), 0, "the checkbox does not redo");
+    assert_eq!(app.status, "Toolbar: Redo hidden");
     // The original key route is intact while the icon is hidden.
     frame_keys(&mut app, &ctx, v650_cmd_z(true));
     assert_eq!(n_clips(&app), 1, "Ctrl+Shift+Z still redoes while hidden: {}", app.status);
