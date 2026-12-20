@@ -75208,6 +75208,43 @@ mod tests {
     }
 
     #[test]
+    fn v1095_bend_shape_applies_saves_and_restores_over_pristine_asset() {
+        let mut app = headless_app("v1095bend1");
+        let samples = std::env::temp_dir().join("sp-uity-v1095bend1/samples");
+        let _ = std::fs::remove_dir_all(&samples);
+        v28_wav(&samples, "kit-a/kick.wav");
+        app.rack[0].path = samples.display().to_string();
+        app.rack_rescan(0);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let wav = samples.join("kit-a/kick.wav");
+        let _ = app.ensure_asset(&wav);
+        let key = wav.to_string_lossy().into_owned();
+        let pristine = app.assets[0].data.clone();
+        let edit = SampleEdit {
+            bend_start_cents: 0.0,
+            bend_end_cents: 1200.0,
+            bend_shape: crate::sample_edit::Curve::Exp,
+            ..Default::default()
+        };
+        app.sample_edits.insert(key.clone(), edit.clone());
+        app.se_apply(&key);
+        let want = crate::sample_edit::render(&pristine, 48_000, &edit);
+        assert_eq!(app.assets[0].data.to_vec(), want, "live asset follows the shaped bend");
+        assert_eq!(app.se_source[&key], pristine, "source stays pristine");
+        let pr = app.build_project("bend".into());
+        let json = serde_json::to_string(&pr).unwrap();
+        assert!(json.contains("\"bend_shape\":\"Exp\""), "shape persisted: {json}");
+        let back: crate::project::Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sample_edits[&key], edit);
+        let mut app2 = headless_app("v1095bend2");
+        app2.rack[0].path = samples.display().to_string();
+        let _ = app2.ensure_asset(&wav);
+        app2.restore_sample_edits(&back.sample_edits);
+        assert_eq!(app2.assets[0].data.to_vec(), want, "reload renders the same shape");
+    }
+
+    #[test]
     fn v121_save_as_folds_reserved_in_stem() {
         // v121 class sibling: the sample "Save As" name is user-typed
         // too — "kick: pp" is NTFS-illegal (os error 123 on Windows) and
