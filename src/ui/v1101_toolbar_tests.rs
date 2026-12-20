@@ -102,6 +102,9 @@ fn v1101_toolbar_picker_toggles_visibility_only() {
     // A fresh context discards transient popup/focus state, not the App's
     // visibility choice. Exercise the independent keyboard route there.
     let ctx = egui::Context::default();
+    // Escape (used above to close the popup) also clears the selection by
+    // design, so re-select the clip for the keyboard route.
+    app.select_one((0, 0, 0));
     frame_keys(&mut app, &ctx, vec![]);
     assert_eq!(app.sel_clips, vec![(0, 0, 0)]);
     frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
