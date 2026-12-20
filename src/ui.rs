@@ -12400,24 +12400,54 @@ impl App {
             self.se_drag = None;
             self.se_defer = None;
         }
-        if reset {
-            ed = SampleEdit::default();
+        self.se_commit(&key, ed, reset);
+        if save_as {
+            let nm = self.se_name.clone();
+            self.se_save_as(&key, &nm);
         }
+        if audition {
+            let k = ai;
+            self.preview_asset(k);
+        }
+        if env_apply_all {
+            // The values come from the COMMITTED record (this frame's edit
+            // already landed above), so the popup names what will be copied.
+            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
+            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
+        }
+    }
+
+    /// v1097 (card t_ea834146): commit a SampleEdit from the editor or a
+    /// header control. The asset path keys the existing edit record; reset
+    /// restores the pristine source. Heavy edits defer only during a
+    /// canvas drag on this asset. A same-value call on release flushes a
+    /// pending render, but otherwise does not apply or publish again.
+    pub(crate) fn se_commit(&mut self, key: &str, ed: SampleEdit, reset: bool) {
+        let ed = if reset { SampleEdit::default() } else { ed };
+        let cur = self.sample_edits.get(key).cloned().unwrap_or_default();
+        let dragging = self.se_drag.is_some() && self.sample_edit_win.as_deref() == Some(key);
+        let pending = self.se_defer.as_deref() == Some(key);
         if ed != cur {
-            self.sample_edits.insert(key.clone(), ed.clone());
+            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+                return;
+            };
+            let aname = asset.name.clone();
+            self.sample_edits.insert(key.to_string(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
                 || (ed.bend_end_cents - cur.bend_end_cents).abs() > 1e-6
                 || (ed.stretch - cur.stretch).abs() > 1e-6;
-            if heavy && self.se_drag.is_some() {
+            if heavy && dragging {
                 // Pitch/bend/stretch re-renders (WSOLA search, cubic sweep)
                 // are far too heavy to run per DRAGGED frame; the canvas
                 // affordances already track the pointer live, so the
                 // waveform commit lands on pointer release.
-                self.se_defer = Some(key.clone());
+                self.se_defer = Some(key.to_string());
             } else {
-                self.se_apply(&key);
-                self.se_defer = None;
+                self.se_apply(key);
+                if pending {
+                    self.se_defer = None;
+                }
             }
             // v178 (TS-023): every committed edit echoes one line naming
             // what moved — a 1-px fade-handle nudge otherwise looked like
@@ -12515,24 +12545,9 @@ impl App {
             if !verbs.is_empty() {
                 self.status = format!("sample edit: {aname} \u{b7} {}", verbs.join(" \u{b7} "));
             }
-        } else if self.se_drag.is_none() {
-            if let Some(k) = self.se_defer.take() {
-                self.se_apply(&k);
-            }
-        }
-        if save_as {
-            let nm = self.se_name.clone();
-            self.se_save_as(&key, &nm);
-        }
-        if audition {
-            let k = ai;
-            self.preview_asset(k);
-        }
-        if env_apply_all {
-            // The values come from the COMMITTED record (this frame's edit
-            // already landed above), so the popup names what will be copied.
-            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
-            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
+        } else if pending && !dragging {
+            self.se_defer = None;
+            self.se_apply(key);
         }
     }
 
@@ -41485,47 +41500,61 @@ fn route_closes_cycle(app: &App, s: usize, d: usize) -> bool {
     false
 }
 
-/// v197 (MIX-RT-2): the § 10 badge law — `R<n>` (n = |destination set|,
-/// master included) whenever the set is NOT the default {master}; the
-/// default yields None so no badge ever paints on an untouched strip.
-fn route_badge(app: &App, t: usize) -> Option<(u32, String)> {
-    let m = app.trk_route[t];
-    if app.trk_route_master[t] && m == 0 {
-        return None;
-    }
-    let n = app.trk_route_master[t] as u32 + m.count_ones();
-    Some((n, format!("R{n}")))
+/// One ordered destination list for the badge and hover. Tracks outside
+/// the visible track count still have stored routes and keep their IDs.
+fn route_destinations(app: &App, t: usize) -> impl Iterator<Item = String> {
+    let master = app.trk_route_master[t];
+    let mut mask = app.trk_route[t];
+    master.then(|| "Master".to_string()).into_iter().chain(std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let d = mask.trailing_zeros();
+        mask &= mask - 1;
+        Some(format!("T{}", d + 1))
+    }))
 }
 
-/// v197 (MIX-RT-2): the full destination list as hover text ("hover-text
-/// listing the destinations in full", § 10) — live names plus an honest
-/// count for destinations on tracks hidden by the track-count control
-/// (their routes still ride, like every other per-track table).
-fn route_hover(app: &App, t: usize) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if app.trk_route_master[t] {
-        parts.push("master".to_string());
+/// Keep complete IDs on one line; `…` stands for the omitted tail, never
+/// a partially painted ID that could be mistaken for a different channel.
+fn route_badge(ui: &egui::Ui, app: &App, t: usize, width: f32) -> Option<egui::WidgetText> {
+    if app.trk_route[t] == 0 && app.trk_route_master[t] {
+        return None;
     }
-    for d in 0..app.n_tracks {
-        if d != t && app.trk_route[t] & (1u128 << d) != 0 {
-            parts.push(format!("Track {}", d + 1));
-        }
-    }
-    let hidden = if app.n_tracks >= MAX_LOOPS {
-        0
-    } else {
-        (app.trk_route[t] >> app.n_tracks).count_ones()
+    let color = crate::kit::Kit::of(ui.visuals()).accent;
+    let layout = |text: String| {
+        egui::WidgetText::from(
+            RichText::new(text).small().family(egui::FontFamily::Monospace).strong().color(color),
+        ).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Small)
     };
-    let where_ = if parts.is_empty() {
-        "nowhere yet".to_string()
-    } else if parts.len() == 1 && parts[0] == "master" && hidden == 0 {
-        "master only (default)".to_string()
-    } else {
-        let mut s = parts.join(" + ");
-        if hidden > 0 {
-            s.push_str(&format!(" + {hidden} hidden-track destination(s)"));
+    if app.trk_route[t] == 0 {
+        return Some(layout("None".to_string()).into());
+    }
+    let mut parts = route_destinations(app, t).peekable();
+    let cue = "\u{2026}";
+    let mut prefix = String::new();
+    let mut fitted = layout(cue.to_string());
+    while let Some(part) = parts.next() {
+        if !prefix.is_empty() {
+            prefix.push_str(", ");
         }
-        s
+        prefix.push_str(&part);
+        let more = parts.peek().is_some();
+        let candidate = layout(if more { format!("{prefix}{cue}") } else { prefix.clone() });
+        if candidate.size().x > width {
+            break;
+        }
+        fitted = candidate;
+    }
+    Some(fitted.into())
+}
+
+/// v197 (MIX-RT-2): full destinations + the existing edit guidance.
+fn route_hover(app: &App, t: usize) -> String {
+    let where_ = match (app.trk_route_master[t], app.trk_route[t]) {
+        (true, 0) => "master only (default)".to_string(),
+        (false, 0) => "nowhere yet".to_string(),
+        _ => route_destinations(app, t).collect::<Vec<_>>().join(", "),
     };
     format!(
         "route: sends to {where_} \u{b7} click to edit \u{b7} click toggles \
@@ -41634,38 +41663,35 @@ fn route_popup(resp: &egui::Response, app: &mut App, t: usize) {
         .show(|ui| route_items(ui, app, t));
 }
 
-/// v197 (MIX-RT-2): the routing row of a mixer strip / mix-page column —
-/// the `Route` button plus the `R<n>` fan-out badge when the set is
-/// non-default (§ 10: visible at a glance; the badge hover lists the
-/// destinations in full).
+/// The shared routing row: the Route button and its destination badge.
 fn route_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
-    ui.horizontal(|ui| route_row_in(ui, app, t, h));
+    ui.horizontal(|ui| route_row_in(ui, app, t, h, 0.0));
 }
 
-/// v218 (MIX-DENSE): the body of `route_row` rendered DIRECTLY into the
-/// given ui — the strip's tail row flows Route+badge inline without a row
-/// of their own (one renderer for both mixer surfaces holds: the mix
-/// column still gets the row wrapper above).
-fn route_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
+/// The strip flows this same control inline; `trailing` reserves the SC
+/// and lane controls that still have to draw after the badge.
+fn route_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32, trailing: f32) {
+    // Build the full list on hover only; keep egui's usual tooltip width.
+    let hover = |ui: &mut egui::Ui, app: &App| {
+        ui.set_max_width(ui.spacing().tooltip_width);
+        ui.label(route_hover(app, t));
+    };
     let btn = ui
         .add_sized(
             [MIX_STRIP_ROUTE_W, h],
             egui::Button::new(RichText::new("Route").small()),
         )
-        .on_hover_text(route_hover(app, t));
+        .on_hover_ui(|ui| hover(ui, app));
     // Popup::menu manages the open state from the response and MUST
     // be allocated every frame (the `… more` fold pattern) — gating
     // it behind btn.clicked() would tear the Area down on the very
     // next frame and no item would ever live long enough to click.
     route_popup(&btn, app, t);
-    if let Some((_, badge)) = route_badge(app, t) {
-        ui.add(egui::Label::new(
-            RichText::new(badge)
-                .monospace()
-                .strong()
-                .color(crate::kit::Kit::of(ui.visuals()).accent),
-        ))
-        .on_hover_text(route_hover(app, t));
+    let visible = ui.clip_rect().right() - ui.next_widget_position().x;
+    let width = ui.available_width().min(visible) - trailing;
+    if let Some(badge) = route_badge(ui, app, t, width) {
+        ui.add(egui::Label::new(badge).selectable(false))
+            .on_hover_ui(|ui| hover(ui, app));
     }
 }
 
@@ -42379,7 +42405,24 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = MIX_STRIP_COL_GAP;
         strip_synth_row(ui, app, t, row_h);
-        route_row_in(ui, app, t, row_h);
+        let readout = crate::theme::surface_bool("mixer.strip_readout", true)
+            .then(|| RichText::new(format!("{clips}c/{nl}L")).weak().small());
+        let mut trailing = 0.0;
+        if app.trk_route[t] != 0 {
+            // Budget the actual trailing controls before fitting the badge;
+            // preserve the strip's existing flow, including horizontal scroll.
+            let gap = ui.spacing().item_spacing.x;
+            let lanes = if nl > 1 { 2.0 } else { 1.0 };
+            trailing = MIX_STRIP_SC_W + gap + lanes * (MIX_STRIP_LANE_W + gap);
+            let sc = sc_badge(app, t).map(|text| RichText::new(text).monospace().strong());
+            for text in sc.into_iter().chain(readout.iter().cloned()) {
+                let galley = egui::WidgetText::from(text).into_galley(
+                    ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body,
+                );
+                trailing += galley.size().x + gap;
+            }
+        }
+        route_row_in(ui, app, t, row_h, trailing);
         sc_row_in(ui, app, t, row_h);
         if ui
             .add_sized(
@@ -42423,8 +42466,8 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // v174 (TS-020): the readout explains itself.
         // v307 (THEME-4): `mixer.strip_readout` folds this secondary counter
         // (the lane count is the arrangement's own lane rows).
-        if crate::theme::surface_bool("mixer.strip_readout", true) {
-            ui.label(RichText::new(format!("{clips}c/{nl}L")).weak().small())
+        if let Some(readout) = readout {
+            ui.label(readout)
                 .on_hover_text(
                     "clips on this track / stacked lane count \u{b7} '+' adds a \
                      child lane, '-' removes the last one",
@@ -75257,6 +75300,43 @@ mod tests {
     }
 
     #[test]
+    fn v1095_bend_shape_applies_saves_and_restores_over_pristine_asset() {
+        let mut app = headless_app("v1095bend1");
+        let samples = std::env::temp_dir().join("sp-uity-v1095bend1/samples");
+        let _ = std::fs::remove_dir_all(&samples);
+        v28_wav(&samples, "kit-a/kick.wav");
+        app.rack[0].path = samples.display().to_string();
+        app.rack_rescan(0);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let wav = samples.join("kit-a/kick.wav");
+        let _ = app.ensure_asset(&wav);
+        let key = wav.to_string_lossy().into_owned();
+        let pristine = app.assets[0].data.clone();
+        let edit = SampleEdit {
+            bend_start_cents: 0.0,
+            bend_end_cents: 1200.0,
+            bend_shape: crate::sample_edit::Curve::Exp,
+            ..Default::default()
+        };
+        app.sample_edits.insert(key.clone(), edit.clone());
+        app.se_apply(&key);
+        let want = crate::sample_edit::render(&pristine, 48_000, &edit);
+        assert_eq!(app.assets[0].data.to_vec(), want, "live asset follows the shaped bend");
+        assert_eq!(app.se_source[&key], pristine, "source stays pristine");
+        let pr = app.build_project("bend".into());
+        let json = serde_json::to_string(&pr).unwrap();
+        assert!(json.contains("\"bend_shape\":\"Exp\""), "shape persisted: {json}");
+        let back: crate::project::Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.sample_edits[&key], edit);
+        let mut app2 = headless_app("v1095bend2");
+        app2.rack[0].path = samples.display().to_string();
+        let _ = app2.ensure_asset(&wav);
+        app2.restore_sample_edits(&back.sample_edits);
+        assert_eq!(app2.assets[0].data.to_vec(), want, "reload renders the same shape");
+    }
+
+    #[test]
     fn v121_save_as_folds_reserved_in_stem() {
         // v121 class sibling: the sample "Save As" name is user-typed
         // too — "kick: pp" is NTFS-illegal (os error 123 on Windows) and
@@ -106046,7 +106126,7 @@ mod tests {
     fn v197_route_popup_toggles_echo() {
         let (mut app, ctx) = v197_mix("v197rt");
         // Default: no badge anywhere (§ 10 — the badge marks non-default).
-        assert!(galley_centers(&mut app, &ctx, "R2", true).is_empty());
+        assert!(galley_centers(&mut app, &ctx, "T2", true).is_empty());
         v197_open(&mut app, &ctx, 0);
         let p = galley_at_last(&mut app, &ctx, "Track 2").expect("popup lists Track 2");
         click_pt(&mut app, &ctx, p.center());
@@ -106058,7 +106138,7 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         // R5: the fan-out badge is up the moment the set is non-default.
-        assert!(!galley_centers(&mut app, &ctx, "R2", true).is_empty(), "badge R2 = |set|");
+        assert!(!galley_centers(&mut app, &ctx, "Master, T2", true).is_empty(), "badge lists master + T2");
         // CloseOnClickOutside: the popup is STILL OPEN — toggle master off.
         let p = galley_at_last(&mut app, &ctx, "Master").expect("popup still open");
         click_pt(&mut app, &ctx, p.center());
@@ -106068,7 +106148,7 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(!galley_centers(&mut app, &ctx, "R1", true).is_empty(), "badge follows |set|=1");
+        assert!(!galley_centers(&mut app, &ctx, "T2", true).is_empty(), "badge follows the destination set");
     }
 
     /// R3 (§ 7, RETARGETED v254 — the never-empty refusal is REVOKED):
@@ -106163,7 +106243,12 @@ mod tests {
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(!galley_centers(&mut app, &ctx, "R4", true).is_empty(), "master + 3 buses = R4");
+        let band = app.mix_geom.column[0];
+        let row = v1094_route_row_texts(&mut app, &ctx, band);
+        assert!(row.iter().any(|(text, _)| {
+            text == "Master, T2, T3, T4"
+                || matches!(text.as_str(), "Master, T2…" | "Master, T2, T3…")
+        }), "the badge names the run (folding at the column edge): {row:?}");
     }
 
     /// v446 (audio comment sweep, routing.rs "cycle residue impossible"):
@@ -106209,10 +106294,8 @@ mod tests {
         assert_eq!(dropped, 0, "the stored routes are already a DAG (loader breaker drops nothing)");
     }
 
-    /// R5 + § 10 hover contract: the badge's hover lists destinations;
-    /// the untouched strip reads "master only (default)". Hover TEXT is
-    /// the pure mapper `route_hover` (the v174 source scans prove every
-    /// route renderer attaches it); the BADGE itself is behavioral.
+    /// § 10: the untouched strip stays blank; routing names the output
+    /// channel without implying that its name is Master.
     #[test]
     fn v197_route_badge_hover() {
         let (mut app, ctx) = v197_mix("v197badge");
@@ -106221,20 +106304,19 @@ mod tests {
             "the Route hover names the default honestly"
         );
         assert!(
-            galley_centers(&mut app, &ctx, "R1", true).is_empty(),
+            galley_centers(&mut app, &ctx, "T3", true).is_empty(),
             "the default set wears no badge (§ 10: the badge marks non-default)"
         );
-        // Bus-only: hover lists the bus, badge R1 paints.
         app.set_track_route(0, 1u128 << 2, false);
         let h = route_hover(&app, 0);
-        assert!(h.contains("sends to Track 3") && !h.contains("master +"), "bus-only hover: {h}");
+        assert!(h.starts_with("route: sends to T3 ") && !h.contains("Master"), "bus-only hover: {h}");
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(!galley_centers(&mut app, &ctx, "R1", true).is_empty(), "badge paints when routed");
-        // Master + bus: joined list.
+        assert!(!galley_centers(&mut app, &ctx, "T3", true).is_empty(), "badge names the routed channel");
         app.set_track_route(0, 1u128 << 2, true);
-        assert!(route_hover(&app, 0).contains("master + Track 3"), "joined listing");
+        let h = route_hover(&app, 0);
+        assert!(h.starts_with("route: sends to Master, T3 "), "joined listing: {h}");
     }
 
     /// R8: a POPUP edit survives the real project round trip:
@@ -106270,7 +106352,7 @@ mod tests {
         assert!(!app2.trk_route_master[0], "bus-only survived the reload");
         assert_eq!(app2.backend.engine.track_route(0), 1u128 << 1, "engine re-seeded");
         assert!(!app2.backend.engine.track_route_master(0));
-        assert!(!galley_centers(&mut app2, &ctx2, "R1", true).is_empty(), "badge re-appears");
+        assert!(!galley_centers(&mut app2, &ctx2, "T2", true).is_empty(), "badge re-appears");
         // Legacy: a project WITHOUT the field is every track {MASTER}.
         let (mut app3, ctx3) = v197_mix("v197save3");
         let mut pr3 = pr2.clone();
@@ -106402,16 +106484,18 @@ mod tests {
         assert!(!app.trk_route_master[1], "nowhere set stored (permissive law)");
     }
 
+    include!("ui/v1094_route_badge_tests.rs");
+
     // ============ v254 (ROUTE-NOWHERE, card t_a990da43) =================
     // § 7 amendment: the empty destination set ("None") is legal. The
-    // pins own the popup surface (None row, R0 badge, permissive
+    // pins own the popup surface (None row and badge, permissive
     // toggling) and the persistence story (empty row round-trip vs the
     // legacy absent-row default). Engine/audio laws: audio::tests
     // v254_* pins; loader core: routing.rs v254_* unit pins.
 
     /// § 10: the `None` row — one click clears ALL destinations; the row
     /// is selected exactly while the set is empty; the nowhere set wears
-    /// the R0 badge (the badge law: non-default); a no-op None click
+    /// the None badge (the badge law: non-default); a no-op None click
     /// echoes nothing; a destination click exits nowhere.
     #[test]
     fn v254_route_none_row_deselects() {
@@ -106426,12 +106510,13 @@ mod tests {
         assert!(!app.trk_route_master[0] && app.trk_route[0] == 0, "None cleared everything");
         assert_eq!(app.status, "route 1 > None");
         assert!(!app.backend.engine.track_route_master(0), "engine rides the clear");
-        // The R0 badge paints (§ 10: nowhere is non-default, and 0 is a
-        // count like any other — route_badge computes it for free).
+        // Distinguish the badge from the popup’s own None row.
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        assert!(!galley_centers(&mut app, &ctx, "R0", true).is_empty(), "badge R0 marks nowhere");
+        let band = app.mix_geom.column[0];
+        let row = v1094_route_row_texts(&mut app, &ctx, band);
+        assert!(row.iter().any(|(text, _)| text == "None"), "badge None marks nowhere: {row:?}");
         // No-op None click: already nowhere -> nothing changes, nothing
         // echoes (ts-018: no state change, no status line).
         let p = galley_at_last(&mut app, &ctx, "None").expect("popup still open");
@@ -106475,7 +106560,7 @@ mod tests {
             "engine re-seeded nowhere"
         );
         assert!(!app2.backend.engine.routes_all_master(), "the nowhere row keeps the fast path off");
-        assert!(!galley_centers(&mut app2, &ctx2, "R0", true).is_empty(), "badge R0 re-appears");
+        assert!(!galley_centers(&mut app2, &ctx2, "None", true).is_empty(), "None badge re-appears");
         // Legacy guard (the § 7 switch, pinned for the v254 series):
         // rows ABSENT from the file default to {MASTER} — never silence.
         let (mut app3, ctx3) = v197_mix("v254save3");
@@ -132647,6 +132732,9 @@ mod tests {
     include!("ui/v1084_synth_pick_style_tests.rs");
 
     include!("ui/v1088_master_lufs_reset_tests.rs");
+
+    // v1097: shared sample-edit commit boundary (card t_ea834146).
+    include!("ui/v1097_se_commit_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
