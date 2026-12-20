@@ -12,6 +12,7 @@ struct Action {
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
+    disabled_reason: fn(&App) -> Option<&'static str>,
     run: fn(&mut App),
 }
 
@@ -23,7 +24,18 @@ const ACTIONS: &[Action] = &[
         default_visible: true,
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
+        disabled_reason: |_| None,
         run: App::split_selection,
+    },
+    Action {
+        id: "delete",
+        label: "Delete",
+        help: "Remove the selected arranger clips. The source assets stay in the rack.",
+        default_visible: false,
+        paint: paint_delete,
+        shortcut: |_| Some(key_display(egui::Key::Delete)),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select arranger clips first to delete them."),
+        run: App::delete_selection,
     },
 ];
 
@@ -46,6 +58,17 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
 }
 
+fn paint_delete(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| c + egui::vec2(x, y);
+    // Bin lid, handle, and body (vector, not a font glyph).
+    p.line_segment([at(-6.0, -3.5), at(6.0, -3.5)], stroke);
+    p.line_segment([at(-2.0, -5.5), at(2.0, -5.5)], stroke);
+    p.line_segment([at(-4.5, -1.5), at(-3.5, 5.5)], stroke);
+    p.line_segment([at(-3.5, 5.5), at(3.5, 5.5)], stroke);
+    p.line_segment([at(3.5, 5.5), at(4.5, -1.5)], stroke);
+}
+
 #[test]
 fn v1101_toolbar_action_ids_are_unique() {
     let mut ids = std::collections::HashSet::new();
@@ -66,11 +89,12 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             continue;
         }
         let key = (action.shortcut)(app);
+        let disabled_reason = (action.disabled_reason)(app);
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
             ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
         };
-        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint);
+        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint, disabled_reason);
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
