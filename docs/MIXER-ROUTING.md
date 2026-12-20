@@ -383,12 +383,15 @@ that stood here is revoked. The clauses below are the current law.)*
   whole surface. While the chooser is open, placed cables and their labels
   step aside so they never cover its rows (PR #600). Walkthrough for
   users: USAGE.md and themes/analog.md.
-* **Fan-out state visible at a glance (MIX-RT-2 AC):** the strip shows a
-  compact `R<n>` badge beside the full Route control (ASCII, e.g. `R2`)
-  whenever the destination set is non-default, hover-text listing the
-  destinations in full. A nowhere set is non-default too: it wears
-  `R0` and its hover reads "sends to nowhere yet" (v254). No new lane
-  furniture in the arrangement — routing is a mixer concern in v1.
+* **Fan-out state visible at a glance (v1094):** the badge beside `Route`
+  on strips and MIX columns lists outgoing destinations as 1-based channel
+  IDs (`T2, T5`), with `Master` first when it is part of a mixed set.
+  Master-only shows no badge; nowhere shows `None` (hover: "sends to
+  nowhere yet"). When the list does not fit, `…` marks omitted entries
+  without splitting a channel ID or pushing other controls out of the row.
+  Hover the badge or `Route` for the complete set, including any stored
+  destinations outside the visible track count. Edits refresh the badge
+  immediately. No new lane furniture in the arrangement.
 * **Echo:** every toggled destination writes one status-strip line naming
   the raw ids (`route 3 > master off`, `route 3 > track 2 on` — several
   destinations join with ` + `; `route_apply_toggle`), ts-018
