@@ -131739,6 +131739,24 @@ mod tests {
                 assert!(r.max.y <= rr.min.y + 0.5, "{w}x{h}: {needle:?} {r:?} overlaps the ruler {rr:?}");
                 strip_bottom = strip_bottom.max(r.max.y);
             }
+            // v1105 (t_f5effa73): the sample-tool group caption and the v1102
+            // Edit sample button are strip content too. The strip WRAPS at narrow
+            // widths (the v1102 contract) — strip_bottom must include every strip
+            // control, else the gap assertion below measures into a wrapped row
+            // and misreads it as a stacked rule/row.
+            let sample_hits: Vec<egui::Rect> = hits
+                .iter()
+                .filter(|(t, r)| (t == "sample" || t.contains("Edit sample")) && r.min.y > tool.max.y)
+                .map(|(_, r)| *r)
+                .collect();
+            assert!(
+                !sample_hits.is_empty(),
+                "{w}x{h}: the sample strip group must stay painted (reachable)"
+            );
+            for r in &sample_hits {
+                assert!(r.max.y <= rr.min.y + 0.5, "{w}x{h}: sample strip {r:?} overlaps the ruler {rr:?}");
+                strip_bottom = strip_bottom.max(r.max.y);
+            }
             // Header height: strip bottom -> ruler top is the item gap only (no rule row).
             assert!(
                 rr.min.y - strip_bottom <= 8.0,
