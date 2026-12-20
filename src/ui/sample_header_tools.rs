@@ -18,17 +18,44 @@ pub(super) struct Tool {
     /// Width to reserve before drawing a composite control. A single widget
     /// can report its own width to the wrapping row (`None`).
     width: Option<f32>,
-    /// Draw the control against the edit record; the response signals changes.
-    draw: fn(&mut Ui, &mut SampleEdit) -> Response,
+    draw: ToolDraw,
 }
 
-pub(super) const TOOLS: &[Tool] = &[Tool {
-    id: "reverse",
-    label: "Reverse",
-    help: "Play the sample backwards",
-    width: None,
-    draw: reverse_toggle,
-}];
+enum ToolDraw {
+    Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
+    EnvelopeAdsr,
+}
+
+pub(super) const TOOLS: &[Tool] = &[
+    Tool {
+        id: "reverse",
+        label: "Reverse",
+        help: "Play the sample backwards",
+        width: None,
+        draw: ToolDraw::Edit(reverse_toggle),
+    },
+    Tool {
+        id: "envelope_adsr",
+        label: "ADSR",
+        help: "Edit the recording's attack, decay, sustain and release in a popup",
+        width: None,
+        draw: ToolDraw::EnvelopeAdsr,
+    },
+    Tool {
+        id: "envelope_curve",
+        label: "Curve",
+        help: "Choose the recording's envelope ramp shape",
+        width: Some(crate::kit::CLIP_SLIDER_W),
+        draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::curve(ui, ed, "curve: ")),
+    },
+    Tool {
+        id: "envelope_auto",
+        label: "Auto",
+        help: "Restore the recording's automatic envelope",
+        width: None,
+        draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::auto(ui, ed, "env auto")),
+    },
+];
 
 #[cfg(test)]
 pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
@@ -43,10 +70,10 @@ pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
     // are intentionally not in lexical order.
     const FIXTURE_W: f32 = 2.25 * crate::kit::CLIP_SLIDER_W;
     let tools: &'static [Tool] = &[
-        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control one", "Fixture value one") },
-        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control two", "Fixture value two") },
-        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control three", "Fixture value three") },
-        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control four", "Fixture value four") },
+        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control one", "Fixture value one")) },
+        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control two", "Fixture value two")) },
+        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control three", "Fixture value three")) },
+        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control four", "Fixture value four")) },
     ];
     ctx.data_mut(|d| d.insert_temp(Id::new("sample-header-wrap-fixture"), tools));
     tools
@@ -84,30 +111,53 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
 /// The enabled tools, drawn against the asset's committed edit record; a
 /// change commits through `se_commit` (the editor's own path). Returns
 /// true when any tool was right-clicked (opens the checklist).
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, fence: egui::Rect) -> bool {
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
             continue;
         }
         let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
-        // A composite renderer may open its own horizontal UI. Reserve its
-        // cell before calling it, so its children move to the next row as
-        // a unit rather than growing the strip past the dock edge.
-        let r = if let Some(width) = tool.width {
-            let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
-            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                (tool.draw)(ui, &mut ed)
-            }).inner
-        } else {
-            (tool.draw)(ui, &mut ed)
+        let r = match tool.draw {
+            ToolDraw::Edit(draw) => {
+                // Reserve a composite's cell so it wraps as a unit before drawing.
+                if let Some(width) = tool.width {
+                    let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        draw(ui, &mut ed)
+                    }).inner
+                } else {
+                    draw(ui, &mut ed)
+                }
+            }
+            ToolDraw::EnvelopeAdsr => adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key),
         };
-        right |= r.secondary_clicked();
+        // Disabled tools (e.g. already-auto) can still open the checklist.
+        right |= r.secondary_clicked() || (!r.enabled() && r.contains_pointer()
+            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
         if r.changed() {
             app.se_commit(key, ed, false);
         }
     }
     right
+}
+
+fn adsr_popup(ui: &mut Ui, ed: &mut SampleEdit, data: &[f32], sample_rate: u32, key: &str) -> Response {
+    use super::sample_envelope_controls;
+    let mut r = ui.button("ADSR").on_hover_text("Edit attack, decay, sustain and release for this recording");
+    let before = ed.clone();
+    Popup::menu(&r)
+        .id(r.id.with(key))
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let (attack, release) = super::se_auto_env(data, sample_rate.max(48_000) as f64, ed);
+            sample_envelope_controls::ads(ui, ed, attack);
+            sample_envelope_controls::release(ui, ed, release);
+        });
+    if *ed != before {
+        r.mark_changed();
+    }
+    r
 }
 
 /// The right-click checklist. Anchored on the group's caption (always
