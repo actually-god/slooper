@@ -85,6 +85,12 @@ impl Curve {
             Curve::Flat => 1.0,
         }
     }
+
+    /// Interpolation progress for sample pitch bends, shared with the
+    /// curve preview. Flat is a fade-only shape; treat it as Linear here.
+    pub fn bend_progress(self, t: f32) -> f32 {
+        if self == Curve::Flat { Curve::Linear.gain(t) } else { self.gain(t) }
+    }
 }
 
 /// Per-asset sample settings; stored in the project keyed by asset path.
@@ -94,10 +100,14 @@ pub struct SampleEdit {
     /// Append the reversed copy after the forward one (ping-pong loop).
     pub pingpong: bool,
     pub pitch_cents: f32,
-    /// Linear pitch-bend sweep added on top of `pitch_cents`, evolving
-    /// from start to end across the clip (pitch-bend envelope).
+    /// Pitch-bend offsets added on top of `pitch_cents`, evolving from
+    /// start to end across the sample.
     pub bend_start_cents: f32,
     pub bend_end_cents: f32,
+    /// Interpolation shape between the bend endpoints. Missing/Linear
+    /// uses the legacy straight sweep. Flat is fade-only (Linear fallback).
+    #[serde(default = "default_bend_shape", skip_serializing_if = "is_linear_shape")]
+    pub bend_shape: Curve,
     /// Output length multiplier. 2.0 = twice as long.
     pub stretch: f32,
     /// true: WSOLA time stretch (pitch preserved, hardware-stretch
@@ -198,6 +208,14 @@ fn default_loop_xf() -> u8 {
     1
 }
 
+fn default_bend_shape() -> Curve {
+    Curve::Linear
+}
+
+fn is_linear_shape(c: &Curve) -> bool {
+    *c == Curve::Linear
+}
+
 impl Default for SampleEdit {
     fn default() -> Self {
         Self {
@@ -206,6 +224,7 @@ impl Default for SampleEdit {
             pitch_cents: 0.0,
             bend_start_cents: 0.0,
             bend_end_cents: 0.0,
+            bend_shape: Curve::Linear,
             stretch: 1.0,
             preserve_pitch: true,
             fade_in_ms: 0.0,
@@ -475,6 +494,38 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
     out
 }
 
+/// Render a nonlinear bend. Pitch specifies source frames per output
+/// frame, so the mean of *rate*, not of cents, sets the duration. Integrate
+/// the linearly interpolated rate table to span the source without cutting
+/// the ramp short or holding the ending pitch for an extra tail.
+fn render_shaped_bend(src: &[f32], p0: f32, p1: f32, shape: Curve) -> Vec<f32> {
+    const STEPS: usize = 512;
+    let rates: [f64; STEPS + 1] = std::array::from_fn(|i| {
+        let progress = shape.bend_progress(i as f32 / STEPS as f32) as f64;
+        let cents = p0 as f64 + (p1 as f64 - p0 as f64) * progress;
+        2f64.powf(cents / 1200.0)
+    });
+    let mut area = [0.0; STEPS + 1];
+    for (i, pair) in rates.windows(2).enumerate() {
+        area[i + 1] = area[i] + (pair[0] + pair[1]) * 0.5;
+    }
+    let frames_per_step = (src.len() - 1) as f64 / area[STEPS];
+    let duration = frames_per_step * STEPS as f64;
+    if !duration.is_finite() {
+        return src.to_vec();
+    }
+    (0..(duration.ceil() as usize).max(1))
+        .map(|i| {
+            let t = i as f64 / frames_per_step;
+            let step = (t as usize).min(STEPS - 1);
+            let f = t - step as f64;
+            let a = rates[step];
+            let within_step = f * (a + 0.5 * f * (rates[step + 1] - a));
+            cubic_at(src, (area[step] + within_step) * frames_per_step)
+        })
+        .collect()
+}
+
 /// Render `src` (mono, at `sr`) through `e`. Deterministic; identity
 /// edits clone. See module docs for the pipeline order.
 pub fn render(src: &[f32], sr: u32, e: &SampleEdit) -> Vec<f32> {
@@ -498,30 +549,36 @@ pub fn render(src: &[f32], sr: u32, e: &SampleEdit) -> Vec<f32> {
         };
     }
 
-    // 2) pitch + linear bend sweep. Sample-window semantics: pitch is
+    // 2) pitch + bend sweep. Sample-window semantics: pitch is
     // a PLAYBACK-RATE change, so the buffer length follows the rate
     // (one octave up = half as long). The bend ramp spans the output.
     let p0 = e.pitch_cents + e.bend_start_cents;
     let p1 = e.pitch_cents + e.bend_end_cents;
     let bent = p0.abs() > 0.01 || p1.abs() > 0.01;
     if bent && buf.len() > 2 {
-        let n = buf.len();
-        let avg = 0.5 * (p0 + p1) as f64;
-        let exp_len = ((n as f64) / (2f64).powf(avg / 1200.0)).max(1.0) as usize;
-        let mut out = Vec::with_capacity(exp_len + 8);
-        let mut pos = 0.0f64;
-        let mut k = 0usize;
-        while pos + 2.0 < n as f64 && k <= exp_len * 2 + 8 {
-            let tt = (k as f64 / exp_len.max(1) as f64).clamp(0.0, 1.0);
-            let cents = p0 as f64 + (p1 - p0) as f64 * tt;
-            out.push(cubic_at(&buf, pos));
-            pos += (2f64).powf(cents / 1200.0);
-            k += 1;
+        if p0 != p1 && !matches!(e.bend_shape, Curve::Linear | Curve::Flat) {
+            buf = render_shaped_bend(&buf, p0, p1, e.bend_shape);
+        } else {
+            // Keep the exact operations (including f32 endpoint math),
+            // rounding and stop condition for legacy/Linear projects.
+            let n = buf.len();
+            let avg = 0.5 * (p0 + p1) as f64;
+            let exp_len = ((n as f64) / (2f64).powf(avg / 1200.0)).max(1.0) as usize;
+            let mut out = Vec::with_capacity(exp_len + 8);
+            let mut pos = 0.0f64;
+            let mut k = 0usize;
+            while pos + 2.0 < n as f64 && k <= exp_len * 2 + 8 {
+                let tt = (k as f64 / exp_len.max(1) as f64).clamp(0.0, 1.0);
+                let cents = p0 as f64 + (p1 - p0) as f64 * tt;
+                out.push(cubic_at(&buf, pos));
+                pos += (2f64).powf(cents / 1200.0);
+                k += 1;
+            }
+            if out.is_empty() {
+                out.push(buf[0]);
+            }
+            buf = out;
         }
-        if out.is_empty() {
-            out.push(buf[0]);
-        }
-        buf = out;
     }
 
     // 3) reverse.
@@ -690,6 +747,64 @@ mod tests {
         let head = zc_freq(&o[..q], 48000);
         let tail = zc_freq(&o[3 * q..], 48000);
         assert!(tail > head * 1.5, "sweep up: {head} -> {tail}");
+    }
+
+    #[test]
+    fn v1095_bend_shape_legacy_exact_and_roundtrip() {
+        // Fractional offsets also pin the legacy f32 average/delta math.
+        let old = r#"{"reverse":false,"pingpong":false,"pitch_cents":57.1,
+            "bend_start_cents":-37.2,"bend_end_cents":1123.4,"stretch":1.0,
+            "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
+            "fade_out_ms":0.0,"fade_out":"Sin"}"#;
+        let edit: SampleEdit = serde_json::from_str(old).unwrap();
+        let linear = SampleEdit { bend_shape: Curve::Linear, ..edit.clone() };
+        assert_eq!(edit, linear);
+        assert!(!serde_json::to_value(&linear).unwrap().as_object().unwrap().contains_key("bend_shape"));
+
+        let src = sine(8192, 200.0, 48000);
+        let start = 57.1f32 - 37.2;
+        let end = 57.1f32 + 1123.4;
+        let expected_frames = (src.len() as f64 / 2f64.powf((start + end) as f64 / 2400.0)) as usize;
+        let mut pos = 0.0;
+        let mut legacy = Vec::new();
+        for i in 0..=expected_frames * 2 + 8 {
+            if pos + 2.0 >= src.len() as f64 { break; }
+            legacy.push(cubic_at(&src, pos));
+            let t = (i as f64 / expected_frames as f64).min(1.0);
+            pos += 2f64.powf((start as f64 + (end - start) as f64 * t) / 1200.0);
+        }
+        assert_eq!(render(&src, 48000, &edit), legacy);
+        assert_eq!(render(&src, 48000, &linear), legacy);
+
+        let shaped = SampleEdit { bend_shape: Curve::Exp, ..linear };
+        let json = serde_json::to_value(&shaped).unwrap();
+        assert_eq!(json["bend_shape"], "Exp");
+        let restored: SampleEdit = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, shaped);
+        assert_eq!(render(&src, 48000, &restored), render(&src, 48000, &shaped));
+    }
+
+    #[test]
+    fn v1095_bend_shape_changes_mid_pitch_but_keeps_both_rates() {
+        // A sine makes the midpoint frequency directly measurable. A
+        // sample-index ramp reveals the consumed source frames per output
+        // frame near both ends, independently of tone-period quantization.
+        let sine = sine(48000, 200.0, 48000);
+        let ramp: Vec<_> = (0..48000).map(|i| i as f32).collect();
+        let mid_hz = |buf: &[f32]| zc_freq(&buf[3 * buf.len() / 8..5 * buf.len() / 8], 48000);
+        for (start, end) in [(0.0, 1200.0), (1200.0, 0.0)] {
+            let linear = SampleEdit { bend_start_cents: start, bend_end_cents: end, ..Default::default() };
+            let shaped = SampleEdit { bend_shape: Curve::Exp, ..linear.clone() };
+            let delta_hz = mid_hz(&render(&sine, 48000, &shaped)) - mid_hz(&render(&sine, 48000, &linear));
+            assert!(delta_hz * (start - end).signum() > 30.0, "midpoint must stay closer to start: {delta_hz} Hz");
+            let pos = render(&ramp, 48000, &shaped);
+            let n = pos.len();
+            let head = (pos[32] - pos[8]) / 24.0;
+            let tail = (pos[n - 8] - pos[n - 32]) / 24.0;
+            assert!((head - 2f32.powf(start / 1200.0)).abs() < 0.01, "start rate: {head}");
+            assert!((tail - 2f32.powf(end / 1200.0)).abs() < 0.01, "end rate: {tail}");
+            assert!(pos[n - 1] > 47996.0, "bend should span source: {}", pos[n - 1]);
+        }
     }
 
     #[test]
