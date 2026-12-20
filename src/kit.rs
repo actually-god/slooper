@@ -696,17 +696,28 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
 }
 
 /// A labeled vector icon in the existing button chrome, on one square
-/// interact-height cell. The caller supplies only the glyph geometry.
+/// interact-height cell. The caller supplies the glyph and action feedback.
 pub(crate) fn square_icon_button(
     ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
-    paint: impl FnOnce(&Painter, Rect, Stroke),
+    paint: impl FnOnce(&Painter, Rect, Stroke), disabled_reason: Option<&str>,
 ) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let response = ui.add(egui::Button::new(()).min_size(size)).on_hover_ui(hover);
+    let response = ui.add_enabled(disabled_reason.is_none(), egui::Button::new(()).min_size(size))
+        .on_hover_ui(hover);
+    let response = if let Some(reason) = disabled_reason {
+        response.on_disabled_hover_text(reason)
+    } else {
+        response
+    };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
     if ui.is_rect_visible(response.rect) {
-        let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
-        paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
+        let visuals = ui.visuals();
+        let tone = icon_tone(visuals, response.hovered(), response.is_pointer_button_down_on());
+        let mut painter = ui.painter().clone();
+        if ui.is_enabled() && !response.enabled() {
+            painter.multiply_opacity(visuals.disabled_alpha());
+        }
+        paint(&painter, response.rect, Stroke::new(1.0, legible_faded(visuals, tone, painter.opacity())));
     }
     response
 }

@@ -132761,6 +132761,7 @@ mod tests {
 
     // v670: Ctrl+A / Escape select matrix.
     include!("ui/v670_select_keys_tests.rs");
+    include!("ui/v1108_toolbar_select_all_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
     include!("ui/v593_settings_dead_tests.rs");
