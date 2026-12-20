@@ -6288,6 +6288,13 @@ impl App {
         self.save_config();
     }
 
+    /// True when Undo has nothing to step back to: the committed stack is
+    /// empty AND no finished-but-uncommitted edit is pending (the command
+    /// itself commits that edit first). Drives the toolbar's disabled state.
+    fn undo_unavailable(&self) -> bool {
+        self.hist.undo_len() == 0 && !self.hist_dirty()
+    }
+
     pub(crate) fn undo_project(&mut self) {
         self.history_observe(false, true);
         match self.hist.undo().cloned() {
@@ -132812,6 +132819,7 @@ mod tests {
     include!("ui/v1097_se_commit_tests.rs");
 
     include!("ui/v1101_toolbar_tests.rs");
+    include!("ui/v1115_toolbar_undo_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
