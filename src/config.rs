@@ -1316,7 +1316,7 @@ pub struct Config {
     /// mode. True = the spectrum paints a persistent max-hold trace of
     /// the display projection (no decay) until the user toggles it off
     /// (which clears the table). The MASTER OUT panel carries the toggle
-    /// beside "reset I" (the peak-button family); the single entry point
+    /// in the spectrum's config row; the single entry point
     /// is App::set_spec_peak_hold (one seam: state + save + echo).
     #[serde(default)]
     pub spec_peak_hold: bool,
