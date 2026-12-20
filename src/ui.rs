@@ -11717,6 +11717,15 @@ impl App {
         }
     }
 
+    /// Both stretch surfaces describe the pristine and actually rendered
+    /// buffers, not a ratio estimate or the selected clip's trim length.
+    fn se_duration_captions(&self, key: &str, out_len: usize) -> (String, String) {
+        let sr = self.sample_rate.max(48_000) as f64;
+        let source_len = self.se_source.get(key).map_or(out_len, |data| data.len());
+        let ratio = self.sample_edits.get(key).map_or(1.0, |ed| ed.stretch);
+        se_strip_captions(source_len as f64 / sr, out_len as f64 / sr, ratio)
+    }
+
     fn sample_edit_window(&mut self, ui: &mut egui::Ui) {
         let Some(key) = self.sample_edit_win.clone() else {
             return;
@@ -11933,7 +11942,7 @@ impl App {
                 // comparison on the canvas's own time scale: the grey tick is
                 // the source end, the blue marker the edited end, the ratio
                 // is spelled out and equality says so.
-                let (src_txt, readout) = se_strip_captions(src_len as f64 / sr, out_len as f64 / sr, ed.stretch);
+                let (src_txt, readout) = self.se_duration_captions(&key, out_len);
                 let rd_w = p.layout_no_wrap(readout.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
                 let src_w = p.layout_no_wrap(src_txt.clone(), egui::FontId::proportional(9.0), COL_SE_SRC_TXT).size().x;
                 let (rd_r, src_r) = se_strip_labels(strip, src_x, marker_x, rd_w, src_w);
@@ -12045,20 +12054,8 @@ impl App {
                             .suffix(" ct"),
                     )
                         .on_hover_text("whole-sample pitch offset in cents (100 ct = 1 semitone; + raises, \u{2212} lowers)");
-                    crate::kit::caption(ui, "stretch", false);
-                    ui.add_sized(
-                        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
-                        egui::Slider::new(&mut ed.stretch, 0.25..=4.0)
-                            .logarithmic(true)
-                            .text("\u{d7}")
-                            .custom_formatter(|v, _| format!("{v:.2}"))
-                            .trailing_fill(true),
-                    )
-                        // v178 (TS-023): the strip marker mirrors this
-                        // slider — the hover ties them together.
-                        .on_hover_text("duration ratio, edited \u{f7} source: below \u{d7}1.00 shortens, above lengthens, \u{d7}1.00 = as-is; drag the strip's blue edited-end marker for the same edit");
-                    ui.checkbox(&mut ed.preserve_pitch, "keep pitch")
-                        .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
+                    sample_header_tools::stretch_ratio(ui, &mut ed);
+                    sample_header_tools::keep_pitch_toggle(ui, &mut ed);
                 });
                 ui.label(crate::kit::section_title("Pitch bend"));
                 ui.horizontal_wrapped(|ui| {
@@ -83326,11 +83323,13 @@ mod tests {
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         // Leading captions use the shared cell; mid-row captions stay natural width.
-        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 5, "mid-row captions stay natural width");
+        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 4, "mid-row captions stay natural width");
+        let stretch = v86_fn_region(include_str!("ui/sample_header_tools.rs"), "fn stretch_ratio(");
+        assert_eq!(stretch.matches(concat!("kit::", "caption(")).count(), 1, "stretch keeps the kit caption");
         assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 7, "seven leading captions ride the cell (v1075: + envelope row caption + its blank alignment cell), including the shared fade row");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
-        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
-        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
+        assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
+        assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
         app.preview_playing = app.sample_edit_win.clone();
         assert!(galley_at_last(&mut app, &ctx, "stop").is_some(), "the styled audition button still paints Stop when playing");
 
@@ -102694,8 +102693,9 @@ mod tests {
             .expect("sample editor");
         let e1 = e0 + prod[e0..].find("fn rekey_path_state").expect("editor end");
         let body = &prod[e0..e1];
+        let stretch = v86_fn_region(include_str!("ui/sample_header_tools.rs"), "fn stretch_ratio(");
+        assert!(stretch.contains(".on_hover_text(STRETCH_HELP)"), "shared stretch control explains its ratio");
         for (site, needle) in [
-            ("stretch slider", "Slider::new(&mut ed.stretch"),
             ("bend start", "DragValue::new(&mut ed.bend_start_cents"),
             ("fade ms pair", "DragValue::new(ms)"),
             ("save-as box", "TextEdit::singleline(&mut self.se_name"),
@@ -102732,9 +102732,11 @@ mod tests {
         let body = &prod[e0..e1];
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
-            ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
+            ("checkboxes: ping-pong and loop", "ui.checkbox(", 2usize),
+            ("shared reverse", "sample_header_tools::reverse_toggle(", 1),
+            ("shared keep pitch", "sample_header_tools::keep_pitch_toggle(", 1),
             ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 10),
-            ("slider: stretch", "egui::Slider::new(", 1),
+            ("shared stretch slider", "sample_header_tools::stretch_ratio(", 1),
             ("combos: bend curve, fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 4),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
             ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
@@ -132827,6 +132829,7 @@ mod tests {
     // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
+    include!("ui/v1146_sample_stretch_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
