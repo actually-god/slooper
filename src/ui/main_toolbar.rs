@@ -97,7 +97,7 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             let why = if available { String::new() } else { format!("\n{}", action.unavailable) };
             ui.label(format!("{}{shortcut}\n{}{why}\nRight-click to choose visible tools.", action.label, action.help));
         };
-        let response = crate::kit::square_icon_button_enabled(ui, action.label, available, hover, action.paint);
+        let response = crate::kit::square_icon_button(ui, action.label, available, hover, action.paint);
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
