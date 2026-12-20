@@ -9,16 +9,16 @@
 use super::tests::{headless_app, test_time};
 use super::*;
 
-const SCREEN: egui::Vec2 = egui::vec2(1440.0, 853.0);
+pub(super) const SCREEN: egui::Vec2 = egui::vec2(1440.0, 853.0);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
+pub(super) enum Kind {
     Synth,
     Sampler,
     Drums,
 }
 
-fn run(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+pub(super) fn run(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
         time: Some(test_time()),
@@ -33,7 +33,7 @@ fn run(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui
     shapes
 }
 
-fn rig(tag: &str, kind: Kind) -> (App, egui::Context, usize) {
+pub(super) fn rig(tag: &str, kind: Kind) -> (App, egui::Context, usize) {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
     app.show_rack = false;
@@ -68,7 +68,7 @@ fn key(kind: Kind) -> &'static str {
 }
 
 /// Force the float to `win`, settle, return (content, viewport).
-fn extent(app: &mut App, ctx: &egui::Context, idx: usize, kind: Kind, win: [f32; 4]) -> (egui::Vec2, egui::Vec2) {
+pub(super) fn extent(app: &mut App, ctx: &egui::Context, idx: usize, kind: Kind, win: [f32; 4]) -> (egui::Vec2, egui::Vec2) {
     *win_rect_mut(app, idx) = win;
     app.request_float_rect(idx, win);
     for _ in 0..8 {
@@ -82,7 +82,7 @@ fn overflows(e: (egui::Vec2, egui::Vec2)) -> (bool, bool) {
     (e.0.x > e.1.x + 1.0, e.0.y > e.1.y + 1.0)
 }
 
-fn probe(ctx: &egui::Context, kind: Kind) -> (egui::Pos2, egui::Vec2) {
+pub(super) fn probe(ctx: &egui::Context, kind: Kind) -> (egui::Pos2, egui::Vec2) {
     ctx.data(|d| d.get_temp(egui::Id::new((key(kind), "probe"))))
         .expect("scroll viewport and offset published")
 }
@@ -90,7 +90,7 @@ fn probe(ctx: &egui::Context, kind: Kind) -> (egui::Pos2, egui::Vec2) {
 /// The solid bar paints two consecutive rectangles: track, then thumb.
 /// Match the track against the OUTER viewport edge so nested grid/map/pad
 /// bars don't satisfy this probe. Check the clip as well as the raw paint.
-fn painted_thumb(
+pub(super) fn painted_thumb(
     shapes: &[egui::epaint::ClippedShape],
     view: egui::Rect,
     axis: usize,
@@ -118,7 +118,7 @@ fn painted_thumb(
     })
 }
 
-fn drag_thumb(app: &mut App, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
+pub(super) fn drag_thumb(app: &mut App, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
     let button = |pos, pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
