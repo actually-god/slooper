@@ -79,13 +79,15 @@ fn v1044_label<'a>(v: &'a V1044, prefix: &str) -> &'a egui::Rect {
 /// decided by a 1 px height margin (TextEdit 19 vs ruler 20) and flips on
 /// runners where that margin inverts - CI measured the ruler at x=8 for the
 /// newsub field. The guard excludes any background rect >= 400 px wide.
+/// A short arranger row can still sit entirely behind a dialog field, so
+/// prefer the topmost matching frame (the dialog paints after the arranger).
 fn v1044_frame_of(v: &V1044, label: &egui::Rect) -> egui::Rect {
     let c = label.center();
     v.1
         .iter()
+        .rev()
         .map(|(_, r)| *r)
-        .filter(|r| r.min.x <= c.x && r.max.x >= c.x && r.min.y <= c.y && r.max.y >= c.y && r.height() < 40.0 && r.width() < 400.0)
-        .min_by(|a, b| a.height().total_cmp(&b.height()))
+        .find(|r| r.min.x <= c.x && r.max.x >= c.x && r.min.y <= c.y && r.max.y >= c.y && r.height() < 40.0 && r.width() < 400.0)
         .unwrap_or_else(|| panic!("no control frame around {label:?}"))
 }
 

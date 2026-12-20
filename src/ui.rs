@@ -124678,9 +124678,11 @@ mod tests {
     fn v383_cables_carry_kind_and_endpoint_labels() {
         for columns in [true, false] {
             let (mut app, ctx) = v358_rig(if columns { "v383lc" } else { "v383ls" }, columns);
-            // Track 2's chain slot keyed by track 3 (on-screen in both
-            // renderings; a label that would hang off the viewport is
-            // dropped by design, so the fixture stays in view).
+            // Exercise the strip renderer with its independent viewport so
+            // the cable-label fixture does not depend on arranger header height.
+            if !columns {
+                app.mixer_follow_tracks = false;
+            }
             app.fx_rows[2] = vec![ChainRow::Script {
                 stem: "compressor".to_string(),
                 params: Vec::new(),
