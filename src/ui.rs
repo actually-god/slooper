@@ -12103,33 +12103,8 @@ impl App {
                     se_paint_bend_preview(ui, &ed);
                 });
                 ui.separator();
-                let fade_ui = |ui: &mut egui::Ui, label: &str, ms: &mut f32, c: &mut SeCurve| {
-                    ui.horizontal(|ui| {
-                        crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W);
-                        ui.add(
-                            egui::DragValue::new(ms)
-                                .range(0.0..=60_000.0)
-                                .speed(1.0)
-                                .suffix(" ms"),
-                        )
-                        // v178 (TS-023): the on-canvas fade handle is the
-                        // same edit — say so.
-                        .on_hover_text("fade length (drag the matching handle on the canvas for the same edit)");
-                        egui::ComboBox::from_id_salt(format!("se-curve-{label}"))
-                            .selected_text(c.name())
-                            .show_ui(ui, |ui| {
-                                for k in SeCurve::ALL {
-                                    if ui.selectable_label(*c == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
-                                        *c = k;
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("fade curve shape: how the gain ramps");
-                    });
-                };
-                fade_ui(ui, "fade in", &mut ed.fade_in_ms, &mut ed.fade_in);
-                fade_ui(ui, "fade out", &mut ed.fade_out_ms, &mut ed.fade_out);
+                ui.horizontal(|ui| sample_header_tools::fade_in(ui, &mut ed, "fade in"));
+                ui.horizontal(|ui| sample_header_tools::fade_out(ui, &mut ed, "fade out"));
                 // ---- v198 (SAMP-LP-4, card t_38df95b4): loop section ----
                 // The LP-1/LP-2/LP-3 runtime fields per asset (SAMP-
                 // XFADE § 7's seam curve included). Every control writes
@@ -83327,7 +83302,9 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         // Leading captions use the shared cell; mid-row captions stay natural width.
         assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 5, "mid-row captions stay natural width");
-        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 7, "seven leading captions ride the cell (v1075: + envelope row caption + its blank alignment cell), including the shared fade row");
+        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 6, "six local leading caption sites ride the cell");
+        let fades = include_str!("ui/sample_header_tools.rs");
+        assert_eq!(fades.matches(concat!("kit::caption_", "cell(")).count(), 1, "the seventh site is shared by both fade rows");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
@@ -83617,13 +83594,14 @@ mod tests {
         // Source polarity (concat-split needles): the six captions ride the cell.
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        for lab in ["\"pitch\"", "\"start\"", "\"attack skip\"", "\"save as\"", "label"] {
+        let fades = include_str!("ui/sample_header_tools.rs");
+        for (src, lab) in [(body, "\"pitch\""), (body, "\"start\""), (body, "\"attack skip\""), (body, "\"save as\""), (fades, "label")] {
             assert!(
-                body.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
+                src.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
                 "{lab} caption rides caption_cell"
             );
             assert!(
-                !body.contains(&format!("{}{}", concat!("kit::capt", "ion(ui, "), lab)),
+                !src.contains(&format!("{}{}", concat!("kit::capt", "ion(ui, "), lab)),
                 "{lab} must not use the natural-width caption"
             );
         }
@@ -102694,16 +102672,17 @@ mod tests {
             .expect("sample editor");
         let e1 = e0 + prod[e0..].find("fn rekey_path_state").expect("editor end");
         let body = &prod[e0..e1];
-        for (site, needle) in [
-            ("stretch slider", "Slider::new(&mut ed.stretch"),
-            ("bend start", "DragValue::new(&mut ed.bend_start_cents"),
-            ("fade ms pair", "DragValue::new(ms)"),
-            ("save-as box", "TextEdit::singleline(&mut self.se_name"),
+        let fades = include_str!("ui/sample_header_tools.rs");
+        for (site, src, needle) in [
+            ("stretch slider", body, "Slider::new(&mut ed.stretch"),
+            ("bend start", body, "DragValue::new(&mut ed.bend_start_cents"),
+            ("shared fade ms pair", fades, "DragValue::new(ms)"),
+            ("save-as box", body, "TextEdit::singleline(&mut self.se_name"),
         ] {
-            let i = body
+            let i = src
                 .find(needle)
                 .unwrap_or_else(|| panic!("{site} lost its call-site shape"));
-            let seg = &body[i..(i + 500).min(body.len())];
+            let seg = &src[i..(i + 500).min(src.len())];
             let seg = &seg[..seg.find(';').unwrap_or(seg.len())];
             assert!(
                 seg.contains("on_hover_text"),
@@ -102733,9 +102712,11 @@ mod tests {
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
             ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
-            ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 10),
+            ("drag-values: pitch, bend start/end, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 9),
             ("slider: stretch", "egui::Slider::new(", 1),
-            ("combos: bend curve, fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 4),
+            ("combos: bend curve, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
+            ("sample fade-in row (shared with the header)", "sample_header_tools::fade_in(", 1),
+            ("sample fade-out row (shared with the header)", "sample_header_tools::fade_out(", 1),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
             ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
@@ -132827,6 +132808,7 @@ mod tests {
     // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
+    include!("ui/v1140_sample_header_fades_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
