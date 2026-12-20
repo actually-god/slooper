@@ -80,10 +80,12 @@ numbers drift).
 
 | surface | built-in (controls / separators) | minimal (controls / separators) |
 |---|---|---|
-| arrangement + topbar | 26 / 6 | 15 / 6 |
-| mixer | 101 / 18 | 98 / 18 |
+| arrangement + topbar | 25 / 7 | 15 / 5 |
+| mixer | 98 / 18 | 89 / 18 |
 | plugin editor | 28 / 3 | 24 / 3 |
-| piano roll (config rows) | 32 / 52 | 31 / 50 |
+| piano roll (config rows) | 32 / 58 | 30 / 56 |
+
+_v1101: the configurable arranger action strip can wrap onto a second row. The census keeps the same measurement bands, so it also reflects the resulting shift of the grid and tied mixer, including background paint behind the roll._
 
 _v1034 (card t_11da752f, 2026-12-16): plugin editor 24/4 → 25/3 (built-in) and 19/4 → 19/3 (minimal) — the effect window's second header separator retired (one fewer separator; the description caption now sits in the census's control band).
 
