@@ -15,7 +15,10 @@ pub(super) struct Tool {
     pub id: &'static str,
     pub label: &'static str,
     pub help: &'static str,
-    /// Draw the control against the edit record; true = the user changed it.
+    /// Width to reserve before drawing a composite control. A single widget
+    /// can report its own width to the wrapping row (`None`).
+    width: Option<f32>,
+    /// Draw the control against the edit record; the response signals changes.
     draw: fn(&mut Ui, &mut SampleEdit) -> Response,
 }
 
@@ -23,8 +26,40 @@ pub(super) const TOOLS: &[Tool] = &[Tool {
     id: "reverse",
     label: "Reverse",
     help: "Play the sample backwards",
+    width: None,
     draw: reverse_toggle,
 }];
+
+#[cfg(test)]
+pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
+    use egui::Id;
+    fn fixture(ui: &mut Ui, label: &str, value: &str) -> Response {
+        ui.horizontal(|ui| {
+            ui.add(egui::Button::new(label).wrap_mode(egui::TextWrapMode::Extend))
+                | ui.add(egui::Button::new(value).wrap_mode(egui::TextWrapMode::Extend))
+        }).inner
+    }
+    // Composite controls model the upcoming value/picker pairs. Tool ids
+    // are intentionally not in lexical order.
+    const FIXTURE_W: f32 = 2.25 * crate::kit::CLIP_SLIDER_W;
+    let tools: &'static [Tool] = &[
+        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control one", "Fixture value one") },
+        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control two", "Fixture value two") },
+        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control three", "Fixture value three") },
+        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control four", "Fixture value four") },
+    ];
+    ctx.data_mut(|d| d.insert_temp(Id::new("sample-header-wrap-fixture"), tools));
+    tools
+}
+
+fn tools(ui: &Ui) -> impl Iterator<Item = &'static Tool> {
+    #[cfg(test)]
+    if let Some(extra) = ui.ctx().data(|d| d.get_temp::<&'static [Tool]>(egui::Id::new("sample-header-wrap-fixture"))) {
+        return TOOLS.iter().chain(extra);
+    }
+    let _ = ui;
+    TOOLS.iter().chain(&[])
+}
 
 /// THE reverse control: the sample editor window and the header tool both
 /// call this (shared renderer, law 6).
@@ -40,17 +75,24 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
 /// The enabled tools, drawn against the asset's committed edit record; a
 /// change commits through `se_commit` (the editor's own path). Returns
 /// true when any tool was right-clicked (opens the checklist).
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str) -> bool {
-    let ids: Vec<&'static str> = TOOLS
-        .iter()
-        .filter(|t| is_enabled(app, t.id))
-        .map(|t| t.id)
-        .collect();
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, fence: egui::Rect) -> bool {
     let mut right = false;
-    for id in ids {
-        let tool = TOOLS.iter().find(|t| t.id == id).expect("registered tool");
+    for tool in tools(ui) {
+        if !is_enabled(app, tool.id) {
+            continue;
+        }
         let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
-        let r = (tool.draw)(ui, &mut ed);
+        // A composite renderer may open its own horizontal UI. Reserve its
+        // cell before calling it, so its children move to the next row as
+        // a unit rather than growing the strip past the dock edge.
+        let r = if let Some(width) = tool.width {
+            let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
+            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                (tool.draw)(ui, &mut ed)
+            }).inner
+        } else {
+            (tool.draw)(ui, &mut ed)
+        };
         right |= r.secondary_clicked();
         if r.changed() {
             app.se_commit(key, ed, false);
