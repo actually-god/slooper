@@ -40,6 +40,19 @@ const ACTIONS: &[Action] = &[
         run: App::clipboard_paste,
     },
     Action {
+        id: "redo",
+        label: "Redo",
+        help: "Redo the latest undone project edit (clips, tempo, bindings). The piano roll and curve editors keep their own redo.",
+        default_visible: false,
+        paint: paint_redo,
+        // The history pair is a Ctrl/Cmd combo on the rebindable Redo key.
+        shortcut: |app| {
+            app.short_keys[MidiAction::idx(MidiAction::Redo)].map(|k| format!("Ctrl+{}", key_display(k)))
+        },
+        disabled_reason: |app| app.redo_unavailable().then_some("Nothing to redo."),
+        run: App::redo_project,
+    },
+    Action {
         id: "select_all_clips",
         label: "Select all clips",
         help: "Replace the selection with every placed clip on every arranger track.",
@@ -168,6 +181,19 @@ fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
     for y in [0.0, 2.5] {
         p.line_segment([at(-2.5, y), at(2.5, y)], stroke);
     }
+}
+
+/// Curved arrow pointing forward (right), vector strokes only; the mirror of
+/// the Undo icon.
+fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    let path = [(6.0, -2.0), (-3.0, -2.0), (-6.0, 0.0), (-6.0, 3.0), (-3.0, 5.0), (2.0, 5.0)];
+    for w in path.windows(2) {
+        p.line_segment([v(w[0].0, w[0].1), v(w[1].0, w[1].1)], stroke);
+    }
+    p.line_segment([v(6.0, -2.0), v(3.0, -5.0)], stroke);
+    p.line_segment([v(6.0, -2.0), v(3.0, 1.0)], stroke);
 }
 
 fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
