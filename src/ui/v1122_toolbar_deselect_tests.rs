@@ -64,12 +64,8 @@ fn v1122_toolbar_deselect_visibility_is_independent_and_escape_unchanged() {
     assert!(v1122_deselect_icon(&mut app, &ctx).is_none(), "Deselect starts hidden");
     // Esc with the icon hidden still deselects, via the shared seam.
     app.sel_clips = vec![(0, 0, 0)];
-    let esc = |pressed| egui::Event::Key {
-        key: egui::Key::Escape, physical_key: Some(egui::Key::Escape), pressed,
-        repeat: false, modifiers: Default::default(),
-    };
-    frame(&mut app, &ctx, vec![esc(true)]);
-    frame(&mut app, &ctx, vec![esc(false)]);
+    v670_hover(&mut app, &ctx, egui::pos2(2.0, 2.0));
+    frame_keys(&mut app, &ctx, v670_key(egui::Key::Escape, egui::Modifiers::NONE));
     assert!(app.sel_clips.is_empty(), "Esc clears clips with the icon hidden");
     assert_eq!(app.status, "deselected 1 clip(s)");
 
