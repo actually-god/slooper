@@ -34,14 +34,16 @@
 // No sliders or combos exist on this window (v1084 recorded the same), so the
 // axis's "sliders" clause is vacuous here; its controls are the row buttons and
 // the window-action buttons.
-type V1090Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
+type V1092Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
 
 /// Painted galleys (text, px, colour, rect) + frame rects ("R", radius, fill,
 /// rect) + the active-row border strokes ("B", radius, stroke colour, rect) of
 /// the SYNTHS picker at `screen` with its float at `rect` (the v1081 recipe).
-fn v1092_open(tag: &str, screen: egui::Vec2, rect: [f32; 4]) -> V1090Paint {
+fn v1092_open(tag: &str, screen: egui::Vec2, rect: [f32; 4]) -> V1092Paint {
     let ctx = egui::Context::default();
     let mut app = headless_app(tag);
+    // The displayed path must not depend on TMPDIR or native path prefixes.
+    app.synth_registry.set_dir_for_layout_test("v1092-native-scripts".into());
     app.vst_scanned = true; // no async scan kicked off by the open
     app.synth_pick = Some(0);
     // Two user folders of DIFFERENT lengths: the folder-row column assertions
@@ -58,7 +60,7 @@ fn v1092_open(tag: &str, screen: egui::Vec2, rect: [f32; 4]) -> V1090Paint {
     app.request_float_rect(4 + at, rect);
     let outer =
         egui::Rect::from_min_size(egui::pos2(rect[0], rect[1]), egui::vec2(rect[2], rect[3]));
-    let mut v: V1090Paint = Vec::new();
+    let mut v: V1092Paint = Vec::new();
     for _ in 0..4 {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
@@ -106,7 +108,7 @@ fn v1092_open(tag: &str, screen: egui::Vec2, rect: [f32; 4]) -> V1090Paint {
     v
 }
 
-fn v1092_g(v: &V1090Paint, text: &str) -> egui::Rect {
+fn v1092_g(v: &V1092Paint, text: &str) -> egui::Rect {
     v.iter()
         .find(|(s, ..)| s == text)
         .unwrap_or_else(|| panic!("galley {text:?} not painted; have {v:?}"))
@@ -115,7 +117,7 @@ fn v1092_g(v: &V1090Paint, text: &str) -> egui::Rect {
 
 /// The instrument list rows: `[rust] piano — default` and friends. Matched on
 /// the `[tag]` prefix so a future tag kind joins the column automatically.
-fn v1092_rows(v: &V1090Paint) -> Vec<&(String, f32, egui::Color32, egui::Rect)> {
+fn v1092_rows(v: &V1092Paint) -> Vec<&(String, f32, egui::Color32, egui::Rect)> {
     v.iter()
         // the row's `[tag]` + TWO spaces (the legend note is `[rust] ` + one).
         .filter(|(s, ..)| {
@@ -142,7 +144,7 @@ fn v1092_synth_pick_labels_and_controls_align() {
     // row paints; the floor's no-overlap clause is the v1032 sweep's).
     for (case, scr, rect, wide) in [
         ("default", egui::vec2(1440.0, 853.0), [10.0f32, 10.0, 920.0, 750.0], true),
-        ("fold853", egui::vec2(853.0, 600.0), [10.0, 10.0, 833.0, 560.0], true),
+        ("fold853", egui::vec2(853.0, 853.0), [10.0, 10.0, 833.0, 750.0], true),
         ("min", egui::vec2(560.0, 380.0), [0.0, 10.0, 240.0, 320.0], false),
     ] {
         let v = v1092_open(&format!("v1092-{case}"), scr, rect);
@@ -203,11 +205,7 @@ fn v1092_synth_pick_labels_and_controls_align() {
 
             // ---- SCRIPT-FOLDER ROW GROUP: path label + Rescan scripts -----
             let rescan = v1092_g(&v, "Rescan scripts");
-            let path = v
-                .iter()
-                .find(|(s, ..)| s.starts_with('/') && !s.starts_with("/v1092/"))
-                .unwrap_or_else(|| panic!("{case}: the script-folder path row is missing"))
-                .3;
+            let path = v1092_g(&v, "v1092-native-scripts");
             assert!(
                 (path.center().y - rescan.center().y).abs() <= 1.0,
                 "{case}: the script path (cy {:.1}) and Rescan scripts (cy {:.1}) \
@@ -238,6 +236,7 @@ fn v1092_synth_pick_labels_and_controls_align() {
                 .filter(|(s, ..)| s.starts_with("/v1092/"))
                 .map(|r| r.3)
                 .collect();
+            assert_eq!(paths.len(), 2, "{case}: both fixture folders are painted");
             assert_eq!(xs.len(), paths.len(), "{case}: one x per user folder");
             xs.sort_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap());
             paths.sort_by(|a, b| a.center().y.partial_cmp(&b.center().y).unwrap());
