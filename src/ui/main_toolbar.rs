@@ -12,7 +12,7 @@ struct Action {
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
-    unavailable: fn(&App) -> Option<&'static str>,
+    disabled_reason: fn(&App) -> Option<&'static str>,
     run: fn(&mut App),
 }
 
@@ -24,7 +24,7 @@ const ACTIONS: &[Action] = &[
         default_visible: true,
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
-        unavailable: |_| None,
+        disabled_reason: |_| None,
         run: App::split_selection,
     },
     Action {
@@ -35,11 +35,33 @@ const ACTIONS: &[Action] = &[
         paint: paint_paste,
         shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::PasteClips)]
             .map_or_else(|| "Ctrl+V".into(), |key| format!("Ctrl+V / {}", key_display(key)))),
-        unavailable: |app| app.clipboard.as_ref().is_none_or(|cb| cb.items.is_empty())
+        disabled_reason: |app| app.clipboard.as_ref().is_none_or(|cb| cb.items.is_empty())
             .then_some("Paste: clipboard is empty. Select and copy clips first."),
         run: App::clipboard_paste,
     },
+    Action {
+        id: "duplicate",
+        label: "Duplicate",
+        help: "Duplicate the selected clips at the playhead on the target track.",
+        default_visible: false,
+        paint: paint_duplicate,
+        shortcut: |_| Some("Ctrl+D".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
+        run: App::duplicate_selection,
+    },
 ];
+
+fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // The rear sheet peeks out above and to the left of the front sheet.
+    let rear = [at(-5.0, 2.0), at(-5.0, -5.0), at(2.0, -5.0), at(2.0, -2.0)];
+    let front = [at(-2.0, -2.0), at(5.0, -2.0), at(5.0, 5.0), at(-2.0, 5.0), at(-2.0, -2.0)];
+    for edge in rear.windows(2).chain(front.windows(2)) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
+}
 
 impl Action {
     fn visible(&self, app: &App) -> bool {
@@ -93,26 +115,27 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             continue;
         }
         let key = (action.shortcut)(app);
+        let disabled_reason = (action.disabled_reason)(app);
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
-            ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
+            let help = disabled_reason.unwrap_or(action.help);
+            ui.label(format!("{}{shortcut}\n{help}\nRight-click to choose visible tools.", action.label));
         };
-        let unavailable = (action.unavailable)(app);
-        let response = crate::kit::square_icon_button(ui, action.label, unavailable.is_none(), hover, action.paint);
-        let response = if let Some(reason) = unavailable {
-            response.on_disabled_hover_text(reason)
-        } else {
-            response
-        };
+        let response = ui.add_enabled_ui(disabled_reason.is_none(), |ui| {
+            crate::kit::square_icon_button(ui, action.label, hover, action.paint)
+        }).inner;
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
             }
-            if let Some(reason) = unavailable {
+            if let Some(reason) = disabled_reason {
                 node.set_description(reason);
             }
         });
-        right_clicked |= response.secondary_clicked();
+        // Disabled icons cannot run commands, but must still offer the picker.
+        right_clicked |= response.secondary_clicked() || (!response.enabled()
+            && response.contains_pointer()
+            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
         if response.clicked() {
             (action.run)(app);
         }
