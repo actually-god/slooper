@@ -43575,27 +43575,6 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             t + 1,
             k + 1
         ));
-        // v1097 (card t_ff745013): the "Edit sample" button sits at the head of
-        // the selected-clip strip — one AUDIO clip only (this fn returns early
-        // for zero/multiple selections; MIDI and automation assets get none).
-        // Same key + save-as default name as the clip menu's "Edit sample", so
-        // it opens THAT clip's asset in the existing editor. Always present for
-        // an audio clip, independent of any optional sample tools.
-        if let Some(key) = edit_key {
-            if ui
-                .button("Edit sample")
-                .on_hover_text(
-                    "Open this clip's asset in the sample editor \u{b7} reverse, ping-pong, \
-                     fades, pitch, bend, time stretch \u{b7} edits apply to this asset across \
-                     the project; save-as keeps the original",
-                )
-                .clicked()
-            {
-                app.sample_edit_win = Some(key);
-                app.se_name = format!("{name} (edit)");
-                app.status = format!("{name}: sample editor open");
-            }
-        }
         // gain, in dB (the house convention: everything the user edits is dB)
         let mut db: f32 = (20.0f32 * cl.gain.max(1e-4).log10()).clamp(-60.0, 12.0);
         // v30-batch-2: FINITE slider widths. A Slider's text label wraps
@@ -43669,6 +43648,28 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             }
             app.status = format!("{name}: clip props reset \u{b7} unity gain, no fades");
             app.push_project();
+        }
+        // v1097 (card t_ff745013): the "Edit sample" button sits at the TAIL of
+        // the selected-clip strip (after reset, so the strip's five existing cells keep
+        // their wrap line at narrow widths) — one AUDIO clip only (this fn returns early
+        // for zero/multiple selections; MIDI and automation assets get none).
+        // Same key + save-as default name as the clip menu's "Edit sample", so
+        // it opens THAT clip's asset in the existing editor. Always present for
+        // an audio clip, independent of any optional sample tools.
+        if let Some(key) = edit_key {
+            if ui
+                .button("Edit sample")
+                .on_hover_text(
+                    "Open this clip's asset in the sample editor \u{b7} reverse, ping-pong, \
+                     fades, pitch, bend, time stretch \u{b7} edits apply to this asset across \
+                     the project; save-as keeps the original",
+                )
+                .clicked()
+            {
+                app.sample_edit_win = Some(key);
+                app.se_name = format!("{name} (edit)");
+                app.status = format!("{name}: sample editor open");
+            }
         }
     });
 }
@@ -100509,9 +100510,10 @@ mod tests {
                 offenders.push(format!("line {}: {}", i + 1, l.trim()));
             }
         }
-        // 4 statements drive the 5 affordances: ONE Slider stmt inside the
-        // (fade-in, fade-out) loop covers both fade sliders.
-        assert_eq!(checked, 4, "strip affordances = label + gain + fade-loop + reset");
+        // 5 statements drive the 6 affordances: ONE Slider stmt inside the
+        // (fade-in, fade-out) loop covers both fade sliders; v1097 adds the
+        // Edit sample button.
+        assert_eq!(checked, 5, "strip affordances = label + gain + fade-loop + reset + Edit sample (v1097)");
         assert!(
             offenders.is_empty(),
             "clip_props_strip affordances WITHOUT hover:\n{offenders:#?}"
