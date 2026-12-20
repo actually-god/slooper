@@ -12,6 +12,7 @@ struct Action {
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
+    unavailable: fn(&App) -> Option<&'static str>,
     run: fn(&mut App),
 }
 
@@ -23,7 +24,20 @@ const ACTIONS: &[Action] = &[
         default_visible: true,
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
+        unavailable: |_| None,
         run: App::split_selection,
+    },
+    Action {
+        id: "paste",
+        label: "Paste",
+        help: "Paste the copied clips at the playhead on the target track, keeping their relative offsets.",
+        default_visible: false,
+        paint: paint_paste,
+        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::PasteClips)]
+            .map_or_else(|| "Ctrl+V".into(), |key| format!("Ctrl+V / {}", key_display(key)))),
+        unavailable: |app| app.clipboard.as_ref().is_none_or(|cb| cb.items.is_empty())
+            .then_some("Paste: clipboard is empty. Select and copy clips first."),
+        run: App::clipboard_paste,
     },
 ];
 
@@ -44,6 +58,19 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([pos2(outer, c.y - 3.5), pos2(outer, c.y + 3.5)], stroke);
     }
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
+}
+
+fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| c + egui::vec2(x, y);
+    // Clipboard outline with a top clip and two lines on the page.
+    p.line(vec![at(-2.5, -4.5), at(-5.0, -4.5), at(-5.0, 6.0),
+        at(5.0, 6.0), at(5.0, -4.5), at(2.5, -4.5)], stroke);
+    p.line(vec![at(-2.5, -3.0), at(-2.5, -6.0), at(2.5, -6.0),
+        at(2.5, -3.0), at(-2.5, -3.0)], stroke);
+    for y in [0.0, 2.5] {
+        p.line_segment([at(-2.5, y), at(2.5, y)], stroke);
+    }
 }
 
 #[test]
@@ -70,10 +97,19 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
             ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
         };
-        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint);
+        let unavailable = (action.unavailable)(app);
+        let response = crate::kit::square_icon_button(ui, action.label, unavailable.is_none(), hover, action.paint);
+        let response = if let Some(reason) = unavailable {
+            response.on_disabled_hover_text(reason)
+        } else {
+            response
+        };
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
+            }
+            if let Some(reason) = unavailable {
+                node.set_description(reason);
             }
         });
         right_clicked |= response.secondary_clicked();

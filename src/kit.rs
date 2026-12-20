@@ -698,15 +698,22 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
 /// A labeled vector icon in the existing button chrome, on one square
 /// interact-height cell. The caller supplies only the glyph geometry.
 pub(crate) fn square_icon_button(
-    ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
+    ui: &mut Ui, label: &str, enabled: bool, hover: impl FnOnce(&mut Ui),
     paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let response = ui.add(egui::Button::new(()).min_size(size)).on_hover_ui(hover);
+    let response = ui.add_enabled(enabled, egui::Button::new(()).min_size(size)).on_hover_ui(hover);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
     if ui.is_rect_visible(response.rect) {
         let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
-        paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
+        let fade = if response.enabled() { 1.0 } else { ui.visuals().disabled_alpha() };
+        let mut painter = ui.painter().clone();
+        // add_enabled fades the button itself; its separately drawn glyph
+        // needs the same fade unless the parent UI already disabled it.
+        if ui.is_enabled() && !enabled {
+            painter.multiply_opacity(fade);
+        }
+        paint(&painter, response.rect, Stroke::new(1.0, legible_faded(ui.visuals(), tone, fade)));
     }
     response
 }
