@@ -32064,7 +32064,7 @@ fn se_paint_bend_preview(ui: &mut egui::Ui, ed: &SampleEdit) {
                 egui::pos2(egui::lerp(plot.x_range(), t), y)
             })
             .collect();
-        let tone = kit::legible(ui.visuals(), kit::ACCENT);
+        let tone = kit::legible(ui.visuals(), crate::kit::active_palette().accent);
         p.add(egui::Shape::line(points, egui::Stroke::new(1.5, tone)));
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Time").small());
