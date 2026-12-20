@@ -28,6 +28,19 @@ const ACTIONS: &[Action] = &[
         run: App::split_selection,
     },
     Action {
+        id: "select_all_clips",
+        label: "Select all clips",
+        help: "Replace the selection with every placed clip on every arranger track.",
+        default_visible: false,
+        paint: paint_select_all,
+        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)]
+            .map_or_else(|| "Ctrl+A".into(), |key| format!("Ctrl+A / {}", key_display(key)))),
+        disabled_reason: |app| app.arr.tracks.iter().take(app.n_tracks)
+            .all(|t| t.lanes.iter().all(|l| l.clips.is_empty()))
+            .then_some("No clips to select on the arranger. Use Tools to hide or show this icon."),
+        run: App::select_all_clips,
+    },
+    Action {
         id: "duplicate",
         label: "Duplicate",
         help: "Duplicate the selected clips at the playhead on the target track.",
@@ -91,6 +104,20 @@ fn paint_delete(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([at(3.5, 5.5), at(4.5, -1.5)], stroke);
 }
 
+fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    // Marquee corners enclose both clip marks. All strokes use the kit tone.
+    for x in [-1.0, 1.0] {
+        for y in [-1.0, 1.0] {
+            let corner = c + egui::vec2(x * 6.0, y * 5.0);
+            p.line_segment([corner, c + egui::vec2(x * 2.5, y * 5.0)], stroke);
+            p.line_segment([corner, c + egui::vec2(x * 6.0, y * 2.0)], stroke);
+        }
+    }
+    p.line_segment([c + egui::vec2(-3.5, -1.5), c + egui::vec2(1.5, -1.5)], stroke);
+    p.line_segment([c + egui::vec2(-1.5, 1.5), c + egui::vec2(3.5, 1.5)], stroke);
+}
+
 #[test]
 fn v1101_toolbar_action_ids_are_unique() {
     let mut ids = std::collections::HashSet::new();
@@ -123,6 +150,9 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
+            }
+            if let Some(reason) = disabled_reason {
+                node.set_description(reason);
             }
         });
         // Disabled icons cannot run commands, but must still offer the picker.
