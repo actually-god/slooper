@@ -34,8 +34,15 @@ fn v1099_open(tag: &str, screen: egui::Vec2, w: f32, group_dir: bool) -> V1099Pa
     );
     app.assets.push(pa.mark_project());
     app.sel_asset = Some(app.assets.len() - 1);
-    let projects = app.projects_dir();
+    // Private projects dir: the default (`paths::home_dir()/slooper-projects`)
+    // is the shared runner profile on Windows (HOME swaps don't move it), where
+    // sibling tests leave extra project files (rt, w12d). Those add rack rows,
+    // push the selected-asset action row out of the 640 px float, and Quantize/
+    // Trim/Remove vanish. A fixture-owned dir makes the row set deterministic.
+    let projects = std::env::temp_dir().join(format!("slooper-v1099-proj-{tag}"));
+    let _ = std::fs::remove_dir_all(&projects);
     std::fs::create_dir_all(&projects).unwrap();
+    app.project_dir = projects.to_string_lossy().into_owned();
     for name in ["Mix.slooper", "Rough arrangement.slooper"] {
         std::fs::write(projects.join(name), b"{}").unwrap();
     }
@@ -78,6 +85,7 @@ fn v1099_open(tag: &str, screen: egui::Vec2, w: f32, group_dir: bool) -> V1099Pa
         out.textures_delta.clear();
     }
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&projects);
     v
 }
 
@@ -147,3 +155,4 @@ fn v1099_rack_labels_and_controls_share_one_column() {
         }
     }
 }
+
