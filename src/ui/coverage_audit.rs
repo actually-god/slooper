@@ -1017,6 +1017,8 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "hov", site: "ui.rs\tload_opts_window\tui.checkbox(&mut sel.tempo, \"Tempo, meter and grid\");", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tport_list\tif ui.checkbox(&mut checked, short).clicked() {", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\track_body\tegui::Button::new(", n: 1, why: "skip:file-row-label — rack row label shows the file/folder name and count (v76 R2)" },
+    Ex { kind: "hov", site: "ui.rs\track_body\tlet hr = rack_aligned_button(", n: 1, why: "skip:overlay-owned-hover — folder group paint button shares its rect with hg, which owns the tooltip and click/drag actions (v1099)" },
+    Ex { kind: "hov", site: "ui.rs\track_body\tlet prow = rack_aligned_button(", n: 1, why: "skip:file-row-label — existing saved-project row label names the project and clicking opens the load confirmation (v1099 layout only)" },
     Ex { kind: "hov", site: "ui.rs\troll_body\tegui::ComboBox::from_id_salt(\"roll_track_pick\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsnap_selector_body\tif ui.selectable_label(on, s.1).clicked() {", n: 1, why: "skip:popup-item — the item label is the option; the owner combo shows the selection (v393, v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_label(bound_now.as_deref() == Some(p.name.as_str()), txt)", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
