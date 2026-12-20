@@ -80,9 +80,9 @@ This ruling removes CONTROLS, never data: no field in
 `Config`/`ChainSave`/project files is renamed, dropped or reinterpreted, so
 every saved project loads bit-exact and every stored per-effect pick keeps
 keying that effect. A pick that used to be editable on the chain row is
-edited from the strip popup scope instead; the strip badge reads `SC+`
-(per-effect-only) / `SC<n>` and its hover names every effect and source, so
-the user can always see and change what the removed button used to show.
+edited from the strip popup scope instead; the strip badge lists its source
+IDs even when only effects listen, and its hover names every effect and source,
+so the user can always see and change what the removed button used to show.
 Ordering guarantees it: the removal cards depend (native parent link) on
 `sc-strip-effect-scope`, so the replacement lands BEFORE the old control
 goes. Plugin slots that stored a pick but whose plugin has no SC bus stay
@@ -382,12 +382,16 @@ plugins without a SC input behave exactly as before (no bus, no key).
 
 ## Mixer integration
 
-* v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip /
-  column-layout channel (the mixer window's column view, flipped with F9) carries an **`SC`** row under `Route` opening a popup
-  in the shared click-toggle language (plain click toggles a source
-  track, Shift+click extends a run, `none` clears; self excluded). The
-  badge reads `SC<n>` (n track-level keys) or `SC+` (only per-effect
-  picks) — hover names every actual source. An ON row carries the
+* v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip and
+  column-layout channel (the mixer window's column view, flipped with F9)
+  carry an **`SC`** button opening a popup in the shared click-toggle
+  language (plain click toggles a source track, Shift+click extends a run,
+  `none` clears; self excluded). The badge lists track-level and per-effect
+  source IDs together (for example, `T2, T5`), in track order and without
+  duplicates. Effect-only sources are included; with no sources there is no
+  badge. Edits update it immediately. When the list is too wide, `…` marks
+  omitted IDs; hover the badge or `SC` button to see all sources and the
+  per-effect breakdown. An ON row carries the
   per-source **receive level slider** (v97, relocated verbatim; on the
   LISTENER's side — the v260 listen-only model keeps it): 0–200 %,
   `nnn %`
