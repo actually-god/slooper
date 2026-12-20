@@ -358,7 +358,7 @@ fn v1078_chain_uses_the_kit_chrome() {
     );
     assert_eq!(
         fflat.matches(concat!("kit::dialog_", "note(")).count(),
-        2,
-        "the system-folders note + the vst scan note"
+        3,
+        "system folder paths (v1084) + the system-folders note + the vst scan note"
     );
 }
