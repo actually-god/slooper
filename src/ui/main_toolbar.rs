@@ -190,6 +190,16 @@ const ACTIONS: &[Action] = &[
         run: |app| app.nudge_clips(1, false),
     },
     Action {
+        id: "place_asset",
+        label: "Place asset",
+        help: "Place the asset selected in the rack at the playhead on the target track.",
+        default_visible: false,
+        paint: paint_place_asset,
+        shortcut: |_| None,
+        disabled_reason: App::place_asset_blocker,
+        run: App::place_selected_asset,
+    },
+    Action {
         id: "rack",
         label: "Rack",
         help: "Show the asset rack.",
@@ -297,6 +307,20 @@ fn paint_unsolo_all(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([edge[0], edge[1]], stroke);
     }
     p.line_segment([at(-6.0, 6.0), at(6.0, -6.0)], stroke);
+}
+
+fn paint_place_asset(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Playhead line at the left, a down arrow dropping a clip block beside it.
+    p.line_segment([at(-6.0, -6.0), at(-6.0, 6.0)], stroke);
+    p.line_segment([at(1.0, -6.0), at(1.0, -1.0)], stroke);
+    p.line_segment([at(-1.5, -3.5), at(1.0, -1.0)], stroke);
+    p.line_segment([at(3.5, -3.5), at(1.0, -1.0)], stroke);
+    let block = [at(-4.0, 1.5), at(6.0, 1.5), at(6.0, 6.0), at(-4.0, 6.0), at(-4.0, 1.5)];
+    for edge in block.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
 }
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
