@@ -15452,11 +15452,11 @@ impl App {
     /// v39/v44 R4: MASTER OUT — THE master section (the mixer no longer
     /// duplicates any of it). ONE body shared by the floating window and
     /// the docked panel. Order of importance left to right:
-    /// `[volume / reset / peak] | [L/R meters] | [LUFS] [| spectrum]`, with
+    /// `[volume / FX / peak] | [L/R meters] | [LUFS / reset] [| spectrum]`, with
     /// explicit fold rules so it degrades cleanly instead of sprawling:
     /// the spectrum rides inline when there is width, drops below the
     /// controls when there is height, and is simply hidden when there is
-    /// neither; a very narrow body keeps only momentary + integrated.
+    /// neither; a very narrow LUFS column keeps momentary, integrated and reset.
     /// Every readout is the LIVE master output.
     fn master_out_body(&mut self, ui: &mut egui::Ui) {
         // v249 (card t_0ebc1af5): this body is the ONE consumer of the
@@ -15483,7 +15483,7 @@ impl App {
         };
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                master_volume_controls(ui, self);
+                master_volume_controls(ui, self, lufs_lean);
                 // v272 (card t_caf1b643): the master channel's FX rack
                 // entry — the strip-family FX chip's master twin. The
                 // master sum (every track routed to MASTER, post-FX)
@@ -15515,22 +15515,6 @@ impl App {
                         self.fx_window = Some(FX_MASTER);
                     }
                     ui.add_space(4.0);
-                }
-                if ui
-                    .small_button("reset I")
-                    .on_hover_text(
-                        "Reset integrated loudness + LRA and the clip LED \u{b7} start a fresh measurement pass.",
-                    )
-                    .clicked()
-                {
-                    if let Some(ms) = self.meter_state.as_mut() {
-                        ms.lufs.reset_integrated();
-                    }
-                    self.meter_i = None;
-                    self.meter_lra = None;
-                    self.clear_clip_led();
-                    self.status =
-                        "integrated loudness + clip LED reset \u{2014} new measurement started".into();
                 }
                 // v328 (card t_9e97f5cb): the peak-hold toggle MOVED to the
                 // spectrum's config row (spec_trace_row) as a labelled
@@ -15582,7 +15566,11 @@ impl App {
                     }
                 });
             });
-            ui.separator();
+            // Fold the decorative rules with the secondary LUFS rows to
+            // leave the existing reset button inside the narrow body clip.
+            if !lufs_lean {
+                ui.separator();
+            }
             // ---- vertical stereo meters (console master-strip look) ----
             let (mrect, m_r) =
                 ui.allocate_exact_size(egui::vec2(58.0, meter_h), Sense::click());
@@ -15624,21 +15612,26 @@ impl App {
                     self.status = "clip LED was not lit".into();
                 }
             }
-            ui.separator();
+            if !lufs_lean {
+                ui.separator();
+            }
             // v49 R1: live loudness readouts, ONE label per number, the
             // unit (LUFS / LU) spelled out where it is used — the bare
             // M/S/I/LRA letters were unreadable.
             ui.vertical(|ui| {
-                ui.label(
+                // Keep the heading to one line in the lean band so the
+                // reset has room below both readouts at the v49 floor.
+                let heading = egui::Label::new(
                     RichText::new("LUFS \u{b7} live master")
                         .small()
                         .strong()
                         .color(crate::kit::active_palette().readout),
-                )
-                .on_hover_text(
-                    "BS.1770-4 loudness of the live master output \
-                     (EBU R 128 measurement set).",
                 );
+                ui.add(if lufs_lean { heading.truncate() } else { heading })
+                    .on_hover_text(
+                        "BS.1770-4 loudness of the live master output \
+                         (EBU R 128 measurement set).",
+                    );
                 let (m, s) = match self.meter_state.as_ref() {
                     Some(ms) => (ms.lufs.momentary(), ms.lufs.short_term()),
                     None => (None, None),
@@ -15676,6 +15669,22 @@ impl App {
                         "Loudness range (unit: LU, loudness units): P95\u{2212}P10 of the gated \
                          short-term series (EBU Tech 3342).",
                     );
+                }
+                if ui
+                    .small_button("reset I")
+                    .on_hover_text(
+                        "Reset integrated loudness + LRA and the clip LED \u{b7} start a fresh measurement pass.",
+                    )
+                    .clicked()
+                {
+                    if let Some(ms) = self.meter_state.as_mut() {
+                        ms.lufs.reset_integrated();
+                    }
+                    self.meter_i = None;
+                    self.meter_lra = None;
+                    self.clear_clip_led();
+                    self.status =
+                        "integrated loudness + clip LED reset \u{2014} new measurement started".into();
                 }
             });
             if wide {
@@ -39240,21 +39249,27 @@ fn lufs_row(ui: &mut egui::Ui, cap: &str, val: Option<f64>, unit: &str, tip: &st
 /// v39: the master volume controls — ONE implementation shared by the
 /// mixer's master strip and the MASTER OUT panel, so both carry the same
 /// gestures, the same automation binding and the right-button guard.
-fn master_volume_controls(ui: &mut egui::Ui, app: &mut App) {
+fn master_volume_controls(ui: &mut egui::Ui, app: &mut App, lean: bool) {
     // v0.15: no text box — right-click opens Set value / Create
     // automation asset, matching every other automatable value.
     let before = app.master_midi as i16;
     let mut mv = app.master_midi as i16;
+    // add_sized reserves a box; the slider itself reads slider_width.
+    let size = egui::vec2(44.0, 18.0);
+    let saved_width = ui.spacing().slider_width;
+    if lean {
+        ui.spacing_mut().slider_width = size.x;
+    }
     let mut msl = App::skin_scope(ui, "fader", |ui| {
-        ui.add_sized(
-            egui::vec2(44.0, 18.0),
-            Slider::new(&mut mv, 0..=127).show_value(false),
-        )
-        .on_hover_text(
-            "Master volume: -inf .. +6 dB. Right-click for exact entry and \
-             automation (right-drag never changes the value).",
-        )
+        ui.add_sized(size, Slider::new(&mut mv, 0..=127).show_value(false))
+            .on_hover_text(
+                "Master volume: -inf .. +6 dB. Right-click for exact entry and \
+                 automation (right-drag never changes the value).",
+            )
     });
+    if lean {
+        ui.spacing_mut().slider_width = saved_width;
+    }
     // v338 (ANALOG-1): the master fader joins the T4 anchor registry +
     // the fader skin seam (the design § 11.4 homes completed — a console's
     // master fader matches its strips). Paint-only: hit-test, drag and
@@ -132530,6 +132545,8 @@ mod tests {
 
     // v1084: SYNTHS picker control-style sweep (card t_98630301).
     include!("ui/v1084_synth_pick_style_tests.rs");
+
+    include!("ui/v1088_master_lufs_reset_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
