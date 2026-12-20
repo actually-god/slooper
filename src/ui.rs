@@ -132763,6 +132763,7 @@ mod tests {
     include!("ui/v1121_toolbar_rack_tests.rs");
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
     include!("ui/v1128_toolbar_add_lane_tests.rs");
+    include!("ui/v1130_toolbar_remove_lane_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
