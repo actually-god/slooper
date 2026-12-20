@@ -1307,10 +1307,12 @@ mod tests {
         let l = wins(&mut app2);
         assert_eq!(
             find(&l, "drums")["float_rect"],
-            // v178: the drum grid is a ScrollArea — the window's minimum
-            // content height (and thus a restored rect that under-fits)
-            // is 10 px shorter than the old flat grid.
-            json!([140.0, 80.0, 260.0, 170.0]),
+            // v178: the drum grid was a ScrollArea, so the window's minimum
+            // content height (a restored rect that under-fits) read 10 px
+            // shorter than the old flat grid (170). v1093: the whole body now
+            // rides the shared scroll wrapper, which replaces the content-min
+            // auto-shrink - the restored 180 px rect is HELD exactly.
+            json!([140.0, 80.0, 260.0, 180.0]),
             "float geometry reproduced after drawing"
         );
     }

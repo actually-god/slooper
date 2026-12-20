@@ -4056,9 +4056,13 @@ const SMAP_HDR_W: f32 = 190.0;
 /// name 56, ▶ 18, combo 110, wav 24, vel 52, ● 16, ✕ 16, spacing — so
 /// at 420 the mute/remove buttons did not exist until the user widened
 /// the window. 490 = 461.4 tail + 8 window margin + 14 scrollbar
-/// reserve, plus ~7 pt slack. Values frozen + seam scan:
+/// reserve, plus ~7 pt slack. v1093 (card t_4c63c928): 500 = that 490 + the
+/// 10 pt vertical-bar lane the body scroll (`synth_sliders_scrolled`) now
+/// reserves when a tall synth (FM, 403 pt body vs the 372 pt viewport) must
+/// scroll - the v1086 `+ add pad` toolbar button ends at 489.8 and would
+/// otherwise sit 0.8 pt under the bar band. Values frozen + seam scan:
 /// v180_synth_win_default_home.
-const SYNTH_WIN_DEF_W: f32 = 490.0;
+const SYNTH_WIN_DEF_W: f32 = 500.0;
 /// Synth window default height (v180 home; unchanged from the old pair).
 const SYNTH_WIN_DEF_H: f32 = 430.0;
 /// Sampler window default width (v52 R2: inline key map C2..C6 roll).
@@ -15242,9 +15246,14 @@ impl App {
         let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
         let out = crate::kit::solid_scroll(
             ui,
-            |a| a.id_salt("drum_body_scroll").auto_shrink([false, false]),
+            |a| {
+                a.id_salt("drum_body_scroll")
+                    .auto_shrink([false, false])
+                    .min_scrolled_width(NATIVE_SCROLL_MIN)
+                    .min_scrolled_height(NATIVE_SCROLL_MIN)
+            },
             |ui| {
-                ui.set_max_width(w);
+                ui.set_max_width(ui.max_rect().width().min(w));
                 self.drum_win_body(ui)
             },
         );
@@ -24856,9 +24865,17 @@ impl App {
         let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
         let out = crate::kit::solid_scroll(
             ui,
-            |a| a.id_salt(("synth_body_scroll", t)).auto_shrink([false, false]),
+            |a| {
+                a.id_salt(("synth_body_scroll", t))
+                    .auto_shrink([false, false])
+                    .min_scrolled_width(NATIVE_SCROLL_MIN)
+                    .min_scrolled_height(NATIVE_SCROLL_MIN)
+            },
             |ui| {
-                ui.set_max_width(w);
+                // Fence ONLY downward: once the vertical bar claims its width
+                // the viewport is narrower than `w`; widening back to `w`
+                // would raise a phantom horizontal bar.
+                ui.set_max_width(ui.max_rect().width().min(w));
                 self.synth_sliders_body(ui, t)
             },
         );
@@ -33400,6 +33417,12 @@ const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
 /// v1093 (card t_4c63c928): ctx temp-data keys of the native SYNTH/SAMPLER body
 /// and DRUM MACHINE body scroll extents (content, viewport), read by the v1093 pin.
 const SYNTH_SCROLL_EXTENT: &str = "synth_scroll_extent";
+/// v1093: the native instrument scroll viewports' own floor. egui's default
+/// `min_scrolled_size` (64 px) forces the viewport TALLER than the space the
+/// 80x70 float floor offers, so it hung below the clipped window and the last
+/// rows were unreachable even by scrolling; 16 px keeps a bar thumb
+/// grabbable while the viewport always fits the offered rect.
+const NATIVE_SCROLL_MIN: f32 = 16.0;
 const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
 /// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
 /// outer viewport height published for the folder list's fill height, and the
@@ -102776,7 +102799,7 @@ mod tests {
             budget_floor >= 483.0,
             "synth default width {SYNTH_WIN_DEF_W} dropped under the measured kit-row budget"
         );
-        assert_eq!(SYNTH_WIN_DEF_W, 490.0);
+        assert_eq!(SYNTH_WIN_DEF_W, 500.0);
         assert_eq!(SYNTH_WIN_DEF_H, 430.0);
         assert_eq!(SAMPLER_WIN_DEF_W, 1150.0);
         assert_eq!(SAMPLER_WIN_DEF_H, 520.0);
