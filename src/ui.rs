@@ -100,6 +100,10 @@ pub(crate) mod mcp_automation;
 /// rides the learn-commit / cell-clear bodies.
 pub(crate) mod mcp_bindings;
 
+/// v1105 (card t_f5effa73): the configurable sample-tool group in the
+/// selected-clip header strip.
+mod sample_header_tools;
+
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
 /// in no binary. NO `#[cfg(test)]` attr HERE — a top-level `\n#[cfg(test)]`
@@ -1468,10 +1472,8 @@ impl WaveCache {
 }
 
 /// v63: which sample-editor canvas affordance a pointer drag owns. The
-/// canvas IS the editor: fades ride on the waveform as draggable curves
-/// (automation-manager style), pitch is a horizontal line, the pitch-bend
-/// sweep is a two-handle line, and the strip under the canvas drags the
-/// stretched length.
+/// waveform carries the fade handles; the strip beneath it carries the
+/// stretch marker. Pitch and bend are edited in dedicated controls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SeDragKind {
     /// Fade-in endpoint: horizontal drag = fade length.
@@ -1482,12 +1484,6 @@ enum SeDragKind {
     FadeOut,
     /// Fade-out curve midpoint shape grip.
     FadeOutShape,
-    /// Pitch line: vertical drag = coarse+fine pitch cents.
-    Pitch,
-    /// Pitch-bend sweep start handle (canvas left edge).
-    BendStart,
-    /// Pitch-bend sweep end handle (canvas right edge).
-    BendEnd,
     /// Stretch-strip marker: horizontal drag = output length.
     Stretch,
 }
@@ -1515,9 +1511,6 @@ struct SeGeom {
     /// painting agree only through these flags.
     fi_active: bool,
     fo_active: bool,
-    pitch_y: f32,
-    bend_l: egui::Pos2,
-    bend_r: egui::Pos2,
     stretch_x: f32,
 }
 
@@ -3458,6 +3451,9 @@ pub struct App {
     smap_warm_bad: std::collections::HashSet<std::path::PathBuf>,
     /// Asset path whose sample editor is open.
     sample_edit_win: Option<String>,
+    /// v1105: stable ids of the sample-editor tools shown in the clip header
+    /// strip (visibility only; none enabled by default).
+    sample_header_tools: std::collections::BTreeSet<String>,
     /// "save as new asset" name field.
     se_name: String,
     /// v63: last painted sample-editor canvas geometry (handle rects).
@@ -4616,6 +4612,7 @@ impl App {
             se_source: Default::default(),
             smap_warm_bad: std::collections::HashSet::new(),
             sample_edit_win: None,
+            sample_header_tools: Default::default(),
             se_name: String::new(),
             se_geom: None,
             se_drag: None,
@@ -11884,50 +11881,6 @@ impl App {
                 } else {
                     egui::pos2(rect.max.x, rect.min.y + 2.0)
                 };
-                // pitch line + bend sweep line
-                let cents_y = |c: f32| mid - (c / 2400.0) * (half - 8.0);
-                let pitch_y = cents_y(ed.pitch_cents);
-                p.line_segment(
-                    [egui::pos2(rect.min.x, pitch_y), egui::pos2(rect.max.x, pitch_y)],
-                    egui::Stroke::new(1.2, COL_SE_PITCH.linear_multiply(0.75)),
-                );
-                // v592: the pitch dot + readout sit in the centre column just
-                // LEFT of the 4/8 grid caption (the bend dots own the two
-                // edge columns, x +-18), so at the default state (pitch ==
-                // bend == 0, all three on the zero axis) nothing stacks.
-                // The pitch drag is line-wide (se_hit): no hit geometry moves.
-                p.circle_filled(egui::pos2(rect.center().x - 12.0, pitch_y), 4.0, COL_SE_PITCH);
-                if ed.pitch_cents.abs() > 0.5 {
-                    p.text(
-                        egui::pos2(rect.center().x - 4.0, se_label_y(rect, pitch_y)),
-                        egui::Align2::LEFT_CENTER,
-                        format!("{:+.1} st", ed.pitch_cents / 100.0),
-                        egui::FontId::proportional(10.0),
-                        COL_SE_PITCH,
-                    );
-                }
-                // v592: the bend dots sit 18 px in from the canvas edge (was 8) so
-                // an extreme bend (top row) never stacks on the fade-in /
-                // fade-out handle that parks in the same corner (10.5 px
-                // combined ring radii, handle clamped 6.5 px in).
-                let bend_l = egui::pos2(rect.min.x + 18.0, cents_y(ed.bend_start_cents));
-                let bend_r = egui::pos2(rect.max.x - 18.0, cents_y(ed.bend_end_cents));
-                p.line_segment(
-                    [bend_l, bend_r],
-                    egui::Stroke::new(1.2, COL_SE_BEND.linear_multiply(0.75)),
-                );
-                for (c, v) in [(bend_l, ed.bend_start_cents), (bend_r, ed.bend_end_cents)] {
-                    p.circle_filled(c, 4.0, COL_SE_BEND);
-                    if v.abs() > 0.5 {
-                        p.text(
-                            egui::pos2(c.x + (if c.x < rect.center().x { 6.0 } else { -6.0 }), se_label_y(rect, c.y)),
-                            if c.x < rect.center().x { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER },
-                            format!("{:+.0} ct", v),
-                            egui::FontId::proportional(9.0),
-                            COL_SE_BEND,
-                        );
-                    }
-                }
                 // ---- stretch strip ----------------------------------------
                 p.rect_filled(strip, 0.0, COL_SE_STRIP_BG);
                 p.rect_stroke(strip, 0.0, egui::Stroke::new(1.0, crate::kit::active_palette().sep_soft), egui::StrokeKind::Inside);
@@ -11995,9 +11948,6 @@ impl App {
                     fo_mid,
                     fi_active: fin_s > 0.0,
                     fo_active: fout_s > 0.0,
-                    pitch_y,
-                    bend_l,
-                    bend_r,
                     stretch_x,
                 };
                 // ---- gestures -------------------------------------------------
@@ -12033,15 +11983,6 @@ impl App {
                                 let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
                                 ed.fade_out = se_shape_at(g);
                             }
-                            SeDragKind::Pitch => {
-                                ed.pitch_cents = ((mid - pos.y) / (half - 8.0) * 2400.0).clamp(-2400.0, 2400.0);
-                            }
-                            SeDragKind::BendStart => {
-                                ed.bend_start_cents = ((mid - pos.y) / (half - 8.0) * 2400.0).clamp(-2400.0, 2400.0);
-                            }
-                            SeDragKind::BendEnd => {
-                                ed.bend_end_cents = ((mid - pos.y) / (half - 8.0) * 2400.0).clamp(-2400.0, 2400.0);
-                            }
                             SeDragKind::Stretch => {
                                 // Multiplicative from the grabbed value: the
                                 // marker's x is the target OUTPUT length; the
@@ -12066,14 +12007,14 @@ impl App {
                     self.se_drag = None;
                 }
                 resp.on_hover_text(
-                    "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} mint line = pitch \u{b7} amber dots = bend start/end \u{b7} strip: grey tick = source end, blue marker = edited end (drag it left to shorten, right / past the edge to lengthen)",
+                    "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} strip: grey tick = source end, blue marker = edited end (drag it left to shorten, right / past the edge to lengthen)",
                 );
                 self.se_geom = Some(geom);
                 // ---- precision controls (unchanged contract) ---------------
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut ed.reverse, "reverse")
-                        .on_hover_text("play the sample backwards");
+                    // v1105: the ONE reverse renderer (shared with the clip header).
+                    sample_header_tools::reverse_toggle(ui, &mut ed);
                     ui.checkbox(&mut ed.pingpong, "ping-pong")
                         .on_hover_text("play forward, then the mirror, back-to-back");
                 });
@@ -12083,9 +12024,10 @@ impl App {
                         egui::DragValue::new(&mut ed.pitch_cents)
                             .range(-2400.0..=2400.0)
                             .speed(5.0)
+                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
                             .suffix(" ct"),
                     )
-                        .on_hover_text("coarse+fine pitch in cents (same as dragging the mint line)");
+                        .on_hover_text("whole-sample pitch offset in cents (100 ct = 1 semitone; + raises, \u{2212} lowers)");
                     crate::kit::caption(ui, "stretch", false);
                     ui.add_sized(
                         [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
@@ -12101,25 +12043,47 @@ impl App {
                     ui.checkbox(&mut ed.preserve_pitch, "keep pitch")
                         .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
                 });
-                ui.horizontal(|ui| {
-                    crate::kit::caption_cell(ui, "bend start", crate::kit::SE_CAPTION_COL_W);
+                ui.label(crate::kit::section_title("Pitch bend"));
+                ui.horizontal_wrapped(|ui| {
+                    crate::kit::caption_cell(ui, "start", crate::kit::SE_CAPTION_COL_W);
                     ui.add(
                         egui::DragValue::new(&mut ed.bend_start_cents)
                             .range(-2400.0..=2400.0)
                             .speed(5.0)
+                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
                             .suffix(" ct"),
                     )
-                        // v178 (TS-023): same gesture, other end — pair
-                        // the two hovers (the 'end' one already explained).
-                        .on_hover_text("pitch sweep start (left end of the amber line; same as dragging its dot)");
+                        // v178 (TS-023) family: the numeric control explains
+                        // itself (the canvas dot it replaces is gone).
+                        .on_hover_text("pitch-bend offset at the START of the sample, in cents (100 ct = 1 semitone; the preview's left end)");
                     crate::kit::caption(ui, "end", false);
                     ui.add(
                         egui::DragValue::new(&mut ed.bend_end_cents)
                             .range(-2400.0..=2400.0)
                             .speed(5.0)
+                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
                             .suffix(" ct"),
                     )
-                        .on_hover_text("linear pitch sweep across the clip (pitch-bend envelope)");
+                        .on_hover_text("pitch-bend offset at the END of the sample, in cents (the preview's right end)");
+                    crate::kit::caption(ui, "curve", false);
+                    egui::ComboBox::from_id_salt("se_bend_curve")
+                        .selected_text(se_bend_shape_name(ed.bend_shape))
+                        .show_ui(ui, |ui| {
+                            // Flat is fade-only (the renderer maps it to
+                            // Linear for bends), so it is not offered here.
+                            for k in SeCurve::ALL.into_iter().filter(|k| *k != SeCurve::Flat) {
+                                if ui
+                                    .selectable_label(se_bend_shape_name(ed.bend_shape) == k.name(), k.name())
+                                    .on_hover_text("how the pitch offset travels from start to end")
+                                    .clicked()
+                                {
+                                    ed.bend_shape = k;
+                                }
+                            }
+                        })
+                        .response
+                        .on_hover_text("the shape of the pitch sweep between start and end (linear = straight)");
+                    se_paint_bend_preview(ui, &ed);
                 });
                 ui.separator();
                 let fade_ui = |ui: &mut egui::Ui, label: &str, ms: &mut f32, c: &mut SeCurve| {
@@ -12444,6 +12408,7 @@ impl App {
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
                 || (ed.bend_end_cents - cur.bend_end_cents).abs() > 1e-6
+                || ed.bend_shape != cur.bend_shape
                 || (ed.stretch - cur.stretch).abs() > 1e-6;
             if heavy && dragging {
                 // Pitch/bend/stretch re-renders (WSOLA search, cubic sweep)
@@ -12488,6 +12453,12 @@ impl App {
                         "bend {:+.0}\u{2013}{:+.0} ct",
                         ed.bend_start_cents, ed.bend_end_cents
                     ));
+                }
+                // v1103 (card t_7f7172cb): the curve picker is an edit too —
+                // the status echo names the shape that landed (the endpoints
+                // verb above stays untouched for endpoint-only edits).
+                if ed.bend_shape != cur.bend_shape {
+                    v.push(format!("bend shape \u{b7} {}", se_bend_shape_name(ed.bend_shape)));
                 }
                 if (ed.stretch - cur.stretch).abs() > 1e-6 {
                     v.push(format!("stretch \u{d7}{:.2}", ed.stretch));
@@ -25255,10 +25226,28 @@ impl App {
         let mut remove_pad: Option<usize> = None;
         self.kit_drop_rects.retain(|(tt, _, _)| *tt != t);
         // Bound the scrollable pad list independently of the toolbar.
-        let pad_list_h = (ui.available_height() - 150.0).max(88.0);
-        egui::ScrollArea::vertical()
+        // v1106 (card t_e64e83c3): the list's height may NOT exceed the room
+        // the body actually offers. `available_height()` here is the leftover
+        // after the ~326 pt of kit chrome above (56 pt at the 500x430
+        // default; 0 once the chrome overflows the body at the minimum
+        // window), and egui's DEFAULT `min_scrolled_size` (64 pt) was
+        // flooring the inner viewport ABOVE that room: at the default a
+        // 64-pt viewport in a 56-pt slot overran the body's lower edge (the
+        // last row's `100` readout clipped at the body edge), and at the
+        // minimum window a 64-pt viewport in the 40-pt body viewport left
+        // the list's top in a dead zone the v1093 outer scroll could never
+        // bring into view. Cap the slot at the offered room, pin
+        // `min_scrolled_height` to the same bound so the inner viewport can
+        // never exceed it, and keep a one-row floor (KIT_LIST_MIN_H) so a
+        // starved body still leaves a scrollable list — the v1093 outer
+        // scroll owns the tail. The roomy cap (avail−150, floor 88) and the
+        // unbounded auto-size branch are unchanged.
+        let avail_h = ui.available_height();
+        let pad_list_h = (avail_h - 150.0).max(88.0).min(avail_h).max(KIT_LIST_MIN_H);
+        let kitlist_out = egui::ScrollArea::vertical()
             .id_salt(("kitlist", t))
             .max_height(pad_list_h)
+            .min_scrolled_height(pad_list_h)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for p in 0..kit.len() {
@@ -25467,6 +25456,14 @@ impl App {
                     }
                 }
             });
+        // v1106: publish the kit pad-list's (content, viewport) extent + scroll
+        // offset for the v1106 pins (the v1093 SYNTH_SCROLL_EXTENT idiom).
+        publish_scroll_extent(ui.ctx(), KITLIST_SCROLL_EXTENT, &kitlist_out);
+        // v1106: also publish the ROOM the list was offered (available height
+        // at its layout position, after the kit chrome) for the v1106
+        // structural pin's no-overflow assertion.
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new((KITLIST_SCROLL_EXTENT, "room")), avail_h));
         // Apply the staged click after painting the list, as before.
         if add_pad && kit.len() < DRUM_MAX_PADS {
             kit.push(DrumPad {
@@ -32016,9 +32013,6 @@ const COL_SE_WAVE: egui::Color32 = egui::Color32::from_rgb(120, 205, 255);
 /// implies the same feature.
 const COL_SE_FI: egui::Color32 = egui::Color32::from_rgb(140, 230, 160);
 const COL_SE_FO: egui::Color32 = egui::Color32::from_rgb(255, 150, 120);
-/// v63: pitch line (mint) and pitch-bend sweep line (amber).
-const COL_SE_PITCH: egui::Color32 = egui::Color32::from_rgb(120, 255, 170);
-const COL_SE_BEND: egui::Color32 = egui::Color32::from_rgb(255, 200, 90);
 // v178 (TS-023): the canvas chrome grays joined the same home (ts-028
 // audit: they were forked literals at the painter). Values frozen by
 // v178_stock_tints_single_home. The zero axis and the strip frame are
@@ -32113,15 +32107,53 @@ fn se_paint_fade(
     (end, grip)
 }
 
-/// v592 (card t_b6920f1f): y-centre for a canvas readout that annotates a
-/// handle/line at `y` — normally 8 px above it, flipped BELOW when that would
-/// leave the canvas top, and never into the grid-caption row at the bottom
-/// (`max.y - 13 ..`), so a readout always stays inside the canvas and clear
-/// of the captions whatever the pitch / bend value.
-fn se_label_y(canvas: egui::Rect, y: f32) -> f32 {
-    let up = y - 8.0;
-    let c = if up < canvas.min.y + 7.0 { y + 8.0 } else { up };
-    c.clamp(canvas.min.y + 7.0, canvas.max.y - 19.0)
+/// Flat is a fade-only curve. Legacy stored Flat bends render as Linear;
+/// show that effective shape without writing back until the user edits it.
+fn se_bend_shape_name(shape: SeCurve) -> &'static str {
+    if shape == SeCurve::Flat { SeCurve::Linear.name() } else { shape.name() }
+}
+
+fn se_paint_bend_preview(ui: &mut egui::Ui, ed: &SampleEdit) {
+    use crate::kit;
+    let start = ed.bend_start_cents;
+    let end = ed.bend_end_cents;
+    let label = if start == 0.0 && end == 0.0 {
+        "Pitch offset (ct) · No bend".to_owned()
+    } else if start == end {
+        format!("Pitch offset (ct) · Flat {start:+.0} ct")
+    } else {
+        "Pitch offset (ct)".to_owned()
+    };
+    ui.vertical(|ui| {
+        ui.label(egui::RichText::new(label).small());
+        let (r, response) = ui.allocate_exact_size(
+            egui::vec2(kit::CLIP_SLIDER_W, 2.0 * kit::CLIP_SLIDER_H),
+            egui::Sense::hover(),
+        );
+        response.on_hover_text("Bend offset relative to the whole-sample pitch, from start (left) to end (right). The center line is zero cents; the scale is +/-2400 ct (+/-24 semitones).");
+        let p = ui.painter();
+        p.rect_filled(r, 0.0, ui.visuals().extreme_bg_color);
+        let plot = r.shrink(2.0);
+        p.hline(plot.x_range(), plot.center().y, ui.visuals().widgets.inactive.bg_stroke);
+        // FIXED +/-2400 ct scale (the retired canvas's): editing an endpoint
+        // visibly moves the curve's ends -- an auto-scale would hide every
+        // proportional edit behind the very same shape. Zero stays centered.
+        let points = (0..=32)
+            .map(|i| {
+                let t = i as f32 / 32.0;
+                let cents = egui::lerp(start..=end, ed.bend_shape.bend_progress(t));
+                let y = plot.center().y - (cents / 2400.0).clamp(-1.0, 1.0) * plot.height() * 0.5;
+                egui::pos2(egui::lerp(plot.x_range(), t), y)
+            })
+            .collect();
+        let tone = kit::legible(ui.visuals(), crate::kit::active_palette().accent);
+        p.add(egui::Shape::line(points, egui::Stroke::new(1.5, tone)));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Time").small());
+            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 10.0), egui::Sense::hover());
+            ui.painter().arrow(r.left_center(), egui::vec2(r.width(), 0.0), egui::Stroke::new(1.0, ui.visuals().text_color()));
+        });
+    });
 }
 
 /// v1096 (card t_00aca723): the stretch strip's two labeled captions as
@@ -32184,7 +32216,9 @@ fn se_strip_labels(
 }
 
 /// v63: hit-test the sample canvas handles in priority order — explicit
-/// handle dots first, then the pitch line, then the stretch marker.
+/// handle dots first, then the stretch marker. v1103: the pitch line and
+/// the bend-sweep dots are gone (the Pitch bend group owns pitch/bend
+/// now), so the canvas has no pitch/bend hit targets.
 fn se_hit(g: &SeGeom, pos: egui::Pos2) -> Option<SeDragKind> {
     let near = |p: egui::Pos2, r: f32| (pos - p).length() <= r;
     let fi_end = egui::pos2(g.fi_x, g.rect.min.y + 2.0);
@@ -32200,18 +32234,6 @@ fn se_hit(g: &SeGeom, pos: egui::Pos2) -> Option<SeDragKind> {
     }
     if g.fo_active && near(g.fo_mid, 9.0) {
         return Some(SeDragKind::FadeOutShape);
-    }
-    if near(g.bend_l, 10.0) {
-        return Some(SeDragKind::BendStart);
-    }
-    if near(g.bend_r, 10.0) {
-        return Some(SeDragKind::BendEnd);
-    }
-    if pos.y >= g.rect.min.y - 2.0
-        && pos.y <= g.rect.max.y + 2.0
-        && (pos.y - g.pitch_y).abs() <= 5.0
-    {
-        return Some(SeDragKind::Pitch);
     }
     if pos.y >= g.strip.min.y - 3.0
         && pos.y <= g.strip.max.y + 3.0
@@ -33450,6 +33472,9 @@ const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
 /// v1093 (card t_4c63c928): ctx temp-data keys of the native SYNTH/SAMPLER body
 /// and DRUM MACHINE body scroll extents (content, viewport), read by the v1093 pin.
 const SYNTH_SCROLL_EXTENT: &str = "synth_scroll_extent";
+/// v1106 (card t_e64e83c3): ctx temp-data key of the synth-window DRUM KIT pad
+/// list's (content, viewport) extent + offset, read by the v1106 pins.
+const KITLIST_SCROLL_EXTENT: &str = "kitlist_scroll_extent";
 /// v1093: the native instrument scroll viewports' own floor. egui's default
 /// `min_scrolled_size` (64 px) can force the viewport outside the offered
 /// rect, leaving the tail unreachable. The lower viewport limit is 16 pt.
@@ -33458,6 +33483,19 @@ const NATIVE_SCROLL_MIN: f32 = 16.0;
 /// and the full solid horizontal bar. At the generic 70 pt floor the
 /// horizontal bar was clipped to 2 of its 6 pt; 88 leaves a 30 pt viewport.
 const NATIVE_SCROLL_WIN_MIN_H: f32 = 88.0;
+/// v1106 (card t_e64e83c3): the synth-window DRUM KIT pad list's floor — ONE
+/// pad row plus slack. egui's default `min_scrolled_size` (64 pt) can force
+/// the inner viewport ABOVE the room the body offers, overrunning the synth
+/// body's edge (dead zone). The list is capped at the offered room, but a
+/// starved body must still leave a scrollable list (the v1093 outer scroll
+/// owns the tail). The floor is one measured pad row (30.2 pt: kit content
+/// 241.5 / 8 pads) + slack: at the inner scroll's range end the content tail
+/// aligns with the viewport bottom, so the LAST row's `100` galley (~15 pt)
+/// only fits fully when the viewport is >= one row tall — 30 pt failed that
+/// by 0.2 pt (pin-proven). 38 pt keeps the galley inside with float margin
+/// AND stays under the 40 pt minimum-window body viewport, so the slot never
+/// overruns the outer scroll's viewport (no dead zone at any window size).
+const KIT_LIST_MIN_H: f32 = 38.0;
 const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
 /// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
 /// outer viewport height published for the folder list's fill height, and the
@@ -33480,8 +33518,10 @@ const SYNTPICK_SCROLL_EXTENT: &str = "synthpick_scroll_extent";
 /// two rows + a separator (content 483 -> 534), so H 556 -> 586 = 534 + 48
 /// chrome + 4 margin: the no-bar-at-default-open law holds AND the window
 /// still fits the 853x600 fold case (v592) without a clamp shift.
+/// v1103: reserve room for the labeled bend preview while keeping the
+/// default open scroll-free. Smaller screens use the existing scroll body.
 const SE_WIN_W: f32 = 680.0;
-const SE_WIN_H: f32 = 586.0;
+const SE_WIN_H: f32 = 652.0;
 
 /// v1075 (card t_11f2375d): the AUTO envelope the engine will use for the
 /// recording shown in the editor, as `(attack_ms, release_ms)` — the SAME
@@ -37583,14 +37623,11 @@ fn rack_tree_model(
     }
 }
 
-/// v1032 (card t_60f958bf, UI sweep panels-overlap): width a rack row's name
-/// gives up so it never runs under the kind badge. Row buttons CENTRE their
-/// text, so the budget is symmetric: the badge ("AUDIO", 9 px, the widest
-/// word, ~27 px) is painted right-aligned at row.max.x - 5, i.e. it reaches
-/// 32 px in from the right edge; the name needs that on BOTH sides plus a
-/// 4 px gap each: 2 x (5 + 27 + 4) = 72. (The pre-v1032 budget was `rw - 28`:
-/// a name filling it ended ~18 px INSIDE the badge.) ONE home for the file
-/// rows, the project-assets rows and the projects list.
+/// v1032 (card t_60f958bf): width a rack row's name gives up so it never
+/// runs under the right-aligned kind badge. The 72 px budget was sized for
+/// centered labels: twice the 5 px inset, 27 px widest badge and 4 px gap.
+/// v1099 keeps that budget when aligning the names to the leading edge.
+/// One home for disk files, project assets and saved projects.
 const RACK_BADGE_RESERVE: f32 = 72.0;
 
 /// v76 R4b one-line HARD truncation of a rack row name against `max_w`
@@ -37624,6 +37661,17 @@ fn rack_short_name(ui: &egui::Ui, name: &str, max_w: f32) -> String {
             }
         }
     })
+}
+
+/// v1099: keep the full-width rack button and its native padding, but align
+/// the text at the leading edge rather than centering it with `add_sized`.
+fn rack_aligned_button(ui: &mut egui::Ui, size: egui::Vec2, button: egui::Button<'_>) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+        |ui| ui.add(button.min_size(size)),
+    )
+    .inner
 }
 
 #[allow(clippy::too_many_arguments)] // the row already threads folder/file/geo/kind
@@ -37695,7 +37743,8 @@ fn rack_file_row(
             // Cut the string here using egui's own metrics; the row hover
             // carries the FULL path.
             let short = rack_short_name(ui, name, (rw - RACK_BADGE_RESERVE).max(60.0));
-            let b = ui.add_sized(
+            let b = rack_aligned_button(
+                ui,
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
             );
@@ -38529,7 +38578,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         ))
                                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 );
-                                let hr = hchild.add_sized(
+                                let hr = rack_aligned_button(
+                                    &mut hchild,
                                     egui::vec2(hw, 18.0),
                                     egui::Button::new(
                                         // ASCII +/- only (tofu trap).
@@ -39027,21 +39077,16 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         );
                         for (name, pth) in projs.iter().take(32) {
                             let cur = *name == app.proj_name;
-                            let prow = ui.add_sized(
-                                egui::vec2(ui.available_width(), 20.0),
-                                egui::Button::selectable(
-                                    false,
-                                    RichText::new(rack_short_name(
-                                        ui,
-                                        &format!(
-                                            "{}{}",
-                                            name,
-                                            if cur { "  (current)" } else { "" }
-                                        ),
-                                        (ui.available_width() - RACK_BADGE_RESERVE).max(60.0),
-                                    ))
-                                    .small(),
-                                ),
+                            let pw = ui.available_width();
+                            let short = rack_short_name(
+                                ui,
+                                &format!("{}{}", name, if cur { "  (current)" } else { "" }),
+                                (pw - RACK_BADGE_RESERVE).max(60.0),
+                            );
+                            let prow = rack_aligned_button(
+                                ui,
+                                egui::vec2(pw, 20.0),
+                                egui::Button::selectable(false, RichText::new(short).small()),
                             );
                             rack_kind_badge(ui, prow.rect, 3);
                             if prow.clicked() {
@@ -39137,18 +39182,16 @@ fn rack_project_row(
         let chip_w = if edited { 34.0 } else { 0.0 };
         let row = ui
             .horizontal(|ui| {
-                let b = ui.add_sized(
-                    egui::vec2((w - chip_w).max(24.0), 20.0),
-                    egui::Button::selectable(
-                        sel,
-                        RichText::new(rack_short_name(
-                            ui,
-                            &format!("{}{}", name, if dirty { " *" } else { "" }),
-                            ((w - chip_w).max(24.0) - RACK_BADGE_RESERVE).max(60.0),
-                        ))
-                        .small(),
-                    )
-                    .truncate(),
+                let rw = (w - chip_w).max(24.0);
+                let short = rack_short_name(
+                    ui,
+                    &format!("{}{}", name, if dirty { " *" } else { "" }),
+                    (rw - RACK_BADGE_RESERVE).max(60.0),
+                );
+                let b = rack_aligned_button(
+                    ui,
+                    egui::vec2(rw, 20.0),
+                    egui::Button::selectable(sel, RichText::new(short).small()).truncate(),
                 );
                 if edited {
                     ui.label(
@@ -43807,6 +43850,20 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             }
             app.status = format!("{name}: clip props reset \u{b7} unity gain, no fades");
             app.push_project();
+        }
+        // v1105 (card t_f5effa73): the configurable sample-tool group, audio
+        // clips only. The caption is always present (the right-click anchor,
+        // so the checklist opens with zero tools enabled); right-clicking the
+        // caption or any enabled tool opens it. Wraps with the strip.
+        if let Some(key) = &edit_key {
+            let cap = crate::kit::caption(ui, "sample", false)
+                .interact(egui::Sense::click())
+                .on_hover_text(
+                    "Sample tools \u{b7} right-click to choose which sample-editor controls \
+                     show here",
+                );
+            let right = cap.secondary_clicked() || sample_header_tools::draw_enabled(ui, app, key);
+            sample_header_tools::picker(app, &cap, right);
         }
         // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
         // the selected-clip strip (after reset, so the strip's five existing cells keep
@@ -82620,52 +82677,47 @@ mod tests {
         );
     }
 
-    /// R3: the mint pitch line is dragged vertically; the release commits
-    /// a heavy re-render and the buffer length follows the rate (pitch
-    /// down = longer playback data).
+    fn se_value_pos(app: &mut App, ctx: &egui::Context, caption: &str, value: &str) -> egui::Pos2 {
+        let rows = v589_se_texts(app, ctx, egui::vec2(1440.0, 853.0));
+        let bottom = app.se_geom.expect("waveform drawn").strip.max.y;
+        let (_, lab) = rows.iter().find(|(s, r)| s == caption && r.min.y > bottom)
+            .unwrap_or_else(|| panic!("missing sample caption {caption:?}"));
+        rows.iter().filter(|(s, r)| (s == value || s.strip_suffix(" ct") == Some(value))
+                && r.min.x >= lab.max.x && (r.center().y - lab.center().y).abs() < 6.0)
+            .min_by(|a, b| a.1.min.x.total_cmp(&b.1.min.x))
+            .unwrap_or_else(|| panic!("missing {value:?} by {caption:?}: {rows:?}")).1.center()
+    }
+
+    /// Lowering the labeled whole-sample pitch value lengthens playback data.
     #[test]
-    fn v63_se_pitch_line_drag() {
+    fn v63_se_pitch_control_drag() {
         let mut app = headless_app("v63pitch");
         let ctx = egui::Context::default();
         let key = v63_open_editor(&mut app, &ctx, "v63pitch");
-        let g = app.se_geom.expect("geometry");
         let len0 = app.assets[0].data.len();
-        let y0 = g.pitch_y;
-        assert!(
-            (y0 - (g.rect.min.y + g.rect.height() * 0.5)).abs() < 2.0,
-            "0 ct sits on the centre line"
-        );
-        let from = egui::pos2(g.rect.center().x, y0);
-        v63_drag(&mut app, &ctx, from, egui::pos2(from.x, y0 + 50.0));
-        let ed = app.sample_edits[&key].clone();
-        assert!(ed.pitch_cents < -800.0, "down drag = pitch down: {}", ed.pitch_cents);
+        let from = se_value_pos(&mut app, &ctx, "pitch", "+0");
+        v63_drag(&mut app, &ctx, from, from - egui::vec2(200.0, 0.0));
+        assert!(app.sample_edits[&key].pitch_cents < -800.0, "pitch control lowers pitch");
         let len1 = app.assets[0].data.len();
-        assert!(
-            len1 > (len0 as f64 * 1.4) as usize,
-            "pitched-down data is longer: {len0} -> {len1}"
-        );
+        assert!(len1 > (len0 as f64 * 1.4) as usize, "pitched-down data is longer: {len0} -> {len1}");
     }
 
-    /// R3: the amber bend-sweep handles set start/end cents; dragging the
-    /// left one DOWN and the right one UP makes an upward sweep.
+    /// The two endpoint controls edit independent offsets on one asset.
     #[test]
-    fn v63_se_bend_handles_drag() {
+    fn v63_se_bend_endpoint_controls_drag() {
         let mut app = headless_app("v63bend");
         let ctx = egui::Context::default();
         let key = v63_open_editor(&mut app, &ctx, "v63bend");
-        let g = app.se_geom.expect("geometry");
-        v63_drag(&mut app, &ctx, g.bend_l, egui::pos2(g.bend_l.x, g.bend_l.y + 40.0));
-        let e0 = app.sample_edits[&key].bend_start_cents;
-        assert!(e0 < -500.0, "left handle dragged down: {e0} ct");
-        let g = app.se_geom.unwrap();
-        v63_drag(&mut app, &ctx, g.bend_r, egui::pos2(g.bend_r.x, g.bend_r.y - 40.0));
-        let e1 = app.sample_edits[&key].bend_end_cents;
-        assert!(e1 > 500.0, "right handle dragged up: {e1} ct");
-        // Deferred heavy render landed on release.
-        assert!(
-            !app.assets[0].data.is_empty(),
-            "sweep re-render committed on release"
-        );
+        let from = se_value_pos(&mut app, &ctx, "start", "+0");
+        v63_drag(&mut app, &ctx, from, from - egui::vec2(130.0, 0.0));
+        let start = app.sample_edits[&key].bend_start_cents;
+        assert!(start < -500.0, "Start lowered: {start} ct");
+        let from = se_value_pos(&mut app, &ctx, "end", "+0");
+        v63_drag(&mut app, &ctx, from, from + egui::vec2(130.0, 0.0));
+        let ed = &app.sample_edits[&key];
+        assert_eq!(ed.bend_start_cents, start);
+        assert!(ed.bend_end_cents > 500.0);
+        assert_eq!(app.assets[0].data.as_ref(), crate::sample_edit::render(&app.se_source[&key], 48_000, ed).as_slice());
     }
 
     /// R3: the strip marker below the canvas drags the STRETCHED length;
@@ -82914,11 +82966,8 @@ mod tests {
     /// whose positions all depend on the edit values. Audited states x the
     /// three window sizes: no caption/readout overlaps another caption or a
     /// handle dot, no handle dots stack, and nothing paints outside its
-    /// canvas / strip or the window clip. Pairs fixed (see card comment):
-    /// pitch dot x bend dots (default state), pitch readout x bend readout,
-    /// pitch readout x fade ring, strip "src" past the window clip, strip
-    /// readout under the stretch marker, fade ring bleeding above the canvas,
-    /// fade ring x bend dot in the corner.
+    /// canvas, strip or window clip. Pitch/bend moved off the waveform in
+    /// v1103, so its remaining overlays are the ruler, fades and stretch.
     #[test]
     fn v592_sample_edit_canvas_pairs_disjoint() {
         use crate::sample_edit::SampleEdit as E;
@@ -82949,7 +82998,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        // tiny fades park their handles in the canvas corners, under the extreme bend dots
+        // Tiny fades park their handles in the canvas corners, even at extreme bends.
         cases.push((
             "fadecorner".into(),
             E { fade_in_ms: 1.0, fade_out_ms: 1.0, bend_start_cents: 2400.0, bend_end_cents: 2400.0, ..Default::default() },
@@ -82973,10 +83022,11 @@ mod tests {
                 let (cv, st) = (g.rect, g.strip);
                 let (texts, circles) = it;
                 let tag = format!("{label}/{name}");
-                // captions of THIS canvas + strip (header + controls are not in the zone)
+                // Scope to this scroll painter, not adjacent panels sharing the same y band.
+                let (_, _, editor_clip) = texts.iter().find(|(t, r, _)| t.starts_with("source ") && st.contains(r.center())).expect("source caption");
                 let zone: Vec<(String, egui::Rect, egui::Rect)> = texts
                     .iter()
-                    .filter(|(t, r, _)| !t.is_empty() && r.min.y >= cv.min.y - 12.0 && r.max.y <= st.max.y + 2.0)
+                    .filter(|(t, r, clip)| clip == editor_clip && !t.is_empty() && r.min.y >= cv.min.y - 8.0 && r.max.y <= st.max.y + 2.0)
                     .cloned()
                     .collect();
                 assert!(zone.iter().any(|(t, _, _)| t.ends_with('s') && t.contains("0.")), "{tag}: grid captions painted");
@@ -83064,51 +83114,6 @@ mod tests {
         zone.iter().find(|(x, _, _)| x == t || (t == "src" && x.starts_with("source "))).unwrap_or_else(|| panic!("caption {t:?} painted"))
     }
 
-    /// v592 pair 1: pitch dot x bend-end dot (both on the zero axis at the
-    /// default state, formerly the same pixel (681,183)).
-    #[test]
-    fn v592_pair_pitch_dot_vs_bend_dot() {
-        for (l, w, h) in V592_SIZES {
-            let (_, _, _, dots) = v592_rig(crate::sample_edit::SampleEdit::default(), egui::vec2(w, h));
-            let d: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.0).abs() < 0.01).collect();
-            assert!(d.len() >= 3, "{l}: pitch + 2 bend dots painted, got {}", d.len());
-            for a in 0..d.len() {
-                for b in a + 1..d.len() {
-                    assert!((d[a].0 - d[b].0).length() >= 8.0, "{l}: dots {:?} and {:?} stack", d[a].0, d[b].0);
-                }
-            }
-        }
-    }
-
-    /// v592 pair 2: pitch readout x bend readout (same value, same corner).
-    #[test]
-    fn v592_pair_pitch_readout_vs_bend_readout() {
-        for (l, w, h) in V592_SIZES {
-            // pitch == bend at the canvas bottom: the readouts used to share one row
-            let ed = crate::sample_edit::SampleEdit { pitch_cents: -2400.0, bend_start_cents: -2400.0, bend_end_cents: -2400.0, ..Default::default() };
-            let (_, _, zone, _) = v592_rig(ed, egui::vec2(w, h));
-            let p = v592_cap(&zone, "-24.0 st").1;
-            for (t, r, _) in zone.iter().filter(|(t, _, _)| t.ends_with(" ct")) {
-                assert!(p.intersect(*r).area() <= 1.0, "{l}: pitch readout {p:?} overlaps {t:?} {r:?}");
-            }
-        }
-    }
-
-    /// v592 pair 3: pitch readout x fade-in ring (a short fade parks its
-    /// handle in the canvas corner the readout used to occupy).
-    #[test]
-    fn v592_pair_pitch_readout_vs_fade_ring() {
-        for (l, w, h) in V592_SIZES {
-            let ed = crate::sample_edit::SampleEdit { pitch_cents: 2400.0, fade_in_ms: 1.0, fade_out_ms: 1.0, ..Default::default() };
-            let (_, _, zone, dots) = v592_rig(ed, egui::vec2(w, h));
-            let p = v592_cap(&zone, "+24.0 st").1;
-            for (c, rad, _) in &dots {
-                let r = egui::Rect::from_center_size(*c, egui::vec2(rad * 2.0, rad * 2.0));
-                assert!(p.intersect(r).area() <= 1.0, "{l}: pitch readout {p:?} sits under dot {c:?} r{rad}");
-            }
-        }
-    }
-
     /// v592 pair 4: strip "src" caption x window clip / strip edge.
     #[test]
     fn v592_pair_strip_src_vs_window_clip() {
@@ -83151,23 +83156,6 @@ mod tests {
         }
     }
 
-    /// v592 pair 7: fade handle x bend dot (a ~0 ms fade parks the handle in
-    /// the corner under an extreme bend dot).
-    #[test]
-    fn v592_pair_fade_handle_vs_bend_dot() {
-        for (l, w, h) in V592_SIZES {
-            let ed = crate::sample_edit::SampleEdit { fade_in_ms: 1.0, fade_out_ms: 1.0, bend_start_cents: 2400.0, bend_end_cents: 2400.0, ..Default::default() };
-            let (_, _, _, dots) = v592_rig(ed, egui::vec2(w, h));
-            let fade: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.5).abs() < 0.01 || (*r - 6.5).abs() < 0.01).collect();
-            let bend: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 4.0).abs() < 0.01).collect();
-            for (fc, fr, _) in &fade {
-                for (bc, br, _) in &bend {
-                    assert!((*fc - *bc).length() >= fr + br - 2.0, "{l}: fade handle {fc:?} r{fr} stacks on bend dot {bc:?} r{br}");
-                }
-            }
-        }
-    }
-
     /// v592 pair 8: fade shape grip x canvas side edge (min-size canvas, a
     /// 1 ms fade puts the curve midpoint 2.7 px from the side).
     #[test]
@@ -83204,19 +83192,10 @@ mod tests {
                 x += 0.05;
             }
         }
-        // se_label_y: a readout annotating a handle stays inside the canvas and clear of the caption row
-        let cv = egui::Rect::from_min_size(egui::pos2(23.0, 78.0), egui::vec2(666.0, 210.0));
-        let mut y = cv.min.y;
-        while y <= cv.max.y {
-            let c = se_label_y(cv, y);
-            assert!(c >= cv.min.y + 7.0 - 0.01 && c <= cv.max.y - 19.0 + 0.01, "label y {c} for handle y {y} leaves the canvas band");
-            y += 3.0;
-        }
         // source needles (concat-split): the ONE layout home is used by the painter
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         assert!(body.contains(concat!("se_strip_", "labels(strip, src_x, marker_x")), "strip captions placed by the shared layout");
-        assert!(body.contains(concat!("se_label_", "y(rect, pitch_y)")), "pitch readout clamps via se_label_y");
     }
 
     /// Sample-editor style audit: the real window paints the same font and
@@ -83269,7 +83248,7 @@ mod tests {
         let transport = &get("PLAY").2;
         assert_eq!(play.font_id, transport.font_id, "audition matches transport type");
         assert_eq!(play.color, transport.color, "audition matches transport emphasis");
-        for name in ["pitch", "stretch", "bend start", "end", "fade in", "fade out",
+        for name in ["pitch", "stretch", "start", "end", "fade in", "fade out",
                      "seam curve \u{b7}", "attack skip", "tail cut", "save as"] {
             let format = &get(name).2;
             assert_eq!(format.font_id, egui::TextStyle::Small.resolve(&style), "{name} is a kit caption");
@@ -83318,10 +83297,8 @@ mod tests {
 
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        // v1030: five leading captions moved to the shared caption cell
-        // (pitch / bend start / attack skip / save as + the shared fade row);
-        // the four mid-row captions keep the natural-width kit caption.
-        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 4, "mid-row captions stay natural width");
+        // Leading captions use the shared cell; mid-row captions stay natural width.
+        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 5, "mid-row captions stay natural width");
         assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 7, "seven leading captions ride the cell (v1075: + envelope row caption + its blank alignment cell), including the shared fade row");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
@@ -83350,8 +83327,11 @@ mod tests {
         let seam_y = rows.iter().find(|(text, _)| text == "seam curve \u{b7}")
             .expect("loop seam caption paints below the fade rows").1.min.y;
         let strip_y = app.se_geom.expect("sample canvas paints").strip.max.y;
+        let fade_rows: Vec<_> = rows.iter().filter(|(text, r)| {
+            ["fade in", "fade out"].contains(&text.as_str()) && r.min.y > strip_y && r.max.y <= seam_y
+        }).map(|(_, r)| r.center().y).collect();
         let centers: Vec<_> = rows.iter().filter(|(text, r)| {
-            text == name && r.min.y > strip_y && r.max.y <= seam_y
+            text == name && fade_rows.iter().any(|y| (r.center().y - y).abs() < 4.0)
         }).map(|(_, r)| r.center()).collect();
         assert_eq!(centers.len(), 2, "both fade curve combos paint their selected label");
         for pos in centers {
@@ -83503,7 +83483,7 @@ mod tests {
     /// (`kit::caption_cell`, SE_CAPTION_COL_W), so at every screen size (default
     /// 1440x853, 853 fold, 780x480 app floor) (a) the six captions share one
     /// left edge, (b) their FIRST control shares one x, (c) the second-column
-    /// captions (stretch / end / tail cut) and the fade curve pickers share one
+    /// captions (stretch / tail cut) and the fade curve pickers share one
     /// x, (d) every caption sits on its control's vertical centre line, and
     /// (e) no control in a row overlaps its neighbour. Measured from the
     /// painted frame, never by re-calling the implementer.
@@ -83549,10 +83529,16 @@ mod tests {
                     .unwrap_or_else(|| panic!("caption {name:?} paints at {scr:?}"))
                     .1
             };
-            let names = ["pitch", "bend start", "fade in", "fade out", "attack skip", "save as"];
+            // At the height floor, the lowest rows have scrolled out of view;
+            // v596 covers their reachability in that viewport.
+            let names: &[&str] = if scr.y == 480.0 {
+                &["pitch", "start", "fade in", "fade out"]
+            } else {
+                &["pitch", "start", "fade in", "fade out", "attack skip", "save as"]
+            };
             let x0 = cap("pitch").min.x;
             let mut first_x: Option<f32> = None;
-            for n in names {
+            for &n in names {
                 let c = cap(n);
                 // (a) one left edge
                 assert!((c.min.x - x0).abs() <= 1.0, "{n}: caption x {} vs {x0} at {scr:?}", c.min.x);
@@ -83582,10 +83568,11 @@ mod tests {
                     assert!(w[0].max.x <= w[1].min.x + 0.5, "{n}: controls overlap {:?} / {:?} at {scr:?}", w[0], w[1]);
                 }
             }
-            // (c) second column: stretch / end / tail cut + both fade curve pickers
+            // (c) existing second column: stretch / tail cut + both fade curve pickers.
             let sx = cap("stretch").min.x;
-            for n in ["end", "tail cut"] {
-                assert!((cap(n).min.x - sx).abs() <= 1.0, "{n}: second-column x {} vs {sx} at {scr:?}", cap(n).min.x);
+            if scr.y > 480.0 {
+                let tx = cap("tail cut").min.x;
+                assert!((tx - sx).abs() <= 1.0, "tail cut: second-column x {tx} vs {sx} at {scr:?}");
             }
             let combos: Vec<egui::Rect> = [cap("fade in"), cap("fade out")]
                 .iter()
@@ -83602,7 +83589,7 @@ mod tests {
         // Source polarity (concat-split needles): the six captions ride the cell.
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        for lab in ["\"pitch\"", "\"bend start\"", "\"attack skip\"", "\"save as\"", "label"] {
+        for lab in ["\"pitch\"", "\"start\"", "\"attack skip\"", "\"save as\"", "label"] {
             assert!(
                 body.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
                 "{lab} caption rides caption_cell"
@@ -87057,9 +87044,9 @@ mod tests {
         );
     }
 
-    /// v76 R4a: tree rows ALIGN — a child header starts at the parent's
-    /// file-row column (+12 rect shift \u2248 +6 galley center, labels
-    /// center in their full-width buttons) and its file rows sit deeper.
+    /// v76 R4a: a child header starts at its parent's file-row column,
+    /// and its own files sit one level deeper. With v1099's leading labels,
+    /// measure left edges, not centers (which depend on the text width).
     #[test]
     fn v76_tree_rows_indent() {
         let mut app = headless_app("v76align");
@@ -87074,24 +87061,13 @@ mod tests {
         app.rack_rescan(0);
         app.rack_group_by_dir = true;
         frame(&mut app, &ctx, vec![]);
-        let p = galley_centers(&mut app, &ctx, "- kringel (2)", false);
-        let c = galley_centers(&mut app, &ctx, "- kringel/dry (", false);
-        assert_eq!(p.len(), 1, "parent header");
-        assert_eq!(c.len(), 1, "child header");
-        assert!(
-            c[0].x - p[0].x >= 3.0,
-            "child header must indent its column, not just its glyph: \u{201c}{}\u{201d} vs \u{201c}{}\u{201d}",
-            c[0].x,
-            p[0].x
-        );
-        let f = galley_centers(&mut app, &ctx, "deeptrack", true);
-        assert_eq!(f.len(), 1, "child file row");
-        assert!(
-            f[0].x > c[0].x + 2.0,
-            "child file rows sit deeper than the child header: {} vs {}",
-            f[0].x,
-            c[0].x
-        );
+        let p = painted_text_rect(&ctx, &mut app, "- kringel (2)").expect("parent header");
+        let c = painted_text_rect(&ctx, &mut app, "- kringel/dry (").expect("child header");
+        let f = painted_text_rect(&ctx, &mut app, "deeptrack").expect("child file row");
+        for (parent, child) in [(p, c), (c, f)] {
+            let indent = child.min.x - parent.min.x;
+            assert!((indent - 12.0).abs() <= 1.0, "expected a 12 px tree step, got {indent}: {parent:?} -> {child:?}");
+        }
     }
 
     /// v76 R4b: a 70-char name must NOT wrap-clip in the 20 px row: the
@@ -102680,9 +102656,8 @@ mod tests {
         );
     }
 
-    /// v178 R1.1: the sample editor's numeric controls explain that the
-    /// canvas carries the same gesture (stretch marker, bend start,
-    /// fade handles, save-as auto-name).
+    /// v178 R1.1: sample editor controls explain their purpose (stretch
+    /// marker, bend start, fade handles, save-as auto-name).
     #[test]
     fn v178_sample_edit_hover() {
         let prod = v178_prod();
@@ -102714,8 +102689,8 @@ mod tests {
     /// found no control that is dead (every one writes a `SampleEdit`
     /// field read by `render` / the sampler host publish) and none whose
     /// only twin is another VISIBLE control: the canvas handles (fade
-    /// ends, pitch line, bend dots, strip marker) are the gesture twins
-    /// of the numeric boxes, but the boxes are the typed-precision path
+    /// ends and stretch marker) are the gesture twins of the corresponding
+    /// numeric boxes, but the boxes are the typed-precision path
     /// (hidden-twin rule: a gesture never replaces its visible control),
     /// and the fade-curve combo is the ONLY route to `log` (the grip's
     /// midpoint-gain search ties sine/log at 0.7071 and keeps sine).
@@ -102729,10 +102704,10 @@ mod tests {
         let body = &prod[e0..e1];
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
-            ("checkboxes: reverse, ping-pong, keep pitch, loop", "ui.checkbox(", 4usize),
+            ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
             ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 10),
             ("slider: stretch", "egui::Slider::new(", 1),
-            ("combos: fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
+            ("combos: bend curve, fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 4),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
             ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
@@ -112958,6 +112933,7 @@ mod tests {
 
     // v1082: ASSET RACK control-style sweep (card t_11dd20ed).
     include!("ui/v1082_rack_style_tests.rs");
+    include!("ui/v1099_rack_align_tests.rs");
 
     // ================= v286 (card t_8fc836c2) =================
     // The rack-folder freeze: a 16k-file import used to walk the tree
@@ -131749,6 +131725,24 @@ mod tests {
                 assert!(r.max.y <= rr.min.y + 0.5, "{w}x{h}: {needle:?} {r:?} overlaps the ruler {rr:?}");
                 strip_bottom = strip_bottom.max(r.max.y);
             }
+            // v1105 (t_f5effa73): the sample-tool group caption and the v1102
+            // Edit sample button are strip content too. The strip WRAPS at narrow
+            // widths (the v1102 contract) — strip_bottom must include every strip
+            // control, else the gap assertion below measures into a wrapped row
+            // and misreads it as a stacked rule/row.
+            let sample_hits: Vec<egui::Rect> = hits
+                .iter()
+                .filter(|(t, r)| (t == "sample" || t.contains("Edit sample")) && r.min.y > tool.max.y)
+                .map(|(_, r)| *r)
+                .collect();
+            assert!(
+                !sample_hits.is_empty(),
+                "{w}x{h}: the sample strip group must stay painted (reachable)"
+            );
+            for r in &sample_hits {
+                assert!(r.max.y <= rr.min.y + 0.5, "{w}x{h}: sample strip {r:?} overlaps the ruler {rr:?}");
+                strip_bottom = strip_bottom.max(r.max.y);
+            }
             // Header height: strip bottom -> ruler top is the item gap only (no rule row).
             assert!(
                 rr.min.y - strip_bottom <= 8.0,
@@ -132785,6 +132779,7 @@ mod tests {
 
     // v1097: shared sample-edit commit boundary (card t_ea834146).
     include!("ui/v1097_se_commit_tests.rs");
+    include!("ui/v1103_sample_bend_tests.rs");
 
     include!("ui/v1101_toolbar_tests.rs");
 
@@ -132793,6 +132788,9 @@ mod tests {
 
     // v1102: Edit sample button in the selected-clip strip (card t_ff745013).
     include!("ui/v1102_edit_sample_header_tests.rs");
+
+    // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
+    include!("ui/v1105_sample_header_tools_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
@@ -133294,6 +133292,11 @@ mod v1045_native_fx_overlap_pins;
 #[cfg(test)]
 #[path = "ui/v1093_native_synth_scroll_tests.rs"]
 mod v1093_native_synth_scroll_pins;
+
+// v1106: native synth kit pad-velocity clip pins (card t_e64e83c3).
+#[cfg(test)]
+#[path = "ui/v1106_kit_velocity_tests.rs"]
+mod v1106_kit_velocity_pins;
 
 // v1046: native effect window scroll pins (card t_e3f1c6f5).
 #[cfg(test)]
