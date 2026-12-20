@@ -317,9 +317,16 @@ pub struct PresetBarSpec<'a> {
     pub reset_hover: &'a str,
     /// Compact = the small weak toolbar style (the v56 sampler bar).
     pub compact: bool,
-    /// v82: shared label-column width (`LABEL_COL`) so this bar aligns
-    /// with sibling rows in the same window; `0.0` = natural width.
-    pub label_width: f32,
+    /// Caption placement relative to sibling rows in this window.
+    pub label_layout: PresetLabelLayout,
+}
+
+pub enum PresetLabelLayout {
+    Natural,
+    /// The hosted parameters window's existing v82 column.
+    Centered(f32),
+    /// A left edge and control column shared by the native synth bars.
+    Left(f32),
 }
 
 /// What the user just did. Returned, never executed here.
@@ -346,7 +353,14 @@ pub fn render(
     let mut act: Option<PresetBarAction> = None;
     ui.horizontal(|ui| {
         if let Some(l) = spec.label {
-            bar_label(ui, l, spec.label_width, spec.compact);
+            match spec.label_layout {
+                PresetLabelLayout::Natural => bar_label(ui, l, 0.0, spec.compact),
+                PresetLabelLayout::Centered(w) => bar_label(ui, l, w, spec.compact),
+                PresetLabelLayout::Left(w) => {
+                    let label = if spec.compact { crate::kit::dialog_note(l) } else { egui::RichText::new(l) };
+                    crate::kit::dialog_label(ui, label, w);
+                }
+            }
         }
         ui.add(
             egui::TextEdit::singleline(name)
