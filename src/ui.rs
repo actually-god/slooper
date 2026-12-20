@@ -82509,9 +82509,9 @@ mod tests {
             v63_drag(&mut app, &ctx, from, egui::pos2(from.x + dx, from.y));
             let st = app.sample_edits[&key].stretch;
             if longer {
-                assert!(st > 1.05 && st <= 4.0, "dragged past the right edge lengthens: x{st}");
+                assert!(st > 1.05 && (0.25..=4.0).contains(&st), "dragged past the right edge lengthens: x{st}");
             } else {
-                assert!(st < 0.95 && st >= 0.25, "dragged left shortens: x{st}");
+                assert!(st < 0.95 && (0.25..=4.0).contains(&st), "dragged left shortens: x{st}");
             }
         }
     }
