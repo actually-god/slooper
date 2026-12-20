@@ -42732,7 +42732,28 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 } else {
                     RichText::new(txt.clone())
                 };
-                let resp = ui.add_sized([full_w, 24.0], egui::Button::new(rich).frame(false));
+                // v1090 (card t_71d174b9, UI sweep panels-align-b): the row
+                // keeps its FULL-WIDTH click target and 24 px frame, but its
+                // galley rides ONE left edge instead of the centered column
+                // `add_sized` imposes (`Layout::centered_and_justified`) — the
+                // `[tag]` label column of a list is a column, so every row's
+                // label starts on the same x (the chain window's slot rows have
+                // always read that way; here the centring scattered them over
+                // 38 px). Layout only: same rect, same height, same click.
+                let resp = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(full_w, 24.0),
+                        egui::Layout::left_to_right(egui::Align::Center)
+                            .with_main_align(egui::Align::Min),
+                        |ui| {
+                            ui.add(
+                                egui::Button::new(rich)
+                                    .frame(false)
+                                    .min_size(egui::vec2(full_w, 24.0)),
+                            )
+                        },
+                    )
+                    .inner;
                 let tip = if clipped {
                     format!("{txt}\n{path}\nswitch this track to this instrument")
                 } else {
@@ -132530,6 +132551,9 @@ mod tests {
 
     // v1084: SYNTHS picker control-style sweep (card t_98630301).
     include!("ui/v1084_synth_pick_style_tests.rs");
+
+    // v1090: SYNTHS picker label/control alignment (card t_71d174b9).
+    include!("ui/v1090_synth_pick_align_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
