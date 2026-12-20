@@ -45,7 +45,7 @@ fn v1105_sample_picker_stays_reachable_with_no_tools() {
     click_pt(&mut app, &ctx, item.center());
     assert!(galley_at(&mut app, &ctx, "reverse").is_none(), "Reverse hidden from header");
     assert!(app.status.contains("Reverse hidden"));
-    assert!(app.sample_edits.get(&key).is_none(), "membership is not an edit");
+    assert!(!app.sample_edits.contains_key(&key), "membership is not an edit");
     assert!(std::sync::Arc::ptr_eq(&audio, &app.assets[asset as usize].data));
     let after = app.arr.tracks[0].lanes[0].clips[0];
     assert_eq!((clip.gain, clip.fade_in, clip.fade_out), (after.gain, after.fade_in, after.fade_out));
@@ -70,7 +70,7 @@ fn v1105_header_reverse_syncs_editor_bidirectionally() {
     // the caption acts on nothing but secondary clicks.
     click_pt(&mut app, &ctx, anchor);
     frame(&mut app, &ctx, vec![]);
-    assert!(app.sample_edits.get(&key).is_none(), "membership alone is not an edit");
+    assert!(!app.sample_edits.contains_key(&key), "membership alone is not an edit");
 
     // HEADER -> RECORD: the header checkbox commits via the editor's path.
     let hdr = galley_at_last(&mut app, &ctx, "reverse").expect("header Reverse checkbox");
