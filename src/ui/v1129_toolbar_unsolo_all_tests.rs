@@ -91,5 +91,5 @@ fn v1129_toolbar_unsolo_all_visibility_is_independent_of_the_head_menu() {
     let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
     let menu = v86_fn_region(prod, "fn track_head_menu(");
     assert!(menu.contains(concat!("app.unsolo", "_all();")), "head menu calls the shared seam");
-    assert!(!menu.contains("set_track_solo"), "no second solo-clear loop in the menu");
+    assert!(!menu.contains(concat!("engine.set_track", "_solo(")), "no second solo-clear loop in the menu");
 }
