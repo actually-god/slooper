@@ -37,7 +37,26 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
         run: App::duplicate_selection,
     },
+    Action {
+        id: "palette",
+        label: "Command palette",
+        help: "Search every window, layout and setting in one box.",
+        default_visible: false,
+        paint: paint_palette,
+        // Ctrl+K is the fixed chord; the rebindable slot calls the same seam.
+        shortcut: |_| Some("Ctrl+K".into()),
+        disabled_reason: |_| None,
+        run: App::toggle_palette,
+    },
 ];
+
+fn paint_palette(p: &Painter, r: Rect, stroke: Stroke) {
+    // Magnifier: lens up-left, handle running to the lower right.
+    let c = r.center();
+    let lens = pos2(c.x - 1.5, c.y - 1.5);
+    p.circle_stroke(lens, 4.0, stroke);
+    p.line_segment([pos2(lens.x + 2.9, lens.y + 2.9), pos2(c.x + 5.5, c.y + 5.5)], stroke);
+}
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
