@@ -707,6 +707,22 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
     }
 }
 
+/// A labeled vector icon in the existing button chrome, on one square
+/// interact-height cell. The caller supplies only the glyph geometry.
+pub(crate) fn square_icon_button(
+    ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
+    paint: impl FnOnce(&Painter, Rect, Stroke),
+) -> Response {
+    let size = egui::Vec2::splat(ui.spacing().interact_size.y);
+    let response = ui.add(egui::Button::new(()).min_size(size)).on_hover_ui(hover);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
+    if ui.is_rect_visible(response.rect) {
+        let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
+        paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
+    }
+    response
+}
+
 /// v317 (card t_ec6abdf8): theme-resolve a fixed dark-tuned TONE so it
 /// clears law 8's 3:1 floor on a LIGHT surface. Dark visuals return `tone`
 /// UNCHANGED (law 9: the dark palette is byte-identical, including its known
