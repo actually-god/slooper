@@ -24,6 +24,8 @@ fn v1123_palette_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect,
             matches!(&cs.shape, egui::epaint::Shape::LineSegment { points, .. }
                      if points.iter().all(|p| rect.contains(*p) && cs.clip_rect.contains(*p)))
         });
+        assert_eq!(node.toggled() == Some(egui::accesskit::Toggled::True), app.palette.is_some(),
+                   "the icon reflects whether the palette is open");
         (rect, node.is_disabled(), lens && handle, node.keyboard_shortcut().map(str::to_owned))
     });
     assert!(icons.next().is_none(), "one accessible Command palette button");
@@ -52,7 +54,7 @@ fn v1123_toolbar_palette_icon_toggles_the_palette() {
     let (icon, disabled, vector, key) = v1123_palette_icon(&mut app, &ctx).expect("palette icon shown");
     assert!(!disabled && vector && (icon.width() - icon.height()).abs() < 0.1, "enabled square vector icon: {icon:?}");
     assert_eq!(key.as_deref(), Some("Ctrl+K"));
-    let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["Search every window"]);
+    let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["Search windows"]);
     assert!(tips.iter().any(|s| s.contains("key: Ctrl+K")), "live Ctrl+K hint: {tips:?}");
 
     assert!(app.palette.is_none());
@@ -60,12 +62,12 @@ fn v1123_toolbar_palette_icon_toggles_the_palette() {
     click_pt(&mut app, &ctx, icon.center());
     assert!(app.palette.is_some(), "first click opens the palette");
     for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-    assert!(app.palette.is_some(), "palette stays open (armed outside-click must not eat it)");
+    assert!(app.palette.is_some() && app.palette_armed, "opening click is ignored, later outside clicks are armed");
     let (icon, ..) = v1123_palette_icon(&mut app, &ctx).expect("icon still painted");
     click_pt(&mut app, &ctx, icon.center());
     assert!(app.palette.is_none(), "second click closes the palette: {}", app.status);
     for _ in 0..3 { frame(&mut app, &ctx, vec![]); }
-    assert!(app.palette.is_none(), "stays closed");
+    assert!(app.palette.is_none() && !app.palette_armed, "stays closed and disarmed");
 }
 
 #[test]
@@ -80,7 +82,11 @@ fn v1123_toolbar_palette_visibility_is_independent_of_the_command() {
     // Showing and hiding the icon never runs the command.
     v1123_pick_palette(&mut app, &ctx);
     assert!(app.palette.is_none(), "show does not open the palette");
-    assert!(v1123_palette_icon(&mut app, &ctx).is_some());
+    app.short_keys[MidiAction::idx(MidiAction::CommandPalette)] = Some(egui::Key::F6);
+    let (icon, _, _, key) = v1123_palette_icon(&mut app, &ctx).expect("palette icon");
+    assert_eq!(key.as_deref(), Some("Ctrl+K / F6"), "fixed and bound keys are both announced");
+    let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["key: Ctrl+K"]);
+    assert!(tips.iter().any(|s| s.contains("Ctrl+K / F6")), "rebound key in hover: {tips:?}");
     assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "Split visibility is independent");
     v1123_pick_palette(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Command palette hidden");
