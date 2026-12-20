@@ -74,6 +74,30 @@ fn v1107_click(app: &mut App, ctx: &egui::Context, p: egui::Pos2, b: egui::Point
 }
 
 #[test]
+fn v1137_toolbar_paste_then_color_only_the_new_clip() {
+    use egui::PointerButton::Primary;
+    let (mut app, ctx) = v1101_toolbar_app("v1137-paste-color");
+    frame_keys(&mut app, &ctx, vec![egui::Event::Copy]);
+    app.last_click_track = Some(1);
+    v1107_toolbar_paste_open_picker(&mut app, &ctx);
+    v1107_toolbar_paste_toggle(&mut app, &ctx);
+    v1107_toolbar_paste_open_picker(&mut app, &ctx); // dismiss Tools
+    let (paste, disabled) = v1107_toolbar_paste_icon(&mut app, &ctx).expect("Paste shown");
+    assert!(!disabled);
+    v1107_click(&mut app, &ctx, paste.center(), Primary);
+    assert_eq!(app.sel_clips, [(1, 0, 0)], "Paste selects its new clip");
+    assert!(v1107_exact(&mut app, &ctx, "Track / default").is_none());
+
+    let (color, _, _) = v1107_icon(&mut app, &ctx, "Clip color").expect("palette icon");
+    v1107_click(&mut app, &ctx, color.center(), Primary);
+    let amber = v1107_exact(&mut app, &ctx, "\u{25a0} amber").expect("palette opened");
+    assert_eq!(app.arr.tracks[1].lanes[0].clips[0].color, None, "opening isn't a pick");
+    v1107_click(&mut app, &ctx, amber.center(), Primary);
+    assert_eq!(app.arr.tracks[1].lanes[0].clips[0].color, Some(1));
+    assert_eq!(app.arr.tracks[0].lanes[0].clips[0].color, None, "original unchanged");
+}
+
+#[test]
 fn v1107_clip_color_icon_opens_the_palette_and_colors_only_the_selection() {
     let (mut app, ctx) = v1107_app("v1107-pick", true);
     let (r, disabled, vector) = v1107_icon(&mut app, &ctx, "Clip color").expect("Clip color icon visible by default");
