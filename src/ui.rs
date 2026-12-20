@@ -42747,7 +42747,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 } else {
                     RichText::new(txt.clone())
                 };
-                // v1090 (card t_71d174b9, UI sweep panels-align-b): the row
+                // v1092 (card t_71d174b9, UI sweep panels-align-b): the row
                 // keeps its FULL-WIDTH click target and 24 px frame, but its
                 // galley rides ONE left edge instead of the centered column
                 // `add_sized` imposes (`Layout::centered_and_justified`) — the
@@ -132566,8 +132566,8 @@ mod tests {
 
     include!("ui/v1088_master_lufs_reset_tests.rs");
 
-    // v1090: SYNTHS picker label/control alignment (card t_71d174b9).
-    include!("ui/v1090_synth_pick_align_tests.rs");
+    // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
+    include!("ui/v1092_synth_pick_align_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");

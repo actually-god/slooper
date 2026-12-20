@@ -1,4 +1,4 @@
-// v1090 (card t_71d174b9, UI sweep panels-align-b): SYNTHS picker label /
+// v1092 (card t_71d174b9, UI sweep panels-align-b): SYNTHS picker label /
 // control alignment, measured on the painted frames (the v1081/v1085 idiom:
 // label = galley rect, control = painted frame; tolerance 1 px = the card
 // criterion; bare literals so no local const is minted for the v176 geometry
@@ -39,14 +39,14 @@ type V1090Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
 /// Painted galleys (text, px, colour, rect) + frame rects ("R", radius, fill,
 /// rect) + the active-row border strokes ("B", radius, stroke colour, rect) of
 /// the SYNTHS picker at `screen` with its float at `rect` (the v1081 recipe).
-fn v1090_open(tag: &str, screen: egui::Vec2, rect: [f32; 4]) -> V1090Paint {
+fn v1092_open(tag: &str, screen: egui::Vec2, rect: [f32; 4]) -> V1090Paint {
     let ctx = egui::Context::default();
     let mut app = headless_app(tag);
     app.vst_scanned = true; // no async scan kicked off by the open
     app.synth_pick = Some(0);
     // Two user folders of DIFFERENT lengths: the folder-row column assertions
     // cannot pass on a uniform list.
-    app.vst_dirs = vec!["/v1090/a-much-longer-plugin-folder".into(), "/v1090/b".into()];
+    app.vst_dirs = vec!["/v1092/a-much-longer-plugin-folder".into(), "/v1092/b".into()];
     frame(&mut app, &ctx, vec![]);
     let kind = DynKind::Synths(0);
     let at = app
@@ -106,7 +106,7 @@ fn v1090_open(tag: &str, screen: egui::Vec2, rect: [f32; 4]) -> V1090Paint {
     v
 }
 
-fn v1090_g(v: &V1090Paint, text: &str) -> egui::Rect {
+fn v1092_g(v: &V1090Paint, text: &str) -> egui::Rect {
     v.iter()
         .find(|(s, ..)| s == text)
         .unwrap_or_else(|| panic!("galley {text:?} not painted; have {v:?}"))
@@ -115,7 +115,7 @@ fn v1090_g(v: &V1090Paint, text: &str) -> egui::Rect {
 
 /// The instrument list rows: `[rust] piano — default` and friends. Matched on
 /// the `[tag]` prefix so a future tag kind joins the column automatically.
-fn v1090_rows(v: &V1090Paint) -> Vec<&(String, f32, egui::Color32, egui::Rect)> {
+fn v1092_rows(v: &V1090Paint) -> Vec<&(String, f32, egui::Color32, egui::Rect)> {
     v.iter()
         // the row's `[tag]` + TWO spaces (the legend note is `[rust] ` + one).
         .filter(|(s, ..)| {
@@ -126,7 +126,7 @@ fn v1090_rows(v: &V1090Paint) -> Vec<&(String, f32, egui::Color32, egui::Rect)> 
         .collect()
 }
 
-fn v1090_spread(xs: &[f32]) -> f32 {
+fn v1092_spread(xs: &[f32]) -> f32 {
     xs.iter().cloned().fold(f32::MIN, f32::max) - xs.iter().cloned().fold(f32::MAX, f32::min)
 }
 
@@ -135,7 +135,7 @@ fn v1090_spread(xs: &[f32]) -> f32 {
 /// pitch, and each row group's label + control share ONE centre line - at the
 /// default float, the 853-px fold and the 240 px floor.
 #[test]
-fn v1090_synth_pick_labels_and_controls_align() {
+fn v1092_synth_pick_labels_and_controls_align() {
     // The 240x320 floor paints the LIST only: its 340 px viewport (v1074) fills
     // the body, so the folder section sits below the fold (the v1081
     // minimum-width rule - the row-group clauses are measured where the full
@@ -145,15 +145,15 @@ fn v1090_synth_pick_labels_and_controls_align() {
         ("fold853", egui::vec2(853.0, 600.0), [10.0, 10.0, 833.0, 560.0], true),
         ("min", egui::vec2(560.0, 380.0), [0.0, 10.0, 240.0, 320.0], false),
     ] {
-        let v = v1090_open(&format!("v1090-{case}"), scr, rect);
-        let rows = v1090_rows(&v);
+        let v = v1092_open(&format!("v1092-{case}"), scr, rect);
+        let rows = v1092_rows(&v);
         // A >= 3 floor keeps the check from passing vacuously on an empty list.
         assert!(rows.len() >= 3, "{case}: instrument rows painted ({})", rows.len());
 
         // ---- LIST ROWS: the [tag] label column is ONE left edge -----------
         let lx: Vec<f32> = rows.iter().map(|r| r.3.min.x).collect();
         assert!(
-            v1090_spread(&lx) <= 1.0,
+            v1092_spread(&lx) <= 1.0,
             "{case}: the instrument rows share one left edge ({lx:?})"
         );
         let mut ys: Vec<egui::Rect> = rows.iter().map(|r| r.3).collect();
@@ -168,7 +168,7 @@ fn v1090_synth_pick_labels_and_controls_align() {
             "{case}: constant row pitch {pitch:?}"
         );
         let hs: Vec<f32> = ys.iter().map(|r| r.height()).collect();
-        assert!(v1090_spread(&hs) <= 1.0, "{case}: equal row heights ({hs:?})");
+        assert!(v1092_spread(&hs) <= 1.0, "{case}: equal row heights ({hs:?})");
         assert!(
             p0 > hs[0],
             "{case}: rows do not overlap (pitch {p0} vs height {:.1})",
@@ -186,15 +186,15 @@ fn v1090_synth_pick_labels_and_controls_align() {
                 "Plugin folders:",
             ]
             .iter()
-            .map(|t| v1090_g(&v, t).min.x)
+            .map(|t| v1092_g(&v, t).min.x)
             .chain(std::iter::once(lx[0]))
             .chain(
                 v.iter()
-                    .filter(|(s, ..)| s.starts_with("/v1090/"))
+                    .filter(|(s, ..)| s.starts_with("/v1092/"))
                     .map(|r| r.3.min.x),
             )
             .collect();
-            left_spread = v1090_spread(&lefts);
+            left_spread = v1092_spread(&lefts);
             assert!(
                 left_spread <= 1.0,
                 "{case}: headers, the row column and the folder rows share one \
@@ -202,10 +202,10 @@ fn v1090_synth_pick_labels_and_controls_align() {
             );
 
             // ---- SCRIPT-FOLDER ROW GROUP: path label + Rescan scripts -----
-            let rescan = v1090_g(&v, "Rescan scripts");
+            let rescan = v1092_g(&v, "Rescan scripts");
             let path = v
                 .iter()
-                .find(|(s, ..)| s.starts_with('/') && !s.starts_with("/v1090/"))
+                .find(|(s, ..)| s.starts_with('/') && !s.starts_with("/v1092/"))
                 .unwrap_or_else(|| panic!("{case}: the script-folder path row is missing"))
                 .3;
             assert!(
@@ -217,8 +217,8 @@ fn v1090_synth_pick_labels_and_controls_align() {
             );
 
             // ---- PLUGIN-FOLDERS ROW GROUP: caption + Add folder -----------
-            let cap = v1090_g(&v, "Plugin folders:");
-            let add = v1090_g(&v, "Add folder\u{2026}");
+            let cap = v1092_g(&v, "Plugin folders:");
+            let add = v1092_g(&v, "Add folder\u{2026}");
             assert!(
                 (cap.center().y - add.center().y).abs() <= 1.0,
                 "{case}: the caption (cy {:.1}) and Add folder\u{2026} (cy {:.1}) \
@@ -235,7 +235,7 @@ fn v1090_synth_pick_labels_and_controls_align() {
                 .collect();
             let mut paths: Vec<egui::Rect> = v
                 .iter()
-                .filter(|(s, ..)| s.starts_with("/v1090/"))
+                .filter(|(s, ..)| s.starts_with("/v1092/"))
                 .map(|r| r.3)
                 .collect();
             assert_eq!(xs.len(), paths.len(), "{case}: one x per user folder");
@@ -253,11 +253,11 @@ fn v1090_synth_pick_labels_and_controls_align() {
         }
 
         eprintln!(
-            "v1090 {case}: rows={} label_x[0]={:.1} spread={:.1} pitch={p0:.1} \
+            "v1092 {case}: rows={} label_x[0]={:.1} spread={:.1} pitch={p0:.1} \
              height={:.1} left_col_spread={left_spread:.1}",
             rows.len(),
             lx[0],
-            v1090_spread(&lx),
+            v1092_spread(&lx),
             hs[0],
         );
     }
@@ -268,12 +268,12 @@ fn v1090_synth_pick_labels_and_controls_align() {
 /// is drawn around `resp.rect`, so its width proves the response rect survived
 /// the left-aligned layout.
 #[test]
-fn v1090_synth_pick_row_click_target_is_the_full_row() {
-    let v = v1090_open("v1090-click", egui::vec2(1440.0, 853.0), [10.0, 10.0, 920.0, 750.0]);
+fn v1092_synth_pick_row_click_target_is_the_full_row() {
+    let v = v1092_open("v1092-click", egui::vec2(1440.0, 853.0), [10.0, 10.0, 920.0, 750.0]);
     let borders: Vec<egui::Rect> = v.iter().filter(|(s, ..)| s == "B").map(|r| r.3).collect();
     assert_eq!(borders.len(), 1, "exactly the bound row wears the border: {borders:?}");
     let b = borders[0];
-    let rows = v1090_rows(&v);
+    let rows = v1092_rows(&v);
     let bound = rows
         .iter()
         .find(|r| r.0.contains("piano"))
