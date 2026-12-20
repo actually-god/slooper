@@ -12400,24 +12400,54 @@ impl App {
             self.se_drag = None;
             self.se_defer = None;
         }
-        if reset {
-            ed = SampleEdit::default();
+        self.se_commit(&key, ed, reset);
+        if save_as {
+            let nm = self.se_name.clone();
+            self.se_save_as(&key, &nm);
         }
+        if audition {
+            let k = ai;
+            self.preview_asset(k);
+        }
+        if env_apply_all {
+            // The values come from the COMMITTED record (this frame's edit
+            // already landed above), so the popup names what will be copied.
+            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
+            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
+        }
+    }
+
+    /// v1097 (card t_ea834146): commit a SampleEdit from the editor or a
+    /// header control. The asset path keys the existing edit record; reset
+    /// restores the pristine source. Heavy edits defer only during a
+    /// canvas drag on this asset. A same-value call on release flushes a
+    /// pending render, but otherwise does not apply or publish again.
+    pub(crate) fn se_commit(&mut self, key: &str, ed: SampleEdit, reset: bool) {
+        let ed = if reset { SampleEdit::default() } else { ed };
+        let cur = self.sample_edits.get(key).cloned().unwrap_or_default();
+        let dragging = self.se_drag.is_some() && self.sample_edit_win.as_deref() == Some(key);
+        let pending = self.se_defer.as_deref() == Some(key);
         if ed != cur {
-            self.sample_edits.insert(key.clone(), ed.clone());
+            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+                return;
+            };
+            let aname = asset.name.clone();
+            self.sample_edits.insert(key.to_string(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
                 || (ed.bend_end_cents - cur.bend_end_cents).abs() > 1e-6
                 || (ed.stretch - cur.stretch).abs() > 1e-6;
-            if heavy && self.se_drag.is_some() {
+            if heavy && dragging {
                 // Pitch/bend/stretch re-renders (WSOLA search, cubic sweep)
                 // are far too heavy to run per DRAGGED frame; the canvas
                 // affordances already track the pointer live, so the
                 // waveform commit lands on pointer release.
-                self.se_defer = Some(key.clone());
+                self.se_defer = Some(key.to_string());
             } else {
-                self.se_apply(&key);
-                self.se_defer = None;
+                self.se_apply(key);
+                if pending {
+                    self.se_defer = None;
+                }
             }
             // v178 (TS-023): every committed edit echoes one line naming
             // what moved — a 1-px fade-handle nudge otherwise looked like
@@ -12515,24 +12545,9 @@ impl App {
             if !verbs.is_empty() {
                 self.status = format!("sample edit: {aname} \u{b7} {}", verbs.join(" \u{b7} "));
             }
-        } else if self.se_drag.is_none() {
-            if let Some(k) = self.se_defer.take() {
-                self.se_apply(&k);
-            }
-        }
-        if save_as {
-            let nm = self.se_name.clone();
-            self.se_save_as(&key, &nm);
-        }
-        if audition {
-            let k = ai;
-            self.preview_asset(k);
-        }
-        if env_apply_all {
-            // The values come from the COMMITTED record (this frame's edit
-            // already landed above), so the popup names what will be copied.
-            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
-            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
+        } else if pending && !dragging {
+            self.se_defer = None;
+            self.se_apply(key);
         }
     }
 
@@ -132710,6 +132725,9 @@ mod tests {
     include!("ui/v1084_synth_pick_style_tests.rs");
 
     include!("ui/v1088_master_lufs_reset_tests.rs");
+
+    // v1097: shared sample-edit commit boundary (card t_ea834146).
+    include!("ui/v1097_se_commit_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
