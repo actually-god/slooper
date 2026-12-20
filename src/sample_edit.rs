@@ -494,30 +494,33 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
     out
 }
 
+/// Rate-table resolution for shaped pitch bends (512 steps spans the sweep;
+/// the legacy linear path keeps its own exact loop).
+const BEND_SHAPE_STEPS: usize = 512;
+
 /// Render a nonlinear bend. Pitch specifies source frames per output
 /// frame, so the mean of *rate*, not of cents, sets the duration. Integrate
 /// the linearly interpolated rate table to span the source without cutting
 /// the ramp short or holding the ending pitch for an extra tail.
 fn render_shaped_bend(src: &[f32], p0: f32, p1: f32, shape: Curve) -> Vec<f32> {
-    const STEPS: usize = 512;
-    let rates: [f64; STEPS + 1] = std::array::from_fn(|i| {
-        let progress = shape.bend_progress(i as f32 / STEPS as f32) as f64;
+    let rates: [f64; BEND_SHAPE_STEPS + 1] = std::array::from_fn(|i| {
+        let progress = shape.bend_progress(i as f32 / BEND_SHAPE_STEPS as f32) as f64;
         let cents = p0 as f64 + (p1 as f64 - p0 as f64) * progress;
         2f64.powf(cents / 1200.0)
     });
-    let mut area = [0.0; STEPS + 1];
+    let mut area = [0.0; BEND_SHAPE_STEPS + 1];
     for (i, pair) in rates.windows(2).enumerate() {
         area[i + 1] = area[i] + (pair[0] + pair[1]) * 0.5;
     }
-    let frames_per_step = (src.len() - 1) as f64 / area[STEPS];
-    let duration = frames_per_step * STEPS as f64;
+    let frames_per_step = (src.len() - 1) as f64 / area[BEND_SHAPE_STEPS];
+    let duration = frames_per_step * BEND_SHAPE_STEPS as f64;
     if !duration.is_finite() {
         return src.to_vec();
     }
     (0..(duration.ceil() as usize).max(1))
         .map(|i| {
             let t = i as f64 / frames_per_step;
-            let step = (t as usize).min(STEPS - 1);
+            let step = (t as usize).min(BEND_SHAPE_STEPS - 1);
             let f = t - step as f64;
             let a = rates[step];
             let within_step = f * (a + 0.5 * f * (rates[step + 1] - a));
