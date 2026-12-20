@@ -37602,14 +37602,11 @@ fn rack_tree_model(
     }
 }
 
-/// v1032 (card t_60f958bf, UI sweep panels-overlap): width a rack row's name
-/// gives up so it never runs under the kind badge. Row buttons CENTRE their
-/// text, so the budget is symmetric: the badge ("AUDIO", 9 px, the widest
-/// word, ~27 px) is painted right-aligned at row.max.x - 5, i.e. it reaches
-/// 32 px in from the right edge; the name needs that on BOTH sides plus a
-/// 4 px gap each: 2 x (5 + 27 + 4) = 72. (The pre-v1032 budget was `rw - 28`:
-/// a name filling it ended ~18 px INSIDE the badge.) ONE home for the file
-/// rows, the project-assets rows and the projects list.
+/// v1032 (card t_60f958bf): width a rack row's name gives up so it never
+/// runs under the right-aligned kind badge. The 72 px budget was sized for
+/// centered labels: twice the 5 px inset, 27 px widest badge and 4 px gap.
+/// v1099 keeps that budget when aligning the names to the leading edge.
+/// One home for disk files, project assets and saved projects.
 const RACK_BADGE_RESERVE: f32 = 72.0;
 
 /// v76 R4b one-line HARD truncation of a rack row name against `max_w`
@@ -37643,6 +37640,17 @@ fn rack_short_name(ui: &egui::Ui, name: &str, max_w: f32) -> String {
             }
         }
     })
+}
+
+/// v1099: keep the full-width rack button and its native padding, but align
+/// the text at the leading edge rather than centering it with `add_sized`.
+fn rack_aligned_button(ui: &mut egui::Ui, size: egui::Vec2, button: egui::Button<'_>) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center).with_main_align(egui::Align::Min),
+        |ui| ui.add(button.min_size(size)),
+    )
+    .inner
 }
 
 #[allow(clippy::too_many_arguments)] // the row already threads folder/file/geo/kind
@@ -37714,7 +37722,8 @@ fn rack_file_row(
             // Cut the string here using egui's own metrics; the row hover
             // carries the FULL path.
             let short = rack_short_name(ui, name, (rw - RACK_BADGE_RESERVE).max(60.0));
-            let b = ui.add_sized(
+            let b = rack_aligned_button(
+                ui,
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
             );
@@ -38548,7 +38557,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                         ))
                                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                                 );
-                                let hr = hchild.add_sized(
+                                let hr = rack_aligned_button(
+                                    &mut hchild,
                                     egui::vec2(hw, 18.0),
                                     egui::Button::new(
                                         // ASCII +/- only (tofu trap).
@@ -39046,21 +39056,16 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         );
                         for (name, pth) in projs.iter().take(32) {
                             let cur = *name == app.proj_name;
-                            let prow = ui.add_sized(
-                                egui::vec2(ui.available_width(), 20.0),
-                                egui::Button::selectable(
-                                    false,
-                                    RichText::new(rack_short_name(
-                                        ui,
-                                        &format!(
-                                            "{}{}",
-                                            name,
-                                            if cur { "  (current)" } else { "" }
-                                        ),
-                                        (ui.available_width() - RACK_BADGE_RESERVE).max(60.0),
-                                    ))
-                                    .small(),
-                                ),
+                            let pw = ui.available_width();
+                            let short = rack_short_name(
+                                ui,
+                                &format!("{}{}", name, if cur { "  (current)" } else { "" }),
+                                (pw - RACK_BADGE_RESERVE).max(60.0),
+                            );
+                            let prow = rack_aligned_button(
+                                ui,
+                                egui::vec2(pw, 20.0),
+                                egui::Button::selectable(false, RichText::new(short).small()),
                             );
                             rack_kind_badge(ui, prow.rect, 3);
                             if prow.clicked() {
@@ -39156,18 +39161,16 @@ fn rack_project_row(
         let chip_w = if edited { 34.0 } else { 0.0 };
         let row = ui
             .horizontal(|ui| {
-                let b = ui.add_sized(
-                    egui::vec2((w - chip_w).max(24.0), 20.0),
-                    egui::Button::selectable(
-                        sel,
-                        RichText::new(rack_short_name(
-                            ui,
-                            &format!("{}{}", name, if dirty { " *" } else { "" }),
-                            ((w - chip_w).max(24.0) - RACK_BADGE_RESERVE).max(60.0),
-                        ))
-                        .small(),
-                    )
-                    .truncate(),
+                let rw = (w - chip_w).max(24.0);
+                let short = rack_short_name(
+                    ui,
+                    &format!("{}{}", name, if dirty { " *" } else { "" }),
+                    (rw - RACK_BADGE_RESERVE).max(60.0),
+                );
+                let b = rack_aligned_button(
+                    ui,
+                    egui::vec2(rw, 20.0),
+                    egui::Button::selectable(sel, RichText::new(short).small()).truncate(),
                 );
                 if edited {
                     ui.label(
@@ -87083,9 +87086,9 @@ mod tests {
         );
     }
 
-    /// v76 R4a: tree rows ALIGN — a child header starts at the parent's
-    /// file-row column (+12 rect shift \u2248 +6 galley center, labels
-    /// center in their full-width buttons) and its file rows sit deeper.
+    /// v76 R4a: a child header starts at its parent's file-row column,
+    /// and its own files sit one level deeper. With v1099's leading labels,
+    /// measure left edges, not centers (which depend on the text width).
     #[test]
     fn v76_tree_rows_indent() {
         let mut app = headless_app("v76align");
@@ -87100,24 +87103,13 @@ mod tests {
         app.rack_rescan(0);
         app.rack_group_by_dir = true;
         frame(&mut app, &ctx, vec![]);
-        let p = galley_centers(&mut app, &ctx, "- kringel (2)", false);
-        let c = galley_centers(&mut app, &ctx, "- kringel/dry (", false);
-        assert_eq!(p.len(), 1, "parent header");
-        assert_eq!(c.len(), 1, "child header");
-        assert!(
-            c[0].x - p[0].x >= 3.0,
-            "child header must indent its column, not just its glyph: \u{201c}{}\u{201d} vs \u{201c}{}\u{201d}",
-            c[0].x,
-            p[0].x
-        );
-        let f = galley_centers(&mut app, &ctx, "deeptrack", true);
-        assert_eq!(f.len(), 1, "child file row");
-        assert!(
-            f[0].x > c[0].x + 2.0,
-            "child file rows sit deeper than the child header: {} vs {}",
-            f[0].x,
-            c[0].x
-        );
+        let p = painted_text_rect(&ctx, &mut app, "- kringel (2)").expect("parent header");
+        let c = painted_text_rect(&ctx, &mut app, "- kringel/dry (").expect("child header");
+        let f = painted_text_rect(&ctx, &mut app, "deeptrack").expect("child file row");
+        for (parent, child) in [(p, c), (c, f)] {
+            let indent = child.min.x - parent.min.x;
+            assert!((indent - 12.0).abs() <= 1.0, "expected a 12 px tree step, got {indent}: {parent:?} -> {child:?}");
+        }
     }
 
     /// v76 R4b: a 70-char name must NOT wrap-clip in the 20 px row: the
@@ -112998,6 +112990,7 @@ mod tests {
 
     // v1082: ASSET RACK control-style sweep (card t_11dd20ed).
     include!("ui/v1082_rack_style_tests.rs");
+    include!("ui/v1099_rack_align_tests.rs");
 
     // ================= v286 (card t_8fc836c2) =================
     // The rack-folder freeze: a 16k-file import used to walk the tree
