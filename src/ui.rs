@@ -100627,7 +100627,7 @@ mod tests {
             if t.starts_with("//") {
                 return false;
             }
-            l.contains(".button(") || l.contains("Slider::new") || l.contains("ui.label(")
+            l.contains(".button(") || l.contains("kit::filled_slider(") || l.contains("ui.label(")
         };
         let mut checked = 0usize;
         let mut offenders: Vec<String> = Vec::new();
