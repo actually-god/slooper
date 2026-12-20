@@ -13,7 +13,14 @@ struct Action {
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
     disabled_reason: fn(&App) -> Option<&'static str>,
-    run: fn(&mut App),
+    what: Kind,
+}
+
+enum Kind {
+    /// One click runs the existing handler.
+    Run(fn(&mut App)),
+    /// One click opens the existing palette; its pick runs the handler.
+    Palette(fn(&mut Ui) -> Option<Option<u8>>, fn(&mut App, Option<u8>)),
 }
 
 const ACTIONS: &[Action] = &[
@@ -25,7 +32,17 @@ const ACTIONS: &[Action] = &[
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
         disabled_reason: |_| None,
-        run: App::split_selection,
+        what: Kind::Run(App::split_selection),
+    },
+    Action {
+        id: "clip_color",
+        label: "Clip color",
+        help: "Paint the selected clip(s) a palette color, or pick Track / default to clear it. Same palette as right-click > Color.",
+        default_visible: true,
+        paint: paint_clip_color,
+        shortcut: |_| None,
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select one or more clips first."),
+        what: Kind::Palette(super::clip_color_items, App::color_selection),
     },
     Action {
         id: "select_all_clips",
@@ -48,7 +65,7 @@ const ACTIONS: &[Action] = &[
         paint: paint_duplicate,
         shortcut: |_| Some("Ctrl+D".into()),
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
-        run: App::duplicate_selection,
+        what: Kind::Run(App::duplicate_selection),
     },
 ];
 
@@ -67,6 +84,14 @@ fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
 impl Action {
     fn visible(&self, app: &App) -> bool {
         app.main_toolbar_visibility.get(self.id).copied().unwrap_or(self.default_visible)
+    }
+}
+
+fn paint_clip_color(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let m = pos2(c.x + dx * 3.0, c.y + dy * 3.0);
+        p.rect_stroke(Rect::from_center_size(m, egui::vec2(4.0, 4.0)), 0.0, stroke, egui::StrokeKind::Inside);
     }
 }
 
@@ -138,8 +163,21 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         right_clicked |= response.secondary_clicked() || (!response.enabled()
             && response.contains_pointer()
             && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
-        if response.clicked() {
-            (action.run)(app);
+        match &action.what {
+            Kind::Run(run) => {
+                if response.clicked() {
+                    run(app);
+                }
+            }
+            Kind::Palette(items, apply) => {
+                let mut pick = None;
+                Popup::menu(&response)
+                    .id(egui::Id::new(("main_toolbar_palette", action.id)))
+                    .show(|ui| pick = items(ui));
+                if let Some(col) = pick {
+                    apply(app, col);
+                }
+            }
         }
     }
 
