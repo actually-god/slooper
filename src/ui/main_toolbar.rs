@@ -12,6 +12,7 @@ struct Action {
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
+    disabled_reason: fn(&App) -> Option<&'static str>,
     run: fn(&mut App),
 }
 
@@ -23,7 +24,18 @@ const ACTIONS: &[Action] = &[
         default_visible: true,
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
+        disabled_reason: |_| None,
         run: App::split_selection,
+    },
+    Action {
+        id: "merge",
+        label: "Merge",
+        help: "Replace the selected audio or MIDI clips with one new asset, keeping their timeline positions.",
+        default_visible: false,
+        paint: paint_merge,
+        shortcut: |_| Some("Ctrl+M".to_owned()),
+        disabled_reason: |app| app.merge_selection_info().err(),
+        run: App::merge_selection,
     },
 ];
 
@@ -46,6 +58,18 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
 }
 
+fn paint_merge(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    // Two strokes converge into one, like the two clips into one asset.
+    let join = pos2(c.x, c.y);
+    for dy in [-4.0, 4.0] {
+        let bend = pos2(c.x - 3.0, c.y + dy);
+        p.line_segment([pos2(c.x - 6.5, bend.y), bend], stroke);
+        p.line_segment([bend, join], stroke);
+    }
+    p.line_segment([join, pos2(c.x + 6.5, c.y)], stroke);
+}
+
 #[test]
 fn v1101_toolbar_action_ids_are_unique() {
     let mut ids = std::collections::HashSet::new();
@@ -66,17 +90,25 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             continue;
         }
         let key = (action.shortcut)(app);
+        let disabled_reason = (action.disabled_reason)(app);
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
             ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
         };
-        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint);
+        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint, disabled_reason);
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
             }
+            if let Some(reason) = disabled_reason {
+                node.set_description(reason);
+            }
         });
-        right_clicked |= response.secondary_clicked();
+        // A disabled button can't execute or claim clicks, but its right-click
+        // still opens the visibility picker, just like any other tool icon.
+        right_clicked |= response.secondary_clicked()
+            || (!response.enabled() && response.contains_pointer()
+                && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
         if response.clicked() {
             (action.run)(app);
         }
