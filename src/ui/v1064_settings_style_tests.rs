@@ -260,8 +260,8 @@ fn v1064_settings_use_the_kit_chrome() {
     // the shared constructors are adopted across the settings surface.
     assert_eq!(
         prod.matches(concat!("kit::section_", "title(")).count(),
-        7,
-        "INPUTS + OUTPUTS port lists, MIDI DEVICES, settings_sect, the MIXER CHAIN header (v1078), the SYNTHS picker's two headers (v1084)"
+        9,
+        "INPUTS + OUTPUTS port lists, MIDI DEVICES, settings_sect, the MIXER CHAIN header (v1078), the SYNTHS picker's two headers (v1084), and the sampler and drum-kit headings (v1098)"
     );
     assert_eq!(
         prod.matches(concat!("kit::note_", "mono(")).count(),
