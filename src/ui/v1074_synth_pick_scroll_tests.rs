@@ -73,10 +73,26 @@ struct Run {
     outer: egui::Rect,
 }
 
-/// Open the SYNTHS picker (track 0), optionally force it to `rect`, then wheel
-/// `wheel_v` frames vertically then `wheel_h` frames horizontally.
 fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run {
+    // The path row must fit at 560 px but overflow at the 240 px floor.
+    run_with_synth_dir(
+        tag, rect, wheel_v, wheel_h,
+        std::path::PathBuf::from("slooper-v1089-layout-fixture").join("native-synths"),
+    )
+}
+
+/// Open the real picker and wheel `wheel_v` frames vertically, then `wheel_h`
+/// frames horizontally. Control the painted script-directory path after boot:
+/// `headless_app` seeds it under TMPDIR, whose length is not part of the pin.
+fn run_with_synth_dir(
+    tag: &str,
+    rect: Option<[f32; 4]>,
+    wheel_v: usize,
+    wheel_h: usize,
+    synth_dir: std::path::PathBuf,
+) -> Run {
     let mut app = headless_app(tag);
+    app.synth_registry.set_dir_for_layout_test(synth_dir);
     let ctx = egui::Context::default();
     let sz = egui::vec2(1440.0, 853.0);
     app.vst_scanned = true;
@@ -183,6 +199,19 @@ fn v1074_synth_pick_overflow_polarity() {
         t.viewport
     );
     assert!(t.vbars.is_empty() && t.hbars.is_empty(), "no bar when it fits: {:?} {:?}", t.vbars, t.hbars);
+}
+
+#[test]
+fn v1089_synth_pick_long_path_scrolls_only_horizontally() {
+    let t = run_with_synth_dir(
+        "v1089long", Some([40.0, 40.0, 560.0, 760.0]), 0, 0,
+        std::path::PathBuf::from("gate-scratch".repeat(10)).join("native-synths"),
+    );
+    assert!(
+        t.content.x > t.viewport.x + 1.0 && t.content.y <= t.viewport.y + 1.0,
+        "the long path overflows only horizontally: {:?} vs {:?}", t.content, t.viewport,
+    );
+    assert!(!t.hbars.is_empty() && t.vbars.is_empty(), "only a horizontal bar: {:?} {:?}", t.hbars, t.vbars);
 }
 
 /// ACCEPTANCE PIN 2 (the card's ask): at the 240x120 float floor every
