@@ -12377,8 +12377,49 @@ impl App {
         if reset {
             ed = SampleEdit::default();
         }
+        self.se_commit(&key, &cur, &ed, reset);
+        if save_as {
+            let nm = self.se_name.clone();
+            self.se_save_as(&key, &nm);
+        }
+        if audition {
+            let k = ai;
+            self.preview_asset(k);
+        }
+        if env_apply_all {
+            // The values come from the COMMITTED record (this frame's edit
+            // already landed above), so the popup names what will be copied.
+            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
+            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
+        }
+    }
+
+    /// v1091 (card t_ea834146): the ONE asset-keyed sample-edit COMMIT
+    /// boundary. `key` = the asset path string (same key as `sample_edits`
+    /// / `se_apply`), `cur` = the record before this gesture, `ed` = the
+    /// record after (reset already folded in by the caller). Records the
+    /// edit, re-renders through `se_apply` (heavy pitch/bend/stretch edits
+    /// defer to pointer release while a canvas drag is live), publishes the
+    /// project and echoes the verb line. Returns true when `ed != cur`
+    /// (one committed edit = exactly ONE apply). Both the sample-editor
+    /// window and any header toolbar commit through here; per-clip gain /
+    /// fades are NOT sample edits and never route here.
+    pub(crate) fn se_commit(
+        &mut self,
+        key: &str,
+        cur: &SampleEdit,
+        ed: &SampleEdit,
+        reset: bool,
+    ) -> bool {
+        let aname = self
+            .assets
+            .iter()
+            .find(|a| a.path.to_string_lossy() == key)
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        let (cur, ed) = (cur.clone(), ed.clone());
         if ed != cur {
-            self.sample_edits.insert(key.clone(), ed.clone());
+            self.sample_edits.insert(key.to_string(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
                 || (ed.bend_end_cents - cur.bend_end_cents).abs() > 1e-6
@@ -12388,9 +12429,9 @@ impl App {
                 // are far too heavy to run per DRAGGED frame; the canvas
                 // affordances already track the pointer live, so the
                 // waveform commit lands on pointer release.
-                self.se_defer = Some(key.clone());
+                self.se_defer = Some(key.to_string());
             } else {
-                self.se_apply(&key);
+                self.se_apply(key);
                 self.se_defer = None;
             }
             // v178 (TS-023): every committed edit echoes one line naming
@@ -12494,20 +12535,7 @@ impl App {
                 self.se_apply(&k);
             }
         }
-        if save_as {
-            let nm = self.se_name.clone();
-            self.se_save_as(&key, &nm);
-        }
-        if audition {
-            let k = ai;
-            self.preview_asset(k);
-        }
-        if env_apply_all {
-            // The values come from the COMMITTED record (this frame's edit
-            // already landed above), so the popup names what will be copied.
-            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
-            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
-        }
+        ed != cur
     }
 
     /// v1079 (card t_9a17215d): the ONE route from the sample editor's
@@ -132537,6 +132565,9 @@ mod tests {
     include!("ui/v1084_synth_pick_style_tests.rs");
 
     include!("ui/v1088_master_lufs_reset_tests.rs");
+
+    // v1091: shared sample-edit commit boundary (card t_ea834146).
+    include!("ui/v1091_se_commit_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
