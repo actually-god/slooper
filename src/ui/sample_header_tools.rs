@@ -3,8 +3,8 @@
 //! controls with STABLE ids; the user right-clicks the group to show/hide
 //! each one. Membership is pure visibility (the checklist never edits a
 //! value); every tool draws through the SAME renderer the editor window
-//! uses and commits through `App::se_commit`, so header and editor are one
-//! state (`App.sample_edits`, keyed by the asset path).
+//! uses. Edits commit through `App::se_commit`; audition uses the existing
+//! preview action. Neither path keeps a toolbar-only copy of the state.
 
 use super::App;
 use crate::sample_edit::{Curve, SampleEdit};
@@ -18,8 +18,14 @@ pub(super) struct Tool {
     /// Width to reserve before drawing a composite control. A single widget
     /// can report its own width to the wrapping row (`None`).
     width: Option<f32>,
-    /// Draw the control against the edit record; the response signals changes.
-    draw: fn(&mut Ui, &mut SampleEdit) -> Response,
+    draw: ToolDraw,
+}
+
+enum ToolDraw {
+    /// Draw against the edit record; changes go through the shared commit path.
+    Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
+    /// Playback is an action, not a sample edit.
+    Audition,
 }
 
 pub(super) const TOOLS: &[Tool] = &[
@@ -28,21 +34,35 @@ pub(super) const TOOLS: &[Tool] = &[
         label: "Reverse",
         help: "Play the sample backwards",
         width: None,
-        draw: reverse_toggle,
+        draw: ToolDraw::Edit(reverse_toggle),
     },
     Tool {
         id: "fade-in",
         label: "Sample fade in",
         help: "Fade up at the start of the sample (not a clip fade)",
         width: Some(crate::kit::SAMPLE_FADE_TOOL_W),
-        draw: |ui, ed| fade_in(ui, ed, "sample fade in"),
+        draw: ToolDraw::Edit(|ui, ed| fade_in(ui, ed, "sample fade in")),
     },
     Tool {
         id: "fade-out",
         label: "Sample fade out",
         help: "Fade down at the end of the sample (not a clip fade)",
         width: Some(crate::kit::SAMPLE_FADE_TOOL_W),
-        draw: |ui, ed| fade_out(ui, ed, "sample fade out"),
+        draw: ToolDraw::Edit(|ui, ed| fade_out(ui, ed, "sample fade out")),
+    },
+    Tool {
+        id: "audition",
+        label: "Audition",
+        help: "Play or stop a preview of the sample",
+        width: None,
+        draw: ToolDraw::Audition,
+    },
+    Tool {
+        id: "ping-pong",
+        label: "Ping-pong",
+        help: "Play forward, then the mirror, back-to-back",
+        width: None,
+        draw: ToolDraw::Edit(pingpong_toggle),
     },
 ];
 
@@ -59,10 +79,10 @@ pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
     // are intentionally not in lexical order.
     const FIXTURE_W: f32 = 2.25 * crate::kit::CLIP_SLIDER_W;
     let tools: &'static [Tool] = &[
-        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control one", "Fixture value one") },
-        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control two", "Fixture value two") },
-        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control three", "Fixture value three") },
-        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control four", "Fixture value four") },
+        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control one", "Fixture value one")) },
+        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control two", "Fixture value two")) },
+        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control three", "Fixture value three")) },
+        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control four", "Fixture value four")) },
     ];
     ctx.data_mut(|d| d.insert_temp(Id::new("sample-header-wrap-fixture"), tools));
     tools
@@ -127,6 +147,30 @@ fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
     response
 }
 
+pub(super) fn pingpong_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    ui.checkbox(&mut ed.pingpong, "ping-pong")
+        .on_hover_text("play forward, then the mirror, back-to-back")
+}
+
+pub(super) fn audition_button(ui: &mut Ui, app: &App, key: &str) -> Response {
+    let playing = app.preview_playing.as_deref() == Some(key);
+    let unavailable = if app.sample_rate == 0 {
+        Some("Audio engine is not ready to audition this sample")
+    } else if !app.preview_enabled {
+        Some("Asset preview is disabled in Settings")
+    } else {
+        None
+    };
+    let r = ui.add_enabled(unavailable.is_none(), egui::Button::new(
+        crate::kit::transport_label(if playing { "stop" } else { "play" }),
+    ));
+    if let Some(reason) = unavailable {
+        r.on_disabled_hover_text(reason)
+    } else {
+        r.on_hover_text("audition this sample at the master output (click again to stop)")
+    }
+}
+
 /// Config ids -> the live set: unknown/duplicate ids drop (an id from a
 /// newer build or a hand edit never errors); `[]` stays empty.
 pub(super) fn load_ids(ids: &[String]) -> std::collections::BTreeSet<String> {
@@ -140,31 +184,43 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
     app.sample_header_tools.contains(id)
 }
 
-/// The enabled tools, drawn against the asset's committed edit record; a
-/// change commits through `se_commit` (the editor's own path). Returns
-/// true when any tool was right-clicked (opens the checklist).
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, fence: egui::Rect) -> bool {
+/// Draw against the selected asset. Returns true when a tool was
+/// right-clicked (opens the checklist).
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
             continue;
         }
-        let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
-        // A composite renderer may open its own horizontal UI. Reserve its
-        // cell before calling it, so its children move to the next row as
-        // a unit rather than growing the strip past the dock edge.
-        let r = if let Some(width) = tool.width {
-            let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
-            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                (tool.draw)(ui, &mut ed)
-            }).inner
-        } else {
-            (tool.draw)(ui, &mut ed)
+        let r = match tool.draw {
+            ToolDraw::Edit(draw) => {
+                let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
+                // Reserve a composite's cell so it wraps as a unit before drawing.
+                let r = if let Some(width) = tool.width {
+                    let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        draw(ui, &mut ed)
+                    }).inner
+                } else {
+                    draw(ui, &mut ed)
+                };
+                if r.changed() {
+                    app.se_commit(key, ed, false);
+                }
+                r
+            }
+            ToolDraw::Audition => {
+                let r = audition_button(ui, app, key);
+                if r.clicked() {
+                    app.preview_asset(asset);
+                }
+                r
+            }
         };
-        right |= r.secondary_clicked();
-        if r.changed() {
-            app.se_commit(key, ed, false);
-        }
+        // A disabled audition cannot receive clicks, but egui still
+        // hit-tests its visible rect for the toolbar's context menu.
+        right |= r.secondary_clicked() || (!r.enabled() && r.contains_pointer()
+            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
     }
     right
 }
