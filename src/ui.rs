@@ -3454,8 +3454,8 @@ pub struct App {
     /// v1105: stable ids of the sample-editor tools shown in the clip header
     /// strip (visibility only; none enabled by default).
     sample_header_tools: std::collections::BTreeSet<String>,
-    /// "save as new asset" name field.
-    se_name: String,
+    /// Transient export name drafts shared by the header and sample editor.
+    se_names: std::collections::BTreeMap<String, String>,
     /// v63: last painted sample-editor canvas geometry (handle rects).
     se_geom: Option<SeGeom>,
     /// v63: in-progress drag on the sample-editor canvas.
@@ -4613,7 +4613,7 @@ impl App {
             smap_warm_bad: std::collections::HashSet::new(),
             sample_edit_win: None,
             sample_header_tools: sample_header_tools::load_ids(&cfg.sample_header_tools),
-            se_name: String::new(),
+            se_names: Default::default(),
             se_geom: None,
             se_drag: None,
             se_defer: None,
@@ -11663,6 +11663,16 @@ impl App {
         self.push_project();
     }
 
+    fn se_export_name(&mut self, key: &str, asset_name: &str) -> &mut String {
+        self.se_names.entry(key.to_owned())
+            .or_insert_with(|| sample_header_tools::export_default_name(asset_name))
+    }
+
+    fn se_save_draft(&mut self, key: &str) {
+        let name = self.se_names.get(key).cloned().unwrap_or_default();
+        self.se_save_as(key, &name);
+    }
+
     /// v50 R1: render the edited sample into a NEW wav in the recordings
     /// folder (right-click a folder to choose it) and rescan the racks.
     fn se_save_as(&mut self, key: &str, name: &str) {
@@ -11681,24 +11691,23 @@ impl App {
         let edit = self.sample_edits.get(key).cloned().unwrap_or_default();
         let sr = self.sample_rate.max(48_000);
         let out = crate::sample_edit::render(&pristine, sr, &edit);
-        let stem = {
-            let t = name.trim();
-            if t.is_empty() {
-                format!("{} (edit)", self.assets[idx].name)
-            } else {
-                // v121: the name is user-typed — fold it like a project
-                // name so NTFS accepts the file ('/' can't escape either).
-                project::sanitize_name(t)
-            }
+        // v121: fold the stem like a project name (NTFS-reserved chars,
+        // separators). The blank fallback follows the same rule.
+        let default;
+        let name = if name.trim().is_empty() {
+            default = sample_header_tools::export_default_name(&self.assets[idx].name);
+            &default
+        } else {
+            name
         };
+        let stem = project::sanitize_name(name);
         let dir = self.record_dir();
         if let Err(e) = std::fs::create_dir_all(&dir) {
             self.status = format!("save asset: {e}");
             return;
         }
-        let dest = dir.join(format!("{stem}.wav"));
-        match crate::audio_io::export(&dest, sr, &out, crate::audio_io::ExportFormat::Wav) {
-            Ok(()) => {
+        match crate::audio_io::export_new_wav(&dir, &stem, sr, &out) {
+            Ok(dest) => {
                 self.rack_reindex_after_write(None);
                 self.status = format!("sample edit -> {}", dest.display());
             }
@@ -11711,6 +11720,7 @@ impl App {
     fn restore_sample_edits(&mut self, edits: &std::collections::BTreeMap<String, SampleEdit>) {
         self.sample_edits = edits.clone();
         self.se_source.clear();
+        self.se_names.clear();
         let keys: Vec<String> = self.sample_edits.keys().cloned().collect();
         for k in keys {
             self.se_apply(&k);
@@ -12341,17 +12351,8 @@ impl App {
                 ));
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
-                    ui.add(egui::TextEdit::singleline(&mut self.se_name).desired_width(140.0))
-                        // v178 (TS-023): leave it empty for the auto
-                        // "<name> (edit)" stem — the box never said so.
-                        .on_hover_text("new asset name (empty = original name + \" (edit)\")");
-                    if ui
-                        .button("save as new asset")
-                        .on_hover_text("render into the recordings folder (right-click a folder to set it)")
-                        .clicked()
-                    {
-                        save_as = true;
-                    }
+                    let name = self.se_export_name(&key, &aname);
+                    save_as = sample_header_tools::export_controls(ui, &key, name).1.clicked();
                     if ui.button("reset")
                         .on_hover_text(
                             "throw away every edit in this editor \u{b7} the source file is never touched",
@@ -12391,8 +12392,7 @@ impl App {
         }
         self.se_commit(&key, ed, reset);
         if save_as {
-            let nm = self.se_name.clone();
-            self.se_save_as(&key, &nm);
+            self.se_save_draft(&key);
         }
         if audition {
             let k = ai;
@@ -12653,6 +12653,7 @@ impl App {
             .sample_edits
             .keys()
             .chain(self.se_source.keys())
+            .chain(self.se_names.keys())
             .cloned()
             .collect();
         for k in keys {
@@ -12665,6 +12666,9 @@ impl App {
                 }
                 if let Some(s) = self.se_source.remove(&k) {
                     self.se_source.insert(n.clone(), s);
+                }
+                if let Some(name) = self.se_names.remove(&k) {
+                    self.se_names.insert(n, name);
                 }
             }
         }
@@ -12682,6 +12686,7 @@ impl App {
     fn forget_path_state(&mut self, path: &str) {
         self.sample_edits.remove(path);
         self.se_source.remove(path);
+        self.se_names.remove(path);
     }
 
     fn rack_rename(&mut self, old: &str, new_stem: &str) {
@@ -37855,7 +37860,6 @@ fn rack_file_row(
                     .clicked()
             {
                 app.sample_edit_win = Some(fp_disp.clone());
-                app.se_name = format!("{name} (edit)");
                 ui.close();
             }
         }
@@ -39284,7 +39288,6 @@ fn rack_project_row(
                         .clicked()
                     {
                         app.sample_edit_win = Some(apdisp.clone());
-                        app.se_name = format!("{name} (edit)");
                         ui.close();
                     }
                 }
@@ -43890,7 +43893,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 );
             // Do not short-circuit the draw on a caption right-click: every
             // selected tool keeps its slot even on the popup's opening frame.
-            let tool_right = sample_header_tools::draw_enabled(ui, app, key, fence);
+            let tool_right = sample_header_tools::draw_enabled(ui, app, key, &name, fence);
             sample_header_tools::picker(app, &cap, cap.secondary_clicked() || tool_right);
         }
         // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
@@ -43911,7 +43914,6 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 .clicked()
             {
                 app.sample_edit_win = Some(key);
-                app.se_name = format!("{name} (edit)");
                 app.status = format!("{name}: sample editor open");
             }
         }
@@ -46680,9 +46682,7 @@ fn grid_context_menu(
         {
             if let Some(a) = app.assets.get(clips[ci].0.asset as usize) {
                 let key = a.path.to_string_lossy().into_owned();
-                let nm = a.name.clone();
                 app.sample_edit_win = Some(key);
-                app.se_name = format!("{nm} (edit)");
             }
             ui.close();
         }
@@ -76569,7 +76569,7 @@ mod tests {
             "editor opened for the CLIP's asset"
         );
         assert_eq!(
-            app.se_name,
+            app.se_names[&key],
             format!("{} (edit)", app.assets[a as usize].name),
             "save-as default name pre-filled"
         );
@@ -102698,7 +102698,6 @@ mod tests {
             ("stretch slider", "Slider::new(&mut ed.stretch"),
             ("bend start", "DragValue::new(&mut ed.bend_start_cents"),
             ("fade ms pair", "DragValue::new(ms)"),
-            ("save-as box", "TextEdit::singleline(&mut self.se_name"),
         ] {
             let i = body
                 .find(needle)
@@ -102710,6 +102709,10 @@ mod tests {
                 "sample-editor {site} carries no hover explanation"
             );
         }
+        assert!(body.contains("sample_header_tools::export_controls("));
+        let export = v86_fn_region(include_str!("ui/sample_header_tools.rs"), "fn export_controls(");
+        assert!(export.contains("on_hover_text(\"new asset name (empty = original name"),
+            "the shared name field explains what blank means");
     }
 
     /// v586 (card t_c635886e, UI sweep: dead/duplicate controls, sample
@@ -102736,9 +102739,9 @@ mod tests {
             ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 10),
             ("slider: stretch", "egui::Slider::new(", 1),
             ("combos: bend curve, fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 4),
-            ("text box: save-as name", "egui::TextEdit::singleline(", 1),
+            ("shared export name and button (v1149)", "sample_header_tools::export_controls(", 1),
             ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
-            ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
+            ("button: reset", concat!(".but", "ton("), 1),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
             assert_eq!(
@@ -132827,6 +132830,7 @@ mod tests {
     // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
+    include!("ui/v1149_sample_header_export_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
