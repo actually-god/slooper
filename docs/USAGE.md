@@ -1298,12 +1298,14 @@ pan → output buses`. The same chain runs during export renders.
 Every channel's **Route** popup (mixer strip or MIX-page column) picks where
 its output goes: MASTER, any other track, several at once, or nothing. Click
 toggles an entry, Shift+click turns a run on, and a destination that would
-close a loop is greyed with the reason. A strip whose route is not plain
-"master only" wears an **R<n>** badge (**R0** for nowhere). A routed edge
-carries the sender's post-fader signal into the destination's effect chain,
-so effects can be chained across tracks; **None** feeds neither master nor
-any bus — silent everywhere, exports included, a routing choice and not a
-mute — while sidechain keys keep working. Routes are saved with the project
+close a loop is greyed with the reason. The badge beside **Route** lists
+output destinations (e.g. **Master, T2**); master-only stays blank and **None**
+means nowhere. If the badge ends in **…**, hover it or **Route** for the full
+list. A routed edge carries the sender's post-fader signal into the
+destination's effect chain, so effects can be chained across tracks.
+**None** feeds neither master nor any bus — silent everywhere, exports
+included. It's a routing choice, not a mute, so sidechain keys keep working.
+Routes are saved with the project
 (old projects load routed to master). The MASTER OUT **FX · N** chain
 processes the sum of everything routed to MASTER (see
 [Master out](#master-out--loudness)). Full law:
