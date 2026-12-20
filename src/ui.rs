@@ -132793,6 +132793,7 @@ mod tests {
     include!("ui/v1103_sample_bend_tests.rs");
 
     include!("ui/v1101_toolbar_tests.rs");
+    include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
 
