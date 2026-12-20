@@ -108,6 +108,7 @@ pub(crate) mod mcp_bindings;
 mod cable_drag;
 mod coverage_audit;
 mod design_audit;
+mod main_toolbar;
 
 /// Keys a user may plausibly bind to a shortcut.
 /// v108: Home/End joined this list — SHORTCUT_DEFAULTS has bound them since
@@ -2856,6 +2857,8 @@ pub struct App {
     /// docks occupy no space and paint no heading.
     show_rack: bool,
     show_mixer: bool,
+    /// Arranger toolbar visibility overrides, keyed by stable action ID.
+    main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v52 R5: while true (default), a LEFT/RIGHT-docked mixer mirrors the
     /// main GUI's track heights + scroll. Off: strips keep a uniform height,
     /// start below the header row and own their scroll even when docked.
@@ -4386,6 +4389,7 @@ impl App {
             show_settings: false,
             show_rack: cfg.show_rack,
             show_mixer: cfg.show_mixer,
+            main_toolbar_visibility: Default::default(),
             mixer_follow_tracks: cfg.mixer_follow_tracks,
             spectrum_line: cfg.spectrum_line,
             spec_peak_hold: cfg.spec_peak_hold,
@@ -43188,17 +43192,6 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         // top bar beside PLAY (skip_button_pair) — the grid toolbar keeps
         // the grid controls only.
         ui.separator();
-        if ui
-            .button(RichText::new("split").strong())
-            .on_hover_text(
-                "Split the selected clip(s) at the playhead (key: S). The two \
-                 halves keep playing seamlessly; fades stay on the left half.",
-            )
-            .clicked()
-        {
-            app.split_selection();
-        }
-        ui.separator();
         ui.label("zoom");
         // Logarithmic so the default (160 px/s) sits near the centre of the
         // 3..2400 range: max-out shows ~100 bars, max-in edits samples.
@@ -43298,8 +43291,8 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // The scroll wrapper engages by the CONSTANT natural width
         // (`TOOLBAR_NATURAL_W`, pinned against the measured content) so the
         // layout is stable from frame 1 - a measured-last-frame switch
-        // shifted every row below mid-gesture. While the row fits, layout
-        // is byte-identical to the pre-scroll toolbar.
+        // shifted every row below mid-gesture. When the value row fits,
+        // the action strip can use the remaining space in the same flow.
         let tb_wrap = rect.width() < TOOLBAR_NATURAL_W;
         let ext = if tb_wrap {
             // Constant height from frame 1: one row + the SOLID bar band,
@@ -43315,12 +43308,18 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
                 |ui| grid_toolbar(ui, app),
             );
+            // Keep Tools reachable without scrolling the value controls.
+            ui.horizontal_wrapped(|ui| main_toolbar::action_strip(ui, app));
             (o.content_size, o.inner_rect.size())
         } else {
             let o = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                grid_toolbar(ui, app);
+                ui.horizontal_wrapped(|ui| {
+                    let grid = ui.scope(|ui| grid_toolbar(ui, app));
+                    main_toolbar::action_strip(ui, app);
+                    grid.response.rect.size()
+                }).inner
             });
-            (o.response.rect.size(), rect.size())
+            (o.inner, rect.size())
         };
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), ext));
@@ -100344,10 +100343,9 @@ mod tests {
                 offenders.push(format!("line {}: {}", i + 1, l.trim()));
             }
         }
-        // v1025 (card t_29d2b1d7): the go-to-start/end pair left for the
-        // top bar — two triggers left the toolbar (13 -> 11); their hover
-        // contract now rides the pair seam (v1025_skip_pair_lives_beside_play).
-        assert!(checked >= 11, "grid_toolbar affordance triggers: {checked}");
+        // v1025 moved the skip pair to the top bar; v1101 moved Split
+        // into the action strip, where the real-frame hover is pinned below.
+        assert!(checked >= 10, "grid_toolbar affordance triggers: {checked}");
         assert!(
             offenders.is_empty(),
             "grid_toolbar affordances WITHOUT hover:\n{offenders:#?}"
@@ -100359,21 +100357,8 @@ mod tests {
     /// long whitespace run into the tooltip galley.
     #[test]
     fn v175_split_hover_paints_clean_prose() {
-        let mut app = headless_app("v175split");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        // The toolbar row is UNWRAPPED (v30 trap): free the canvas so the
-        // split button and the zoom slider at its tail get galleys.
-        // One boot frame FIRST: dyn windows (incl. the docked MASTER OUT
-        // slot) materialize only on the first frame — win_count before it
-        // undercounts and the 540-px master dock keeps the toolbar tail
-        // clipped (DIAG D5b 11-26).
-        frame(&mut app, &ctx, vec![]);
-        for w in 0..win_count(&app) {
-            set_visible(&mut app, w, false);
-        }
-        frame(&mut app, &ctx, vec![]);
-        let sp = painted_text_rect(&ctx, &mut app, "split").expect("split button painted");
+        let (mut app, ctx) = v1101_toolbar_app("v175split");
+        let (sp, _, _) = v1101_split_icon(&mut app, &ctx, 1440.0).expect("Split icon painted");
         let texts =
             hover_until_tip(&mut app, &ctx, sp.center(), &["keep playing seamlessly"]);
         let tip = texts
@@ -132728,6 +132713,8 @@ mod tests {
 
     // v1097: shared sample-edit commit boundary (card t_ea834146).
     include!("ui/v1097_se_commit_tests.rs");
+
+    include!("ui/v1101_toolbar_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
