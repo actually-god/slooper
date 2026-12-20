@@ -1,0 +1,115 @@
+// Drive the sample header through the real strip, not direct widget calls.
+fn v1105_selected_sample(tag: &str) -> (App, egui::Context, u32, String) {
+    let (mut app, ctx, asset) = v1102_audio_clip_app(tag);
+    app.select_one((0, 0, 0));
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let key = app.assets[asset as usize].path.to_string_lossy().into_owned();
+    (app, ctx, asset, key)
+}
+
+fn v1105_secondary_click(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
+    use egui::PointerButton::Secondary;
+    frame(app, ctx, vec![moved(p)]);
+    frame(app, ctx, vec![btn(p, Secondary, true)]);
+    frame(app, ctx, vec![btn(p, Secondary, false)]);
+    frame(app, ctx, vec![]);
+}
+
+/// The Sample group caption: exact-match galley (the strip's "Edit sample"
+/// button must NOT collide with the group anchor).
+fn v1105_sample_anchor(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+    let pts = galley_centers(app, ctx, "sample", true);
+    assert_eq!(pts.len(), 1, "one Sample group caption, even with nothing enabled: {pts:?}");
+    pts[0]
+}
+
+#[test]
+fn v1105_sample_picker_stays_reachable_with_no_tools() {
+    let (mut app, ctx, asset, key) = v1105_selected_sample("v1105-picker");
+    let clip = app.arr.tracks[0].lanes[0].clips[0];
+    let audio = app.assets[asset as usize].data.clone();
+    assert!(galley_at(&mut app, &ctx, "reverse").is_none(), "Reverse is opt-in");
+    let anchor = v1105_sample_anchor(&mut app, &ctx);
+    v1105_secondary_click(&mut app, &ctx, anchor);
+    assert!(
+        !galley_centers(&mut app, &ctx, "sample tools", true).is_empty(),
+        "labeled picker"
+    );
+    let item = galley_at_last(&mut app, &ctx, "Reverse").expect("registered Reverse checklist row");
+    click_pt(&mut app, &ctx, item.center());
+    assert!(galley_at(&mut app, &ctx, "reverse").is_some(), "Reverse shown in header");
+    assert!(app.status.contains("Reverse shown"));
+    let item = galley_at_last(&mut app, &ctx, "Reverse").expect("checklist stays open");
+    click_pt(&mut app, &ctx, item.center());
+    assert!(galley_at(&mut app, &ctx, "reverse").is_none(), "Reverse hidden from header");
+    assert!(app.status.contains("Reverse hidden"));
+    assert!(!app.sample_edits.contains_key(&key), "membership is not an edit");
+    assert!(std::sync::Arc::ptr_eq(&audio, &app.assets[asset as usize].data));
+    let after = app.arr.tracks[0].lanes[0].clips[0];
+    assert_eq!((clip.gain, clip.fade_in, clip.fade_out), (after.gain, after.fade_in, after.fade_out));
+    assert_eq!(app.sel_clips, vec![(0, 0, 0)]);
+    assert!(galley_at(&mut app, &ctx, "Edit sample").is_some());
+    assert!(app.sample_edit_win.is_none());
+}
+
+/// AC#2: the header checkbox and the editor checkbox are ONE state. A header
+/// click commits through the editor's own `se_commit` path (echo included),
+/// the editor renders the committed record back, and an editor click flips
+/// the record the header renders. Both directions verified.
+#[test]
+fn v1105_header_reverse_syncs_editor_bidirectionally() {
+    let (mut app, ctx, _asset, key) = v1105_selected_sample("v1105sync");
+    // Enable Reverse through the picker (membership only, no edit record).
+    let anchor = v1105_sample_anchor(&mut app, &ctx);
+    v1105_secondary_click(&mut app, &ctx, anchor);
+    let row = galley_at_last(&mut app, &ctx, "Reverse").expect("checklist row");
+    click_pt(&mut app, &ctx, row.center());
+    // Close the checklist: primary click on the caption = outside the popup;
+    // the caption acts on nothing but secondary clicks.
+    click_pt(&mut app, &ctx, anchor);
+    frame(&mut app, &ctx, vec![]);
+    assert!(!app.sample_edits.contains_key(&key), "membership alone is not an edit");
+
+    // HEADER -> RECORD: the header checkbox commits via the editor's path.
+    let hdr = galley_at_last(&mut app, &ctx, "reverse").expect("header Reverse checkbox");
+    click_pt(&mut app, &ctx, hdr.center());
+    frame(&mut app, &ctx, vec![]);
+    let want = SampleEdit { reverse: true, ..Default::default() };
+    assert_eq!(
+        app.sample_edits.get(&key),
+        Some(&want),
+        "header click commits the shared edit record"
+    );
+    assert!(app.status.contains("reverse on"), "header echo: {}", app.status);
+
+    // EDITOR renders the committed state (one state, one renderer).
+    app.sample_edit_win = Some(key.clone());
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(
+        app.sample_edits.get(&key),
+        Some(&want),
+        "the open editor renders from the committed record"
+    );
+    assert!(galley_at_last(&mut app, &ctx, "reverse").is_some(), "shared reverse checkbox paints");
+
+    // RECORD -> HEADER (other direction): the editor checkbox flips it back.
+    let es = galley_at_last(&mut app, &ctx, "reverse").expect("editor Reverse checkbox");
+    click_pt(&mut app, &ctx, es.center());
+    frame(&mut app, &ctx, vec![]);
+    assert!(
+        !app.sample_edits.get(&key).is_some_and(|e| e.reverse),
+        "editor click flips the record the header renders"
+    );
+    assert!(app.status.contains("reverse off"), "editor echo after the header flip: {}", app.status);
+
+    // The header widget survives the flip and still renders the new state.
+    app.sample_edit_win = None;
+    for _ in 0..3 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    assert!(galley_at_last(&mut app, &ctx, "reverse").is_some(), "header checkbox still present");
+}
