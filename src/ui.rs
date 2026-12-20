@@ -12352,12 +12352,7 @@ impl App {
                     {
                         save_as = true;
                     }
-                    if ui.button("reset")
-                        .on_hover_text(
-                            "throw away every edit in this editor \u{b7} the source file is never touched",
-                        )
-                        .clicked()
-                    {
+                    if sample_header_tools::reset_button(ui, "reset").clicked() {
                         reset = true;
                     }
                 });
@@ -132827,6 +132822,7 @@ mod tests {
     // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
+    include!("ui/v1148_sample_header_reset_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
