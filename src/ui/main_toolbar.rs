@@ -12,10 +12,7 @@ struct Action {
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
-    /// Eligibility, the same gate the original command has. A disabled icon
-    /// stays visible (hidden and unavailable are distinct states).
-    enabled: fn(&App) -> bool,
-    disabled_help: &'static str,
+    disabled_reason: fn(&App) -> Option<&'static str>,
     what: Kind,
 }
 
@@ -34,8 +31,7 @@ const ACTIONS: &[Action] = &[
         default_visible: true,
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
-        enabled: |_| true,
-        disabled_help: "",
+        disabled_reason: |_| None,
         what: Kind::Run(App::split_selection),
     },
     Action {
@@ -45,15 +41,44 @@ const ACTIONS: &[Action] = &[
         default_visible: true,
         paint: paint_clip_color,
         shortcut: |_| None,
-        enabled: |app| !app.sel_clips.is_empty(),
-        disabled_help: "Select one or more clips first.",
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select one or more clips first."),
         what: Kind::Palette(super::clip_color_items, App::color_selection),
     },
+    Action {
+        id: "duplicate",
+        label: "Duplicate",
+        help: "Duplicate the selected clips at the playhead on the target track.",
+        default_visible: false,
+        paint: paint_duplicate,
+        shortcut: |_| Some("Ctrl+D".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
+        what: Kind::Run(App::duplicate_selection),
+    },
 ];
+
+fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // The rear sheet peeks out above and to the left of the front sheet.
+    let rear = [at(-5.0, 2.0), at(-5.0, -5.0), at(2.0, -5.0), at(2.0, -2.0)];
+    let front = [at(-2.0, -2.0), at(5.0, -2.0), at(5.0, 5.0), at(-2.0, 5.0), at(-2.0, -2.0)];
+    for edge in rear.windows(2).chain(front.windows(2)) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
+}
 
 impl Action {
     fn visible(&self, app: &App) -> bool {
         app.main_toolbar_visibility.get(self.id).copied().unwrap_or(self.default_visible)
+    }
+}
+
+fn paint_clip_color(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let m = pos2(c.x + dx * 3.0, c.y + dy * 3.0);
+        p.rect_stroke(Rect::from_center_size(m, egui::vec2(4.0, 4.0)), 0.0, stroke, egui::StrokeKind::Inside);
     }
 }
 
@@ -68,18 +93,6 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([pos2(outer, c.y - 3.5), pos2(outer, c.y + 3.5)], stroke);
     }
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
-}
-
-// A 2x2 swatch grid: the palette's own shape, drawn as vector outlines.
-fn paint_clip_color(p: &Painter, r: Rect, stroke: Stroke) {
-    let c = r.center();
-    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-        let m = pos2(c.x + dx * 3.0, c.y + dy * 3.0);
-        p.rect_stroke(
-            Rect::from_center_size(m, egui::vec2(4.0, 4.0)),
-            0.0, stroke, egui::StrokeKind::Inside,
-        );
-    }
 }
 
 #[test]
@@ -102,19 +115,24 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             continue;
         }
         let key = (action.shortcut)(app);
-        let enabled = (action.enabled)(app);
+        let disabled_reason = (action.disabled_reason)(app);
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
-            let why = if enabled { String::new() } else { format!("\n{}", action.disabled_help) };
-            ui.label(format!("{}{shortcut}\n{}{why}\nRight-click to choose visible tools.", action.label, action.help));
+            let help = disabled_reason.unwrap_or(action.help);
+            ui.label(format!("{}{shortcut}\n{help}\nRight-click to choose visible tools.", action.label));
         };
-        let response = crate::kit::square_icon_button(ui, action.label, enabled, hover, action.paint);
+        let response = ui.add_enabled_ui(disabled_reason.is_none(), |ui| {
+            crate::kit::square_icon_button(ui, action.label, hover, action.paint)
+        }).inner;
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
             }
         });
-        right_clicked |= response.secondary_clicked();
+        // Disabled icons cannot run commands, but must still offer the picker.
+        right_clicked |= response.secondary_clicked() || (!response.enabled()
+            && response.contains_pointer()
+            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
         match &action.what {
             Kind::Run(run) => {
                 if response.clicked() {

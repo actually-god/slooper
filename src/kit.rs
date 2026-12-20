@@ -697,26 +697,21 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
 
 /// A labeled vector icon in the existing button chrome, on one square
 /// interact-height cell. The caller supplies only the glyph geometry.
-/// v1107: `enabled == false` is the app's usual disabled look (egui's faded
-/// button + a glyph faded by `disabled_alpha`) and the hover moves to the
-/// disabled-hover path so the tooltip can still say why.
 pub(crate) fn square_icon_button(
-    ui: &mut Ui, label: &str, enabled: bool, hover: impl FnOnce(&mut Ui),
+    ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
     paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let response = ui.add_enabled(enabled, egui::Button::new(()).min_size(size));
-    let response = if enabled {
+    let response = ui.add(egui::Button::new(()).min_size(size));
+    let response = if response.enabled() {
         response.on_hover_ui(hover)
     } else {
         response.on_disabled_hover_ui(hover)
     };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
     if ui.is_rect_visible(response.rect) {
-        let tone = icon_tone(ui.visuals(), enabled && response.hovered(), enabled && response.is_pointer_button_down_on());
-        let tone = legible(ui.visuals(), tone);
-        let tone = if enabled { tone } else { tone.gamma_multiply(ui.visuals().disabled_alpha()) };
-        paint(ui.painter(), response.rect, Stroke::new(1.0, tone));
+        let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
+        paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
     }
     response
 }
