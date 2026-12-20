@@ -696,18 +696,10 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
 }
 
 /// A labeled vector icon in the existing button chrome, on one square
-/// interact-height cell. The caller supplies only the glyph geometry.
+/// interact-height cell. The caller supplies only the glyph geometry. A
+/// disabled icon keeps its cell, accessible label and hover text (egui hides
+/// the normal tooltip on disabled widgets) and paints at the theme's fade.
 pub(crate) fn square_icon_button(
-    ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
-    paint: impl FnOnce(&Painter, Rect, Stroke),
-) -> Response {
-    square_icon_button_enabled(ui, label, true, hover, paint)
-}
-
-/// [`square_icon_button`] with an availability state. A disabled icon keeps
-/// its cell, accessible label and hover text (egui hides the normal tooltip
-/// on disabled widgets), and paints its glyph at the theme's disabled fade.
-pub(crate) fn square_icon_button_enabled(
     ui: &mut Ui, label: &str, enabled: bool, hover: impl FnOnce(&mut Ui),
     paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
