@@ -43632,7 +43632,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     let name = a.name.clone();
     let sr = app.sample_rate.max(1) as f64;
     let span = cl.span(a.samples());
-    // v1097: the sample-editor key (audio assets only), read while `a` is live.
+    // v1102: the sample-editor key (audio assets only), read while `a` is live.
     let edit_key = (!a.is_midi() && !a.is_auto()).then(|| a.path.to_string_lossy().into_owned());
     // v30-batch-2: WRAPPED — with the side windows docked the row is far
     // narrower than the old dockless canvas; unwrapped it silently pushed
@@ -43730,7 +43730,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             app.status = format!("{name}: clip props reset \u{b7} unity gain, no fades");
             app.push_project();
         }
-        // v1097 (card t_ff745013): the "Edit sample" button sits at the TAIL of
+        // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
         // the selected-clip strip (after reset, so the strip's five existing cells keep
         // their wrap line at narrow widths) — one AUDIO clip only (this fn returns early
         // for zero/multiple selections; MIDI and automation assets get none).
@@ -100676,9 +100676,9 @@ mod tests {
             }
         }
         // 5 statements drive the 6 affordances: ONE Slider stmt inside the
-        // (fade-in, fade-out) loop covers both fade sliders; v1097 adds the
+        // (fade-in, fade-out) loop covers both fade sliders; v1102 adds the
         // Edit sample button.
-        assert_eq!(checked, 5, "strip affordances = label + gain + fade-loop + reset + Edit sample (v1097)");
+        assert_eq!(checked, 5, "strip affordances = label + gain + fade-loop + reset + Edit sample (v1102)");
         assert!(
             offenders.is_empty(),
             "clip_props_strip affordances WITHOUT hover:\n{offenders:#?}"
@@ -132757,8 +132757,8 @@ mod tests {
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
 
-    // v1097: Edit sample button in the selected-clip strip (card t_ff745013).
-    include!("ui/v1097_edit_sample_header_tests.rs");
+    // v1102: Edit sample button in the selected-clip strip (card t_ff745013).
+    include!("ui/v1102_edit_sample_header_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");

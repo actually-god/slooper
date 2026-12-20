@@ -1,8 +1,8 @@
-// v1097 (card t_ff745013): the "Edit sample" button in the selected-clip
+// v1102 (card t_ff745013): the "Edit sample" button in the selected-clip
 // property strip (`clip_props_strip`, the header region under the arranger
 // toolbar). Pins drive the real UI through frame(): select -> paint -> click.
 
-fn v1097_audio_clip_app(tag: &str) -> (App, egui::Context, u32) {
+fn v1102_audio_clip_app(tag: &str) -> (App, egui::Context, u32) {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
     clear_canvas(&mut app);
@@ -19,8 +19,8 @@ fn v1097_audio_clip_app(tag: &str) -> (App, egui::Context, u32) {
 /// the save-as default name, and echoes in the status line. No optional
 /// sample tools exist (none are enabled), yet the button is present.
 #[test]
-fn v1097_header_edit_sample_opens_selected_asset() {
-    let (mut app, ctx, a) = v1097_audio_clip_app("v1097open");
+fn v1102_header_edit_sample_opens_selected_asset() {
+    let (mut app, ctx, a) = v1102_audio_clip_app("v1102open");
     app.sel_clips = vec![(0, 0, 0)];
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
@@ -52,8 +52,8 @@ fn v1097_header_edit_sample_opens_selected_asset() {
 
 /// Zero or multiple selections never expose the button.
 #[test]
-fn v1097_header_edit_sample_absent_for_zero_and_multi() {
-    let (mut app, ctx, a) = v1097_audio_clip_app("v1097multi");
+fn v1102_header_edit_sample_absent_for_zero_and_multi() {
+    let (mut app, ctx, a) = v1102_audio_clip_app("v1102multi");
     app.sel_clips.clear();
     for _ in 0..3 {
         frame(&mut app, &ctx, vec![]);
@@ -76,10 +76,10 @@ fn v1097_header_edit_sample_absent_for_zero_and_multi() {
 
 /// A selected MIDI clip never offers the sample editor in the strip.
 #[test]
-fn v1097_header_edit_sample_absent_for_midi() {
+fn v1102_header_edit_sample_absent_for_midi() {
     use crate::assets::Asset;
     use crate::midipat::{Note, Pattern, PPQ};
-    let mut app = headless_app("v1097midi");
+    let mut app = headless_app("v1102midi");
     let ctx = egui::Context::default();
     clear_canvas(&mut app);
     frame(&mut app, &ctx, vec![]);
@@ -121,7 +121,7 @@ fn v1097_header_edit_sample_absent_for_midi() {
 /// Source pin: the strip's button lives in the audio-only branch and shares
 /// the clip menu's key/name derivation (the clip menu itself is untouched).
 #[test]
-fn v1097_header_edit_sample_source_pin() {
+fn v1102_header_edit_sample_source_pin() {
     let srcs = include_str!("../ui.rs");
     let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
     let region = v86_fn_region(prod, "fn clip_props_strip(");
