@@ -37,7 +37,29 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
         run: App::duplicate_selection,
     },
+    Action {
+        id: "deselect",
+        label: "Deselect",
+        help: "Clear the clip selection. Leaves the asset, rack and track selections alone.",
+        default_visible: false,
+        paint: paint_deselect,
+        shortcut: |_| Some("Esc".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("No clips selected."),
+        run: |app| {
+            app.deselect_clips();
+        },
+    },
 ];
+
+fn paint_deselect(p: &Painter, r: Rect, stroke: Stroke) {
+    // Marquee corner brackets: "the selection box, let go".
+    let c = r.center();
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let corner = pos2(c.x + sx * 5.5, c.y + sy * 5.5);
+        p.line_segment([corner, pos2(corner.x - sx * 3.5, corner.y)], stroke);
+        p.line_segment([corner, pos2(corner.x, corner.y - sy * 3.5)], stroke);
+    }
+}
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();

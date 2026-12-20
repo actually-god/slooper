@@ -9533,14 +9533,20 @@ impl App {
             self.status = format!("track selection cleared \u{b7} track {} stays active", keep + 1);
             return true;
         }
-        if !self.sel_clips.is_empty() {
-            let n = self.sel_clips.len();
-            self.sel_clips.clear();
-            self.sel_anchor = None;
-            self.status = format!("deselected {n} clip(s)");
-            return true;
+        self.deselect_clips()
+    }
+
+    /// v1122: the clip branch of Escape, shared with the toolbar Deselect
+    /// icon. Touches only `sel_clips` + `sel_anchor`; true when it cleared.
+    fn deselect_clips(&mut self) -> bool {
+        if self.sel_clips.is_empty() {
+            return false;
         }
-        false
+        let n = self.sel_clips.len();
+        self.sel_clips.clear();
+        self.sel_anchor = None;
+        self.status = format!("deselected {n} clip(s)");
+        true
     }
 
     /// True when the `(track, lane, clip)` id is in the selection.
@@ -132808,6 +132814,7 @@ mod tests {
 
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
+    include!("ui/v1122_toolbar_deselect_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
