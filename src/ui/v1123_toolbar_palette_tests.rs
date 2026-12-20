@@ -15,11 +15,16 @@ fn v1123_palette_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect,
         let rect = egui::Rect::from_min_max(
             egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32),
         );
-        let vector = out.shapes.iter().any(|cs| {
+        let lens = out.shapes.iter().any(|cs| {
+            matches!(&cs.shape, egui::epaint::Shape::Circle(circle)
+                     if rect.contains_rect(circle.visual_bounding_rect())
+                         && cs.clip_rect.contains_rect(circle.visual_bounding_rect()))
+        });
+        let handle = out.shapes.iter().any(|cs| {
             matches!(&cs.shape, egui::epaint::Shape::LineSegment { points, .. }
                      if points.iter().all(|p| rect.contains(*p) && cs.clip_rect.contains(*p)))
         });
-        (rect, node.is_disabled(), vector, node.keyboard_shortcut().map(str::to_owned))
+        (rect, node.is_disabled(), lens && handle, node.keyboard_shortcut().map(str::to_owned))
     });
     assert!(icons.next().is_none(), "one accessible Command palette button");
     out.textures_delta.clear();
@@ -43,6 +48,7 @@ fn v1123_toolbar_palette_icon_toggles_the_palette() {
     assert!(v1123_palette_icon(&mut app, &ctx).is_none(), "Command palette starts hidden");
     v1123_pick_palette(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Command palette shown");
+    assert_eq!(app.main_toolbar_visibility.get("palette"), Some(&true));
     let (icon, disabled, vector, key) = v1123_palette_icon(&mut app, &ctx).expect("palette icon shown");
     assert!(!disabled && vector && (icon.width() - icon.height()).abs() < 0.1, "enabled square vector icon: {icon:?}");
     assert_eq!(key.as_deref(), Some("Ctrl+K"));
@@ -82,4 +88,14 @@ fn v1123_toolbar_palette_visibility_is_independent_of_the_command() {
     assert!(app.palette.is_none());
     v630_combo(&mut app, &ctx, egui::Key::K, None);
     assert!(app.palette.is_some(), "Ctrl+K still opens with the icon hidden again");
+    v630_combo(&mut app, &ctx, egui::Key::K, None);
+    assert!(app.palette.is_none());
+
+    v930_open_windows_menu(&mut app, &ctx);
+    let search = painted_text_rect(&ctx, &mut app, "search commands (Ctrl+K)\u{2026}")
+        .expect("Windows menu has a command search button");
+    click_pt(&mut app, &ctx, search.center());
+    assert!(app.palette.is_some(), "Windows menu opens the palette with the icon hidden");
+    assert!(!egui::Popup::is_any_open(&ctx), "Windows menu closes after the action");
+    assert!(v1123_palette_icon(&mut app, &ctx).is_none(), "neither alternate entry point changes visibility");
 }
