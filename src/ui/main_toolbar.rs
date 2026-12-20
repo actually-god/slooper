@@ -16,6 +16,8 @@ struct Action {
     run: fn(&mut App),
 }
 
+const PAINT_NOTES: &str = "paint_notes";
+
 const ACTIONS: &[Action] = &[
     Action {
         id: "split",
@@ -37,6 +39,16 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
         run: App::duplicate_selection,
     },
+    Action {
+        id: PAINT_NOTES,
+        label: "Paint notes",
+        help: "Toggle Paint notes for the active piano roll. Drag along a row to paint. Shift+drag still works with the mode off.",
+        default_visible: false,
+        paint: paint_pencil,
+        shortcut: |_| None,
+        disabled_reason: |app| roll_paint_state(app).is_none().then_some("Open or expand the piano roll to paint notes."),
+        run: toggle_paint_notes,
+    },
 ];
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
@@ -49,6 +61,27 @@ fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([edge[0], edge[1]], stroke);
     }
     p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
+}
+
+fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    let outline = [at(-5.0, 5.0), at(-4.0, 1.0), at(2.5, -5.5), at(5.5, -2.5), at(-1.0, 4.0), at(-5.0, 5.0)];
+    for edge in outline.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([at(0.5, -3.5), at(3.5, -0.5)], stroke);
+}
+
+fn roll_paint_state(app: &App) -> Option<bool> {
+    app.piano_roll.as_ref()?.toolbar_paint
+}
+
+fn toggle_paint_notes(app: &mut App) {
+    if let Some(on) = app.piano_roll.as_mut().and_then(|roll| roll.toolbar_paint.as_mut()) {
+        *on = !*on;
+        app.status = if *on { "Paint notes on: drag in the piano roll" } else { "Paint notes off" }.into();
+    }
 }
 
 impl Action {
@@ -96,8 +129,9 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             let help = disabled_reason.unwrap_or(action.help);
             ui.label(format!("{}{shortcut}\n{help}\nRight-click to choose visible tools.", action.label));
         };
+        let selected = (action.id == PAINT_NOTES).then(|| roll_paint_state(app).unwrap_or(false));
         let response = ui.add_enabled_ui(disabled_reason.is_none(), |ui| {
-            crate::kit::square_icon_button(ui, action.label, hover, action.paint)
+            crate::kit::square_icon_button(ui, action.label, selected, hover, action.paint)
         }).inner;
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
@@ -134,7 +168,12 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                     } else {
                         app.main_toolbar_visibility.insert(action.id.to_owned(), visible);
                     }
-                    app.status = format!("Toolbar: {} {}", action.label, if visible { "shown" } else { "hidden" });
+                    let disarmed = !visible && action.id == PAINT_NOTES && roll_paint_state(app) == Some(true);
+                    if disarmed {
+                        toggle_paint_notes(app);
+                    }
+                    let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
+                    app.status = format!("Toolbar: {} {visibility}", action.label);
                 }
             }
         });
