@@ -65,16 +65,6 @@ const ACTIONS: &[Action] = &[
         run: App::duplicate_selection,
     },
     Action {
-        id: PAINT_NOTES,
-        label: "Paint notes",
-        help: "Paint notes by dragging along a piano-roll row. Shift+drag also works with this mode off.",
-        default_visible: false,
-        paint: paint_pencil,
-        shortcut: |_| None,
-        disabled_reason: |app| roll_paint_state(app).is_none().then_some("Open or expand the piano roll to paint notes."),
-        run: toggle_paint_notes,
-    },
-    Action {
         id: "rack",
         label: "Rack",
         help: "Show the asset rack.",
@@ -83,6 +73,16 @@ const ACTIONS: &[Action] = &[
         shortcut: |_| None,
         disabled_reason: |_| None,
         run: toggle_rack,
+    },
+    Action {
+        id: PAINT_NOTES,
+        label: "Paint notes",
+        help: "Paint notes by dragging along a piano-roll row. Shift+drag also works with this mode off.",
+        default_visible: false,
+        paint: paint_pencil,
+        shortcut: |_| None,
+        disabled_reason: |app| roll_paint_state(app).is_none().then_some("Open or expand the piano roll to paint notes."),
+        run: toggle_paint_notes,
     },
 ];
 
