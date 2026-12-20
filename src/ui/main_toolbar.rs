@@ -55,7 +55,7 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| app.arr.tracks.iter().take(app.n_tracks)
             .all(|t| t.lanes.iter().all(|l| l.clips.is_empty()))
             .then_some("No clips to select on the arranger. Use Tools to hide or show this icon."),
-        run: App::select_all_clips,
+        what: Kind::Run(App::select_all_clips),
     },
     Action {
         id: "duplicate",
