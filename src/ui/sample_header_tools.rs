@@ -33,6 +33,15 @@ pub(super) fn reverse_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
         .on_hover_text("play the sample backwards")
 }
 
+/// Config ids -> the live set: unknown/duplicate ids drop (an id from a
+/// newer build or a hand edit never errors); `[]` stays empty.
+pub(super) fn load_ids(ids: &[String]) -> std::collections::BTreeSet<String> {
+    ids.iter()
+        .filter(|i| TOOLS.iter().any(|t| t.id == i.as_str()))
+        .cloned()
+        .collect()
+}
+
 pub(super) fn is_enabled(app: &App, id: &str) -> bool {
     app.sample_header_tools.contains(id)
 }
@@ -86,6 +95,7 @@ pub(super) fn picker(app: &mut App, anchor: &Response, right_clicked: bool) {
                     } else {
                         app.sample_header_tools.remove(tool.id);
                     }
+                    app.save_config();
                     app.status = format!(
                         "Sample tools: {} {}",
                         tool.label,
