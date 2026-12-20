@@ -37522,14 +37522,11 @@ fn rack_tree_model(
     }
 }
 
-/// v1032 (card t_60f958bf, UI sweep panels-overlap): width a rack row's name
-/// gives up so it never runs under the kind badge. Row buttons CENTRE their
-/// text, so the budget is symmetric: the badge ("AUDIO", 9 px, the widest
-/// word, ~27 px) is painted right-aligned at row.max.x - 5, i.e. it reaches
-/// 32 px in from the right edge; the name needs that on BOTH sides plus a
-/// 4 px gap each: 2 x (5 + 27 + 4) = 72. (The pre-v1032 budget was `rw - 28`:
-/// a name filling it ended ~18 px INSIDE the badge.) ONE home for the file
-/// rows, the project-assets rows and the projects list.
+/// v1032 (card t_60f958bf): width a rack row's name gives up so it never
+/// runs under the right-aligned kind badge. The 72 px budget was sized for
+/// centered labels: twice the 5 px inset, 27 px widest badge and 4 px gap.
+/// v1099 keeps that budget when aligning the names to the leading edge.
+/// One home for disk files, project assets and saved projects.
 const RACK_BADGE_RESERVE: f32 = 72.0;
 
 /// v76 R4b one-line HARD truncation of a rack row name against `max_w`

@@ -2,34 +2,22 @@
 // alignment, measured on the painted frames (the v1081/v1092 idiom).
 type V1099Paint = Vec<(String, f32, egui::Color32, egui::Rect)>;
 
-/// Restore the rack index worker gate after a paint probe (the v1090 idiom).
-struct WorkerGateGuard(bool);
-impl Drop for WorkerGateGuard {
-    fn drop(&mut self) {
-        let saved = self.0;
-        crate::assets::RACK_WORKER_GATE.store(saved, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
 fn v1099_open(tag: &str, screen: egui::Vec2, w: f32, group_dir: bool) -> V1099Paint {
     let dir = std::env::temp_dir().join(format!("slooper-v1099-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("drums").join("kicks")).unwrap();
-    for (p, _) in [
-        (dir.join("kick.wav"), 0),
-        (dir.join("a-very-long-root-file-name.wav"), 0),
-        (dir.join("hat.wav"), 0),
-        (dir.join("drums").join("snare.wav"), 0),
-        (dir.join("drums").join("clap-long-name.wav"), 0),
-        (dir.join("drums").join("kicks").join("k1.wav"), 0),
-        (dir.join("drums").join("kicks").join("kick-deep-and-long.wav"), 0),
+    for path in [
+        dir.join("kick.wav"),
+        dir.join("a-very-long-root-file-name.wav"),
+        dir.join("hat.wav"),
+        dir.join("drums").join("snare.wav"),
+        dir.join("drums").join("clap-long-name.wav"),
+        dir.join("drums").join("kicks").join("k1.wav"),
+        dir.join("drums").join("kicks").join("kick-deep-and-long.wav"),
     ] {
-        std::fs::write(p, b"x").unwrap();
+        std::fs::write(path, b"x").unwrap();
     }
     let mut app = headless_app(tag);
-    // The worker gate starts OPEN; this guard restores it (never parks a
-    // later pin's scans). The fixture itself is synchronous.
-    let _worker = WorkerGateGuard(crate::assets::RACK_WORKER_GATE.load(std::sync::atomic::Ordering::Relaxed));
     let ctx = egui::Context::default();
     app.rack.clear();
     let mut f = RackFolder::new(dir.to_string_lossy().into_owned());
@@ -159,4 +147,3 @@ fn v1099_rack_labels_and_controls_share_one_column() {
         }
     }
 }
-
