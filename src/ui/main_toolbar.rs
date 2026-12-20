@@ -40,6 +40,19 @@ const ACTIONS: &[Action] = &[
         run: App::clipboard_paste,
     },
     Action {
+        id: "select_all_clips",
+        label: "Select all clips",
+        help: "Replace the selection with every placed clip on every arranger track.",
+        default_visible: false,
+        paint: paint_select_all,
+        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::SelectAllClips)]
+            .map_or_else(|| "Ctrl+A".into(), |key| format!("Ctrl+A / {}", key_display(key)))),
+        disabled_reason: |app| app.arr.tracks.iter().take(app.n_tracks)
+            .all(|t| t.lanes.iter().all(|l| l.clips.is_empty()))
+            .then_some("No clips to select on the arranger. Use Tools to hide or show this icon."),
+        run: App::select_all_clips,
+    },
+    Action {
         id: "duplicate",
         label: "Duplicate",
         help: "Duplicate the selected clips at the playhead on the target track.",
@@ -93,6 +106,20 @@ fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
     for y in [0.0, 2.5] {
         p.line_segment([at(-2.5, y), at(2.5, y)], stroke);
     }
+}
+
+fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    // Marquee corners enclose both clip marks. All strokes use the kit tone.
+    for x in [-1.0, 1.0] {
+        for y in [-1.0, 1.0] {
+            let corner = c + egui::vec2(x * 6.0, y * 5.0);
+            p.line_segment([corner, c + egui::vec2(x * 2.5, y * 5.0)], stroke);
+            p.line_segment([corner, c + egui::vec2(x * 6.0, y * 2.0)], stroke);
+        }
+    }
+    p.line_segment([c + egui::vec2(-3.5, -1.5), c + egui::vec2(1.5, -1.5)], stroke);
+    p.line_segment([c + egui::vec2(-1.5, 1.5), c + egui::vec2(3.5, 1.5)], stroke);
 }
 
 #[test]
