@@ -1082,13 +1082,14 @@ dock deliberately carries no master controls of its own:
   fader — a master EQ for cutting a universal noise floor or tuning the
   mix for a room. Script effects only; an empty chain passes the mix
   through untouched (bit-identical to releases without it);
-- **master volume** (−∞…+6 dB) with a **reset I** button that restarts the
-  integrated-loudness measurement pass;
+- **master volume** (−∞…+6 dB);
 - **peak L / R** meters in dBFS with sample-peak hold and a red clip LED
   that lights on any full-scale sample;
 - **BS.1770-4 loudness** readouts — momentary, short-term, integrated
   **LUFS** plus **LRA** — the same measurement basis as dedicated loudness
-  meters, so you can check a mix against a streaming target before export;
+  meters, so you can check a mix against a streaming target before export.
+  The **reset I** button below these readouts restarts the integrated
+  loudness and LRA measurements and clears the clip LED;
 - a **real-time spectrum viewer** (log-frequency, equal-width bars,
   post-master-gain) for spotting build-up and holey EQ at a glance; a
   **points / line** switch above it (also in Settings) draws bars or one
