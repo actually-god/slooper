@@ -10065,6 +10065,21 @@ impl App {
         (done, remapped)
     }
 
+    /// Append a child lane to track `t`. ONE seam for the mixer strip `+` and
+    /// the main toolbar icon (v1128); echoes the new lane count (v174, TS-020).
+    fn add_child_lane(&mut self, t: usize) {
+        if t >= self.n_tracks.min(self.arr.tracks.len()) {
+            return;
+        }
+        self.arr.add_lane(t);
+        self.push_project();
+        self.status = format!(
+            "track {}: child lane added ({} lanes)",
+            t + 1,
+            self.arr.tracks[t].lanes.len()
+        );
+    }
+
     /// Ctrl+D (documented): copy + paste the selection at the playhead.
     fn duplicate_selection(&mut self) {
         if self.sel_clips.is_empty() {
@@ -42580,14 +42595,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             )
             .clicked()
         {
-            app.arr.add_lane(t);
-            app.push_project();
-            // v174 (TS-020): echo the new lane count.
-            app.status = format!(
-                "track {}: child lane added ({} lanes)",
-                t + 1,
-                app.arr.tracks[t].lanes.len()
-            );
+            app.add_child_lane(t);
         }
         if nl > 1
             && ui
@@ -99923,7 +99931,7 @@ mod tests {
                 &[
                     "REC sources -> ",
                     "\"muted\" } else { \"unmuted\"",
-                    "child lane added (",
+                    "app.add_child_lane(t)",
                     // v218 (MIX-DENSE): the "… more" fold popup (which owned
                     // CloseOnClickOutside here) is retired — route/SC/lane
                     // render inline; the tail lane hover carries the strip's
@@ -132809,6 +132817,7 @@ mod tests {
 
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
+    include!("ui/v1128_toolbar_add_lane_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
