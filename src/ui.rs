@@ -4389,7 +4389,7 @@ impl App {
             show_settings: false,
             show_rack: cfg.show_rack,
             show_mixer: cfg.show_mixer,
-            main_toolbar_visibility: Default::default(),
+            main_toolbar_visibility: main_toolbar::sanitize(&cfg.main_toolbar_visibility),
             mixer_follow_tracks: cfg.mixer_follow_tracks,
             spectrum_line: cfg.spectrum_line,
             spec_peak_hold: cfg.spec_peak_hold,
@@ -11003,6 +11003,7 @@ impl App {
             roll_vel_step: self.roll_vel_step.clamp(1, 32),
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
+            main_toolbar_visibility: main_toolbar::sanitize(&self.main_toolbar_visibility),
             nb_draw_mode: self.nb_draw_mode,
             vel_edit_mode: self.vel_edit_mode,
             sample_header_tools: self.sample_header_tools.iter().cloned().collect(),
@@ -11219,6 +11220,10 @@ impl App {
             "roll_vel_step" => self.roll_vel_step = cfg.roll_vel_step,
             // v271: raw storage; the frame read clamps to the lane bounds.
             "vel_lane_h" => self.vel_lane_h = cfg.vel_lane_h,
+            // v1114: stable-ID map; unknown IDs dropped by the sanitizer.
+            "main_toolbar_visibility" => {
+                self.main_toolbar_visibility = main_toolbar::sanitize(&cfg.main_toolbar_visibility)
+            }
             // v268: pitch-curve draw mode (0 continuous / 1 simple).
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
             // v382: velocity-lane edit mode (0 bars / 1 curve).
@@ -132789,6 +132794,7 @@ mod tests {
 
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
+    include!("ui/v1114_toolbar_persist_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
