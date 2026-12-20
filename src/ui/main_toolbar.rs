@@ -97,6 +97,17 @@ fn toggle_paint_notes(app: &mut App) {
     }
 }
 
+/// Keep only overrides for registry IDs that differ from the action default:
+/// unknown IDs (removed/future tools) are ignored, and the stored map stays sparse.
+pub(super) fn sanitize(
+    raw: &std::collections::BTreeMap<String, bool>,
+) -> std::collections::BTreeMap<String, bool> {
+    ACTIONS
+        .iter()
+        .filter_map(|a| raw.get(a.id).filter(|&&v| v != a.default_visible).map(|&v| (a.id.to_owned(), v)))
+        .collect()
+}
+
 impl Action {
     fn visible(&self, app: &App) -> bool {
         app.main_toolbar_visibility.get(self.id).copied().unwrap_or(self.default_visible)
@@ -204,6 +215,7 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                     }
                     let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
                     app.status = format!("Toolbar: {} {visibility}", action.label);
+                    app.save_config();
                 }
             }
         });
