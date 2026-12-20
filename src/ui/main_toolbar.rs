@@ -25,6 +25,21 @@ const ACTIONS: &[Action] = &[
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
         run: App::split_selection,
     },
+    Action {
+        id: "copy",
+        label: "Copy",
+        help: "Copy the selected clip(s) as a group; with no clip selected, copies the selected rack asset. Paste puts it at the playhead.",
+        default_visible: true,
+        paint: paint_copy,
+        // Ctrl+C is the always-live route; an extra bound key is appended.
+        shortcut: |app| {
+            Some(match app.short_keys[MidiAction::idx(MidiAction::CopyClips)] {
+                Some(k) => format!("Ctrl+C / {}", key_display(k)),
+                None => "Ctrl+C".to_owned(),
+            })
+        },
+        run: App::clipboard_copy,
+    },
 ];
 
 impl Action {
@@ -44,6 +59,15 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([pos2(outer, c.y - 3.5), pos2(outer, c.y + 3.5)], stroke);
     }
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
+}
+
+/// Two overlapping outlined squares (the front one offset down-right).
+fn paint_copy(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let back = Rect::from_min_max(pos2(c.x - 6.0, c.y - 6.0), pos2(c.x + 2.0, c.y + 2.0));
+    let front = Rect::from_min_max(pos2(c.x - 2.0, c.y - 2.0), pos2(c.x + 6.0, c.y + 6.0));
+    p.rect_stroke(back, 0.0, stroke, egui::StrokeKind::Inside);
+    p.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Inside);
 }
 
 #[test]
