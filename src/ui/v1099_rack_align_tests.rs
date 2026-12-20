@@ -155,4 +155,3 @@ fn v1099_rack_labels_and_controls_share_one_column() {
         }
     }
 }
-
