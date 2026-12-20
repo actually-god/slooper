@@ -4389,7 +4389,7 @@ impl App {
             show_settings: false,
             show_rack: cfg.show_rack,
             show_mixer: cfg.show_mixer,
-            main_toolbar_visibility: Default::default(),
+            main_toolbar_visibility: main_toolbar::sanitize(&cfg.main_toolbar_visibility),
             mixer_follow_tracks: cfg.mixer_follow_tracks,
             spectrum_line: cfg.spectrum_line,
             spec_peak_hold: cfg.spec_peak_hold,
@@ -4612,7 +4612,7 @@ impl App {
             se_source: Default::default(),
             smap_warm_bad: std::collections::HashSet::new(),
             sample_edit_win: None,
-            sample_header_tools: Default::default(),
+            sample_header_tools: sample_header_tools::load_ids(&cfg.sample_header_tools),
             se_name: String::new(),
             se_geom: None,
             se_drag: None,
@@ -11003,8 +11003,10 @@ impl App {
             roll_vel_step: self.roll_vel_step.clamp(1, 32),
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
+            main_toolbar_visibility: main_toolbar::sanitize(&self.main_toolbar_visibility),
             nb_draw_mode: self.nb_draw_mode,
             vel_edit_mode: self.vel_edit_mode,
+            sample_header_tools: self.sample_header_tools.iter().cloned().collect(),
             auto_draw_mode: self.auto_draw_mode,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
@@ -11218,10 +11220,18 @@ impl App {
             "roll_vel_step" => self.roll_vel_step = cfg.roll_vel_step,
             // v271: raw storage; the frame read clamps to the lane bounds.
             "vel_lane_h" => self.vel_lane_h = cfg.vel_lane_h,
+            // v1114: stable-ID map; unknown IDs dropped by the sanitizer.
+            "main_toolbar_visibility" => {
+                self.main_toolbar_visibility = main_toolbar::sanitize(&cfg.main_toolbar_visibility)
+            }
             // v268: pitch-curve draw mode (0 continuous / 1 simple).
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
             // v382: velocity-lane edit mode (0 bars / 1 curve).
             "vel_edit_mode" => self.vel_edit_mode = cfg.vel_edit_mode.min(1),
+            // v1117: header sample tool ids (unknown ids dropped).
+            "sample_header_tools" => {
+                self.sample_header_tools = sample_header_tools::load_ids(&cfg.sample_header_tools)
+            }
             // v408: automation draw mode (0 continuous / 1 simple).
             "auto_draw_mode" => self.auto_draw_mode = cfg.auto_draw_mode.min(1),
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
@@ -43757,10 +43767,14 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     let span = cl.span(a.samples());
     // v1102: the sample-editor key (audio assets only), read while `a` is live.
     let edit_key = (!a.is_midi() && !a.is_auto()).then(|| a.path.to_string_lossy().into_owned());
+    // v1119: capture the post-dock fence before any child can expand its
+    // layout rect. The clip and sample groups share this wrapping flow.
+    let fence = ui.available_rect_before_wrap().intersect(ui.clip_rect());
     // v30-batch-2: WRAPPED — with the side windows docked the row is far
     // narrower than the old dockless canvas; unwrapped it silently pushed
     // the fade-out slider past the clip rect (invisible, unclickable).
     ui.horizontal_wrapped(|ui| {
+        ui.shrink_clip_rect(fence);
         // v514: every cell of the strip centres on ONE line — the row height is
         // fixed up front (the strip's tallest cell: the slider's value box).
         ui.set_row_height(crate::kit::CLIP_ROW_H);
@@ -43781,13 +43795,18 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         ));
         // gain, in dB (the house convention: everything the user edits is dB)
         let mut db: f32 = (20.0f32 * cl.gain.max(1e-4).log10()).clamp(-60.0, 12.0);
-        // v30-batch-2: FINITE slider widths. A Slider's text label wraps
-        // with TextWrapMode::Extend, so an unbounded slider reports an
-        // enormous desired width; in the now-narrow WRAPPED strip row (side
-        // windows dock by default) the tail widgets vanished entirely.
+        // Reserve the complete rail + value field + label before wrapping,
+        // not just the rail: add_sized is a layout offer, not a hard cap.
+        let slider_size = |ui: &egui::Ui, label: &str| {
+            let sp = ui.spacing();
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let label_w = ui.painter().layout_no_wrap(label.to_owned(), font, ui.visuals().text_color()).size().x;
+            let w = sp.slider_width + sp.interact_size.x + 2.0 * sp.item_spacing.x + label_w;
+            [w.max(crate::kit::CLIP_SLIDER_W), crate::kit::CLIP_SLIDER_H]
+        };
         let before_g = db;
         let r = ui.add_sized(
-            [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
+            slider_size(ui, "gain"),
             crate::kit::filled_slider(&mut db, -60.0..=12.0)
                 .text("gain")
                 .step_by(0.5),
@@ -43812,7 +43831,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
-                [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
+                slider_size(ui, label),
                 crate::kit::filled_slider(&mut ms, 0.0..=5000.0)
                     .text(label)
                     .step_by(5.0),
@@ -43862,8 +43881,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                     "Sample tools \u{b7} right-click to choose which sample-editor controls \
                      show here",
                 );
-            let right = cap.secondary_clicked() || sample_header_tools::draw_enabled(ui, app, key);
-            sample_header_tools::picker(app, &cap, right);
+            // Do not short-circuit the draw on a caption right-click: every
+            // selected tool keeps its slot even on the popup's opening frame.
+            let tool_right = sample_header_tools::draw_enabled(ui, app, key, fence);
+            sample_header_tools::picker(app, &cap, cap.secondary_clicked() || tool_right);
         }
         // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
         // the selected-clip strip (after reset, so the strip's five existing cells keep
@@ -132783,8 +132804,11 @@ mod tests {
     include!("ui/v1103_sample_bend_tests.rs");
 
     include!("ui/v1101_toolbar_tests.rs");
+    include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1113_toolbar_delete_tests.rs");
+    include!("ui/v1114_toolbar_persist_tests.rs");
+    include!("ui/v1121_toolbar_rack_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
@@ -132794,6 +132818,7 @@ mod tests {
 
     // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
     include!("ui/v1105_sample_header_tools_tests.rs");
+    include!("ui/v1119_sample_toolbar_wrap_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
