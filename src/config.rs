@@ -1102,6 +1102,13 @@ pub struct Config {
     /// load bars.
     #[serde(default)]
     pub vel_edit_mode: u8,
+    /// v1117 (card t_fc0c5e07): the enabled header sample tools, as the
+    /// stable IDs of `ui::sample_header_tools::TOOLS` (never labels or
+    /// order). A UI preference shared across projects - never stored in a
+    /// project or asset. A missing key (older config) and `[]` both mean
+    /// "no optional tools"; unknown IDs are dropped on load.
+    #[serde(default)]
+    pub sample_header_tools: Vec<String>,
     /// v408 (card t_63650ba8): automation-manager freehand DRAW mode —
     /// 0 = continuous (the smart-fit multi-point curve, the v406 behaviour),
     /// 1 = simple (every Z+drag stroke commits as ONE curve point: a
@@ -1492,6 +1499,7 @@ impl Default for Config {
             vel_lane_h: default_vel_lane_h(),
             nb_draw_mode: 0,
             vel_edit_mode: 0,
+            sample_header_tools: Vec::new(),
             auto_draw_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
