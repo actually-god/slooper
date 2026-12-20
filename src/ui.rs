@@ -24246,18 +24246,14 @@ impl App {
             xf_shape_preview(ui, cur_curve, &pv_nodes)
                 .on_hover_text("crossfade shape \u{b7} left = the LOW sample alone, right = the HIGH sample alone; curve height = the HIGH-side level at each blend point");
         });
-        ui.label(
-            RichText::new(
-                "drag a lane block onto a piano key \u{b7} or select a lane and click a key \
-                 \u{b7} key clicks preview the sample \u{b7} all 128 MIDI notes (scroll \
-                 below) \u{b7} cutoff: zones switch at the midpoint, ties go DOWN \u{b7} \
-                 crossfade: the two nearest samples mix by inverse distance \u{b7} several \
-                 lanes on ONE key = velocity layers (the v value) \u{b7} drag a RACK sample \
-                 onto a lane to replace that layer, or onto a key to replace the whole key",
-            )
-            .weak()
-            .small(),
-        );
+        ui.label(crate::kit::dialog_note(
+            "drag a lane block onto a piano key \u{b7} or select a lane and click a key \
+             \u{b7} key clicks preview the sample \u{b7} all 128 MIDI notes (scroll \
+             below) \u{b7} cutoff: zones switch at the midpoint, ties go DOWN \u{b7} \
+             crossfade: the two nearest samples mix by inverse distance \u{b7} several \
+             lanes on ONE key = velocity layers (the v value) \u{b7} drag a RACK sample \
+             onto a lane to replace that layer, or onto a key to replace the whole key",
+        ));
         let mode = self.sampler_maps[t].as_ref().map(|m| m.mode).unwrap_or(0);
         // Slot snapshot for painting (name/root/resolved), sorted roots for
         // the zone-boundary overlay.
@@ -24563,14 +24559,10 @@ impl App {
             self.smap_remove_lane(t, i);
         }
         if n == 0 {
-            let lbl = ui.label(
-                RichText::new(
-                    "no samples mapped \u{2014} click \u{201c}+ add sample\u{201d}, drag a rack \
-                     sample onto this row, or drop WAV files onto this window",
-                )
-                .weak()
-                .small(),
-            );
+            let lbl = ui.label(crate::kit::dialog_note(
+                "no samples mapped \u{2014} click \u{201c}+ add sample\u{201d}, drag a rack \
+                 sample onto this row, or drop WAV files onto this window",
+            ));
             // v90: the empty area is a drop target too — first layer at C3.
             let ez = lbl.interact(egui::Sense::hover());
             // v220 (DND-SWEEP): destination-only (see the lane-row gate
@@ -24954,13 +24946,9 @@ impl App {
                     .selected_text(format!("#{cur}  {cur_name}"))
                     .show_ui(ui, |ui| {
                         if audio_assets.is_empty() {
-                            ui.label(
-                                RichText::new(
-                                    "no audio assets yet \u{2014} add a rack folder or record",
-                                )
-                                .weak()
-                                .small(),
-                            );
+                            ui.label(crate::kit::dialog_note(
+                                "no audio assets yet \u{2014} add a rack folder or record",
+                            ));
                         }
                         for (k, name) in audio_assets.iter() {
                             // ComboBox's button response never marks
@@ -24978,14 +24966,10 @@ impl App {
             if let Some(k) = picked {
                 self.sampler_set_asset(t, k);
             }
-            ui.label(
-                RichText::new(
-                    "or drag an AUDIO asset from the rack \u{2014} or straight from your \
-                             file manager \u{2014} onto this box:",
-                )
-                .weak()
-                .small(),
-            );
+            ui.label(crate::kit::dialog_note(
+                "or drag an AUDIO asset from the rack \u{2014} or straight from your \
+                         file manager \u{2014} onto this box:",
+            ));
             let (drect, dresp) =
                 ui.allocate_at_least(egui::vec2(ui.available_width(), 34.0), egui::Sense::hover());
             let dragging = egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
@@ -25081,15 +25065,11 @@ impl App {
         // per track, so every synth can carry a different drum patch.
         ui.separator();
         ui.label(crate::kit::section_title(format!("DRUM KIT \u{2014} track {}", t + 1)));
-        ui.label(
-            RichText::new(
-                "One sound per pad (from the asset rack); the Drums window \
-                     paints the pattern. Up to 16 pads \u{b7} this kit belongs to \
-                     THIS track, so each synth can play a different patch.",
-            )
-            .weak()
-            .small(),
-        );
+        ui.label(crate::kit::dialog_note(
+            "One sound per pad (from the asset rack); the Drums window \
+             paints the pattern. Up to 16 pads \u{b7} this kit belongs to \
+             THIS track, so each synth can play a different patch.",
+        ));
         // v69: named kit presets (goal-5 parity with the v34/v56/v61/v65
         // bars). Button words carry "kit" on purpose — the SAME window
         // paints the v65 user-preset bar, whose galley reads must not
@@ -133099,3 +133079,8 @@ mod v1074_synth_pick_scroll_pins;
 #[cfg(test)]
 #[path = "ui/v1086_synth_kit_tests.rs"]
 mod v1086_synth_kit_pins;
+
+// v1098: native instrument control styling pins (card t_d83b3ccd).
+#[cfg(test)]
+#[path = "ui/v1098_native_synth_style_tests.rs"]
+mod v1098_native_synth_style_pins;
