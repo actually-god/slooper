@@ -4641,7 +4641,7 @@ impl App {
             se_source: Default::default(),
             smap_warm_bad: std::collections::HashSet::new(),
             sample_edit_win: None,
-            sample_header_tools: Default::default(),
+            sample_header_tools: sample_header_tools::load_ids(&cfg.sample_header_tools),
             se_name: String::new(),
             se_geom: None,
             se_drag: None,
@@ -11034,6 +11034,7 @@ impl App {
             vel_lane_h: self.vel_lane_h,
             nb_draw_mode: self.nb_draw_mode,
             vel_edit_mode: self.vel_edit_mode,
+            sample_header_tools: self.sample_header_tools.iter().cloned().collect(),
             auto_draw_mode: self.auto_draw_mode,
             dir_memo: self.dir_memo.clone(),
             vol_scale_v2: true,
@@ -11251,6 +11252,10 @@ impl App {
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
             // v382: velocity-lane edit mode (0 bars / 1 curve).
             "vel_edit_mode" => self.vel_edit_mode = cfg.vel_edit_mode.min(1),
+            // v1117: header sample tool ids (unknown ids dropped).
+            "sample_header_tools" => {
+                self.sample_header_tools = sample_header_tools::load_ids(&cfg.sample_header_tools)
+            }
             // v408: automation draw mode (0 continuous / 1 simple).
             "auto_draw_mode" => self.auto_draw_mode = cfg.auto_draw_mode.min(1),
             "project_dir" => self.project_dir = cfg.project_dir.clone(),
