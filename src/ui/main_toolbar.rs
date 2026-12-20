@@ -65,16 +65,16 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         if !action.visible(app) {
             continue;
         }
-        let response = crate::kit::square_icon_button(ui, action.label, action.paint);
         let key = (action.shortcut)(app);
+        let hover = |ui: &mut Ui| {
+            let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
+            ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
+        };
+        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint);
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
             }
-        });
-        let response = response.on_hover_ui(|ui| {
-            let shortcut = key.map_or_else(String::new, |key| format!(" (key: {key})"));
-            ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
         });
         right_clicked |= response.secondary_clicked();
         if response.clicked() {

@@ -698,10 +698,11 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
 /// A labeled vector icon in the existing button chrome, on one square
 /// interact-height cell. The caller supplies only the glyph geometry.
 pub(crate) fn square_icon_button(
-    ui: &mut Ui, label: &str, paint: impl FnOnce(&Painter, Rect, Stroke),
+    ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
+    paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let response = ui.add(egui::Button::new(()).min_size(size));
+    let response = ui.add(egui::Button::new(()).min_size(size)).on_hover_ui(hover);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
     if ui.is_rect_visible(response.rect) {
         let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
