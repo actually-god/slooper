@@ -18,17 +18,35 @@ pub(super) struct Tool {
     /// Width to reserve before drawing a composite control. A single widget
     /// can report its own width to the wrapping row (`None`).
     width: Option<f32>,
-    /// Draw the control against the edit record; the response signals changes.
-    draw: fn(&mut Ui, &mut SampleEdit) -> Response,
+    draw: ToolDraw,
 }
 
-pub(super) const TOOLS: &[Tool] = &[Tool {
-    id: "reverse",
-    label: "Reverse",
-    help: "Play the sample backwards",
-    width: None,
-    draw: reverse_toggle,
-}];
+// Reset is an action, not a changed widget value. It needs the same
+// explicit reset commit (and status echo) as the editor button.
+enum ToolDraw {
+    Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
+    Reset,
+}
+
+const RESET_LABEL: &str = "Reset sample";
+const RESET_HELP: &str = "Discard this sample's edits and restore its original sound \u{b7} the source file and clip gain/fades stay unchanged";
+
+pub(super) const TOOLS: &[Tool] = &[
+    Tool {
+        id: "reverse",
+        label: "Reverse",
+        help: "Play the sample backwards",
+        width: None,
+        draw: ToolDraw::Edit(reverse_toggle),
+    },
+    Tool {
+        id: "reset",
+        label: RESET_LABEL,
+        help: RESET_HELP,
+        width: None,
+        draw: ToolDraw::Reset,
+    },
+];
 
 #[cfg(test)]
 pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
@@ -43,10 +61,10 @@ pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
     // are intentionally not in lexical order.
     const FIXTURE_W: f32 = 2.25 * crate::kit::CLIP_SLIDER_W;
     let tools: &'static [Tool] = &[
-        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control one", "Fixture value one") },
-        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control two", "Fixture value two") },
-        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control three", "Fixture value three") },
-        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: |ui, _| fixture(ui, "Fixture sample control four", "Fixture value four") },
+        Tool { id: "wrap-z", label: "Fixture sample control one", help: "Fixture value one", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control one", "Fixture value one")) },
+        Tool { id: "wrap-y", label: "Fixture sample control two", help: "Fixture value two", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control two", "Fixture value two")) },
+        Tool { id: "wrap-x", label: "Fixture sample control three", help: "Fixture value three", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control three", "Fixture value three")) },
+        Tool { id: "wrap-w", label: "Fixture sample control four", help: "Fixture value four", width: Some(FIXTURE_W), draw: ToolDraw::Edit(|ui, _| fixture(ui, "Fixture sample control four", "Fixture value four")) },
     ];
     ctx.data_mut(|d| d.insert_temp(Id::new("sample-header-wrap-fixture"), tools));
     tools
@@ -66,6 +84,12 @@ fn tools(ui: &Ui) -> impl Iterator<Item = &'static Tool> {
 pub(super) fn reverse_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     ui.checkbox(&mut ed.reverse, "reverse")
         .on_hover_text("play the sample backwards")
+}
+
+/// The same reset affordance in the editor and the header. The header gets
+/// a distinct label because it also has a clip-properties reset button.
+pub(super) fn reset_button(ui: &mut Ui, label: &str) -> Response {
+    ui.button(label).on_hover_text(RESET_HELP)
 }
 
 /// Config ids -> the live set: unknown/duplicate ids drop (an id from a
@@ -90,22 +114,34 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, fence: egui::R
         if !is_enabled(app, tool.id) {
             continue;
         }
-        let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
-        // A composite renderer may open its own horizontal UI. Reserve its
-        // cell before calling it, so its children move to the next row as
-        // a unit rather than growing the strip past the dock edge.
-        let r = if let Some(width) = tool.width {
-            let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
-            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                (tool.draw)(ui, &mut ed)
-            }).inner
-        } else {
-            (tool.draw)(ui, &mut ed)
+        let r = match tool.draw {
+            ToolDraw::Edit(draw) => {
+                let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
+                // A composite renderer may open its own horizontal UI. Reserve its
+                // cell before calling it, so its children move to the next row as
+                // a unit rather than growing the strip past the dock edge.
+                let r = if let Some(width) = tool.width {
+                    let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        draw(ui, &mut ed)
+                    }).inner
+                } else {
+                    draw(ui, &mut ed)
+                };
+                if r.changed() {
+                    app.se_commit(key, ed, false);
+                }
+                r
+            }
+            ToolDraw::Reset => {
+                let r = reset_button(ui, tool.label);
+                if r.clicked() {
+                    app.se_commit(key, SampleEdit::default(), true);
+                }
+                r
+            }
         };
         right |= r.secondary_clicked();
-        if r.changed() {
-            app.se_commit(key, ed, false);
-        }
     }
     right
 }
