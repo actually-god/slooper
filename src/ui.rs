@@ -2074,6 +2074,35 @@ fn track_tint(app: &App, t: usize, surface: TintSurface, base: Color32) -> Optio
     Some(base.lerp_to_gamma(sw, a))
 }
 
+/// v58 + v1107: the ONE clip-color palette body (ten swatches + "Track /
+/// default"). The grid's clip right-click `Color` submenu and the arranger
+/// toolbar's Clip color icon both render it, so the two entry points cannot
+/// drift. Returns the pick (`Some(None)` = clear back to the track default);
+/// the caller applies it through [`App::color_selection`].
+fn clip_color_items(ui: &mut egui::Ui) -> Option<Option<u8>> {
+    let mut pick: Option<Option<u8>> = None;
+    for (i, sw) in CLIP_PALETTE.iter().enumerate() {
+        let nm = CLIP_PALETTE_NAMES[i];
+        if ui
+            .button(RichText::new(format!("\u{25a0} {nm}")).color(*sw))
+            .on_hover_text("paint the selected clips this color")
+            .clicked()
+        {
+            pick = Some(Some(i as u8));
+            ui.close();
+        }
+    }
+    if ui
+        .button("Track / default")
+        .on_hover_text("clear this clip's own color \u{b7} follow the track default (built-in blue, red for automation)")
+        .clicked()
+    {
+        pick = Some(None);
+        ui.close();
+    }
+    pick
+}
+
 /// v59: the shared "Track color" submenu — BOTH the grid's empty-track
 /// menu (v58) and the mixer strip's right-click (v59) call this, so the
 /// two entry points can never drift (same swatches, same Reset, same
@@ -46528,25 +46557,7 @@ fn grid_context_menu(
         {
             let mut pick: Option<Option<u8>> = None;
             ui.menu_button("Color", |ui| {
-                for (i, sw) in CLIP_PALETTE.iter().enumerate() {
-                    let nm = CLIP_PALETTE_NAMES[i];
-                    if ui
-                        .button(RichText::new(format!("\u{25a0} {nm}")).color(*sw))
-                        .on_hover_text("paint the selected clips this color")
-                        .clicked()
-                    {
-                        pick = Some(Some(i as u8));
-                        ui.close();
-                    }
-                }
-                if ui
-                    .button("Track / default")
-                    .on_hover_text("clear this clip's own color \u{b7} follow the track default (built-in blue, red for automation)")
-                    .clicked()
-                {
-                    pick = Some(None);
-                    ui.close();
-                }
+                pick = clip_color_items(ui);
             });
             if let Some(col) = pick {
                 app.color_selection(col);
@@ -132807,6 +132818,9 @@ mod tests {
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
+
+    // v1107: Clip color icon in the arranger toolbar (card t_12f86809).
+    include!("ui/v1107_toolbar_clip_color_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
