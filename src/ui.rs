@@ -10078,6 +10078,46 @@ impl App {
         self.clipboard_paste();
     }
 
+    fn merge_clip_source(&self, (t, k, c): ClipId) -> Option<(Clip, &Asset)> {
+        let clip = *self.arr.tracks.get(t)?.lanes.get(k)?.clips.get(c)?;
+        Some((clip, self.assets.get(clip.asset as usize)?))
+    }
+
+    /// The command and toolbar share the same rejection reasons. This
+    /// pass can run during paint without allocating or rendering audio.
+    fn merge_selection_info(&self) -> Result<(bool, u64), &'static str> {
+        const TOO_FEW: &str = "select two or more clips first";
+        if self.sel_clips.len() < 2 {
+            return Err(TOO_FEW);
+        }
+        let (mut audio, mut midi) = (0, 0);
+        let (mut start, mut end) = (u64::MAX, 0);
+        for &id in &self.sel_clips {
+            let Some((clip, asset)) = self.merge_clip_source(id) else { continue; };
+            if asset.automation.is_some() {
+                return Err("automation clips cannot be merged");
+            }
+            if asset.pattern.is_some() {
+                midi += 1;
+            } else {
+                audio += 1;
+                start = start.min(clip.pos);
+                end = end.max(clip.end(asset.timeline_len(self.sample_rate)));
+            }
+        }
+        if audio + midi < 2 {
+            return Err(TOO_FEW);
+        }
+        if audio > 0 && midi > 0 {
+            return Err("clips must all be audio or all MIDI");
+        }
+        let len = end.saturating_sub(start);
+        if midi == 0 && (len == 0 || len > (1u64 << 31)) {
+            return Err("the selection is empty or absurdly long");
+        }
+        Ok((midi > 0, len))
+    }
+
     /// v46: Merge selected clips of one kind (all audio, or all MIDI)
     /// into a single NEW asset, laid out exactly as they sit on the grid:
     /// the result spans earliest clip start → latest clip end, overlapping
@@ -10088,49 +10128,18 @@ impl App {
     /// one merged clip at the earliest position, on the earliest clip's
     /// lane.
     fn merge_selection(&mut self) {
-        if self.sel_clips.len() < 2 {
-            self.status = "merge: select two or more clips first".into();
-            return;
-        }
-        let mut ids = self.sel_clips.clone();
-        ids.sort();
-        // Resolve and type-check the selection up front.
-        let mut resolved: Vec<(usize, usize, usize, crate::arrange::Clip)> = Vec::new();
-        let mut kind: Option<bool> = None; // Some(true) = MIDI, Some(false) = audio
-        for &(t, k, c) in &ids {
-            let Some(cl) = self
-                .arr
-                .tracks
-                .get(t)
-                .and_then(|tr| tr.lanes.get(k))
-                .and_then(|ln| ln.clips.get(c))
-                .copied()
-            else {
-                continue;
-            };
-            let Some(a) = self.assets.get(cl.asset as usize) else {
-                continue;
-            };
-            if a.automation.is_some() {
-                self.status = "merge: automation clips cannot be merged".into();
+        let (is_midi, len) = match self.merge_selection_info() {
+            Ok(info) => info,
+            Err(reason) => {
+                self.status = format!("merge: {reason}");
                 return;
             }
-            let is_midi = a.pattern.is_some();
-            match kind {
-                Some(k0) if k0 != is_midi => {
-                    self.status = "merge: clips must all be audio or all MIDI".into();
-                    return;
-                }
-                None => kind = Some(is_midi),
-                _ => {}
-            }
-            resolved.push((t, k, c, cl));
-        }
-        if resolved.len() < 2 {
-            self.status = "merge: select two or more clips first".into();
-            return;
-        }
-        let is_midi = kind.unwrap_or(false);
+        };
+        let mut ids = self.sel_clips.clone();
+        ids.sort();
+        let resolved: Vec<_> = ids.iter().filter_map(|&(t, k, c)| {
+            self.merge_clip_source((t, k, c)).map(|(clip, _)| (t, k, c, clip))
+        }).collect();
         let base = resolved.iter().map(|x| x.3.pos).min().unwrap_or(0);
         let (ht, hk) = resolved
             .iter()
@@ -10236,16 +10245,6 @@ impl App {
         } else {
             // Audio: sum the laid-out slices, clip gain + fades baked in
             // (exact same windows/fade law the mix render uses).
-            let end = resolved
-                .iter()
-                .map(|x| x.3.end(self.asset_len(x.3.asset)))
-                .max()
-                .unwrap_or(0);
-            let len = end.saturating_sub(base);
-            if len == 0 || len > (1u64 << 31) {
-                self.status = "merge: the selection is empty or absurdly long".into();
-                return;
-            }
             let mut buf = vec![0.0f32; len as usize];
             for (.., cl) in &resolved {
                 let data = match self.assets.get(cl.asset as usize) {
@@ -74047,6 +74046,8 @@ mod tests {
             "controls survive"
         );
     }
+
+    include!("ui/v1111_toolbar_merge_tests.rs");
 
     /// v46: merging audio clips sums them AT THEIR POSITIONS — overlap
     /// adds, a gap stays silent, the span is earliest→latest, and the
