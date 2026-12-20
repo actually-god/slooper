@@ -43551,6 +43551,8 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     let name = a.name.clone();
     let sr = app.sample_rate.max(1) as f64;
     let span = cl.span(a.samples());
+    // v1097: the sample-editor key (audio assets only), read while `a` is live.
+    let edit_key = (!a.is_midi() && !a.is_auto()).then(|| a.path.to_string_lossy().into_owned());
     // v30-batch-2: WRAPPED — with the side windows docked the row is far
     // narrower than the old dockless canvas; unwrapped it silently pushed
     // the fade-out slider past the clip rect (invisible, unclickable).
@@ -43573,6 +43575,27 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             t + 1,
             k + 1
         ));
+        // v1097 (card t_ff745013): the "Edit sample" button sits at the head of
+        // the selected-clip strip — one AUDIO clip only (this fn returns early
+        // for zero/multiple selections; MIDI and automation assets get none).
+        // Same key + save-as default name as the clip menu's "Edit sample", so
+        // it opens THAT clip's asset in the existing editor. Always present for
+        // an audio clip, independent of any optional sample tools.
+        if let Some(key) = edit_key {
+            if ui
+                .button("Edit sample")
+                .on_hover_text(
+                    "Open this clip's asset in the sample editor \u{b7} reverse, ping-pong, \
+                     fades, pitch, bend, time stretch \u{b7} edits apply to this asset across \
+                     the project; save-as keeps the original",
+                )
+                .clicked()
+            {
+                app.sample_edit_win = Some(key);
+                app.se_name = format!("{name} (edit)");
+                app.status = format!("{name}: sample editor open");
+            }
+        }
         // gain, in dB (the house convention: everything the user edits is dB)
         let mut db: f32 = (20.0f32 * cl.gain.max(1e-4).log10()).clamp(-60.0, 12.0);
         // v30-batch-2: FINITE slider widths. A Slider's text label wraps
@@ -132558,6 +132581,9 @@ mod tests {
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
+
+    // v1097: Edit sample button in the selected-clip strip (card t_ff745013).
+    include!("ui/v1097_edit_sample_header_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
