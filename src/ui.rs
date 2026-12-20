@@ -16007,8 +16007,8 @@ impl App {
             let playing = self.drum.playing;
             // v32: reserved slot for the wider label (no reflow
             // of the row when the drum machine starts/stops).
-            let pp_btn = egui::Button::new(if playing { "\u{25a0} stop" } else { "play" })
-                .min_size(egui::vec2(56.0, 0.0));
+            let pp_btn = egui::Button::new(crate::kit::transport_label(if playing { "\u{25a0} stop" } else { "play" }))
+                .min_size(egui::vec2(crate::kit::DRUM_TRANSPORT_W, 0.0));
             if ui
                 .add(pp_btn)
                 .on_hover_text(if playing { "stop the pattern loop" } else { "play the kit in a loop" })
@@ -16111,7 +16111,7 @@ impl App {
                     // first (v87 law, kit::row_clipped detects).
                     let nresp = ui.add_sized(
                         [INSTR_NAME_W, INSTR_ROW_H],
-                        egui::Label::new(RichText::new(pad.name.clone()).monospace().small())
+                        egui::Label::new(crate::kit::chip(pad.name.clone()))
                             .selectable(false),
                     );
                     let base_tip = format!(
@@ -16126,7 +16126,7 @@ impl App {
                     };
                     nresp.on_hover_text(tip);
                     if ui
-                        .add(egui::Button::new("\u{266a}").min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)))
+                        .add(egui::Button::new(crate::kit::chip("\u{266a}")).min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)))
                         .on_hover_text("Audition this pad")
                         .clicked()
                     {
@@ -16136,7 +16136,7 @@ impl App {
                         }
                     }
                     if ui
-                        .add(egui::Button::new("x").min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)))
+                        .add(egui::Button::new(crate::kit::chip("x")).min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)))
                         .on_hover_text("Clear this pad's row")
                         .clicked()
                     {
@@ -16254,15 +16254,11 @@ impl App {
                     });
             });
         ui.spacing_mut().scroll = old_scroll_style;
-        ui.label(
-            RichText::new(format!(
-                "kit of track {} \u{b7} sounds, velocities and mute: \
-                         this track's SYNTHS window (drum kit)",
-                trk + 1
-            ))
-            .weak()
-            .small(),
-        );
+        ui.label(crate::kit::dialog_note(format!(
+            "kit of track {} \u{b7} sounds, velocities and mute: \
+                     this track's SYNTHS window (drum kit)",
+            trk + 1
+        )));
         if self.drum.playing {
             ctx.request_repaint();
         }
@@ -24046,9 +24042,9 @@ impl App {
         // ---- header: mode + add + presets ----
         let mode = self.sampler_maps[t].as_ref().map(|m| m.mode).unwrap_or(0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("mode \u{b7}").weak().small());
+            ui.label(crate::kit::dialog_note("mode \u{b7}"));
             if ui
-                .selectable_label(mode == 0, RichText::new("hard cutoff").small())
+                .selectable_label(mode == 0, crate::kit::chip("hard cutoff"))
                 .on_hover_text("new notes hard-cut the old layer")
                 .clicked()
                 && mode != 0
@@ -24064,7 +24060,7 @@ impl App {
                 }
             }
             if ui
-                .selectable_label(mode == 1, RichText::new("crossfade").small())
+                .selectable_label(mode == 1, crate::kit::chip("crossfade"))
                 .on_hover_text("new notes fade in while the old layer fades out")
                 .clicked()
                 && mode != 1
@@ -24077,7 +24073,7 @@ impl App {
                 }
             }
             ui.separator();
-            if ui.button(RichText::new("+ add sample").small()).on_hover_text("add the selected asset as a new layer").clicked() {
+            if ui.button(crate::kit::chip("+ add sample")).on_hover_text("add the selected asset as a new layer").clicked() {
                 let pick = self
                     .sel_asset
                     .filter(|k| audio_assets.iter().any(|(a, _)| a == k))
@@ -24125,7 +24121,7 @@ impl App {
                 .as_ref()
                 .map(|m| m.slots.len())
                 .unwrap_or(0);
-            ui.label(RichText::new(format!("{n_now} mapped")).weak().small());
+            ui.label(crate::kit::dialog_note(format!("{n_now} mapped")));
             // v56 R6: named presets. v56 R4 note: the old header
             // "remove \u{d7}" button is GONE — every lane row carries its own
             // "\u{d7}", so a second, selection-dependent delete only confused
@@ -24196,7 +24192,7 @@ impl App {
             _ => crate::xfcurve::XfCurve::from_id(cur_curve).label().to_string(),
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("xf curve \u{b7}").weak().small());
+            ui.label(crate::kit::dialog_note("xf curve \u{b7}"));
             let mut picked: Option<crate::xfcurve::XfCurve> = None;
             egui::ComboBox::from_id_salt(("smap_xfcurve", t)).selected_text(sel_text)
                 .show_ui(ui, |ui| {
@@ -24209,7 +24205,7 @@ impl App {
                         crate::xfcurve::XfCurve::Custom,
                     ] {
                         if ui
-                            .selectable_label(cur_curve == a.id(), RichText::new(a.label()).small())
+                            .selectable_label(cur_curve == a.id(), a.label())
                             .on_hover_text("how the LOW side fades out while the HIGH side fades in")
                             .clicked()
                         {
@@ -24347,7 +24343,7 @@ impl App {
                     let cur = format!("#{} {}", i + 1, name);
                     egui::ComboBox::from_id_salt(("smapcombo", t, i))
                         .width(SMAP_HDR_W - 100.0)
-                        .selected_text(RichText::new(cur).small())
+                        .selected_text(crate::kit::chip(cur))
                         .show_ui(&mut ch, |ui| {
                             for (k, nm) in audio_assets.iter() {
                                 if ui.selectable_label(false, format!("#{k} {nm}")).on_hover_text("use this sample as the new layer").clicked() {
@@ -24361,7 +24357,7 @@ impl App {
                     // on one key answer different velocity ranges.
                     let mut vv = cur_vel as i32;
                     let vr = ch.add_sized(
-                        [64.0, 18.0],
+                        [64.0, crate::kit::CLIP_SLIDER_H],
                         egui::DragValue::new(&mut vv)
                             .range(1..=127)
                             .speed(2)
@@ -24382,8 +24378,8 @@ impl App {
                     );
                     if ch
                         .add_sized(
-                            [18.0, 18.0],
-                            egui::Button::new(RichText::new("\u{d7}").small()),
+                            [INSTR_PLAY_W, INSTR_ROW_H],
+                            egui::Button::new(crate::kit::chip("\u{d7}")),
                         )
                         .on_hover_text("delete this layer")
                         .clicked()
@@ -24870,7 +24866,7 @@ impl App {
             meta.push_str(&format!("by {a}"));
         }
         if !meta.is_empty() {
-            ui.label(RichText::new(meta).weak().small());
+            ui.label(crate::kit::dialog_note(meta));
         }
         ui.separator();
         let vals = inst.values();
@@ -24952,10 +24948,10 @@ impl App {
             // (it stays a strong anchor). Family idiom v584/v589/v594, laws
             // 3/6; the picker control + its popup are untouched.
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("sample:").strong().small());
+                ui.label(crate::kit::section_title("sample:"));
                 egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
                     .width(240.0)
-                    .selected_text(RichText::new(format!("#{cur}  {cur_name}")).small())
+                    .selected_text(format!("#{cur}  {cur_name}"))
                     .show_ui(ui, |ui| {
                         if audio_assets.is_empty() {
                             ui.label(
@@ -25055,7 +25051,7 @@ impl App {
                 continue;
             }
             let before = nv;
-            let sl = Slider::new(&mut nv, pd.min..=pd.max).text(&pd.label);
+            let sl = crate::kit::filled_slider(&mut nv, pd.min..=pd.max).text(&pd.label);
             // v29: no click union (drag-killer); bind_value_controls
             // reads slider_click_gestures for the RMB/dbl pair.
             let mut resp = ui.add(sl).on_hover_text(format!(
@@ -25084,7 +25080,7 @@ impl App {
         // The pattern builder ("Drums") fires THESE pads. The kit is
         // per track, so every synth can carry a different drum patch.
         ui.separator();
-        ui.label(RichText::new(format!("DRUM KIT \u{2014} track {}", t + 1)).strong());
+        ui.label(crate::kit::section_title(format!("DRUM KIT \u{2014} track {}", t + 1)));
         ui.label(
             RichText::new(
                 "One sound per pad (from the asset rack); the Drums window \
@@ -25178,8 +25174,7 @@ impl App {
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut kit[p].name)
-                                    .desired_width(56.0)
-                                    .font(egui::TextStyle::Monospace),
+                                    .desired_width(56.0),
                             )
                             // v178 (TS-023): the box is the pad's rename
                             // field — say so (and where the name shows up).
@@ -25193,7 +25188,7 @@ impl App {
                         }
                         if ui
                             .add(
-                                egui::Button::new("\u{266a}")
+                                egui::Button::new(crate::kit::chip("\u{266a}"))
                                     .min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)),
                             )
                             .on_hover_text("Audition this pad")
@@ -25300,14 +25295,17 @@ impl App {
 
                         let before_v = kit[p].vel;
                         let rv = ui
-                            .add_sized([52.0, 16.0], egui::Slider::new(&mut kit[p].vel, 1..=127))
+                            .add_sized(
+                                [crate::kit::KIT_VELOCITY_W, crate::kit::CLIP_SLIDER_H],
+                                crate::kit::filled_slider(&mut kit[p].vel, 1..=127),
+                            )
                             .on_hover_text("Default paint velocity");
                         if p_changed(&rv, before_v, &mut kit[p].vel) {
                             kit_changed = true;
                         }
                         if ui
                             .add(
-                                egui::Button::new(if kit[p].muted { "m" } else { "\u{00b7}" })
+                                egui::Button::new(crate::kit::chip(if kit[p].muted { "m" } else { "\u{00b7}" }))
                                     .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
                             )
                             .on_hover_text("Mute pad")
@@ -25325,13 +25323,14 @@ impl App {
                             );
                         }
                         if ui
-                            .add(
-                                egui::Button::new("\u{00d7}")
+                            .add_enabled(
+                                kit.len() > 1,
+                                egui::Button::new(crate::kit::chip("\u{00d7}"))
                                     .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
                             )
                             .on_hover_text("Remove this pad")
+                            .on_disabled_hover_text("the kit must keep at least one pad")
                             .clicked()
-                            && kit.len() > 1
                         {
                             remove_pad = Some(p);
                         }
@@ -25394,9 +25393,7 @@ impl App {
             );
         }
         ui.label(
-            RichText::new(format!("{} / {DRUM_MAX_PADS} pads", kit.len()))
-                .weak()
-                .small(),
+            crate::kit::dialog_note(format!("{} / {DRUM_MAX_PADS} pads", kit.len())),
         );
         if let Some(p) = remove_pad {
             // v178 (TS-023): a whole row vanishing needs naming (which
@@ -43582,10 +43579,9 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         let before_g = db;
         let r = ui.add_sized(
             [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
-            Slider::new(&mut db, -60.0..=12.0)
+            crate::kit::filled_slider(&mut db, -60.0..=12.0)
                 .text("gain")
-                .step_by(0.5)
-                .trailing_fill(true),
+                .step_by(0.5),
         );
         r.clone().on_hover_text(
             "This clip's own gain in dB \u{b7} other clips of the same asset keep their own \
@@ -43608,10 +43604,9 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let before_f = ms;
             let r = ui.add_sized(
                 [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
-                Slider::new(&mut ms, 0.0..=5000.0)
+                crate::kit::filled_slider(&mut ms, 0.0..=5000.0)
                     .text(label)
-                    .step_by(5.0)
-                    .trailing_fill(true),
+                    .step_by(5.0),
             );
             r.clone().on_hover_text(if is_in {
                 "Fade-IN over the first N milliseconds of this clip \u{b7} commits on release"
