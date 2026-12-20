@@ -25275,10 +25275,28 @@ impl App {
         let mut remove_pad: Option<usize> = None;
         self.kit_drop_rects.retain(|(tt, _, _)| *tt != t);
         // Bound the scrollable pad list independently of the toolbar.
-        let pad_list_h = (ui.available_height() - 150.0).max(88.0);
-        egui::ScrollArea::vertical()
+        // v1106 (card t_e64e83c3): the list's height may NOT exceed the room
+        // the body actually offers. `available_height()` here is the leftover
+        // after the ~326 pt of kit chrome above (56 pt at the 500x430
+        // default; 0 once the chrome overflows the body at the minimum
+        // window), and egui's DEFAULT `min_scrolled_size` (64 pt) was
+        // flooring the inner viewport ABOVE that room: at the default a
+        // 64-pt viewport in a 56-pt slot overran the body's lower edge (the
+        // last row's `100` readout clipped at the body edge), and at the
+        // minimum window a 64-pt viewport in the 40-pt body viewport left
+        // the list's top in a dead zone the v1093 outer scroll could never
+        // bring into view. Cap the slot at the offered room, pin
+        // `min_scrolled_height` to the same bound so the inner viewport can
+        // never exceed it, and keep a one-row floor (KIT_LIST_MIN_H) so a
+        // starved body still leaves a scrollable list — the v1093 outer
+        // scroll owns the tail. The roomy cap (avail−150, floor 88) and the
+        // unbounded auto-size branch are unchanged.
+        let avail_h = ui.available_height();
+        let pad_list_h = (avail_h - 150.0).max(88.0).min(avail_h).max(KIT_LIST_MIN_H);
+        let kitlist_out = egui::ScrollArea::vertical()
             .id_salt(("kitlist", t))
             .max_height(pad_list_h)
+            .min_scrolled_height(pad_list_h)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for p in 0..kit.len() {
@@ -25484,6 +25502,14 @@ impl App {
                     }
                 }
             });
+        // v1106: publish the kit pad-list's (content, viewport) extent + scroll
+        // offset for the v1106 pins (the v1093 SYNTH_SCROLL_EXTENT idiom).
+        publish_scroll_extent(ui.ctx(), KITLIST_SCROLL_EXTENT, &kitlist_out);
+        // v1106: also publish the ROOM the list was offered (available height
+        // at its layout position, after the kit chrome) for the v1106
+        // structural pin's no-overflow assertion.
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new((KITLIST_SCROLL_EXTENT, "room")), avail_h));
         // Apply the staged click after painting the list, as before.
         if add_pad && kit.len() < DRUM_MAX_PADS {
             kit.push(DrumPad {
@@ -33469,6 +33495,9 @@ const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
 /// v1093 (card t_4c63c928): ctx temp-data keys of the native SYNTH/SAMPLER body
 /// and DRUM MACHINE body scroll extents (content, viewport), read by the v1093 pin.
 const SYNTH_SCROLL_EXTENT: &str = "synth_scroll_extent";
+/// v1106 (card t_e64e83c3): ctx temp-data key of the synth-window DRUM KIT pad
+/// list's (content, viewport) extent + offset, read by the v1106 pins.
+const KITLIST_SCROLL_EXTENT: &str = "kitlist_scroll_extent";
 /// v1093: the native instrument scroll viewports' own floor. egui's default
 /// `min_scrolled_size` (64 px) can force the viewport outside the offered
 /// rect, leaving the tail unreachable. The lower viewport limit is 16 pt.
@@ -33477,6 +33506,19 @@ const NATIVE_SCROLL_MIN: f32 = 16.0;
 /// and the full solid horizontal bar. At the generic 70 pt floor the
 /// horizontal bar was clipped to 2 of its 6 pt; 88 leaves a 30 pt viewport.
 const NATIVE_SCROLL_WIN_MIN_H: f32 = 88.0;
+/// v1106 (card t_e64e83c3): the synth-window DRUM KIT pad list's floor — ONE
+/// pad row plus slack. egui's default `min_scrolled_size` (64 pt) can force
+/// the inner viewport ABOVE the room the body offers, overrunning the synth
+/// body's edge (dead zone). The list is capped at the offered room, but a
+/// starved body must still leave a scrollable list (the v1093 outer scroll
+/// owns the tail). The floor is one measured pad row (30.2 pt: kit content
+/// 241.5 / 8 pads) + slack: at the inner scroll's range end the content tail
+/// aligns with the viewport bottom, so the LAST row's `100` galley (~15 pt)
+/// only fits fully when the viewport is >= one row tall — 30 pt failed that
+/// by 0.2 pt (pin-proven). 38 pt keeps the galley inside with float margin
+/// AND stays under the 40 pt minimum-window body viewport, so the slot never
+/// overruns the outer scroll's viewport (no dead zone at any window size).
+const KIT_LIST_MIN_H: f32 = 38.0;
 const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
 /// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
 /// outer viewport height published for the folder list's fill height, and the
@@ -133330,6 +133372,11 @@ mod v1045_native_fx_overlap_pins;
 #[cfg(test)]
 #[path = "ui/v1093_native_synth_scroll_tests.rs"]
 mod v1093_native_synth_scroll_pins;
+
+// v1106: native synth kit pad-velocity clip pins (card t_e64e83c3).
+#[cfg(test)]
+#[path = "ui/v1106_kit_velocity_tests.rs"]
+mod v1106_kit_velocity_pins;
 
 // v1046: native effect window scroll pins (card t_e3f1c6f5).
 #[cfg(test)]

@@ -454,6 +454,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const SMAP_LANE_H: f32 = 24.0;", 1), // v178 TS-023 instrument geometry home (values frozen by v178_instr_grid_single_home)
     ("ui.rs", "const NATIVE_SCROLL_MIN: f32 = 16.0;", 1), // v1093 t_4c63c928: replaces egui's 64-point viewport floor so thumbs can travel
     ("ui.rs", "const NATIVE_SCROLL_WIN_MIN_H: f32 = 88.0;", 1), // v1093 t_4c63c928: one control row plus a fully visible horizontal bar below window chrome
+    ("ui.rs", "const KIT_LIST_MIN_H: f32 = 38.0;", 1), // v1106 t_e64e83c3: synth-kit pad-list floor — one measured pad row (30.2 pt) + float margin, under the 40 pt minimum-window body viewport; pinned by v1106_kitlist_viewport_within_body_viewport
     ("ui.rs", "const SYNTH_WIN_DEF_W: f32 = 500.0;", 1), // v180 card t_bd658af5 synth-window default size home (values frozen by v180_synth_win_default_home); v1093 t_4c63c928: 490 + the 10 pt body-scroll bar lane
     ("ui.rs", "const SYNTH_WIN_DEF_H: f32 = 430.0;", 1), // v180 card t_bd658af5 synth-window default size home (values frozen by v180_synth_win_default_home)
     ("ui.rs", "const SAMPLER_WIN_DEF_W: f32 = 1150.0;", 1), // v180 card t_bd658af5 synth-window default size home (values frozen by v180_synth_win_default_home)
