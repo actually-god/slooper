@@ -40,7 +40,29 @@ const ACTIONS: &[Action] = &[
             .then_some("No clips to select on the arranger. Use Tools to hide or show this icon."),
         run: App::select_all_clips,
     },
+    Action {
+        id: "duplicate",
+        label: "Duplicate",
+        help: "Duplicate the selected clips at the playhead on the target track.",
+        default_visible: false,
+        paint: paint_duplicate,
+        shortcut: |_| Some("Ctrl+D".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
+        run: App::duplicate_selection,
+    },
 ];
+
+fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // The rear sheet peeks out above and to the left of the front sheet.
+    let rear = [at(-5.0, 2.0), at(-5.0, -5.0), at(2.0, -5.0), at(2.0, -2.0)];
+    let front = [at(-2.0, -2.0), at(5.0, -2.0), at(5.0, 5.0), at(-2.0, 5.0), at(-2.0, -2.0)];
+    for edge in rear.windows(2).chain(front.windows(2)) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
+}
 
 impl Action {
     fn visible(&self, app: &App) -> bool {
@@ -98,9 +120,12 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         let disabled_reason = (action.disabled_reason)(app);
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
-            ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
+            let help = disabled_reason.unwrap_or(action.help);
+            ui.label(format!("{}{shortcut}\n{help}\nRight-click to choose visible tools.", action.label));
         };
-        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint, disabled_reason);
+        let response = ui.add_enabled_ui(disabled_reason.is_none(), |ui| {
+            crate::kit::square_icon_button(ui, action.label, hover, action.paint)
+        }).inner;
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
@@ -109,7 +134,10 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                 node.set_description(reason);
             }
         });
-        right_clicked |= response.secondary_clicked();
+        // Disabled icons cannot run commands, but must still offer the picker.
+        right_clicked |= response.secondary_clicked() || (!response.enabled()
+            && response.contains_pointer()
+            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
         if response.clicked() {
             (action.run)(app);
         }
