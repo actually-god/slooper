@@ -1087,6 +1087,15 @@ pub struct Config {
     /// byte-identical until the user resizes.
     #[serde(default = "default_vel_lane_h")]
     pub vel_lane_h: f32,
+    /// v1114 (card t_0bd59dcb): arranger toolbar icon visibility, keyed by the
+    /// stable action IDs of `ui::main_toolbar::ACTIONS` (never labels or
+    /// order). Sparse: only a user choice that differs from the action's
+    /// default is stored, so a missing key (older config) = the initial
+    /// defaults, and an all-hidden toolbar is every ID stored `false`.
+    /// Unknown IDs are dropped on load. Separate from the sample-header
+    /// tool preferences.
+    #[serde(default)]
+    pub main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v268 (t_91a42416): pitch-curve DRAW mode — 0 = continuous (the
     /// smart-fit multi-point curve, the pre-v268 behaviour), 1 = simple
     /// (every stroke commits as ONE curve point: a single segment start
@@ -1490,6 +1499,7 @@ impl Default for Config {
             snap_sub: default_grid_sub(),
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
+            main_toolbar_visibility: Default::default(),
             nb_draw_mode: 0,
             vel_edit_mode: 0,
             auto_draw_mode: 0,
@@ -2593,6 +2603,7 @@ mod tests {
             auto_snap_sub: 8,
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
+            main_toolbar_visibility: Default::default(),
             dir_memo: Default::default(),
             n_tracks: 16,
             shortcuts: vec![Some("R".into()), None, Some("Space".into())],
