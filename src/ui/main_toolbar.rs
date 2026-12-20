@@ -12,6 +12,7 @@ struct Action {
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
+    disabled_reason: fn(&App) -> Option<&'static str>,
     run: fn(&mut App),
 }
 
@@ -23,7 +24,21 @@ const ACTIONS: &[Action] = &[
         default_visible: true,
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
+        disabled_reason: |_| None,
         run: App::split_selection,
+    },
+    Action {
+        id: "redo",
+        label: "Redo",
+        help: "Redo the latest undone project edit (clips, tempo, bindings). The piano roll and curve editors keep their own redo.",
+        default_visible: true,
+        paint: paint_redo,
+        // The history pair is a Ctrl/Cmd combo on the rebindable Redo key.
+        shortcut: |app| {
+            app.short_keys[MidiAction::idx(MidiAction::Redo)].map(|k| format!("Ctrl+{}", key_display(k)))
+        },
+        disabled_reason: |app| app.redo_unavailable().then_some("Nothing to redo."),
+        run: App::redo_project,
     },
 ];
 
@@ -46,6 +61,19 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
 }
 
+/// Curved arrow pointing forward (right), vector strokes only; the mirror of
+/// the Undo icon.
+fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    let path = [(6.0, -2.0), (-3.0, -2.0), (-6.0, 0.0), (-6.0, 3.0), (-3.0, 5.0), (2.0, 5.0)];
+    for w in path.windows(2) {
+        p.line_segment([v(w[0].0, w[0].1), v(w[1].0, w[1].1)], stroke);
+    }
+    p.line_segment([v(6.0, -2.0), v(3.0, -5.0)], stroke);
+    p.line_segment([v(6.0, -2.0), v(3.0, 1.0)], stroke);
+}
+
 #[test]
 fn v1101_toolbar_action_ids_are_unique() {
     let mut ids = std::collections::HashSet::new();
@@ -66,17 +94,24 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             continue;
         }
         let key = (action.shortcut)(app);
+        let disabled_reason = (action.disabled_reason)(app);
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
             ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
         };
-        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint);
+        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint, disabled_reason);
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
             }
         });
-        right_clicked |= response.secondary_clicked();
+        // A disabled icon senses nothing, but its picker must stay reachable.
+        right_clicked |= response.secondary_clicked()
+            || (disabled_reason.is_some()
+                && ui.input(|i| {
+                    i.pointer.button_clicked(egui::PointerButton::Secondary)
+                        && i.pointer.interact_pos().is_some_and(|p| response.rect.contains(p))
+                }));
         if response.clicked() {
             (action.run)(app);
         }
