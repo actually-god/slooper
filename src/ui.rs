@@ -11929,6 +11929,21 @@ impl App {
                     egui::Stroke::new(1.0, COL_SE_SRC_TICK),
                 );
                 let stretch_x = x_of((out_len as f64).min(domain));
+                // v1096: the gap between the source end and the edited end is
+                // filled (waveform tint, dimmed - no new token) so shortening
+                // / lengthening reads as WHICH SIDE the edited end sits; no
+                // gap = equal duration.
+                if (stretch_x - src_x).abs() >= 1.0 {
+                    let (a, b) = (stretch_x.min(src_x), stretch_x.max(src_x));
+                    p.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(a, strip.center().y - 2.0),
+                            egui::pos2(b, strip.center().y + 2.0),
+                        ),
+                        0.0,
+                        COL_SE_WAVE.gamma_multiply(0.4),
+                    );
+                }
                 // v592: the marker (2 px line + r4.5 dot) is DRAWN inside the
                 // strip even when its x sits on the strip edge; the hit-test
                 // keeps the true `stretch_x`.
@@ -11936,14 +11951,18 @@ impl App {
                 // v592: the two strip captions are placed by ONE pure layout
                 // (`se_strip_labels`) so neither can sit under the stretch
                 // marker, run past the window clip, or collide with the other.
-                let readout = format!("{:.2}s  \u{d7}{:.2}", out_len as f64 / sr, ed.stretch);
+                // v1096 (card t_00aca723): the strip is a LABELED duration
+                // comparison on the canvas's own time scale: the grey tick is
+                // the source end, the blue marker the edited end, the ratio
+                // is spelled out and equality says so.
+                let (src_txt, readout) = se_strip_captions(src_len as f64 / sr, out_len as f64 / sr, ed.stretch);
                 let rd_w = p.layout_no_wrap(readout.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
-                let src_w = p.layout_no_wrap("src".into(), egui::FontId::proportional(9.0), COL_SE_SRC_TXT).size().x;
+                let src_w = p.layout_no_wrap(src_txt.clone(), egui::FontId::proportional(9.0), COL_SE_SRC_TXT).size().x;
                 let (rd_r, src_r) = se_strip_labels(strip, src_x, marker_x, rd_w, src_w);
                 p.text(
                     src_r.left_center(),
                     egui::Align2::LEFT_CENTER,
-                    "src",
+                    src_txt,
                     egui::FontId::proportional(9.0),
                     COL_SE_SRC_TXT,
                 );
@@ -12021,7 +12040,14 @@ impl App {
                                 // pitch stage is untouched during this drag,
                                 // so scaling `stretch` by target/current lands
                                 // the exact target regardless of pitch state.
-                                let target = t_of(pos.x.clamp(rect.min.x, rect.max.x)).max(domain * 0.01);
+                                // v1096: only the LOW end clamps to the
+                                // canvas. At x1 the marker sits ON the right
+                                // edge (domain = max(source, edited)), so the
+                                // old upper clamp trapped the drag and
+                                // lengthening was unreachable by gesture.
+                                // The drag keeps tracking past the edge; the
+                                // x4 cap below still bounds the result.
+                                let target = t_of(pos.x.max(rect.min.x)).max(domain * 0.01);
                                 let f = target / (out_len.max(1) as f64);
                                 ed.stretch = (e0.stretch as f64 * f).clamp(0.25, 4.0) as f32;
                             }
@@ -12032,7 +12058,7 @@ impl App {
                     self.se_drag = None;
                 }
                 resp.on_hover_text(
-                    "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} mint line = pitch \u{b7} amber dots = bend start/end \u{b7} strip marker = stretch length",
+                    "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} mint line = pitch \u{b7} amber dots = bend start/end \u{b7} strip: grey tick = source end, blue marker = edited end (drag it left to shorten, right / past the edge to lengthen)",
                 );
                 self.se_geom = Some(geom);
                 // ---- precision controls (unchanged contract) ---------------
@@ -12063,7 +12089,7 @@ impl App {
                     )
                         // v178 (TS-023): the strip marker mirrors this
                         // slider — the hover ties them together.
-                        .on_hover_text("length without pitch: \u{d7}1.00 = as-is; drag the strip marker for the same edit");
+                        .on_hover_text("duration ratio, edited \u{f7} source: below \u{d7}1.00 shortens, above lengthens, \u{d7}1.00 = as-is; drag the strip's blue edited-end marker for the same edit");
                     ui.checkbox(&mut ed.preserve_pitch, "keep pitch")
                         .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
                 });
@@ -32033,6 +32059,18 @@ fn se_label_y(canvas: egui::Rect, y: f32) -> f32 {
     let up = y - 8.0;
     let c = if up < canvas.min.y + 7.0 { y + 8.0 } else { up };
     c.clamp(canvas.min.y + 7.0, canvas.max.y - 19.0)
+}
+
+/// v1096 (card t_00aca723): the stretch strip's two labeled captions as
+/// `(source, edited)`: `source 1.23s` and `edited 0.61s  x0.50`; an unstretched
+/// sample reads `edited 1.23s  x1.00 = source`.
+fn se_strip_captions(src_s: f64, edited_s: f64, stretch: f32) -> (String, String) {
+    let eq = (stretch - 1.0).abs() < 0.005 && (edited_s - src_s).abs() < 0.005;
+    let tail = if eq { " = source" } else { "" };
+    (
+        format!("source {src_s:.2}s"),
+        format!("edited {edited_s:.2}s  \u{d7}{stretch:.2}{tail}"),
+    )
 }
 
 /// v592: placement of the two stretch-strip captions as `(readout, src)`
@@ -82455,6 +82493,53 @@ mod tests {
         );
     }
 
+    /// v1096 (card t_00aca723): from x1 the strip marker sits ON the canvas
+    /// right edge; the old upper clamp made lengthening unreachable by the
+    /// gesture. Dragging it past the edge now lengthens, and left shortens -
+    /// both sides of x1 reachable, ratio inside the unchanged 0.25..=4 range.
+    #[test]
+    fn v1096_stretch_marker_reaches_both_sides_of_x1() {
+        for (dx, longer) in [(70.0f32, true), (-70.0, false)] {
+            let mut app = headless_app("v1096drag");
+            let ctx = egui::Context::default();
+            let key = v63_open_editor(&mut app, &ctx, "v1096drag");
+            let g = app.se_geom.expect("geometry");
+            assert!((app.sample_edits.get(&key).map(|e| e.stretch).unwrap_or(1.0) - 1.0).abs() < 1e-6, "starts at x1");
+            let from = egui::pos2(g.stretch_x - 3.0, g.strip.center().y);
+            v63_drag(&mut app, &ctx, from, egui::pos2(from.x + dx, from.y));
+            let st = app.sample_edits[&key].stretch;
+            if longer {
+                assert!(st > 1.05 && st <= 4.0, "dragged past the right edge lengthens: x{st}");
+            } else {
+                assert!(st < 0.95 && st >= 0.25, "dragged left shortens: x{st}");
+            }
+        }
+    }
+
+    /// v1096: the strip carries LABELED durations + the explicit ratio, and
+    /// equality is spelled out; shortened/lengthened captions carry no
+    /// equality tail.
+    #[test]
+    fn v1096_stretch_strip_captions_are_labeled() {
+        let (s, e) = se_strip_captions(1.234, 1.234, 1.0);
+        assert_eq!(s, "source 1.23s");
+        assert_eq!(e, "edited 1.23s  \u{d7}1.00 = source");
+        let (_, e) = se_strip_captions(1.0, 0.5, 0.5);
+        assert_eq!(e, "edited 0.50s  \u{d7}0.50");
+        let (_, e) = se_strip_captions(1.0, 2.0, 2.0);
+        assert_eq!(e, "edited 2.00s  \u{d7}2.00");
+        // painted in the real window at the default open
+        let mut app = headless_app("v1096cap");
+        let ctx = egui::Context::default();
+        let _key = v63_open_editor(&mut app, &ctx, "v1096cap");
+        let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        assert!(texts.iter().any(|(t, _, _)| t.starts_with("source ") && t.ends_with('s')), "source caption painted");
+        assert!(
+            texts.iter().any(|(t, _, _)| t.starts_with("edited ") && t.contains("\u{d7}1.00 = source")),
+            "edited caption with ratio + equality painted"
+        );
+    }
+
     /// R4 half-two: "reset" restores pristine data AND pushes it (the
     /// engine table must never keep a stale edited snapshot).
     #[test]
@@ -82695,7 +82780,7 @@ mod tests {
                     .cloned()
                     .collect();
                 assert!(zone.iter().any(|(t, _, _)| t.ends_with('s') && t.contains("0.")), "{tag}: grid captions painted");
-                assert!(zone.iter().any(|(t, _, _)| t == "src"), "{tag}: strip src caption painted");
+                assert!(zone.iter().any(|(t, _, _)| t.starts_with("source ")), "{tag}: strip source caption painted");
                 for (t, r, clip) in &zone {
                     assert!(cv.contains_rect(*r) || st.contains_rect(*r), "{tag}: caption {t:?} {r:?} leaves canvas {cv:?} / strip {st:?}");
                     assert!(clip.contains_rect(*r), "{tag}: caption {t:?} {r:?} is clipped by the window clip {clip:?}");
@@ -82776,7 +82861,7 @@ mod tests {
     const V592_SIZES: [(&str, f32, f32); 3] = [("default", 1440.0, 853.0), ("fold853", 853.0, 600.0), ("min", 560.0, 380.0)];
 
     fn v592_cap<'a>(zone: &'a [(String, egui::Rect, egui::Rect)], t: &str) -> &'a (String, egui::Rect, egui::Rect) {
-        zone.iter().find(|(x, _, _)| x == t).unwrap_or_else(|| panic!("caption {t:?} painted"))
+        zone.iter().find(|(x, _, _)| x == t || (t == "src" && x.starts_with("source "))).unwrap_or_else(|| panic!("caption {t:?} painted"))
     }
 
     /// v592 pair 1: pitch dot x bend-end dot (both on the zero axis at the
@@ -82903,7 +82988,7 @@ mod tests {
     fn v592_strip_labels_layout_total() {
         for w in [666.0f32, 546.0, 300.0] {
             let strip = egui::Rect::from_min_size(egui::pos2(23.0, 291.0), egui::vec2(w, 18.0));
-            let (rd_w, src_w) = (48.0f32, 11.3f32);
+            let (rd_w, src_w) = (118.0f32, 56.0f32); // v1096: "edited 1.23s  x1.00 = source" / "source 1.23s"
             let mut x = 0.0;
             while x <= 1.0 {
                 for y in [0.0f32, 0.1, 0.5, 0.9, 1.0] {
