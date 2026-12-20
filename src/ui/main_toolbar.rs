@@ -10,11 +10,9 @@ struct Action {
     label: &'static str,
     help: &'static str,
     default_visible: bool,
-    // Visibility is a user preference; availability is the live command state.
-    available: fn(&App) -> bool,
-    unavailable: &'static str,
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
+    disabled_reason: fn(&App) -> Option<&'static str>,
     run: fn(&mut App),
 }
 
@@ -24,10 +22,9 @@ const ACTIONS: &[Action] = &[
         label: "Split",
         help: "Split the selected clip(s) at the playhead. The two halves keep playing seamlessly.",
         default_visible: true,
-        available: |_| true,
-        unavailable: "",
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
+        disabled_reason: |_| None,
         run: App::split_selection,
     },
     Action {
@@ -35,13 +32,34 @@ const ACTIONS: &[Action] = &[
         label: "Cut",
         help: "Copy the selected clip(s) to the clip clipboard, then remove them from the arrangement. Rack audio files stay; Ctrl+Z restores them.",
         default_visible: false,
-        available: |app| !app.sel_clips.is_empty(),
-        unavailable: "Select clips to cut first.",
         paint: paint_cut,
         shortcut: |_| Some("Ctrl+X".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips to cut first."),
         run: App::clipboard_cut,
     },
+    Action {
+        id: "duplicate",
+        label: "Duplicate",
+        help: "Duplicate the selected clips at the playhead on the target track.",
+        default_visible: false,
+        paint: paint_duplicate,
+        shortcut: |_| Some("Ctrl+D".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
+        run: App::duplicate_selection,
+    },
 ];
+
+fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // The rear sheet peeks out above and to the left of the front sheet.
+    let rear = [at(-5.0, 2.0), at(-5.0, -5.0), at(2.0, -5.0), at(2.0, -2.0)];
+    let front = [at(-2.0, -2.0), at(5.0, -2.0), at(5.0, 5.0), at(-2.0, 5.0), at(-2.0, -2.0)];
+    for edge in rear.windows(2).chain(front.windows(2)) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
+}
 
 impl Action {
     fn visible(&self, app: &App) -> bool {
@@ -91,20 +109,25 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             continue;
         }
         let key = (action.shortcut)(app);
-        let available = (action.available)(app);
+        let disabled_reason = (action.disabled_reason)(app);
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
-            let why = if available { String::new() } else { format!("\n{}", action.unavailable) };
-            ui.label(format!("{}{shortcut}\n{}{why}\nRight-click to choose visible tools.", action.label, action.help));
+            let help = disabled_reason.unwrap_or(action.help);
+            ui.label(format!("{}{shortcut}\n{help}\nRight-click to choose visible tools.", action.label));
         };
-        let response = crate::kit::square_icon_button(ui, action.label, available, hover, action.paint);
+        let response = ui.add_enabled_ui(disabled_reason.is_none(), |ui| {
+            crate::kit::square_icon_button(ui, action.label, hover, action.paint)
+        }).inner;
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
             }
         });
-        right_clicked |= response.secondary_clicked();
-        if available && response.clicked() {
+        // Disabled icons cannot run commands, but must still offer the picker.
+        right_clicked |= response.secondary_clicked() || (!response.enabled()
+            && response.contains_pointer()
+            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
+        if response.clicked() {
             (action.run)(app);
         }
     }
