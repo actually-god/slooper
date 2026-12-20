@@ -25,6 +25,8 @@ fn v1107_icon(app: &mut App, ctx: &egui::Context, name: &str) -> Option<(egui::R
 
 fn v1107_app(tag: &str) -> (App, egui::Context) {
     let (mut app, ctx) = v1101_toolbar_app(tag);
+    // Copy is opt-in: enable it the way the picker stores it.
+    app.main_toolbar_visibility.insert("copy".to_owned(), true);
     // A second clip on track 1, 1000 samples right of the first.
     let a = app.arr.tracks[0].lanes[0].clips[0].asset;
     app.arr.insert(1, 0, Clip::new(a, 1_000));
@@ -41,7 +43,7 @@ fn v1107_clip_snapshot(app: &App) -> Vec<Vec<(u32, u64, u64)>> {
 #[test]
 fn v1107_toolbar_copy_icon_keeps_group_offsets_without_touching_clips() {
     let (mut app, ctx) = v1107_app("v1107-copy");
-    let (r, key, vector) = v1107_icon(&mut app, &ctx, "Copy").expect("Copy icon visible by default");
+    let (r, key, vector) = v1107_icon(&mut app, &ctx, "Copy").expect("Copy icon shown once enabled");
     assert!((r.width() - r.height()).abs() < 0.1 && vector, "square vector icon: {r:?}");
     assert_eq!(key.as_deref(), Some("Ctrl+C"));
     let before = v1107_clip_snapshot(&app);
@@ -83,10 +85,10 @@ fn v1107_toolbar_copy_hides_independently_and_keeps_the_original_command() {
     let row = painted_text_rect(&ctx, &mut app, "Copy").expect("checklist row");
     v1101_toolbar_click(&mut app, &ctx, row.center(), Primary);
     assert!(v1107_icon(&mut app, &ctx, "Copy").is_none(), "Copy hidden");
+    assert!(!app.main_toolbar_visibility.contains_key("copy"), "hiding returns to the opt-in default");
     assert!(v1107_icon(&mut app, &ctx, "Split").is_some(), "Split unaffected");
     assert!(app.clipboard.is_none(), "the checkbox does not copy");
     assert!(app.status.contains("Copy hidden"), "visibility echo: {:?}", app.status);
-    assert_eq!(app.main_toolbar_visibility.get("copy"), Some(&false));
     // Original routes still work while hidden.
     app.sel_clips = vec![(0, 0, 0)];
     app.fire_midi_action(MidiAction::CopyClips);
@@ -103,5 +105,5 @@ fn v1107_toolbar_copy_hides_independently_and_keeps_the_original_command() {
     let row = painted_text_rect(&ctx, &mut app, "Copy").expect("reopened checklist");
     v1101_toolbar_click(&mut app, &ctx, row.center(), Primary);
     assert!(v1107_icon(&mut app, &ctx, "Copy").is_some());
-    assert!(!app.main_toolbar_visibility.contains_key("copy"), "default removes the override");
+    assert_eq!(app.main_toolbar_visibility.get("copy"), Some(&true));
 }
