@@ -15223,9 +15223,33 @@ impl App {
             egui::Id::new("drum_machine_window"),
             |w| w.resizable(true).default_width(760.0),
             true,
-            |app, ui| app.drum_win_body(ui),
+            |app, ui| app.drum_win_scrolled(ui),
         );
         self.show_drums = open;
+    }
+
+    /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the DRUM MACHINE
+    /// body (toolbar row + step grid + footer note) rides ONE shared
+    /// `kit::solid_scroll` (law 6, the v1071/v1073 idiom): at the 80x70 float
+    /// floor the toolbar's trailing buttons (clear all / commit to track) and
+    /// the footer clipped out of reach with no bar (the grid itself already
+    /// scrolls, v178). Bars paint ONLY on overflow; the inner grid area keeps
+    /// its bounded scroll. Float window AND docked panel share this entry.
+    fn drum_win_scrolled(&mut self, ui: &mut egui::Ui) {
+        if !ui.available_size().is_finite() {
+            return self.drum_win_body(ui);
+        }
+        let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt("drum_body_scroll").auto_shrink([false, false]),
+            |ui| {
+                ui.set_max_width(w);
+                self.drum_win_body(ui)
+            },
+        );
+        // Published for the v1093 pin: (content size, viewport size).
+        publish_scroll_extent(ui.ctx(), DRUM_SCROLL_EXTENT, &out);
     }
 
     /// v39: MASTER OUT — the pro master section, mirroring the meter
@@ -24808,11 +24832,38 @@ impl App {
                 })
             },
             true,
-            |app, ui| app.synth_sliders_body(ui, t),
+            |app, ui| app.synth_sliders_scrolled(ui, t),
         );
         if !open {
             self.synth_win = None;
         }
+    }
+
+    /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the synth /
+    /// sampler window body (`synth_sliders_body`: preset bar, sliders, sampler
+    /// picker + drop zone + key map, drum-kit chrome) rides ONE shared
+    /// `kit::solid_scroll` (law 6, the v1071 chain / v1073 rack idiom): at the
+    /// 80x70 float floor everything below the first rows used to clip out of
+    /// reach with no bar. Bars paint ONLY on overflow (VisibleWhenNeeded: none
+    /// at the default open); the width is fenced by the bar's allocated width.
+    /// The inner areas (kit pad list, sampler key map) keep their own bounded
+    /// scrolls. An unbounded region paints straight through (`body_clipped`).
+    /// Floating window AND docked panel share this entry (`dyn_body`).
+    fn synth_sliders_scrolled(&mut self, ui: &mut egui::Ui, t: usize) {
+        if !ui.available_size().is_finite() {
+            return self.synth_sliders_body(ui, t);
+        }
+        let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| a.id_salt(("synth_body_scroll", t)).auto_shrink([false, false]),
+            |ui| {
+                ui.set_max_width(w);
+                self.synth_sliders_body(ui, t)
+            },
+        );
+        // Published for the v1093 pin: (content size, viewport size).
+        publish_scroll_extent(ui.ctx(), SYNTH_SCROLL_EXTENT, &out);
     }
 
     /// v35: synth slider body — ONE body shared by the floating window
@@ -33346,6 +33397,10 @@ const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
 /// v1071 (card t_6011f1f7): ctx temp-data key of the MIXER CHAIN body scroll
 /// extent (content, viewport), read by the v1071 pin.
 const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
+/// v1093 (card t_4c63c928): ctx temp-data keys of the native SYNTH/SAMPLER body
+/// and DRUM MACHINE body scroll extents (content, viewport), read by the v1093 pin.
+const SYNTH_SCROLL_EXTENT: &str = "synth_scroll_extent";
+const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
 /// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
 /// outer viewport height published for the folder list's fill height, and the
 /// (content, viewport) extent read by the v1073 pin.
@@ -35108,9 +35163,9 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         // restore cycle; `true` = no floating chrome (the dock paints).
         DynKind::Roll => app.roll_pass(ui, idx, true),
         DynKind::Auto => app.auto_pass(ui, idx, true),
-        DynKind::Drums => app.drum_win_body(ui),
+        DynKind::Drums => app.drum_win_scrolled(ui),
         DynKind::Master => app.master_out_body(ui),
-        DynKind::Synth(t) => app.synth_sliders_body(ui, t),
+        DynKind::Synth(t) => app.synth_sliders_scrolled(ui, t),
         DynKind::Fx(t, r) => app.fx_editor_body(ui, t, r),
         // W8b p2-b: native (embedded Win32) editor chrome — the SAME body
         // the float owner draws; the container rect is recorded here and
@@ -133043,6 +133098,11 @@ mod v1034_native_fx_header_pins;
 #[cfg(test)]
 #[path = "ui/v1045_native_fx_overlap_tests.rs"]
 mod v1045_native_fx_overlap_pins;
+
+// v1093: native synth/sampler/drum window scroll pins (card t_4c63c928).
+#[cfg(test)]
+#[path = "ui/v1093_native_synth_scroll_tests.rs"]
+mod v1093_native_synth_scroll_pins;
 
 // v1046: native effect window scroll pins (card t_e3f1c6f5).
 #[cfg(test)]
