@@ -702,7 +702,12 @@ pub(crate) fn square_icon_button(
     paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let response = ui.add(egui::Button::new(()).min_size(size)).on_hover_ui(hover);
+    let response = ui.add(egui::Button::new(()).min_size(size));
+    let response = if response.enabled() {
+        response.on_hover_ui(hover)
+    } else {
+        response.on_disabled_hover_ui(hover)
+    };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
     if ui.is_rect_visible(response.rect) {
         let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
