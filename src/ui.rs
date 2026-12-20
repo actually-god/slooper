@@ -78380,6 +78380,8 @@ mod tests {
         );
     }
 
+    include!("ui/v1120_toolbar_paint_tests.rs");
+
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
     // (FL paint-tool style), Shift+RMB DRAG sweep-deletes, distinct cursors,
@@ -132830,7 +132832,6 @@ mod tests {
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
-    include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1121_toolbar_rack_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
