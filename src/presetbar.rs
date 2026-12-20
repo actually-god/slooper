@@ -333,14 +333,15 @@ pub enum PresetBarAction {
 
 /// Render one bar row: [label] [name box] [save] [load picker] [reset].
 /// `name` is bound directly to the caller's field (the box commits live);
-/// `presets` is the caller's cached list (it refreshes it after Save /
-/// Delete, exactly like the retired per-site copies did).
+/// `presets` is the caller's cached list (it refreshes after Save/Delete).
+/// `after_reset` adds surface-specific controls to the same flow row.
 pub fn render(
     ui: &mut egui::Ui,
     salt: egui::Id,
     spec: &PresetBarSpec<'_>,
     name: &mut String,
     presets: &[String],
+    after_reset: impl FnOnce(&mut egui::Ui),
 ) -> Option<PresetBarAction> {
     let mut act: Option<PresetBarAction> = None;
     ui.horizontal(|ui| {
@@ -419,6 +420,9 @@ pub fn render(
                 act = Some(PresetBarAction::Reset);
             }
         }
+        // v1086: the kit surface adds its own trailing control through the
+        // SAME row (shared renderer; the other four bars pass `|_| {}`).
+        after_reset(ui);
     });
     act
 }

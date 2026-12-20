@@ -7730,6 +7730,7 @@ impl App {
                 &spec,
                 &mut self.params_preset_name,
                 &self.params_presets,
+                |_| {},
             ) {
                 match act {
                     crate::presetbar::PresetBarAction::Save => do_save = true,
@@ -24152,6 +24153,7 @@ impl App {
                 &spec,
                 &mut self.smap_preset_name,
                 &presets,
+                |_| {},
             ) {
                 match act {
                     crate::presetbar::PresetBarAction::Save => self.sampler_preset_save(t),
@@ -24914,6 +24916,7 @@ impl App {
                 &spec,
                 &mut self.synth_preset_name,
                 &self.synth_presets,
+                |_| {},
             ) {
                 match act {
                     crate::presetbar::PresetBarAction::Save => self.synth_preset_save(t),
@@ -25113,12 +25116,23 @@ impl App {
             compact: false,
             label_width: 0.0,
         };
+        let full = self.kit(t).len() >= DRUM_MAX_PADS;
+        let mut add_pad = false;
         if let Some(act) = crate::presetbar::render(
             ui,
             egui::Id::new(("kit_preset_pick", t)),
             &spec,
             &mut self.kit_preset_name,
             &self.kit_presets,
+            |ui| {
+                // v1086: keep the action outside the clipped pad list,
+                // in the same flow row as the other kit controls.
+                add_pad = ui
+                    .add_enabled(!full, egui::Button::new("+ add pad"))
+                    .on_hover_text("Add a drum track row (max 16)")
+                    .on_disabled_hover_text("kit is full (16 pads maximum)")
+                    .clicked();
+            },
         ) {
             match act {
                 crate::presetbar::PresetBarAction::Save => self.kit_preset_save(t),
@@ -25143,13 +25157,7 @@ impl App {
         let mut kit_changed = false;
         let mut remove_pad: Option<usize> = None;
         self.kit_drop_rects.retain(|(tt, _, _)| *tt != t);
-        // v44 R1: the pad list SCROLLS so the "+ add pad" control stays
-        // reachable when the window is too small for every row (HEAD let
-        // the whole window auto-grow instead). Inside a window body the
-        // available extent is INFINITE (the window's own scroll), so the
-        // viewport is bounded explicitly: everything but the label row,
-        // the toolbar and the add-row, floored so tiny frames still show
-        // a strip of pads.
+        // Bound the scrollable pad list independently of the toolbar.
         let pad_list_h = (ui.available_height() - 150.0).max(88.0);
         egui::ScrollArea::vertical()
             .id_salt(("kitlist", t))
@@ -25359,39 +25367,28 @@ impl App {
                     }
                 }
             });
-        ui.horizontal(|ui| {
-            let full = kit.len() >= DRUM_MAX_PADS;
-            if ui
-                .add_enabled(!full, egui::Button::new("+ add pad"))
-                .on_hover_text(if full {
-                    "kit is full (16 pads maximum)"
-                } else {
-                    "Add a drum track row (max 16)"
-                })
-                .clicked()
-                && !full
-            {
-                kit.push(DrumPad {
-                    name: format!("Pad {}", kit.len() + 1),
-                    asset_path: String::new(),
-                    asset: None,
-                    vel: 100,
-                    muted: false,
-                });
-                kit_changed = true;
-                // v178 (TS-023): a silent new row at the list bottom can
-                // sit below the fold — echo the add + the pad count.
-                self.status = format!(
-                    "drum kit: added a pad \u{b7} {} of {DRUM_MAX_PADS}",
-                    kit.len()
-                );
-            }
-            ui.label(
-                RichText::new(format!("{} / {DRUM_MAX_PADS} pads", kit.len()))
-                    .weak()
-                    .small(),
+        // Apply the staged click after painting the list, as before.
+        if add_pad && kit.len() < DRUM_MAX_PADS {
+            kit.push(DrumPad {
+                name: format!("Pad {}", kit.len() + 1),
+                asset_path: String::new(),
+                asset: None,
+                vel: 100,
+                muted: false,
+            });
+            kit_changed = true;
+            // v178 (TS-023): a silent new row at the list bottom can
+            // sit below the fold — echo the add + the pad count.
+            self.status = format!(
+                "drum kit: added a pad \u{b7} {} of {DRUM_MAX_PADS}",
+                kit.len()
             );
-        });
+        }
+        ui.label(
+            RichText::new(format!("{} / {DRUM_MAX_PADS} pads", kit.len()))
+                .weak()
+                .small(),
+        );
         if let Some(p) = remove_pad {
             // v178 (TS-023): a whole row vanishing needs naming (which
             // pad left, and that its grid row went with it).
@@ -31288,6 +31285,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                             let roster: Vec<usize> = (4..win_count(app))
                                 .filter(|&i| {
                                     !matches!(app.dyn_wins[i - 4].kind, DynKind::Drums | DynKind::Master)
+                                        // v1083 (card t_d703de12): a CLOSED row with no
+                                        // reopen route is a dead unchecked box — hide it;
+                                        // open rows keep their close checkbox.
+                                        && !win_unreachable(app, i)
                                 })
                                 .collect();
                             if !roster.is_empty() {
@@ -33161,6 +33162,17 @@ fn win_visible(app: &App, idx: usize) -> bool {
         3 => app.show_mixer,
         _ => dyn_open(app, app.dyn_wins[idx - 4].kind),
     }
+}
+/// v1083 (card t_d703de12): a CLOSED dynamic window that no toggle can
+/// reopen (needs its live plugin/editor instance, which is gone). The ONE
+/// predicate behind both the Ctrl+K roster and the Windows popup roster.
+fn win_unreachable(app: &App, idx: usize) -> bool {
+    if idx < 4 || win_visible(app, idx) {
+        return false;
+    }
+    let key = app.dyn_wins[idx - 4].kind.key();
+    let head = key.split(':').next().unwrap_or("");
+    !crate::config::WinLayout::reopenable(head)
 }
 fn set_visible(app: &mut App, idx: usize, v: bool) {
     let changed = win_visible(app, idx) != v;
@@ -35601,14 +35613,11 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     for i in 0..win_count(app) {
         let vis = win_visible(app, i);
         let t = win_title(app, i);
-        if i >= 4 {
-            let key = app.dyn_wins[i - 4].kind.key();
-            let head = key.split(':').next().unwrap_or("");
-            // Opening a plugin-specific window needs its live target —
-            // only offer what a toggle can honestly deliver.
-            if !vis && !crate::config::WinLayout::reopenable(head) {
-                continue;
-            }
+        // Opening a plugin-specific window needs its live target — only
+        // offer what a toggle can honestly deliver (v1081: the Windows
+        // popup roster shares this one predicate).
+        if win_unreachable(app, i) {
+            continue;
         }
         cmds.push((
             format!("{} {t}", if vis { "hide window" } else { "show window" }),
@@ -40423,6 +40432,13 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// Place a column caption or readout on the tray's x axis. This child is
+/// outside the row flow: only the reserved band contributes to layout.
+fn mix_tray_label(ui: &mut egui::Ui, cell: egui::Rect, x: f32, text: RichText) {
+    let rect = cell.translate(egui::vec2(x - cell.center().x, 0.0));
+    ui.place(rect, egui::Label::new(text.monospace().small()).selectable(false));
+}
+
 /// One channel column of the mix page. All rows FIXED size and
 /// identical in every column → headers, faders and pan rows align
 /// across the page exactly (goal 4).
@@ -40599,37 +40615,13 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     let (vshow, vauto) = level_shown(app, t, KIND_VOL);
     let (gshow, gauto) = level_shown(app, t, KIND_GAIN);
     let auto_col = crate::kit::active_palette().auto;
-    ui.horizontal(|ui| {
+    // Reserve the existing caption band. The fader responses below supply
+    // the x anchors for both label rows without changing the trays or their
+    // clipping at short heights (v388).
+    let caps = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        ui.add_sized(
-            [52.0, 12.0],
-            egui::Label::new(
-                RichText::new(if vauto { "auto" } else { "vol" })
-                    .monospace()
-                    .small()
-                    .color(if vauto {
-                        auto_col
-                    } else {
-                        ui.visuals().noninteractive().text_color()
-                    }),
-            )
-            .selectable(false),
-        );
-        ui.add_sized(
-            [36.0, 12.0],
-            egui::Label::new(
-                RichText::new(if gauto { "auto" } else { "gain" })
-                    .monospace()
-                    .small()
-                    .color(if gauto {
-                        auto_col
-                    } else {
-                        ui.visuals().noninteractive().text_color()
-                    }),
-            )
-            .selectable(false),
-        );
-    });
+        [52.0, 36.0].map(|width| ui.allocate_space(egui::vec2(width, 12.0)).1)
+    }).inner;
     // Reserve the rows that come AFTER the faders: dB readouts (14) +
     // pan slider (18) + pan readout (14) + send gain row (18) + send pan
     // row (18) [v99] + chips (20) + route row (18) [v197] + spacing slack.
@@ -40706,39 +40698,25 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         );
     }
     let tcol = ui.visuals().noninteractive().text_color();
-    ui.horizontal(|ui| {
+    let readouts = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let vtxt = if vauto {
-            "auto".to_string()
-        } else {
-            format!("{:>5}", db_num(vol_amp(vshow)))
-        };
-        let gtxt = if gauto {
-            "auto".to_string()
-        } else {
-            format!("{:>3}", db_num(gain_amp(gshow)))
-        };
-        ui.add_sized(
-            [52.0, 14.0],
-            egui::Label::new(
-                RichText::new(vtxt)
-                    .monospace()
-                    .small()
-                    .color(if vauto { auto_col } else { tcol }),
-            )
-            .selectable(false),
-        );
-        ui.add_sized(
-            [36.0, 14.0],
-            egui::Label::new(
-                RichText::new(gtxt)
-                    .monospace()
-                    .small()
-                    .color(if gauto { auto_col } else { tcol }),
-            )
-            .selectable(false),
-        );
-    });
+        [52.0, 36.0].map(|width| ui.allocate_space(egui::vec2(width, 14.0)).1)
+    }).inner;
+    let [vol_x, gain_x] = [rv.rect.center().x, rg.rect.center().x];
+    for (cell, x, text, auto) in [
+        (caps[0], vol_x, if vauto { "auto" } else { "vol" }, vauto),
+        (caps[1], gain_x, if gauto { "auto" } else { "gain" }, gauto),
+    ] {
+        mix_tray_label(ui, cell, x, RichText::new(text).color(if auto { auto_col } else { tcol }));
+    }
+    let vtxt = if vauto { "auto".to_string() } else { db_num(vol_amp(vshow)) };
+    let gtxt = if gauto { "auto".to_string() } else { db_num(gain_amp(gshow)) };
+    for (cell, x, text, auto) in [
+        (readouts[0], vol_x, vtxt, vauto),
+        (readouts[1], gain_x, gtxt, gauto),
+    ] {
+        mix_tray_label(ui, cell, x, RichText::new(text).color(if auto { auto_col } else { tcol }));
+    }
     let (pshow, pauto) = level_shown(app, t, KIND_PAN);
     let mut pv = pshow;
     let rp = App::skin_scope(ui, "fader", |ui| {
@@ -42664,15 +42642,13 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.vst_rescan();
     }
     let cur = app.track_synth[t].clone().unwrap_or_default();
-    ui.label(RichText::new("Synthesizers (click binds to this track):").strong());
+    ui.label(crate::kit::section_title("Synthesizers (click binds to this track):"));
     // v76 R1a: an in-flight scan says so even when cached rows already
     // fill the list.
     if app.vst_scan_rx.is_some() {
-        ui.label(
-            RichText::new("scanning plugin folders\u{2026} instruments appear as they are found")
-                .weak()
-                .small(),
-        );
+        ui.label(crate::kit::dialog_note(
+            "scanning plugin folders\u{2026} instruments appear as they are found",
+        ));
     }
     // (tag, label, stem-to-bind, on-disk file for the row's identity) for
     // every choice: the default, every script synth, every scanned plugin
@@ -42766,16 +42742,12 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 }
             }
             if n_rows <= 2 {
-                ui.label(
-                    RichText::new(if scanning {
-                        "scanning plugin folders\u{2026}"
-                    } else {
-                        "(only script synths found \u{2014} drop a VST instrument into \
+                ui.label(crate::kit::dialog_note(if scanning {
+                    "scanning plugin folders\u{2026}"
+                } else {
+                    "(only script synths found \u{2014} drop a VST instrument into \
                                  one of the folders below, or add its folder there)"
-                    })
-                    .weak()
-                    .small(),
-                );
+                }));
             }
             if let Some(stem) = pick {
                 // set_track_synth_stem auto-opens the plugin's GUI
@@ -42788,27 +42760,22 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let failed = app.vst_scan.iter().filter(|e| e.error.is_some()).count();
     if failed > 0 {
         ui.label(
-            RichText::new(format!(
+            crate::kit::dialog_note(format!(
                 "{failed} plugin file(s) failed to open \u{2014} the MIXER CHAIN \
                  window\u{2019}s \"+ VST plugin\" list names them"
             ))
-            .color(crate::kit::active_palette().danger)
-            .small(),
+            .color(crate::kit::active_palette().danger),
         );
     }
-    ui.label(
-        RichText::new(
-            "[rust] native synth script (compiled Rust, in the script folder) \u{2014} \
+    ui.label(crate::kit::dialog_note(
+        "[rust] native synth script (compiled Rust, in the script folder) \u{2014} \
                      [vst2] / [vst3] / [clap] plugin instrument (a plugin file in one of the plugin \
                      folders). A border marks the synth this track is playing.",
-        )
-        .weak()
-        .small(),
-    );
+    ));
     ui.separator();
 
     // --- where synthesizers live ----------------------------------
-    ui.label(RichText::new("Synth script folder (native Rust):").strong());
+    ui.label(crate::kit::section_title("Synth script folder (native Rust):"));
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(app.synth_registry.dir().display().to_string())
@@ -42816,7 +42783,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 .small(),
         );
         if ui
-            .small_button("Rescan scripts")
+            .button("Rescan scripts")
             .on_hover_text("Re-scan and re-compile the synth script folder")
             .clicked()
         {
@@ -42831,7 +42798,10 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                  {}.",
                 fx::rustc_install_hint()
             ))
-            .color(Color32::YELLOW),
+            .color(crate::kit::legible(
+                ui.visuals(),
+                crate::kit::active_palette().warn,
+            )),
         );
     }
     // v1066 (card t_add6f3ce): the plugin-folder list is managed IN PLACE —
@@ -42881,12 +42851,7 @@ fn plugin_folders_block(
     });
     if show_defaults {
         for d in crate::vsthost::default_vst_dirs() {
-            ui.label(
-                RichText::new(d.display().to_string())
-                    .monospace()
-                    .small()
-                    .weak(),
-            );
+            ui.label(crate::kit::dialog_note(d.display().to_string()));
         }
     } else if app.vst_dirs.is_empty() {
         ui.label(
@@ -46742,6 +46707,17 @@ fn level_hover(kind: u8) -> &'static str {
     }
 }
 
+/// Keep the whole cell (including the readout's hit rect), but anchor its
+/// galley at an edge instead of centring it inside the cell.
+fn mix_strip_label(ui: &mut egui::Ui, size: [f32; 2], align: egui::Align, label: egui::Label) -> egui::Response {
+    ui.add_sized(size, |ui: &mut egui::Ui| {
+        let layout = egui::Layout::left_to_right(egui::Align::Center)
+            .with_main_align(align)
+            .with_main_justify(true);
+        ui.with_layout(layout, |ui| ui.add(label.halign(align))).inner
+    })
+}
+
 fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
     let label = ["vol ", "gain", "pan "][kind as usize];
     let midi = match kind {
@@ -46760,23 +46736,17 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
         // label + value columns keep every slider the same length, so the
         // three tracks of a strip line up (they never did with boxes whose
         // text made rows differ).
-        ui.add_sized(
-            egui::vec2(30.0, h),
-            egui::Label::new(
-                RichText::new(if automated { "auto" } else { label })
-                    .monospace()
-                    .small()
-                    .color(if automated {
-                        crate::kit::active_palette().auto
-                    } else {
-                        // v555: the theme's own caption tone (the mix columns'
-                        // twin already reads ui.visuals()); `Visuals::dark()`
-                        // pinned this label dark-grey on a light theme.
-                        ui.visuals().noninteractive().text_color()
-                    }),
-            )
-            .selectable(false),
-        );
+        // v1085 (card t_12a13b16): name label LEFT-anchored in its fixed
+        // 30px cell; the real Label keeps census + hover + v555 tone.
+        let caption = RichText::new(if automated { "auto" } else { label })
+            .monospace()
+            .small()
+            .color(if automated {
+                crate::kit::active_palette().auto
+            } else {
+                ui.visuals().noninteractive().text_color()
+            });
+        mix_strip_label(ui, [30.0, h], egui::Align::LEFT, egui::Label::new(caption).selectable(false));
         let mut v = shown;
         // v327 (card t_ef7c20a4) FIXED-INTERACTABLES: the slider width
         // rides the FIXED 296pt content budget — a wider dock adds blank
@@ -46805,36 +46775,32 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             )
             .on_hover_text(hover)
         });
-        let mut vr = ui.add_sized(
-            egui::vec2(52.0, h),
-            egui::Label::new(
-                RichText::new(if kind == KIND_PAN {
-                    format!("{:>4}", pan_text(shown))
-                } else {
-                    format!(
-                        "{:>5}",
-                        db_num(match kind {
-                            KIND_VOL => vol_amp(shown),
-                            KIND_GAIN => gain_amp(shown),
-                            _ => 1.0,
-                        })
-                    )
-                })
-                .monospace()
-                .small(),
-            )
-            .selectable(false)
-            .sense(egui::Sense::click()),
+        // v1085 (card t_12a13b16): the value is RIGHT-anchored in its
+        // fixed 52px cell (a numeric readout aligns on its right edge);
+        // pan used to sit 4.2px right. Still the real clickable Label.
+        let value = if kind == KIND_PAN {
+            pan_text(shown).to_string()
+        } else {
+            db_num(if kind == KIND_VOL { vol_amp(shown) } else { gain_amp(shown) })
+        };
+        let mut vr = mix_strip_label(
+            ui,
+            [52.0, h],
+            egui::Align::RIGHT,
+            egui::Label::new(RichText::new(value).monospace().small())
+                .selectable(false)
+                .sense(egui::Sense::click()),
         );
-        ui.add(
-            egui::Label::new(
-                RichText::new(if kind == KIND_PAN { "" } else { "dB" })
-                    .monospace()
-                    .weak()
-                    .small(),
-            )
-            .selectable(false),
-        );
+        // Reserve the same dB slot on the pan row, so the reset buttons align.
+        let unit = RichText::new("dB").monospace().weak().small();
+        if kind == KIND_PAN {
+            let width = egui::WidgetText::from(unit)
+                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+                .size().x;
+            ui.add_space(width + ui.spacing().item_spacing.x);
+        } else {
+            ui.add(egui::Label::new(unit).selectable(false));
+        }
         let mut echo_lv = false;
         if p_changed(&r, before, &mut v) {
             // v35 R1: dragging THIS fader owns the control this frame —
@@ -48742,7 +48708,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "GUI",
-                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve",
+                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve mixer scroll strips together linked per-strip",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -48820,6 +48786,24 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     .changed()
                 {
                     app.set_mixer_follow_tracks(follow_on);
+                }
+                // v1087: this is a mixer layout preference, not a binding.
+                // Keep it beside the mixer options in their existing wrapped row.
+                let mut linked_on = app.mixer_scroll_linked;
+                if ui
+                    .checkbox(&mut linked_on, "mixer scroll: all strips together")
+                    .on_hover_text(
+                        "On (default): the mixer scroller (shift+wheel / \
+                         trackpad-x, plus the plain wheel vertically on a \
+                         short mix page) moves every strip/column together. \
+                         Off: the same gestures scroll ONLY the strip under \
+                         the cursor \u{2014} each one on its own. The \
+                         docked mixer's vertical follow-tracks scroll is a \
+                         separate setting (MIXER dock panel).",
+                    )
+                    .changed()
+                {
+                    app.set_mixer_scroll_linked(linked_on);
                 }
                 if ui.checkbox(&mut app.show_midi, "MIDI monitor").changed() {
                     app.save_config();
@@ -49242,7 +49226,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "MIDI + KEYBOARD BINDINGS",
-                "midi keyboard keys shortcut binding bindings reset defaults global track transport mixer scroll strips linked per-strip split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
+                "midi keyboard keys shortcut binding bindings reset defaults global track transport mixer split duplicate merge copy cut paste palette loop snap delete select all editing go to start end",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -49298,28 +49282,6 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                      Ctrl+C/V clipboard convention keys.",
                 ),
             );
-            // v184 (card t_ef31d00d / MIX-SCR-1): the SETTINGS home for the
-            // scroll mode (v163 spectrum_line precedent: the mix-page header
-            // carries the inline toggle, SETTINGS the mirror). Rides the ONE
-            // seam. Placed BELOW the reset button (Windows parity: a row
-            // inserted above it pushed "Reset to Defaults" past the 853-px
-            // click fold — the tall-probe/853-mismatch trap, v50 (a)).
-            let mut linked_on = app.mixer_scroll_linked;
-            if ui
-                .checkbox(&mut linked_on, "mixer scroll: all strips together")
-                .on_hover_text(
-                    "On (default): the mixer scroller (shift+wheel / \
-                     trackpad-x, plus the plain wheel vertically on a \
-                     short mix page) moves every strip/column together. \
-                     Off: the same gestures scroll ONLY the strip under \
-                     the cursor \u{2014} each one on its own. The \
-                     docked mixer's vertical follow-tracks scroll is a \
-                     separate setting (MIXER dock panel).",
-                )
-                .changed()
-            {
-                app.set_mixer_scroll_linked(linked_on);
-            }
 
             ui.label(
                 crate::kit::dialog_note(
@@ -50173,6 +50135,7 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
                 &spec,
                 &mut app.tpl_name,
                 &names,
+                |_| {},
             ) {
                 match act {
                     crate::presetbar::PresetBarAction::Save => save_now = true,
@@ -59784,7 +59747,7 @@ mod tests {
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
         // Paint order in the mixer: master strip first, then track 1.
-        let readout = format!("{:>5}", db_num(1.0));
+        let readout = db_num(1.0);
         let hits = galleys_all(&mut app, &ctx, &readout);
         assert!(!hits.is_empty(), "dB readouts painted: {hits:?}");
         // v218 (MIX-DENSE): vol AND gain readouts render "+0.0", and the
@@ -61419,7 +61382,16 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let before = app.assets.len();
         let lab = galley_at(&mut app, &ctx, "vol ").expect("mixer strip draws a vol row");
-        let p = egui::pos2(lab.max.x + 12.0, lab.center().y);
+        let out = v338_frame(&mut app, &ctx, vec![]);
+        let rail_fill = ctx.global_style().visuals.widgets.inactive.bg_fill;
+        let p = out.shapes.iter().filter_map(|cs| {
+            let egui::Shape::Rect(r) = &cs.shape else { return None };
+            let rect = r.rect;
+            (r.fill == rail_fill && (rect.width() - ctx.global_style().spacing.slider_width).abs() <= 1.0
+                && rect.min.x >= lab.max.x && rect.min.y <= lab.center().y && lab.center().y <= rect.max.y
+                && cs.clip_rect.contains(rect.center())).then_some(rect)
+        }).min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .expect("painted volume groove on caption row").center();
         frame_keys(
             &mut app,
             &ctx,
@@ -84996,10 +84968,14 @@ mod tests {
                 .unwrap_or_else(|| panic!("{field} literal unterminated"));
             assert!(q2 > 4, "{field} carries empty/placeholder hover copy");
         }
-        assert!(
-            !bar.contains("on_hover_text"),
-            "hover markup must stay retired from per-site bars (TS-003)"
-        );
+        // The kit's surface-specific + add pad action now trails the
+        // shared bar. Only that action may attach hover in this call site.
+        let (preset, trailing) = bar.split_once("// v1086: keep the action")
+            .expect("kit toolbar extension");
+        assert!(!preset.contains("on_hover_text"), "preset controls use the shared hover renderer");
+        let hovers: Vec<_> = trailing.lines().filter(|l| l.contains("on_hover_text")).collect();
+        assert_eq!(hovers.len(), 1, "only the kit add action attaches its own hover");
+        assert!(hovers[0].contains("Add a drum track row"));
         let renderer = include_str!("presetbar.rs");
         for attach in [
             "on_hover_text(spec.save_hover)",
@@ -104574,15 +104550,17 @@ mod tests {
             !crate::config::Config::load().mixer_scroll_linked,
             "the seam persisted the flip"
         );
-        // SETTINGS carries the searchable mirror.
+        // Settings > GUI carries the searchable mirror (v1087).
         app.show_settings = true;
+        app.sett_filter = "gui".into();
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
         assert!(
-            !galleys_all(&mut app, &ctx, "mixer scroll: all strips together").is_empty(),
-            "SETTINGS mirrors the mode"
+            label_center(&mut app, &ctx, "mixer scroll: all strips together").is_some(),
+            "Settings > GUI mirrors the mode within the normal viewport"
         );
+        app.sett_filter.clear();
         // Flip back: the shared-position echo names LINKED again.
         let p2 = galley_centers(&mut app, &ctx, "scroll: per-strip", true);
         click_pt(&mut app, &ctx, *p2.first().expect("toggle galley (flipped)"));
@@ -112716,6 +112694,9 @@ mod tests {
         }
         false
     }
+
+    // v1082: ASSET RACK control-style sweep (card t_11dd20ed).
+    include!("ui/v1082_rack_style_tests.rs");
 
     // ================= v286 (card t_8fc836c2) =================
     // The rack-folder freeze: a 16k-file import used to walk the tree
@@ -131166,7 +131147,7 @@ mod tests {
         for cs in &shapes {
             match &cs.shape {
                 egui::Shape::Text(t) => {
-                    let r = egui::Rect::from_min_size(t.pos, t.galley.size()).intersect(cs.clip_rect);
+                    let r = t.galley.rect.translate(t.pos.to_vec2()).intersect(cs.clip_rect);
                     if r.is_positive() && !t.galley.text().trim().is_empty() {
                         texts.push((t.galley.text().to_string(), r));
                     }
@@ -132506,6 +132487,9 @@ mod tests {
     include!("ui/v1028_settings_scroll_tests.rs");
     include!("ui/v1064_settings_style_tests.rs");
 
+    // v1087: mixer-scroll preference home and Reset click fold (t_d70bb424).
+    include!("ui/v1087_mixer_scroll_setting_tests.rs");
+
     // v1070: MIDI BINDINGS control-style sweep (card t_1eafaaad).
     include!("ui/v1070_midi_bindings_style_tests.rs");
 
@@ -132515,8 +132499,13 @@ mod tests {
     // v1079: sample-editor envelope "apply to all" (card t_9a17215d).
     include!("ui/v1079_env_apply_all_tests.rs");
 
+    // v1083: Windows popup hides unreachable closed dynamic rows (card t_d703de12).
+    include!("ui/v1083_windows_roster_tests.rs");
+
     // v1072: MIDI MONITOR control-style sweep (card t_b0d23e4c).
     include!("ui/v1072_midi_monitor_style_tests.rs");
+    // v1085: include v1085 mixer align tests
+    include!("ui/v1085_mixer_align_tests.rs");
     // v1080: MIDI MONITOR label/control alignment (card t_06d0acb9).
     include!("ui/v1080_midi_monitor_align_tests.rs");
 
@@ -132526,8 +132515,8 @@ mod tests {
     // v1078: MIXER CHAIN control-style sweep (card t_23749165).
     include!("ui/v1078_chain_style_tests.rs");
 
-    // v1082: ASSET RACK control-style sweep (card t_11dd20ed).
-    include!("ui/v1082_rack_style_tests.rs");
+    // v1084: SYNTHS picker control-style sweep (card t_98630301).
+    include!("ui/v1084_synth_pick_style_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
@@ -133069,3 +133058,8 @@ mod v1068_space_echo_caption_pins;
 #[cfg(test)]
 #[path = "ui/v1074_synth_pick_scroll_tests.rs"]
 mod v1074_synth_pick_scroll_pins;
+
+// v1086: native synth kit toolbar overlap pin (t_a17e16ce).
+#[cfg(test)]
+#[path = "ui/v1086_synth_kit_tests.rs"]
+mod v1086_synth_kit_pins;
