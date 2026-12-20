@@ -63,7 +63,7 @@
         app.n_tracks = 8;
         app.arr.add_lane(0);
         app.set_sc_send_mask(0, 1 << 6);
-        app.set_track_route(0, u128::MAX & !1, true);
+        app.set_track_route(0, !1u128, true);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
