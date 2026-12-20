@@ -22,13 +22,33 @@ pub(super) struct Tool {
     draw: fn(&mut Ui, &mut SampleEdit) -> Response,
 }
 
-pub(super) const TOOLS: &[Tool] = &[Tool {
-    id: "reverse",
-    label: "Reverse",
-    help: "Play the sample backwards",
-    width: None,
-    draw: reverse_toggle,
-}];
+const STRETCH: &str = "stretch";
+const STRETCH_HELP: &str = "Stretch ratio: below \u{d7}1.00 shortens, above lengthens, \u{d7}1.00 applies no stretch";
+const KEEP_PITCH_HELP: &str = "On: WSOLA time stretch (pitch preserved); off: resample (pitch changes with duration)";
+
+pub(super) const TOOLS: &[Tool] = &[
+    Tool {
+        id: "reverse",
+        label: "Reverse",
+        help: "Play the sample backwards",
+        width: None,
+        draw: reverse_toggle,
+    },
+    Tool {
+        id: STRETCH,
+        label: "Stretch",
+        help: STRETCH_HELP,
+        width: None,
+        draw: header_stretch_ratio,
+    },
+    Tool {
+        id: "keep-pitch",
+        label: "Keep pitch",
+        help: KEEP_PITCH_HELP,
+        width: None,
+        draw: keep_pitch_toggle,
+    },
+];
 
 #[cfg(test)]
 pub(super) fn wrap_test_tools(ctx: &egui::Context) -> &'static [Tool] {
@@ -68,6 +88,57 @@ pub(super) fn reverse_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
         .on_hover_text("play the sample backwards")
 }
 
+/// The editor and header use the same value-entry widget and limits.
+pub(super) fn stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let caption = crate::kit::caption(ui, STRETCH, false).on_hover_text(STRETCH_HELP);
+    let before = ed.stretch;
+    let slider = ui.add_sized(
+        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
+        crate::kit::filled_slider(&mut ed.stretch, 0.25..=4.0)
+            .logarithmic(true)
+            .text("\u{d7}")
+            .custom_formatter(|v, _| format!("{v:.2}")),
+    ).on_hover_text(STRETCH_HELP);
+    // The slider rail senses drags from every button. Do not let a
+    // context-menu gesture change the ratio on press, move, or release.
+    if slider.drag_stopped() && !slider.drag_stopped_by(egui::PointerButton::Primary) {
+        ed.stretch = before;
+    }
+    let _ = super::p_changed(&slider, before, &mut ed.stretch);
+    slider | caption
+}
+
+pub(super) fn keep_pitch_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    ui.checkbox(&mut ed.preserve_pitch, "keep pitch")
+        .on_hover_text(KEEP_PITCH_HELP)
+}
+
+fn text_width(ui: &Ui, text: &str, style: egui::TextStyle) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), style.resolve(ui.style()), ui.visuals().text_color()).size().x
+}
+
+fn header_stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let sp = ui.spacing();
+    let value_w = text_width(ui, "4.00", egui::TextStyle::Button) + 2.0 * sp.button_padding.x;
+    let slider_w = sp.slider_width + value_w.max(sp.interact_size.x)
+        + text_width(ui, "\u{d7}", egui::TextStyle::Body) + 2.0 * sp.item_spacing.x;
+    let width = text_width(ui, STRETCH, egui::TextStyle::Small) + sp.item_spacing.x
+        + slider_w.max(crate::kit::CLIP_SLIDER_W);
+    // Reserve the caption, rail, value box, and unit as one wrapping cell.
+    let size = egui::vec2(width.min(ui.clip_rect().width()), crate::kit::CLIP_ROW_H);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        stretch_ratio(ui, ed)
+    }).inner
+}
+
+// Hover-only captions and the drag-only ratio rail do not report a
+// secondary click. Hit-test their visible rects without claiming clicks
+// over the value field or stealing its primary click-to-type gesture.
+fn secondary_on(ui: &Ui, response: &Response) -> bool {
+    ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary))
+        && ui.rect_contains_pointer(response.rect)
+}
+
 /// Config ids -> the live set: unknown/duplicate ids drop (an id from a
 /// newer build or a hand edit never errors); `[]` stays empty.
 pub(super) fn load_ids(ids: &[String]) -> std::collections::BTreeSet<String> {
@@ -94,6 +165,7 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, fence: egui::R
         // A composite renderer may open its own horizontal UI. Reserve its
         // cell before calling it, so its children move to the next row as
         // a unit rather than growing the strip past the dock edge.
+        let stretch = tool.id == STRETCH;
         let r = if let Some(width) = tool.width {
             let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
             ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -102,9 +174,20 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, fence: egui::R
         } else {
             (tool.draw)(ui, &mut ed)
         };
-        right |= r.secondary_clicked();
+        right |= r.secondary_clicked() || (stretch && secondary_on(ui, &r));
         if r.changed() {
             app.se_commit(key, ed, false);
+        }
+        // Readouts flow as their own cells, rather than forcing the whole
+        // stretch group onto one wide row. Read the buffer after the commit.
+        if !stretch {
+            continue;
+        }
+        if let Some(asset) = app.assets.iter().find(|a| a.path.to_string_lossy() == key) {
+            let (source, edited) = app.se_duration_captions(key, asset.data.len());
+            let source = crate::kit::caption(ui, source, false).on_hover_text("Original sample duration");
+            let edited = crate::kit::caption(ui, edited, false).on_hover_text("Rendered sample duration, after all edits");
+            right |= secondary_on(ui, &source) || secondary_on(ui, &edited);
         }
     }
     right
