@@ -113,3 +113,62 @@ fn v1105_header_reverse_syncs_editor_bidirectionally() {
     }
     assert!(galley_at_last(&mut app, &ctx, "reverse").is_some(), "header checkbox still present");
 }
+
+// v1117 (card t_fc0c5e07): header tool membership persists in the user UI
+// preferences (config.json) - never in the project or the asset.
+fn v1117_toggle_reverse(app: &mut App, ctx: &egui::Context) {
+    let anchor = v1105_sample_anchor(app, ctx);
+    v1105_secondary_click(app, ctx, anchor);
+    let row = galley_at_last(app, ctx, "Reverse").expect("checklist row");
+    click_pt(app, ctx, row.center());
+}
+
+#[test]
+fn v1117_tool_selection_survives_restart_including_empty() {
+    let (mut app, ctx, _asset, key) = v1105_selected_sample("v1117persist");
+    assert!(crate::config::Config::load().sample_header_tools.is_empty());
+    v1117_toggle_reverse(&mut app, &ctx);
+    assert_eq!(crate::config::Config::load().sample_header_tools, vec!["reverse".to_string()]);
+    assert!(!app.sample_edits.contains_key(&key), "preference, not a sample edit");
+    // Restart: a brand-new App reads the saved preference.
+    let mut app2 = App::new(Backend::start());
+    app2.drain_events();
+    assert!(sample_header_tools::is_enabled(&app2, "reverse"), "enabled tool survives restart");
+    // Intentionally empty: untick, save, restart -> stays empty (not re-defaulted).
+    let row = galley_at_last(&mut app, &ctx, "Reverse").expect("checklist stays open");
+    click_pt(&mut app, &ctx, row.center());
+    assert!(app.sample_header_tools.is_empty());
+    assert!(crate::config::Config::load().sample_header_tools.is_empty());
+    let mut app3 = App::new(Backend::start());
+    app3.drain_events();
+    assert!(app3.sample_header_tools.is_empty(), "empty selection survives restart");
+    // ...and the right-click target is still discoverable with nothing enabled.
+    frame(&mut app, &ctx, vec![]);
+    let _ = v1105_sample_anchor(&mut app, &ctx);
+}
+
+#[test]
+fn v1117_old_and_unknown_tool_ids_load_without_error() {
+    let (_app, _ctx, _asset, _key) = v1105_selected_sample("v1117old");
+    let path = crate::config::Config::path();
+    // Older config: key absent -> no optional tools.
+    std::fs::write(&path, r#"{"master_vol":70}"#).unwrap();
+    assert!(crate::config::Config::load().sample_header_tools.is_empty());
+    let mut old = App::new(Backend::start());
+    old.drain_events();
+    assert!(old.sample_header_tools.is_empty());
+    // Newer/foreign ids and duplicates: known kept once, unknown dropped.
+    std::fs::write(
+        &path,
+        r#"{"master_vol":70,"sample_header_tools":["reverse","no-such-tool","reverse",""]}"#,
+    )
+    .unwrap();
+    assert!(!path.with_extension("corrupt").exists());
+    let mut app = App::new(Backend::start());
+    app.drain_events();
+    let got: Vec<&str> = app.sample_header_tools.iter().map(|s| s.as_str()).collect();
+    assert_eq!(got, vec!["reverse"], "unknown ids dropped");
+    // A save rewrites only the recognized ids.
+    app.save_config();
+    assert_eq!(crate::config::Config::load().sample_header_tools, vec!["reverse".to_string()]);
+}
