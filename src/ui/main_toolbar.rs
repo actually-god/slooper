@@ -28,6 +28,18 @@ const ACTIONS: &[Action] = &[
         run: App::split_selection,
     },
     Action {
+        id: "paste",
+        label: "Paste",
+        help: "Paste the copied clips at the playhead on the target track, keeping their relative offsets.",
+        default_visible: false,
+        paint: paint_paste,
+        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::PasteClips)]
+            .map_or_else(|| "Ctrl+V".into(), |key| format!("Ctrl+V / {}", key_display(key)))),
+        disabled_reason: |app| app.clipboard.as_ref().is_none_or(|cb| cb.items.is_empty())
+            .then_some("Paste: clipboard is empty. Select and copy clips first."),
+        run: App::clipboard_paste,
+    },
+    Action {
         id: "select_all_clips",
         label: "Select all clips",
         help: "Replace the selection with every placed clip on every arranger track.",
@@ -53,15 +65,67 @@ const ACTIONS: &[Action] = &[
     Action {
         id: "palette",
         label: "Command palette",
-        help: "Search every window, layout and setting in one box.",
+        help: "Search windows, layouts and settings categories.",
         default_visible: false,
         paint: paint_palette,
-        // Ctrl+K is the fixed chord; the rebindable slot calls the same seam.
-        shortcut: |_| Some("Ctrl+K".into()),
+        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::CommandPalette)]
+            .map_or_else(|| "Ctrl+K".into(), |key| format!("Ctrl+K / {}", key_display(key)))),
         disabled_reason: |_| None,
         run: App::toggle_palette,
     },
+    Action {
+        id: "rack",
+        label: "Rack",
+        help: "Show the asset rack.",
+        default_visible: false,
+        paint: paint_rack,
+        shortcut: |_| None,
+        disabled_reason: |_| None,
+        run: toggle_rack,
+    },
 ];
+
+/// Selected state for toggle actions, keyed by stable id so adding a toggle
+/// never touches the other actions' literals. Absent id = a plain command.
+struct Toggle {
+    id: &'static str,
+    active: fn(&App) -> bool,
+    /// Hover help while active (the state the click will cause).
+    active_help: &'static str,
+}
+
+const TOGGLES: &[Toggle] = &[Toggle {
+    id: "palette",
+    active: |app| app.palette.is_some(),
+    active_help: "Close the command palette.",
+}, Toggle {
+    id: "rack",
+    active: |app| super::win_visible(app, 0),
+    active_help: "Hide the asset rack.",
+}];
+
+/// Same route as the Ctrl+K palette ToggleWin row: one setter (sets
+/// side_dirty), one config save, one status echo.
+fn toggle_rack(app: &mut App) {
+    let show = !super::win_visible(app, 0);
+    super::set_visible(app, 0, show);
+    app.save_config();
+    app.status = format!("Rack {}", if show { "shown" } else { "hidden" });
+}
+
+fn paint_rack(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // A panel outline whose left column (the rack) is divided off.
+    let corners = [at(-6.0, -5.0), at(6.0, -5.0), at(6.0, 5.0), at(-6.0, 5.0), at(-6.0, -5.0)];
+    for edge in corners.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([at(-2.0, -5.0), at(-2.0, 5.0)], stroke);
+    for y in [-2.0, 1.0] {
+        p.line_segment([at(-4.5, y), at(-3.5, y)], stroke);
+    }
+}
 
 fn paint_palette(p: &Painter, r: Rect, stroke: Stroke) {
     // Magnifier: lens up-left, handle running to the lower right.
@@ -83,9 +147,23 @@ fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
 }
 
+/// Keep only overrides for registry IDs that differ from the action default:
+/// unknown IDs (removed/future tools) are ignored, and the stored map stays sparse.
+pub(super) fn sanitize(
+    raw: &std::collections::BTreeMap<String, bool>,
+) -> std::collections::BTreeMap<String, bool> {
+    ACTIONS
+        .iter()
+        .filter_map(|a| raw.get(a.id).filter(|&&v| v != a.default_visible).map(|&v| (a.id.to_owned(), v)))
+        .collect()
+}
+
 impl Action {
     fn visible(&self, app: &App) -> bool {
         app.main_toolbar_visibility.get(self.id).copied().unwrap_or(self.default_visible)
+    }
+    fn toggle(&self) -> Option<&'static Toggle> {
+        TOGGLES.iter().find(|t| t.id == self.id)
     }
 }
 
@@ -100,6 +178,19 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([pos2(outer, c.y - 3.5), pos2(outer, c.y + 3.5)], stroke);
     }
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
+}
+
+fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| c + egui::vec2(x, y);
+    // Clipboard outline with a top clip and two lines on the page.
+    p.line(vec![at(-2.5, -4.5), at(-5.0, -4.5), at(-5.0, 6.0),
+        at(5.0, 6.0), at(5.0, -4.5), at(2.5, -4.5)], stroke);
+    p.line(vec![at(-2.5, -3.0), at(-2.5, -6.0), at(2.5, -6.0),
+        at(2.5, -3.0), at(-2.5, -3.0)], stroke);
+    for y in [0.0, 2.5] {
+        p.line_segment([at(-2.5, y), at(2.5, y)], stroke);
+    }
 }
 
 fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
@@ -137,13 +228,17 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         }
         let key = (action.shortcut)(app);
         let disabled_reason = (action.disabled_reason)(app);
+        let toggle = action.toggle();
+        let selected = toggle.is_some_and(|t| (t.active)(app));
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
-            let help = disabled_reason.unwrap_or(action.help);
+            let help = disabled_reason
+                .or_else(|| toggle.filter(|_| selected).map(|t| t.active_help))
+                .unwrap_or(action.help);
             ui.label(format!("{}{shortcut}\n{help}\nRight-click to choose visible tools.", action.label));
         };
         let response = ui.add_enabled_ui(disabled_reason.is_none(), |ui| {
-            crate::kit::square_icon_button(ui, action.label, hover, action.paint)
+            crate::kit::square_icon_toggle(ui, action.label, selected, hover, action.paint)
         }).inner;
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
@@ -184,6 +279,7 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                         app.main_toolbar_visibility.insert(action.id.to_owned(), visible);
                     }
                     app.status = format!("Toolbar: {} {}", action.label, if visible { "shown" } else { "hidden" });
+                    app.save_config();
                 }
             }
         });
