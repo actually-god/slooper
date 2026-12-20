@@ -14,11 +14,20 @@ fn v1125_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, bool, b
         let rect = egui::Rect::from_min_max(
             egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32),
         );
-        let vector = out.shapes.iter().any(|cs| {
-            matches!(&cs.shape, egui::epaint::Shape::LineSegment { points, .. }
-                     if points.iter().all(|p| rect.contains(*p) && cs.clip_rect.contains(*p)))
-        });
-        (rect, node.is_disabled(), vector, node.keyboard_shortcut().map(str::to_owned))
+        // The shaft and both diagonals meet at the right-hand tip.
+        let mut strokes = [false; 3];
+        for cs in &out.shapes {
+            let egui::epaint::Shape::LineSegment { points, .. } = &cs.shape else { continue };
+            if !points.iter().all(|p| rect.contains(*p) && cs.clip_rect.contains(*p)) { continue; }
+            let [a, b] = *points;
+            let (tail, tip) = if a.x < b.x { (a, b) } else { (b, a) };
+            if tip.x > rect.center().x && (tip.y - rect.center().y).abs() < 0.1 {
+                strokes[0] |= tail.x < rect.center().x && tail.y == tip.y;
+                strokes[1] |= tail.x < tip.x && tail.y < tip.y;
+                strokes[2] |= tail.x < tip.x && tail.y > tip.y;
+            }
+        }
+        (rect, node.is_disabled(), strokes == [true; 3], node.keyboard_shortcut().map(str::to_owned))
     });
     assert!(icons.next().is_none(), "one accessible Nudge later button");
     out.textures_delta.clear();
@@ -76,12 +85,32 @@ fn v1125_toolbar_nudge_later_moves_clips_not_focused_roll_notes() {
     let before = v1125_pos(&app);
     let (icon, disabled, _, _) = v1125_icon(&mut app, &ctx).expect("still shown with the roll open");
     assert!(!disabled);
+    let roll = app.piano_roll.as_ref().unwrap();
+    assert!(roll.focused && roll.sel_notes == [0], "the roll owns note nudges before this click");
+    let notes = roll.pat.notes.clone();
     v1101_toolbar_click(&mut app, &ctx, icon.center(), egui::PointerButton::Primary);
     assert_eq!(v1125_pos(&app), before + 24_000, "clip moved one snap unit later: {}", app.status);
     assert!(app.status.contains("nudged 1 clip"), "echo: {}", app.status);
-    assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes[0].start, 240, "roll notes untouched");
-    app.undo_project();
+    assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes, notes, "roll notes untouched");
+    v377_combo(&mut app, &ctx, egui::Key::Z, false);
     assert_eq!(v1125_pos(&app), before, "one undo restores: {}", app.status);
+}
+
+#[test]
+fn v1125_toolbar_nudge_later_waits_for_clip_drag_or_resize_to_finish() {
+    let (mut app, ctx) = v1101_toolbar_app("v1125-drag");
+    app.sample_rate = 48_000;
+    v1125_toggle_picker(&mut app, &ctx, "Toolbar: Nudge later shown");
+    for edge in [false, true] {
+        let clip = first_clip_rect(&mut app, &ctx);
+        let p = if edge { clip.right_center() - egui::vec2(2.0, 0.0) } else { clip.center() };
+        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
+        assert_eq!((app.drag_clip.is_some(), app.clip_resize.is_some()), (!edge, edge));
+        assert!(!app.sel_clips.is_empty());
+        assert!(v1125_icon(&mut app, &ctx).unwrap().1, "disabled during clip gesture");
+        frame(&mut app, &ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
+        assert!(!v1125_icon(&mut app, &ctx).unwrap().1, "available again on release");
+    }
 }
 
 #[test]
@@ -101,8 +130,16 @@ fn v1125_toolbar_nudge_later_is_disabled_not_hidden_and_key_works_when_hidden() 
     click_pt(&mut app, &ctx, icon.center());
     assert_eq!(v1125_pos(&app), before, "disabled click runs nothing");
     app.select_one((0, 0, 0));
-    assert!(!v1125_icon(&mut app, &ctx).unwrap().1, "selection enables it");
+    assert_eq!(app.main_toolbar_visibility.get("nudge_later"), Some(&true));
+    app.snap_on = false;
+    let (icon, disabled, ..) = v1125_icon(&mut app, &ctx).unwrap();
+    assert!(!disabled, "selection enables it");
+    click_pt(&mut app, &ctx, icon.center());
+    assert_eq!(v1125_pos(&app), before + 1, "snap off moves one sample");
+    app.snap_on = true;
+    let before = v1125_pos(&app);
     v1125_toggle_picker(&mut app, &ctx, "Toolbar: Nudge later hidden");
+    assert_eq!(v1125_pos(&app), before, "the Tools row changes visibility only");
     assert!(v1125_icon(&mut app, &ctx).is_none());
     assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "Split visibility independent");
     frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::NONE), key_up(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
