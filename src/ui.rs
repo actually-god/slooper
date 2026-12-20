@@ -740,6 +740,8 @@ struct PianoRoll {
     /// Ctrl+C/V/A and Delete, and NO main-GUI shortcut fires (space must
     /// not start the transport behind the roll).
     focused: bool,
+    /// Main-toolbar paint toggle; None while the roll body is not shown.
+    toolbar_paint: Option<bool>,
     /// Full window frame (INCLUDING the title bar) from the last painted
     /// frame. `WindowResponse.response.rect` excludes the title bar, so
     /// anything that locates the title bar (tests, close logic) needs this.
@@ -19457,6 +19459,7 @@ impl App {
         curve_echo: &mut Option<String>,
     ) {
         self.roll_painted = true; // v650: the body is on screen this frame
+        roll.toolbar_paint.get_or_insert(false);
         // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
         // natural size (the window floor is 80x70, far under the toolbar's
         // width and the canvas's 120 px floor) the toolbar's trailing
@@ -21088,9 +21091,10 @@ impl App {
         let (mods, z_down, rmb_down) = ui.input(|i| {
             (i.modifiers, i.key_down(egui::Key::Z), i.pointer.secondary_down())
         });
-        // Shift alone arms paint (primary) or sweep / single delete
-        // (secondary). Use the same gate for the cursor and both buttons.
+        // Shift still arms both keyboard gestures. The toolbar toggle feeds
+        // only primary paint, leaving modified gestures and RMB alone.
         let shift_tool = mods.shift && !mods.command && !mods.alt;
+        let paint_tool = shift_tool || (roll.toolbar_paint == Some(true) && mods.is_none());
         let rmb_surface = |p| in_grid(p) && !in_ruler(p) && !in_vel(p);
         let z_note_hit = |notes: &[crate::midipat::Note], bends: &[crate::midipat::NoteBend], p| {
             if z_down { note_hit(notes, bends, p) } else { None }
@@ -21131,7 +21135,7 @@ impl App {
                 Some(egui::CursorIcon::PointingHand)
             } else if in_grid(hp) {
                 // Same primary priority as the press: lanes first, then
-                // Z over a note, then a curve dot, then Shift paint.
+                // Z over a note, then a curve dot, then paint.
                 if !in_vel(hp) && !in_bend(hp) {
                     if z_note_hit(&roll.pat.notes, &roll.pat.note_bends, hp).is_some() {
                         return Some(egui::CursorIcon::Crosshair);
@@ -21139,7 +21143,7 @@ impl App {
                     if hover_dot.is_some() {
                         return Some(egui::CursorIcon::Grab);
                     }
-                    if shift_tool {
+                    if paint_tool {
                         return Some(ROLL_PAINT_CURSOR);
                     }
                 }
@@ -21540,9 +21544,9 @@ impl App {
                         "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
                          \u{b7} wheel = amount \u{b7} toolbar = type"
                             .into();
-                    } else if shift_tool {
-                        // v386 (card t_e3392369): Shift+LMB = PAINT (the FL
-                        // paint-tool gesture). The row is LOCKED to the
+                    } else if paint_tool {
+                        // v386 (card t_e3392369): Shift+LMB and the toolbar
+                        // mode share this gesture. The row is LOCKED to the
                         // pressed row; the stroke lays one note per snap
                         // step as the pointer travels (the drag handler
                         // extends the visited span). This REPLACES the old
@@ -21565,13 +21569,19 @@ impl App {
                             vhi: k0,
                             n: laid,
                         };
+                        if !shift_tool {
+                            // The toolbar is outside the roll. A stroke takes
+                            // keyboard ownership so undo reaches this buffer.
+                            roll.focused = true;
+                        }
                         if laid > 0 {
                             roll.changed = true;
                             *placed = Some(row);
                         }
                         self.status = format!(
-                            "paint: drag along a row \u{b7} release to finish \u{b7} {} (Shift held)",
-                            note_name(row)
+                            "paint: drag along a row \u{b7} release to finish \u{b7} {} ({})",
+                            note_name(row),
+                            if shift_tool { "Shift held" } else { "Paint notes on" }
                         );
                     } else {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
@@ -21710,10 +21720,10 @@ impl App {
             } else if resp.dragged() {
                 match roll.gesture {
                     RollGesture::Paint { row, vlo, vhi, n } => {
-                        // v386: extend the stroke to the pointer's snap step
-                        // (the row stays LOCKED). Shift released = the stroke
-                        // stops laying notes.
-                        if mods.shift {
+                        // v386: extend to the pointer's snap step, keeping
+                        // the pressed row. Preserve the Shift release/pause
+                        // rule; the toolbar toggle can also sustain a stroke.
+                        if mods.shift || roll.toolbar_paint == Some(true) {
                             let x = pt.x.clamp(grid_x0, rect.max.x - SB);
                             let k = ((sec_at(x) / paint_step_sec).floor() as i64).max(0);
                             let (mut lo, mut hi) = (vlo, vhi);
@@ -22832,6 +22842,7 @@ impl App {
                     gesture: RollGesture::None,
                     canvas_rect: None,
                     new_vel: 100,
+                    toolbar_paint: None,
                     sel_notes: Vec::new(),
                     drag_notes: Vec::new(),
                     focused: true,
@@ -22923,6 +22934,7 @@ impl App {
         pat.bpm = self.bpm().clamp(20, 999) as u16;
         rb.pat = pat;
         rb.hist.reset(); // v377: a retargeted buffer starts a fresh history
+        rb.toolbar_paint = None;
         rb.edit_asset = Some(id);
         rb.changed = false;
         rb.sel_notes.clear();
@@ -30320,6 +30332,14 @@ impl App {
         }
         if self.piano_roll.is_some() {
             self.piano_roll_window(ui);
+        }
+        // The toolbar is between the docked and floating passes. An
+        // unpainted roll (collapsed or in a background tab) cannot retain
+        // its mode; the next body paint makes it available but unarmed.
+        if !self.roll_painted
+            && self.piano_roll.as_mut().and_then(|roll| roll.toolbar_paint.take()) == Some(true)
+        {
+            self.status = "Paint notes off: piano roll is not active".into();
         }
         if self.auto_edit.is_some() {
             self.auto_window(ui);
@@ -59611,6 +59631,7 @@ mod tests {
             gesture: RollGesture::None,
             canvas_rect: None,
             new_vel: 100,
+            toolbar_paint: None,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
@@ -59882,6 +59903,7 @@ mod tests {
             gesture: RollGesture::None,
             canvas_rect: None,
             new_vel: 100,
+            toolbar_paint: None,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: true,
@@ -97859,6 +97881,7 @@ mod tests {
             gesture: RollGesture::None,
             canvas_rect: None,
             new_vel: 100,
+            toolbar_paint: None,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
@@ -132808,6 +132831,7 @@ mod tests {
 
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
+    include!("ui/v1120_toolbar_paint_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
