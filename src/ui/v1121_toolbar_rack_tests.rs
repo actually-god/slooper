@@ -4,11 +4,17 @@ struct V1121Icon {
     rect: egui::Rect,
     selected: bool,
     disabled: bool,
-    vector: bool,
+    strokes: Vec<[egui::Vec2; 2]>,
     fill: Option<egui::Color32>,
 }
 
 fn v1121_rack_icon(app: &mut App, ctx: &egui::Context) -> Option<V1121Icon> {
+    v1121_toggle_widget(app, ctx, egui::accesskit::Role::Button, "Rack")
+}
+
+fn v1121_toggle_widget(
+    app: &mut App, ctx: &egui::Context, role: egui::accesskit::Role, label: &str,
+) -> Option<V1121Icon> {
     let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
         time: Some(test_time()),
@@ -16,17 +22,20 @@ fn v1121_rack_icon(app: &mut App, ctx: &egui::Context) -> Option<V1121Icon> {
     }, |ui| app.ui_root(ui));
     let tree = out.platform_output.accesskit_update.take().expect("accessibility enabled");
     let mut icons = tree.nodes.iter().filter(|(_, node)| {
-        node.role() == egui::accesskit::Role::Button && node.label() == Some("Rack")
+        node.role() == role && node.label() == Some(label)
     });
     let found = icons.next().map(|(_, node)| {
-        let b = node.bounds().expect("Rack button bounds");
+        let b = node.bounds().expect("toggle bounds");
         let rect = egui::Rect::from_min_max(
             egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32),
         );
-        let vector = out.shapes.iter().any(|cs| {
-            matches!(&cs.shape, egui::epaint::Shape::LineSegment { points, .. }
-                     if points.iter().all(|p| rect.contains(*p) && cs.clip_rect.contains(*p)))
-        });
+        // Compare glyphs independently of their positions in the strip.
+        let strokes = out.shapes.iter().filter_map(|cs| match &cs.shape {
+            egui::epaint::Shape::LineSegment { points, .. }
+                if points.iter().all(|p| rect.contains(*p) && cs.clip_rect.contains(*p)) =>
+                Some(points.map(|p| p - rect.center())),
+            _ => None,
+        }).collect();
         let fill = out.shapes.iter().find_map(|cs| match &cs.shape {
             egui::epaint::Shape::Rect(r) if (r.rect.center() - rect.center()).length() < 1.0
                 && (r.rect.width() - rect.width()).abs() < 2.5 => Some(r.fill),
@@ -34,10 +43,10 @@ fn v1121_rack_icon(app: &mut App, ctx: &egui::Context) -> Option<V1121Icon> {
         });
         V1121Icon {
             rect, selected: node.toggled() == Some(egui::accesskit::Toggled::True),
-            disabled: node.is_disabled(), vector, fill,
+            disabled: node.is_disabled(), strokes, fill,
         }
     });
-    assert!(icons.next().is_none(), "one accessible Rack button");
+    assert!(icons.next().is_none(), "one accessible {label} toggle");
     out.textures_delta.clear();
     found
 }
@@ -69,7 +78,7 @@ fn v1121_toolbar_rack_toggles_and_agrees_with_the_windows_checkbox() {
     frame(&mut app, &ctx, vec![]);
 
     let off = v1121_rack_icon(&mut app, &ctx).expect("Rack icon shown");
-    assert!(!off.selected && !off.disabled && off.vector, "enabled, unselected vector icon");
+    assert!(!off.selected && !off.disabled && !off.strokes.is_empty(), "enabled, unselected vector icon");
     assert!((off.rect.width() - off.rect.height()).abs() < 0.1, "square: {:?}", off.rect);
     let tips = hover_until_tip(&mut app, &ctx, off.rect.center(), &["asset rack"]);
     assert!(tips.iter().any(|s| s.contains("Show the asset rack")), "hover names the effect: {tips:?}");
