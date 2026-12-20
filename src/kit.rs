@@ -701,12 +701,25 @@ pub(crate) fn square_icon_button(
     ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
     paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
+    square_icon_button_enabled(ui, label, true, hover, paint)
+}
+
+/// [`square_icon_button`] with an availability state. A disabled icon keeps
+/// its cell, accessible label and hover text (egui hides the normal tooltip
+/// on disabled widgets), and paints its glyph at the theme's disabled fade.
+pub(crate) fn square_icon_button_enabled(
+    ui: &mut Ui, label: &str, enabled: bool, hover: impl FnOnce(&mut Ui),
+    paint: impl FnOnce(&Painter, Rect, Stroke),
+) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let response = ui.add(egui::Button::new(()).min_size(size)).on_hover_ui(hover);
+    let response = ui.add_enabled(enabled, egui::Button::new(()).min_size(size));
+    let response = if enabled { response.on_hover_ui(hover) } else { response.on_disabled_hover_ui(hover) };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
     if ui.is_rect_visible(response.rect) {
-        let tone = icon_tone(ui.visuals(), response.hovered(), response.is_pointer_button_down_on());
-        paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
+        let tone = icon_tone(ui.visuals(), enabled && response.hovered(), enabled && response.is_pointer_button_down_on());
+        let tone = legible(ui.visuals(), tone);
+        let tone = if enabled { tone } else { ui.visuals().gray_out(tone) };
+        paint(ui.painter(), response.rect, Stroke::new(1.0, tone));
     }
     response
 }
