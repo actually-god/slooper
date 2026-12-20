@@ -9,6 +9,8 @@ fn v1116_app(tag: &str) -> (App, egui::Context) {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     clear_canvas(&mut app);
+    // Opt-in like the sibling icons (hidden by default); the user enabled it.
+    app.main_toolbar_visibility.insert("redo".into(), true);
     // frame_keys runs handle_shortcuts: it seeds the history base BEFORE the edit.
     frame_keys(&mut app, &ctx, vec![]);
     frame_keys(&mut app, &ctx, vec![]);
@@ -70,7 +72,7 @@ fn v1116_add_clip_then_undo(app: &mut App, ctx: &egui::Context) {
 fn v1116_redo_icon_disabled_on_an_empty_stack_and_inert() {
     let (mut app, ctx) = v1116_app("v1116-empty");
     assert_eq!(app.hist.redo_len(), 0, "fixture: nothing to redo");
-    let (r, disabled, vector) = v1116_redo_icon(&mut app, &ctx).expect("Redo icon visible by default");
+    let (r, disabled, vector) = v1116_redo_icon(&mut app, &ctx).expect("Redo icon enabled in the picker");
     assert!((r.width() - r.height()).abs() < 0.1 && vector, "square vector icon: {r:?}");
     assert!(disabled, "empty redo stack: the icon is unavailable");
     let status = app.status.clone();
