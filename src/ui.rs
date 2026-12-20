@@ -100,6 +100,10 @@ pub(crate) mod mcp_automation;
 /// rides the learn-commit / cell-clear bodies.
 pub(crate) mod mcp_bindings;
 
+/// v1105 (card t_f5effa73): the configurable sample-tool group in the
+/// selected-clip header strip.
+mod sample_header_tools;
+
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
 /// in no binary. NO `#[cfg(test)]` attr HERE — a top-level `\n#[cfg(test)]`
@@ -3447,6 +3451,9 @@ pub struct App {
     smap_warm_bad: std::collections::HashSet<std::path::PathBuf>,
     /// Asset path whose sample editor is open.
     sample_edit_win: Option<String>,
+    /// v1105: stable ids of the sample-editor tools shown in the clip header
+    /// strip (visibility only; none enabled by default).
+    sample_header_tools: std::collections::BTreeSet<String>,
     /// "save as new asset" name field.
     se_name: String,
     /// v63: last painted sample-editor canvas geometry (handle rects).
@@ -4605,6 +4612,7 @@ impl App {
             se_source: Default::default(),
             smap_warm_bad: std::collections::HashSet::new(),
             sample_edit_win: None,
+            sample_header_tools: Default::default(),
             se_name: String::new(),
             se_geom: None,
             se_drag: None,
@@ -12005,8 +12013,8 @@ impl App {
                 // ---- precision controls (unchanged contract) ---------------
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut ed.reverse, "reverse")
-                        .on_hover_text("play the sample backwards");
+                    // v1105: the ONE reverse renderer (shared with the clip header).
+                    sample_header_tools::reverse_toggle(ui, &mut ed);
                     ui.checkbox(&mut ed.pingpong, "ping-pong")
                         .on_hover_text("play forward, then the mirror, back-to-back");
                 });
@@ -43825,6 +43833,20 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             }
             app.status = format!("{name}: clip props reset \u{b7} unity gain, no fades");
             app.push_project();
+        }
+        // v1105 (card t_f5effa73): the configurable sample-tool group, audio
+        // clips only. The caption is always present (the right-click anchor,
+        // so the checklist opens with zero tools enabled); right-clicking the
+        // caption or any enabled tool opens it. Wraps with the strip.
+        if let Some(key) = &edit_key {
+            let cap = crate::kit::caption(ui, "sample", false)
+                .interact(egui::Sense::click())
+                .on_hover_text(
+                    "Sample tools \u{b7} right-click to choose which sample-editor controls \
+                     show here",
+                );
+            let right = cap.secondary_clicked() || sample_header_tools::draw_enabled(ui, app, key);
+            sample_header_tools::picker(app, &cap, right);
         }
         // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
         // the selected-clip strip (after reset, so the strip's five existing cells keep
@@ -102665,7 +102687,7 @@ mod tests {
         let body = &prod[e0..e1];
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
-            ("checkboxes: reverse, ping-pong, keep pitch, loop", "ui.checkbox(", 4usize),
+            ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
             ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 10),
             ("slider: stretch", "egui::Slider::new(", 1),
             ("combos: bend curve, fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 4),
@@ -131686,6 +131708,24 @@ mod tests {
                 assert!(r.max.y <= rr.min.y + 0.5, "{w}x{h}: {needle:?} {r:?} overlaps the ruler {rr:?}");
                 strip_bottom = strip_bottom.max(r.max.y);
             }
+            // v1105 (t_f5effa73): the sample-tool group caption and the v1102
+            // Edit sample button are strip content too. The strip WRAPS at narrow
+            // widths (the v1102 contract) — strip_bottom must include every strip
+            // control, else the gap assertion below measures into a wrapped row
+            // and misreads it as a stacked rule/row.
+            let sample_hits: Vec<egui::Rect> = hits
+                .iter()
+                .filter(|(t, r)| (t == "sample" || t.contains("Edit sample")) && r.min.y > tool.max.y)
+                .map(|(_, r)| *r)
+                .collect();
+            assert!(
+                !sample_hits.is_empty(),
+                "{w}x{h}: the sample strip group must stay painted (reachable)"
+            );
+            for r in &sample_hits {
+                assert!(r.max.y <= rr.min.y + 0.5, "{w}x{h}: sample strip {r:?} overlaps the ruler {rr:?}");
+                strip_bottom = strip_bottom.max(r.max.y);
+            }
             // Header height: strip bottom -> ruler top is the item gap only (no rule row).
             assert!(
                 rr.min.y - strip_bottom <= 8.0,
@@ -132731,6 +132771,9 @@ mod tests {
 
     // v1102: Edit sample button in the selected-clip strip (card t_ff745013).
     include!("ui/v1102_edit_sample_header_tests.rs");
+
+    // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
+    include!("ui/v1105_sample_header_tools_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
