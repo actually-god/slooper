@@ -11753,7 +11753,6 @@ impl App {
             .map(|d| d.len())
             .unwrap_or_else(|| data.len());
         let out_len = data.len();
-        let playing = self.preview_playing.as_deref() == Some(key.as_str());
         // v1079 (card t_9a17215d): how many OTHER audio recordings an
         // "apply to all" would overwrite (the editor's own is the source).
         let n_env_targets = self
@@ -11785,16 +11784,7 @@ impl App {
                 // and the audition button share ONE wrapped row (the v584
                 // family idiom: folds at narrow widths, never clips).
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(self.sample_rate > 0, egui::Button::new(
-                            crate::kit::transport_label(if playing { "stop" } else { "play" }),
-                        ))
-                        .on_hover_text("audition this sample at the master output (click again to stop)")
-                        .on_disabled_hover_text("Audio engine is not ready to audition this sample")
-                        .clicked()
-                    {
-                        audition = true;
-                    }
+                    audition = sample_header_tools::audition_button(ui, self, &key).clicked();
                     if self.sample_rate == 0 {
                         ui.label("waiting for the audio engine\u{2026}");
                     }
@@ -12039,8 +12029,7 @@ impl App {
                 ui.horizontal(|ui| {
                     // v1105: the ONE reverse renderer (shared with the clip header).
                     sample_header_tools::reverse_toggle(ui, &mut ed);
-                    ui.checkbox(&mut ed.pingpong, "ping-pong")
-                        .on_hover_text("play forward, then the mirror, back-to-back");
+                    sample_header_tools::pingpong_toggle(ui, &mut ed);
                 });
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "pitch", crate::kit::SE_CAPTION_COL_W);
@@ -12377,8 +12366,7 @@ impl App {
             self.se_save_as(&key, &nm);
         }
         if audition {
-            let k = ai;
-            self.preview_asset(k);
+            self.preview_asset(ai);
         }
         if env_apply_all {
             // The values come from the COMMITTED record (this frame's edit
@@ -43904,7 +43892,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 );
             // Do not short-circuit the draw on a caption right-click: every
             // selected tool keeps its slot even on the popup's opening frame.
-            let tool_right = sample_header_tools::draw_enabled(ui, app, key, fence);
+            let tool_right = sample_header_tools::draw_enabled(ui, app, cl.asset as usize, key, fence);
             sample_header_tools::picker(app, &cap, cap.secondary_clicked() || tool_right);
         }
         // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
@@ -82966,7 +82954,7 @@ mod tests {
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         assert_eq!(body.matches(concat!("Edits apply live, are saved", " with the project")).count(), 1, "info line once");
-        assert!(body.contains(concat!("ui.horizontal", "_wrapped(|ui| {\n                    if ui\n                        .add_enabled(self.sample_rate")), "audition + info share one wrapped row");
+        assert!(body.contains(concat!("ui.horizontal", "_wrapped(|ui| {\n                    audition = sample_header_tools::", "audition_button(")), "audition + info share one wrapped row");
     }
 
     /// v592 sweep: (texts, circles, clipped-out texts) painted by the
@@ -83348,9 +83336,11 @@ mod tests {
         // Leading captions use the shared cell; mid-row captions stay natural width.
         assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 5, "mid-row captions stay natural width");
         assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 6, "six local leading caption sites ride the cell");
-        let fades = include_str!("ui/sample_header_tools.rs");
-        assert_eq!(fades.matches(concat!("kit::caption_", "cell(")).count(), 1, "the seventh site is shared by both fade rows");
-        assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
+        let tools = include_str!("ui/sample_header_tools.rs");
+        assert_eq!(tools.matches(concat!("kit::caption_", "cell(")).count(), 1, "the seventh site is shared by both fade rows");
+        assert_eq!(body.matches(concat!("sample_header_tools::", "audition_button(")).count(), 1);
+        let audition = v86_fn_region(tools, "fn audition_button(");
+        assert_eq!(audition.matches(concat!("kit::", "transport_label(")).count(), 1, "audition still uses the shared transport styling");
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
         app.preview_playing = app.sample_edit_win.clone();
@@ -102757,14 +102747,17 @@ mod tests {
         let body = &prod[e0..e1];
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
-            ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
+            ("local checkboxes: keep pitch, loop", "ui.checkbox(", 2usize),
+            ("reverse checkbox (shared with the header)", "sample_header_tools::reverse_toggle(", 1),
+            ("ping-pong checkbox (shared with the header)", "sample_header_tools::pingpong_toggle(", 1),
+            ("play/stop button (shared with the header)", "sample_header_tools::audition_button(", 1),
             ("drag-values: pitch, bend start/end, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 9),
             ("slider: stretch", "egui::Slider::new(", 1),
             ("combos: bend curve, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
             ("sample fade-in row (shared with the header)", "sample_header_tools::fade_in(", 1),
             ("sample fade-out row (shared with the header)", "sample_header_tools::fade_out(", 1),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
-            ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
+            ("local buttons: env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 2),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
@@ -132850,6 +132843,9 @@ mod tests {
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
+
+    // v1139: the sample playback controls shared by the strip and editor.
+    include!("ui/v1139_sample_playback_tests.rs");
 
     // v1102: Edit sample button in the selected-clip strip (card t_ff745013).
     include!("ui/v1102_edit_sample_header_tests.rs");
