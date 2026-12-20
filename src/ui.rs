@@ -54864,6 +54864,9 @@ mod tests {
         );
     }
 
+    // v1081: MIXER CHAIN label/control alignment (card t_0db40abf).
+    include!("ui/v1081_chain_align_tests.rs");
+
     /// Mixer chain regression pin: the "FX" chip opens the unified per-track
     /// chain window, the "+ VST plugin" picker lists the folder-scanned
     /// plugin, and clicking its row appends a loaded plugin slot to the
