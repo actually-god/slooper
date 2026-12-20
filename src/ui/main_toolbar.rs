@@ -31,7 +31,7 @@ const ACTIONS: &[Action] = &[
         id: "undo",
         label: "Undo",
         help: "Undo the latest project edit (clips, tempo, bindings). The piano roll and curve editors keep their own undo.",
-        default_visible: true,
+        default_visible: false,
         paint: paint_undo,
         // The history pair is a Ctrl/Cmd combo on the rebindable Undo key.
         shortcut: |app| {

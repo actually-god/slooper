@@ -7,6 +7,9 @@ fn v1115_app(tag: &str) -> (App, egui::Context) {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
+    // Opt-in icon (default hidden keeps the minimal-theme census ledger
+    // unchanged): the user turns it on in the Tools checklist.
+    app.main_toolbar_visibility.insert("undo".to_owned(), true);
     clear_canvas(&mut app);
     // frame_keys runs handle_shortcuts: it seeds the history base BEFORE the edit.
     frame_keys(&mut app, &ctx, vec![]);
@@ -65,7 +68,7 @@ fn v1115_add_clip(app: &mut App, ctx: &egui::Context) {
 fn v1115_undo_icon_disabled_on_an_empty_stack_and_inert() {
     let (mut app, ctx) = v1115_app("v1115-empty");
     assert_eq!(app.hist.undo_len(), 0, "fixture: nothing to undo");
-    let (r, disabled, vector) = v1115_undo_icon(&mut app, &ctx).expect("Undo icon visible by default");
+    let (r, disabled, vector) = v1115_undo_icon(&mut app, &ctx).expect("Undo icon enabled");
     assert!((r.width() - r.height()).abs() < 0.1 && vector, "square vector icon: {r:?}");
     assert!(disabled, "no history: the icon is unavailable");
     let status = app.status.clone();
@@ -141,4 +144,23 @@ fn v1115_undo_icon_never_steps_the_rolls_own_stack() {
     assert_eq!(app.hist.undo_len(), proj_before - 1);
     assert_eq!(app.piano_roll.as_ref().unwrap().hist.undo_len(), roll_before,
                "the roll's own undo stack is untouched");
+}
+
+#[test]
+fn v1115_undo_icon_is_opt_in_and_the_picker_enables_it() {
+    use egui::PointerButton::Primary;
+    let mut app = headless_app("v1115-optin");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    clear_canvas(&mut app);
+    frame_keys(&mut app, &ctx, vec![]);
+    frame_keys(&mut app, &ctx, vec![]);
+    assert!(v1115_undo_icon(&mut app, &ctx).is_none(), "hidden until enabled");
+    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools opener");
+    v1115_click(&mut app, &ctx, tools.center(), Primary);
+    frame(&mut app, &ctx, vec![]);
+    let row = painted_text_rect(&ctx, &mut app, "Undo").expect("Undo checklist row");
+    v1115_click(&mut app, &ctx, row.center(), Primary);
+    assert!(v1115_undo_icon(&mut app, &ctx).is_some(), "checkbox shows Undo: {}", app.status);
+    assert!(app.status.contains("Undo shown"), "echo: {}", app.status);
 }
