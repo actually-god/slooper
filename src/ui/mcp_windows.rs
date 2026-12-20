@@ -1774,12 +1774,11 @@ mod tests {
     /// is not).
     #[test]
     fn v305_mcp_float_rect_clamp_acks_and_lands() {
-        // (id, floor w, floor h): drums rides the tool floor (builder 80x70
-        // < tool 120x80); chain:0 rides its BUILDER floor (240x120) — the
-        // tool must clamp to the floor the builder actually enforces or the
-        // next frame pops the window back up (list ≠ ack).
+        // Both use the shared builder floor on at least one axis. Drums
+        // needs 88 pt vertically for the solid bar; the tool still imposes
+        // its 120 pt minimum width (builder width is 80).
         for (i, (id, fw, fh)) in [
-            ("drums", 120.0f32, 80.0f32),
+            ("drums", 120.0f32, NATIVE_SCROLL_WIN_MIN_H),
             ("chain:0", 240.0, 120.0),
         ]
         .iter()
