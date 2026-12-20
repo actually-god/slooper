@@ -103,5 +103,5 @@ fn v1107_toolbar_copy_hides_independently_and_keeps_the_original_command() {
     let row = painted_text_rect(&ctx, &mut app, "Copy").expect("reopened checklist");
     v1101_toolbar_click(&mut app, &ctx, row.center(), Primary);
     assert!(v1107_icon(&mut app, &ctx, "Copy").is_some());
-    assert!(app.main_toolbar_visibility.get("copy").is_none(), "default removes the override");
+    assert!(!app.main_toolbar_visibility.contains_key("copy"), "default removes the override");
 }
