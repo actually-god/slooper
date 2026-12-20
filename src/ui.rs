@@ -86958,9 +86958,9 @@ mod tests {
         );
     }
 
-    /// v76 R4a: tree rows ALIGN — a child header starts at the parent's
-    /// file-row column (+12 rect shift \u2248 +6 galley center, labels
-    /// center in their full-width buttons) and its file rows sit deeper.
+    /// v76 R4a: a child header starts at its parent's file-row column,
+    /// and its own files sit one level deeper. With v1099's leading labels,
+    /// measure left edges, not centers (which depend on the text width).
     #[test]
     fn v76_tree_rows_indent() {
         let mut app = headless_app("v76align");
@@ -86975,24 +86975,13 @@ mod tests {
         app.rack_rescan(0);
         app.rack_group_by_dir = true;
         frame(&mut app, &ctx, vec![]);
-        let p = galley_centers(&mut app, &ctx, "- kringel (2)", false);
-        let c = galley_centers(&mut app, &ctx, "- kringel/dry (", false);
-        assert_eq!(p.len(), 1, "parent header");
-        assert_eq!(c.len(), 1, "child header");
-        assert!(
-            c[0].x - p[0].x >= 3.0,
-            "child header must indent its column, not just its glyph: \u{201c}{}\u{201d} vs \u{201c}{}\u{201d}",
-            c[0].x,
-            p[0].x
-        );
-        let f = galley_centers(&mut app, &ctx, "deeptrack", true);
-        assert_eq!(f.len(), 1, "child file row");
-        assert!(
-            f[0].x > c[0].x + 2.0,
-            "child file rows sit deeper than the child header: {} vs {}",
-            f[0].x,
-            c[0].x
-        );
+        let p = painted_text_rect(&ctx, &mut app, "- kringel (2)").expect("parent header");
+        let c = painted_text_rect(&ctx, &mut app, "- kringel/dry (").expect("child header");
+        let f = painted_text_rect(&ctx, &mut app, "deeptrack").expect("child file row");
+        for (parent, child) in [(p, c), (c, f)] {
+            let indent = child.min.x - parent.min.x;
+            assert!((indent - 12.0).abs() <= 1.0, "expected a 12 px tree step, got {indent}: {parent:?} -> {child:?}");
+        }
     }
 
     /// v76 R4b: a 70-char name must NOT wrap-clip in the 20 px row: the
