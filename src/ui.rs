@@ -42740,18 +42740,15 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 // label starts on the same x (the chain window's slot rows have
                 // always read that way; here the centring scattered them over
                 // 38 px). Layout only: same rect, same height, same click.
+                let btn = egui::Button::new(rich)
+                    .frame(false)
+                    .min_size(egui::vec2(full_w, 24.0));
                 let resp = ui
                     .allocate_ui_with_layout(
                         egui::vec2(full_w, 24.0),
                         egui::Layout::left_to_right(egui::Align::Center)
                             .with_main_align(egui::Align::Min),
-                        |ui| {
-                            ui.add(
-                                egui::Button::new(rich)
-                                    .frame(false)
-                                    .min_size(egui::vec2(full_w, 24.0)),
-                            )
-                        },
+                        |ui| ui.add(btn),
                     )
                     .inner;
                 let tip = if clipped {
