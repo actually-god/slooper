@@ -81,6 +81,17 @@ fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
 }
 
+/// Keep only overrides for registry IDs that differ from the action default:
+/// unknown IDs (removed/future tools) are ignored, and the stored map stays sparse.
+pub(super) fn sanitize(
+    raw: &std::collections::BTreeMap<String, bool>,
+) -> std::collections::BTreeMap<String, bool> {
+    ACTIONS
+        .iter()
+        .filter_map(|a| raw.get(a.id).filter(|&&v| v != a.default_visible).map(|&v| (a.id.to_owned(), v)))
+        .collect()
+}
+
 impl Action {
     fn visible(&self, app: &App) -> bool {
         app.main_toolbar_visibility.get(self.id).copied().unwrap_or(self.default_visible)
@@ -203,6 +214,7 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                         app.main_toolbar_visibility.insert(action.id.to_owned(), visible);
                     }
                     app.status = format!("Toolbar: {} {}", action.label, if visible { "shown" } else { "hidden" });
+                    app.save_config();
                 }
             }
         });
