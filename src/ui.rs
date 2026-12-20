@@ -12036,15 +12036,7 @@ impl App {
                         .on_hover_text("play forward, then the mirror, back-to-back");
                 });
                 ui.horizontal(|ui| {
-                    crate::kit::caption_cell(ui, "pitch", crate::kit::SE_CAPTION_COL_W);
-                    ui.add(
-                        egui::DragValue::new(&mut ed.pitch_cents)
-                            .range(-2400.0..=2400.0)
-                            .speed(5.0)
-                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
-                            .suffix(" ct"),
-                    )
-                        .on_hover_text("whole-sample pitch offset in cents (100 ct = 1 semitone; + raises, \u{2212} lowers)");
+                    sample_header_tools::pitch_control(ui, &mut ed);
                     crate::kit::caption(ui, "stretch", false);
                     ui.add_sized(
                         [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
@@ -12061,47 +12053,7 @@ impl App {
                         .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
                 });
                 ui.label(crate::kit::section_title("Pitch bend"));
-                ui.horizontal_wrapped(|ui| {
-                    crate::kit::caption_cell(ui, "start", crate::kit::SE_CAPTION_COL_W);
-                    ui.add(
-                        egui::DragValue::new(&mut ed.bend_start_cents)
-                            .range(-2400.0..=2400.0)
-                            .speed(5.0)
-                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
-                            .suffix(" ct"),
-                    )
-                        // v178 (TS-023) family: the numeric control explains
-                        // itself (the canvas dot it replaces is gone).
-                        .on_hover_text("pitch-bend offset at the START of the sample, in cents (100 ct = 1 semitone; the preview's left end)");
-                    crate::kit::caption(ui, "end", false);
-                    ui.add(
-                        egui::DragValue::new(&mut ed.bend_end_cents)
-                            .range(-2400.0..=2400.0)
-                            .speed(5.0)
-                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
-                            .suffix(" ct"),
-                    )
-                        .on_hover_text("pitch-bend offset at the END of the sample, in cents (the preview's right end)");
-                    crate::kit::caption(ui, "curve", false);
-                    egui::ComboBox::from_id_salt("se_bend_curve")
-                        .selected_text(se_bend_shape_name(ed.bend_shape))
-                        .show_ui(ui, |ui| {
-                            // Flat is fade-only (the renderer maps it to
-                            // Linear for bends), so it is not offered here.
-                            for k in SeCurve::ALL.into_iter().filter(|k| *k != SeCurve::Flat) {
-                                if ui
-                                    .selectable_label(se_bend_shape_name(ed.bend_shape) == k.name(), k.name())
-                                    .on_hover_text("how the pitch offset travels from start to end")
-                                    .clicked()
-                                {
-                                    ed.bend_shape = k;
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("the shape of the pitch sweep between start and end (linear = straight)");
-                    se_paint_bend_preview(ui, &ed);
-                });
+                ui.horizontal_wrapped(|ui| sample_header_tools::bend_controls(ui, &mut ed));
                 ui.separator();
                 let fade_ui = |ui: &mut egui::Ui, label: &str, ms: &mut f32, c: &mut SeCurve| {
                     ui.horizontal(|ui| {
@@ -43780,7 +43732,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     // v30-batch-2: WRAPPED — with the side windows docked the row is far
     // narrower than the old dockless canvas; unwrapped it silently pushed
     // the fade-out slider past the clip rect (invisible, unclickable).
-    ui.horizontal_wrapped(|ui| {
+    // A numeric draft and bend popup belong to this asset, not the strip's
+    // screen position. A new selection must not inherit the old interaction.
+    let strip_id = egui::Id::new(("clip_props_asset", edit_key.as_deref()));
+    ui.scope_builder(egui::UiBuilder::new().id(strip_id), |ui| ui.horizontal_wrapped(|ui| {
         ui.shrink_clip_rect(fence);
         // v514: every cell of the strip centres on ONE line — the row height is
         // fixed up front (the strip's tallest cell: the slider's value box).
@@ -43915,7 +43870,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 app.status = format!("{name}: sample editor open");
             }
         }
-    });
+    }));
 }
 
 /// Seconds -> x within a strip starting at `x0`.
@@ -83325,9 +83280,12 @@ mod tests {
 
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
+        let shared = include_str!("ui/sample_header_tools.rs");
+        let pitch_ui = shared.split_once(concat!("const PITCH_", "HELP:")).unwrap().1
+            .split_once(concat!("fn bend_", "popup(")).unwrap().0;
         // Leading captions use the shared cell; mid-row captions stay natural width.
-        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 5, "mid-row captions stay natural width");
-        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 7, "seven leading captions ride the cell (v1075: + envelope row caption + its blank alignment cell), including the shared fade row");
+        assert_eq!([body, pitch_ui].iter().map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 5, "mid-row captions stay natural width");
+        assert_eq!([body, pitch_ui].iter().map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption cells, including the shared pitch/bend and fade rows");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
@@ -83617,7 +83575,11 @@ mod tests {
         // Source polarity (concat-split needles): the six captions ride the cell.
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        for lab in ["\"pitch\"", "\"start\"", "\"attack skip\"", "\"save as\"", "label"] {
+        let shared = include_str!("ui/sample_header_tools.rs");
+        for (body, lab) in [
+            (shared, "\"pitch\""), (shared, "\"start\""),
+            (body, "\"attack skip\""), (body, "\"save as\""), (body, "label"),
+        ] {
             assert!(
                 body.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
                 "{lab} caption rides caption_cell"
@@ -102694,11 +102656,12 @@ mod tests {
             .expect("sample editor");
         let e1 = e0 + prod[e0..].find("fn rekey_path_state").expect("editor end");
         let body = &prod[e0..e1];
-        for (site, needle) in [
-            ("stretch slider", "Slider::new(&mut ed.stretch"),
-            ("bend start", "DragValue::new(&mut ed.bend_start_cents"),
-            ("fade ms pair", "DragValue::new(ms)"),
-            ("save-as box", "TextEdit::singleline(&mut self.se_name"),
+        let shared = include_str!("ui/sample_header_tools.rs");
+        for (body, site, needle) in [
+            (body, "stretch slider", "Slider::new(&mut ed.stretch"),
+            (shared, "shared pitch and bend cents", "DragValue::new(value)"),
+            (body, "fade ms pair", "DragValue::new(ms)"),
+            (body, "save-as box", "TextEdit::singleline(&mut self.se_name"),
         ] {
             let i = body
                 .find(needle)
@@ -102733,9 +102696,11 @@ mod tests {
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
             ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
-            ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 10),
+            ("drag-values: fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 7),
             ("slider: stretch", "egui::Slider::new(", 1),
-            ("combos: bend curve, fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 4),
+            ("combos: fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
+            ("shared pitch offset (v1141)", "sample_header_tools::pitch_control(", 1),
+            ("shared bend endpoints, curve and preview (v1141)", "sample_header_tools::bend_controls(", 1),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
             ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
@@ -132827,6 +132792,7 @@ mod tests {
     // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
+    include!("ui/v1141_sample_header_pitch_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
