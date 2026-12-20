@@ -132818,6 +132818,7 @@ mod tests {
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
+    include!("ui/v1121_toolbar_rack_tests.rs");
 
     // v1107: Clip color icon in the arranger toolbar (card t_12f86809).
     include!("ui/v1107_toolbar_clip_color_tests.rs");
