@@ -102,6 +102,7 @@ fn v1120_toolbar_paint_hidden_or_unavailable_never_arms_shift_still_paints() {
     v1120_toggle_visibility(&mut app, &ctx);
     let (icon, disabled, toggle, selected) = v1120_paint_icon(&mut app, &ctx).expect("disabled icon visible without roll");
     assert!(disabled && toggle == Toggled::False && !selected);
+    assert_eq!(Config::load().main_toolbar_visibility.get("paint_notes"), Some(&true));
     click_pt(&mut app, &ctx, icon.center());
     assert!(app.piano_roll.is_none(), "disabled icon doesn't open or arm a roll");
     let _ = v386_rig(&mut app, &ctx);
@@ -111,6 +112,7 @@ fn v1120_toolbar_paint_hidden_or_unavailable_never_arms_shift_still_paints() {
     click_pt(&mut app, &ctx, icon.center());
     v1120_toggle_visibility(&mut app, &ctx);
     assert!(v1120_paint_icon(&mut app, &ctx).is_none(), "hiding removes the button");
+    assert!(!Config::load().main_toolbar_visibility.contains_key("paint_notes"));
     assert_eq!(app.piano_roll.as_ref().unwrap().toolbar_paint, Some(false));
     let a = egui::pos2(c.min.x + 58.0 + 10.0, v386_row_y(c, 60));
     assert_ne!(v386_frame_cursor(&mut app, &ctx, vec![moved(a)]), ROLL_PAINT_CURSOR);

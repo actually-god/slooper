@@ -708,34 +708,27 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
 }
 
 /// A labeled vector icon in the existing button chrome, on one square
-/// interact-height cell. The caller supplies only the glyph geometry.
-pub(crate) fn square_icon_button(
-    ui: &mut Ui, label: &str, selected: Option<bool>, hover: impl FnOnce(&mut Ui),
+/// interact-height cell; the caller supplies only the glyph geometry.
+/// `selected` (v1121, toggle actions such as Rack) adds the existing
+/// selected-button fill, the `icon_tone` active tone and a toggled
+/// accessibility flag - distinct from disabled and hidden.
+pub(crate) fn square_icon_toggle(
+    ui: &mut Ui, label: &str, selected: bool, hover: impl FnOnce(&mut Ui),
     paint: impl FnOnce(&Painter, Rect, Stroke),
 ) -> Response {
     let size = egui::Vec2::splat(ui.spacing().interact_size.y);
-    let button = egui::Button::new(()).min_size(size);
-    let response = ui.add(match selected {
-        Some(on) => button.selected(on),
-        None => button,
-    });
+    let response = ui.add(egui::Button::new(()).min_size(size).selected(selected));
     let response = if response.enabled() {
         response.on_hover_ui(hover)
     } else {
         response.on_disabled_hover_ui(hover)
     };
-    response.widget_info(|| match selected {
-        Some(on) => egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), on, label),
-        None => egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label),
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), selected, label)
     });
     if ui.is_rect_visible(response.rect) {
-        let v = ui.visuals();
-        let tone = if selected == Some(true) {
-            v.selection.stroke.color
-        } else {
-            icon_tone(v, response.hovered(), response.is_pointer_button_down_on())
-        };
-        paint(ui.painter(), response.rect, Stroke::new(1.0, legible(v, tone)));
+        let tone = icon_tone(ui.visuals(), response.hovered(), selected || response.is_pointer_button_down_on());
+        paint(ui.painter(), response.rect, Stroke::new(1.0, legible(ui.visuals(), tone)));
     }
     response
 }
