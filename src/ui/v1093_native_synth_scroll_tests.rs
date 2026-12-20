@@ -2,10 +2,10 @@
 //! sampler body and the DRUM MACHINE body ride ONE shared `kit::solid_scroll`
 //! (law 6; the v1071 chain / v1073 rack / v1046 FX idiom). Pins drive the real
 //! floating windows through `ui_root`: at a roomy window nothing overflows (no
-//! bar); at the forced 80x70 floor the published (content, viewport) extent
+//! bar); at the minimum float size the published (content, viewport) extent
 //! shows content past the viewport while the content still COVERS the whole
-//! natural body, and a wheel over the viewport actually MOVES it (clipped !=
-//! reachable).
+//! natural body, and dragging each painted thumb reaches the end of its
+//! scroll range (clipped != reachable).
 use super::tests::{headless_app, test_time};
 use super::*;
 
@@ -18,7 +18,7 @@ enum Kind {
     Drums,
 }
 
-fn run(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+fn run(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
         time: Some(test_time()),
@@ -27,8 +27,10 @@ fn run(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
     };
     ctx.global_style_mut(|s| s.animation_time = 0.0);
     let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-    let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+    let shapes = std::mem::take(&mut out.shapes);
+    let _ = ctx.tessellate(shapes.clone(), out.pixels_per_point);
     out.textures_delta.clear();
+    shapes
 }
 
 fn rig(tag: &str, kind: Kind) -> (App, egui::Context, usize) {
@@ -80,37 +82,57 @@ fn overflows(e: (egui::Vec2, egui::Vec2)) -> (bool, bool) {
     (e.0.x > e.1.x + 1.0, e.0.y > e.1.y + 1.0)
 }
 
-/// Wheel over the published viewport, settle, return the scroll offset.
-fn wheel_offset(app: &mut App, ctx: &egui::Context, kind: Kind) -> egui::Vec2 {
-    let (c, _) = ctx
-        .data(|d| d.get_temp::<(egui::Pos2, egui::Vec2)>(egui::Id::new((key(kind), "probe"))))
-        .expect("probe published");
-    // The v1071 gesture: pointer move + Line wheel in ONE frame, repeated.
-    for _ in 0..6 {
-        run(
-            app,
-            ctx,
-            vec![
-                egui::Event::PointerMoved(c),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: egui::vec2(0.0, -60.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-    }
-    for _ in 0..4 {
-        run(app, ctx, vec![]);
-    }
-    ctx.data(|d| d.get_temp::<(egui::Pos2, egui::Vec2)>(egui::Id::new((key(kind), "probe"))))
-        .expect("probe still published")
-        .1
+fn probe(ctx: &egui::Context, kind: Kind) -> (egui::Pos2, egui::Vec2) {
+    ctx.data(|d| d.get_temp(egui::Id::new((key(kind), "probe"))))
+        .expect("scroll viewport and offset published")
 }
 
-/// ACCEPTANCE PIN: roomy window = no bar; the 80x70 floor overflows, the
-/// content covers the whole natural body, and the wheel moves it.
+/// The solid bar paints two consecutive rectangles: track, then thumb.
+/// Match the track against the OUTER viewport edge so nested grid/map/pad
+/// bars don't satisfy this probe. Check the clip as well as the raw paint.
+fn painted_thumb(
+    shapes: &[egui::epaint::ClippedShape],
+    view: egui::Rect,
+    axis: usize,
+) -> Option<egui::Rect> {
+    let cross = 1 - axis;
+    let solid = egui::style::ScrollStyle::solid();
+    let near = |a: f32, b: f32| (a - b).abs() < 0.75;
+    shapes.windows(2).find_map(|pair| {
+        let (egui::Shape::Rect(track), egui::Shape::Rect(thumb)) = (&pair[0].shape, &pair[1].shape) else {
+            return None;
+        };
+        let t = track.rect;
+        let h = thumb.rect;
+        (near(t.min[axis], view.min[axis])
+            && near(t.max[axis], view.max[axis])
+            && near(t.min[cross], view.max[cross] + solid.bar_inner_margin)
+            && near(t.size()[cross], solid.bar_width)
+            && near(h.min[cross], t.min[cross])
+            && near(h.max[cross], t.max[cross])
+            && h.size()[axis] < t.size()[axis]
+            && pair[1].clip_rect.contains_rect(h)
+            && thumb.fill.a() > 0
+            && thumb.fill != track.fill)
+            .then_some(h)
+    })
+}
+
+fn drag_thumb(app: &mut App, ctx: &egui::Context, from: egui::Pos2, to: egui::Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    run(app, ctx, vec![egui::Event::PointerMoved(from)]);
+    run(app, ctx, vec![button(from, true)]);
+    run(app, ctx, vec![egui::Event::PointerMoved(to)]);
+    run(app, ctx, vec![button(to, false)]);
+}
+
+/// ACCEPTANCE PIN: no bar when roomy; at the minimum float size both
+/// painted thumbs can drag all the way to the end of the full body.
 #[test]
 fn v1093_native_instrument_bodies_scroll_when_they_cannot_fit() {
     // (kind, roomy window, minimum content floor the body must cover)
@@ -124,16 +146,37 @@ fn v1093_native_instrument_bodies_scroll_when_they_cannot_fit() {
         let e = extent(&mut app, &ctx, idx, kind, roomy);
         eprintln!("v1093 {kind:?} roomy: content {:?} viewport {:?}", e.0, e.1);
         assert_eq!(overflows(e), (false, false), "{kind:?}: roomy window fits, no bar: {e:?}");
-        let e = extent(&mut app, &ctx, idx, kind, [20.0, 20.0, 80.0, 70.0]);
-        eprintln!("v1093 {kind:?} floor: content {:?} viewport {:?}", e.0, e.1);
+        let shapes = run(&mut app, &ctx, vec![]);
+        let view = egui::Rect::from_center_size(probe(&ctx, kind).0, e.1);
+        for axis in 0..2 {
+            assert!(painted_thumb(&shapes, view, axis).is_none(), "{kind:?}: roomy window painted axis {axis}");
+        }
+        let [min_w, min_h] = win_min_size(&app, idx);
+        let e = extent(&mut app, &ctx, idx, kind, [20.0, 20.0, min_w, min_h]);
         assert!(e.0.x >= min_c.x && e.0.y >= min_c.y, "{kind:?}: content covers the natural body: {e:?} vs {min_c:?}");
-        let (ox, oy) = overflows(e);
-        assert!(ox || oy, "{kind:?}: the floor overflows (a bar paints): {e:?}");
-        assert!(e.1.x < 120.0 && e.1.y < 70.0, "{kind:?}: viewport lives inside the floor window: {e:?}");
-        if oy {
-            let off = wheel_offset(&mut app, &ctx, kind);
-            eprintln!("v1093 {kind:?} floor wheel offset {off:?}");
-            assert!(off.y > 20.0, "{kind:?}: the wheel scrolls the body (clipped != reachable): {off:?}");
+        assert_eq!(overflows(e), (true, true), "{kind:?}: floor overflows on both axes: {e:?}");
+        assert!(e.1.x < 120.0 && e.1.y < min_h, "{kind:?}: viewport lives inside the floor window: {e:?}");
+        for axis in 0..2 {
+            let shapes = run(&mut app, &ctx, vec![]);
+            let (center, before) = probe(&ctx, kind);
+            let view = egui::Rect::from_center_size(center, e.1);
+            let thumb = painted_thumb(&shapes, view, axis).unwrap_or_else(|| {
+                for s in &shapes {
+                    if let egui::Shape::Rect(r) = &s.shape {
+                        if r.rect.intersects(view.expand(16.0)) && s.clip_rect.width() < 200.0 {
+                            eprintln!("rect {:?}, clip {:?}, fill {:?}", r.rect, s.clip_rect, r.fill);
+                        }
+                    }
+                }
+                panic!("{kind:?}: axis {axis} has no visible solid thumb at {view:?}");
+            });
+            let mut to = thumb.center();
+            to[axis] = view.max[axis] + 12.0;
+            drag_thumb(&mut app, &ctx, thumb.center(), to);
+            let (_, after) = probe(&ctx, kind);
+            let end = e.0[axis] - e.1[axis];
+            assert!((after[axis] - end).abs() <= 1.0 && after[axis] > before[axis],
+                "{kind:?} axis {axis}: drag {before:?} → {after:?}; expected end {end}");
         }
     }
 }
@@ -151,7 +194,14 @@ fn v1093_native_instrument_default_windows_show_no_bar() {
         let e = extent(&mut app, &ctx, idx, kind, win);
         eprintln!("v1093 {kind:?} default: win {win:?} content {:?} viewport {:?}", e.0, e.1);
         let want = if kind == Kind::Synth { (false, true) } else { (false, false) };
-        assert_eq!(overflows(e), want, "{kind:?}: default-open bars: {e:?}");
+        assert_eq!(overflows(e), want, "{kind:?}: default-open extents: {e:?}");
+        let shapes = run(&mut app, &ctx, vec![]);
+        let view = egui::Rect::from_center_size(probe(&ctx, kind).0, e.1);
+        assert_eq!(
+            (painted_thumb(&shapes, view, 0).is_some(), painted_thumb(&shapes, view, 1).is_some()),
+            want,
+            "{kind:?}: default-open paint",
+        );
     }
 }
 

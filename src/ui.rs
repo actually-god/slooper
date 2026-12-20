@@ -24894,8 +24894,8 @@ impl App {
     /// picker + drop zone + key map, drum-kit chrome) rides ONE shared
     /// `kit::solid_scroll` (law 6, the v1071 chain / v1073 rack idiom): at the
     /// 80x70 float floor everything below the first rows used to clip out of
-    /// reach with no bar. Bars paint ONLY on overflow (VisibleWhenNeeded: none
-    /// at the default open); the width is fenced by the bar's allocated width.
+    /// reach with no bar. Bars paint ONLY on overflow; the width is fenced
+    /// by the bar's allocated width.
     /// The inner areas (kit pad list, sampler key map) keep their own bounded
     /// scrolls. An unbounded region paints straight through (`body_clipped`).
     /// Floating window AND docked panel share this entry (`dyn_body`).
@@ -33473,9 +33473,12 @@ const SYNTH_SCROLL_EXTENT: &str = "synth_scroll_extent";
 /// v1093: the native instrument scroll viewports' own floor. egui's default
 /// `min_scrolled_size` (64 px) forces the viewport TALLER than the space the
 /// 80x70 float floor offers, so it hung below the clipped window and the last
-/// rows were unreachable even by scrolling; 16 px keeps a bar thumb
-/// grabbable while the viewport always fits the offered rect.
+/// rows were unreachable even by scrolling. Keep room for thumb travel.
 const NATIVE_SCROLL_MIN: f32 = 16.0;
+/// Native instrument floats need space below the title for one control row
+/// and the full solid horizontal bar. At the generic 70 pt floor the
+/// horizontal bar was clipped to 2 of its 6 pt; 88 leaves a 30 pt viewport.
+const NATIVE_SCROLL_WIN_MIN_H: f32 = 88.0;
 const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
 /// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
 /// outer viewport height published for the folder list's fill height, and the
@@ -36380,9 +36383,9 @@ fn forced_body<R>(
 /// rect is always one the window can HOLD (a request below the builder's
 /// own min would be popped back up on the next frame → list ≠ ack). The
 /// values are the ones the chrome shipped with: the 80x70 sliver floors
-/// (v35 R6) for primaries/params/drums/master/auto/roll/synthwin, 240x120
-/// for the chain window + SYNTHS picker, 240x140 for the script-FX editor
-/// (header + preset strip).
+/// (v35 R6) for primaries/params/master/auto/roll, 240x120 for chain and
+/// SYNTHS picker, 240x140 for script-FX (header + preset strip). v1093 gives
+/// native synth/sampler/drum floats just enough extra height for full bars.
 fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
     if idx < 4 {
         return [80.0, 70.0];
@@ -36390,6 +36393,7 @@ fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
     match app.dyn_wins.get(idx.saturating_sub(4)).map(|w| &w.kind) {
         Some(DynKind::Chain(_) | DynKind::Synths(_)) => [240.0, 120.0],
         Some(DynKind::Fx(_, _)) => [240.0, 140.0],
+        Some(DynKind::Drums | DynKind::Synth(_)) => [80.0, NATIVE_SCROLL_WIN_MIN_H],
         _ => [80.0, 70.0],
     }
 }
