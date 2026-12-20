@@ -12,7 +12,18 @@ struct Action {
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
     shortcut: fn(&App) -> Option<String>,
-    run: fn(&mut App),
+    /// Eligibility, the same gate the original command has. A disabled icon
+    /// stays visible (hidden and unavailable are distinct states).
+    enabled: fn(&App) -> bool,
+    disabled_help: &'static str,
+    what: Kind,
+}
+
+enum Kind {
+    /// One click runs the existing handler.
+    Run(fn(&mut App)),
+    /// One click opens the existing palette; its pick runs the handler.
+    Palette(fn(&mut Ui) -> Option<Option<u8>>, fn(&mut App, Option<u8>)),
 }
 
 const ACTIONS: &[Action] = &[
@@ -23,7 +34,20 @@ const ACTIONS: &[Action] = &[
         default_visible: true,
         paint: paint_split,
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
-        run: App::split_selection,
+        enabled: |_| true,
+        disabled_help: "",
+        what: Kind::Run(App::split_selection),
+    },
+    Action {
+        id: "clip_color",
+        label: "Clip color",
+        help: "Paint the selected clip(s) a palette color, or pick Track / default to clear it. Same palette as right-click > Color.",
+        default_visible: true,
+        paint: paint_clip_color,
+        shortcut: |_| None,
+        enabled: |app| !app.sel_clips.is_empty(),
+        disabled_help: "Select one or more clips first.",
+        what: Kind::Palette(super::clip_color_items, App::color_selection),
     },
 ];
 
@@ -46,6 +70,18 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
 }
 
+// A 2x2 swatch grid: the palette's own shape, drawn as vector outlines.
+fn paint_clip_color(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let m = pos2(c.x + dx * 3.0, c.y + dy * 3.0);
+        p.rect_stroke(
+            Rect::from_center_size(m, egui::vec2(4.0, 4.0)),
+            0.0, stroke, egui::StrokeKind::Inside,
+        );
+    }
+}
+
 #[test]
 fn v1101_toolbar_action_ids_are_unique() {
     let mut ids = std::collections::HashSet::new();
@@ -66,19 +102,34 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             continue;
         }
         let key = (action.shortcut)(app);
+        let enabled = (action.enabled)(app);
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
-            ui.label(format!("{}{shortcut}\n{}\nRight-click to choose visible tools.", action.label, action.help));
+            let why = if enabled { String::new() } else { format!("\n{}", action.disabled_help) };
+            ui.label(format!("{}{shortcut}\n{}{why}\nRight-click to choose visible tools.", action.label, action.help));
         };
-        let response = crate::kit::square_icon_button(ui, action.label, hover, action.paint);
+        let response = crate::kit::square_icon_button(ui, action.label, enabled, hover, action.paint);
         response.ctx.accesskit_node_builder(response.id, |node| {
             if let Some(key) = &key {
                 node.set_keyboard_shortcut(key.as_str());
             }
         });
         right_clicked |= response.secondary_clicked();
-        if response.clicked() {
-            (action.run)(app);
+        match &action.what {
+            Kind::Run(run) => {
+                if response.clicked() {
+                    run(app);
+                }
+            }
+            Kind::Palette(items, apply) => {
+                let mut pick = None;
+                Popup::menu(&response)
+                    .id(egui::Id::new(("main_toolbar_palette", action.id)))
+                    .show(|ui| pick = items(ui));
+                if let Some(col) = pick {
+                    apply(app, col);
+                }
+            }
         }
     }
 
