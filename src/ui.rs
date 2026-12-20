@@ -4056,9 +4056,13 @@ const SMAP_HDR_W: f32 = 190.0;
 /// name 56, ▶ 18, combo 110, wav 24, vel 52, ● 16, ✕ 16, spacing — so
 /// at 420 the mute/remove buttons did not exist until the user widened
 /// the window. 490 = 461.4 tail + 8 window margin + 14 scrollbar
-/// reserve, plus ~7 pt slack. Values frozen + seam scan:
+/// reserve, plus ~7 pt slack. v1093 (card t_4c63c928): 500 = that 490 + the
+/// 10 pt vertical-bar lane the body scroll (`synth_sliders_scrolled`) now
+/// reserves when a tall synth (FM, 403 pt body vs the 372 pt viewport) must
+/// scroll - the v1086 `+ add pad` toolbar button ends at 489.8 and would
+/// otherwise sit 0.8 pt under the bar band. Values frozen + seam scan:
 /// v180_synth_win_default_home.
-const SYNTH_WIN_DEF_W: f32 = 490.0;
+const SYNTH_WIN_DEF_W: f32 = 500.0;
 /// Synth window default height (v180 home; unchanged from the old pair).
 const SYNTH_WIN_DEF_H: f32 = 430.0;
 /// Sampler window default width (v52 R2: inline key map C2..C6 roll).
@@ -15264,9 +15268,38 @@ impl App {
             egui::Id::new("drum_machine_window"),
             |w| w.resizable(true).default_width(760.0),
             true,
-            |app, ui| app.drum_win_body(ui),
+            |app, ui| app.drum_win_scrolled(ui),
         );
         self.show_drums = open;
+    }
+
+    /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the DRUM MACHINE
+    /// body (toolbar row + step grid + footer note) rides ONE shared
+    /// `kit::solid_scroll` (law 6, the v1071/v1073 idiom): below its roomy
+    /// size the toolbar's trailing buttons and footer would otherwise clip
+    /// with no bar (the grid itself already scrolls, v178). Bars paint ONLY
+    /// on overflow; the inner grid area keeps its bounded scroll. Float
+    /// window AND docked panel share this entry.
+    fn drum_win_scrolled(&mut self, ui: &mut egui::Ui) {
+        if !ui.available_size().is_finite() {
+            return self.drum_win_body(ui);
+        }
+        let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| {
+                a.id_salt("drum_body_scroll")
+                    .auto_shrink([false, false])
+                    .min_scrolled_width(NATIVE_SCROLL_MIN)
+                    .min_scrolled_height(NATIVE_SCROLL_MIN)
+            },
+            |ui| {
+                ui.set_max_width(ui.max_rect().width().min(w));
+                self.drum_win_body(ui)
+            },
+        );
+        // Published for the v1093 pin: (content size, viewport size).
+        publish_scroll_extent(ui.ctx(), DRUM_SCROLL_EXTENT, &out);
     }
 
     /// v39: MASTER OUT — the pro master section, mirroring the meter
@@ -24849,11 +24882,45 @@ impl App {
                 })
             },
             true,
-            |app, ui| app.synth_sliders_body(ui, t),
+            |app, ui| app.synth_sliders_scrolled(ui, t),
         );
         if !open {
             self.synth_win = None;
         }
+    }
+
+    /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the synth /
+    /// sampler window body (`synth_sliders_body`: preset bar, sliders, sampler
+    /// picker + drop zone + key map, drum-kit chrome) rides ONE shared
+    /// `kit::solid_scroll` (law 6, the v1071 chain / v1073 rack idiom): when
+    /// the window shrinks, the tail stays reachable with a solid bar only on
+    /// overflowing axes. The width is fenced by the bar's allocated width.
+    /// The inner areas (kit pad list, sampler key map) keep their own bounded
+    /// scrolls. An unbounded region paints straight through (`body_clipped`).
+    /// Floating window AND docked panel share this entry (`dyn_body`).
+    fn synth_sliders_scrolled(&mut self, ui: &mut egui::Ui, t: usize) {
+        if !ui.available_size().is_finite() {
+            return self.synth_sliders_body(ui, t);
+        }
+        let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
+        let out = crate::kit::solid_scroll(
+            ui,
+            |a| {
+                a.id_salt(("synth_body_scroll", t))
+                    .auto_shrink([false, false])
+                    .min_scrolled_width(NATIVE_SCROLL_MIN)
+                    .min_scrolled_height(NATIVE_SCROLL_MIN)
+            },
+            |ui| {
+                // Fence ONLY downward: once the vertical bar claims its width
+                // the viewport is narrower than `w`; widening back to `w`
+                // would raise a phantom horizontal bar.
+                ui.set_max_width(ui.max_rect().width().min(w));
+                self.synth_sliders_body(ui, t)
+            },
+        );
+        // Published for the v1093 pin: (content size, viewport size).
+        publish_scroll_extent(ui.ctx(), SYNTH_SCROLL_EXTENT, &out);
     }
 
     /// v35: synth slider body — ONE body shared by the floating window
@@ -33399,6 +33466,18 @@ const MON_SCROLL_EXTENT: &str = "mon_scroll_extent";
 /// v1071 (card t_6011f1f7): ctx temp-data key of the MIXER CHAIN body scroll
 /// extent (content, viewport), read by the v1071 pin.
 const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
+/// v1093 (card t_4c63c928): ctx temp-data keys of the native SYNTH/SAMPLER body
+/// and DRUM MACHINE body scroll extents (content, viewport), read by the v1093 pin.
+const SYNTH_SCROLL_EXTENT: &str = "synth_scroll_extent";
+/// v1093: the native instrument scroll viewports' own floor. egui's default
+/// `min_scrolled_size` (64 px) can force the viewport outside the offered
+/// rect, leaving the tail unreachable. The lower viewport limit is 16 pt.
+const NATIVE_SCROLL_MIN: f32 = 16.0;
+/// Native instrument floats need space below the title for one control row
+/// and the full solid horizontal bar. At the generic 70 pt floor the
+/// horizontal bar was clipped to 2 of its 6 pt; 88 leaves a 30 pt viewport.
+const NATIVE_SCROLL_WIN_MIN_H: f32 = 88.0;
+const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
 /// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
 /// outer viewport height published for the folder list's fill height, and the
 /// (content, viewport) extent read by the v1073 pin.
@@ -35161,9 +35240,9 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
         // restore cycle; `true` = no floating chrome (the dock paints).
         DynKind::Roll => app.roll_pass(ui, idx, true),
         DynKind::Auto => app.auto_pass(ui, idx, true),
-        DynKind::Drums => app.drum_win_body(ui),
+        DynKind::Drums => app.drum_win_scrolled(ui),
         DynKind::Master => app.master_out_body(ui),
-        DynKind::Synth(t) => app.synth_sliders_body(ui, t),
+        DynKind::Synth(t) => app.synth_sliders_scrolled(ui, t),
         DynKind::Fx(t, r) => app.fx_editor_body(ui, t, r),
         // W8b p2-b: native (embedded Win32) editor chrome — the SAME body
         // the float owner draws; the container rect is recorded here and
@@ -36302,9 +36381,9 @@ fn forced_body<R>(
 /// rect is always one the window can HOLD (a request below the builder's
 /// own min would be popped back up on the next frame → list ≠ ack). The
 /// values are the ones the chrome shipped with: the 80x70 sliver floors
-/// (v35 R6) for primaries/params/drums/master/auto/roll/synthwin, 240x120
-/// for the chain window + SYNTHS picker, 240x140 for the script-FX editor
-/// (header + preset strip).
+/// (v35 R6) for primaries/params/master/auto/roll, 240x120 for chain and
+/// SYNTHS picker, 240x140 for script-FX (header + preset strip). v1093 gives
+/// native synth/sampler/drum floats just enough extra height for full bars.
 fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
     if idx < 4 {
         return [80.0, 70.0];
@@ -36312,6 +36391,7 @@ fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
     match app.dyn_wins.get(idx.saturating_sub(4)).map(|w| &w.kind) {
         Some(DynKind::Chain(_) | DynKind::Synths(_)) => [240.0, 120.0],
         Some(DynKind::Fx(_, _)) => [240.0, 140.0],
+        Some(DynKind::Drums | DynKind::Synth(_)) => [80.0, NATIVE_SCROLL_WIN_MIN_H],
         _ => [80.0, 70.0],
     }
 }
@@ -102940,7 +103020,7 @@ mod tests {
             budget_floor >= 483.0,
             "synth default width {SYNTH_WIN_DEF_W} dropped under the measured kit-row budget"
         );
-        assert_eq!(SYNTH_WIN_DEF_W, 490.0);
+        assert_eq!(SYNTH_WIN_DEF_W, 500.0);
         assert_eq!(SYNTH_WIN_DEF_H, 430.0);
         assert_eq!(SAMPLER_WIN_DEF_W, 1150.0);
         assert_eq!(SAMPLER_WIN_DEF_H, 520.0);
@@ -133245,6 +133325,11 @@ mod v1034_native_fx_header_pins;
 #[cfg(test)]
 #[path = "ui/v1045_native_fx_overlap_tests.rs"]
 mod v1045_native_fx_overlap_pins;
+
+// v1093: native synth/sampler/drum window scroll pins (card t_4c63c928).
+#[cfg(test)]
+#[path = "ui/v1093_native_synth_scroll_tests.rs"]
+mod v1093_native_synth_scroll_pins;
 
 // v1046: native effect window scroll pins (card t_e3f1c6f5).
 #[cfg(test)]

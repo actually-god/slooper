@@ -81,7 +81,7 @@ fn v1086_add_pad_fits_and_works_in_kit_toolbar() {
             app.request_float_rect(idx, r);
             screen
         } else {
-            egui::vec2(490.0, 430.0)
+            egui::vec2(500.0, 430.0)
         };
         for _ in 0..3 { frame(&mut app, &ctx, screen, vec![]); }
         let [x, y, w, h] = win_rect(&app, idx);
