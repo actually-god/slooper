@@ -15275,11 +15275,11 @@ impl App {
 
     /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the DRUM MACHINE
     /// body (toolbar row + step grid + footer note) rides ONE shared
-    /// `kit::solid_scroll` (law 6, the v1071/v1073 idiom): at the 80x70 float
-    /// floor the toolbar's trailing buttons (clear all / commit to track) and
-    /// the footer clipped out of reach with no bar (the grid itself already
-    /// scrolls, v178). Bars paint ONLY on overflow; the inner grid area keeps
-    /// its bounded scroll. Float window AND docked panel share this entry.
+    /// `kit::solid_scroll` (law 6, the v1071/v1073 idiom): below its roomy
+    /// size the toolbar's trailing buttons and footer would otherwise clip
+    /// with no bar (the grid itself already scrolls, v178). Bars paint ONLY
+    /// on overflow; the inner grid area keeps its bounded scroll. Float
+    /// window AND docked panel share this entry.
     fn drum_win_scrolled(&mut self, ui: &mut egui::Ui) {
         if !ui.available_size().is_finite() {
             return self.drum_win_body(ui);
@@ -24892,10 +24892,9 @@ impl App {
     /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the synth /
     /// sampler window body (`synth_sliders_body`: preset bar, sliders, sampler
     /// picker + drop zone + key map, drum-kit chrome) rides ONE shared
-    /// `kit::solid_scroll` (law 6, the v1071 chain / v1073 rack idiom): at the
-    /// 80x70 float floor everything below the first rows used to clip out of
-    /// reach with no bar. Bars paint ONLY on overflow; the width is fenced
-    /// by the bar's allocated width.
+    /// `kit::solid_scroll` (law 6, the v1071 chain / v1073 rack idiom): when
+    /// the window shrinks, the tail stays reachable with a solid bar only on
+    /// overflowing axes. The width is fenced by the bar's allocated width.
     /// The inner areas (kit pad list, sampler key map) keep their own bounded
     /// scrolls. An unbounded region paints straight through (`body_clipped`).
     /// Floating window AND docked panel share this entry (`dyn_body`).
@@ -33471,9 +33470,8 @@ const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
 /// and DRUM MACHINE body scroll extents (content, viewport), read by the v1093 pin.
 const SYNTH_SCROLL_EXTENT: &str = "synth_scroll_extent";
 /// v1093: the native instrument scroll viewports' own floor. egui's default
-/// `min_scrolled_size` (64 px) forces the viewport TALLER than the space the
-/// 80x70 float floor offers, so it hung below the clipped window and the last
-/// rows were unreachable even by scrolling. Keep room for thumb travel.
+/// `min_scrolled_size` (64 px) can force the viewport outside the offered
+/// rect, leaving the tail unreachable. The lower viewport limit is 16 pt.
 const NATIVE_SCROLL_MIN: f32 = 16.0;
 /// Native instrument floats need space below the title for one control row
 /// and the full solid horizontal bar. At the generic 70 pt floor the
