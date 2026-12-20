@@ -696,17 +696,10 @@ pub(crate) fn icon_tone(v: &Visuals, hovered: bool, active: bool) -> Color32 {
 }
 
 /// A labeled vector icon in the existing button chrome, on one square
-/// interact-height cell. The caller supplies only the glyph geometry.
-pub(crate) fn square_icon_button(
-    ui: &mut Ui, label: &str, hover: impl FnOnce(&mut Ui),
-    paint: impl FnOnce(&Painter, Rect, Stroke),
-) -> Response {
-    square_icon_toggle(ui, label, false, hover, paint)
-}
-
-/// [`square_icon_button`] with a SELECTED state (v1121, toggle actions such
-/// as Rack): the existing selected-button fill + the `icon_tone` active tone,
-/// and a selected accessibility flag - distinct from disabled and hidden.
+/// interact-height cell; the caller supplies only the glyph geometry.
+/// `selected` (v1121, toggle actions such as Rack) adds the existing
+/// selected-button fill, the `icon_tone` active tone and a toggled
+/// accessibility flag - distinct from disabled and hidden.
 pub(crate) fn square_icon_toggle(
     ui: &mut Ui, label: &str, selected: bool, hover: impl FnOnce(&mut Ui),
     paint: impl FnOnce(&Painter, Rect, Stroke),

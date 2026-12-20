@@ -99,6 +99,10 @@ fn v1121_toolbar_rack_toggles_and_agrees_with_the_windows_checkbox() {
     let icon = v1121_rack_icon(&mut app, &ctx).expect("icon");
     click_pt(&mut app, &ctx, icon.rect.center());
     assert!(app.show_rack, "icon click shows it again");
+    for _ in 0..30 { frame(&mut app, &ctx, vec![]); } // pace clicks: no double-click merge
+    // The docked rack reflows the header: re-read the icon where it now sits.
+    let icon = v1121_rack_icon(&mut app, &ctx).expect("icon after reflow");
+    assert!(icon.selected, "selected after the second show");
     click_pt(&mut app, &ctx, icon.rect.center());
     assert!(!app.show_rack, "second click hides it");
     assert_eq!(app.status, "Rack hidden");
