@@ -28,7 +28,9 @@ enum ToolDraw {
 }
 
 const EXPORT_LABEL: &str = "save as new asset";
-const EXPORT_HELP: &str = "render into the recordings folder (right-click a folder to set it); existing files are kept";
+const EXPORT_HELP: &str = "Rendered into the WAV: reverse, ping-pong, pitch, pitch bend, stretch, and fades.\n\
+    Only in the project: sampler loop, attack skip, tail cut, and envelope.\n\
+    Saves to the recordings folder (right-click a folder to set it). Existing files are kept.";
 
 pub(super) const TOOLS: &[Tool] = &[
     Tool {

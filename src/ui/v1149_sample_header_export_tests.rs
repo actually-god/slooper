@@ -96,3 +96,52 @@ fn v1149_editor_export_using_source_name_never_overwrites_it() {
     assert!(copy.is_file(), "name collision must create a second asset");
     assert!(app.status.ends_with(&format!("{name}-2.wav")), "echo the actual filename: {}", app.status);
 }
+
+fn v1171_assert_export_scope_hover(show_header: bool) {
+    let surface = if show_header { "clip header" } else { "sample editor" };
+    let (mut app, ctx, _, source) = v1149_export_fixture(if show_header {
+        "v1171header"
+    } else {
+        "v1171editor"
+    });
+    let dest = source.parent().unwrap().join("exported");
+    std::fs::create_dir_all(&dest).unwrap();
+    app.record_target = dest.display().to_string();
+
+    if show_header {
+        let anchor = v1105_sample_anchor(&mut app, &ctx);
+        v1105_secondary_click(&mut app, &ctx, anchor);
+        click_last_exact(&mut app, &ctx, "Save as new asset");
+        click_pt(&mut app, &ctx, anchor);
+    } else {
+        click_last_exact(&mut app, &ctx, "Edit sample");
+        assert!(app.sample_edit_win.is_some());
+    }
+    // Let the window/picker settle and the click-to-tooltip cooldown expire.
+    for _ in 0..10 {
+        frame(&mut app, &ctx, vec![]);
+    }
+    let button = galley_at_last(&mut app, &ctx, "save as new asset").expect("export button");
+    let texts = hover_until_tip(&mut app, &ctx, button.center(), &["right-click a folder to set it"]);
+    let tip = texts.iter().find(|t| t.contains("right-click a folder to set it"))
+        .unwrap_or_else(|| panic!("no export tooltip on {surface}: {texts:?}"));
+    for clause in [
+        "Rendered into the WAV: reverse, ping-pong, pitch, pitch bend, stretch, and fades.",
+        "Only in the project: sampler loop, attack skip, tail cut, and envelope.",
+        "recordings folder",
+        "Existing files are kept",
+    ] {
+        assert!(tip.contains(clause), "{surface} hover must explain {clause:?}: {tip:?}");
+    }
+    assert_eq!(std::fs::read_dir(dest).unwrap().count(), 0, "hover alone must not export");
+}
+
+#[test]
+fn v1171_sample_editor_export_hover_explains_wav_scope() {
+    v1171_assert_export_scope_hover(false);
+}
+
+#[test]
+fn v1171_clip_header_export_hover_explains_wav_scope() {
+    v1171_assert_export_scope_hover(true);
+}
