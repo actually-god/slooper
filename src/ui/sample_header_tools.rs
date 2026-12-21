@@ -85,7 +85,7 @@ pub(super) const TOOLS: &[Tool] = &[
         label: "Loop",
         help: "Loop this sample in sampler voices only",
         width: None,
-        draw: loop_toggle,
+        draw: ToolDraw::Edit(loop_toggle),
     },
     Tool {
         id: "loop-seam-curve",
@@ -93,21 +93,21 @@ pub(super) const TOOLS: &[Tool] = &[
         help: "Shape the crossfade at the sampler loop wrap",
         // Caption, picker and the existing shape preview wrap as one tool.
         width: Some(2.25 * crate::kit::CLIP_SLIDER_W),
-        draw: loop_seam_curve,
+        draw: ToolDraw::Edit(loop_seam_curve),
     },
     Tool {
         id: "attack-skip",
         label: "Attack skip",
         help: "Skip the start of the sample in sampler voices only",
         width: Some(crate::kit::CLIP_SLIDER_W),
-        draw: attack_skip,
+        draw: ToolDraw::Edit(attack_skip),
     },
     Tool {
         id: "tail-cut",
         label: "Tail cut",
         help: "Cut the end of the sample in sampler voices only",
         width: Some(crate::kit::CLIP_SLIDER_W),
-        draw: tail_cut,
+        draw: ToolDraw::Edit(tail_cut),
     },
 ];
 
