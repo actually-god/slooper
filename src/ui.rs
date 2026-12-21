@@ -9542,14 +9542,20 @@ impl App {
             self.status = format!("track selection cleared \u{b7} track {} stays active", keep + 1);
             return true;
         }
-        if !self.sel_clips.is_empty() {
-            let n = self.sel_clips.len();
-            self.sel_clips.clear();
-            self.sel_anchor = None;
-            self.status = format!("deselected {n} clip(s)");
-            return true;
+        self.deselect_clips()
+    }
+
+    /// v1122: the clip branch of Escape, shared with the toolbar Deselect
+    /// icon. Touches only `sel_clips` + `sel_anchor`; true when it cleared.
+    fn deselect_clips(&mut self) -> bool {
+        if self.sel_clips.is_empty() {
+            return false;
         }
-        false
+        let n = self.sel_clips.len();
+        self.sel_clips.clear();
+        self.sel_anchor = None;
+        self.status = format!("deselected {n} clip(s)");
+        true
     }
 
     /// True when the `(track, lane, clip)` id is in the selection.
@@ -132839,6 +132845,7 @@ mod tests {
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
+    include!("ui/v1122_toolbar_deselect_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
     include!("ui/v1116_toolbar_redo_tests.rs");
     include!("ui/v1121_toolbar_rack_tests.rs");
