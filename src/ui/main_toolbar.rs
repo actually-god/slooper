@@ -30,6 +30,23 @@ const ACTIONS: &[Action] = &[
         run: App::split_selection,
     },
     Action {
+        id: "copy",
+        label: "Copy",
+        help: "Copy the selected clip(s) as a group; with no clip selected, copies the selected rack asset. Paste puts it at the playhead.",
+        // Opt-in like the other extra tools: the existing toolbar defaults stay.
+        default_visible: false,
+        paint: paint_copy,
+        // Ctrl+C is the always-live route; an extra bound key is appended.
+        shortcut: |app| {
+            Some(match app.short_keys[MidiAction::idx(MidiAction::CopyClips)] {
+                Some(k) => format!("Ctrl+C / {}", key_display(k)),
+                None => "Ctrl+C".to_owned(),
+            })
+        },
+        disabled_reason: |_| None,
+        run: App::clipboard_copy,
+    },
+    Action {
         id: "merge",
         label: "Merge",
         help: "Replace the selected audio or MIDI clips with one new asset, keeping their timeline positions.",
@@ -38,6 +55,16 @@ const ACTIONS: &[Action] = &[
         shortcut: |_| Some("Ctrl+M".to_owned()),
         disabled_reason: |app| app.merge_selection_info().err(),
         run: App::merge_selection,
+    },
+    Action {
+        id: "cut",
+        label: "Cut",
+        help: "Copy the selected clip(s) to the clip clipboard, then remove them from the arrangement. Rack audio files stay; Ctrl+Z restores them.",
+        default_visible: false,
+        paint: paint_cut,
+        shortcut: |_| Some("Ctrl+X".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips to cut first."),
+        run: App::clipboard_cut,
     },
     Action {
         id: "paste",
@@ -100,6 +127,27 @@ const ACTIONS: &[Action] = &[
         run: App::duplicate_selection,
     },
     Action {
+        id: "delete",
+        label: "Delete",
+        help: "Remove the selected arranger clips. The source assets stay in the rack.",
+        default_visible: false,
+        paint: paint_delete,
+        shortcut: |_| Some(key_display(egui::Key::Delete)),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select arranger clips first to delete them."),
+        run: App::delete_selection,
+    },
+    Action {
+        id: "add_lane",
+        label: "Add child lane",
+        help: "Add a child lane to the selected track. Stacked lanes play additively through the same instrument and effect chain.",
+        default_visible: false,
+        paint: paint_add_lane,
+        shortcut: |_| None,
+        disabled_reason: |app| (app.n_tracks == 0 || app.selected >= app.n_tracks)
+            .then_some("No track selected."),
+        run: |app| app.add_child_lane(app.selected),
+    },
+    Action {
         id: "nudge_later",
         label: "Nudge later",
         help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
@@ -124,7 +172,17 @@ const ACTIONS: &[Action] = &[
         paint: paint_rack,
         shortcut: |_| None,
         disabled_reason: |_| None,
-        run: toggle_rack,
+        run: |app| toggle_window(app, 0, "Rack"),
+    },
+    Action {
+        id: "mixer",
+        label: "Mixer",
+        help: "Show the mixer window. MIX is a separate layout control.",
+        default_visible: false,
+        paint: paint_mixer,
+        shortcut: |_| None,
+        disabled_reason: |_| None,
+        run: |app| toggle_window(app, 3, "Mixer"),
     },
     Action {
         id: PAINT_NOTES,
@@ -158,15 +216,30 @@ const TOGGLES: &[Toggle] = &[
         active: |app| super::win_visible(app, 0),
         active_help: "Hide the asset rack.",
     },
+    Toggle {
+        id: "mixer",
+        active: |app| super::win_visible(app, 3),
+        active_help: "Hide the mixer window. MIX is a separate layout control.",
+    },
 ];
 
 /// Same route as the Ctrl+K palette ToggleWin row: one setter (sets
 /// side_dirty), one config save, one status echo.
-fn toggle_rack(app: &mut App) {
-    let show = !super::win_visible(app, 0);
-    super::set_visible(app, 0, show);
+fn toggle_window(app: &mut App, idx: usize, label: &str) {
+    let show = !super::win_visible(app, idx);
+    super::set_visible(app, idx, show);
     app.save_config();
-    app.status = format!("Rack {}", if show { "shown" } else { "hidden" });
+    app.status = format!("{label} {}", if show { "shown" } else { "hidden" });
+}
+
+fn paint_mixer(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    // Three faders with staggered handles, not a dock-side panel outline.
+    for (x, y) in [(-5.0, -2.0), (0.0, 2.0), (5.0, -0.5)] {
+        let at = |dx, dy| pos2(c.x + x + dx, c.y + dy);
+        p.line_segment([at(0.0, -5.5), at(0.0, 5.5)], stroke);
+        p.line_segment([at(-1.5, y), at(1.5, y)], stroke);
+    }
 }
 
 fn paint_rack(p: &Painter, r: Rect, stroke: Stroke) {
@@ -200,6 +273,17 @@ fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([edge[0], edge[1]], stroke);
     }
     p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
+}
+
+fn paint_delete(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| c + egui::vec2(x, y);
+    // Bin lid, handle, and body (vector, not a font glyph).
+    p.line_segment([at(-6.0, -3.5), at(6.0, -3.5)], stroke);
+    p.line_segment([at(-2.0, -5.5), at(2.0, -5.5)], stroke);
+    p.line_segment([at(-4.5, -1.5), at(-3.5, 5.5)], stroke);
+    p.line_segment([at(-3.5, 5.5), at(3.5, 5.5)], stroke);
+    p.line_segment([at(3.5, 5.5), at(4.5, -1.5)], stroke);
 }
 
 fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
@@ -256,6 +340,15 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
 }
 
+/// Two overlapping outlined squares (the front one offset down-right).
+fn paint_copy(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let back = Rect::from_min_max(pos2(c.x - 6.0, c.y - 6.0), pos2(c.x + 2.0, c.y + 2.0));
+    let front = Rect::from_min_max(pos2(c.x - 2.0, c.y - 2.0), pos2(c.x + 6.0, c.y + 6.0));
+    p.rect_stroke(back, 0.0, stroke, egui::StrokeKind::Inside);
+    p.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Inside);
+}
+
 fn paint_merge(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     // Two strokes converge into one, like the two clips into one asset.
@@ -266,6 +359,15 @@ fn paint_merge(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([bend, join], stroke);
     }
     p.line_segment([join, pos2(c.x + 6.5, c.y)], stroke);
+}
+
+fn paint_cut(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    p.line_segment([pos2(c.x - 4.5, c.y - 6.0), pos2(c.x + 2.0, c.y + 2.0)], stroke);
+    p.line_segment([pos2(c.x + 4.5, c.y - 6.0), pos2(c.x - 2.0, c.y + 2.0)], stroke);
+    for dx in [-3.0, 3.0] {
+        p.circle_stroke(pos2(c.x + dx, c.y + 5.0), 2.0, stroke);
+    }
 }
 
 fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
@@ -292,6 +394,16 @@ fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
     }
     p.line_segment([v(6.0, -2.0), v(3.0, -5.0)], stroke);
     p.line_segment([v(6.0, -2.0), v(3.0, 1.0)], stroke);
+}
+
+fn paint_add_lane(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Parent lane on top, a shorter child lane below, plus mark beside it.
+    p.rect_stroke(Rect::from_min_max(at(-6.0, -6.0), at(6.0, -2.5)), 0.0, stroke, egui::StrokeKind::Inside);
+    p.rect_stroke(Rect::from_min_max(at(-6.0, 1.5), at(-0.5, 6.0)), 0.0, stroke, egui::StrokeKind::Inside);
+    p.line_segment([at(3.5, 2.0), at(3.5, 6.0)], stroke);
+    p.line_segment([at(1.5, 4.0), at(5.5, 4.0)], stroke);
 }
 
 // Deselect is the empty marquee; Select all adds the two clip marks.
