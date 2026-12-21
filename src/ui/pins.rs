@@ -98,3 +98,4 @@
 #[path = "v1176_master_anchor_tests.rs"] mod v1176_master_anchor_pins;
 #[path = "v1175_ui1_comment_tests.rs"] mod v1175_ui1_comment_pins;
 #[path = "v1177_ui3_comments_tests.rs"] mod v1177_ui3_comments_pins;
+#[path = "v1178_track_step_tests.rs"] mod v1178_track_step_pins;
