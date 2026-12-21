@@ -83,6 +83,8 @@ pub(crate) fn caption_cell(ui: &mut Ui, text: impl Into<String>, w: f32) -> Resp
 /// v1030: width of the Edit-sample leading-caption cell (widest caption
 /// "attack skip" = 42.5 px at the small style; 1.5 px of slack).
 pub(crate) const SE_CAPTION_COL_W: f32 = 44.0;
+/// Preferred width of the shared sample export name field.
+pub(crate) const SE_EXPORT_NAME_W: f32 = 140.0;
 fn caption_w(ui: &mut Ui, text: impl Into<String>, truncate: bool, min_w: f32) -> Response {
     let base = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.glyphs.first().map_or(0.0, |gl| gl.pos.y));
     let row_h = ui.spacing().interact_size.y;
@@ -186,6 +188,9 @@ pub(crate) const CLIP_ROW_H: f32 = 18.0;
 /// v1140: reserve the whole sample fade label, time and curve cell before
 /// the header wraps. Uses the clip-property row's existing width scale.
 pub(crate) const SAMPLE_FADE_TOOL_W: f32 = 2.0 * CLIP_SLIDER_W;
+/// Existing sample-canvas fade grip radii, also used to keep targets separate.
+pub(crate) const SAMPLE_FADE_RING_R: f32 = 6.5;
+pub(crate) const SAMPLE_FADE_DOT_R: f32 = 3.0;
 /// v513: the timeline lane captions ("T1 track" tag, the REC take readout,
 /// the "original" length mark) were 9 / 9 / 8 px literals - one caption
 /// size. (Clip names stay 10 px, the ruler tempo tag reads `RULER_NUM_PX`.)
