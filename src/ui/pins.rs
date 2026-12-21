@@ -87,3 +87,4 @@
 // v1160: zero-length sample fades stay reachable on the waveform.
 #[path = "v1160_zero_fade_tests.rs"] mod v1160_zero_fade_pins;
 #[path = "v1161_sample_grip_hover_tests.rs"] mod v1161_sample_grip_hover_pins;
+#[path = "v1162_stretch_pending_tests.rs"] mod v1162_stretch_pending_pins;
