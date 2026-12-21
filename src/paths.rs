@@ -565,6 +565,19 @@ mod tests {
         assert!(active(&q), "quick gate win leg must run gnullvm clippy");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v1173_compiler_gates_share_harness_admission() {
+        let output = std::process::Command::new("bash")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .arg("scripts/tests/v1173_test_slot.sh")
+            .output()
+            .expect("run the Linux test-slot fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+        print!("{stdout}");
+    }
+
     /// v246 (OPT-R2 sweep #4, t_c80efae0): the Linux CI job must carry NO
     /// shipping-profile (`--release`) build — it ran fat-LTO minutes per
     /// push/PR while NOTHING downstream consumed target/release/ (the slow
