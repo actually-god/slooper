@@ -30,6 +30,16 @@ const ACTIONS: &[Action] = &[
         run: App::split_selection,
     },
     Action {
+        id: "merge",
+        label: "Merge",
+        help: "Replace the selected audio or MIDI clips with one new asset, keeping their timeline positions.",
+        default_visible: false,
+        paint: paint_merge,
+        shortcut: |_| Some("Ctrl+M".to_owned()),
+        disabled_reason: |app| app.merge_selection_info().err(),
+        run: App::merge_selection,
+    },
+    Action {
         id: "paste",
         label: "Paste",
         help: "Paste the copied clips at the playhead on the target track, keeping their relative offsets.",
@@ -66,6 +76,18 @@ const ACTIONS: &[Action] = &[
             .all(|t| t.lanes.iter().all(|l| l.clips.is_empty()))
             .then_some("No clips to select on the arranger. Use Tools to hide or show this icon."),
         run: App::select_all_clips,
+    },
+    Action {
+        id: "deselect",
+        label: "Deselect",
+        help: "Clear the clip selection without changing selected assets, tracks or notes.",
+        default_visible: false,
+        paint: paint_empty_marquee,
+        shortcut: |_| Some("Esc".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("No clips selected."),
+        run: |app| {
+            app.deselect_clips();
+        },
     },
     Action {
         id: "duplicate",
@@ -255,6 +277,18 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
 }
 
+fn paint_merge(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    // Two strokes converge into one, like the two clips into one asset.
+    let join = pos2(c.x, c.y);
+    for dy in [-4.0, 4.0] {
+        let bend = pos2(c.x - 3.0, c.y + dy);
+        p.line_segment([pos2(c.x - 6.5, bend.y), bend], stroke);
+        p.line_segment([bend, join], stroke);
+    }
+    p.line_segment([join, pos2(c.x + 6.5, c.y)], stroke);
+}
+
 fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     let at = |x, y| c + egui::vec2(x, y);
@@ -281,9 +315,9 @@ fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([v(6.0, -2.0), v(3.0, 1.0)], stroke);
 }
 
-fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
+// Deselect is the empty marquee; Select all adds the two clip marks.
+fn paint_empty_marquee(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
-    // Marquee corners enclose both clip marks. All strokes use the kit tone.
     for x in [-1.0, 1.0] {
         for y in [-1.0, 1.0] {
             let corner = c + egui::vec2(x * 6.0, y * 5.0);
@@ -291,6 +325,11 @@ fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
             p.line_segment([corner, c + egui::vec2(x * 6.0, y * 2.0)], stroke);
         }
     }
+}
+
+fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_empty_marquee(p, r, stroke);
+    let c = r.center();
     p.line_segment([c + egui::vec2(-3.5, -1.5), c + egui::vec2(1.5, -1.5)], stroke);
     p.line_segment([c + egui::vec2(-1.5, 1.5), c + egui::vec2(3.5, 1.5)], stroke);
 }
