@@ -255,6 +255,24 @@ impl SampleEdit {
     pub fn is_identity(&self) -> bool {
         *self == SampleEdit::default()
     }
+
+    /// Includes saved loop settings even with looping off and explicit
+    /// envelope overrides even if they currently sound the same as auto.
+    pub(crate) fn has_sampler_settings(&self) -> bool {
+        let defaults = Self::default();
+        self.loop_on != defaults.loop_on
+            || self.loop_start_ms != defaults.loop_start_ms
+            || self.loop_end_ms != defaults.loop_end_ms
+            || self.attack_offset_ms != defaults.attack_offset_ms
+            || self.tail_cut_ms != defaults.tail_cut_ms
+            || self.loop_xf_curve != defaults.loop_xf_curve
+            || self.loop_xf_name != defaults.loop_xf_name
+            || self.env_attack_ms.is_some()
+            || self.env_decay_ms.is_some()
+            || self.env_sustain.is_some()
+            || self.env_release_ms.is_some()
+            || self.env_curve.is_some()
+    }
 }
 
 fn cubic_at(x: &[f32], pos: f64) -> f32 {
