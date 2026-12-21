@@ -1487,16 +1487,16 @@ enum SeDragKind {
     FadeOut,
     /// Fade-out curve midpoint shape grip.
     FadeOutShape,
-    /// Stretch-strip marker: horizontal drag = output length.
+    /// Stretch-strip marker: horizontal drag adjusts the stretch ratio.
     Stretch,
 }
 
-/// v63: an active sample-canvas drag: which affordance plus the edit at
-/// press time (the stretch gesture is multiplicative, so it computes from
-/// the grabbed value, never the live one).
+/// v63: the active sample-canvas affordance. Stretch uses the original
+/// pointer x and ratio so neither the grab offset nor later frames move its origin.
 struct SeDrag {
     kind: SeDragKind,
-    e0: SampleEdit,
+    start_x: f32,
+    stretch0: f32,
 }
 
 /// v63: the canvas geometry painted by the last frame, in screen points.
@@ -1510,11 +1510,63 @@ struct SeGeom {
     fi_mid: egui::Pos2,
     fo_x: f32,
     fo_mid: egui::Pos2,
-    /// A zero-length fade has no grabbable handle — hit-testing and
-    /// painting agree only through these flags.
+    /// Shape dots require a curve; duration rings stay reachable at zero.
     fi_active: bool,
     fo_active: bool,
     stretch_x: f32,
+}
+
+impl SeGeom {
+    fn fade_endpoints(&self) -> [egui::Pos2; 2] {
+        let r = crate::kit::SAMPLE_FADE_RING_R;
+        let y = self.rect.min.y + r;
+        let span = self.rect.shrink(r).x_range();
+        let fi_x = span.clamp(self.fi_x);
+        let fo_x = span.clamp(self.fo_x);
+        // Stagger only when the rings would overlap. Keep x on the time
+        // axis, so the displaced ring still drags from its own time.
+        let clearance = 2.0 * r + 1.0; // Outer diameters plus the existing 1 pt stroke.
+        let fo_y = if (fi_x - fo_x).abs() < clearance {
+            y + clearance
+        } else {
+            y
+        };
+        [egui::pos2(fi_x, y), egui::pos2(fo_x, fo_y)]
+    }
+
+    fn separate_fade_shapes(&mut self) {
+        use crate::kit::{SAMPLE_FADE_DOT_R, SAMPLE_FADE_RING_R};
+        let [fi, fo] = self.fade_endpoints();
+        let frame = self.rect.shrink(SAMPLE_FADE_DOT_R);
+        let place = |pos, other| {
+            let pos = frame.clamp(pos);
+            let neighbors = [Some((fi, SAMPLE_FADE_RING_R)), Some((fo, SAMPLE_FADE_RING_R)), other];
+            let clearance = |r| r + SAMPLE_FADE_DOT_R + 1.0;
+            let clear = |p: egui::Pos2| neighbors.into_iter().flatten()
+                .all(|(c, r)| (c - p).length_sq() >= clearance(r) * clearance(r));
+            // Preserve the gain (Y). Only move a dot when a neighbor
+            // obscures it; try the nearest clear side of each neighbor.
+            if clear(pos) { return pos; }
+            neighbors.into_iter().flatten()
+                .flat_map(|(c, r)| [c.x - clearance(r), c.x + clearance(r)])
+                .map(|x| egui::pos2(frame.x_range().clamp(x), pos.y))
+                .filter(|&p| clear(p))
+                .min_by(|a, b| (a.x - pos.x).abs().total_cmp(&(b.x - pos.x).abs()))
+                .unwrap_or(pos)
+        };
+        self.fi_mid = place(self.fi_mid, None);
+        self.fo_mid = place(self.fo_mid, self.fi_active.then_some((self.fi_mid, SAMPLE_FADE_DOT_R)));
+    }
+
+    fn fade_targets(&self) -> impl Iterator<Item = (SeDragKind, egui::Pos2, egui::Color32, bool)> {
+        let [fi, fo] = self.fade_endpoints();
+        [
+            (true, (SeDragKind::FadeIn, fi, COL_SE_FI, true)),
+            (true, (SeDragKind::FadeOut, fo, COL_SE_FO, true)),
+            (self.fi_active, (SeDragKind::FadeInShape, self.fi_mid, COL_SE_FI, false)),
+            (self.fo_active, (SeDragKind::FadeOutShape, self.fo_mid, COL_SE_FO, false)),
+        ].into_iter().filter_map(|(active, target)| active.then_some(target))
+    }
 }
 
 /// A clip being dragged on the timeline. Dragging a clip that is part of a
@@ -2136,10 +2188,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             )
             .clicked()
     {
-        for k in 0..MAX_LOOPS {
-            app.backend.engine.set_track_solo(k, false);
-        }
-        app.status = "all solos cleared".to_string();
+        app.unsolo_all();
         ui.close();
     }
     // v219 (CLIP-XF): the curve for SAME-LANE clip overlaps on this track.
@@ -9468,6 +9517,16 @@ impl App {
 
     // ---- selection + clipboard ------------------------------------------------
 
+    /// Clear every track's solo (the audition filter turns off; mutes, levels
+    /// and routing untouched). ONE seam for the track-head menu item and the
+    /// main-toolbar icon (v1129).
+    fn unsolo_all(&mut self) {
+        for k in 0..MAX_LOOPS {
+            self.backend.engine.set_track_solo(k, false);
+        }
+        self.status = "all solos cleared".to_string();
+    }
+
     /// Ctrl+A: select every placed clip on every configured track.
     fn select_all_clips(&mut self) {
         let mut ids = Vec::new();
@@ -11671,11 +11730,11 @@ impl App {
             return;
         }
         let out = crate::sample_edit::render(&pristine, sr, &edit);
-        let secs = out.len() as f64 / sr as f64;
+        let duration = se_duration_change(pristine.len() as f64 / sr as f64, out.len() as f64 / sr as f64);
         self.assets[idx].data = std::sync::Arc::from(out);
         self.se_source.insert(key.to_string(), pristine);
         self.sample_edits.insert(key.to_string(), edit);
-        self.status = format!("sample edit: {secs:.2} s");
+        self.status = format!("sample edit: {duration}");
         // v63 ROOT-CAUSE FIX (user report: "the GUI shows the new
         // waveform, on playback nothing is changed"): the RT path reads
         // the engine's `AssetTable` Arc snapshot, which only refreshes on
@@ -11863,7 +11922,7 @@ impl App {
                     p.text(
                         egui::pos2(gx + 2.0, rect.max.y - 8.0),
                         egui::Align2::LEFT_CENTER,
-                        format!("{:.2}s", domain * gi as f64 / 8.0 / sr),
+                        se_seconds(domain * gi as f64 / 8.0 / sr),
                         egui::FontId::proportional(crate::kit::RULER_NUM_PX),
                         crate::kit::legible(ui.visuals(), crate::kit::RULER_NUM),
                     );
@@ -11917,19 +11976,15 @@ impl App {
                 // fades as translucent curves ON the waveform
                 let fin_s = (ed.fade_in_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
                 let fout_s = (ed.fade_out_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
-                // The endpoint handle positions are derived in `se_hit`
-                // from `fi_x`/`fo_x`; only the shape grips need storing.
                 let fi_mid = if fin_s > 0.0 {
-                    let (_end, b) = se_paint_fade(ui, rect, rect.min.x, x_of(fin_s), ed.fade_in, true, COL_SE_FI);
-                    b
+                    se_paint_fade(ui, rect, rect.min.x, x_of(fin_s), ed.fade_in, true, COL_SE_FI)
                 } else {
-                    egui::pos2(rect.min.x, rect.min.y + 2.0)
+                    rect.min
                 };
                 let fo_mid = if fout_s > 0.0 {
-                    let (_end, b) = se_paint_fade(ui, rect, x_of(out_len as f64 - fout_s), x_of(out_len as f64), ed.fade_out, false, COL_SE_FO);
-                    b
+                    se_paint_fade(ui, rect, x_of(out_len as f64 - fout_s), x_of(out_len as f64), ed.fade_out, false, COL_SE_FO)
                 } else {
-                    egui::pos2(rect.max.x, rect.min.y + 2.0)
+                    rect.right_top()
                 };
                 // ---- stretch strip ----------------------------------------
                 p.rect_filled(strip, 0.0, COL_SE_STRIP_BG);
@@ -11969,6 +12024,18 @@ impl App {
                 let (src_txt, readout) = se_strip_captions(src_len as f64 / sr, out_len as f64 / sr, ed.stretch);
                 let rd_w = p.layout_no_wrap(readout.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
                 let src_w = p.layout_no_wrap(src_txt.clone(), egui::FontId::proportional(9.0), COL_SE_SRC_TXT).size().x;
+                // The buffer and marker still describe the rendered output.
+                // Only the stretch setting is pending; keep the measured duration.
+                let (readout, rd_w) = if self.se_defer.as_deref() == Some(key.as_str())
+                    && matches!(self.se_drag.as_ref().map(|d| d.kind), Some(SeDragKind::Stretch))
+                    && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_released())
+                {
+                    let text = format!("{readout} (on release)");
+                    let width = p.layout_no_wrap(text.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
+                    (text, width)
+                } else {
+                    (readout, rd_w)
+                };
                 let (rd_r, src_r) = se_strip_labels(strip, src_x, marker_x, rd_w, src_w);
                 p.text(
                     src_r.left_center(),
@@ -11989,7 +12056,7 @@ impl App {
                     egui::FontId::proportional(9.0),
                     COL_SE_READOUT,
                 );
-                let geom = SeGeom {
+                let mut geom = SeGeom {
                     rect,
                     strip,
                     fi_x: x_of(fin_s),
@@ -12000,65 +12067,100 @@ impl App {
                     fo_active: fout_s > 0.0,
                     stretch_x,
                 };
+                geom.separate_fade_shapes();
+                for (_, center, color, ring) in geom.fade_targets() {
+                    if ring {
+                        p.circle_filled(center, 4.5, color);
+                        p.circle(center, crate::kit::SAMPLE_FADE_RING_R, egui::Color32::TRANSPARENT,
+                            egui::Stroke::new(1.0, color.linear_multiply(0.5)));
+                    } else {
+                        p.circle_filled(center, crate::kit::SAMPLE_FADE_DOT_R, color.linear_multiply(0.9));
+                    }
+                }
+                let stretch_range = 0.25_f32..=4.0;
                 // ---- gestures -------------------------------------------------
-                // Arm on PRESS directly on a handle (the automation-manager
-                // lesson: arm-on-click never lets a press flow into a drag).
-                let press_hit = resp.hovered()
-                    && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
-                let start_hit = resp.drag_started_by(egui::PointerButton::Primary);
-                if press_hit || start_hit {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        if let Some(kind) = se_hit(&geom, pos) {
-                            self.se_drag = Some(SeDrag { kind, e0: ed.clone() });
+                let primary = egui::PointerButton::Primary;
+                let release = ui.input(|i| {
+                    i.events.iter().find_map(|event| match *event {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(pos),
+                        _ => None,
+                    })
+                });
+                // A handle owns the gesture only if the primary press hit it.
+                // Use that event's position, not a later move in this frame.
+                if release.is_none() && resp.hovered() {
+                    let press = ui.input(|i| i.events.iter().rev().find_map(|event| match event {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                        _ => None,
+                    }));
+                    if let Some((pos, kind)) = press.and_then(|pos| se_hit(&geom, pos).map(|kind| (pos, kind))) {
+                        self.se_drag = Some(SeDrag { kind, start_x: pos.x, stretch0: ed.stretch });
+                    }
+                }
+                let drag_pos = if let Some(pos) = release {
+                    // Egui no longer reports `dragged_by` on primary-up.
+                    // Accept the release position of an armed drag, including
+                    // when its first movement crosses the threshold on up.
+                    (resp.drag_stopped() || ui.input(|i| i.pointer.is_decidedly_dragging())).then_some(pos)
+                } else if resp.dragged_by(primary) {
+                    ui.input(|i| i.pointer.interact_pos())
+                } else {
+                    None
+                };
+                if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), drag_pos) {
+                    match drag.kind {
+                        SeDragKind::FadeIn => {
+                            let s = t_of(pos.x.max(rect.min.x)).max(0.0);
+                            ed.fade_in_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
+                        }
+                        SeDragKind::FadeOut => {
+                            // Same time scale as paint; measure back from the edited end.
+                            let s = (out_len as f64 - t_of(pos.x.min(rect.max.x))).max(0.0);
+                            ed.fade_out_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
+                        }
+                        SeDragKind::FadeInShape => {
+                            let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
+                            ed.fade_in = se_shape_at(g);
+                        }
+                        SeDragKind::FadeOutShape => {
+                            let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
+                            ed.fade_out = se_shape_at(g);
+                        }
+                        SeDragKind::Stretch => {
+                            // The painted end stays on the measured duration axis.
+                            // For input, map each side of the grab logarithmically
+                            // to the slider limit, one point inside the viewport.
+                            let view = ui.ctx().viewport_rect();
+                            let left = view.left() + 1.0;
+                            let right = view.right() - 1.0;
+                            let dx = pos.x - drag.start_x;
+                            let (travel, limit) = if dx < 0.0 {
+                                (drag.start_x - left, *stretch_range.start())
+                            } else {
+                                (right - drag.start_x, *stretch_range.end())
+                            };
+                            let t = (dx.abs() / travel.max(1.0)).min(1.0);
+                            let start = drag.stretch0.clamp(*stretch_range.start(), *stretch_range.end());
+                            ed.stretch = if t == 1.0 { limit } else { start * (limit / start).powf(t) };
                         }
                     }
                 }
-                if resp.dragged_by(egui::PointerButton::Primary) {
-                    if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), ui.input(|i| i.pointer.interact_pos())) {
-                        let e0 = drag.e0.clone();
-                        match drag.kind {
-                            SeDragKind::FadeIn => {
-                                let s = t_of(pos.x.max(rect.min.x)).max(0.0);
-                                ed.fade_in_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
-                            }
-                            SeDragKind::FadeOut => {
-                                let s = (domain - t_of(pos.x.min(rect.max.x))).max(0.0);
-                                ed.fade_out_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
-                            }
-                            SeDragKind::FadeInShape => {
-                                let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
-                                ed.fade_in = se_shape_at(g);
-                            }
-                            SeDragKind::FadeOutShape => {
-                                let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
-                                ed.fade_out = se_shape_at(g);
-                            }
-                            SeDragKind::Stretch => {
-                                // Multiplicative from the grabbed value: the
-                                // marker's x is the target OUTPUT length; the
-                                // pitch stage is untouched during this drag,
-                                // so scaling `stretch` by target/current lands
-                                // the exact target regardless of pitch state.
-                                // v1096: only the LOW end clamps to the
-                                // canvas. At x1 the marker sits ON the right
-                                // edge (domain = max(source, edited)), so the
-                                // old upper clamp trapped the drag and
-                                // lengthening was unreachable by gesture.
-                                // The drag keeps tracking past the edge; the
-                                // x4 cap below still bounds the result.
-                                let target = t_of(pos.x.max(rect.min.x)).max(domain * 0.01);
-                                let f = target / (out_len.max(1) as f64);
-                                ed.stretch = (e0.stretch as f64 * f).clamp(0.25, 4.0) as f32;
-                            }
-                        }
-                    }
-                }
-                if !ui.input(|i| i.pointer.any_down()) {
+                // Clear before the single se_commit below, so a final value
+                // replaces (rather than separately flushing) a deferred edit.
+                if release.is_some() || !ui.input(|i| i.pointer.button_down(primary)) {
                     self.se_drag = None;
                 }
-                resp.on_hover_text(
-                    "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} strip: grey tick = source end, blue marker = edited end (drag it left to shorten, right / past the edge to lengthen)",
+                let resp = resp.on_hover_text(
+                    "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} strip: grey tick = source end, blue marker = edited end (drag left to shorten, right to lengthen)",
                 );
+                // Use the capture hit-test, including its overlap priority.
+                // Inert canvas leaves the cursor unclaimed.
+                if let Some(kind) = resp.hover_pos().and_then(|pos| se_hit(&geom, pos)) {
+                    ui.ctx().set_cursor_icon(match kind {
+                        SeDragKind::FadeIn | SeDragKind::FadeOut | SeDragKind::Stretch => egui::CursorIcon::ResizeHorizontal,
+                        SeDragKind::FadeInShape | SeDragKind::FadeOutShape => egui::CursorIcon::ResizeVertical,
+                    });
+                }
                 self.se_geom = Some(geom);
                 // ---- precision controls (unchanged contract) ---------------
                 ui.separator();
@@ -12081,7 +12183,7 @@ impl App {
                     crate::kit::caption(ui, "stretch", false);
                     ui.add_sized(
                         [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
-                        egui::Slider::new(&mut ed.stretch, 0.25..=4.0)
+                        egui::Slider::new(&mut ed.stretch, stretch_range)
                             .logarithmic(true)
                             .text("\u{d7}")
                             .custom_formatter(|v, _| format!("{v:.2}"))
@@ -12227,7 +12329,7 @@ impl App {
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
                     sample_envelope_controls::release(ui, &mut ed, auto_r);
-                    sample_envelope_controls::curve(ui, &mut ed, "");
+                    sample_envelope_controls::curve(ui, &mut ed);
                     sample_envelope_controls::auto(ui, &mut ed, "auto");
                     // v1079 (card t_9a17215d): copy THIS envelope (shape +
                     // amounts) onto every other recording, behind the
@@ -12241,21 +12343,18 @@ impl App {
                         env_apply_all = true;
                     }
                 });
+                // ---- End sample envelope.
                 ui.separator();
-                ui.label(format!(
-                    "source {:.2} s > {:.2} s \u{b7} \u{d7}{:.2} \u{b7} {:+.0} ct",
-                    src_len as f64 / sr,
-                    out_len as f64 / sr,
-                    ed.stretch,
-                    ed.pitch_cents
-                ));
+                let duration = se_duration_change(src_len as f64 / sr, out_len as f64 / sr);
+                let stretch = se_stretch_caption(ed.stretch);
+                ui.label(format!("{duration} \u{b7} {stretch} \u{b7} {:+.0} ct", ed.pitch_cents));
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
                     let name = self.se_export_name(&key, &aname);
                     save_as = sample_header_tools::export_controls(ui, &key, name).1.clicked();
                     if ui.button("reset")
                         .on_hover_text(
-                            "throw away every edit in this editor \u{b7} the source file is never touched",
+                            "restore the source sound \u{b7} asks before clearing sampler settings \u{b7} the source file is never touched",
                         )
                         .clicked()
                     {
@@ -12312,15 +12411,47 @@ impl App {
     /// canvas drag on this asset. A same-value call on release flushes a
     /// pending render, but otherwise does not apply or publish again.
     pub(crate) fn se_commit(&mut self, key: &str, ed: SampleEdit, reset: bool) {
+        if reset && self.sample_edits.get(key).is_some_and(SampleEdit::has_sampler_settings) {
+            if self.pending_confirm.is_some() {
+                return;
+            }
+            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+                return;
+            };
+            self.pending_confirm = Some(PendingConfirm {
+                ask: crate::kit::ConfirmAsk {
+                    kind: "sample_reset",
+                    title: "Reset sample?",
+                    body: format!(
+                        "Resetting \u{201c}{}\u{201d} clears all of its sample edits, including sampler settings. \
+                         The source file stays unchanged.",
+                        asset.name
+                    ),
+                    note: Some("Ctrl+Z does not cover sample edits.".into()),
+                    confirm_label: "Reset sample",
+                    alt_label: None,
+                    alt_hover: None,
+                    never_warn_label: None,
+                    never_warn: false,
+                },
+                effect: ConfirmEffect::SampleReset { key: key.to_owned() },
+            });
+            return;
+        }
+        self.se_commit_now(key, ed, reset);
+    }
+
+    /// Apply an ordinary edit or a reset that has already passed its gate.
+    fn se_commit_now(&mut self, key: &str, ed: SampleEdit, reset: bool) {
         let ed = if reset { SampleEdit::default() } else { ed };
         let cur = self.sample_edits.get(key).cloned().unwrap_or_default();
         let dragging = self.se_drag.is_some() && self.sample_edit_win.as_deref() == Some(key);
         let pending = self.se_defer.as_deref() == Some(key);
         if ed != cur {
-            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+            let Some(asset_idx) = self.assets.iter().position(|a| a.path.to_string_lossy() == key) else {
                 return;
             };
-            let aname = asset.name.clone();
+            let aname = self.assets[asset_idx].name.clone();
             self.sample_edits.insert(key.to_string(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
@@ -12399,11 +12530,31 @@ impl App {
                 if ed.loop_on != cur.loop_on {
                     v.push(format!("loop {}", if ed.loop_on { "on" } else { "off" }));
                 }
-                if (ed.attack_offset_ms - cur.attack_offset_ms).abs() > 0.01 {
-                    v.push(format!("attack skip {:.0} ms", ed.attack_offset_ms));
-                }
-                if (ed.tail_cut_ms - cur.tail_cut_ms).abs() > 0.01 {
-                    v.push(format!("tail cut {:.0} ms", ed.tail_cut_ms));
+                let attack_changed = (ed.attack_offset_ms - cur.attack_offset_ms).abs() > 0.01;
+                let tail_changed = (ed.tail_cut_ms - cur.tail_cut_ms).abs() > 0.01;
+                if attack_changed || tail_changed {
+                    let trim = crate::synth::HostTrim {
+                        attack_ms: ed.attack_offset_ms,
+                        tail_ms: ed.tail_cut_ms,
+                    };
+                    // Use the post-render buffer at the playback rate (not
+                    // the source duration or the editor's render-rate floor).
+                    let rate = if self.sample_rate == 0 { 48_000 } else { self.sample_rate };
+                    let effective = (!heavy || !dragging)
+                        .then(|| trim.effective_ms(self.assets[asset_idx].data.len(), f64::from(rate)));
+                    let echo = |label, request: f32, effective: Option<f64>| match effective {
+                        Some(ms) if (ms - f64::from(request)).abs() > 1e-6 => {
+                            format!("{label} {request:.0} ms requested ({ms:.2} ms effective)")
+                        }
+                        Some(_) => format!("{label} {request:.0} ms"),
+                        None => format!("{label} {request:.0} ms requested"),
+                    };
+                    if attack_changed {
+                        v.push(echo("attack skip", trim.attack_ms, effective.map(|(attack, _)| attack)));
+                    }
+                    if tail_changed {
+                        v.push(echo("tail cut", trim.tail_ms, effective.map(|(_, tail)| tail)));
+                    }
                 }
                 // v1075: the envelope rows share the commit home, so they
                 // share the verb family (auto = unset, named as such).
@@ -31992,7 +32143,7 @@ const COL_SE_READOUT: egui::Color32 = egui::Color32::from_gray(150);
 /// trapezoids at low alpha (the v26 automation lesson: never a single
 /// convex_polygon — its fan triangulation lenses white on concave curves;
 /// unfeathered trapezoids also keep the alpha perfectly even), so the
-/// waveform clearly shows through. Returns (endpoint handle, mid grip).
+/// waveform clearly shows through. Returns the unadjusted shape midpoint.
 fn se_paint_fade(
     ui: &egui::Ui,
     canvas: egui::Rect,
@@ -32001,7 +32152,7 @@ fn se_paint_fade(
     curve: SeCurve,
     fade_in: bool,
     col: egui::Color32,
-) -> (egui::Pos2, egui::Pos2) {
+) -> egui::Pos2 {
     let p = ui.painter();
     let top = canvas.min.y + 2.0;
     let bot = canvas.max.y - 2.0;
@@ -32035,30 +32186,7 @@ fn se_paint_fade(
             egui::Stroke::new(1.4, col.linear_multiply(0.85)),
         );
     }
-    // Endpoint handle sits at the curve's FULL-gain corner; the shape grip
-    // rides the curve at its midpoint (vertical drag morphs the shape).
-    let end = if fade_in {
-        egui::pos2(x1, gain_y(1.0))
-    } else {
-        egui::pos2(x0, gain_y(1.0))
-    };
-    let grip = egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)));
-    // v592 (card t_b6920f1f): the handle's 6.5 px ring used to bleed 4.5 px
-    // above the canvas (into the header gap). PAINT it with the ring's top
-    // on the canvas edge - the hit-test (`se_hit`, radius 10) still reads
-    // the true `end`, 4.5 px away at most.
-    let shown = egui::pos2(
-        end.x.clamp(canvas.min.x + 6.5, canvas.max.x - 6.5),
-        end.y.max(canvas.min.y + 6.5),
-    );
-    p.circle_filled(shown, 4.5, col);
-    p.circle(shown, 6.5, egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, col.linear_multiply(0.5)));
-    p.circle_filled(
-        egui::pos2(grip.x.clamp(canvas.min.x + 3.0, canvas.max.x - 3.0), grip.y),
-        3.0,
-        col.linear_multiply(0.9),
-    );
-    (end, grip)
+    egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)))
 }
 
 /// Flat is a fade-only curve. Legacy stored Flat bends render as Linear;
@@ -32110,15 +32238,29 @@ fn se_paint_bend_preview(ui: &mut egui::Ui, ed: &SampleEdit) {
     });
 }
 
-/// v1096 (card t_00aca723): the stretch strip's two labeled captions as
-/// `(source, edited)`: `source 1.23s` and `edited 0.61s  x0.50`; an unstretched
-/// sample reads `edited 1.23s  x1.00 = source`.
+fn se_seconds(seconds: f64) -> String {
+    format!("{seconds:.2} s")
+}
+
+fn se_duration_change(src_s: f64, edited_s: f64) -> String {
+    format!("source {} to {}", se_seconds(src_s), se_seconds(edited_s))
+}
+
+/// Source and rendered durations are measurements; stretch is only one
+/// setting that affects the rendered length (along with pitch and ping-pong).
+fn se_stretch_caption(stretch: f32) -> String {
+    if stretch == 1.0 {
+        "no stretch".to_owned()
+    } else {
+        format!("stretch \u{d7}{stretch:.2}")
+    }
+}
+
 fn se_strip_captions(src_s: f64, edited_s: f64, stretch: f32) -> (String, String) {
-    let eq = (stretch - 1.0).abs() < 0.005 && (edited_s - src_s).abs() < 0.005;
-    let tail = if eq { " = source" } else { "" };
+    let eq = if edited_s == src_s { " = source" } else { "" };
     (
-        format!("source {src_s:.2}s"),
-        format!("edited {edited_s:.2}s  \u{d7}{stretch:.2}{tail}"),
+        format!("source {}", se_seconds(src_s)),
+        format!("edited {}{eq} \u{b7} {}", se_seconds(edited_s), se_stretch_caption(stretch)),
     )
 }
 
@@ -32169,25 +32311,18 @@ fn se_strip_labels(
     (rd, src)
 }
 
-/// v63: hit-test the sample canvas handles in priority order — explicit
-/// handle dots first, then the stretch marker. v1103: the pitch line and
-/// the bend-sweep dots are gone (the Pitch bend group owns pitch/bend
-/// now), so the canvas has no pitch/bend hit targets.
+/// Pick the nearest painted fade center within its existing grab radius.
+/// Target order breaks exact ties; the stretch strip keeps its own hit band.
 fn se_hit(g: &SeGeom, pos: egui::Pos2) -> Option<SeDragKind> {
-    let near = |p: egui::Pos2, r: f32| (pos - p).length() <= r;
-    let fi_end = egui::pos2(g.fi_x, g.rect.min.y + 2.0);
-    let fo_end = egui::pos2(g.fo_x, g.rect.min.y + 2.0);
-    if g.fi_active && near(fi_end, 10.0) {
-        return Some(SeDragKind::FadeIn);
-    }
-    if g.fo_active && near(fo_end, 10.0) {
-        return Some(SeDragKind::FadeOut);
-    }
-    if g.fi_active && near(g.fi_mid, 9.0) {
-        return Some(SeDragKind::FadeInShape);
-    }
-    if g.fo_active && near(g.fo_mid, 9.0) {
-        return Some(SeDragKind::FadeOutShape);
+    let fade = g.fade_targets()
+        .filter_map(|(kind, center, _, ring)| {
+            let distance = (pos - center).length_sq();
+            let limit = if ring { 10.0 * 10.0 } else { 9.0 * 9.0 };
+            (distance <= limit).then_some((kind, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((kind, _)) = fade {
+        return Some(kind);
     }
     if pos.y >= g.strip.min.y - 3.0
         && pos.y <= g.strip.max.y + 3.0
@@ -37672,19 +37807,13 @@ fn rack_file_row(
     // leaving most of the row dead to clicks; available_size() sizing made
     // every row fill the panel (the "huge hat" bug).
     let w = ui.available_width();
-    // v202 (card t_150017ac): does this file carry a live sample edit?
-    // The row plays/auditions the RENDER, so the violet `edit` chip is
-    // the only in-place clue (the edit itself lives in the project JSON).
-    let edited = app
-        .sample_edits
-        .get(fp.to_string_lossy().as_ref())
-        .is_some_and(|e| !e.is_identity());
+    let chip = RackSampleChip::from_edit(app.sample_edits.get(fp.to_string_lossy().as_ref()));
     let row = ui
         .horizontal(|ui| {
             if indent > 0.0 {
                 ui.add_space(indent);
             }
-            let chip_w = if edited { 34.0 } else { 0.0 };
+            let chip_w = chip.width();
             let rw = if indent > 0.0 {
                 (w - indent - chip_w).max(24.0)
             } else {
@@ -37701,21 +37830,22 @@ fn rack_file_row(
                 ui,
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
-            );
-            if edited {
-                // v202: violet edit chip (rack_kind_color(ui, 3) — the ONE
-                // project-assets violet; v176 home count retargeted).
-                ui.label(
-                    RichText::new("edit")
-                        .small()
-                        .color(rack_kind_color(ui, 3)),
-                )
-                .on_hover_text(
-                    "sample edit active \u{b7} saved with the project \
-                     \u{b7} right-click the row > Edit sample to \
-                     adjust or reset",
-                );
-            }
+            )
+            .on_hover_text(format!(
+                "{} \u{b7} {} \u{b7} click to audition (preview), drag onto a lane to place a clip \u{b7} right-click to rename / move / delete{}",
+                fp.display(),
+                match kind {
+                    1 => "MIDI pattern",
+                    2 => "automation curve",
+                    _ => "audio",
+                },
+                match kind {
+                    1 => " \u{b7} plays through the track's synth",
+                    2 => " \u{b7} drives the control it targets, on the track it sits on",
+                    _ => "",
+                }
+            ));
+            chip.show(ui);
             b
         })
         .inner;
@@ -37839,20 +37969,47 @@ fn rack_file_row(
             ui.close();
         }
     });
-    row.on_hover_text(format!(
-        "{} \u{b7} {} \u{b7} click to audition (preview), drag onto a lane to place a clip \u{b7} right-click to rename / move / delete{}",
-        fp.display(),
-        match kind {
-            1 => "MIDI pattern",
-            2 => "automation curve",
-            _ => "audio",
-        },
-        match kind {
-            1 => " \u{b7} plays through the track's synth",
-            2 => " \u{b7} drives the control it targets, on the track it sits on",
-            _ => "",
+}
+
+/// Rack-only presentation. A remembered Keep pitch choice at unity is
+/// intentionally non-identity for persistence, but doesn't edit the audio.
+enum RackSampleChip {
+    None,
+    Preference,
+    ActiveEdit,
+}
+
+impl RackSampleChip {
+    fn from_edit(edit: Option<&SampleEdit>) -> Self {
+        match edit {
+            Some(e) if *e == (SampleEdit { preserve_pitch: false, ..SampleEdit::default() }) => {
+                Self::Preference
+            }
+            Some(e) if !e.is_identity() => Self::ActiveEdit,
+            _ => Self::None,
         }
-    ));
+    }
+
+    fn width(&self) -> f32 {
+        if matches!(self, Self::None) { 0.0 } else { 34.0 }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        let (label, hover) = match self {
+            Self::None => return,
+            Self::Preference => (
+                "pref",
+                "Keep pitch is off \u{b7} saved with the project \u{b7} only takes effect when stretching",
+            ),
+            Self::ActiveEdit => (
+                "edit",
+                "sample edit active \u{b7} saved with the project \
+                 \u{b7} right-click the row > Edit sample to adjust or reset",
+            ),
+        };
+        ui.label(RichText::new(label).small().color(rack_kind_color(ui, 3)))
+            .on_hover_text(hover);
+    }
 }
 
 /// v176 (TS-028): the ONE rack kind-color home. The badge painter
@@ -39120,19 +39277,9 @@ fn rack_project_row(
 ) {
         let sel = app.sel_asset == Some(k);
         let w = ui.available_width();
-        // v202 (card t_150017ac): violet `edit` chip (the SAME marker the
-        // folder rows wear) — the project area's rows audition the RENDER,
-        // so mark the live edit in place.
-        let akey = app
-            .assets
-            .get(k)
-            .map(|a| a.path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let edited = app
-            .sample_edits
-            .get(&akey)
-            .is_some_and(|e| !e.is_identity());
-        let chip_w = if edited { 34.0 } else { 0.0 };
+        let apath = app.assets.get(k).map(|a| a.path.clone()).unwrap_or_default();
+        let chip = RackSampleChip::from_edit(app.sample_edits.get(apath.to_string_lossy().as_ref()));
+        let chip_w = chip.width();
         let row = ui
             .horizontal(|ui| {
                 let rw = (w - chip_w).max(24.0);
@@ -39145,19 +39292,17 @@ fn rack_project_row(
                     ui,
                     egui::vec2(rw, 20.0),
                     egui::Button::selectable(sel, RichText::new(short).small()).truncate(),
-                );
-                if edited {
-                    ui.label(
-                        RichText::new("edit")
-                            .small()
-                            .color(rack_kind_color(ui, 3)),
-                    )
-                    .on_hover_text(
-                        "sample edit active \u{b7} saved with the project \
-                         \u{b7} right-click the row > Edit sample to \
-                         adjust or reset",
-                    );
-                }
+                )
+                .on_hover_text(format!(
+                    "{}part of this project (not a rack file) \u{2014} draggable \
+                     \u{b7} right-click to rename / move / delete",
+                    if apath.as_os_str().is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} \u{b7} ", apath.display())
+                    }
+                ));
+                chip.show(ui);
                 b
             })
             .inner;
@@ -39177,12 +39322,7 @@ fn rack_project_row(
         }
         // v29: same management menu as rack rows (the
         // file may live anywhere; move targets are the
-        // PRIMARY folder's sub-folders).
-        let apath = app
-            .assets
-            .get(k)
-            .map(|a| a.path.clone())
-            .unwrap_or_default();
+        // PRIMARY folder's sub-folders.
         if !apath.as_os_str().is_empty() {
             let apdisp = apath.display().to_string();
             dr.context_menu(|ui| {
@@ -39278,17 +39418,6 @@ fn rack_project_row(
                 }
             });
         }
-        row.on_hover_text(format!(
-            "{}part of this project (not a rack file) \u{2014} draggable \
-             \u{b7} right-click to rename / move / delete",
-            if apath.as_os_str().is_empty() {
-                String::new()
-            } else {
-                // v76 R4b: same full-path affordance
-                // the rack rows have.
-                format!("{} \u{b7} ", apath.display())
-            }
-        ));
 }
 
 
@@ -43730,20 +43859,27 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         ));
         // gain, in dB (the house convention: everything the user edits is dB)
         let mut db: f32 = (20.0f32 * cl.gain.max(1e-4).log10()).clamp(-60.0, 12.0);
-        // Reserve the complete rail + value field + label before wrapping,
-        // not just the rail: add_sized is a layout offer, not a hard cap.
-        let slider_size = |ui: &egui::Ui, label: &str| {
+        // Budget the rail, padded value (including its unit), and label as
+        // one wrap cell: add_sized is a layout offer, not a hard cap.
+        let db_unit = " dB";
+        let ms_unit = " ms";
+        let slider_size = |ui: &egui::Ui, label: &str, widest_number: &str, unit: &str| {
             let sp = ui.spacing();
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let label_w = ui.painter().layout_no_wrap(label.to_owned(), font, ui.visuals().text_color()).size().x;
-            let w = sp.slider_width + sp.interact_size.x + 2.0 * sp.item_spacing.x + label_w;
+            let width = |text: &str, style: &egui::TextStyle| {
+                ui.painter().layout_no_wrap(text.to_owned(), style.resolve(ui.style()), ui.visuals().text_color()).size().x
+            };
+            // egui's DragValue paints number and suffix as separate atoms.
+            let value_w = (width(widest_number, &ui.style().drag_value_text_style)
+                + width(unit, &egui::TextStyle::Button) + 2.0 * sp.button_padding.x).max(sp.interact_size.x);
+            let w = sp.slider_width + value_w + 2.0 * sp.item_spacing.x + width(label, &egui::TextStyle::Body);
             [w.max(crate::kit::CLIP_SLIDER_W), crate::kit::CLIP_SLIDER_H]
         };
         let before_g = db;
         let r = ui.add_sized(
-            slider_size(ui, "gain"),
+            slider_size(ui, "gain", "-59.5", db_unit),
             crate::kit::filled_slider(&mut db, -60.0..=12.0)
                 .text("gain")
+                .suffix(db_unit)
                 .step_by(0.5),
         );
         r.clone().on_hover_text(
@@ -43766,9 +43902,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
-                slider_size(ui, label),
+                slider_size(ui, label, "5000", ms_unit),
                 crate::kit::filled_slider(&mut ms, 0.0..=5000.0)
                     .text(label)
+                    .suffix(ms_unit)
                     .step_by(5.0),
             );
             r.clone().on_hover_text(if is_in {
@@ -50505,6 +50642,8 @@ pub(crate) enum ConfirmEffect {
     /// (and its clips go with it) but the file stays on disk. Only
     /// raised when clips reference the asset.
     RemoveAssetFromProject { asset: usize },
+    /// v1169: clear only the per-asset edits for the sample named in the ask.
+    SampleReset { key: String },
     /// v1079 (card t_9a17215d): the sample editor's "apply to all" gate —
     /// `Yes` copies `env` (the values the popup named) onto every OTHER
     /// audio recording. No never-warn latch.
@@ -50813,6 +50952,9 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 // test/e2e use — the file leaves disk only through
                 // this accepted verdict.
                 ConfirmEffect::RackDeleteFile { path } => app.rack_del(&path),
+                ConfirmEffect::SampleReset { key } => {
+                    app.se_commit_now(&key, SampleEdit::default(), true);
+                }
                 ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
                     if asset < app.assets.len() {
@@ -50854,6 +50996,9 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                         .unwrap_or_default()
                         .to_string_lossy()
                 ),
+                ConfirmEffect::SampleReset { .. } => {
+                    "kept the sample edits \u{2014} nothing was reset".into()
+                }
                 ConfirmEffect::EnvApplyAll { .. } => {
                     "kept every recording\u{2019}s own envelope \u{2014} nothing was applied".into()
                 }
@@ -80611,10 +80756,9 @@ mod tests {
         }
         assert_eq!(
             rack.matches("rack_kind_color(").count(),
-            7,
-            "def + badge + section header + projects label + v200 pinned \
-             project-assets header + v202 folder-row edit chip + v202 \
-             project-row edit chip must share the home"
+            6,
+            "def + badge + section header + projects label + pinned \
+             project-assets header + shared sample chip must share the home"
         );
         assert_eq!(
             // v304 retarget (THEME-3): the delete sites read the palette now.
@@ -82381,6 +82525,100 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
+    // Replay the same final coordinate with and without a separate held frame.
+    fn v1151_sample_release_trace(stretch: bool, held_positions: &[f32]) -> (f32, Vec<f32>) {
+        let mut app = headless_app("v1151release");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1151release");
+        app.se_commit(&key, SampleEdit {
+            fade_in_ms: if stretch { 0.0 } else { 35.0 },
+            preserve_pitch: false,
+            ..Default::default()
+        }, false);
+        frame(&mut app, &ctx, vec![]);
+        let g = app.se_geom.expect("sample editor geometry");
+        let (from, dx) = if stretch {
+            (egui::pos2(g.stretch_x - 5.0, g.strip.center().y), -200.0)
+        } else {
+            (egui::pos2(g.fi_x, g.rect.min.y + 6.5), 100.0)
+        };
+        let primary = egui::PointerButton::Primary;
+        let pushes = |app: &App| app.backend.set_project_pushes.load(Ordering::Relaxed);
+        let initial_pushes = pushes(&app);
+        let initial_audio = app.assets[0].data.clone();
+        frame(&mut app, &ctx, vec![moved(from)]);
+        frame(&mut app, &ctx, vec![btn(from, primary, true)]);
+        assert!(app.se_drag.is_some(), "press on the handle armed the gesture");
+        for &fraction in held_positions {
+            frame(&mut app, &ctx, vec![moved(from + egui::vec2(dx * fraction, 0.0))]);
+        }
+        let to = from + egui::vec2(dx, 0.0);
+        let before_release = pushes(&app);
+        if stretch {
+            assert_eq!(before_release, initial_pushes, "stretch must not publish while held");
+            assert!(Arc::ptr_eq(&app.assets[0].data, &initial_audio), "stretch must not render while held");
+        }
+        frame(&mut app, &ctx, vec![moved(to), btn(to, primary, false)]);
+        let after_release = pushes(&app);
+        if stretch {
+            assert_eq!(after_release, before_release + 1, "stretch publishes exactly once on primary-up");
+            assert!(app.assets[0].data.len() < initial_audio.len(), "stretch rendered a shorter buffer");
+        }
+        assert!(app.se_drag.is_none() && app.se_defer.is_none(), "release consumed the gesture and pending render");
+        let audio = app.assets[0].data.clone();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(pushes(&app), after_release, "idle must not republish the edit");
+        assert!(Arc::ptr_eq(&app.assets[0].data, &audio), "idle must not render again");
+        let ed = &app.sample_edits[&key];
+        (if stretch { ed.stretch } else { ed.fade_in_ms }, audio.to_vec())
+    }
+
+    #[test]
+    fn v1151_sample_fade_commits_final_release_position() {
+        let held = v1151_sample_release_trace(false, &[0.4, 1.0]);
+        assert!(held.0 > 45.0, "the held trace reached the final coordinate: {} ms", held.0);
+        for steps in [&[0.4][..], &[]] {
+            let release = v1151_sample_release_trace(false, steps);
+            assert_eq!(release.0, held.0, "fade ms differs by event batching ({steps:?})");
+            assert!(release.1 == held.1, "fade audio differs by event batching ({steps:?})");
+        }
+    }
+
+    #[test]
+    fn v1151_sample_stretch_commits_final_release_position() {
+        let held = v1151_sample_release_trace(true, &[0.4, 1.0]);
+        assert!(held.0 < 0.75, "the held trace reached the final coordinate: x{}", held.0);
+        for steps in [&[0.4][..], &[]] {
+            let release = v1151_sample_release_trace(true, steps);
+            assert_eq!(release.0, held.0, "stretch ratio differs by event batching ({steps:?})");
+            assert!(release.1 == held.1, "stretch audio differs by event batching ({steps:?})");
+        }
+    }
+
+    #[test]
+    fn v1151_sample_release_does_not_edit_without_a_drag() {
+        let mut app = headless_app("v1151no-drag");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1151no-drag");
+        app.se_commit(&key, SampleEdit { fade_in_ms: 35.0, ..Default::default() }, false);
+        frame(&mut app, &ctx, vec![]);
+        let g = app.se_geom.expect("sample editor geometry");
+        let handle = egui::pos2(g.fi_x + 4.0, g.rect.min.y + 6.5);
+        let miss = handle + egui::vec2(35.0, 0.0);
+        let primary = egui::PointerButton::Primary;
+        let before = app.backend.set_project_pushes.load(Ordering::Relaxed);
+        // The first trace never hits until release; the second is a click
+        // slightly off the handle's center, not a fade nudge.
+        for from in [miss, handle] {
+            frame(&mut app, &ctx, vec![moved(from)]);
+            frame(&mut app, &ctx, vec![btn(from, primary, true)]);
+            frame(&mut app, &ctx, vec![moved(handle), btn(handle, primary, false)]);
+            assert_eq!(app.sample_edits[&key].fade_in_ms, 35.0);
+            assert!(app.se_drag.is_none() && app.se_defer.is_none());
+        }
+        assert_eq!(app.backend.set_project_pushes.load(Ordering::Relaxed), before);
+    }
+
     /// Waveform column segments inside the editor canvas, with heights.
     fn v63_wave_cols(app: &mut App, ctx: &egui::Context, rect: egui::Rect) -> Vec<(f32, f32)> {
         let col = COL_SE_WAVE.linear_multiply(0.9);
@@ -82603,6 +82841,118 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v1153_se_fade_drag_captures_only_on_press() {
+        let mut app = headless_app("v1153-fade-press");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1153-fade-press");
+        app.sample_edits.insert(
+            key.clone(),
+            SampleEdit { fade_in_ms: 35.0, ..Default::default() },
+        );
+        app.se_apply(&key);
+        frame(&mut app, &ctx, vec![]);
+        let g = app.se_geom.expect("fade ring is on the sample canvas");
+        let grip = egui::pos2(g.fi_x, g.rect.min.y + 6.5);
+        let miss = grip + egui::vec2(15.0, 0.0);
+        let dest = grip - egui::vec2(50.0, 0.0);
+        let primary = egui::PointerButton::Primary;
+
+        // Cross the ring on the first held move, on a later frame or
+        // batched with the press in the same frame.
+        for batched in [false, true] {
+            frame(&mut app, &ctx, vec![moved(miss)]);
+            let press = btn(miss, primary, true);
+            if batched {
+                frame(&mut app, &ctx, vec![press, moved(grip)]);
+            } else {
+                frame(&mut app, &ctx, vec![press]);
+                frame(&mut app, &ctx, vec![moved(grip)]);
+            }
+            frame(&mut app, &ctx, vec![moved(dest)]);
+            assert_eq!(app.sample_edits[&key].fade_in_ms, 35.0,
+                "a press off the ring must not capture it during held motion (batched={batched})");
+            frame(&mut app, &ctx, vec![btn(dest, primary, false)]);
+            assert_eq!(app.sample_edits[&key].fade_in_ms, 35.0,
+                "releasing the missed gesture must not edit the fade (batched={batched})");
+        }
+
+        // Same ring and destination, but this time the press hits the ring.
+        v63_drag(&mut app, &ctx, grip, dest);
+        let ms = app.sample_edits[&key].fade_in_ms;
+        assert!(ms > 0.0 && ms < 35.0, "direct drag should shorten the fade: {ms} ms");
+        assert!(app.se_drag.is_none(), "button-up must clear capture");
+    }
+
+    #[test]
+    fn v1152_fade_out_drag_tracks_the_shortened_sample_end() {
+        let tag = "v1152fadeout";
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let key = v63_open_editor(&mut app, &ctx, tag);
+        assert_eq!(app.assets[0].data.len(), 4800, "100 ms source at 48 kHz");
+        // Seed the initial fade, then toggle Keep pitch through the real UI.
+        app.se_commit(&key, SampleEdit { fade_out_ms: 20.0, ..Default::default() }, false);
+        let screen = egui::vec2(1080.0, 640.0);
+        let paint = |app: &mut App, events| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                time: Some(test_time()),
+                events,
+                ..Default::default()
+            }, |ui| app.ui_root(ui));
+            drop(ctx.tessellate(out.shapes.clone(), out.pixels_per_point));
+            out.textures_delta.clear();
+            out
+        };
+        let primary = egui::PointerButton::Primary;
+        let drag = |app: &mut App, from, to| {
+            paint(app, vec![moved(from)]);
+            paint(app, vec![btn(from, primary, true)]);
+            paint(app, vec![moved(from + (to - from) * 0.25)]);
+            paint(app, vec![moved(to)]);
+            paint(app, vec![btn(to, primary, false)]);
+            paint(app, vec![])
+        };
+        let keep_pitch = v589_se_texts(&mut app, &ctx, screen)
+            .into_iter()
+            .find(|(text, _)| text.eq_ignore_ascii_case("keep pitch"))
+            .expect("Keep pitch checkbox paints")
+            .1.center();
+        paint(&mut app, vec![moved(keep_pitch)]);
+        paint(&mut app, vec![btn(keep_pitch, primary, true)]);
+        paint(&mut app, vec![btn(keep_pitch, primary, false)]);
+        assert!(!app.sample_edits[&key].preserve_pitch, "Keep pitch switched off");
+
+        // Set up a known 50 ms buffer independently of the stretch gesture;
+        // this pin measures fade-out against the rendered end, not the drag scale.
+        let mut shortened = app.sample_edits[&key].clone();
+        shortened.stretch = 0.5;
+        app.se_commit(&key, shortened, false);
+        let short = paint(&mut app, vec![]);
+        assert_eq!(app.assets[0].data.len(), 2400, "stretch committed 50 ms");
+        assert_eq!(app.sample_edits[&key].fade_out_ms, 20.0);
+
+        let canvas = app.se_geom.unwrap().rect;
+        let fade_ring = |out: &egui::FullOutput| {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Circle(c) if canvas.contains(c.center)
+                    && cs.clip_rect.contains(c.center)
+                    && c.stroke.color == COL_SE_FO.linear_multiply(0.5) => Some(c.center),
+                _ => None,
+            }).expect("fade-out ring paints on the waveform")
+        };
+        let from = fade_ring(&short);
+        let to = from + egui::vec2(14.0, 0.0);
+        let settled = drag(&mut app, from, to);
+        let ms = app.sample_edits[&key].fade_out_ms;
+        assert!((ms - 17.87).abs() < 0.1, "14 pt right should commit ~17.87 ms, got {ms:.2} ms");
+        assert!((fade_ring(&settled).x - to.x).abs() < 0.1, "the committed ring follows the pointer");
+        assert!(app.status.contains(&format!("fade out {ms:.0} ms")), "fade echo: {}", app.status);
+        assert_eq!(app.assets[0].data.len(), 2400, "fading does not change the edited length");
+    }
+
     /// R2: the dot riding the curve morphs its SHAPE by vertical drag
     /// (automation-manager style), snapping to the nearest gain-midpoint.
     #[test]
@@ -82704,10 +83054,8 @@ mod tests {
         );
     }
 
-    /// v1096 (card t_00aca723): from x1 the strip marker sits ON the canvas
-    /// right edge; the old upper clamp made lengthening unreachable by the
-    /// gesture. Dragging it past the edge now lengthens, and left shortens -
-    /// both sides of x1 reachable, ratio inside the unchanged 0.25..=4 range.
+    /// A modest drag either way from x1 makes an intermediate edit in the
+    /// corresponding direction; the viewport endpoints are pinned by v1163.
     #[test]
     fn v1096_stretch_marker_reaches_both_sides_of_x1() {
         for (dx, longer) in [(70.0f32, true), (-70.0, false)] {
@@ -82720,25 +83068,26 @@ mod tests {
             v63_drag(&mut app, &ctx, from, egui::pos2(from.x + dx, from.y));
             let st = app.sample_edits[&key].stretch;
             if longer {
-                assert!(st > 1.05 && (0.25..=4.0).contains(&st), "dragged past the right edge lengthens: x{st}");
+                assert!(st > 1.05 && (0.25..=4.0).contains(&st), "dragged right lengthens: x{st}");
             } else {
                 assert!(st < 0.95 && (0.25..=4.0).contains(&st), "dragged left shortens: x{st}");
             }
         }
     }
 
-    /// v1096: the strip carries LABELED durations + the explicit ratio, and
-    /// equality is spelled out; shortened/lengthened captions carry no
-    /// equality tail.
+    /// v1096: the strip labels both durations. v1157 keeps stretch separate
+    /// from the duration comparison, even when other edits cancel its effect.
     #[test]
     fn v1096_stretch_strip_captions_are_labeled() {
         let (s, e) = se_strip_captions(1.234, 1.234, 1.0);
-        assert_eq!(s, "source 1.23s");
-        assert_eq!(e, "edited 1.23s  \u{d7}1.00 = source");
+        assert_eq!(s, "source 1.23 s");
+        assert_eq!(e, "edited 1.23 s = source \u{b7} no stretch");
         let (_, e) = se_strip_captions(1.0, 0.5, 0.5);
-        assert_eq!(e, "edited 0.50s  \u{d7}0.50");
+        assert_eq!(e, "edited 0.50 s \u{b7} stretch \u{d7}0.50");
         let (_, e) = se_strip_captions(1.0, 2.0, 2.0);
-        assert_eq!(e, "edited 2.00s  \u{d7}2.00");
+        assert_eq!(e, "edited 2.00 s \u{b7} stretch \u{d7}2.00");
+        let (_, e) = se_strip_captions(1.0, 1.0, 2.0);
+        assert_eq!(e, "edited 1.00 s = source \u{b7} stretch \u{d7}2.00");
         // painted in the real window at the default open
         let mut app = headless_app("v1096cap");
         let ctx = egui::Context::default();
@@ -82746,9 +83095,40 @@ mod tests {
         let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
         assert!(texts.iter().any(|(t, _, _)| t.starts_with("source ") && t.ends_with('s')), "source caption painted");
         assert!(
-            texts.iter().any(|(t, _, _)| t.starts_with("edited ") && t.contains("\u{d7}1.00 = source")),
-            "edited caption with ratio + equality painted"
+            texts.iter().any(|(t, _, _)| t == "edited 0.10 s = source \u{b7} no stretch"),
+            "edited caption with equality and stretch state painted"
         );
+    }
+
+    #[test]
+    fn v1157_pitch_only_duration_readouts_say_no_stretch() {
+        let mut app = headless_app("v1157-stretch-readout");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1157-stretch-readout");
+        let pitch = se_value_pos(&mut app, &ctx, "pitch", "+0");
+        frame(&mut app, &ctx, vec![moved(pitch)]);
+        click_pt(&mut app, &ctx, pitch);
+        frame(&mut app, &ctx, vec![egui::Event::Paste("1200".into())]);
+        let mods = egui::Modifiers::NONE;
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Enter, mods), key_up(egui::Key::Enter, mods)]);
+        frame(&mut app, &ctx, vec![]);
+        let ed = &app.sample_edits[&key];
+        assert_eq!(ed.pitch_cents, 1200.0);
+        assert_eq!(ed.stretch, 1.0);
+
+        let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        let strip = app.se_geom.expect("duration strip painted").strip;
+        let visible: Vec<_> = texts.iter().filter(|(s, r, clip)| {
+            (s.starts_with("source ") || s.starts_with("edited ")) && clip.contains_rect(*r)
+        }).collect();
+        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10 s" && strip.contains_rect(*r)),
+            "the strip must paint the original time: {visible:?}");
+        assert!(visible.iter().any(|(s, r, _)| s == "edited 0.05 s \u{b7} no stretch" && strip.contains_rect(*r)),
+            "the strip must distinguish the shorter rendered time from no stretch: {visible:?}");
+        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10 s to 0.05 s \u{b7} no stretch \u{b7} +1200 ct"
+                && r.top() > strip.bottom()),
+            "the footer must show the same durations and stretch state alongside pitch: {visible:?}");
     }
 
     /// R4 half-two: "reset" restores pristine data AND pushes it (the
@@ -83128,14 +83508,103 @@ mod tests {
         }
     }
 
+    /// Find the existing colored duration handle or shape dot in a real frame.
+    fn v1154_fade_target(
+        app: &mut App, ctx: &egui::Context, fill: egui::Color32, radius: f32,
+    ) -> egui::Pos2 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let canvas = app.se_geom.expect("waveform paints").rect;
+        let targets: Vec<_> = out.shapes.iter().filter_map(|cs| match &cs.shape {
+            egui::Shape::Circle(c) if c.fill == fill && c.radius == radius && canvas.contains(c.center) => {
+                Some((c.center, cs.clip_rect))
+            }
+            _ => None,
+        }).collect();
+        out.textures_delta.clear();
+        assert_eq!(targets.len(), 1, "one painted target for {fill:?}, radius {radius}: {targets:?}");
+        let (p, clip) = targets[0];
+        let outer = if radius == 4.5 { crate::kit::SAMPLE_FADE_RING_R } else { radius };
+        let bounds = egui::Rect::from_center_size(p, egui::Vec2::splat(2.0 * outer));
+        assert!(canvas.contains_rect(bounds) && clip.contains_rect(bounds),
+            "painted target {bounds:?} must stay inside the waveform and the window clip");
+        p
+    }
+
+    #[test]
+    fn v1154_sample_meeting_fade_rings_drag_independently() {
+        let mut app = headless_app("v1154-meeting-fades");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let key = v63_open_editor(&mut app, &ctx, "v1154-meeting-fades"); // 4,800 frames at 48 kHz
+        let before = SampleEdit { fade_in_ms: 50.0, fade_out_ms: 50.0, ..Default::default() };
+        for (fade_in, color, dx) in [(true, COL_SE_FI, -65.0), (false, COL_SE_FO, 65.0)] {
+            app.sample_edits.insert(key.clone(), before.clone());
+            app.se_apply(&key);
+            // Each run starts from the collision, not after the other ring moved away.
+            let other_color = if fade_in { COL_SE_FO } else { COL_SE_FI };
+            let other = v1154_fade_target(&mut app, &ctx, other_color, 4.5);
+            let from = v1154_fade_target(&mut app, &ctx, color, 4.5);
+            assert!((from - other).length() >= 13.0, "both meeting rings remain visible: {from:?}, {other:?}");
+            v63_drag(&mut app, &ctx, from, from + egui::vec2(dx, 0.0));
+            let after = &app.sample_edits[&key];
+            let (ms, expected) = if fade_in {
+                (after.fade_in_ms, SampleEdit { fade_in_ms: after.fade_in_ms, ..before.clone() })
+            } else {
+                (after.fade_out_ms, SampleEdit { fade_out_ms: after.fade_out_ms, ..before.clone() })
+            };
+            assert!((35.0..45.0).contains(&ms), "drag shortens the picked ring only (fade_in={fade_in}): {ms}");
+            assert_eq!(*after, expected, "all other edit fields stay fixed");
+        }
+    }
+
+    #[test]
+    fn v1154_sample_short_flat_shape_dots_drag_independently() {
+        let mut app = headless_app("v1154-flat-fades");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let key = v63_open_editor(&mut app, &ctx, "v1154-flat-fades");
+        let before = SampleEdit {
+            fade_in_ms: 2.0, fade_out_ms: 2.0, fade_in: SeCurve::Flat, fade_out: SeCurve::Flat,
+            ..Default::default()
+        };
+        for (fade_in, color) in [(true, COL_SE_FI), (false, COL_SE_FO)] {
+            for toward_ring in [0.0, 2.5] {
+                app.sample_edits.insert(key.clone(), before.clone());
+                app.se_apply(&key);
+                let ring = v1154_fade_target(&mut app, &ctx, color, 4.5);
+                let dot = v1154_fade_target(&mut app, &ctx, color.linear_multiply(0.9), 3.0);
+                // The inner edge of the dot sits within the ring's grab
+                // radius too. The nearest center wins, not the ring's priority.
+                let from = dot + (ring - dot).normalized() * toward_ring;
+                if toward_ring > 0.0 {
+                    assert!(from.distance(ring) <= 10.0, "fixture exercises overlapping grab areas");
+                }
+                v63_drag(&mut app, &ctx, from, from + egui::vec2(0.0, 65.0));
+                let after = &app.sample_edits[&key];
+                let (curve, expected) = if fade_in {
+                    (after.fade_in, SampleEdit { fade_in: after.fade_in, ..before.clone() })
+                } else {
+                    (after.fade_out, SampleEdit { fade_out: after.fade_out, ..before.clone() })
+                };
+                assert_ne!(curve, SeCurve::Flat, "vertical drag morphs the picked Flat dot (fade_in={fade_in}): {after:?}");
+                assert_eq!(*after, expected, "vertical shape drag cannot change a duration or the other fade");
+            }
+        }
+    }
+
     /// v592: the pure strip-caption layout never lets a caption touch the
-    /// marker, the source tick, the other caption, or leave the strip, for the
-    /// whole marker / tick travel at both a wide and a narrow strip.
+    /// marker, the source tick, the other caption, or leave the strip, for
+    /// the whole marker / tick travel at both a wide and a narrow strip.
     #[test]
     fn v592_strip_labels_layout_total() {
         for w in [666.0f32, 546.0, 300.0] {
             let strip = egui::Rect::from_min_size(egui::pos2(23.0, 291.0), egui::vec2(w, 18.0));
-            let (rd_w, src_w) = (118.0f32, 56.0f32); // v1096: "edited 1.23s  x1.00 = source" / "source 1.23s"
+            let (rd_w, src_w) = (118.0f32, 56.0f32); // representative caption widths
             let mut x = 0.0;
             while x <= 1.0 {
                 for y in [0.0f32, 0.1, 0.5, 0.9, 1.0] {
@@ -83213,17 +83682,12 @@ mod tests {
             assert_eq!(format.font_id, egui::TextStyle::Small.resolve(&style), "{name} is a kit caption");
             assert_eq!(format.color, style.visuals.weak_text_color(), "{name} uses the theme caption tone");
         }
-        // The seconds ruler paints `format!("{:.2}s", t)` — integer digits, a
-        // '.', EXACTLY two fractional digits, then 's' glued on (no space).
-        // Match that exact shape instead of a loose `ends_with('s')`: the
-        // editor window auto-places over the docked rack, and neighbour
-        // texts that also end in 's' (the rack's "0.10 s" readout, the " ms"
-        // drag-value suffixes, …) sit within a few px of the canvas edge —
-        // a different platform's layout drift slid one across the boundary
-        // and reddened the Windows lane with a phantom 8th "tick" that was
-        // never a ruler mark (the ruler loop is a fixed 1..8).
+        // Seconds are shared with other surfaces, so isolate the sample
+        // window's paint (after its title) before matching the tick format.
+        let title = texts.iter().rposition(|(s, _, _)| s.starts_with("Edit sample \u{2014}"))
+            .expect("sample editor title");
         let is_ruler_tick = |s: &str| {
-            let Some(body) = s.strip_suffix('s') else { return false };
+            let Some(body) = s.strip_suffix(" s") else { return false };
             let Some(dot) = body.find('.') else { return false };
             let (int_part, frac) = (&body[..dot], &body[dot + 1..]);
             !int_part.is_empty()
@@ -83231,7 +83695,7 @@ mod tests {
                 && frac.len() == 2
                 && frac.bytes().all(|b| b.is_ascii_digit())
         };
-        let ticks: Vec<_> = texts
+        let ticks: Vec<_> = texts[title..]
             .iter()
             .filter(|(s, r, _)| is_ruler_tick(s) && canvas.contains(r.center()))
             .collect();
@@ -83283,7 +83747,7 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let name = SampleEdit::default().fade_in.name();
+        let name = format!("curve: {}", SampleEdit::default().fade_in.name());
         let rows = v589_se_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
         let seam_y = rows.iter().find(|(text, _)| text == "seam curve \u{b7}")
             .expect("loop seam caption paints below the fade rows").1.min.y;
@@ -83292,7 +83756,7 @@ mod tests {
             ["fade in", "fade out"].contains(&text.as_str()) && r.min.y > strip_y && r.max.y <= seam_y
         }).map(|(_, r)| r.center().y).collect();
         let centers: Vec<_> = rows.iter().filter(|(text, r)| {
-            text == name && fade_rows.iter().any(|y| (r.center().y - y).abs() < 4.0)
+            *text == name && fade_rows.iter().any(|y| (r.center().y - y).abs() < 4.0)
         }).map(|(_, r)| r.center()).collect();
         assert_eq!(centers.len(), 2, "both fade curve combos paint their selected label");
         for pos in centers {
@@ -106924,6 +107388,40 @@ mod tests {
     }
 
     #[test]
+    fn v1159_se_trim_echo_matches_sampler_window() {
+        let (mut app, ctx, key) = v198_open_editor("v1159trim");
+        app.sample_rate = 48_000;
+        let idx = app.assets.iter().position(|a| a.path.to_string_lossy() == key).unwrap();
+        let (mut start, mut end) = (0.0, 0.0);
+        let mut echoed = Vec::new();
+        for (row, label) in [(1, "tail cut"), (0, "attack skip")] {
+            let value = v198_trim_values(&mut app, &ctx)[row];
+            click_pt(&mut app, &ctx, value);
+            type_into_focused(&mut app, &ctx, "500");
+            let ed = &app.sample_edits[&key];
+            assert_eq!([ed.attack_offset_ms, ed.tail_cut_ms][row], 500.0);
+            // The null backend doesn't consume SetProject. Give the host
+            // the actual frame-produced buffers, not a synthetic length.
+            let len = app.assets[idx].data.len();
+            assert_eq!(len, 4800, "the fixture must be 100 ms at 48 kHz");
+            crate::synth::set_host_assets(
+                Arc::new(app.assets.iter().map(|a| a.data.clone()).collect()), app.sample_rate,
+            );
+            assert_eq!((crate::synth::HOST.load_trim)(idx as u32, &mut start, &mut end), 1);
+            let frames = if row == 1 { len as f64 - 1.0 - end } else { start };
+            let ms = frames / 48.0;
+            assert!(ms < 100.0);
+            echoed.push((app.status.clone(), format!("{label} 500 ms requested ({ms:.2} ms effective)")));
+        }
+        v198_host_clear();
+        crate::synth::set_host_assets(Arc::new(vec![]), 48_000);
+        assert_eq!(start, 0.0, "the capped tail leaves no room for attack skip");
+        for (status, expected) in echoed {
+            assert!(status.contains(&expected), "expected {expected:?}, got {status:?}");
+        }
+    }
+
+    #[test]
     fn v198_seam_curve_pick_echoes_publishes_previews() {
         // R3: seam picker = XF-2 language through the REAL combo: state,
         // echo, engine publish, and the shared preview redrawing with
@@ -107650,6 +108148,72 @@ mod tests {
             1,
             "the project-assets row marks its edit too"
         );
+    }
+
+    #[test]
+    fn v1170_rack_distinguishes_saved_keep_pitch_from_active_edits() {
+        let tag = "v1170-rack-keep-pitch";
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, tag);
+        let k = app.assets.iter().position(|a| a.path.to_string_lossy() == key).unwrap();
+        // Render the same asset in both rack sections; this is fixture setup,
+        // not an edit. Both edits below go through the real checkboxes.
+        app.assets[k].project = true;
+        let pristine = app.assets[k].data.clone();
+        let screen = egui::vec2(1440.0, 853.0);
+        let chips = |app: &mut App, label: &str| {
+            v589_se_texts(app, &ctx, screen).into_iter()
+                .filter_map(|(text, rect)| (text == label).then_some(rect.center()))
+                .collect::<Vec<_>>()
+        };
+        assert!(chips(&mut app, "edit").is_empty());
+        let keep_pitch = galley_at_last(&mut app, &ctx, "keep pitch")
+            .expect("editor Keep pitch checkbox").center();
+        click_pt(&mut app, &ctx, keep_pitch);
+        let pref_only = SampleEdit { preserve_pitch: false, ..Default::default() };
+        assert_eq!(app.sample_edits[&key], pref_only, "only Keep pitch changed at unity");
+        assert_eq!(app.assets[k].data, pristine, "preference alone does not edit the audio");
+        assert!(app.status.contains("keep pitch off"), "checkbox must still echo the setting");
+
+        // Keep the floating editor out of the rack's hover hit test.
+        let editor = app.sample_edit_win.take();
+        assert_eq!(chips(&mut app, "v63").len(), 2, "folder and project rows paint");
+        assert!(chips(&mut app, "edit").is_empty(), "preference alone is not an active edit");
+        let prefs = chips(&mut app, "pref");
+        assert_eq!(prefs.len(), 2, "both rack rows show the saved preference");
+        let pref_tip = "Keep pitch is off";
+        for p in prefs {
+            let tips = hover_until_tip(&mut app, &ctx, p, &[pref_tip]);
+            assert!(tips.iter().any(|s| s.contains(pref_tip) && s.contains("only takes effect when stretching")),
+                "both badges must explain the inactive preference: {tips:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("projects");
+        app.project_dir = dir.display().to_string();
+        app.do_save_now("keep-pitch-pref");
+        let saved = crate::project::load(&crate::project::project_path(&dir, "keep-pitch-pref")).unwrap();
+        assert_eq!(saved.sample_edits[&key], pref_only, "inactive Keep pitch still round-trips on disk");
+
+        app.sample_edit_win = editor;
+        frame(&mut app, &ctx, vec![]);
+        let reverse = galley_at_last(&mut app, &ctx, "reverse").expect("editor Reverse checkbox").center();
+        click_pt(&mut app, &ctx, reverse);
+        assert!(app.sample_edits[&key].reverse, "Reverse was applied through the editor");
+        assert!(!app.sample_edits[&key].preserve_pitch, "the preference is not cleared by a real edit");
+        app.sample_edit_win = None;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(0.0, 0.0))]);
+        for _ in 0..8 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(chips(&mut app, "pref").is_empty());
+        let edits = chips(&mut app, "edit");
+        assert_eq!(edits.len(), 2, "active edit takes precedence in both rack sections");
+        let edit_tip = "sample edit active";
+        for p in edits {
+            let tips = hover_until_tip(&mut app, &ctx, p, &[edit_tip]);
+            assert!(tips.iter().any(|s| s.contains(edit_tip)), "active edit hover: {tips:?}");
+        }
     }
 
     // ============ v204 (MIX-SC-2): mixer-native sidechain ============
@@ -132767,6 +133331,8 @@ mod tests {
     include!("ui/v1121_toolbar_rack_tests.rs");
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
     include!("ui/v1128_toolbar_add_lane_tests.rs");
+    include!("ui/v1130_toolbar_remove_lane_tests.rs");
+    include!("ui/v1129_toolbar_unsolo_all_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
@@ -132780,6 +133346,7 @@ mod tests {
     include!("ui/v1140_sample_header_fades_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");
+    include!("ui/v1169_sample_reset_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
@@ -133179,21 +133746,6 @@ mod tests {
     }
 }
 
-// v405: the `.slscript` runner pins seed private App fields, so they live under ui.
-#[cfg(test)]
-#[path = "mcp/script/tests.rs"]
-mod v405_script_pins;
-
-// v500: script-FX automation / value-bind native-range pins (private App fields).
-#[cfg(test)]
-#[path = "ui/v500_fx_native_range_tests.rs"]
-mod v500_fx_native_range_pins;
-
-// v507: script-synth automation / value-bind native-range pins (private App fields).
-#[cfg(test)]
-#[path = "ui/v507_synth_native_range_tests.rs"]
-mod v507_synth_native_range_pins;
-
 #[cfg(test)]
 mod v880_grid_resolver_tests {
     use super::tests::headless_app;
@@ -133220,128 +133772,6 @@ mod v880_grid_resolver_tests {
         assert_eq!(app.q_label(), SUBDIVISIONS[last].1);
     }
 }
-// v711: chain-window latency readout pins (private App fields + frame()).
-#[cfg(test)]
-#[path = "ui/v711_chain_latency_tests.rs"]
-mod v711_chain_latency_pins;
-// v1027: chain-window header consolidation pins (private App fields + frame()).
-#[cfg(test)]
-#[path = "ui/v1027_chain_header_tests.rs"]
-mod v1027_chain_header_pins;
-// v1066: shared plugin-folders renderer pins (chain window + synth picker).
-#[cfg(test)]
-#[path = "ui/v1066_plugin_folders_tests.rs"]
-mod v1066_plugin_folders_pins;
-// v1032: chain / synth picker / rack overlap sweep pins.
-#[cfg(test)]
-#[path = "ui/v1032_panels_overlap_tests.rs"]
-mod v1032_panels_overlap_pins;
-// v1071: chain window shared-scroll pins.
-#[cfg(test)]
-#[path = "ui/v1071_chain_scroll_tests.rs"]
-mod v1071_chain_scroll_pins;
-// v1073: asset rack shared-scroll pins.
-#[cfg(test)]
-#[path = "ui/v1073_rack_scroll_tests.rs"]
-mod v1073_rack_scroll_pins;
-
-// v513: main-GUI control-style token pins (private App fields).
-#[cfg(test)]
-#[path = "ui/v513_main_style_tests.rs"]
-mod v513_main_style_pins;
-
-// v514: main-GUI row alignment pins (private App fields).
-#[cfg(test)]
-#[path = "ui/v514_main_align_tests.rs"]
-mod v514_main_align_pins;
-
-// v1006 (card t_2fc37f4b): a failed config save must reach the user
-// (status line), not just stderr.
-#[cfg(test)]
-#[path = "ui/v1006_config_save_tests.rs"]
-mod v1006_config_save_pins;
-
-// v1008: native synth/sampler/drum header-row consolidation pins (card
-// t_1c0dff76). Split file keeps the ui.rs EOF hotspot untouched.
-#[cfg(test)]
-#[path = "ui/v1008_header_tests.rs"]
-mod v1008_header_pins;
-
-// v1034: native effect window header-row consolidation pins (card t_11da752f).
-#[cfg(test)]
-#[path = "ui/v1034_native_fx_header_tests.rs"]
-mod v1034_native_fx_header_pins;
-
-// v1045: native effect window overlap sweep pins (card t_32d82606).
-#[cfg(test)]
-#[path = "ui/v1045_native_fx_overlap_tests.rs"]
-mod v1045_native_fx_overlap_pins;
-
-// v1093: native synth/sampler/drum window scroll pins (card t_4c63c928).
-#[cfg(test)]
-#[path = "ui/v1093_native_synth_scroll_tests.rs"]
-mod v1093_native_synth_scroll_pins;
-
-// v1106: native synth kit pad-velocity clip pins (card t_e64e83c3).
-#[cfg(test)]
-#[path = "ui/v1106_kit_velocity_tests.rs"]
-mod v1106_kit_velocity_pins;
-
-// v1046: native effect window scroll pins (card t_e3f1c6f5).
-#[cfg(test)]
-#[path = "ui/v1046_native_fx_scroll_tests.rs"]
-mod v1046_native_fx_scroll_pins;
-
-// v1065: native effect window control-style pins (card t_747a4ba4).
-#[cfg(test)]
-#[path = "ui/v1065_native_fx_style_tests.rs"]
-mod v1065_native_fx_style_pins;
-
-// v1066: native effect window label/control alignment pins (card t_82fc8c0e).
-#[cfg(test)]
-#[path = "ui/v1066_native_fx_align_tests.rs"]
-mod v1066_native_fx_align_pins;
-
-// v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
-#[cfg(test)]
-#[path = "ui/v1031_file_header_tests.rs"]
-mod v1031_header_pins;
-
-// v1041 (card t_0bc54562): asset rack body-header consolidation pins.
-#[cfg(test)]
-#[path = "ui/v1041_rack_header_tests.rs"]
-mod v1041_rack_header_pins;
-
-// v1033: file-dialogs overlap sweep pins (card t_fefd1954).
-#[cfg(test)]
-#[path = "ui/v1033_file_dialogs_overlap_tests.rs"]
-mod v1033_overlap_pins;
-
-// v1054 (card t_f94e8b7f): roll hint hover names the sweep's legacy-glide case.
-#[cfg(test)]
-#[path = "ui/v1054_sweep_hover_tests.rs"]
-mod v1054_sweep_hover_pins;
-
-// v1068 (card t_aa6b2b50): space_echo knob captions never overlap.
-#[cfg(test)]
-#[path = "ui/v1068_space_echo_caption_tests.rs"]
-mod v1068_space_echo_caption_pins;
-
-// v1074 (card t_2d212502): synth picker shared-scroll pins.
-#[cfg(test)]
-#[path = "ui/v1074_synth_pick_scroll_tests.rs"]
-mod v1074_synth_pick_scroll_pins;
-
-// v1086: native synth kit toolbar overlap pin (t_a17e16ce).
-#[cfg(test)]
-#[path = "ui/v1086_synth_kit_tests.rs"]
-mod v1086_synth_kit_pins;
-
-// v1098: native instrument control styling pins (card t_d83b3ccd).
-#[cfg(test)]
-#[path = "ui/v1098_native_synth_style_tests.rs"]
-mod v1098_native_synth_style_pins;
 
 #[cfg(test)]
-#[path = "ui/v1135_native_synth_align_tests.rs"]
-mod v1135_native_synth_align_pins;
+include!("ui/pins.rs");
