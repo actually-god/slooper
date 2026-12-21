@@ -69,7 +69,7 @@ fn v1097_editor_drag_defers_only_its_own_asset() {
     let original = app.assets[a].data.clone();
     let before = app.backend.set_project_pushes.load(Ordering::Relaxed);
     app.sample_edit_win = Some(ka.clone());
-    app.se_drag = Some(SeDrag { kind: SeDragKind::Stretch, e0: SampleEdit::default() });
+    app.se_drag = Some(SeDrag { kind: SeDragKind::Stretch, start_x: 0.0, stretch0: 1.0 });
     let edit = SampleEdit { pitch_cents: 300.0, ..Default::default() };
     app.se_commit(&ka, edit.clone(), false);
     assert_eq!(app.se_defer.as_deref(), Some(ka.as_str()));

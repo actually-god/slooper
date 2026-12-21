@@ -6,7 +6,7 @@
 //! are encoded through a system `ffmpeg` when one is installed.
 
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rubato::{
     audioadapter::Adapter, audioadapter_buffers::direct::SequentialSliceOfVecs, Fft, FixedSync,
@@ -201,6 +201,37 @@ fn to_i16(samples: &[f32]) -> Vec<i16> {
 
 /// Write a canonical PCM-16 mono WAV.
 fn write_wav(path: &Path, rate: u32, samples: &[f32]) -> Result<(), String> {
+    std::fs::write(path, wav_bytes(rate, samples)).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Save a new rack asset, never truncating an existing file (including the
+/// source WAV). The caller supplies an already-sanitized stem.
+pub(crate) fn export_new_wav(dir: &Path, stem: &str, rate: u32, samples: &[f32]) -> Result<PathBuf, String> {
+    use std::io::{ErrorKind, Write};
+
+    if samples.is_empty() {
+        return Err("nothing to export (no recorded audio)".into());
+    }
+    let bytes = wav_bytes(rate, samples);
+    let mut n = 1u64;
+    loop {
+        let dest = dir.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem}-{n}.wav") });
+        match std::fs::File::create_new(&dest) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(&bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(format!("{}: {e}", dest.display()));
+                }
+                return Ok(dest);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(format!("{}: {e}", dest.display())),
+        }
+    }
+}
+
+fn wav_bytes(rate: u32, samples: &[f32]) -> Vec<u8> {
     let pcm = to_i16(samples);
     let data_len = (pcm.len() * 2) as u32;
     // WAV header: RIFF chunk with a single mono PCM fmt sub-chunk.
@@ -221,8 +252,7 @@ fn write_wav(path: &Path, rate: u32, samples: &[f32]) -> Result<(), String> {
     for s in &pcm {
         buf.extend_from_slice(&(*s as u16).to_le_bytes());
     }
-    std::fs::write(path, &buf).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(())
+    buf
 }
 
 /// Write a native FLAC stream (16-bit mono) via rusty_flac.
