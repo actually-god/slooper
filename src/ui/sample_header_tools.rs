@@ -24,6 +24,7 @@ pub(super) struct Tool {
 enum ToolDraw {
     /// Draw against the edit record; changes go through the shared commit path.
     Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
+    EnvelopeAdsr,
     /// Playback is an action, not a sample edit.
     Audition,
 }
@@ -49,6 +50,27 @@ pub(super) const TOOLS: &[Tool] = &[
         help: "Fade down at the end of the sample (not a clip fade)",
         width: Some(crate::kit::SAMPLE_FADE_TOOL_W),
         draw: ToolDraw::Edit(|ui, ed| fade_out(ui, ed, "sample fade out")),
+    },
+    Tool {
+        id: "envelope_adsr",
+        label: "ADSR",
+        help: "Edit the recording's attack, decay, sustain and release in a popup",
+        width: None,
+        draw: ToolDraw::EnvelopeAdsr,
+    },
+    Tool {
+        id: "envelope_curve",
+        label: "Curve",
+        help: "Choose the recording's envelope ramp shape",
+        width: Some(crate::kit::CLIP_SLIDER_W),
+        draw: ToolDraw::Edit(super::sample_envelope_controls::curve),
+    },
+    Tool {
+        id: "envelope_auto",
+        label: "Auto",
+        help: "Restore the recording's automatic envelope",
+        width: None,
+        draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::auto(ui, ed, "env auto")),
     },
     Tool {
         id: "audition",
@@ -125,7 +147,10 @@ fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
     let edited_time = super::p_changed(&time, before_ms, ms);
     let before_curve = *curve;
     let picker = egui::ComboBox::from_id_salt(("se-curve", label))
-        .selected_text(curve.name())
+        // Keep the existing ComboBox geometry; use the kit's compact label
+        // text so the closed readout fits even in the docked header.
+        .selected_text(egui::RichText::new(format!("curve: {}", curve.name())).small())
+        .wrap_mode(egui::TextWrapMode::Extend)
         .show_ui(ui, |ui| {
             for k in Curve::ALL {
                 if ui.selectable_label(*curve == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
@@ -184,15 +209,16 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
     app.sample_header_tools.contains(id)
 }
 
-/// Draw against the selected asset. Returns true when a tool was
-/// right-clicked (opens the checklist).
+/// Draw against the selected asset. Edits use the editor's commit path;
+/// audition only runs the preview action. Returns true on a right-click
+/// that should open the tool checklist.
 pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
             continue;
         }
-        let r = match tool.draw {
+        let (r, edit) = match tool.draw {
             ToolDraw::Edit(draw) => {
                 let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
                 // Reserve a composite's cell so it wraps as a unit before drawing.
@@ -204,25 +230,47 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 } else {
                     draw(ui, &mut ed)
                 };
-                if r.changed() {
-                    app.se_commit(key, ed, false);
-                }
-                r
+                (r, Some(ed))
+            }
+            ToolDraw::EnvelopeAdsr => {
+                let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
+                let r = adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key);
+                (r, Some(ed))
             }
             ToolDraw::Audition => {
                 let r = audition_button(ui, app, key);
                 if r.clicked() {
                     app.preview_asset(asset);
                 }
-                r
+                (r, None)
             }
         };
-        // A disabled audition cannot receive clicks, but egui still
-        // hit-tests its visible rect for the toolbar's context menu.
+        // Disabled controls can still open the checklist from their visible rect.
         right |= r.secondary_clicked() || (!r.enabled() && r.contains_pointer()
             && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
+        if let Some(ed) = edit.filter(|_| r.changed()) {
+            app.se_commit(key, ed, false);
+        }
     }
     right
+}
+
+fn adsr_popup(ui: &mut Ui, ed: &mut SampleEdit, data: &[f32], sample_rate: u32, key: &str) -> Response {
+    use super::sample_envelope_controls;
+    let mut r = ui.button("ADSR").on_hover_text("Edit attack, decay, sustain and release for this recording");
+    let before = ed.clone();
+    Popup::menu(&r)
+        .id(r.id.with(key))
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let (attack, release) = super::se_auto_env(data, sample_rate.max(48_000) as f64, ed);
+            sample_envelope_controls::ads(ui, ed, attack);
+            sample_envelope_controls::release(ui, ed, release);
+        });
+    if *ed != before {
+        r.mark_changed();
+    }
+    r
 }
 
 /// The right-click checklist. Anchored on the group's caption (always
