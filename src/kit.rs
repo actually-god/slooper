@@ -188,6 +188,9 @@ pub(crate) const CLIP_ROW_H: f32 = 18.0;
 /// v1140: reserve the whole sample fade label, time and curve cell before
 /// the header wraps. Uses the clip-property row's existing width scale.
 pub(crate) const SAMPLE_FADE_TOOL_W: f32 = 2.0 * CLIP_SLIDER_W;
+/// Existing sample-canvas fade grip radii, also used to keep targets separate.
+pub(crate) const SAMPLE_FADE_RING_R: f32 = 6.5;
+pub(crate) const SAMPLE_FADE_DOT_R: f32 = 3.0;
 /// v513: the timeline lane captions ("T1 track" tag, the REC take readout,
 /// the "original" length mark) were 9 / 9 / 8 px literals - one caption
 /// size. (Clip names stay 10 px, the ruler tempo tag reads `RULER_NUM_PX`.)

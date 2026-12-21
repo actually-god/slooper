@@ -1,0 +1,94 @@
+// Included at ui module scope under cfg(test) to keep the existing module paths.
+// Append one complete registration line per new standalone pin file; the union
+// merge driver can then keep both concurrent additions without splitting a mod.
+
+// v405: the `.slscript` runner pins seed private App fields, so they live under ui.
+#[path = "../mcp/script/tests.rs"] mod v405_script_pins;
+
+// v500: script-FX automation / value-bind native-range pins (private App fields).
+#[path = "v500_fx_native_range_tests.rs"] mod v500_fx_native_range_pins;
+
+// v507: script-synth automation / value-bind native-range pins (private App fields).
+#[path = "v507_synth_native_range_tests.rs"] mod v507_synth_native_range_pins;
+
+// v711: chain-window latency readout pins (private App fields + frame()).
+#[path = "v711_chain_latency_tests.rs"] mod v711_chain_latency_pins;
+// v1027: chain-window header consolidation pins (private App fields + frame()).
+#[path = "v1027_chain_header_tests.rs"] mod v1027_chain_header_pins;
+// v1066: shared plugin-folders renderer pins (chain window + synth picker).
+#[path = "v1066_plugin_folders_tests.rs"] mod v1066_plugin_folders_pins;
+// v1032: chain / synth picker / rack overlap sweep pins.
+#[path = "v1032_panels_overlap_tests.rs"] mod v1032_panels_overlap_pins;
+// v1071: chain window shared-scroll pins.
+#[path = "v1071_chain_scroll_tests.rs"] mod v1071_chain_scroll_pins;
+// v1073: asset rack shared-scroll pins.
+#[path = "v1073_rack_scroll_tests.rs"] mod v1073_rack_scroll_pins;
+
+// v513: main-GUI control-style token pins (private App fields).
+#[path = "v513_main_style_tests.rs"] mod v513_main_style_pins;
+
+// v514: main-GUI row alignment pins (private App fields).
+#[path = "v514_main_align_tests.rs"] mod v514_main_align_pins;
+
+// v1006 (card t_2fc37f4b): a failed config save must reach the user
+// (status line), not just stderr.
+#[path = "v1006_config_save_tests.rs"] mod v1006_config_save_pins;
+
+// v1008: native synth/sampler/drum header-row consolidation pins (card t_1c0dff76).
+#[path = "v1008_header_tests.rs"] mod v1008_header_pins;
+
+// v1034: native effect window header-row consolidation pins (card t_11da752f).
+#[path = "v1034_native_fx_header_tests.rs"] mod v1034_native_fx_header_pins;
+
+// v1045: native effect window overlap sweep pins (card t_32d82606).
+#[path = "v1045_native_fx_overlap_tests.rs"] mod v1045_native_fx_overlap_pins;
+
+// v1093: native synth/sampler/drum window scroll pins (card t_4c63c928).
+#[path = "v1093_native_synth_scroll_tests.rs"] mod v1093_native_synth_scroll_pins;
+
+// v1106: native synth kit pad-velocity clip pins (card t_e64e83c3).
+#[path = "v1106_kit_velocity_tests.rs"] mod v1106_kit_velocity_pins;
+
+// v1046: native effect window scroll pins (card t_e3f1c6f5).
+#[path = "v1046_native_fx_scroll_tests.rs"] mod v1046_native_fx_scroll_pins;
+
+// v1065: native effect window control-style pins (card t_747a4ba4).
+#[path = "v1065_native_fx_style_tests.rs"] mod v1065_native_fx_style_pins;
+
+// v1066: native effect window label/control alignment pins (card t_82fc8c0e).
+#[path = "v1066_native_fx_align_tests.rs"] mod v1066_native_fx_align_pins;
+
+// v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
+#[path = "v1031_file_header_tests.rs"] mod v1031_header_pins;
+
+// v1041 (card t_0bc54562): asset rack body-header consolidation pins.
+#[path = "v1041_rack_header_tests.rs"] mod v1041_rack_header_pins;
+
+// v1033: file-dialogs overlap sweep pins (card t_fefd1954).
+#[path = "v1033_file_dialogs_overlap_tests.rs"] mod v1033_overlap_pins;
+
+// v1054 (card t_f94e8b7f): roll hint hover names the sweep's legacy-glide case.
+#[path = "v1054_sweep_hover_tests.rs"] mod v1054_sweep_hover_pins;
+
+// v1068 (card t_aa6b2b50): space_echo knob captions never overlap.
+#[path = "v1068_space_echo_caption_tests.rs"] mod v1068_space_echo_caption_pins;
+
+// v1074 (card t_2d212502): synth picker shared-scroll pins.
+#[path = "v1074_synth_pick_scroll_tests.rs"] mod v1074_synth_pick_scroll_pins;
+
+// v1086: native synth kit toolbar overlap pin (t_a17e16ce).
+#[path = "v1086_synth_kit_tests.rs"] mod v1086_synth_kit_pins;
+
+// v1098: native instrument control styling pins (card t_d83b3ccd).
+#[path = "v1098_native_synth_style_tests.rs"] mod v1098_native_synth_style_pins;
+
+#[path = "v1135_native_synth_align_tests.rs"] mod v1135_native_synth_align_pins;
+#[path = "v1163_sample_stretch_range_tests.rs"] mod v1163_sample_stretch_range_pins;
+
+// v1160: zero-length sample fades stay reachable on the waveform.
+#[path = "v1160_zero_fade_tests.rs"] mod v1160_zero_fade_pins;
+#[path = "v1161_sample_grip_hover_tests.rs"] mod v1161_sample_grip_hover_pins;
+#[path = "v1164_sample_duration_tests.rs"] mod v1164_sample_duration_pins;
+#[path = "v1162_stretch_pending_tests.rs"] mod v1162_stretch_pending_pins;
+#[path = "v1165_clip_property_units_tests.rs"] mod v1165_clip_property_units_pins;
+#[path = "v1166_envelope_curve_tests.rs"] mod v1166_envelope_curve_pins;
