@@ -1510,11 +1510,67 @@ struct SeGeom {
     fi_mid: egui::Pos2,
     fo_x: f32,
     fo_mid: egui::Pos2,
-    /// A zero-length fade has no grabbable handle — hit-testing and
-    /// painting agree only through these flags.
+    /// A zero-length fade has no painted or grabbable handle.
     fi_active: bool,
     fo_active: bool,
     stretch_x: f32,
+}
+
+impl SeGeom {
+    fn fade_endpoints(&self) -> [egui::Pos2; 2] {
+        let r = crate::kit::SAMPLE_FADE_RING_R;
+        let y = self.rect.min.y + r;
+        let span = self.rect.shrink(r).x_range();
+        let fi_x = span.clamp(self.fi_x);
+        let fo_x = span.clamp(self.fo_x);
+        // Stagger only when the rings would overlap. Keep x on the time
+        // axis, so the displaced ring still drags from its own time.
+        let clearance = 2.0 * r + 1.0; // Outer diameters plus the existing 1 pt stroke.
+        let fo_y = if self.fi_active && self.fo_active && (fi_x - fo_x).abs() < clearance {
+            y + clearance
+        } else {
+            y
+        };
+        [egui::pos2(fi_x, y), egui::pos2(fo_x, fo_y)]
+    }
+
+    fn separate_fade_shapes(&mut self) {
+        use crate::kit::{SAMPLE_FADE_DOT_R, SAMPLE_FADE_RING_R};
+        let [fi, fo] = self.fade_endpoints();
+        let frame = self.rect.shrink(SAMPLE_FADE_DOT_R);
+        let place = |pos, other| {
+            let pos = frame.clamp(pos);
+            let neighbors = [
+                self.fi_active.then_some((fi, SAMPLE_FADE_RING_R)),
+                self.fo_active.then_some((fo, SAMPLE_FADE_RING_R)),
+                other,
+            ];
+            let clearance = |r| r + SAMPLE_FADE_DOT_R + 1.0;
+            let clear = |p: egui::Pos2| neighbors.into_iter().flatten()
+                .all(|(c, r)| (c - p).length_sq() >= clearance(r) * clearance(r));
+            // Preserve the gain (Y). Only move a dot when a neighbor
+            // obscures it; try the nearest clear side of each neighbor.
+            if clear(pos) { return pos; }
+            neighbors.into_iter().flatten()
+                .flat_map(|(c, r)| [c.x - clearance(r), c.x + clearance(r)])
+                .map(|x| egui::pos2(frame.x_range().clamp(x), pos.y))
+                .filter(|&p| clear(p))
+                .min_by(|a, b| (a.x - pos.x).abs().total_cmp(&(b.x - pos.x).abs()))
+                .unwrap_or(pos)
+        };
+        self.fi_mid = place(self.fi_mid, None);
+        self.fo_mid = place(self.fo_mid, self.fi_active.then_some((self.fi_mid, SAMPLE_FADE_DOT_R)));
+    }
+
+    fn fade_targets(&self) -> impl Iterator<Item = (SeDragKind, egui::Pos2, egui::Color32, bool)> {
+        let [fi, fo] = self.fade_endpoints();
+        [
+            (self.fi_active, (SeDragKind::FadeIn, fi, COL_SE_FI, true)),
+            (self.fo_active, (SeDragKind::FadeOut, fo, COL_SE_FO, true)),
+            (self.fi_active, (SeDragKind::FadeInShape, self.fi_mid, COL_SE_FI, false)),
+            (self.fo_active, (SeDragKind::FadeOutShape, self.fo_mid, COL_SE_FO, false)),
+        ].into_iter().filter_map(|(active, target)| active.then_some(target))
+    }
 }
 
 /// A clip being dragged on the timeline. Dragging a clip that is part of a
@@ -11907,19 +11963,15 @@ impl App {
                 // fades as translucent curves ON the waveform
                 let fin_s = (ed.fade_in_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
                 let fout_s = (ed.fade_out_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
-                // The endpoint handle positions are derived in `se_hit`
-                // from `fi_x`/`fo_x`; only the shape grips need storing.
                 let fi_mid = if fin_s > 0.0 {
-                    let (_end, b) = se_paint_fade(ui, rect, rect.min.x, x_of(fin_s), ed.fade_in, true, COL_SE_FI);
-                    b
+                    se_paint_fade(ui, rect, rect.min.x, x_of(fin_s), ed.fade_in, true, COL_SE_FI)
                 } else {
-                    egui::pos2(rect.min.x, rect.min.y + 2.0)
+                    rect.min
                 };
                 let fo_mid = if fout_s > 0.0 {
-                    let (_end, b) = se_paint_fade(ui, rect, x_of(out_len as f64 - fout_s), x_of(out_len as f64), ed.fade_out, false, COL_SE_FO);
-                    b
+                    se_paint_fade(ui, rect, x_of(out_len as f64 - fout_s), x_of(out_len as f64), ed.fade_out, false, COL_SE_FO)
                 } else {
-                    egui::pos2(rect.max.x, rect.min.y + 2.0)
+                    rect.right_top()
                 };
                 // ---- stretch strip ----------------------------------------
                 p.rect_filled(strip, 0.0, COL_SE_STRIP_BG);
@@ -11979,7 +12031,7 @@ impl App {
                     egui::FontId::proportional(9.0),
                     COL_SE_READOUT,
                 );
-                let geom = SeGeom {
+                let mut geom = SeGeom {
                     rect,
                     strip,
                     fi_x: x_of(fin_s),
@@ -11990,6 +12042,16 @@ impl App {
                     fo_active: fout_s > 0.0,
                     stretch_x,
                 };
+                geom.separate_fade_shapes();
+                for (_, center, color, ring) in geom.fade_targets() {
+                    if ring {
+                        p.circle_filled(center, 4.5, color);
+                        p.circle(center, crate::kit::SAMPLE_FADE_RING_R, egui::Color32::TRANSPARENT,
+                            egui::Stroke::new(1.0, color.linear_multiply(0.5)));
+                    } else {
+                        p.circle_filled(center, crate::kit::SAMPLE_FADE_DOT_R, color.linear_multiply(0.9));
+                    }
+                }
                 // ---- gestures -------------------------------------------------
                 // A handle owns the gesture only if the primary press hit it.
                 // Use that event's position, not a later move in this frame.
@@ -31987,7 +32049,7 @@ const COL_SE_READOUT: egui::Color32 = egui::Color32::from_gray(150);
 /// trapezoids at low alpha (the v26 automation lesson: never a single
 /// convex_polygon — its fan triangulation lenses white on concave curves;
 /// unfeathered trapezoids also keep the alpha perfectly even), so the
-/// waveform clearly shows through. Returns (endpoint handle, mid grip).
+/// waveform clearly shows through. Returns the unadjusted shape midpoint.
 fn se_paint_fade(
     ui: &egui::Ui,
     canvas: egui::Rect,
@@ -31996,7 +32058,7 @@ fn se_paint_fade(
     curve: SeCurve,
     fade_in: bool,
     col: egui::Color32,
-) -> (egui::Pos2, egui::Pos2) {
+) -> egui::Pos2 {
     let p = ui.painter();
     let top = canvas.min.y + 2.0;
     let bot = canvas.max.y - 2.0;
@@ -32030,30 +32092,7 @@ fn se_paint_fade(
             egui::Stroke::new(1.4, col.linear_multiply(0.85)),
         );
     }
-    // Endpoint handle sits at the curve's FULL-gain corner; the shape grip
-    // rides the curve at its midpoint (vertical drag morphs the shape).
-    let end = if fade_in {
-        egui::pos2(x1, gain_y(1.0))
-    } else {
-        egui::pos2(x0, gain_y(1.0))
-    };
-    let grip = egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)));
-    // v592 (card t_b6920f1f): the handle's 6.5 px ring used to bleed 4.5 px
-    // above the canvas (into the header gap). PAINT it with the ring's top
-    // on the canvas edge - the hit-test (`se_hit`, radius 10) still reads
-    // the true `end`, 4.5 px away at most.
-    let shown = egui::pos2(
-        end.x.clamp(canvas.min.x + 6.5, canvas.max.x - 6.5),
-        end.y.max(canvas.min.y + 6.5),
-    );
-    p.circle_filled(shown, 4.5, col);
-    p.circle(shown, 6.5, egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, col.linear_multiply(0.5)));
-    p.circle_filled(
-        egui::pos2(grip.x.clamp(canvas.min.x + 3.0, canvas.max.x - 3.0), grip.y),
-        3.0,
-        col.linear_multiply(0.9),
-    );
-    (end, grip)
+    egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)))
 }
 
 /// Flat is a fade-only curve. Legacy stored Flat bends render as Linear;
@@ -32164,25 +32203,18 @@ fn se_strip_labels(
     (rd, src)
 }
 
-/// v63: hit-test the sample canvas handles in priority order — explicit
-/// handle dots first, then the stretch marker. v1103: the pitch line and
-/// the bend-sweep dots are gone (the Pitch bend group owns pitch/bend
-/// now), so the canvas has no pitch/bend hit targets.
+/// Pick the nearest painted fade center within its existing grab radius.
+/// Target order breaks exact ties; the stretch strip keeps its own hit band.
 fn se_hit(g: &SeGeom, pos: egui::Pos2) -> Option<SeDragKind> {
-    let near = |p: egui::Pos2, r: f32| (pos - p).length() <= r;
-    let fi_end = egui::pos2(g.fi_x, g.rect.min.y + 2.0);
-    let fo_end = egui::pos2(g.fo_x, g.rect.min.y + 2.0);
-    if g.fi_active && near(fi_end, 10.0) {
-        return Some(SeDragKind::FadeIn);
-    }
-    if g.fo_active && near(fo_end, 10.0) {
-        return Some(SeDragKind::FadeOut);
-    }
-    if g.fi_active && near(g.fi_mid, 9.0) {
-        return Some(SeDragKind::FadeInShape);
-    }
-    if g.fo_active && near(g.fo_mid, 9.0) {
-        return Some(SeDragKind::FadeOutShape);
+    let fade = g.fade_targets()
+        .filter_map(|(kind, center, _, ring)| {
+            let distance = (pos - center).length_sq();
+            let limit = if ring { 10.0 * 10.0 } else { 9.0 * 9.0 };
+            (distance <= limit).then_some((kind, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((kind, _)) = fade {
+        return Some(kind);
     }
     if pos.y >= g.strip.min.y - 3.0
         && pos.y <= g.strip.max.y + 3.0
@@ -83238,9 +83270,98 @@ mod tests {
         }
     }
 
+    /// Find the existing colored duration handle or shape dot in a real frame.
+    fn v1154_fade_target(
+        app: &mut App, ctx: &egui::Context, fill: egui::Color32, radius: f32,
+    ) -> egui::Pos2 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let canvas = app.se_geom.expect("waveform paints").rect;
+        let targets: Vec<_> = out.shapes.iter().filter_map(|cs| match &cs.shape {
+            egui::Shape::Circle(c) if c.fill == fill && c.radius == radius && canvas.contains(c.center) => {
+                Some((c.center, cs.clip_rect))
+            }
+            _ => None,
+        }).collect();
+        out.textures_delta.clear();
+        assert_eq!(targets.len(), 1, "one painted target for {fill:?}, radius {radius}: {targets:?}");
+        let (p, clip) = targets[0];
+        let outer = if radius == 4.5 { crate::kit::SAMPLE_FADE_RING_R } else { radius };
+        let bounds = egui::Rect::from_center_size(p, egui::Vec2::splat(2.0 * outer));
+        assert!(canvas.contains_rect(bounds) && clip.contains_rect(bounds),
+            "painted target {bounds:?} must stay inside the waveform and the window clip");
+        p
+    }
+
+    #[test]
+    fn v1154_sample_meeting_fade_rings_drag_independently() {
+        let mut app = headless_app("v1154-meeting-fades");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let key = v63_open_editor(&mut app, &ctx, "v1154-meeting-fades"); // 4,800 frames at 48 kHz
+        let before = SampleEdit { fade_in_ms: 50.0, fade_out_ms: 50.0, ..Default::default() };
+        for (fade_in, color, dx) in [(true, COL_SE_FI, -65.0), (false, COL_SE_FO, 65.0)] {
+            app.sample_edits.insert(key.clone(), before.clone());
+            app.se_apply(&key);
+            // Each run starts from the collision, not after the other ring moved away.
+            let other_color = if fade_in { COL_SE_FO } else { COL_SE_FI };
+            let other = v1154_fade_target(&mut app, &ctx, other_color, 4.5);
+            let from = v1154_fade_target(&mut app, &ctx, color, 4.5);
+            assert!((from - other).length() >= 13.0, "both meeting rings remain visible: {from:?}, {other:?}");
+            v63_drag(&mut app, &ctx, from, from + egui::vec2(dx, 0.0));
+            let after = &app.sample_edits[&key];
+            let (ms, expected) = if fade_in {
+                (after.fade_in_ms, SampleEdit { fade_in_ms: after.fade_in_ms, ..before.clone() })
+            } else {
+                (after.fade_out_ms, SampleEdit { fade_out_ms: after.fade_out_ms, ..before.clone() })
+            };
+            assert!((35.0..45.0).contains(&ms), "drag shortens the picked ring only (fade_in={fade_in}): {ms}");
+            assert_eq!(*after, expected, "all other edit fields stay fixed");
+        }
+    }
+
+    #[test]
+    fn v1154_sample_short_flat_shape_dots_drag_independently() {
+        let mut app = headless_app("v1154-flat-fades");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let key = v63_open_editor(&mut app, &ctx, "v1154-flat-fades");
+        let before = SampleEdit {
+            fade_in_ms: 2.0, fade_out_ms: 2.0, fade_in: SeCurve::Flat, fade_out: SeCurve::Flat,
+            ..Default::default()
+        };
+        for (fade_in, color) in [(true, COL_SE_FI), (false, COL_SE_FO)] {
+            for toward_ring in [0.0, 2.5] {
+                app.sample_edits.insert(key.clone(), before.clone());
+                app.se_apply(&key);
+                let ring = v1154_fade_target(&mut app, &ctx, color, 4.5);
+                let dot = v1154_fade_target(&mut app, &ctx, color.linear_multiply(0.9), 3.0);
+                // The inner edge of the dot sits within the ring's grab
+                // radius too. The nearest center wins, not the ring's priority.
+                let from = dot + (ring - dot).normalized() * toward_ring;
+                if toward_ring > 0.0 {
+                    assert!(from.distance(ring) <= 10.0, "fixture exercises overlapping grab areas");
+                }
+                v63_drag(&mut app, &ctx, from, from + egui::vec2(0.0, 65.0));
+                let after = &app.sample_edits[&key];
+                let (curve, expected) = if fade_in {
+                    (after.fade_in, SampleEdit { fade_in: after.fade_in, ..before.clone() })
+                } else {
+                    (after.fade_out, SampleEdit { fade_out: after.fade_out, ..before.clone() })
+                };
+                assert_ne!(curve, SeCurve::Flat, "vertical drag morphs the picked Flat dot (fade_in={fade_in}): {after:?}");
+                assert_eq!(*after, expected, "vertical shape drag cannot change a duration or the other fade");
+            }
+        }
+    }
+
     /// v592: the pure strip-caption layout never lets a caption touch the
-    /// marker, the source tick, the other caption, or leave the strip, for the
-    /// whole marker / tick travel at both a wide and a narrow strip.
+    /// marker, the source tick, the other caption, or leave the strip, for
+    /// the whole marker / tick travel at both a wide and a narrow strip.
     #[test]
     fn v592_strip_labels_layout_total() {
         for w in [666.0f32, 546.0, 300.0] {
