@@ -2192,10 +2192,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             )
             .clicked()
     {
-        for k in 0..MAX_LOOPS {
-            app.backend.engine.set_track_solo(k, false);
-        }
-        app.status = "all solos cleared".to_string();
+        app.unsolo_all();
         ui.close();
     }
     // v219 (CLIP-XF): the curve for SAME-LANE clip overlaps on this track.
@@ -9523,6 +9520,16 @@ impl App {
     }
 
     // ---- selection + clipboard ------------------------------------------------
+
+    /// Clear every track's solo (the audition filter turns off; mutes, levels
+    /// and routing untouched). ONE seam for the track-head menu item and the
+    /// main-toolbar icon (v1129).
+    fn unsolo_all(&mut self) {
+        for k in 0..MAX_LOOPS {
+            self.backend.engine.set_track_solo(k, false);
+        }
+        self.status = "all solos cleared".to_string();
+    }
 
     /// Ctrl+A: select every placed clip on every configured track.
     fn select_all_clips(&mut self) {
@@ -132996,6 +133003,7 @@ mod tests {
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
     include!("ui/v1128_toolbar_add_lane_tests.rs");
     include!("ui/v1130_toolbar_remove_lane_tests.rs");
+    include!("ui/v1129_toolbar_unsolo_all_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
