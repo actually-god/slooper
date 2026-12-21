@@ -57,6 +57,16 @@ const ACTIONS: &[Action] = &[
         run: App::merge_selection,
     },
     Action {
+        id: "cut",
+        label: "Cut",
+        help: "Copy the selected clip(s) to the clip clipboard, then remove them from the arrangement. Rack audio files stay; Ctrl+Z restores them.",
+        default_visible: false,
+        paint: paint_cut,
+        shortcut: |_| Some("Ctrl+X".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips to cut first."),
+        run: App::clipboard_cut,
+    },
+    Action {
         id: "paste",
         label: "Paste",
         help: "Paste the copied clips at the playhead on the target track, keeping their relative offsets.",
@@ -349,6 +359,15 @@ fn paint_merge(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([bend, join], stroke);
     }
     p.line_segment([join, pos2(c.x + 6.5, c.y)], stroke);
+}
+
+fn paint_cut(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    p.line_segment([pos2(c.x - 4.5, c.y - 6.0), pos2(c.x + 2.0, c.y + 2.0)], stroke);
+    p.line_segment([pos2(c.x + 4.5, c.y - 6.0), pos2(c.x - 2.0, c.y + 2.0)], stroke);
+    for dx in [-3.0, 3.0] {
+        p.circle_stroke(pos2(c.x + dx, c.y + 5.0), 2.0, stroke);
+    }
 }
 
 fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
