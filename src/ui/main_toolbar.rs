@@ -148,6 +148,21 @@ const ACTIONS: &[Action] = &[
         run: |app| app.add_child_lane(app.selected),
     },
     Action {
+        id: "remove_lane",
+        label: "Remove child lane",
+        help: "Remove the selected track's last child lane. Clips on that lane are removed too; their assets stay in the rack.",
+        default_visible: false,
+        paint: paint_remove_lane,
+        shortcut: |_| None,
+        disabled_reason: |app| app.arr.tracks.get(app.selected)
+            .is_none_or(|t| t.lanes.len() <= 1)
+            .then_some("Track has no child lane."),
+        run: |app| {
+            let t = app.selected;
+            app.request_lane_removal(t);
+        },
+    },
+    Action {
         id: "nudge_later",
         label: "Nudge later",
         help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
@@ -397,12 +412,22 @@ fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
 }
 
 fn paint_add_lane(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_lane_action(p, r, stroke, true);
+}
+
+fn paint_remove_lane(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_lane_action(p, r, stroke, false);
+}
+
+fn paint_lane_action(p: &Painter, r: Rect, stroke: Stroke, add: bool) {
     let c = r.center();
     let at = |x, y| pos2(c.x + x, c.y + y);
-    // Parent lane on top, a shorter child lane below, plus mark beside it.
+    // Parent lane on top, a shorter child lane below, plus or minus beside it.
     p.rect_stroke(Rect::from_min_max(at(-6.0, -6.0), at(6.0, -2.5)), 0.0, stroke, egui::StrokeKind::Inside);
     p.rect_stroke(Rect::from_min_max(at(-6.0, 1.5), at(-0.5, 6.0)), 0.0, stroke, egui::StrokeKind::Inside);
-    p.line_segment([at(3.5, 2.0), at(3.5, 6.0)], stroke);
+    if add {
+        p.line_segment([at(3.5, 2.0), at(3.5, 6.0)], stroke);
+    }
     p.line_segment([at(1.5, 4.0), at(5.5, 4.0)], stroke);
 }
 
