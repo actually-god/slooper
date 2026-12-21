@@ -117,9 +117,9 @@ fn assert_no_row_overlap(s: &Shot, y_lo: f32, y_hi: f32, label: &str) {
 }
 
 const TOP: [&str; 5] = ["PLAY", "METRO", "LOOP REC", "COUNT-IN", "bpm"];
-const TOOLBAR: [&str; 11] = [
+const TOOLBAR: [&str; 10] = [
     "Automation", "MIX", "\u{266b} Piano roll", "grid:", "auto-quantize new recordings", "quantize",
-    "snap", "loop", "current longest", "split", "zoom",
+    "snap", "loop", "current longest", "zoom",
 ];
 const STRIP: [&str; 5] = ["sine \u{b7} 2.00s", "gain", "fade in", "fade out", "reset"];
 
@@ -150,8 +150,7 @@ fn v514_main_rows_share_one_centre_line() {
                 .filter(|r| {
                     (r.height() - 8.0).abs() < 0.1
                         && (r.width() - 100.0).abs() < 0.1
-                        && r.center().y > 70.0
-                        && r.center().y < 95.0
+                        && (r.center().y - g).abs() < crate::kit::CLIP_ROW_H / 2.0
                 })
                 .collect();
             assert!(!rails.is_empty(), "{label}: slider rails painted");
@@ -175,14 +174,19 @@ fn v514_main_rows_share_one_centre_line() {
             }
         }
         assert_no_row_overlap(&s, 16.0, 34.0, &format!("{label} top bar"));
-        assert_no_row_overlap(&s, 54.0, 69.0, &format!("{label} toolbar"));
-        assert_no_row_overlap(&s, 70.0, 94.0, &format!("{label} clip strip"));
+        // The action strip can push clip props down at narrow widths.
+        // Anchor the overlap scan to each row's own painted centre.
+        for (anchor, name) in [("Automation", "toolbar"), ("gain", "clip strip")] {
+            if let Some(y) = cy(&s, anchor) {
+                let half = crate::kit::CLIP_ROW_H / 2.0;
+                assert_no_row_overlap(&s, y - half, y + half, &format!("{label} {name}"));
+            }
+        }
     }
 }
 
-/// The skip / split / zoom cluster (the row's tallest cell was a 19 px
-/// skip button) sits on the same line as the rest of the toolbar: the
-/// 0.5 px bias is gone.
+/// The grid controls still align to one line after Skip and Split moved out.
+/// The separate action strip's reflow is pinned by v1101.
 #[test]
 fn v514_toolbar_cluster_has_no_half_pixel_bias() {
     let (mut app, ctx) = aligned_app("v514bias");
@@ -191,7 +195,7 @@ fn v514_toolbar_cluster_has_no_half_pixel_bias() {
     }
     let s = shoot(&mut app, &ctx, 1440.0, 853.0);
     let line = cy(&s, "Automation").unwrap();
-    for n in ["split", "zoom", "loop", "snap"] {
+    for n in ["zoom", "loop", "snap", "quantize"] {
         assert!((cy(&s, n).unwrap() - line).abs() < 0.1, "{n}: {} vs {line}", cy(&s, n).unwrap());
     }
 }

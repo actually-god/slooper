@@ -8,7 +8,11 @@
 //! t_d42f52c8) and a failure is only logged to stderr (t_2fc37f4b).
 //! Unknown fields are ignored and removed fields (root loops, the old
 //! metronome-quantize toggle) simply drop out, so configs from any older
-//! build load cleanly.
+//! build load cleanly. A wrongly-typed field in a hand-edited file no
+//! longer quarantines the whole config either: `Config::load` recovers
+//! field-by-field (the malformed field defaults, its neighbours load);
+//! only a file that is not a JSON object at all still quarantines
+//! (v1007, card t_8c372001).
 
 use std::path::PathBuf;
 
@@ -1083,6 +1087,15 @@ pub struct Config {
     /// byte-identical until the user resizes.
     #[serde(default = "default_vel_lane_h")]
     pub vel_lane_h: f32,
+    /// v1114 (card t_0bd59dcb): arranger toolbar icon visibility, keyed by the
+    /// stable action IDs of `ui::main_toolbar::ACTIONS` (never labels or
+    /// order). Sparse: only a user choice that differs from the action's
+    /// default is stored, so a missing key (older config) = the initial
+    /// defaults, and an all-hidden toolbar is every ID stored `false`.
+    /// Unknown IDs are dropped on load. Separate from the sample-header
+    /// tool preferences.
+    #[serde(default)]
+    pub main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v268 (t_91a42416): pitch-curve DRAW mode — 0 = continuous (the
     /// smart-fit multi-point curve, the pre-v268 behaviour), 1 = simple
     /// (every stroke commits as ONE curve point: a single segment start
@@ -1098,6 +1111,13 @@ pub struct Config {
     /// load bars.
     #[serde(default)]
     pub vel_edit_mode: u8,
+    /// v1117 (card t_fc0c5e07): the enabled header sample tools, as the
+    /// stable IDs of `ui::sample_header_tools::TOOLS` (never labels or
+    /// order). A UI preference shared across projects - never stored in a
+    /// project or asset. A missing key (older config) and `[]` both mean
+    /// "no optional tools"; unknown IDs are dropped on load.
+    #[serde(default)]
+    pub sample_header_tools: Vec<String>,
     /// v408 (card t_63650ba8): automation-manager freehand DRAW mode —
     /// 0 = continuous (the smart-fit multi-point curve, the v406 behaviour),
     /// 1 = simple (every Z+drag stroke commits as ONE curve point: a
@@ -1106,9 +1126,15 @@ pub struct Config {
     /// lives here, never in the saved curve asset.
     #[serde(default)]
     pub auto_draw_mode: u8,
-    /// False only in configs written before 0.3.0, where volume was
-    /// MIDI-linear (127 = 0 dB). `load` converts the stored faders once.
-    #[serde(default)]
+    /// v1012 (card t_a5e89928): the MISSING-key default is `true` — the
+    /// container-level `#[serde(default)]` promises "absent fields keep
+    /// the struct defaults", and a bare field default (`bool::default()
+    /// == false`) silently overrode that, marking every sparse/hand-edited
+    /// file pre-0.3: `load` rescaled every fader (-0.86 dB on the stock
+    /// 115) and rewrote the file at first boot. Only an EXPLICIT `false`
+    /// (the genuine pre-0.3 marker) triggers the one-time legacy
+    /// migration in `load`.
+    #[serde(default = "default_true")]
     pub vol_scale_v2: bool,
     /// Where `.slooper` project files live (empty = `~/slooper-projects`).
     #[serde(default)]
@@ -1258,6 +1284,16 @@ pub struct Config {
     /// pitch and the ladder fans out from it; inert at N = 12.
     #[serde(default = "default_edo_root")]
     pub edo_root: u8,
+    /// v1055 (card t_fbce4948): the A4 REFERENCE in Hz — the frequency
+    /// the tuning model calls A4 (default 440.0, the shipped standard;
+    /// 432/415/442 or any custom value). Every runtime note→frequency
+    /// conversion derives from it (`crate::tune` is the single home: the
+    /// script synths take it through the `a4_hz` host callback, hosted
+    /// plugins through the staged residual). CONTINUOUS f64, sanitized
+    /// to [tune::A4_MIN_HZ, tune::A4_MAX_HZ]. Runtime truth is the
+    /// `tune` atomic; this is persistence (Settings ▸ Tuning).
+    #[serde(default = "default_a4_ref")]
+    pub a4_ref: f64,
     /// v172 (card t_7ca820d3, edo-3): EDO -> notation font pack bindings
     /// (pack = folder or loose font under `<data_dir>/edo-fonts`; see
     /// `crate::tune`'s pack section). v336 (card t_76bb6854): an ABSENT 24
@@ -1296,7 +1332,7 @@ pub struct Config {
     /// mode. True = the spectrum paints a persistent max-hold trace of
     /// the display projection (no decay) until the user toggles it off
     /// (which clears the table). The MASTER OUT panel carries the toggle
-    /// beside "reset I" (the peak-button family); the single entry point
+    /// in the spectrum's config row; the single entry point
     /// is App::set_spec_peak_hold (one seam: state + save + echo).
     #[serde(default)]
     pub spec_peak_hold: bool,
@@ -1470,8 +1506,10 @@ impl Default for Config {
             snap_sub: default_grid_sub(),
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
+            main_toolbar_visibility: Default::default(),
             nb_draw_mode: 0,
             vel_edit_mode: 0,
+            sample_header_tools: Vec::new(),
             auto_draw_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
@@ -1525,6 +1563,7 @@ impl Default for Config {
             track_bend_ranges: Vec::new(),
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
             edo_packs: std::collections::BTreeMap::new(),
             show_rack: true,
             show_mixer: true,
@@ -1596,22 +1635,20 @@ fn default_n_tracks() -> usize {
     16
 }
 
-/// v164: standard 12-EDO default (see the Config field docs).
-fn default_edo_n() -> u32 {
+/// v164: standard 12-EDO serde default for Config and Project.
+pub(crate) fn default_edo_n() -> u32 {
     crate::tune::EDO_DEFAULT_N
 }
 
-/// v164: root C4 = MIDI 60 (see the Config field docs).
-fn default_edo_root() -> u8 {
+/// v164: root C4 = MIDI 60 serde default for Config and Project.
+pub(crate) fn default_edo_root() -> u8 {
     crate::tune::EDO_DEFAULT_ROOT
 }
 
-/// v164: serde-default shims so the Project twin shares ONE default.
-pub fn default_edo_n_pub() -> u32 {
-    crate::tune::EDO_DEFAULT_N
-}
-pub fn default_edo_root_pub() -> u8 {
-    crate::tune::EDO_DEFAULT_ROOT
+/// v1055 (card t_fbce4948): the 440 Hz standard serde default for
+/// Config and Project.
+pub(crate) fn default_a4_ref() -> f64 {
+    crate::tune::A4_DEFAULT_HZ
 }
 
 /// Convert a pre-0.3 MIDI-linear fader (0 = silence, 127 = 0 dB, plain
@@ -1827,6 +1864,43 @@ impl Config {
         any
     }
 
+    /// v1007 (card t_8c372001): recovery parse for a config the whole-file
+    /// `serde_json::from_str` rejects. Returns `None` when the file is not
+    /// a JSON object at all (the caller quarantines it); otherwise starts
+    /// from `Config::default()` and applies every key whose value parses on
+    /// its own, logging + skipping the malformed ones.
+    ///
+    /// Why per-key probes are exact: the derived `Deserialize` treats each
+    /// field independently (no cross-field validation), and the container
+    /// `#[serde(default)]` fills every ABSENT field with its default — so
+    /// `{"k": v}` alone parses ⟺ the value of `k` is well-formed for this
+    /// build. Unknown keys parse trivially (serde ignores them) and drop
+    /// out of the result exactly like on the healthy path; `skip_serializing`
+    /// legacy fields still deserialize (the probe never serializes the
+    /// defaults), so e.g. `preview_track` keeps loading.
+    ///
+    /// The recovered config is NOT written back: the hand-edited file keeps
+    /// its bytes until the next normal save persists the healed config.
+    fn recover_fieldwise(raw: &str) -> Option<(Self, Vec<String>)> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let obj = val.as_object()?;
+        let mut acc: serde_json::Map<String, serde_json::Value> =
+            serde_json::Map::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for (key, value) in obj {
+            let mut probe = acc.clone();
+            probe.insert(key.clone(), value.clone());
+            match serde_json::from_value::<Self>(serde_json::Value::Object(probe.clone())) {
+                Ok(_) => acc = probe,
+                Err(e) => skipped.push(format!("`{key}`: {e}")),
+            }
+        }
+        // Structurally guaranteed to succeed (every accepted key parsed on
+        // its own); quarantine as the last resort if that ever changes.
+        let cfg = serde_json::from_value::<Self>(serde_json::Value::Object(acc)).ok()?;
+        Some((cfg, skipped))
+    }
+
     /// Load the config, falling back to defaults on any error.
     pub fn load() -> Self {
         let path = Self::path();
@@ -1836,25 +1910,48 @@ impl Config {
         // Strip one UTF-8 BOM, then validate all remaining bytes. A decoding
         // failure is corrupt content, not a failed filesystem read.
         let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-        let decoded = std::str::from_utf8(json).map_err(|e| e.to_string()).and_then(|raw| {
-            serde_json::from_str::<Self>(raw)
-                .map(|cfg| (cfg, raw))
-                .map_err(|e| e.to_string())
-        });
-        let (mut cfg, raw) = match decoded {
-            Ok(decoded) => decoded,
+        // Preserve the original bytes for recovery, using the existing
+        // single backup slot for both encoding and JSON errors.
+        let quarantine = |e: &str| {
+            match std::fs::rename(&path, path.with_extension("corrupt")) {
+                Ok(()) => eprintln!(
+                    "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
+                ),
+                Err(err) => eprintln!(
+                    "[slooper] config invalid ({e}) — could not save config.corrupt ({err}), using defaults"
+                ),
+            }
+        };
+        let raw = match std::str::from_utf8(json) {
+            Ok(raw) => raw,
             Err(e) => {
-                // Preserve the original bytes for recovery, using the existing
-                // single backup slot for both encoding and JSON errors.
-                match std::fs::rename(&path, path.with_extension("corrupt")) {
-                    Ok(()) => eprintln!(
-                        "[slooper] config invalid ({e}) — saved as config.corrupt, using defaults"
-                    ),
-                    Err(err) => eprintln!(
-                        "[slooper] config invalid ({e}) — could not save config.corrupt ({err}), using defaults"
-                    ),
-                }
+                quarantine(&e.to_string());
                 return Self::default();
+            }
+        };
+        let mut cfg = match serde_json::from_str::<Self>(raw) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                // v1007 (card t_8c372001): one wrongly-typed field in a
+                // hand-edited file used to quarantine the WHOLE config (the
+                // container `#[serde(default)]` only ever tolerated MISSING
+                // keys). Recover field-by-field instead: every key whose
+                // value parses on its own loads, the malformed ones default;
+                // quarantine only when the file is not a JSON object at all.
+                match Self::recover_fieldwise(raw) {
+                    Some((recovered, skipped)) => {
+                        for s in &skipped {
+                            eprintln!(
+                                "[slooper] config: ignored malformed field ({s}) — using its default"
+                            );
+                        }
+                        recovered
+                    }
+                    None => {
+                        quarantine(&e.to_string());
+                        return Self::default();
+                    }
+                }
             }
         };
         cfg.migrate_legacy_rec_loop(raw);
@@ -1865,7 +1962,17 @@ impl Config {
                 *v = vol_midi_from_legacy(*v);
             }
             cfg.vol_scale_v2 = true;
-            cfg.save().ok();
+            // v1006 (card t_2fc37f4b, class sibling): the boot-time
+            // migration save must not be dropped silently. No status line
+            // exists yet at load time, and this write SELF-HEALS — a
+            // failure leaves `vol_scale_v2` false in the file, so EVERY
+            // later load re-migrates in memory and the first in-session
+            // `save_config` persists it (whose failure DOES reach the
+            // status line). Log it so the log is never silent about a
+            // dropped save.
+            if let Err(e) = cfg.save() {
+                eprintln!("[slooper] could not persist vol-scale migration: {e}");
+            }
         }
         // W12d (WINDOWS-PORT): a config written on the other OS may carry
         // absolute paths that are legal *relative* junk here (C:\… on Linux,
@@ -2165,6 +2272,216 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), original);
     }
 
+    /// v1012 (card t_a5e89928): a sparse/hand-edited config that lacks the
+    /// `vol_scale_v2` key must load at CURRENT scale. The container-level
+    /// `#[serde(default)]` promises "missing fields keep the struct
+    /// defaults"; a field-level `#[serde(default)]` (bool::default() =
+    /// false) used to override it, marking every partial file pre-0.3:
+    /// `load` rescaled every fader (-0.86 dB on the stock 115) and rewrote
+    /// the file at first boot. Missing key = current scale; only an
+    /// EXPLICIT `false` is the legacy marker.
+    #[test]
+    fn v1012_empty_config_keeps_default_master_vol_no_rewrite() {
+        let _sandbox = ConfigSandbox::new("v1012-empty");
+        let path = Config::path();
+        std::fs::write(&path, b"{}").unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(
+            cfg.master_vol,
+            Config::default().master_vol,
+            "empty file keeps the default fader (the bug rescaled 115 -> 113)"
+        );
+        assert!(cfg.vol_scale_v2, "missing key loads at current scale");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{}",
+            "load must not rewrite a sparse file"
+        );
+    }
+
+    /// The card's exact repro: a tool that writes only the keys it cares
+    /// about. Same contract as the empty-file pin, with a written fader.
+    #[test]
+    fn v1012_sparse_tool_written_config_keeps_master_vol_no_rewrite() {
+        let _sandbox = ConfigSandbox::new("v1012-sparse");
+        let path = Config::path();
+        let original = br#"{"master_vol":115,"theme":"analog"}"#;
+        std::fs::write(&path, original).unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 115, "the written fader survives load");
+        assert_eq!(cfg.theme, "analog", "the written theme survives load");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original,
+            "load must not rewrite a current-scale sparse file"
+        );
+    }
+
+    /// The migration contract survives for files that EXPLICITLY carry the
+    /// pre-0.3 marker: legacy MIDI-linear faders convert once and persist.
+    #[test]
+    fn v1012_explicit_false_still_migrates_legacy_faders() {
+        use crate::ui::VOL_UNITY_MIDI;
+        let _sandbox = ConfigSandbox::new("v1012-explicit-false");
+        let path = Config::path();
+        std::fs::write(
+            &path,
+            br#"{"master_vol":127,"trk_vol":[127,0],"vol_scale_v2":false}"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, VOL_UNITY_MIDI, "old 0 dB -> new 0 dB");
+        assert_eq!(cfg.trk_vol.len(), 2);
+        assert_eq!(cfg.trk_vol[0], VOL_UNITY_MIDI);
+        assert_eq!(cfg.trk_vol[1], 0, "mute stays mute");
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["vol_scale_v2"], true, "migration persists");
+        assert_eq!(on_disk["master_vol"], VOL_UNITY_MIDI as i64);
+    }
+
+    // ---- v1007 (card t_8c372001): field-by-field recovery for hand-edited
+    // ---- configs. One wrongly-typed field used to quarantine the WHOLE
+    // ---- file (the container `#[serde(default)]` only ever tolerated
+    // ---- MISSING keys); every pin below drives `Config::load` against a
+    // ---- real file in the ConfigSandbox: bad shape → that field defaults,
+    // ---- everything else loads, no quarantine; non-object / non-JSON
+    // ---- files still quarantine.
+
+    /// Writes `raw` into a fresh sandbox config.json; returns (sandbox, path).
+    fn v1007_write_config(tag: &str, raw: &str) -> (ConfigSandbox, PathBuf) {
+        let sandbox = ConfigSandbox::new(tag);
+        let path = Config::path();
+        std::fs::write(&path, raw).unwrap();
+        (sandbox, path)
+    }
+
+    #[test]
+    fn v1007_config_stringly_u32_healed() {
+        // R1: a hand-edited STRING where Option<u32> was expected must not
+        // quarantine the file — neighbours survive, the bad field defaults.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"master_vol":100,"snap_custom":"16"}"#;
+        let (_sb, path) = v1007_write_config("v1007-stringly", raw);
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 140, "neighbouring settings must survive");
+        assert_eq!(cfg.master_vol, 100);
+        assert_eq!(cfg.snap_custom, None, "the bad field defaults");
+        assert!(!path.with_extension("corrupt").exists(), "no quarantine");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            raw.as_bytes(),
+            "R6: recovery must not rewrite the hand-edited file"
+        );
+    }
+
+    #[test]
+    fn v1007_config_wrong_container_healed() {
+        // R2: a NUMBER where Vec<u32> was expected (hand-edited presets).
+        let (_sb, path) = v1007_write_config(
+            "v1007-container",
+            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_custom_presets":7}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert!(cfg.snap_custom_presets.is_empty(), "the bad field defaults");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_negative_u32_healed() {
+        // R3: a negative integer for a u32 field is a type failure, not a
+        // range one (the v391 range laws never even ran).
+        let (_sb, path) = v1007_write_config(
+            "v1007-negative",
+            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_sub":-1}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert_eq!(cfg.snap_sub, Config::default().snap_sub, "defaults apply");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_null_u32_healed() {
+        // R4: `null` for a plain u32 (a tool writing a missing value).
+        let (_sb, path) = v1007_write_config(
+            "v1007-null",
+            r#"{"vol_scale_v2":true,"metro_bpm":null,"master_vol":100}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, 100);
+        assert_eq!(cfg.metro_bpm, Config::default().metro_bpm, "defaults apply");
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_multi_bad_healed() {
+        // R5: several bad fields + an unknown future-build key in ONE file:
+        // each bad field defaults independently, the unknown key is ignored
+        // exactly like on the healthy path.
+        let (_sb, path) = v1007_write_config(
+            "v1007-multi",
+            r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_sub":-1,"snap_custom_presets":7,"q_custom":"8","future_key_from_newer_build":{"x":1}}"#,
+        );
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 140);
+        assert_eq!(cfg.snap_sub, Config::default().snap_sub);
+        assert!(cfg.snap_custom_presets.is_empty());
+        assert_eq!(cfg.q_custom, None);
+        assert!(!path.with_extension("corrupt").exists());
+    }
+
+    #[test]
+    fn v1007_config_recovery_keeps_file_bytes() {
+        // R6 (explicit): the recovered file keeps its ORIGINAL bytes — the
+        // healed config persists on the next natural save, never a silent
+        // load-time rewrite of the user's hand edits.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_custom":"16"}"#;
+        let (_sb, path) = v1007_write_config("v1007-keeps", raw);
+        let _cfg = Config::load();
+        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+    }
+
+    #[test]
+    fn v1007_config_non_object_still_quarantines() {
+        // R7: the fix-sketch boundary — a file that is NOT a JSON object at
+        // all still quarantines.
+        let (_sb, path) = v1007_write_config("v1007-nonobj", r#"[1,2,3]"#);
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert!(
+            path.with_extension("corrupt").exists(),
+            "non-object JSON still quarantines"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn v1007_config_bad_json_still_quarantines() {
+        // R8: invalid JSON text still quarantines (defaults_on_corrupt only
+        // covers from_str directly, never the file path).
+        let (_sb, path) = v1007_write_config("v1007-badjson", r#"{oops"#);
+        let cfg = Config::load();
+        assert_eq!(cfg.master_vol, Config::default().master_vol);
+        assert!(path.with_extension("corrupt").exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn v1007_config_clean_file_fast_path_untouched() {
+        // R9: a healthy config (unknown keys included) keeps the untouched
+        // fast path — no recovery, bytes identical, no quarantine.
+        let raw = r#"{"vol_scale_v2":true,"metro_bpm":132,"unknown_future":42}"#;
+        let (_sb, path) = v1007_write_config("v1007-clean", raw);
+        let cfg = Config::load();
+        assert_eq!(cfg.metro_bpm, 132);
+        assert!(!path.with_extension("corrupt").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+    }
+
     #[test]
     fn w12d_path_shape_foreign_rules() {
         // W12d: the syntax detector behind the config round trip. Every OS
@@ -2294,6 +2611,7 @@ mod tests {
             auto_snap_sub: 8,
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
+            main_toolbar_visibility: Default::default(),
             dir_memo: Default::default(),
             n_tracks: 16,
             shortcuts: vec![Some("R".into()), None, Some("Space".into())],
@@ -2905,6 +3223,29 @@ mod tests {
             (legacy.edo_n, legacy.edo_root),
             (crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT),
             "pre-v164 file defaults to standard tuning"
+        );
+    }
+
+    // v1055 (card t_fbce4948): the A4 reference round-trips through the
+    // serialized Config, and a pre-v1055 file (key stripped) defaults to
+    // the 440 standard — old files keep loading bit-identically.
+    #[test]
+    fn v1055_ref_config_roundtrip_and_legacy_default() {
+        let cfg = Config {
+            a4_ref: 432.0,
+            ..Config::default()
+        };
+        let s = serde_json::to_string(&cfg).unwrap();
+        assert!(s.contains("\"a4_ref\":432.0"), "the key is written: {s}");
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.a4_ref.to_bits(), 432.0f64.to_bits());
+        let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
+        j.as_object_mut().unwrap().remove("a4_ref");
+        let legacy: Config = serde_json::from_str(&j.to_string()).unwrap();
+        assert_eq!(
+            legacy.a4_ref.to_bits(),
+            crate::tune::A4_DEFAULT_HZ.to_bits(),
+            "pre-v1055 file defaults to the 440 standard"
         );
     }
 

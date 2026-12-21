@@ -68,7 +68,10 @@ pub const CABLE_DENSE_CAP: usize = 32;
 pub const MAX_IMAGE_BYTES: u64 = 512 * 1024;
 /// One image's pixel-dimension cap (§ 11.5).
 pub const MAX_IMAGE_PX: u32 = 2048;
-/// All image assets of one theme, combined cap (§ 11.5).
+/// All image assets of one theme, combined cap (§ 11.5) — counted in
+/// DECODED RGBA bytes (w*h*4 per image, v1019), never the compressed file
+/// length: a flat 2048x2048 PNG compresses ~1000:1, so file-byte accounting
+/// admitted ~768 MiB of RGBA under this cap.
 pub const MAX_THEME_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// v392 (ANALOG-S3): the cap on `skins.<kind>.paint` primitives per skin
 /// kind — the skin's own budget (a skin paints once per control, so the
@@ -1226,7 +1229,11 @@ fn resolve_prim(
                 if let Some(ratio) = floors
                     .iter()
                     .map(|bg| {
-                        crate::kit::contrast_ratio(expr::to_color32(*c), *bg)
+                        // v1018 (card t_4c2d282a): composite before judging —
+                        // an 8-digit `#rrggbbaa` literal text color carries
+                        // alpha and would otherwise slip the floor (sibling of
+                        // the resolver token-pairs fix).
+                        crate::kit::composited_contrast_ratio(expr::to_color32(*c), *bg)
                     })
                     .reduce(f32::min)
                 {
@@ -2796,16 +2803,32 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
 /// included), and the window's close/collapse/dock simply removes it.
 /// While the owner is docked/hidden the surface lives in a panel, so it
 /// goes to the `Background` l1 layer — below every floating window.
+///
+/// v1056 (card t_b0be63af): the mix-page surfaces join the same routing —
+/// `mixer.head` (the column-header identity tape) and `mixer.column` (the
+/// walnut end cheeks) are the SAME window's surfaces (the column view OF
+/// the mixer window). Without them the tape/cheeks rode `Background`
+/// under a floated mixer window and never showed (the docked strip tape
+/// always did — `mixer.strip` was window_side).
 fn l1_layer(frame: &OverlayFrame, surface: &str) -> LayerId {
     let owner = match surface {
-        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" => frame.mixer_win,
+        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" | "mixer.head" | "mixer.column" => {
+            frame.mixer_win
+        }
         "master.meter" | "master.fader" => frame.master_win,
         "param.row" => frame.params_win,
         _ => None,
     };
     let window_side = matches!(
         surface,
-        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" | "master.meter" | "master.fader" | "param.row"
+        "mixer.strip"
+            | "mixer.strip_jack"
+            | "mixer.column_jack"
+            | "mixer.head"
+            | "mixer.column"
+            | "master.meter"
+            | "master.fader"
+            | "param.row"
     );
     if window_side {
         if let Some(id) = owner {
@@ -3189,17 +3212,72 @@ struct AssetEntry {
     keep: Option<egui::TextureHandle>,
     size: (u32, u32),
     bytes: u64,
+    /// v1014 (card t_6006be3b): the file's (mtime_ns, len) at the last
+    /// stat; `(0, 0)` = absent then. Hot reload edits PNGs on disk while
+    /// the 1 Hz poll only stats the `.theme.jsonc`, so an entry is only
+    /// valid while its stamp matches a fresh stat — otherwise the image
+    /// (and a cached MISS) would never refresh without a restart.
+    stamp: (u64, u64),
 }
 
 thread_local! {
     static ASSETS: RwLock<HashMap<(String, String), AssetEntry>> =
         RwLock::new(HashMap::new());
-    /// Per-theme decoded-byte budget (§ 11.5: ≤ 4 MiB TOTAL PER THEME).
+    /// Per-theme decoded-byte budget (§ 11.5: ≤ 4 MiB TOTAL PER THEME,
+    /// charged as w*h*4 RGBA bytes per image since v1019 — the compressed
+    /// file length never counts against it).
+    /// v1014: credit is RECLAIMED when a stamped entry re-decodes, so a
+    /// re-saved image cannot stack on the old texture's bytes.
     static ASSET_BUDGETS: RwLock<HashMap<String, u64>> = RwLock::new(HashMap::new());
 }
 
-/// The active theme's asset, decoded + uploaded once (None = missing /
-/// oversize / decode failure — the caller flat-fills, row 20).
+/// The file's (mtime_ns, len) identity, `(0, 0)` when absent/not a file.
+/// Nanos (not `stamp_of`'s whole seconds): a same-length save inside one
+/// second must still be seen.
+fn asset_stamp(path: &std::path::Path) -> (u64, u64) {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (mt, m.len())
+        })
+        .unwrap_or((0, 0))
+}
+
+/// v1014: reclaim a stale entry's budget credit BEFORE re-decode (the map
+/// never shrinks on its own otherwise — a repeatedly-edited theme would
+/// eventually hit the 4 MiB cap with live textures long gone).
+fn reclaim_asset_budget(theme: &str, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    ASSET_BUDGETS.with(|b| {
+        let mut b = b.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(used) = b.get_mut(theme) {
+            *used = used.saturating_sub(bytes);
+        }
+    });
+}
+
+/// Test-only view of a theme's decoded-byte budget (v1014 pin: the credit
+/// is reclaimed on re-decode, never stacked).
+#[cfg(test)]
+pub(super) fn asset_budget_for_test(theme: &str) -> u64 {
+    ASSET_BUDGETS
+        .with(|b| b.read().ok().and_then(|m| m.get(theme).copied()))
+        .unwrap_or(0)
+}
+
+/// The active theme's asset, decoded + uploaded once per file stamp
+/// (None = missing / oversize / decode failure — the caller flat-fills,
+/// row 20). v1014: every call re-stats the file; an unchanged stamp serves
+/// the cache, a changed one (edit / add / delete) re-decodes.
 pub(super) fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
     let theme = crate::theme::active_id()?;
     // Defense in depth: the resolver validated the name; re-check before
@@ -3207,31 +3285,39 @@ pub(super) fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
     if !valid_image_name(name) {
         return None;
     }
-    if let Some(e) = ASSETS
-        .with(|a| a.read().ok()?.get(&(theme.clone(), name.to_string())).cloned())
-    {
-        return e.tex;
-    }
     let dir = crate::theme::default_dir().join(&theme).join(name);
-    let entry = match std::fs::metadata(&dir) {
-        Ok(md) if md.is_file() && md.len() <= MAX_IMAGE_BYTES => {
-            match std::fs::File::open(&dir) {
-                Ok(mut f) => {
-                    use std::io::Read;
-                    let mut buf: Vec<u8> = Vec::new();
-                    if f.by_ref().take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf).is_ok()
-                        && buf.len() as u64 <= MAX_IMAGE_BYTES
-                    {
-                        decode_asset(ctx, &theme, name, &buf)
-                    } else {
-                        AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 }
-                    }
-                }
-                Err(_) => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 },
-            }
+    let stamp = asset_stamp(&dir);
+    let cached = ASSETS
+        .with(|a| a.read().ok()?.get(&(theme.clone(), name.to_string())).cloned());
+    if let Some(e) = &cached {
+        if e.stamp == stamp {
+            return e.tex;
         }
-        _ => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 },
+        // Stale (edited / deleted / replaced): the old entry's credit goes
+        // back before the re-decode below.
+        reclaim_asset_budget(&theme, e.bytes);
+    }
+    let mut entry = if stamp.1 > 0 && stamp.1 <= MAX_IMAGE_BYTES {
+        match std::fs::File::open(&dir) {
+            Ok(mut f) => {
+                use std::io::Read;
+                let mut buf: Vec<u8> = Vec::new();
+                if f.by_ref().take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf).is_ok()
+                    && buf.len() as u64 <= MAX_IMAGE_BYTES
+                {
+                    decode_asset(ctx, &theme, name, &buf)
+                } else {
+                    AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) }
+                }
+            }
+            Err(_) => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) },
+        }
+    } else {
+        // Absent, or oversize (row 20): cached MISS — now stamp-keyed, so a
+        // later add/edit is seen again (v1014).
+        AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) }
     };
+    entry.stamp = stamp;
     if entry.tex.is_some() {
         ASSET_BUDGETS.with(|b| {
             let mut b = b.write().unwrap_or_else(|p| p.into_inner());
@@ -3248,27 +3334,34 @@ pub(super) fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
 fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntry {
     let reader = image::ImageReader::new(std::io::Cursor::new(buf)).with_guessed_format();
     let Ok(reader) = reader else {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     // PNG only (§ 11.5); dimensions capped BEFORE the decode work.
     if !matches!(reader.format(), Some(image::ImageFormat::Png)) {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
     let Ok((w, h)) = reader.into_dimensions() else {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
-    // The combined per-theme budget (row 20 shape on overflow).
+    // The combined per-theme budget (row 20 shape on overflow). v1019
+    // (card t_547c0839): the budget charges DECODED RGBA bytes (w*h*4 —
+    // known here, BEFORE the decode work), never the compressed FILE
+    // length: a flat 2048x2048 PNG compresses ~1000:1, so file-byte
+    // accounting admitted 48 of them under the documented 4 MiB cap =
+    // 768 MiB of RGBA + ~0.7 s of GUI-thread decode. Dims are capped at
+    // MAX_IMAGE_PX above, so the u64 product cannot overflow.
+    let decoded = w as u64 * h as u64 * 4;
     let used = ASSET_BUDGETS
         .with(|b| b.read().ok()?.get(theme).copied())
         .unwrap_or(0);
-    if used + buf.len() as u64 > MAX_THEME_IMAGE_BYTES {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+    if used + decoded > MAX_THEME_IMAGE_BYTES {
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
     let Ok(img) = image::load_from_memory_with_format(buf, image::ImageFormat::Png) else {
-        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     let rgba = img.to_rgba8();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
@@ -3283,7 +3376,11 @@ fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntr
         tex: Some(handle.id()),
         keep: Some(handle),
         size: (w, h),
-        bytes: buf.len() as u64,
+        // v1019: the DECODED bytes charged above — the reclaim path
+        // subtracts this same unit, so charge and record must match.
+        bytes: decoded,
+        // v1014: the caller stamps this with the file's (mtime_ns, len).
+        stamp: (0, 0),
     }
 }
 

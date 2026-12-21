@@ -287,7 +287,27 @@ fn anchor(p: &Placed, short: &str) -> Option<Pos2> {
     Some(pos2(if r.is_out { p.rect.max.x } else { p.rect.min.x }, y))
 }
 
-/// Pure layout: columns left→right (Self first, the snapshot's order),
+/// v1063 (card t_908518ec, doc § 9 law 9.3a): which side of ALL the slooper
+/// instances a DEVICE column sits on. A SOURCE (more output ports than input
+/// ports: capture endpoints, MIDI keyboards) goes LEFT; a sink — or a mixed
+/// interface with inputs >= outputs — goes RIGHT, so signal reads left→right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DevSide {
+    Left,
+    Right,
+}
+
+pub(super) fn dev_side(c: &Col) -> DevSide {
+    let outs = c.rows.iter().filter(|r| r.is_out).count();
+    if outs > c.rows.len() - outs {
+        DevSide::Left
+    } else {
+        DevSide::Right
+    }
+}
+
+/// Pure layout: columns left→right — source devices, then the instances
+/// (Self first, the snapshot's order), then sink devices (law 9.3a) —
 /// gutters reserved only beside columns that have external stubs, then the
 /// edge geometry. Returns (columns, edges, canvas size).
 pub(super) fn layout(
@@ -322,13 +342,27 @@ pub(super) fn layout(
     let mut placed: Vec<Placed> = Vec::new();
     let mut x = PAD;
     let mut max_h = 0.0f32;
-    let mut in_devices = false;
+    // group 0 = source devices, 1 = instances, 2 = sink devices (stable
+    // within a group: the snapshot's order is kept).
+    let group = |c: &Col| {
+        if !dev_nodes.contains(&c.node) {
+            1u8
+        } else if dev_side(c) == DevSide::Left {
+            0
+        } else {
+            2
+        }
+    };
+    let mut cols = cols;
+    cols.sort_by_key(|c| group(c));
+    let mut last_group: Option<u8> = None;
     for c in cols {
         let is_dev = dev_nodes.contains(&c.node);
-        if is_dev && !in_devices {
-            in_devices = true;
+        let g = group(&c);
+        if last_group.is_some_and(|l| l != g) {
             x += COL_GAP; // the group seam: twice the usual gap
         }
+        last_group = Some(g);
         if need_l[c.node] {
             x += EXT_W;
         }
@@ -505,7 +539,7 @@ impl App {
 pub(super) fn window(ui: &mut egui::Ui, app: &mut App) {
     let mut open = app.igraph_open;
     let ctx = ui.ctx().clone();
-    egui::Window::new("Instance routing")
+    egui::Window::new(kit::dialog_title("Instance routing"))
         .id(egui::Id::new("igraph_window"))
         .open(&mut open)
         .resizable(true)
@@ -570,10 +604,30 @@ fn body(ui: &mut egui::Ui, app: &mut App) {
     });
     ui.separator();
     match mode {
-        GraphMode::NoGraph => degraded(ui, app),
+        // v1036: the WASAPI sibling/device lists are unbounded (one row per
+        // device / instance) - the same shared scroll, vertical only (the
+        // copy wraps), no bar while the lists fit.
+        GraphMode::NoGraph => {
+            let max_h = ui.available_height().max(80.0);
+            let out = kit::solid_scroll(
+                ui,
+                |a| {
+                    a.id_salt("igraph_degraded_scroll")
+                        .max_height(max_h)
+                        .hscroll(false)
+                        .auto_shrink([false, true])
+                },
+                |ui| degraded(ui, app),
+            );
+            super::publish_scroll_extent(ui.ctx(), IGRAPH_DEGRADED_EXTENT, &out);
+        }
         GraphMode::Live => live(ui, app),
     }
 }
+
+/// v1036: scroll-extent keys for the v1036 pins (content, viewport).
+pub(super) const IGRAPH_SCROLL_EXTENT: &str = "igraph_scroll_extent";
+pub(super) const IGRAPH_DEGRADED_EXTENT: &str = "igraph_degraded_extent";
 
 /// WASAPI degraded view (doc § 10): sibling list + the honest explanation.
 fn degraded(ui: &mut egui::Ui, app: &mut App) {
@@ -590,7 +644,7 @@ fn degraded(ui: &mut egui::Ui, app: &mut App) {
         app.igraph_peers = degraded_peers(live, std::process::id());
         app.igraph_peers_at = Some(now);
     }
-    ui.label(egui::RichText::new(NO_GRAPH_COPY).small());
+    ui.label(egui::RichText::new(NO_GRAPH_COPY).small()); // v1037: explanatory paragraph - stays FULL tone (the weak tone is 2.70:1, law 8)
     ui.add_space(6.0);
     if let Some(snap) = &app.igraph {
         devices(ui, snap);
@@ -616,11 +670,11 @@ fn degraded(ui: &mut egui::Ui, app: &mut App) {
 
 /// v438: the Windows device list (four fixed groups, "none" when empty).
 fn devices(ui: &mut egui::Ui, snap: &GraphSnapshot) {
-    ui.label(egui::RichText::new(DEVICES_COPY).small());
+    ui.label(egui::RichText::new(DEVICES_COPY).small()); // v1037: explanatory paragraph - stays FULL tone (the weak tone is 2.70:1, law 8)
     for g in crate::igraph::device_groups(snap) {
         ui.label(egui::RichText::new(format!("{} ({})", g.title, g.items.len())).strong());
         if g.items.is_empty() {
-            ui.label(egui::RichText::new("none reported").weak().small());
+            ui.label(kit::dialog_note("none reported"));
         }
         for (name, detail) in &g.items {
             if detail.is_empty() {
@@ -634,13 +688,9 @@ fn devices(ui: &mut egui::Ui, snap: &GraphSnapshot) {
 
 fn empty_state(ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("No other slooper instances detected on this server").strong());
-    ui.label(
-        egui::RichText::new(
-            "start another slooper instance, or check that the audio server is running",
-        )
-        .weak()
-        .small(),
-    );
+    ui.label(kit::dialog_note(
+        "start another slooper instance, or check that the audio server is running",
+    ));
 }
 
 fn live(ui: &mut egui::Ui, app: &mut App) {
@@ -663,13 +713,16 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
     let (placed, geos, size) = layout(&snap, cols, show_midi);
     let legend_h = ui.text_style_height(&egui::TextStyle::Small) * 3.0;
     let avail = (ui.available_height() - legend_h).max(80.0);
-    egui::ScrollArea::both()
-        .id_salt("igraph_scroll")
-        .max_height(avail)
-        .auto_shrink([false, true])
-        .show(ui, |ui| canvas(ui, &snap, &placed, &geos, size));
+    // v1036 (card t_433f7af3, law 6): the shared `kit::solid_scroll` (was a
+    // themed raw ScrollArea::both) - bars only while the canvas overflows.
+    let out = kit::solid_scroll(
+        ui,
+        |a| a.id_salt("igraph_scroll").max_height(avail).auto_shrink([false, true]),
+        |ui| canvas(ui, &snap, &placed, &geos, size),
+    );
+    super::publish_scroll_extent(ui.ctx(), IGRAPH_SCROLL_EXTENT, &out);
     ui.add_space(4.0);
-    ui.label(egui::RichText::new(LEGEND).weak().small());
+    ui.label(kit::dialog_note(LEGEND));
 }
 
 fn canvas(ui: &mut egui::Ui, snap: &GraphSnapshot, placed: &[Placed], geos: &[EdgeGeo], size: egui::Vec2) {
@@ -875,6 +928,8 @@ pub(crate) mod tests {
     /// `device_columns`, or as stub labels when they own no column). Pinned
     /// by `v301_igraph_columns_model` + `v437_route_all_ui_device_columns_model`.
     /// Default = connected slots only, MIDI rows appear with the toggle.
+    /// (v1063: the MODEL is unchanged — left/right is a `layout()` concern,
+    /// pinned by `v1063_igraph_inputs_left_outputs_right_of_all_instances`.)
     #[test]
     fn v301_igraph_columns_model() {
         let snap = mock_snapshot();
@@ -985,18 +1040,23 @@ pub(crate) mod tests {
         assert!(d[1].rows[0].midi && d[1].rows[0].is_out);
     }
 
-    /// v437 acceptance: 60+ ports on a device never overlap its neighbours or
-    /// the canvas bounds — columns are disjoint, rows stay inside their box,
-    /// and the canvas grows (scrolls) to hold everything.
+    /// v437 acceptance (re-targeted by v1063, law 9.3a): 60+ ports on a device
+    /// never overlap its neighbours or the canvas bounds — columns are
+    /// disjoint, rows stay inside their box, and the canvas grows (scrolls)
+    /// to hold everything. A 64-port SOURCE sits LEFT of the instances, a
+    /// 64-port mixed interface RIGHT, each one seam apart.
     #[test]
     fn v437_route_all_ui_no_overlap_at_60_plus_ports() {
         use crate::igraph::{NodePort, PortKind};
         let mut snap = mock_snapshot();
-        let big: Vec<NodePort> = (0..64)
+        let mixed: Vec<NodePort> = (0..64)
             .map(|i| NodePort { short: format!("playback_{i}"), is_output: i % 2 == 1, kind: PortKind::Audio, physical: true })
             .collect();
-        snap.nodes[2].ports = big.clone();
-        snap.nodes[3].ports = big;
+        let source: Vec<NodePort> = (0..64)
+            .map(|i| NodePort { short: format!("capture_{i}"), is_output: true, kind: PortKind::Audio, physical: true })
+            .collect();
+        snap.nodes[2].ports = mixed;
+        snap.nodes[3].ports = source;
         let mut cols = columns(&snap, true, true);
         cols.extend(device_columns(&snap, true));
         assert!(cols.iter().any(|c| c.rows.len() >= 64), "a 64-port device column exists");
@@ -1011,8 +1071,110 @@ pub(crate) mod tests {
             }
         }
         let (dev, inst): (Vec<_>, Vec<_>) = placed.iter().partition(|p| snap.nodes[p.col.node].kind == NodeKind::External);
+        let first_inst = inst.iter().map(|p| p.rect.min.x).fold(f32::MAX, f32::min);
         let last_inst = inst.iter().map(|p| p.rect.max.x).fold(0.0, f32::max);
-        assert!(dev.iter().all(|p| p.rect.min.x >= last_inst + COL_GAP), "device group sits right of the instances, one seam apart");
+        assert_eq!(dev.len(), 2);
+        for d in &dev {
+            match dev_side(&d.col) {
+                DevSide::Left => assert!(d.rect.max.x + COL_GAP <= first_inst, "source device sits left of the instances, one seam apart"),
+                DevSide::Right => assert!(d.rect.min.x >= last_inst + COL_GAP, "sink/mixed device sits right of the instances, one seam apart"),
+            }
+        }
+        assert_eq!(dev.iter().filter(|d| dev_side(&d.col) == DevSide::Left).count(), 1);
+    }
+
+    /// v1063 (card t_908518ec, doc § 9 law 9.3a): signal reads left→right.
+    /// With >= 2 sibling instances, every INPUT port anchor sits on the left
+    /// edge of its node body and every OUTPUT port anchor on the right edge;
+    /// a source device (outputs only) is left of ALL instances, a sink
+    /// device (inputs only) right of ALL of them, so a wire from a source
+    /// into an instance and from an instance into a sink both run rightwards.
+    #[test]
+    fn v1063_igraph_inputs_left_outputs_right_of_all_instances() {
+        use crate::igraph::{NodePort, PortKind};
+        let np = |s: &str, out: bool| NodePort { short: s.into(), is_output: out, kind: PortKind::Audio, physical: true };
+        let mut snap = mock_snapshot();
+        snap.nodes.push(node("slooper-300", NodeKind::Sibling, 300)); // 4: second sibling
+        snap.nodes.push(node("alsa_input.usb", NodeKind::External, 0)); // 5: source device
+        snap.nodes.push(node("alsa_output.sink", NodeKind::External, 0)); // 6: sink device
+        snap.nodes[5].ports = vec![np("capture_FL", true), np("capture_FR", true)];
+        snap.nodes[6].ports = vec![np("playback_FL", false), np("playback_FR", false)];
+        snap.edges.push(edge(5, "capture_FL", 0, "in0", EdgeKind::Audio));
+        snap.edges.push(edge(4, "out0", 6, "playback_FL", EdgeKind::Audio));
+        snap.edges.push(edge(0, "out1", 4, "in1", EdgeKind::Audio));
+        let mut cols = columns(&snap, false, false);
+        cols.extend(device_columns(&snap, false));
+        let (placed, geos, _) = layout(&snap, cols, false);
+        let of = |node: usize| placed.iter().find(|p| p.col.node == node).unwrap();
+        let inst: Vec<&Placed> = placed.iter().filter(|p| snap.nodes[p.col.node].kind != NodeKind::External).collect();
+        assert!(inst.len() >= 3, "self + two siblings");
+        let first_inst = inst.iter().map(|p| p.rect.min.x).fold(f32::MAX, f32::min);
+        let last_inst = inst.iter().map(|p| p.rect.max.x).fold(0.0, f32::max);
+        // every port anchor: inputs on the left edge, outputs on the right edge, text rows inside
+        for p in &placed {
+            for r in &p.col.rows {
+                let a = anchor(p, &r.short).unwrap();
+                if r.is_out {
+                    assert_eq!(a.x, p.rect.max.x, "output {} anchors on the RIGHT edge", r.short);
+                } else {
+                    assert_eq!(a.x, p.rect.min.x, "input {} anchors on the LEFT edge", r.short);
+                }
+                assert_eq!(a.x < p.rect.center().x, !r.is_out, "inputs left of the body centre, outputs right");
+            }
+        }
+        // device groups bracket the instances
+        let src = of(5);
+        let snk = of(6);
+        assert!(src.rect.max.x < first_inst, "source device is left of ALL instances");
+        assert!(snk.rect.min.x > last_inst, "sink device is right of ALL instances");
+        // the two device-wires run rightwards: start x < end x
+        for (idx, what) in [(5usize, "source -> instance"), (6, "instance -> sink")] {
+            let g = geos.iter().find(|g| g.idx == idx).unwrap();
+            let Geo::Curve(c) = &g.geo else { panic!("{what}: curve") };
+            assert!(c[0].x < c[3].x, "{what} flows left to right");
+        }
+    }
+
+    /// v1069 (card t_c09e8520, doc § 9 law 9.3a): the ORDER contract the
+    /// `placed[]` indices in `v301_igraph_layout_geometry_and_edges_anchor_on_rows`
+    /// lean on, stated explicitly — a future layout change that reorders
+    /// columns fails HERE instead of passing silently. `layout()` places
+    /// [source devices | instances (Self first, then snapshot order) | sink
+    /// devices], each group stable in snapshot order, and the placed order
+    /// matches the painted left→right x order. The v1063 pin covers
+    /// anchors/side-of-instances; nothing covered the full column order.
+    #[test]
+    fn v1069_igraph_column_order_contract() {
+        use crate::igraph::{NodePort, PortKind};
+        let np = |s: &str, out: bool, kind| NodePort { short: s.into(), is_output: out, kind, physical: true };
+        let mut snap = mock_snapshot();
+        // carla (2): audio INPUTS only -> sink side; kbd (3): MIDI OUT -> source side.
+        snap.nodes[2].ports = vec![np("in_1", false, PortKind::Audio)];
+        snap.nodes[3].ports = vec![np("out", true, PortKind::Midi)];
+        snap.edges.push(edge(2, "in_1", 1, "in1", EdgeKind::Audio)); // carla wired -> owns a device column
+        let mut cols = columns(&snap, true, false);
+        cols.extend(device_columns(&snap, true));
+        let (placed, _, _) = layout(&snap, cols, false);
+        // 9.3a order: source device (3), instances Self-then-snapshot (0, 1), sink (2).
+        let order = placed.iter().map(|p| p.col.node).collect::<Vec<_>>();
+        assert_eq!(order, [3, 0, 1, 2], "law 9.3a column order: source devices, Self first, snapshot order, sink devices");
+        // the placed order IS the painted order: left-to-right non-decreasing x.
+        for w in placed.windows(2) {
+            assert!(w[0].rect.min.x <= w[1].rect.min.x, "placed[] order matches the left→right paint order");
+        }
+        // instance-only model (what the v301 geometry pin lays out): instances
+        // keep Self-first + snapshot order, never interleaved with devices.
+        let (placed, _, _) = layout(&snap, columns(&snap, false, false), false);
+        assert_eq!(placed.iter().map(|p| p.col.node).collect::<Vec<_>>(), [0, 1], "instance-only order: Self first, then snapshot order");
+        // stability: a new sibling appended to the snapshot lands AFTER the
+        // existing instances (group order is stable, not reordered).
+        snap.nodes.push(node("slooper-300", NodeKind::Sibling, 300));
+        snap.edges.push(edge(1, "out1", 4, "in0", EdgeKind::Audio));
+        let mut cols = columns(&snap, false, false);
+        cols.extend(device_columns(&snap, false));
+        let (placed, _, _) = layout(&snap, cols, false);
+        let inst = placed.iter().filter(|p| snap.nodes[p.col.node].kind != NodeKind::External).map(|p| p.col.node).collect::<Vec<_>>();
+        assert_eq!(inst, [0, 1, 4], "snapshot order is stable within the instance group");
     }
 
     /// Hover: the nearest edge within the pick radius wins; the tooltip

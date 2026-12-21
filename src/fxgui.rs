@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use egui::{
     Align2, Checkbox, Color32, ComboBox, FontId, Id, Painter, Pos2, Rect, RichText, Sense, Slider,
-    Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    Stroke, StrokeKind, Ui, Vec2,
 };
 
 use crate::fx::{self, EffectDesc, GuiApiV1, GuiFrameV1, ParamDesc};
@@ -142,9 +142,11 @@ impl FxEditor {
     pub fn size_hint(&self) -> (f32, f32) {
         match &self.custom {
             Some(c) => c.gui.size_hint(),
+            // v1046: the strip now lives INSIDE the scroll body, so the
+            // opening size must cover strip + rows (no bar at the default).
             None => (
                 360.0,
-                (28.0 * self.desc.params.len() as f32 + 56.0).clamp(80.0, 460.0),
+                (28.0 * self.desc.params.len() as f32 + 112.0).clamp(80.0, 520.0),
             ),
         }
     }
@@ -438,9 +440,20 @@ pub fn param_row(ui: &mut Ui, row_id: egui::Id, spec: &ParamRowSpec, v: &mut f32
         }
         // v29/v53 contract: fixed-width slider, kit tooltip, raw click
         // gestures instead of the drag-killing same-id click union.
+        // v1065: the clip-properties sliders (gain / fades) paint the
+        // trailing fill; the FX rows did not. Set on the visuals BEFORE the
+        // knob skin scope so a `replace` skin (which forces it off for its
+        // own 3 px track) still wins.
+        let old_fill = ui.visuals().slider_trailing_fill;
+        ui.visuals_mut().slider_trailing_fill = true;
+        // v1066: value box on ONE width so every row's caption shares a left edge.
+        let old_box = ui.spacing().interact_size.x;
+        ui.spacing_mut().interact_size.x = crate::kit::FX_VALUE_BOX_W;
         let r = crate::ui::App::skin_scope_readout(ui, "knob", |ui| {
-            ui.add_sized(Vec2::new(150.0, 0.0), sl.text(spec.label))
+            ui.add_sized(Vec2::new(150.0, crate::kit::CLIP_SLIDER_H), sl.text(spec.label))
         });
+        ui.spacing_mut().interact_size.x = old_box;
+        ui.visuals_mut().slider_trailing_fill = old_fill;
         probe_record(spec.label, r.rect);
         let tip = if spec.gestures {
             kit_tip(spec.label, *v, spec.v_min, spec.v_max, spec.unit)
@@ -785,7 +798,11 @@ extern "C" fn tr_slider(
     // mapping drag to value ("sliders fixed in place"). Click gestures
     // come from raw input under the hover guard instead; the slider
     // never senses clicks, so neither gesture can double-fire.
+    // v1065: trailing fill like the clip sliders / param rows (see param_row).
+    let old_fill = br.ui.visuals().slider_trailing_fill;
+    br.ui.visuals_mut().slider_trailing_fill = true;
     let r = crate::ui::App::skin_scope_readout(br.ui, "knob", |ui| ui.put(rect, sl));
+    br.ui.visuals_mut().slider_trailing_fill = old_fill;
     let (rmb, dbl) = if r.hovered() {
         br.ui.input(|i| {
             (
@@ -966,10 +983,10 @@ fn with_no_wrap<T>(ui: &mut Ui, f: impl FnOnce(&mut Ui) -> T) -> T {
 
 extern "C" fn tr_button(ctx: *mut c_void, x: f32, y: f32, w: f32, label: *const c_char) -> u32 {
     let br = unsafe { &mut *(ctx as *mut Bridge) };
-    let rect = Rect::from_min_size(br.pos(x, y), Vec2::new(w.max(24.0), 20.0));
+    let rect = Rect::from_min_size(br.pos(x, y), Vec2::new(w.max(24.0), crate::kit::TB_BTN_H));
     let label = cstr(label);
     let r = with_no_wrap(br.ui, |ui| {
-        ui.put(rect, egui::Button::new(RichText::new(label.clone()).small()))
+        ui.put(rect, egui::Button::new(crate::kit::chip(label.clone())))
     });
     probe_record(&label, r.rect);
     if r.hovered() {
@@ -1002,7 +1019,7 @@ extern "C" fn tr_checkbox(
     // "checkboxes overlap and are misaligned" report. The strip contract is
     // a TOP-LEFT anchor, like `button`: lay the checkbox out left-to-right,
     // vertically centred, inside a 20 px band starting at (x, y).
-    let row = Rect::from_min_size(br.pos(x, y), Vec2::new(320.0, 20.0));
+    let row = Rect::from_min_size(br.pos(x, y), Vec2::new(320.0, crate::kit::TB_BTN_H));
     let r = with_no_wrap(br.ui, |ui| {
         ui.scope_builder(
             egui::UiBuilder::new()
@@ -1085,29 +1102,65 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
             crate::ui::PAINT_MS_ACTIVE,
         ));
     }
-    preset_strip(ui, ed);
-    ui.separator();
-    if ed.is_custom() {
-        // v36: the canvas FOLLOWS THE WINDOW (both axes). The script
-        // receives the real size through GuiFrameV1.width/height, so a
-        // resizable window is all a well-behaved custom GUI ever needed;
-        // the hint height is only the opening floor.
-        let hh = ed.size_hint().1;
-        let avail = ui.available_height();
-        let h = if avail.is_finite() {
-            avail.clamp(80.0, 4000.0)
-        } else {
-            hh.clamp(80.0, 4000.0)
-        };
-        custom_ui(ui, ed, h);
-    } else {
-        // v36: docked/short panels scroll instead of clipping rows.
-        egui::ScrollArea::vertical()
-            .id_salt(("fxauto-scroll", ed.loop_i, ed.slot))
-            .auto_shrink([false, false])
-            .show(ui, |ui| auto_ui(ui, ed));
-    }
+    // v1046 (card t_e3f1c6f5, UI sweep native-fx-scroll): the WHOLE body
+    // (preset strip + auto rows / custom canvas) rides ONE shared
+    // `kit::solid_scroll` (law 6, the v505/v512/v596 idiom): below the
+    // content's natural size (the strip's ~412 px row, the 150 px slider +
+    // label + readout row, the custom canvas' 220 px floor) every control
+    // stays reachable through a visible bar; the bars paint ONLY while the
+    // content overflows. This replaces the v36 vertical-only auto-grid
+    // scroll (the strip + custom canvas had none, and the content floor
+    // pinned the float window at ~412x152). The custom canvas height is
+    // taken from the viewport BEFORE entering the area (inside it
+    // `available_height` is unbounded), minus the strip rows above it and
+    // a 2 px margin so an exactly-fitting body never trips the bar.
+    let view_h = ui.available_height();
+    let salt = ("fxbody-scroll", ed.loop_i, ed.slot);
+    // Reserve the solid bar's band (the v596 se_body idiom) so the custom
+    // canvas (`available_width - 8`) never sizes itself UNDER a vertical bar.
+    let body_w = (ui.available_width() - egui::style::ScrollStyle::solid().allocated_width()).max(40.0);
+    let out = crate::kit::solid_scroll(
+        ui,
+        |a| {
+            a.id_salt(salt)
+                .auto_shrink([false, false])
+        },
+        |ui| {
+            ui.set_max_width(body_w);
+            let y0 = ui.cursor().min.y;
+            preset_strip(ui, ed);
+            ui.separator();
+            if ed.is_custom() {
+                // v36: the canvas FOLLOWS THE WINDOW (both axes). The script
+                // receives the real size through GuiFrameV1.width/height, so a
+                // resizable window is all a well-behaved custom GUI ever needed;
+                // the hint height is only the opening floor.
+                let hh = ed.size_hint().1;
+                let h = if view_h.is_finite() {
+                    (view_h - (ui.cursor().min.y - y0) - 2.0).clamp(80.0, 4000.0)
+                } else {
+                    hh.clamp(80.0, 4000.0)
+                };
+                custom_ui(ui, ed, h);
+            } else {
+                auto_ui(ui, ed);
+            }
+        },
+    );
+    // Published for the v1046 pin: (content size, viewport size).
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            egui::Id::new(FX_SCROLL_EXTENT),
+            (out.content_size, out.inner_rect.size()),
+        )
+    });
 }
+
+/// v1046: the preset strip's natural row width (398.5 px measured) plus the
+/// solid-bar band: the opening width floor so the default window shows NO bar.
+pub(crate) const FX_BODY_MIN_W: f32 = 412.0;
+/// v1046: the native FX editor body's published scroll extent key.
+pub(crate) const FX_SCROLL_EXTENT: &str = "fx_scroll_extent";
 
 // ---------------------------------------------------------------------------
 // User preset strip
@@ -1121,10 +1174,10 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
 fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
     ui.horizontal(|ui| {
         // v307 (THEME-4): `fx.preset_label` folds the caption — the combo's
-        // own text ("select…" / "— none saved —") and the Load/Save/Delete
+        // own text ("select…" / "— none saved —") and the Save/Delete
         // hovers still name what the row is.
         if crate::theme::surface_bool("fx.preset_label", true) {
-            ui.label(RichText::new("user preset").weak().small());
+            ui.label(crate::kit::dialog_note("user preset"));
         }
         let status = if ed.preset_list.is_empty() {
             "— none saved —".to_string()
@@ -1133,9 +1186,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
                 .and_then(|i| ed.preset_list.get(i).cloned())
                 .unwrap_or_else(|| String::from("select…"))
         };
-        // v25: with zero presets the combo opened an EMPTY popup and Load
-        // only answered "pick a preset first" — both read as dead buttons.
-        // Disabled until something exists; the text says exactly that.
+        // With zero presets the picker is disabled and says why.
         let has_presets = !ed.preset_list.is_empty();
         let cb = ComboBox::from_id_salt("fx_user_preset")
             .selected_text(status)
@@ -1150,52 +1201,33 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
                         .selectable_value(&mut ed.preset_sel, Some(i), name)
                         .clicked()
                     {
-                        // Picking from the list loads it — one fewer click.
+                        // Clicking even the selected row reapplies it after edits.
                         ed.load_user_preset(name);
                         ui.close();
                     }
                 }
             });
         });
-        // v53: Load and Delete stay enabled — a DISABLED egui widget never
-        // even hovers, so the old `add_enabled_ui` disabled state made the
-        // explanatory tooltip physically unreachable (a dead button with a
-        // hint nobody could read). Clicking with nothing selected now
-        // ANSWERS in the status line instead.
+        // v1065 (card t_747a4ba4, UI sweep native-fx-style, law 6/7): the name
+        // box is the shared `kit::dialog_field` (13 px like the hosted
+        // PARAMETERS preset bar and every dialog box). It was a Small-font
+        // twin: the typed text painted 9 px while its own hint painted 13 px.
+        crate::kit::dialog_field(ui, &mut ed.preset_name, 110.0, false, Some("new preset name"));
         if ui
-            .button(RichText::new("Load").small())
-            .on_hover_text(if has_presets {
-                "apply the selected preset"
-            } else {
-                "save one first: type a name and press Save"
-            })
-            .clicked()
-        {
-            match ed.preset_sel {
-                Some(i) if has_presets => {
-                    let n = ed.preset_list[i].clone();
-                    ed.load_user_preset(&n);
-                }
-                _ => ed.preset_msg = "pick a preset first".into(),
-            }
-        }
-        ui.add_sized(
-            [110.0, 0.0],
-            TextEdit::singleline(&mut ed.preset_name)
-                .hint_text("new preset name")
-                .font(egui::TextStyle::Small),
-        );
-        if ui
-            .button(RichText::new("Save").small())
+            .button(crate::kit::chip("Save"))
             .on_hover_text("save current settings as a new preset")
             .clicked()
         {
             let name = std::mem::take(&mut ed.preset_name);
             ed.save_user_preset(&name);
         }
+        // Keep Delete hoverable; without a selection it explains what to do.
         let have_sel = ed.preset_sel.is_some();
         if ui
-            .button(RichText::new("Delete").small())
+            // v1065: the destructive slot wears the kit DESTROY identity,
+            // exactly like presetbar's in-picker delete (v181 TS-025 R6 —
+            // twins must not drift). 4.31:1 on the 60-gray button fill.
+            .button(crate::kit::chip("Delete").color(crate::kit::active_palette().destroy))
             .on_hover_text(if have_sel {
                 "delete the selected preset file"
             } else {
@@ -1216,7 +1248,7 @@ fn preset_strip(ui: &mut Ui, ed: &mut FxEditor) {
     // seeded into the user-preset folder (fx::seed_builtin_presets) and
     // arrive in the very combo above, load/save/delete like any preset.
     if !ed.preset_msg.is_empty() {
-        ui.label(RichText::new(&ed.preset_msg).weak().small());
+        ui.label(crate::kit::dialog_note(&ed.preset_msg));
     }
 }
 
@@ -1352,8 +1384,20 @@ fn custom_ui(ui: &mut Ui, ed: &mut FxEditor, height: f32) {
 
     // Split-borrow: every field touched here is distinct.
     let custom = ed.custom.as_mut().expect("custom_ui only when custom");
+    // v1046: the script draws into a CHILD ui fenced to the canvas rect —
+    // `ui.put` widgets whose label text outgrows their slot (autopan's
+    // "host 0 free / 1 song") would otherwise stretch the enclosing scroll
+    // body past the canvas and paint a bar with nothing to reach. Overflow
+    // is clipped at the canvas edge (it already was, by the window).
+    let mut canvas = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("fxcanvas", ed.loop_i, ed.slot))
+            .max_rect(rect)
+            .layout(*ui.layout()),
+    );
+    canvas.set_clip_rect(rect.intersect(ui.clip_rect()));
     let mut bridge = Bridge {
-        ui,
+        ui: &mut canvas,
         base: rect.min,
         inst: &ed.inst,
         params: &ed.desc.params,
@@ -1373,9 +1417,17 @@ fn custom_ui(ui: &mut Ui, ed: &mut FxEditor, height: f32) {
 
 /// The default editor: label | slider | value, one row per param.
 fn auto_ui(ui: &mut Ui, ed: &mut FxEditor) {
+    // v1034 (card t_11da752f, UI sweep native-fx-header): the header was
+    // FOUR stacked bands above the first slider — preset strip, separator,
+    // description caption, SECOND separator. The caption stays under the
+    // strip's separator (inside the scroll body, so it never pins vertical
+    // space at the 240x140 floor — merging it INTO the strip row was
+    // measured +9 px: the 2-line caption wraps to 3 in the narrower row)
+    // and the redundant second separator retires: the weak caption already
+    // reads as a header line (v594/v1008/v1011 family: stacked separators
+    // retire with the rows they bracketed).
     if let Some(d) = ed.desc.description.as_deref() {
-        ui.label(RichText::new(d).weak().small());
-        ui.separator();
+        ui.label(crate::kit::dialog_note(d));
     }
     if ed.desc.params.is_empty() {
         ui.label(RichText::new("This effect has no parameters.").weak());
@@ -1519,7 +1571,8 @@ mod v461_repaint_tests {
                     time: Some(k as f64 * 0.5),
                     ..Default::default()
                 };
-                let out = ctx.run_ui(raw, |ui| body(ui, &mut ed));
+                let mut out = ctx.run_ui(raw, |ui| body(ui, &mut ed));
+                out.textures_delta.clear();
                 let delay = out
                     .viewport_output
                     .get(&egui::ViewportId::ROOT)
@@ -1548,6 +1601,77 @@ mod v461_repaint_tests {
             drop(reg);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+}
+
+#[cfg(test)]
+mod convolver_tests {
+    use super::*;
+
+    #[test]
+    fn v998_convolver_generic_editor_preserves_params() {
+        let stem = "convolver";
+        let dir = std::env::temp_dir().join(format!("v998fx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("convolver.rs"), include_str!("../effects/convolver.rs")).unwrap();
+        let mut reg = fx::Registry::open(dir.clone());
+        reg.rescan();
+        let desc = reg.desc(stem).expect("bundled Convolver must load").clone();
+        let saved = [3.0, 0.25, 1.5, 8000.0];
+        let prior_dir = std::env::var_os("SLOOPER_IMPULSES_DIR");
+        std::env::set_var("SLOOPER_IMPULSES_DIR", dir.join("impulses"));
+        let inst = reg.create_instance(stem, 48_000.0, &saved);
+        match prior_dir {
+            Some(path) => std::env::set_var("SLOOPER_IMPULSES_DIR", path),
+            None => std::env::remove_var("SLOOPER_IMPULSES_DIR"),
+        }
+        let inst = inst.expect("Convolver instance");
+        let mut ed = FxEditor::new(0, 0, stem.into(), desc, inst, reg.gui(stem), 48_000.0, dir.clone());
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        let mut frame = |ed: &mut FxEditor, events| {
+            time += 1.0 / 60.0;
+            KIT_PROBE.lock().unwrap().borrow_mut().clear();
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| body(ui, ed));
+            out.textures_delta.clear();
+        };
+        frame(&mut ed, vec![]);
+        frame(&mut ed, vec![]);
+        let rows = KIT_PROBE.lock().unwrap().borrow().clone();
+        let labels: Vec<_> = rows.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(labels, ["ir (index)", "mix", "gain", "damp Hz"]);
+        assert!(ed.pending.is_empty(), "opening the editor must not rewrite saved values");
+        for (k, value) in saved.into_iter().enumerate() {
+            assert_eq!(ed.inst.param(k), value);
+        }
+
+        let mix = rows[1].1;
+        let pos = egui::pos2(mix.min.x + 80.0, mix.center().y);
+        for pressed in [true, false] {
+            frame(&mut ed, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        let mix = ed.inst.param(1);
+        assert!(mix > saved[1], "pointer input must edit the generic mix slider");
+        assert_eq!(ed.pending.last(), Some(&(1, mix)), "edited value must reach the persistence queue");
+        for k in [0, 2, 3] {
+            assert_eq!(ed.inst.param(k), saved[k]);
+        }
+        // The baseline already draws auto rows; this assertion distinguishes
+        // no GUI export from a GUI export whose create callback declines.
+        let has_gui = reg.gui(stem).is_some();
+        KIT_PROBE.lock().unwrap().borrow_mut().clear();
+        drop(ed);
+        drop(reg);
+        let _ = std::fs::remove_dir_all(&dir); // mapped DLL may outlive the test
+        assert!(!has_gui, "Convolver must not export an unreachable custom editor");
     }
 }
 

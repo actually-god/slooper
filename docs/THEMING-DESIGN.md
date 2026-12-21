@@ -947,7 +947,9 @@ Caps are WORK limits, deterministic — the D5 philosophy:
 - **Images:** PNG only — the `image` crate with its `png` feature is ALREADY
   a runtime dependency (bundled-icon decode, `Cargo.toml`), so this adds
   ZERO new crates on both OS builds. ≤ 512 KiB per file, ≤ 2048×2048 px,
-  ≤ 4 MiB total per theme; read ONLY from `<themes dir>/<active-id>/`
+  ≤ 4 MiB total DECODED per theme (charged as w*h*4 RGBA bytes per image,
+  v1019 — the compressed file length never counts against the cap); read
+  ONLY from `<themes dir>/<active-id>/`
   (a theme-scoped subfolder: the scanner ignores subdirectories, the asset
   loader reads the ACTIVE theme's own folder only, file names
   `[a-z0-9_.-]{1,64}` with no `..`, size-capped reads; decode failure

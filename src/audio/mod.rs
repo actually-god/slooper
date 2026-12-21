@@ -5365,6 +5365,12 @@ pub fn stage_edo_probe(
 /// EDO pitch instead of sharing the last note's bend. `res[c]` stays 0 on
 /// this path, so lane/curve bends compose to the plain lane value. At
 /// N == 12 the fast path returns first: bytes identical either way.
+///
+/// v1055 (card t_fbce4948): the configured A4 reference rides the same
+/// law — `tune::ref_offset_st()` folds into the residual on BOTH paths
+/// (the wheel and the kind-8 per-note carrier), so a plugin at a
+/// non-default reference plays the reference pitch even at N = 12 (the
+/// byte-identical fast path then only fires at the default reference).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_edo(
     evq: &mut Vec<(usize, [u8; 3])>,
@@ -5378,7 +5384,14 @@ pub(crate) fn stage_edo(
 ) {
     let mode: TuneMode = mode.into();
     let (n, root) = crate::tune::get();
-    if n == 12 && res.n == 0 {
+    // v1055 (card t_fbce4948): the configured A4 reference enters as a
+    // constant semitone offset folded into EVERY staged residual — the
+    // wheel, the kind-8 carrier and (through `res.res`) the lane and
+    // curve bends all carry reference + EDO together. Bit-exact 0.0 at
+    // the default reference, so the fast path and every identity pin are
+    // untouched.
+    let ref_off = crate::tune::ref_offset_st() as f32;
+    if n == 12 && res.n == 0 && ref_off == 0.0 {
         // Bit-identical fast path for every unretuned session.
         evq.push((off, midi3_raw(kind, ch, d1, d2)));
         return;
@@ -5391,7 +5404,12 @@ pub(crate) fn stage_edo(
     };
     match kind {
         3 => {
-            let (key, r) = crate::tune::residual(n, root, d1);
+            let (key, r_edo) = crate::tune::residual(n, root, d1);
+            // v1055: EDO residual + A4 reference offset = the staged
+            // residual. The kind-8 carrier clamps at ±1 st full scale,
+            // so an extreme reference degrades gracefully (it never wraps
+            // a note away); the wheel rides the ±12 st roll law.
+            let r = r_edo + ref_off;
             if mode != TuneMode::Off {
                 // v400 (t_fa75827a) CLAP / v401 (t_8497ae2e) VST3: exact
                 // per-note pitch — the residual rides WITH the note, never on
@@ -17324,6 +17342,95 @@ mod w12g_tests {
             [0xE1, (want & 0x7F) as u8, ((want >> 7) & 0x7F) as u8],
             "lane bend + EDO residual compose into ONE message"
         );
+        crate::tune::set(back.0, back.1);
+    }
+
+    // ---- v1055 (card t_fbce4948): the A4 reference rides the staging ----
+
+    /// Guard: the reference atomic is process state — every pin restores it.
+    struct V1055RefGuard(f64);
+    impl V1055RefGuard {
+        fn new() -> Self {
+            Self(crate::tune::get_ref())
+        }
+    }
+    impl Drop for V1055RefGuard {
+        fn drop(&mut self) {
+            crate::tune::set_ref(self.0);
+        }
+    }
+
+    #[test]
+    fn v1055_ref_stage_inherits_reference() {
+        let _g = V1055RefGuard::new();
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        // 432 Hz standard: 12·log2(432/440) ≈ -0.3177 st.
+        crate::tune::set_ref(432.0);
+        let want = crate::tune::ref_offset_st() as f32;
+        assert!((want - (12.0 * (432.0f64 / 440.0).log2()) as f32).abs() < 1e-6);
+
+        // Wheel path (TuneMode::Off): at N=12 the reference alone leaves
+        // the fast path — the note rides a bend of exactly the offset,
+        // and the sounded key stays the physical key.
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = EdoRes::default();
+        stage_edo(&mut evq, 10, 3, 1, 69, 99, &mut res, false);
+        assert_eq!(evq.len(), 2, "bend + note-on: {evq:?}");
+        assert!(
+            (v416_bend_st(evq[0].1) - want).abs() < 0.01,
+            "wheel bend {} vs {want}",
+            v416_bend_st(evq[0].1)
+        );
+        assert_eq!(evq[1], (10, [0x91, 69, 99]), "key 69 unchanged at N=12");
+
+        // Lane bend composes with the latched reference (never erases it).
+        evq.clear();
+        let lane = crate::midipat::st_to_bend(0.0);
+        stage_edo(
+            &mut evq,
+            4,
+            5,
+            1,
+            (lane & 0x7F) as u8,
+            ((lane >> 7) & 0x7F) as u8,
+            &mut res,
+            false,
+        );
+        assert_eq!(evq.len(), 1);
+        assert!(
+            (v416_bend_st(evq[0].1) - want).abs() < 0.01,
+            "lane composes the reference: {}",
+            v416_bend_st(evq[0].1)
+        );
+
+        // Per-note carriers (CLAP / VST3): the kind-8 carrier holds the
+        // reference offset exactly; the voice table stays empty on this
+        // path (res.res stays 0 — lane bends compose with a zero residual).
+        for mode in [TuneMode::Clap, TuneMode::Vst3] {
+            let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+            let mut res = EdoRes::default();
+            stage_edo(&mut evq, 8, 3, 0, 69, 100, &mut res, mode);
+            let carrier = evq[0].1;
+            assert_eq!(carrier[0], 0xF5, "kind-8 carrier first");
+            let got = tune_st(carrier[1], carrier[2]);
+            assert!((got - want as f64).abs() < 1e-3, "{mode:?} carrier {got} vs {want}");
+            if mode == TuneMode::Vst3 {
+                assert_eq!(evq[1].1[0], TUNE_KEY, "VST3 voice token");
+                assert_eq!(evq[2], (8, [0x90, 69, 100]));
+            } else {
+                assert_eq!(evq[1], (8, [0x90, 69, 100]));
+            }
+            assert_eq!(res.tracked(), 0, "{mode:?} path keeps the voice table empty");
+        }
+
+        // Default reference: the byte-identical fast path is back (the
+        // v164 pin's law — one event, plain bytes).
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = EdoRes::default();
+        stage_edo(&mut evq, 7, 3, 1, 60, 99, &mut res, false);
+        assert_eq!(evq, vec![(7, [0x91, 60, 99])], "default ref: fast path");
         crate::tune::set(back.0, back.1);
     }
 

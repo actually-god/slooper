@@ -78,7 +78,7 @@ pub enum Base {
 impl Base {
     pub fn visuals(self) -> egui::Visuals {
         match self {
-            Base::Dark => egui::Visuals::dark(),
+            Base::Dark => crate::kit::dark_visuals(),
             Base::Light => crate::kit::light_visuals(),
         }
     }
@@ -134,7 +134,7 @@ pub struct Entry {
     pub id: String,
     pub file: String,
     /// (mtime, len) at load — the hot-reload stat key (design D5).
-    pub stamp: (u64, u64),
+    pub stamp: (u128, u64),
     pub name: String,
     pub valid: bool,
     pub theme: Option<Resolved>,
@@ -183,9 +183,19 @@ pub fn generation() -> u64 {
 /// The MCP/settings choices: `builtin` + every DISCOVERED id (a rejected
 /// theme stays selectable so its error remains visible; picking it falls
 /// back to the built-in with the stated message — design D5 "never bricks").
+/// v1013 (t_2de056d2): the >MAX_FILES scan note rides the registry as an
+/// EMPTY-id entry — its diagnostic is the intended surface (`echo` names it),
+/// but an empty id is not a theme, so it never becomes a selectable choice
+/// (else the Settings combo / palette / MCP enum show a blank row that is
+/// just a second spelling of `builtin`).
 pub fn choices() -> Vec<String> {
     let mut v = vec![BUILTIN_ID.to_string()];
-    v.extend(registry().into_iter().map(|e| e.id));
+    v.extend(
+        registry()
+            .into_iter()
+            .filter(|e| !e.id.is_empty())
+            .map(|e| e.id),
+    );
     v
 }
 
@@ -475,7 +485,11 @@ fn read_capped(path: &Path) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "file is not valid UTF-8".to_string())
 }
 
-fn stamp_of(path: &Path) -> (u64, u64) {
+/// Hot-reload identity of a theme file: (mtime in NANOseconds, byte length).
+/// Whole-second mtime made a same-length save inside the same second as the
+/// last load invisible to `poll` (t_32a4b2b9); the nanosecond field keeps
+/// that edit visible on any FS with sub-second timestamps.
+fn stamp_of(path: &Path) -> (u128, u64) {
     std::fs::metadata(path)
         .map(|m| {
             let len = m.len();
@@ -483,7 +497,7 @@ fn stamp_of(path: &Path) -> (u64, u64) {
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
             (mt, len)
         })
@@ -1035,7 +1049,11 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             let (Some(f), Some(b)) = (tok_color(fg, &tokens, &palette), tok_color(bg, &tokens, &palette)) else {
                 continue;
             };
-            let ratio = crate::kit::contrast_ratio(f, b);
+            // v1018 (card t_4c2d282a): measure the COMPOSITED pixel — a
+            // translucent token (alpha() / #rrggbbaa) paints source-over
+            // blended onto its surface, so the floor must judge the blend,
+            // not the raw RGB of either side.
+            let ratio = crate::kit::composited_contrast_ratio(f, b);
             if ratio < FLOOR_RATIO {
                 // Reject the token the THEME supplied (fg first — it is the
                 // one the author just wrote); the base value then inherits.
@@ -1525,7 +1543,7 @@ pub struct ThemeState {
     applied: Option<String>,
     base: Option<Style>,
     no_theme: bool,
-    last_poll: Option<(std::time::Instant, (u64, u64))>,
+    last_poll: Option<(std::time::Instant, (u128, u64))>,
 }
 
 impl ThemeState {
@@ -1553,7 +1571,7 @@ impl ThemeState {
                 }
                 crate::kit::set_active_palette(None);
             }
-            ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+            ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
             return None;
         }
         let entry = crate::theme::with_entry(id, Entry::clone);
@@ -1607,7 +1625,7 @@ impl ThemeState {
                     }
                     crate::kit::set_active_palette(None);
                 }
-                ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+                ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
                 Some(format!(
                     "theme \"{}\" unavailable — using built-in{}",
                     e.id,
@@ -1622,7 +1640,7 @@ impl ThemeState {
                     }
                     crate::kit::set_active_palette(None);
                 }
-                ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+                ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
                 Some(format!("theme \"{id}\" unavailable — using built-in"))
             }
         }

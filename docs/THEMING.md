@@ -360,7 +360,7 @@ whose function would be unreachable cannot ship. Setting a PROTECTED surface to
 | `topbar.applied_label` | bool | the `applied: N in / M out` I/O suffix (status strip echoes it) |
 | `hints.inline` | bool | parenthetical hints such as `(off: 1 sample)` / `(drag the ruler handles)` |
 | `mixer.strip_readout` | bool | the strip's `0c/1L` clip/lane counter (arrangement lane rows remain) |
-| `fx.preset_label` | bool | the plugin editor's `user preset` caption (combo + Load/Save/Delete remain) |
+| `fx.preset_label` | bool | the plugin editor's `user preset` caption (apply via combo; Save and Delete remain) |
 | `topbar.xruns`, `topbar.status`, `topbar.transport`, `topbar.auto_miss`, `mixer.rows`, `mixer.master` | — | PROTECTED — refuse `false` |
 
 ### `suggest.windows` — explicit apply only
@@ -397,6 +397,7 @@ The catalogue, with the real messages (paths shortened) and the fix:
 | `needs slooper-theme ABI 2, this build supports 1` | error | the file targets a newer/older major — this build speaks exactly 1 |
 | `base must be "dark" or "light", got a string` | error | `base` is one of those two words |
 | `file too large (262145 > 262144)` | error | over the 256 KiB cap |
+| `too many object members (max 512)` | error | one object carries more than 512 members — split it up; real themes stay far below (a whole theme is <200 keys) |
 | `file is not valid UTF-8` | error | save as UTF-8 |
 | `id "BadID" is not valid ([a-z0-9_-], max 32 chars)` | error | rename the file (lowercase, digits, `-`, `_`) |
 | `id "dark" is reserved` | error | reserved ids: `builtin`, `dark`, `light`, `default`, `minimal`, `analog` |
@@ -540,8 +541,9 @@ theme stays data by design).
 
 An `image` `src` names a file inside the theme's OWN asset folder
 (`themes/<name>/`); names are validated (no traversal, lowercase, PNG,
-≤ 2048 px, ≤ 4 MiB per theme). A decode failure falls back to a flat
-fill + a diagnostic — never a crash.
+≤ 2048 px, ≤ 4 MiB DECODED per theme — the cap counts w*h*4 RGBA bytes
+per image, never the compressed file length). A decode failure falls back
+to a flat fill + a diagnostic — never a crash.
 
 ### The view-model `$vm.*` (read-only)
 
@@ -655,7 +657,8 @@ hover / pressed feedback back without changing what the control does.
 ### Budgets and the failure model (design § 11.5)
 
 Caps: 256 elements, 64 primitives per element, 1024 primitives total,
-512 edges, 256 binding nodes, 2048 px images, 4 MiB of assets per theme.
+512 edges, 256 binding nodes, 2048 px images, 4 MiB of DECODED image data
+per theme (w*h*4 RGBA bytes per image, v1019 — not compressed file bytes).
 A budget violation rejects the whole `overlay` block (tokens and skins
 survive); an element-level problem (malformed binding, unknown anchor,
 sub-floor text color) drops ONLY that element. Every diagnosis carries
