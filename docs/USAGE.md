@@ -676,10 +676,10 @@ child lanes, or fade the halves around a cut.
 Select one clip (or an asset in the rack) and press **Edit sample** — a
 sample-properties window for that asset: **reverse**, **ping-pong**,
 **fade in / fade out**, **pitch** and **bend**, and **time stretch**.
-Edits apply live, are saved with the project, and **never touch the
-source file** — every other clip of the same asset keeps its own view,
-and the original can always be re-dropped clean. (Destructive
-render-to-file stays available via export + re-import.)
+Sample edits are saved with the project. If two clips use the same asset,
+both play the edited audio. Each clip keeps its own gain and clip fades;
+changing those controls affects only that clip. The original audio file
+on disk is unchanged.
 
 A **loop** switch makes the sample loop, and the window then carries the
 loop controls: **attack skip** and **tail cut** in milliseconds (sampler

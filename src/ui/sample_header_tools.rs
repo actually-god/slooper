@@ -3,8 +3,8 @@
 //! controls with STABLE ids; the user right-clicks the group to show/hide
 //! each one. Membership is pure visibility (the checklist never edits a
 //! value); every tool draws through the SAME renderer the editor window
-//! uses and commits through `App::se_commit`, so header and editor are one
-//! state (`App.sample_edits`, keyed by the asset path).
+//! uses. Edits commit through `App::se_commit`, and export uses the same
+//! per-asset name draft and save action as the editor.
 
 use super::App;
 use crate::sample_edit::{Curve, SampleEdit};
@@ -24,7 +24,16 @@ pub(super) struct Tool {
 enum ToolDraw {
     Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
     EnvelopeAdsr,
+    Export,
+    Reset,
 }
+
+pub(super) const RESET_HELP: &str = "Restore the source sound \u{b7} asks before clearing sampler settings \u{b7} the source file and clip gain/fades stay unchanged";
+
+const EXPORT_LABEL: &str = "save as new asset";
+const EXPORT_HELP: &str = "Rendered into the WAV: reverse, ping-pong, pitch, pitch bend, stretch, and fades.\n\
+    Only in the project: sampler loop, attack skip, tail cut, and envelope.\n\
+    Saves to the recordings folder (right-click a folder to set it). Existing files are kept.";
 
 pub(super) const TOOLS: &[Tool] = &[
     Tool {
@@ -33,6 +42,20 @@ pub(super) const TOOLS: &[Tool] = &[
         help: "Play the sample backwards",
         width: None,
         draw: ToolDraw::Edit(reverse_toggle),
+    },
+    Tool {
+        id: "pitch",
+        label: "Pitch",
+        help: PITCH_HELP,
+        width: Some(crate::kit::CLIP_SLIDER_W),
+        draw: ToolDraw::Edit(pitch_control),
+    },
+    Tool {
+        id: "pitch_bend",
+        label: "Pitch bend",
+        help: BEND_HELP,
+        width: None,
+        draw: ToolDraw::Edit(bend_popup),
     },
     Tool {
         id: "fade-in",
@@ -68,6 +91,20 @@ pub(super) const TOOLS: &[Tool] = &[
         help: "Restore the recording's automatic envelope",
         width: None,
         draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::auto(ui, ed, "env auto")),
+    },
+    Tool {
+        id: "save-as-new-asset",
+        label: "Save as new asset",
+        help: EXPORT_HELP,
+        width: None,
+        draw: ToolDraw::Export,
+    },
+    Tool {
+        id: "reset",
+        label: "Reset sample",
+        help: RESET_HELP,
+        width: None,
+        draw: ToolDraw::Reset,
     },
 ];
 
@@ -107,6 +144,133 @@ fn tools(ui: &Ui) -> impl Iterator<Item = &'static Tool> {
 pub(super) fn reverse_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     ui.checkbox(&mut ed.reverse, "reverse")
         .on_hover_text("play the sample backwards")
+}
+
+pub(super) fn export_default_name(asset_name: &str) -> String {
+    format!("{asset_name} (edit)")
+}
+
+/// The editor and header use the same input and action (law 6).
+pub(super) fn export_controls(ui: &mut Ui, key: &str, name: &mut String) -> (Response, Response) {
+    let name = ui.add(egui::TextEdit::singleline(name)
+        .id_salt(("sample-export-name", key))
+        .desired_width(crate::kit::SE_EXPORT_NAME_W))
+        .on_hover_text("new asset name (empty = original name + \" (edit)\")");
+    let save = ui.button(EXPORT_LABEL).on_hover_text(EXPORT_HELP);
+    (name, save)
+}
+
+fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
+    let sp = ui.spacing();
+    let button_text = ui.painter().layout_no_wrap(
+        EXPORT_LABEL.to_owned(), egui::TextStyle::Button.resolve(ui.style()), ui.visuals().text_color(),
+    );
+    let button_w = (button_text.size().x.ceil() + 2.0 * sp.button_padding.x).max(sp.interact_size.x);
+    let width = crate::kit::SE_EXPORT_NAME_W + sp.item_spacing.x + button_w;
+    let name = app.se_export_name(key, asset_name);
+    let (field, button) = ui.allocate_ui_with_layout(
+        egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| export_controls(ui, key, name),
+    ).inner;
+    if button.clicked() {
+        app.se_save_draft(key);
+    }
+    field.secondary_clicked() || button.secondary_clicked()
+}
+
+const PITCH_HELP: &str = "whole-sample pitch offset in cents (100 ct = 1 semitone; + raises, \u{2212} lowers)";
+const BEND_HELP: &str = "Edit the start and end pitch offsets, choose a curve and preview the sweep";
+
+fn cents(ui: &mut Ui, value: &mut f32, help: &str) -> Response {
+    let before = *value;
+    let response = ui.add(
+        egui::DragValue::new(value)
+            .range(-2400.0..=2400.0)
+            .speed(5.0)
+            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
+            .suffix(" ct"),
+    ).on_hover_text(help);
+    // Secondary drag must not edit the value while reaching for the picker.
+    let _ = super::p_changed(&response, before, value);
+    response
+}
+
+pub(super) fn pitch_control(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let caption = crate::kit::caption_cell(ui, "pitch", crate::kit::SE_CAPTION_COL_W)
+        .interact(egui::Sense::click()).on_hover_text(PITCH_HELP);
+    caption | cents(ui, &mut ed.pitch_cents, PITCH_HELP)
+}
+
+/// Render the editor's existing bend row, including its effective curve and
+/// fixed-scale preview. Report whether the curve menu owned the input at the
+/// start of this frame (used only by the compact popup's dismissal policy).
+pub(super) fn bend_controls(ui: &mut Ui, ed: &mut SampleEdit) -> bool {
+    crate::kit::caption_cell(ui, "start", crate::kit::SE_CAPTION_COL_W);
+    cents(ui, &mut ed.bend_start_cents,
+        "pitch-bend offset at the START of the sample, in cents (100 ct = 1 semitone; the preview's left end)");
+    crate::kit::caption(ui, "end", false);
+    cents(ui, &mut ed.bend_end_cents,
+        "pitch-bend offset at the END of the sample, in cents (the preview's right end)");
+    crate::kit::caption(ui, "curve", false);
+    let curve_id = "se_bend_curve";
+    let menu_was_open = egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(curve_id)));
+    egui::ComboBox::from_id_salt(curve_id)
+        .selected_text(super::se_bend_shape_name(ed.bend_shape))
+        .show_ui(ui, |ui| {
+            // Flat is fade-only; legacy Flat bends render and read as Linear.
+            for k in Curve::ALL.into_iter().filter(|k| *k != Curve::Flat) {
+                if ui.selectable_label(super::se_bend_shape_name(ed.bend_shape) == k.name(), k.name())
+                    .on_hover_text("how the pitch offset travels from start to end")
+                    .clicked()
+                {
+                    ed.bend_shape = k;
+                }
+            }
+        })
+        .response
+        .on_hover_text("the shape of the pitch sweep between start and end (linear = straight)");
+    super::se_paint_bend_preview(ui, ed);
+    menu_was_open
+}
+
+fn bend_popup(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let id = ui.id().with("sample_header_bend");
+    let frame = ui.ctx().cumulative_frame_nr();
+    // Only continue a popup drawn on this asset last frame. Hiding the tool
+    // or switching selection must discard the popup, not transfer its focus.
+    let mut open = ui.data(|d| d.get_temp::<u64>(id))
+        .is_some_and(|last| frame.saturating_sub(last) <= 1);
+    let mut button = ui.add(egui::Button::new("Pitch bend").selected(open)).on_hover_text(BEND_HELP);
+    let opening = button.clicked() && !open;
+    if button.clicked() {
+        open = !open;
+    } else if button.secondary_clicked() {
+        open = false;
+    }
+    let before = (ed.bend_start_cents, ed.bend_end_cents, ed.bend_shape);
+    // egui grants only one memory-backed popup per viewport; let the EXISTING
+    // ComboBox own it. Ignore clicks in the parent while the combo handles a
+    // choice or an outside click, instead of closing the parent on the pick.
+    let popup = Popup::from_response(&button)
+        .id(id)
+        .open_bool(&mut open)
+        .close_behavior(PopupCloseBehavior::IgnoreClicks)
+        .show(|ui| ui.horizontal_wrapped(|ui| bend_controls(ui, ed)).inner);
+    if !opening && popup.is_some_and(|popup| !popup.inner && popup.response.clicked_elsewhere()) {
+        open = false;
+    }
+    ui.data_mut(|d| {
+        if open {
+            d.insert_temp(id, frame);
+        } else {
+            d.remove_temp::<u64>(id);
+        }
+    });
+    if before != (ed.bend_start_cents, ed.bend_end_cents, ed.bend_shape) {
+        button.mark_changed();
+    }
+    button
 }
 
 pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str) -> Response {
@@ -168,10 +332,9 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
     app.sample_header_tools.contains(id)
 }
 
-/// The enabled tools, drawn against the asset's committed edit record; a
-/// change commits through `se_commit` (the editor's own path). Returns
-/// true when any tool was right-clicked (opens the checklist).
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, fence: egui::Rect) -> bool {
+/// Draw the enabled tools for this asset. Values commit through `se_commit`;
+/// export uses its own action. A right-click opens the toolbar checklist.
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
@@ -191,6 +354,18 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 }
             }
             ToolDraw::EnvelopeAdsr => adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key),
+            ToolDraw::Export => {
+                right |= header_export(ui, app, key, asset_name, fence);
+                continue;
+            }
+            ToolDraw::Reset => {
+                let r = super::sample_reset_button(ui, tool.label);
+                if r.clicked() {
+                    app.se_commit(key, SampleEdit::default(), true);
+                }
+                right |= r.secondary_clicked();
+                continue;
+            }
         };
         // Disabled tools (e.g. already-auto) can still open the checklist.
         right |= r.secondary_clicked() || (!r.enabled() && r.contains_pointer()

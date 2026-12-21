@@ -25,7 +25,8 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
         text
     }
 
-    let (mut app, ctx, _, key) = v1105_selected_sample("v1119-sample-wrap");
+    let (mut app, ctx, asset, key) = v1105_selected_sample("v1119-sample-wrap");
+    let export_name = format!("{} (edit)", app.assets[asset as usize].name);
     // Keep the right-docked mixer, hide unrelated windows. Its reserved space
     // is large enough that a viewport-width calculation would visibly fail.
     for i in 0..win_count(&app) {
@@ -38,6 +39,7 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
     // Enable in reverse insertion order; layout order belongs to the registry.
     app.sample_header_tools.extend(fixture.iter().rev().map(|t| t.id.to_owned()));
     app.sample_header_tools.insert("reverse".to_owned());
+    app.sample_header_tools.insert("save-as-new-asset".to_owned());
 
     let mut wide: Vec<egui::Rect> = Vec::new();
     for size in [egui::vec2(1440.0, 853.0), egui::vec2(780.0, 480.0), egui::vec2(1440.0, 853.0)] {
@@ -52,7 +54,7 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             }).map(|(_, rect, clip)| (*rect, *clip)).next()
                 .unwrap_or_else(|| panic!("{size:?}: missing header {label:?}; ruler {ruler:?}, dock x={dock_left}"))
         };
-        let labels: Vec<&str> = ["sample", "reverse"].into_iter()
+        let labels: Vec<&str> = ["sample", "reverse", export_name.as_str(), "save as new asset"].into_iter()
             .chain(fixture.iter().flat_map(|t| [t.label, t.help]))
             .chain(["Edit sample"]).collect();
         let rects: Vec<_> = labels.iter().map(|label| {
@@ -69,6 +71,8 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             assert!(a.max.y <= b.min.y || a.max.x <= b.min.x,
                 "{size:?}: {} {a:?} / {} {b:?} out of order or overlapping", labels[i], labels[i + 1]);
         }
+        assert!(rects[2].y_range().intersects(rects[3].y_range()),
+            "{size:?}: the export name and button must wrap together");
         let last = *rects.last().unwrap();
         assert!(last.min.y > rects[0].max.y, "{size:?}: fixture must force an overflow row");
         if size.x == 780.0 {
