@@ -83,6 +83,7 @@
 #[path = "v1098_native_synth_style_tests.rs"] mod v1098_native_synth_style_pins;
 
 #[path = "v1135_native_synth_align_tests.rs"] mod v1135_native_synth_align_pins;
+#[path = "v1163_sample_stretch_range_tests.rs"] mod v1163_sample_stretch_range_pins;
 
 // v1160: zero-length sample fades stay reachable on the waveform.
 #[path = "v1160_zero_fade_tests.rs"] mod v1160_zero_fade_pins;
