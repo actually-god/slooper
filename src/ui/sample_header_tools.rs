@@ -118,6 +118,35 @@ pub(super) const TOOLS: &[Tool] = &[
         draw: ToolDraw::Export,
     },
     Tool {
+        id: "loop",
+        label: "Loop",
+        help: "Loop this sample in sampler voices only",
+        width: None,
+        draw: ToolDraw::Edit(loop_toggle),
+    },
+    Tool {
+        id: "loop-seam-curve",
+        label: "Seam curve",
+        help: "Shape the crossfade at the sampler loop wrap",
+        // Caption, picker and the existing shape preview wrap as one tool.
+        width: Some(2.25 * crate::kit::CLIP_SLIDER_W),
+        draw: ToolDraw::Edit(loop_seam_curve),
+    },
+    Tool {
+        id: "attack-skip",
+        label: "Attack skip",
+        help: "Skip the start of the sample in sampler voices only",
+        width: Some(crate::kit::CLIP_SLIDER_W),
+        draw: ToolDraw::Edit(attack_skip),
+    },
+    Tool {
+        id: "tail-cut",
+        label: "Tail cut",
+        help: "Cut the end of the sample in sampler voices only",
+        width: Some(crate::kit::CLIP_SLIDER_W),
+        draw: ToolDraw::Edit(tail_cut),
+    },
+    Tool {
         id: "reset",
         label: "Reset sample",
         help: RESET_HELP,
@@ -386,6 +415,66 @@ fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
         response.mark_changed();
     }
     response
+}
+
+/// The sampler-only controls are editable even with Loop off, just as in
+/// the editor: only the seam's playback effect depends on the loop switch.
+pub(super) fn loop_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    ui.checkbox(&mut ed.loop_on, "loop")
+        .on_hover_text("loop this sample while a sampler voice lives (sampler playback only \u{b7} clips keep playing one-shot); the looped region is everything between the attack skip and the tail cut")
+}
+
+pub(super) fn loop_seam_curve(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    use crate::xfcurve::XfCurve;
+    let cap = crate::kit::caption(ui, "seam curve \u{b7}", false).interact(egui::Sense::click());
+    let before = ed.loop_xf_curve;
+    let mut combo = egui::ComboBox::from_id_salt("se_loop_xfcurve")
+        .selected_text(XfCurve::from_id(ed.loop_xf_curve).label())
+        .show_ui(ui, |ui| {
+            for a in [XfCurve::Linear, XfCurve::Sine, XfCurve::Cosine, XfCurve::ExpIn, XfCurve::ExpOut, XfCurve::Custom] {
+                if ui.selectable_label(ed.loop_xf_curve == a.id(), egui::RichText::new(a.label()).small())
+                    .on_hover_text("crossfade shape at the loop wrap (tail blends into head across the seam span); inert while the loop is off")
+                    .clicked()
+                {
+                    ed.loop_xf_curve = a.id();
+                }
+            }
+        })
+        .response
+        .on_hover_text("how the loop tail fades into the head at each wrap; drawn in the preview at right, live from the next loop turn");
+    // `show_ui` only reports the trigger response; the popup pick is the edit.
+    if ed.loop_xf_curve != before {
+        combo.mark_changed();
+    }
+    // Both surfaces are asset-side: Custom previews the linear fallback,
+    // while the sampler uses the playing track's selected preset, if any.
+    let preview = super::xf_shape_preview(ui, ed.loop_xf_curve, &[])
+        .interact(egui::Sense::click())
+        .on_hover_text("loop-seam shape \u{b7} left = the loop tail leaving the wrap, right = the head coming back in; curve height = the head's level at each point \u{b7} custom = the track's selected crossfade preset at play (linear while none is)");
+    combo | cap | preview
+}
+
+pub(super) fn attack_skip(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let cap = crate::kit::caption_cell(ui, "attack skip", crate::kit::SE_CAPTION_COL_W)
+        .interact(egui::Sense::click());
+    cap | loop_trim_ms(ui, &mut ed.attack_offset_ms,
+        "skip leading silence or click: sampler voices START here, and the loop region can never begin earlier; clips are unaffected")
+}
+
+pub(super) fn tail_cut(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let cap = crate::kit::caption(ui, "tail cut", false).interact(egui::Sense::click());
+    cap | loop_trim_ms(ui, &mut ed.tail_cut_ms,
+        "cut this much off the end: voices STOP here and the loop wraps before it (the loop can never reach into the cut tail); clips are unaffected")
+}
+
+fn loop_trim_ms(ui: &mut Ui, ms: &mut f32, help: &str) -> Response {
+    let before = *ms;
+    let r = ui.add(egui::DragValue::new(ms).range(0.0..=60_000.0).speed(1.0).suffix(" ms"))
+        .on_hover_text(help);
+    // Secondary dragging must never edit the sample on the way to its
+    // toolbar menu. The same primary/keyboard rule applies in the editor.
+    let _ = super::p_changed(&r, before, ms);
+    r
 }
 
 /// Config ids -> the live set: unknown/duplicate ids drop (an id from a
