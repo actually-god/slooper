@@ -85,7 +85,15 @@ fn v1103_pitch_controls_explain_zero_and_leave_waveform_inert() {
     }
     let pitch = se_value_pos(&mut app, &ctx, "pitch", "+0");
     assert!(texts.iter().any(|(t, r, clip)| (t == "ct" || t == "+0 ct") && (r.center().y - pitch.y).abs() < 4.0 && clip.contains_rect(*r)), "pitch displays units");
-    assert!(!dots.iter().any(|(c, _, _)| g.rect.contains(*c)), "no pitch or bend dots on an unfaded waveform");
+    // v1160: duration rings now stay visible at zero. Only their top-edge
+    // centers are allowed here; a pitch/bend dot anywhere else is still a regression.
+    let ring_r = crate::kit::SAMPLE_FADE_RING_R;
+    assert!(dots.iter().filter(|(c, _, _)| g.rect.contains(*c)).all(|(c, r, _)| {
+        (c.y - (g.rect.min.y + ring_r)).abs() < 0.1
+            && (*r == 4.5 || *r == ring_r)
+            && ((c.x - (g.rect.min.x + ring_r)).abs() < 0.1
+                || (c.x - (g.rect.max.x - ring_r)).abs() < 0.1)
+    }), "only zero-length fade rings may paint on an unfaded waveform");
     let flat = v1103_bend_trace(&mut app, &ctx);
     assert!(flat.iter().all(|p| p.y == flat[0].y));
     // Press/drag at the former pitch line and both former bend dots.
