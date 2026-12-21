@@ -234,7 +234,7 @@ fn v1084_synth_pick_controls_share_one_style() {
     let s = v1084_open("v1084-scan", |a| {
         a.vst_scan_rx = Some(std::sync::mpsc::channel().1);
     });
-    let sc = v1084_find(&s, "scanning plugin folders… instruments appear as they are found");
+    let sc = v1084_find(&s, "scanning plugin folders…");
     assert_eq!(sc.1, small_px, "the scan note is the kit note size");
     assert_eq!(sc.2, weak, "the scan note wears the shared weak tone");
 

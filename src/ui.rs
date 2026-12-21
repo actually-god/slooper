@@ -42940,13 +42940,17 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.vst_rescan();
     }
     let cur = app.track_synth[t].clone().unwrap_or_default();
-    ui.label(crate::kit::section_title("Synthesizers (click binds to this track):"));
-    // v76 R1a: an in-flight scan says so even when cached rows already
-    // fill the list.
+    let caption = crate::kit::section_title("Synthesizers (click binds to this track):");
+    // Keep the v76 in-flight cue visible even with cached rows. The short
+    // note shares the caption's row when it fits; the explanation is on hover.
     if app.vst_scan_rx.is_some() {
-        ui.label(crate::kit::dialog_note(
-            "scanning plugin folders\u{2026} instruments appear as they are found",
-        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(caption);
+            ui.label(crate::kit::dialog_note("scanning plugin folders\u{2026}"))
+                .on_hover_text("instruments appear as they are found");
+        });
+    } else {
+        ui.label(caption);
     }
     // (tag, label, stem-to-bind, on-disk file for the row's identity) for
     // every choice: the default, every script synth, every scanned plugin
@@ -87256,7 +87260,7 @@ mod tests {
         frame(&mut app2, &ctx2, vec![]);
         frame(&mut app2, &ctx2, vec![]);
         assert!(
-            painted_text_rect(&ctx2, &mut app2, "instruments appear as they are found").is_some(),
+            painted_text_rect(&ctx2, &mut app2, "scanning plugin folders").is_some(),
             "synth picker must show the in-flight scan even with cached rows"
         );
         assert!(
