@@ -28189,8 +28189,16 @@ impl App {
             Evt::Midi(raw) => {
                 if let Some(msg) = MidiMsg::parse(&raw.bytes) {
                     // Match bindable messages by identity (or axis for
-                    // continuous actions); value controls also read the data below.
+                    // continuous actions); value controls read the data instead.
                     if let Some(bind) = MidiBind::from_msg(&msg) {
+                        // Learn and playback use the same raw value. The axis
+                        // is only type + channel, not the data being measured.
+                        let cval = match &msg {
+                            MidiMsg::ControlChange { value, .. } => Some(*value),
+                            MidiMsg::NoteOn { velocity, .. } if *velocity > 0 => Some(*velocity),
+                            MidiMsg::ProgramChange { program, .. } => Some(*program),
+                            _ => None,
+                        };
                         // v29 R7: a value-bind SWITCH listener claims the
                         // first bindable message too.
                         if let Some((idx, target, track)) = self.value_learning.take() {
@@ -28219,23 +28227,6 @@ impl App {
                             }
                             self.midi_learning_slot = None;
                         } else if let Some(kl) = self.knob_learn.as_mut() {
-                            // Three-step knob learn in flight (axis → min → max).
-                            // The AXIS is the message TYPE + CHANNEL only — the
-                            // data byte (CC value / note velocity / program
-                            // number) is the VALUE steps 2 and 3 read, and must
-                            // NEVER be part of the axis identity. Binding the
-                            // data byte in step 1 is what locked min and max to
-                            // the same value; matching d1 later rejected every
-                            // sweep message from controllers that re-use
-                            // numbers mid-sweep.
-                            let cval = match &msg {
-                                MidiMsg::ControlChange { value, .. } => Some(*value),
-                                MidiMsg::NoteOn { velocity, .. } if *velocity > 0 => {
-                                    Some(*velocity)
-                                }
-                                MidiMsg::ProgramChange { program, .. } => Some(*program),
-                                _ => None,
-                            };
                             if !kl.axis_locked {
                                 // Step 1 — pick the axis. Until it is locked,
                                 // the most recent message wins, so moving a
@@ -28268,13 +28259,6 @@ impl App {
                                 }
                             }
                         } else {
-                            // Value for continuous (knob) bindings: the CC
-                            // byte, note velocity, or program number. The
-                            // knob wizard may have captured a raw min/max
-                            // other than 0..=127 — rescale through the slot's
-                            // calibration so the control's full physical
-                            // travel maps onto the full program range (and
-                            // inverted wiring is corrected).
                             let mut mgr_muted = false;
                             // v0.15 automation manager: a picked record
                             // source is MUTED in the main window while the
@@ -28330,14 +28314,6 @@ impl App {
                                 }
                                 mgr_muted = true;
                             }
-                            let cval = match &msg {
-                                MidiMsg::ControlChange { value, .. } => Some(*value),
-                                MidiMsg::NoteOn { velocity, .. } if *velocity > 0 => {
-                                    Some(*velocity)
-                                }
-                                MidiMsg::ProgramChange { program, .. } => Some(*program),
-                                _ => None,
-                            };
                             // v29 R7: project value bindings drive their
                             // controls directly (also when action slots use
                             // the same source — bindings are additive).
