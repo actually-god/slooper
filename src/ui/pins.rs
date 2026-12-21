@@ -83,3 +83,4 @@
 #[path = "v1098_native_synth_style_tests.rs"] mod v1098_native_synth_style_pins;
 
 #[path = "v1135_native_synth_align_tests.rs"] mod v1135_native_synth_align_pins;
+#[path = "v1165_clip_property_units_tests.rs"] mod v1165_clip_property_units_pins;
