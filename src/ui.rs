@@ -103,6 +103,7 @@ pub(crate) mod mcp_bindings;
 /// v1105 (card t_f5effa73): the configurable sample-tool group in the
 /// selected-clip header strip.
 mod sample_header_tools;
+mod sample_envelope_controls;
 
 /// v173 (TS-027): whole-program hover + status-echo invariant harness.
 /// Test-only (module carries `#![cfg(test)]`): audits the render files, ships
@@ -12205,117 +12206,19 @@ impl App {
                     .on_hover_text("cut this much off the end: voices STOP here and the loop wraps before it (the loop can never reach into the cut tail); clips are unaffected");
                 });
                 // ---- v1075 (card t_11f2375d, sampler envelope series): per-recording
-                // amplitude ENVELOPE (declick) ----
-                // The five `env_*` runtime fields (v442) in the fade-row
-                // language: Option fields, so an UNSET one paints the AUTO
-                // value the engine will use (`se_auto_env`, the v445 rule)
-                // with an "(auto)" suffix; touching a control writes an
-                // explicit value; ONE `auto` button returns all five to
-                // unset. Same commit home as the rows above (`ed != cur`),
-                // so persistence + push_project (HostEnv table) are free.
+                // amplitude envelope. The header shares these controls and their
+                // commit path; preserve the editor's two aligned rows.
                 ui.separator();
                 let (auto_a, auto_r) = se_auto_env(&data, sr, &ed);
-                let env_set = ed.env_attack_ms.is_some()
-                    || ed.env_decay_ms.is_some()
-                    || ed.env_sustain.is_some()
-                    || ed.env_release_ms.is_some()
-                    || ed.env_curve.is_some();
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "envelope", crate::kit::SE_CAPTION_COL_W);
-                    let mut a = ed.env_attack_ms.unwrap_or(auto_a as f32);
-                    let r = ui.add(
-                        egui::DragValue::new(&mut a)
-                            .range(0.0..=crate::synth::ENV_MAX_MS)
-                            .speed(0.1)
-                            .max_decimals(1)
-                            .prefix("attack ")
-                            .suffix(if ed.env_attack_ms.is_some() { " ms" } else { " ms (auto)" }),
-                    )
-                    .on_hover_text("amplitude attack ramp at each note start (sampler playback only \u{b7} clips unaffected); auto = the shortest ramp that hides a start click and keeps a sharp attack; NOT the attack skip below");
-                    if r.changed() {
-                        ed.env_attack_ms = Some(a);
-                    }
-                    let mut d = ed.env_decay_ms.unwrap_or(0.0);
-                    let r = ui.add(
-                        egui::DragValue::new(&mut d)
-                            .range(0.0..=crate::synth::ENV_MAX_MS)
-                            .speed(0.5)
-                            .max_decimals(1)
-                            .prefix("decay ")
-                            .suffix(if ed.env_decay_ms.is_some() { " ms" } else { " ms (auto)" }),
-                    )
-                    .on_hover_text("time from the attack peak down to the sustain level (auto = 0: no decay stage)");
-                    if r.changed() {
-                        ed.env_decay_ms = Some(d);
-                    }
-                    let mut s = ed.env_sustain.unwrap_or(1.0);
-                    let r = ui.add(
-                        egui::DragValue::new(&mut s)
-                            .range(0.0..=1.0)
-                            .speed(0.005)
-                            .max_decimals(2)
-                            .prefix("sustain ")
-                            .suffix(if ed.env_sustain.is_some() { "" } else { " (auto)" }),
-                    )
-                    .on_hover_text("level held after the decay, 0..1 (auto = 1: full level, no audible decay)");
-                    if r.changed() {
-                        ed.env_sustain = Some(s);
-                    }
+                    sample_envelope_controls::ads(ui, &mut ed, auto_a);
                 });
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
-                    let mut rl = ed.env_release_ms.unwrap_or(auto_r as f32);
-                    let r = ui.add(
-                        egui::DragValue::new(&mut rl)
-                            .range(0.0..=crate::synth::ENV_MAX_MS)
-                            .speed(0.5)
-                            .max_decimals(1)
-                            .prefix("release ")
-                            .suffix(if ed.env_release_ms.is_some() { " ms" } else { " ms (auto)" }),
-                    )
-                    .on_hover_text("ramp-out on note-off, tail cut and sample end (sampler playback only); auto = the shortest end-click ramp");
-                    if r.changed() {
-                        ed.env_release_ms = Some(rl);
-                    }
-                    let cur_id = ed.env_curve.unwrap_or(0);
-                    let mut picked_env: Option<crate::xfcurve::XfCurve> = None;
-                    egui::ComboBox::from_id_salt("se_env_curve")
-                        .selected_text(crate::xfcurve::XfCurve::from_id(cur_id).label())
-                        .show_ui(ui, |ui| {
-                            for k in [
-                                crate::xfcurve::XfCurve::Linear,
-                                crate::xfcurve::XfCurve::Sine,
-                                crate::xfcurve::XfCurve::Cosine,
-                                crate::xfcurve::XfCurve::ExpIn,
-                                crate::xfcurve::XfCurve::ExpOut,
-                                crate::xfcurve::XfCurve::Log,
-                            ] {
-                                if ui
-                                    .selectable_label(cur_id == k.id(), RichText::new(k.label()).small())
-                                    .on_hover_text("envelope curve shape: how the attack / decay / release ramps move")
-                                    .clicked()
-                                {
-                                    picked_env = Some(k);
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("envelope curve shape for the attack, decay and release ramps (auto = linear)");
-                    if let Some(k) = picked_env {
-                        ed.env_curve = Some(k.id());
-                    }
-                    if ui
-                        .add_enabled(env_set, egui::Button::new("auto").small())
-                        .on_hover_text("return all five envelope controls to the automatic declick values")
-                        .on_disabled_hover_text("the envelope already follows the automatic declick values")
-                        .clicked()
-                    {
-                        ed.env_attack_ms = None;
-                        ed.env_decay_ms = None;
-                        ed.env_sustain = None;
-                        ed.env_release_ms = None;
-                        ed.env_curve = None;
-                    }
+                    sample_envelope_controls::release(ui, &mut ed, auto_r);
+                    sample_envelope_controls::curve(ui, &mut ed, "");
+                    sample_envelope_controls::auto(ui, &mut ed, "auto");
                     // v1079 (card t_9a17215d): copy THIS envelope (shape +
                     // amounts) onto every other recording, behind the
                     // standard confirmation (kit::confirm, the v170 seam).
@@ -43912,7 +43815,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 );
             // Do not short-circuit the draw on a caption right-click: every
             // selected tool keeps its slot even on the popup's opening frame.
-            let tool_right = sample_header_tools::draw_enabled(ui, app, key, fence);
+            let tool_right = sample_header_tools::draw_enabled(ui, app, cl.asset as usize, key, fence);
             sample_header_tools::picker(app, &cap, cap.secondary_clicked() || tool_right);
         }
         // v1102 (card t_ff745013): the "Edit sample" button sits at the TAIL of
@@ -102766,13 +102669,17 @@ mod tests {
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
             ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
-            ("drag-values: pitch, bend start/end, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 9),
+            ("drag-values: pitch, bend start/end, attack skip, tail cut", "egui::DragValue::new(", 5),
             ("slider: stretch", "egui::Slider::new(", 1),
-            ("combos: bend curve, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
+            ("combos: bend curve, loop seam curve", "egui::ComboBox::from_id_salt(", 2),
+            ("envelope: attack, decay, sustain (shared with the header)", "sample_envelope_controls::ads(", 1),
+            ("envelope: release (shared with the header)", "sample_envelope_controls::release(", 1),
+            ("envelope: curve (shared with the header)", "sample_envelope_controls::curve(", 1),
+            ("envelope: auto (shared with the header)", "sample_envelope_controls::auto(", 1),
             ("sample fade-in row (shared with the header)", "sample_header_tools::fade_in(", 1),
             ("sample fade-out row (shared with the header)", "sample_header_tools::fade_out(", 1),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
-            ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
+            ("buttons: play/stop, env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 2),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
@@ -132867,6 +132774,7 @@ mod tests {
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
     include!("ui/v1140_sample_header_fades_tests.rs");
+    include!("ui/v1142_sample_header_envelope_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
