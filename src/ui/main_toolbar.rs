@@ -148,6 +148,31 @@ const ACTIONS: &[Action] = &[
         run: |app| app.add_child_lane(app.selected),
     },
     Action {
+        id: "remove_lane",
+        label: "Remove child lane",
+        help: "Remove the selected track's last child lane. Clips on that lane are removed too; their assets stay in the rack.",
+        default_visible: false,
+        paint: paint_remove_lane,
+        shortcut: |_| None,
+        disabled_reason: |app| app.arr.tracks.get(app.selected)
+            .is_none_or(|t| t.lanes.len() <= 1)
+            .then_some("Track has no child lane."),
+        run: |app| {
+            let t = app.selected;
+            app.request_lane_removal(t);
+        },
+    },
+    Action {
+        id: "unsolo_all",
+        label: "Unsolo all",
+        help: "Clear every track's solo so the audition filter turns off. Mutes, levels and routing are untouched.",
+        default_visible: false,
+        paint: paint_unsolo_all,
+        shortcut: |_| None,
+        disabled_reason: |app| (!app.backend.engine.solo_active()).then_some("No track is soloed."),
+        run: App::unsolo_all,
+    },
+    Action {
         id: "nudge_later",
         label: "Nudge later",
         help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
@@ -261,6 +286,17 @@ fn paint_nudge_later(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], stroke);
     p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y - 4.0)], stroke);
     p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y + 4.0)], stroke);
+}
+
+fn paint_unsolo_all(p: &Painter, r: Rect, stroke: Stroke) {
+    // Struck-through S, matching the per-track Solo label without using a font.
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    let s = [at(4.0, -4.0), at(-3.0, -4.0), at(-3.0, 0.0), at(3.0, 0.0), at(3.0, 4.0), at(-4.0, 4.0)];
+    for edge in s.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([at(-6.0, 6.0), at(6.0, -6.0)], stroke);
 }
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
@@ -397,12 +433,22 @@ fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
 }
 
 fn paint_add_lane(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_lane_action(p, r, stroke, true);
+}
+
+fn paint_remove_lane(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_lane_action(p, r, stroke, false);
+}
+
+fn paint_lane_action(p: &Painter, r: Rect, stroke: Stroke, add: bool) {
     let c = r.center();
     let at = |x, y| pos2(c.x + x, c.y + y);
-    // Parent lane on top, a shorter child lane below, plus mark beside it.
+    // Parent lane on top, a shorter child lane below, plus or minus beside it.
     p.rect_stroke(Rect::from_min_max(at(-6.0, -6.0), at(6.0, -2.5)), 0.0, stroke, egui::StrokeKind::Inside);
     p.rect_stroke(Rect::from_min_max(at(-6.0, 1.5), at(-0.5, 6.0)), 0.0, stroke, egui::StrokeKind::Inside);
-    p.line_segment([at(3.5, 2.0), at(3.5, 6.0)], stroke);
+    if add {
+        p.line_segment([at(3.5, 2.0), at(3.5, 6.0)], stroke);
+    }
     p.line_segment([at(1.5, 4.0), at(5.5, 4.0)], stroke);
 }
 
