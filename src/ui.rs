@@ -132848,6 +132848,7 @@ mod tests {
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
+    include!("ui/v1113_toolbar_delete_tests.rs");
     include!("ui/v1122_toolbar_deselect_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
     include!("ui/v1116_toolbar_redo_tests.rs");
