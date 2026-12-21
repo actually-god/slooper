@@ -132580,6 +132580,7 @@ mod tests {
     include!("ui/v1129_toolbar_unsolo_all_tests.rs");
     include!("ui/v1126_toolbar_select_all_tracks_tests.rs");
     include!("ui/v1131_toolbar_place_asset_tests.rs");
+    include!("ui/v1127_toolbar_audition_tests.rs");
 
     // v1107: Clip color icon in the arranger toolbar (card t_12f86809).
     include!("ui/v1107_toolbar_clip_color_tests.rs");

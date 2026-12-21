@@ -297,7 +297,50 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| roll_paint_state(app).is_none().then_some("Open or expand the piano roll to paint notes."),
         run: toggle_paint_notes,
     },
+    Action {
+        id: "audition_asset",
+        label: "Audition asset",
+        help: "Preview the asset selected in the rack. Click again to stop.",
+        default_visible: false,
+        paint: paint_audition,
+        shortcut: |_| None,
+        disabled_reason: |app| {
+            if audition_target(app).is_none() {
+                Some("Select an audio or MIDI asset in the rack.")
+            } else {
+                (app.sample_rate == 0).then_some("Wait for the audio engine.")
+            }
+        },
+        run: audition_selected,
+    },
 ];
+
+fn audition_target(app: &App) -> Option<(usize, &super::Asset)> {
+    let k = app.sel_asset?;
+    let asset = app.assets.get(k)?;
+    (!asset.is_auto() && (asset.is_midi() || !asset.data.is_empty())).then_some((k, asset))
+}
+
+/// Same seam as a rack row click; resolve the target at click time.
+fn audition_selected(app: &mut App) {
+    let Some((k, asset)) = audition_target(app) else { return };
+    let audio_preview_off = !app.preview_enabled && !asset.is_midi();
+    app.preview_asset(k);
+    if audio_preview_off {
+        app.status = "audition: click-audition is off in Settings".into();
+    }
+}
+
+fn paint_audition(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Speaker: box, cone, and one sound-wave bar.
+    let body = [at(-6.0, -2.0), at(-3.0, -2.0), at(1.0, -5.0), at(1.0, 5.0), at(-3.0, 2.0), at(-6.0, 2.0), at(-6.0, -2.0)];
+    for edge in body.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([at(4.0, -3.0), at(4.0, 3.0)], stroke);
+}
 
 /// Selected state for toggle actions, keyed by stable id so adding a toggle
 /// never touches the other actions' literals. Absent id = a plain command.
