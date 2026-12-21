@@ -41,7 +41,14 @@ t0=$(date +%s)
 run_step() { # name timeout cmd... (output -> $LOGDIR/<name>.log)
   local name=$1 tmo=$2; shift 2
   echo "== $name =="
-  timeout "$tmo" "$@" > "$LOGDIR/$name.log" 2>&1; local rc=$?
+  case "$1 $2" in
+    'cargo clippy'|'cargo check')
+      # Runtime timeout starts after admission; queue notices go to stderr.
+      scripts/with-test-slot.sh --log "$LOGDIR/$name.log" timeout "$tmo" "$@" ;;
+    *) # Cargo test already takes the slot inside its harness runner.
+      timeout "$tmo" "$@" > "$LOGDIR/$name.log" 2>&1 ;;
+  esac
+  local rc=$?
   local res; res=$(grep -E "^test result:" "$LOGDIR/$name.log" | tail -1)
   echo "   rc=$rc ${res:+| }$res"
   NAMES+=("$name"); STEPS+=("$*"); RCS+=("$rc"); LOGS+=("$LOGDIR/$name.log")
