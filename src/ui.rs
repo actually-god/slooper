@@ -12300,14 +12300,10 @@ impl App {
                         env_apply_all = true;
                     }
                 });
+                // ---- End sample envelope.
                 ui.separator();
-                ui.label(format!(
-                    "source {:.2} s > {:.2} s \u{b7} \u{d7}{:.2} \u{b7} {:+.0} ct",
-                    src_len as f64 / sr,
-                    out_len as f64 / sr,
-                    ed.stretch,
-                    ed.pitch_cents
-                ));
+                let (source, edited) = se_strip_captions(src_len as f64 / sr, out_len as f64 / sr, ed.stretch);
+                ui.label(format!("{source} \u{b7} {edited} \u{b7} {:+.0} ct", ed.pitch_cents));
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
                     ui.add(egui::TextEdit::singleline(&mut self.se_name).desired_width(140.0))
@@ -32171,15 +32167,18 @@ fn se_paint_bend_preview(ui: &mut egui::Ui, ed: &SampleEdit) {
     });
 }
 
-/// v1096 (card t_00aca723): the stretch strip's two labeled captions as
-/// `(source, edited)`: `source 1.23s` and `edited 0.61s  x0.50`; an unstretched
-/// sample reads `edited 1.23s  x1.00 = source`.
+/// Source and rendered durations are measurements; stretch is only one
+/// setting that affects the rendered length (along with pitch and ping-pong).
 fn se_strip_captions(src_s: f64, edited_s: f64, stretch: f32) -> (String, String) {
-    let eq = (stretch - 1.0).abs() < 0.005 && (edited_s - src_s).abs() < 0.005;
-    let tail = if eq { " = source" } else { "" };
+    let eq = if edited_s == src_s { " = source" } else { "" };
+    let stretch = if stretch == 1.0 {
+        "no stretch".to_owned()
+    } else {
+        format!("stretch \u{d7}{stretch:.2}")
+    };
     (
         format!("source {src_s:.2}s"),
-        format!("edited {edited_s:.2}s  \u{d7}{stretch:.2}{tail}"),
+        format!("edited {edited_s:.2}s{eq} \u{b7} {stretch}"),
     )
 }
 
@@ -82896,18 +82895,19 @@ mod tests {
         }
     }
 
-    /// v1096: the strip carries LABELED durations + the explicit ratio, and
-    /// equality is spelled out; shortened/lengthened captions carry no
-    /// equality tail.
+    /// v1096: the strip labels both durations. v1157 keeps stretch separate
+    /// from the duration comparison, even when other edits cancel its effect.
     #[test]
     fn v1096_stretch_strip_captions_are_labeled() {
         let (s, e) = se_strip_captions(1.234, 1.234, 1.0);
         assert_eq!(s, "source 1.23s");
-        assert_eq!(e, "edited 1.23s  \u{d7}1.00 = source");
+        assert_eq!(e, "edited 1.23s = source \u{b7} no stretch");
         let (_, e) = se_strip_captions(1.0, 0.5, 0.5);
-        assert_eq!(e, "edited 0.50s  \u{d7}0.50");
+        assert_eq!(e, "edited 0.50s \u{b7} stretch \u{d7}0.50");
         let (_, e) = se_strip_captions(1.0, 2.0, 2.0);
-        assert_eq!(e, "edited 2.00s  \u{d7}2.00");
+        assert_eq!(e, "edited 2.00s \u{b7} stretch \u{d7}2.00");
+        let (_, e) = se_strip_captions(1.0, 1.0, 2.0);
+        assert_eq!(e, "edited 1.00s = source \u{b7} stretch \u{d7}2.00");
         // painted in the real window at the default open
         let mut app = headless_app("v1096cap");
         let ctx = egui::Context::default();
@@ -82915,9 +82915,40 @@ mod tests {
         let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
         assert!(texts.iter().any(|(t, _, _)| t.starts_with("source ") && t.ends_with('s')), "source caption painted");
         assert!(
-            texts.iter().any(|(t, _, _)| t.starts_with("edited ") && t.contains("\u{d7}1.00 = source")),
-            "edited caption with ratio + equality painted"
+            texts.iter().any(|(t, _, _)| t == "edited 0.10s = source \u{b7} no stretch"),
+            "edited caption with equality and stretch state painted"
         );
+    }
+
+    #[test]
+    fn v1157_pitch_only_duration_readouts_say_no_stretch() {
+        let mut app = headless_app("v1157-stretch-readout");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1157-stretch-readout");
+        let pitch = se_value_pos(&mut app, &ctx, "pitch", "+0");
+        frame(&mut app, &ctx, vec![moved(pitch)]);
+        click_pt(&mut app, &ctx, pitch);
+        frame(&mut app, &ctx, vec![egui::Event::Paste("1200".into())]);
+        let mods = egui::Modifiers::NONE;
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Enter, mods), key_up(egui::Key::Enter, mods)]);
+        frame(&mut app, &ctx, vec![]);
+        let ed = &app.sample_edits[&key];
+        assert_eq!(ed.pitch_cents, 1200.0);
+        assert_eq!(ed.stretch, 1.0);
+
+        let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        let strip = app.se_geom.expect("duration strip painted").strip;
+        let visible: Vec<_> = texts.iter().filter(|(s, r, clip)| {
+            (s.starts_with("source ") || s.starts_with("edited ")) && clip.contains_rect(*r)
+        }).collect();
+        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10s" && strip.contains_rect(*r)),
+            "the strip must paint the original time: {visible:?}");
+        assert!(visible.iter().any(|(s, r, _)| s == "edited 0.05s \u{b7} no stretch" && strip.contains_rect(*r)),
+            "the strip must distinguish the shorter rendered time from no stretch: {visible:?}");
+        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10s \u{b7} edited 0.05s \u{b7} no stretch \u{b7} +1200 ct"
+                && r.top() > strip.bottom()),
+            "the footer must show the same durations and stretch state alongside pitch: {visible:?}");
     }
 
     /// R4 half-two: "reset" restores pristine data AND pushes it (the
