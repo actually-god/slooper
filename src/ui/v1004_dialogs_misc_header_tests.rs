@@ -20,14 +20,10 @@
 //   (b) a known body ANCHOR sits within CAP px of the window top — any header
 //       row inserted between title bar and body pushes the anchor down and
 //       turns the pin red;
-//   (c) the window's key controls still paint (reachable);
-//   (d) windows whose content is environment-invariant keep their height and
-//       nothing is clipped below the window bottom. A CONTENT-SIZED window
-//       (`resizable(false)`) whose content carries a host-dependent string
-//       (the rename dialog's full-path caption) has NO fixed height — pinning
-//       one bakes the measuring host's temp-path length into the test and
-//       fails every other environment (PR #674's Linux screen: 104 px on CI
-//       `/tmp` vs the 114 px measured on a long dev scratch path).
+//   (c) the key controls still paint and the anchor fits inside the window.
+//       Don't pin total height for content-sized dialogs (`resizable(false)`):
+//       captions can wrap with the host's path and shared dialog styles can
+//       resize controls without adding a header row.
 // Family idiom: v594 header pins (band/offset ceilings) + v602 dialog seeds.
 //
 // Measured geometry (2026-12-15, identical on all three screens per surface):
@@ -107,9 +103,7 @@ fn v1004_find(t: &[(String, egui::Rect, egui::Rect)], win: egui::Rect, needle: &
 }
 
 /// One surface case: seed -> settle -> probe the header contract.
-/// `cap` = max px from the window top to the anchor galley's top; `fixed_h`
-/// = expected window height ONLY for a window whose content is
-/// environment-invariant (see the rename case for the counter-example);
+/// `cap` = max px from the window top to the anchor galley's top;
 /// `first_row` = needle of the body row that must ride directly under the
 /// title bar — the wrap-immune "no header grew" tripwire.
 #[allow(clippy::too_many_arguments)]
@@ -120,7 +114,6 @@ fn v1004_probe(
     title: &str,
     anchor: &str,
     cap: f32,
-    fixed_h: Option<f32>,
     controls: &[&str],
     first_row: Option<&str>,
 ) {
@@ -209,18 +202,10 @@ fn v1004_probe(
         );
     }
 
-    // (d) fixed-default windows keep their height; nothing clips out.
-    if let Some(h) = fixed_h {
-        assert!(
-            (win.height() - h).abs() <= 1.0,
-            "{label}: window height {} != default {h} at {sz:?} (a regrown header would stretch it)",
-            win.height()
-        );
-        assert!(
-            anchor_rect.max.y <= win.max.y + 0.5,
-            "{label}: anchor {anchor:?} clipped below the window bottom {win:?}"
-        );
-    }
+    assert!(
+        anchor_rect.max.y <= win.max.y + 0.5,
+        "{label}: anchor {anchor:?} clipped below the window bottom {win:?} at {sz:?}"
+    );
 
     eprintln!(
         "v1004 {label} {sz:?}: win {:.0}x{:.0} title +{:.1}..{:.1} first-body +{:.1} first-row-gap {} anchor[{anchor:?}] +{anchor_off:.1} (cap {cap:.0})",
@@ -275,16 +260,6 @@ fn v1004_rename_asset_single_header_row() {
             // sharp, wrap-immune tripwire for this surface is the first-row
             // gap (a2) on the caption below.
             130.0,
-            // NO fixed height on purpose: this window is `resizable(false)`
-            // = content-sized (egui: "Not resizable, just takes the size of
-            // its contents"), and its content carries the sample's FULL path
-            // caption, whose wrapped line count depends on the host's temp
-            // path: CI `/tmp/...` = 1 line = 104 px, a long dev scratch path
-            // = 2 lines = 114 px. The old `Some(114.0)` baked the author's
-            // host in and failed the CI screen (PR #674, card t_72b4ec15).
-            // The regrown-header tripwire here is the anchor cap plus the
-            // wrap-immune first-row gap on the caption below.
-            None,
             &["Apply"],
             Some("kick.wav"),
         );
@@ -311,15 +286,14 @@ fn v1004_new_subfolder_single_header_row() {
             // regrew" with no header change). Gross-displacement ceiling;
             // the sharp tripwire is the first-row gap on the caption.
             130.0,
-            None,
             &["Create"],
             Some("samples"),
         );
     }
 }
 
-/// Set value dialog: ONE title row (the dynamic subject is already IN the
-/// title — family idiom); Apply rides the default 90 px window.
+/// Set value dialog: the title names the target; the value/unit note is the
+/// first body row. The shared dialog style can resize the content-sized window.
 #[test]
 fn v1004_set_value_dialog_single_header_row() {
     for (_, sz) in v1004_screens() {
@@ -333,9 +307,8 @@ fn v1004_set_value_dialog_single_header_row() {
             "Set value",
             "Apply",
             90.0,
-            Some(104.0),
             &["Apply"],
-            None,
+            Some("Enter applies, Esc cancels"),
         );
     }
 }
@@ -356,7 +329,6 @@ fn v1004_set_value_menu_single_header_row() {
             &title,
             "Create automation clip",
             72.0,
-            None,
             &["Create automation clip"],
             None,
         );
@@ -379,7 +351,6 @@ fn v1004_learn_knob_banner_is_first_body_row() {
             "Learn knob",
             "Bind knob:",
             50.0,
-            None,
             &["Bind knob:", "1. Move the knob"],
             None,
         );
@@ -401,7 +372,6 @@ fn v1004_command_palette_single_header_row() {
             "Enter run",
             "type to filter",
             50.0,
-            None,
             &["type to filter"],
             None,
         );
@@ -424,7 +394,6 @@ fn v1004_window_menu_single_header_row() {
             "window menu",
             "close this window",
             240.0,
-            None,
             &["close this window"],
             None,
         );
@@ -457,7 +426,6 @@ fn v1004_igraph_config_row_rides_below_title() {
             "Instance routing",
             "Refresh",
             50.0,
-            None,
             &["Refresh"],
             Some("Refresh"),
         );
@@ -480,7 +448,6 @@ fn v1004_drums_commit_single_header_row() {
             "drums: commit to track",
             "OK",
             70.0,
-            None,
             &["OK"],
             None,
         );
