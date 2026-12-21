@@ -1312,10 +1312,10 @@ fn v173_surface_roster_scan() {
 
 /// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
 /// `v173_hover_program_scan` skips them (module doc, known scope limits), so
-/// this sibling pin counts every production `Slider::new(` / `DragValue::new(`
-/// in ui.rs and the shared sample tools. It requires `on_hover_text`/`on_hover`
-/// within a 25-line window from the constructor. The exemption set is
-/// intentionally EMPTY: a new unhovered slider is a regression.
+/// this sibling pin counts production `Slider::new(` / `DragValue::new(`
+/// in ui.rs and the shared sample tools and envelope renderers. It requires
+/// `on_hover_text`/`on_hover` within a 25-line window from the constructor.
+/// The exemption set is intentionally EMPTY: an unhovered slider is a regression.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
     let raw = include_str!("../ui.rs");
@@ -1323,10 +1323,15 @@ fn v581_slider_dragvalue_hover_scan() {
         Some(i) => &raw[..i],
         None => raw,
     };
-    let mut sites = 0usize;
     let mut gaps: Vec<String> = Vec::new();
-    for (file, src) in [("ui.rs", prod), ("sample_header_tools.rs", include_str!("sample_header_tools.rs"))] {
+    for (file, src, floor) in [
+        // v1141 and v1142 moved three pitch/bend and four envelope sites out of ui.rs.
+        ("ui.rs", prod, 37 - 3 - 4),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 2),
+        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
+    ] {
         let lines: Vec<&str> = src.lines().collect();
+        let mut sites = 0usize;
         for (i, l) in lines.iter().enumerate() {
             if l.trim_start().starts_with("//") {
                 continue;
@@ -1340,10 +1345,8 @@ fn v581_slider_dragvalue_hover_scan() {
                 gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
             }
         }
+        assert!(sites >= floor, "{file}: slider scan found only {sites} sites — broken scan");
     }
-    // v1141: three inline pitch/bend sites became one shared cents widget.
-    // The floor still catches a scan that stopped matching a widget family.
-    assert!(sites >= 35, "slider scan found only {sites} sites — broken scan");
     assert!(
         gaps.is_empty(),
         "Slider/DragValue without hover text (v581: add on_hover_text naming what it does + range/gesture):\n{}",
