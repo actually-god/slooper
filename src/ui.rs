@@ -1510,11 +1510,67 @@ struct SeGeom {
     fi_mid: egui::Pos2,
     fo_x: f32,
     fo_mid: egui::Pos2,
-    /// A zero-length fade has no grabbable handle — hit-testing and
-    /// painting agree only through these flags.
+    /// A zero-length fade has no painted or grabbable handle.
     fi_active: bool,
     fo_active: bool,
     stretch_x: f32,
+}
+
+impl SeGeom {
+    fn fade_endpoints(&self) -> [egui::Pos2; 2] {
+        let r = crate::kit::SAMPLE_FADE_RING_R;
+        let y = self.rect.min.y + r;
+        let span = self.rect.shrink(r).x_range();
+        let fi_x = span.clamp(self.fi_x);
+        let fo_x = span.clamp(self.fo_x);
+        // Stagger only when the rings would overlap. Keep x on the time
+        // axis, so the displaced ring still drags from its own time.
+        let clearance = 2.0 * r + 1.0; // Outer diameters plus the existing 1 pt stroke.
+        let fo_y = if self.fi_active && self.fo_active && (fi_x - fo_x).abs() < clearance {
+            y + clearance
+        } else {
+            y
+        };
+        [egui::pos2(fi_x, y), egui::pos2(fo_x, fo_y)]
+    }
+
+    fn separate_fade_shapes(&mut self) {
+        use crate::kit::{SAMPLE_FADE_DOT_R, SAMPLE_FADE_RING_R};
+        let [fi, fo] = self.fade_endpoints();
+        let frame = self.rect.shrink(SAMPLE_FADE_DOT_R);
+        let place = |pos, other| {
+            let pos = frame.clamp(pos);
+            let neighbors = [
+                self.fi_active.then_some((fi, SAMPLE_FADE_RING_R)),
+                self.fo_active.then_some((fo, SAMPLE_FADE_RING_R)),
+                other,
+            ];
+            let clearance = |r| r + SAMPLE_FADE_DOT_R + 1.0;
+            let clear = |p: egui::Pos2| neighbors.into_iter().flatten()
+                .all(|(c, r)| (c - p).length_sq() >= clearance(r) * clearance(r));
+            // Preserve the gain (Y). Only move a dot when a neighbor
+            // obscures it; try the nearest clear side of each neighbor.
+            if clear(pos) { return pos; }
+            neighbors.into_iter().flatten()
+                .flat_map(|(c, r)| [c.x - clearance(r), c.x + clearance(r)])
+                .map(|x| egui::pos2(frame.x_range().clamp(x), pos.y))
+                .filter(|&p| clear(p))
+                .min_by(|a, b| (a.x - pos.x).abs().total_cmp(&(b.x - pos.x).abs()))
+                .unwrap_or(pos)
+        };
+        self.fi_mid = place(self.fi_mid, None);
+        self.fo_mid = place(self.fo_mid, self.fi_active.then_some((self.fi_mid, SAMPLE_FADE_DOT_R)));
+    }
+
+    fn fade_targets(&self) -> impl Iterator<Item = (SeDragKind, egui::Pos2, egui::Color32, bool)> {
+        let [fi, fo] = self.fade_endpoints();
+        [
+            (self.fi_active, (SeDragKind::FadeIn, fi, COL_SE_FI, true)),
+            (self.fo_active, (SeDragKind::FadeOut, fo, COL_SE_FO, true)),
+            (self.fi_active, (SeDragKind::FadeInShape, self.fi_mid, COL_SE_FI, false)),
+            (self.fo_active, (SeDragKind::FadeOutShape, self.fo_mid, COL_SE_FO, false)),
+        ].into_iter().filter_map(|(active, target)| active.then_some(target))
+    }
 }
 
 /// A clip being dragged on the timeline. Dragging a clip that is part of a
@@ -2136,10 +2192,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             )
             .clicked()
     {
-        for k in 0..MAX_LOOPS {
-            app.backend.engine.set_track_solo(k, false);
-        }
-        app.status = "all solos cleared".to_string();
+        app.unsolo_all();
         ui.close();
     }
     // v219 (CLIP-XF): the curve for SAME-LANE clip overlaps on this track.
@@ -9468,6 +9521,16 @@ impl App {
 
     // ---- selection + clipboard ------------------------------------------------
 
+    /// Clear every track's solo (the audition filter turns off; mutes, levels
+    /// and routing untouched). ONE seam for the track-head menu item and the
+    /// main-toolbar icon (v1129).
+    fn unsolo_all(&mut self) {
+        for k in 0..MAX_LOOPS {
+            self.backend.engine.set_track_solo(k, false);
+        }
+        self.status = "all solos cleared".to_string();
+    }
+
     /// Ctrl+A: select every placed clip on every configured track.
     fn select_all_clips(&mut self) {
         let mut ids = Vec::new();
@@ -11907,19 +11970,15 @@ impl App {
                 // fades as translucent curves ON the waveform
                 let fin_s = (ed.fade_in_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
                 let fout_s = (ed.fade_out_ms.max(0.0) as f64 * sr / 1000.0).min(out_len as f64);
-                // The endpoint handle positions are derived in `se_hit`
-                // from `fi_x`/`fo_x`; only the shape grips need storing.
                 let fi_mid = if fin_s > 0.0 {
-                    let (_end, b) = se_paint_fade(ui, rect, rect.min.x, x_of(fin_s), ed.fade_in, true, COL_SE_FI);
-                    b
+                    se_paint_fade(ui, rect, rect.min.x, x_of(fin_s), ed.fade_in, true, COL_SE_FI)
                 } else {
-                    egui::pos2(rect.min.x, rect.min.y + 2.0)
+                    rect.min
                 };
                 let fo_mid = if fout_s > 0.0 {
-                    let (_end, b) = se_paint_fade(ui, rect, x_of(out_len as f64 - fout_s), x_of(out_len as f64), ed.fade_out, false, COL_SE_FO);
-                    b
+                    se_paint_fade(ui, rect, x_of(out_len as f64 - fout_s), x_of(out_len as f64), ed.fade_out, false, COL_SE_FO)
                 } else {
-                    egui::pos2(rect.max.x, rect.min.y + 2.0)
+                    rect.right_top()
                 };
                 // ---- stretch strip ----------------------------------------
                 p.rect_filled(strip, 0.0, COL_SE_STRIP_BG);
@@ -11979,7 +12038,7 @@ impl App {
                     egui::FontId::proportional(9.0),
                     COL_SE_READOUT,
                 );
-                let geom = SeGeom {
+                let mut geom = SeGeom {
                     rect,
                     strip,
                     fi_x: x_of(fin_s),
@@ -11990,6 +12049,16 @@ impl App {
                     fo_active: fout_s > 0.0,
                     stretch_x,
                 };
+                geom.separate_fade_shapes();
+                for (_, center, color, ring) in geom.fade_targets() {
+                    if ring {
+                        p.circle_filled(center, 4.5, color);
+                        p.circle(center, crate::kit::SAMPLE_FADE_RING_R, egui::Color32::TRANSPARENT,
+                            egui::Stroke::new(1.0, color.linear_multiply(0.5)));
+                    } else {
+                        p.circle_filled(center, crate::kit::SAMPLE_FADE_DOT_R, color.linear_multiply(0.9));
+                    }
+                }
                 // ---- gestures -------------------------------------------------
                 // A handle owns the gesture only if the primary press hit it.
                 // Use that event's position, not a later move in this frame.
@@ -12231,14 +12300,10 @@ impl App {
                         env_apply_all = true;
                     }
                 });
+                // ---- End sample envelope.
                 ui.separator();
-                ui.label(format!(
-                    "source {:.2} s > {:.2} s \u{b7} \u{d7}{:.2} \u{b7} {:+.0} ct",
-                    src_len as f64 / sr,
-                    out_len as f64 / sr,
-                    ed.stretch,
-                    ed.pitch_cents
-                ));
+                let (source, edited) = se_strip_captions(src_len as f64 / sr, out_len as f64 / sr, ed.stretch);
+                ui.label(format!("{source} \u{b7} {edited} \u{b7} {:+.0} ct", ed.pitch_cents));
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
                     ui.add(egui::TextEdit::singleline(&mut self.se_name).desired_width(140.0))
@@ -12317,10 +12382,10 @@ impl App {
         let dragging = self.se_drag.is_some() && self.sample_edit_win.as_deref() == Some(key);
         let pending = self.se_defer.as_deref() == Some(key);
         if ed != cur {
-            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+            let Some(asset_idx) = self.assets.iter().position(|a| a.path.to_string_lossy() == key) else {
                 return;
             };
-            let aname = asset.name.clone();
+            let aname = self.assets[asset_idx].name.clone();
             self.sample_edits.insert(key.to_string(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
@@ -12399,11 +12464,31 @@ impl App {
                 if ed.loop_on != cur.loop_on {
                     v.push(format!("loop {}", if ed.loop_on { "on" } else { "off" }));
                 }
-                if (ed.attack_offset_ms - cur.attack_offset_ms).abs() > 0.01 {
-                    v.push(format!("attack skip {:.0} ms", ed.attack_offset_ms));
-                }
-                if (ed.tail_cut_ms - cur.tail_cut_ms).abs() > 0.01 {
-                    v.push(format!("tail cut {:.0} ms", ed.tail_cut_ms));
+                let attack_changed = (ed.attack_offset_ms - cur.attack_offset_ms).abs() > 0.01;
+                let tail_changed = (ed.tail_cut_ms - cur.tail_cut_ms).abs() > 0.01;
+                if attack_changed || tail_changed {
+                    let trim = crate::synth::HostTrim {
+                        attack_ms: ed.attack_offset_ms,
+                        tail_ms: ed.tail_cut_ms,
+                    };
+                    // Use the post-render buffer at the playback rate (not
+                    // the source duration or the editor's render-rate floor).
+                    let rate = if self.sample_rate == 0 { 48_000 } else { self.sample_rate };
+                    let effective = (!heavy || !dragging)
+                        .then(|| trim.effective_ms(self.assets[asset_idx].data.len(), f64::from(rate)));
+                    let echo = |label, request: f32, effective: Option<f64>| match effective {
+                        Some(ms) if (ms - f64::from(request)).abs() > 1e-6 => {
+                            format!("{label} {request:.0} ms requested ({ms:.2} ms effective)")
+                        }
+                        Some(_) => format!("{label} {request:.0} ms"),
+                        None => format!("{label} {request:.0} ms requested"),
+                    };
+                    if attack_changed {
+                        v.push(echo("attack skip", trim.attack_ms, effective.map(|(attack, _)| attack)));
+                    }
+                    if tail_changed {
+                        v.push(echo("tail cut", trim.tail_ms, effective.map(|(_, tail)| tail)));
+                    }
                 }
                 // v1075: the envelope rows share the commit home, so they
                 // share the verb family (auto = unset, named as such).
@@ -31987,7 +32072,7 @@ const COL_SE_READOUT: egui::Color32 = egui::Color32::from_gray(150);
 /// trapezoids at low alpha (the v26 automation lesson: never a single
 /// convex_polygon — its fan triangulation lenses white on concave curves;
 /// unfeathered trapezoids also keep the alpha perfectly even), so the
-/// waveform clearly shows through. Returns (endpoint handle, mid grip).
+/// waveform clearly shows through. Returns the unadjusted shape midpoint.
 fn se_paint_fade(
     ui: &egui::Ui,
     canvas: egui::Rect,
@@ -31996,7 +32081,7 @@ fn se_paint_fade(
     curve: SeCurve,
     fade_in: bool,
     col: egui::Color32,
-) -> (egui::Pos2, egui::Pos2) {
+) -> egui::Pos2 {
     let p = ui.painter();
     let top = canvas.min.y + 2.0;
     let bot = canvas.max.y - 2.0;
@@ -32030,30 +32115,7 @@ fn se_paint_fade(
             egui::Stroke::new(1.4, col.linear_multiply(0.85)),
         );
     }
-    // Endpoint handle sits at the curve's FULL-gain corner; the shape grip
-    // rides the curve at its midpoint (vertical drag morphs the shape).
-    let end = if fade_in {
-        egui::pos2(x1, gain_y(1.0))
-    } else {
-        egui::pos2(x0, gain_y(1.0))
-    };
-    let grip = egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)));
-    // v592 (card t_b6920f1f): the handle's 6.5 px ring used to bleed 4.5 px
-    // above the canvas (into the header gap). PAINT it with the ring's top
-    // on the canvas edge - the hit-test (`se_hit`, radius 10) still reads
-    // the true `end`, 4.5 px away at most.
-    let shown = egui::pos2(
-        end.x.clamp(canvas.min.x + 6.5, canvas.max.x - 6.5),
-        end.y.max(canvas.min.y + 6.5),
-    );
-    p.circle_filled(shown, 4.5, col);
-    p.circle(shown, 6.5, egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, col.linear_multiply(0.5)));
-    p.circle_filled(
-        egui::pos2(grip.x.clamp(canvas.min.x + 3.0, canvas.max.x - 3.0), grip.y),
-        3.0,
-        col.linear_multiply(0.9),
-    );
-    (end, grip)
+    egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)))
 }
 
 /// Flat is a fade-only curve. Legacy stored Flat bends render as Linear;
@@ -32105,15 +32167,18 @@ fn se_paint_bend_preview(ui: &mut egui::Ui, ed: &SampleEdit) {
     });
 }
 
-/// v1096 (card t_00aca723): the stretch strip's two labeled captions as
-/// `(source, edited)`: `source 1.23s` and `edited 0.61s  x0.50`; an unstretched
-/// sample reads `edited 1.23s  x1.00 = source`.
+/// Source and rendered durations are measurements; stretch is only one
+/// setting that affects the rendered length (along with pitch and ping-pong).
 fn se_strip_captions(src_s: f64, edited_s: f64, stretch: f32) -> (String, String) {
-    let eq = (stretch - 1.0).abs() < 0.005 && (edited_s - src_s).abs() < 0.005;
-    let tail = if eq { " = source" } else { "" };
+    let eq = if edited_s == src_s { " = source" } else { "" };
+    let stretch = if stretch == 1.0 {
+        "no stretch".to_owned()
+    } else {
+        format!("stretch \u{d7}{stretch:.2}")
+    };
     (
         format!("source {src_s:.2}s"),
-        format!("edited {edited_s:.2}s  \u{d7}{stretch:.2}{tail}"),
+        format!("edited {edited_s:.2}s{eq} \u{b7} {stretch}"),
     )
 }
 
@@ -32164,25 +32229,18 @@ fn se_strip_labels(
     (rd, src)
 }
 
-/// v63: hit-test the sample canvas handles in priority order — explicit
-/// handle dots first, then the stretch marker. v1103: the pitch line and
-/// the bend-sweep dots are gone (the Pitch bend group owns pitch/bend
-/// now), so the canvas has no pitch/bend hit targets.
+/// Pick the nearest painted fade center within its existing grab radius.
+/// Target order breaks exact ties; the stretch strip keeps its own hit band.
 fn se_hit(g: &SeGeom, pos: egui::Pos2) -> Option<SeDragKind> {
-    let near = |p: egui::Pos2, r: f32| (pos - p).length() <= r;
-    let fi_end = egui::pos2(g.fi_x, g.rect.min.y + 2.0);
-    let fo_end = egui::pos2(g.fo_x, g.rect.min.y + 2.0);
-    if g.fi_active && near(fi_end, 10.0) {
-        return Some(SeDragKind::FadeIn);
-    }
-    if g.fo_active && near(fo_end, 10.0) {
-        return Some(SeDragKind::FadeOut);
-    }
-    if g.fi_active && near(g.fi_mid, 9.0) {
-        return Some(SeDragKind::FadeInShape);
-    }
-    if g.fo_active && near(g.fo_mid, 9.0) {
-        return Some(SeDragKind::FadeOutShape);
+    let fade = g.fade_targets()
+        .filter_map(|(kind, center, _, ring)| {
+            let distance = (pos - center).length_sq();
+            let limit = if ring { 10.0 * 10.0 } else { 9.0 * 9.0 };
+            (distance <= limit).then_some((kind, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    if let Some((kind, _)) = fade {
+        return Some(kind);
     }
     if pos.y >= g.strip.min.y - 3.0
         && pos.y <= g.strip.max.y + 3.0
@@ -82837,18 +82895,19 @@ mod tests {
         }
     }
 
-    /// v1096: the strip carries LABELED durations + the explicit ratio, and
-    /// equality is spelled out; shortened/lengthened captions carry no
-    /// equality tail.
+    /// v1096: the strip labels both durations. v1157 keeps stretch separate
+    /// from the duration comparison, even when other edits cancel its effect.
     #[test]
     fn v1096_stretch_strip_captions_are_labeled() {
         let (s, e) = se_strip_captions(1.234, 1.234, 1.0);
         assert_eq!(s, "source 1.23s");
-        assert_eq!(e, "edited 1.23s  \u{d7}1.00 = source");
+        assert_eq!(e, "edited 1.23s = source \u{b7} no stretch");
         let (_, e) = se_strip_captions(1.0, 0.5, 0.5);
-        assert_eq!(e, "edited 0.50s  \u{d7}0.50");
+        assert_eq!(e, "edited 0.50s \u{b7} stretch \u{d7}0.50");
         let (_, e) = se_strip_captions(1.0, 2.0, 2.0);
-        assert_eq!(e, "edited 2.00s  \u{d7}2.00");
+        assert_eq!(e, "edited 2.00s \u{b7} stretch \u{d7}2.00");
+        let (_, e) = se_strip_captions(1.0, 1.0, 2.0);
+        assert_eq!(e, "edited 1.00s = source \u{b7} stretch \u{d7}2.00");
         // painted in the real window at the default open
         let mut app = headless_app("v1096cap");
         let ctx = egui::Context::default();
@@ -82856,9 +82915,40 @@ mod tests {
         let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
         assert!(texts.iter().any(|(t, _, _)| t.starts_with("source ") && t.ends_with('s')), "source caption painted");
         assert!(
-            texts.iter().any(|(t, _, _)| t.starts_with("edited ") && t.contains("\u{d7}1.00 = source")),
-            "edited caption with ratio + equality painted"
+            texts.iter().any(|(t, _, _)| t == "edited 0.10s = source \u{b7} no stretch"),
+            "edited caption with equality and stretch state painted"
         );
+    }
+
+    #[test]
+    fn v1157_pitch_only_duration_readouts_say_no_stretch() {
+        let mut app = headless_app("v1157-stretch-readout");
+        app.sample_rate = 48_000;
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1157-stretch-readout");
+        let pitch = se_value_pos(&mut app, &ctx, "pitch", "+0");
+        frame(&mut app, &ctx, vec![moved(pitch)]);
+        click_pt(&mut app, &ctx, pitch);
+        frame(&mut app, &ctx, vec![egui::Event::Paste("1200".into())]);
+        let mods = egui::Modifiers::NONE;
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Enter, mods), key_up(egui::Key::Enter, mods)]);
+        frame(&mut app, &ctx, vec![]);
+        let ed = &app.sample_edits[&key];
+        assert_eq!(ed.pitch_cents, 1200.0);
+        assert_eq!(ed.stretch, 1.0);
+
+        let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
+        let strip = app.se_geom.expect("duration strip painted").strip;
+        let visible: Vec<_> = texts.iter().filter(|(s, r, clip)| {
+            (s.starts_with("source ") || s.starts_with("edited ")) && clip.contains_rect(*r)
+        }).collect();
+        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10s" && strip.contains_rect(*r)),
+            "the strip must paint the original time: {visible:?}");
+        assert!(visible.iter().any(|(s, r, _)| s == "edited 0.05s \u{b7} no stretch" && strip.contains_rect(*r)),
+            "the strip must distinguish the shorter rendered time from no stretch: {visible:?}");
+        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10s \u{b7} edited 0.05s \u{b7} no stretch \u{b7} +1200 ct"
+                && r.top() > strip.bottom()),
+            "the footer must show the same durations and stretch state alongside pitch: {visible:?}");
     }
 
     /// R4 half-two: "reset" restores pristine data AND pushes it (the
@@ -83238,9 +83328,98 @@ mod tests {
         }
     }
 
+    /// Find the existing colored duration handle or shape dot in a real frame.
+    fn v1154_fade_target(
+        app: &mut App, ctx: &egui::Context, fill: egui::Color32, radius: f32,
+    ) -> egui::Pos2 {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let canvas = app.se_geom.expect("waveform paints").rect;
+        let targets: Vec<_> = out.shapes.iter().filter_map(|cs| match &cs.shape {
+            egui::Shape::Circle(c) if c.fill == fill && c.radius == radius && canvas.contains(c.center) => {
+                Some((c.center, cs.clip_rect))
+            }
+            _ => None,
+        }).collect();
+        out.textures_delta.clear();
+        assert_eq!(targets.len(), 1, "one painted target for {fill:?}, radius {radius}: {targets:?}");
+        let (p, clip) = targets[0];
+        let outer = if radius == 4.5 { crate::kit::SAMPLE_FADE_RING_R } else { radius };
+        let bounds = egui::Rect::from_center_size(p, egui::Vec2::splat(2.0 * outer));
+        assert!(canvas.contains_rect(bounds) && clip.contains_rect(bounds),
+            "painted target {bounds:?} must stay inside the waveform and the window clip");
+        p
+    }
+
+    #[test]
+    fn v1154_sample_meeting_fade_rings_drag_independently() {
+        let mut app = headless_app("v1154-meeting-fades");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let key = v63_open_editor(&mut app, &ctx, "v1154-meeting-fades"); // 4,800 frames at 48 kHz
+        let before = SampleEdit { fade_in_ms: 50.0, fade_out_ms: 50.0, ..Default::default() };
+        for (fade_in, color, dx) in [(true, COL_SE_FI, -65.0), (false, COL_SE_FO, 65.0)] {
+            app.sample_edits.insert(key.clone(), before.clone());
+            app.se_apply(&key);
+            // Each run starts from the collision, not after the other ring moved away.
+            let other_color = if fade_in { COL_SE_FO } else { COL_SE_FI };
+            let other = v1154_fade_target(&mut app, &ctx, other_color, 4.5);
+            let from = v1154_fade_target(&mut app, &ctx, color, 4.5);
+            assert!((from - other).length() >= 13.0, "both meeting rings remain visible: {from:?}, {other:?}");
+            v63_drag(&mut app, &ctx, from, from + egui::vec2(dx, 0.0));
+            let after = &app.sample_edits[&key];
+            let (ms, expected) = if fade_in {
+                (after.fade_in_ms, SampleEdit { fade_in_ms: after.fade_in_ms, ..before.clone() })
+            } else {
+                (after.fade_out_ms, SampleEdit { fade_out_ms: after.fade_out_ms, ..before.clone() })
+            };
+            assert!((35.0..45.0).contains(&ms), "drag shortens the picked ring only (fade_in={fade_in}): {ms}");
+            assert_eq!(*after, expected, "all other edit fields stay fixed");
+        }
+    }
+
+    #[test]
+    fn v1154_sample_short_flat_shape_dots_drag_independently() {
+        let mut app = headless_app("v1154-flat-fades");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let key = v63_open_editor(&mut app, &ctx, "v1154-flat-fades");
+        let before = SampleEdit {
+            fade_in_ms: 2.0, fade_out_ms: 2.0, fade_in: SeCurve::Flat, fade_out: SeCurve::Flat,
+            ..Default::default()
+        };
+        for (fade_in, color) in [(true, COL_SE_FI), (false, COL_SE_FO)] {
+            for toward_ring in [0.0, 2.5] {
+                app.sample_edits.insert(key.clone(), before.clone());
+                app.se_apply(&key);
+                let ring = v1154_fade_target(&mut app, &ctx, color, 4.5);
+                let dot = v1154_fade_target(&mut app, &ctx, color.linear_multiply(0.9), 3.0);
+                // The inner edge of the dot sits within the ring's grab
+                // radius too. The nearest center wins, not the ring's priority.
+                let from = dot + (ring - dot).normalized() * toward_ring;
+                if toward_ring > 0.0 {
+                    assert!(from.distance(ring) <= 10.0, "fixture exercises overlapping grab areas");
+                }
+                v63_drag(&mut app, &ctx, from, from + egui::vec2(0.0, 65.0));
+                let after = &app.sample_edits[&key];
+                let (curve, expected) = if fade_in {
+                    (after.fade_in, SampleEdit { fade_in: after.fade_in, ..before.clone() })
+                } else {
+                    (after.fade_out, SampleEdit { fade_out: after.fade_out, ..before.clone() })
+                };
+                assert_ne!(curve, SeCurve::Flat, "vertical drag morphs the picked Flat dot (fade_in={fade_in}): {after:?}");
+                assert_eq!(*after, expected, "vertical shape drag cannot change a duration or the other fade");
+            }
+        }
+    }
+
     /// v592: the pure strip-caption layout never lets a caption touch the
-    /// marker, the source tick, the other caption, or leave the strip, for the
-    /// whole marker / tick travel at both a wide and a narrow strip.
+    /// marker, the source tick, the other caption, or leave the strip, for
+    /// the whole marker / tick travel at both a wide and a narrow strip.
     #[test]
     fn v592_strip_labels_layout_total() {
         for w in [666.0f32, 546.0, 300.0] {
@@ -107028,6 +107207,40 @@ mod tests {
         // earlier — FRAME-exact host behavior, pinned.
         assert_eq!(e, 4415.0, "8 ms @48k ends at len-1-384 + host clamp");
         v198_host_clear();
+    }
+
+    #[test]
+    fn v1159_se_trim_echo_matches_sampler_window() {
+        let (mut app, ctx, key) = v198_open_editor("v1159trim");
+        app.sample_rate = 48_000;
+        let idx = app.assets.iter().position(|a| a.path.to_string_lossy() == key).unwrap();
+        let (mut start, mut end) = (0.0, 0.0);
+        let mut echoed = Vec::new();
+        for (row, label) in [(1, "tail cut"), (0, "attack skip")] {
+            let value = v198_trim_values(&mut app, &ctx)[row];
+            click_pt(&mut app, &ctx, value);
+            type_into_focused(&mut app, &ctx, "500");
+            let ed = &app.sample_edits[&key];
+            assert_eq!([ed.attack_offset_ms, ed.tail_cut_ms][row], 500.0);
+            // The null backend doesn't consume SetProject. Give the host
+            // the actual frame-produced buffers, not a synthetic length.
+            let len = app.assets[idx].data.len();
+            assert_eq!(len, 4800, "the fixture must be 100 ms at 48 kHz");
+            crate::synth::set_host_assets(
+                Arc::new(app.assets.iter().map(|a| a.data.clone()).collect()), app.sample_rate,
+            );
+            assert_eq!((crate::synth::HOST.load_trim)(idx as u32, &mut start, &mut end), 1);
+            let frames = if row == 1 { len as f64 - 1.0 - end } else { start };
+            let ms = frames / 48.0;
+            assert!(ms < 100.0);
+            echoed.push((app.status.clone(), format!("{label} 500 ms requested ({ms:.2} ms effective)")));
+        }
+        v198_host_clear();
+        crate::synth::set_host_assets(Arc::new(vec![]), 48_000);
+        assert_eq!(start, 0.0, "the capped tail leaves no room for attack skip");
+        for (status, expected) in echoed {
+            assert!(status.contains(&expected), "expected {expected:?}, got {status:?}");
+        }
     }
 
     #[test]
@@ -132875,6 +133088,7 @@ mod tests {
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
     include!("ui/v1128_toolbar_add_lane_tests.rs");
     include!("ui/v1130_toolbar_remove_lane_tests.rs");
+    include!("ui/v1129_toolbar_unsolo_all_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
