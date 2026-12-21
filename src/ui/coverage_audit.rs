@@ -1322,16 +1322,15 @@ fn v581_slider_dragvalue_hover_scan() {
         Some(i) => &raw[..i],
         None => raw,
     };
-    let mut sites = 0usize;
     let mut gaps: Vec<String> = Vec::new();
     for (file, src, floor) in [
-        // Four inline envelope constructors and the stretch slider moved out of ui.rs.
-        ("ui.rs", prod, 37 - 4 - 1),
+        // Three pitch/bend sites, four envelope sites and the stretch slider moved out of ui.rs.
+        ("ui.rs", prod, 37 - 3 - 4 - 1),
         ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
-        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 2),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 3),
     ] {
         let lines: Vec<&str> = src.lines().collect();
-        let before = sites;
+        let mut sites = 0usize;
         for (i, l) in lines.iter().enumerate() {
             if l.trim_start().starts_with("//") {
                 continue;
@@ -1345,7 +1344,7 @@ fn v581_slider_dragvalue_hover_scan() {
                 gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
             }
         }
-        assert!(sites - before >= floor, "{file}: slider scan found only {} sites — broken scan", sites - before);
+        assert!(sites >= floor, "{file}: slider scan found only {sites} sites — broken scan");
     }
     assert!(
         gaps.is_empty(),
