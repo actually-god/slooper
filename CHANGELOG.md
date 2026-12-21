@@ -105,6 +105,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **More room for controls in smaller windows.** Settings, the asset rack,
+  built-in synth editors, and hosted plugin parameter windows use fewer
+  header rows; the mixer, sample editor, MIDI Bindings, and MIDI Monitor
+  scroll when their controls don't fit. Open Master Out and Drum Machine
+  from the Windows menu, and use **Rescan Plugins** in Mixer Chain rather
+  than the synth picker.
+
 - **The full test script now runs the live-audio slow-tier test.** `scripts/test-full.sh` gained an e2e slow-tier step, so the live-JACK routing test (`e2e_v186_rt_fanout_live_mix`) is no longer skipped by every gate. It runs when an audio server is up, and the step says plainly when it was skipped because none was.
 - **Overdrive and Pitch Shifter use less CPU.** Overdrive runs about 20% faster and Pitch Shifter about 5% faster (measured per sample); their sound is bit-for-bit unchanged. Dead code and redundant `unsafe` blocks were also removed from the bundled effect scripts.
 - **New clips follow the project's tempo-follow default.** Recorded takes,
