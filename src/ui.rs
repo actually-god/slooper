@@ -1487,16 +1487,16 @@ enum SeDragKind {
     FadeOut,
     /// Fade-out curve midpoint shape grip.
     FadeOutShape,
-    /// Stretch-strip marker: horizontal drag = output length.
+    /// Stretch-strip marker: horizontal drag adjusts the stretch ratio.
     Stretch,
 }
 
-/// v63: an active sample-canvas drag: which affordance plus the edit at
-/// press time (the stretch gesture is multiplicative, so it computes from
-/// the grabbed value, never the live one).
+/// v63: the active sample-canvas affordance. Stretch uses the original
+/// pointer x and ratio so neither the grab offset nor later frames move its origin.
 struct SeDrag {
     kind: SeDragKind,
-    e0: SampleEdit,
+    start_x: f32,
+    stretch0: f32,
 }
 
 /// v63: the canvas geometry painted by the last frame, in screen points.
@@ -12067,6 +12067,7 @@ impl App {
                         p.circle_filled(center, crate::kit::SAMPLE_FADE_DOT_R, color.linear_multiply(0.9));
                     }
                 }
+                let stretch_range = 0.25_f32..=4.0;
                 // ---- gestures -------------------------------------------------
                 let primary = egui::PointerButton::Primary;
                 let release = ui.input(|i| {
@@ -12082,8 +12083,8 @@ impl App {
                         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
                         _ => None,
                     }));
-                    if let Some(kind) = press.and_then(|pos| se_hit(&geom, pos)) {
-                        self.se_drag = Some(SeDrag { kind, e0: ed.clone() });
+                    if let Some((pos, kind)) = press.and_then(|pos| se_hit(&geom, pos).map(|kind| (pos, kind))) {
+                        self.se_drag = Some(SeDrag { kind, start_x: pos.x, stretch0: ed.stretch });
                     }
                 }
                 let drag_pos = if let Some(pos) = release {
@@ -12116,21 +12117,21 @@ impl App {
                             ed.fade_out = se_shape_at(g);
                         }
                         SeDragKind::Stretch => {
-                            // Multiplicative from the grabbed value: the
-                            // marker's x is the target OUTPUT length; the
-                            // pitch stage is untouched during this drag,
-                            // so scaling `stretch` by target/current lands
-                            // the exact target regardless of pitch state.
-                            // v1096: only the LOW end clamps to the
-                            // canvas. At x1 the marker sits ON the right
-                            // edge (domain = max(source, edited)), so the
-                            // old upper clamp trapped the drag and
-                            // lengthening was unreachable by gesture.
-                            // The drag keeps tracking past the edge; the
-                            // x4 cap below still bounds the result.
-                            let target = t_of(pos.x.max(rect.min.x)).max(domain * 0.01);
-                            let f = target / (out_len.max(1) as f64);
-                            ed.stretch = (drag.e0.stretch as f64 * f).clamp(0.25, 4.0) as f32;
+                            // The painted end stays on the measured duration axis.
+                            // For input, map each side of the grab logarithmically
+                            // to the slider limit, one point inside the viewport.
+                            let view = ui.ctx().viewport_rect();
+                            let left = view.left() + 1.0;
+                            let right = view.right() - 1.0;
+                            let dx = pos.x - drag.start_x;
+                            let (travel, limit) = if dx < 0.0 {
+                                (drag.start_x - left, *stretch_range.start())
+                            } else {
+                                (right - drag.start_x, *stretch_range.end())
+                            };
+                            let t = (dx.abs() / travel.max(1.0)).min(1.0);
+                            let start = drag.stretch0.clamp(*stretch_range.start(), *stretch_range.end());
+                            ed.stretch = if t == 1.0 { limit } else { start * (limit / start).powf(t) };
                         }
                     }
                 }
@@ -12140,7 +12141,7 @@ impl App {
                     self.se_drag = None;
                 }
                 let resp = resp.on_hover_text(
-                    "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} strip: grey tick = source end, blue marker = edited end (drag it left to shorten, right / past the edge to lengthen)",
+                    "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} strip: grey tick = source end, blue marker = edited end (drag left to shorten, right to lengthen)",
                 );
                 // Use the capture hit-test, including its overlap priority.
                 // Inert canvas leaves the cursor unclaimed.
@@ -12172,7 +12173,7 @@ impl App {
                     crate::kit::caption(ui, "stretch", false);
                     ui.add_sized(
                         [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
-                        egui::Slider::new(&mut ed.stretch, 0.25..=4.0)
+                        egui::Slider::new(&mut ed.stretch, stretch_range)
                             .logarithmic(true)
                             .text("\u{d7}")
                             .custom_formatter(|v, _| format!("{v:.2}"))
@@ -82891,8 +82892,7 @@ mod tests {
         ctx.global_style_mut(|s| s.animation_time = 0.0);
         let key = v63_open_editor(&mut app, &ctx, tag);
         assert_eq!(app.assets[0].data.len(), 4800, "100 ms source at 48 kHz");
-        // Seed the initial fade; the checkbox, stretch, and fade drag all
-        // go through the real app frame at the gesture audit viewport.
+        // Seed the initial fade, then toggle Keep pitch through the real UI.
         app.se_commit(&key, SampleEdit { fade_out_ms: 20.0, ..Default::default() }, false);
         let screen = egui::vec2(1080.0, 640.0);
         let paint = |app: &mut App, events| {
@@ -82925,9 +82925,12 @@ mod tests {
         paint(&mut app, vec![btn(keep_pitch, primary, false)]);
         assert!(!app.sample_edits[&key].preserve_pitch, "Keep pitch switched off");
 
-        let g = app.se_geom.expect("stretch strip paints");
-        let y = g.strip.center().y;
-        let short = drag(&mut app, egui::pos2(g.stretch_x - 5.0, y), egui::pos2(g.rect.center().x, y));
+        // Set up a known 50 ms buffer independently of the stretch gesture;
+        // this pin measures fade-out against the rendered end, not the drag scale.
+        let mut shortened = app.sample_edits[&key].clone();
+        shortened.stretch = 0.5;
+        app.se_commit(&key, shortened, false);
+        let short = paint(&mut app, vec![]);
         assert_eq!(app.assets[0].data.len(), 2400, "stretch committed 50 ms");
         assert_eq!(app.sample_edits[&key].fade_out_ms, 20.0);
 
@@ -83051,10 +83054,8 @@ mod tests {
         );
     }
 
-    /// v1096 (card t_00aca723): from x1 the strip marker sits ON the canvas
-    /// right edge; the old upper clamp made lengthening unreachable by the
-    /// gesture. Dragging it past the edge now lengthens, and left shortens -
-    /// both sides of x1 reachable, ratio inside the unchanged 0.25..=4 range.
+    /// A modest drag either way from x1 makes an intermediate edit in the
+    /// corresponding direction; the viewport endpoints are pinned by v1163.
     #[test]
     fn v1096_stretch_marker_reaches_both_sides_of_x1() {
         for (dx, longer) in [(70.0f32, true), (-70.0, false)] {
@@ -83067,7 +83068,7 @@ mod tests {
             v63_drag(&mut app, &ctx, from, egui::pos2(from.x + dx, from.y));
             let st = app.sample_edits[&key].stretch;
             if longer {
-                assert!(st > 1.05 && (0.25..=4.0).contains(&st), "dragged past the right edge lengthens: x{st}");
+                assert!(st > 1.05 && (0.25..=4.0).contains(&st), "dragged right lengthens: x{st}");
             } else {
                 assert!(st < 0.95 && (0.25..=4.0).contains(&st), "dragged left shortens: x{st}");
             }
