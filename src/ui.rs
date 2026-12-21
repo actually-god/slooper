@@ -7736,7 +7736,7 @@ impl App {
                 reset_text: None,
                 reset_hover: "",
                 compact: false,
-                label_width: crate::presetbar::LABEL_COL,
+                label_layout: crate::presetbar::PresetLabelLayout::Centered(crate::presetbar::LABEL_COL),
             };
             if let Some(act) = crate::presetbar::render(
                 ui,
@@ -9542,14 +9542,20 @@ impl App {
             self.status = format!("track selection cleared \u{b7} track {} stays active", keep + 1);
             return true;
         }
-        if !self.sel_clips.is_empty() {
-            let n = self.sel_clips.len();
-            self.sel_clips.clear();
-            self.sel_anchor = None;
-            self.status = format!("deselected {n} clip(s)");
-            return true;
+        self.deselect_clips()
+    }
+
+    /// v1122: the clip branch of Escape, shared with the toolbar Deselect
+    /// icon. Touches only `sel_clips` + `sel_anchor`; true when it cleared.
+    fn deselect_clips(&mut self) -> bool {
+        if self.sel_clips.is_empty() {
+            return false;
         }
-        false
+        let n = self.sel_clips.len();
+        self.sel_clips.clear();
+        self.sel_anchor = None;
+        self.status = format!("deselected {n} clip(s)");
+        true
     }
 
     /// True when the `(track, lane, clip)` id is in the selection.
@@ -12104,33 +12110,8 @@ impl App {
                     se_paint_bend_preview(ui, &ed);
                 });
                 ui.separator();
-                let fade_ui = |ui: &mut egui::Ui, label: &str, ms: &mut f32, c: &mut SeCurve| {
-                    ui.horizontal(|ui| {
-                        crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W);
-                        ui.add(
-                            egui::DragValue::new(ms)
-                                .range(0.0..=60_000.0)
-                                .speed(1.0)
-                                .suffix(" ms"),
-                        )
-                        // v178 (TS-023): the on-canvas fade handle is the
-                        // same edit — say so.
-                        .on_hover_text("fade length (drag the matching handle on the canvas for the same edit)");
-                        egui::ComboBox::from_id_salt(format!("se-curve-{label}"))
-                            .selected_text(c.name())
-                            .show_ui(ui, |ui| {
-                                for k in SeCurve::ALL {
-                                    if ui.selectable_label(*c == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
-                                        *c = k;
-                                    }
-                                }
-                            })
-                            .response
-                            .on_hover_text("fade curve shape: how the gain ramps");
-                    });
-                };
-                fade_ui(ui, "fade in", &mut ed.fade_in_ms, &mut ed.fade_in);
-                fade_ui(ui, "fade out", &mut ed.fade_out_ms, &mut ed.fade_out);
+                ui.horizontal(|ui| sample_header_tools::fade_in(ui, &mut ed, "fade in"));
+                ui.horizontal(|ui| sample_header_tools::fade_out(ui, &mut ed, "fade out"));
                 // ---- v198 (SAMP-LP-4, card t_38df95b4): loop section ----
                 // The LP-1/LP-2/LP-3 runtime fields per asset (SAMP-
                 // XFADE § 7's seam curve included). Every control writes
@@ -16176,17 +16157,24 @@ impl App {
                     // v178 (TS-023): 52 px of monospace silently loses a
                     // long pad name — a clipped row hovers its identity
                     // first (v87 law, kit::row_clipped detects).
-                    let nresp = ui.add_sized(
-                        [INSTR_NAME_W, INSTR_ROW_H],
-                        egui::Label::new(crate::kit::chip(pad.name.clone()))
-                            .selectable(false),
-                    );
+                    let nresp = ui.allocate_ui_with_layout(
+                        egui::vec2(INSTR_NAME_W, INSTR_ROW_H),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |cell| {
+                            cell.set_min_width(INSTR_NAME_W);
+                            cell.add(egui::Label::new(crate::kit::chip(pad.name.clone()))
+                                .selectable(false)
+                                .truncate()
+                                .show_tooltip_when_elided(false))
+                        },
+                    ).inner;
                     let base_tip = format!(
                         "kit pad {} \u{b7} sound, velocity and mute are \
                                  edited in this track's SYNTHS window",
                         p + 1
                     );
-                    let tip = if crate::kit::row_clipped(&nresp, ui) {
+                    let elided = nresp.intrinsic_size().is_some_and(|s| s.x > INSTR_NAME_W);
+                    let tip = if elided || crate::kit::row_clipped(&nresp, ui) {
                         format!("pad \u{201c}{}\u{201d}\n{base_tip}", pad.name)
                     } else {
                         base_tip
@@ -23748,7 +23736,7 @@ impl App {
     /// (ties round down); crossfade blends the two nearest samples by
     /// inverse distance. OS/asset drops while this window is open add
     /// samples (routed centrally at the top of `ui_root`).
-    fn sampler_map_inline(&mut self, ui: &mut egui::Ui, t: usize) {
+    fn sampler_map_inline(&mut self, ui: &mut egui::Ui, t: usize, col_w: f32) {
         // Release watchdog: a held map key dies with the mouse button,
         // except for the short audible tail a key CLICK arms (v56 R3) —
         // the piano roll's own watchdog only runs while the ROLL is open.
@@ -23856,7 +23844,7 @@ impl App {
             })
             .unwrap_or_default();
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("xf preset \u{b7}").weak().small());
+            crate::kit::dialog_label(ui, crate::kit::dialog_note("xf preset \u{b7}"), col_w);
             if xf_names.is_empty() {
                 ui.label(
                     RichText::new("no crossfade presets \u{2014} save one first")
@@ -24009,7 +23997,7 @@ impl App {
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         egui::ScrollArea::both()
             .auto_shrink([false, false])
-            .show(ui, |ui| self.smap_body(ui, t));
+            .show(ui, |ui| self.smap_body(ui, t, col_w));
         ui.spacing_mut().scroll = old_scroll_style;
     }
 
@@ -24079,7 +24067,7 @@ impl App {
     /// like a real piano; keys, lane blocks and zone bars share the
     /// smap_note_* geometry so they can never drift apart again. The roll
     /// is wider than any window, so it sits in a horizontal scroll (v52).
-    fn smap_body(&mut self, ui: &mut egui::Ui, t: usize) {
+    fn smap_body(&mut self, ui: &mut egui::Ui, t: usize, col_w: f32) {
         // v93: the window must show TRUE resolution state on any frame,
         // including the first one after a restart — warm the table (cheap
         // no-op once warm; a gone file hits only the poison memo).
@@ -24119,7 +24107,7 @@ impl App {
         // ---- header: mode + add + presets ----
         let mode = self.sampler_maps[t].as_ref().map(|m| m.mode).unwrap_or(0);
         ui.horizontal(|ui| {
-            ui.label(crate::kit::dialog_note("mode \u{b7}"));
+            crate::kit::dialog_label(ui, crate::kit::dialog_note("mode \u{b7}"), col_w);
             if ui
                 .selectable_label(mode == 0, crate::kit::chip("hard cutoff"))
                 .on_hover_text("new notes hard-cut the old layer")
@@ -24226,7 +24214,7 @@ impl App {
                 reset_text: None,
                 reset_hover: "",
                 compact: true,
-                label_width: 0.0,
+                label_layout: crate::presetbar::PresetLabelLayout::Natural,
             };
             let presets = Self::sampler_preset_list();
             if let Some(act) = crate::presetbar::render(
@@ -24269,7 +24257,7 @@ impl App {
             _ => crate::xfcurve::XfCurve::from_id(cur_curve).label().to_string(),
         };
         ui.horizontal(|ui| {
-            ui.label(crate::kit::dialog_note("xf curve \u{b7}"));
+            crate::kit::dialog_label(ui, crate::kit::dialog_note("xf curve \u{b7}"), col_w);
             let mut picked: Option<crate::xfcurve::XfCurve> = None;
             egui::ComboBox::from_id_salt(("smap_xfcurve", t)).selected_text(sel_text)
                 .show_ui(ui, |ui| {
@@ -25016,7 +25004,7 @@ impl App {
                 reset_text: Some("defaults"),
                 reset_hover: "set every slider back to this synth's built-in defaults",
                 compact: false,
-                label_width: 0.0,
+                label_layout: crate::presetbar::PresetLabelLayout::Left(crate::presetbar::LABEL_COL),
             };
             if let Some(act) = crate::presetbar::render(
                 ui,
@@ -25036,6 +25024,9 @@ impl App {
                 }
             }
         }
+        // The strongest/widest caption defines the sampler's config column.
+        // Keep the asset picker at its existing x, including at narrow widths.
+        let sampler_col = if sampler { crate::kit::dialog_label_col(ui, &["sample:"]) } else { 0.0 };
         if sampler {
             let cur = vals.first().copied().unwrap_or(0.0).round() as usize;
             let cur_name = audio_assets
@@ -25051,7 +25042,7 @@ impl App {
             // (it stays a strong anchor). Family idiom v584/v589/v594, laws
             // 3/6; the picker control + its popup are untouched.
             ui.horizontal_wrapped(|ui| {
-                ui.label(crate::kit::section_title("sample:"));
+                crate::kit::dialog_label(ui, crate::kit::section_title("sample:"), sampler_col);
                 egui::ComboBox::from_id_salt(("sampler_asset_pick", t))
                     .width(240.0)
                     .selected_text(format!("#{cur}  {cur_name}"))
@@ -25167,7 +25158,7 @@ impl App {
         // v52 R2: the key map is part of the SAMPLER's main GUI, and the
         // drum kit is NOT — it only shows for non-sampler plugins.
         if sampler {
-            self.sampler_map_inline(ui, t);
+            self.sampler_map_inline(ui, t, sampler_col);
         }
         if !sampler {
         // --- v30-batch-2: drum kit lives IN the plugin GUI ---------
@@ -25196,7 +25187,9 @@ impl App {
         let spec = crate::presetbar::PresetBarSpec {
             label: Some("kit preset"),
             hint: "kit name",
-            name_width: 100.0,
+            // Pay for the fixed label cell here, not at the row's tail:
+            // stock kit and + add pad still fit the v1086 default width.
+            name_width: 82.0,
             save_text: "save kit",
             save_hover: "save this track's whole kit — every pad's name, sound, velocity and mute — as a named preset",
             load_text: "load kit",
@@ -25210,7 +25203,7 @@ impl App {
             reset_text: Some("stock kit"),
             reset_hover: "replace this track's kit with the built-in 8-pad stock kit",
             compact: false,
-            label_width: 0.0,
+            label_layout: crate::presetbar::PresetLabelLayout::Left(crate::presetbar::LABEL_COL),
         };
         let full = self.kit(t).len() >= DRUM_MAX_PADS;
         let mut add_pad = false;
@@ -25353,8 +25346,10 @@ impl App {
                             "change this pad's sound (click for the sample list)"
                                 .to_string()
                         };
+                        // A zero-height cell starts at the row centre and
+                        // drops this picker (and the controls to its right).
                         ui.allocate_ui_with_layout(
-                            egui::vec2(combo_w, 0.0),
+                            egui::vec2(combo_w, INSTR_ROW_H),
                             egui::Layout::left_to_right(egui::Align::Center),
                             |ui| {
                                 egui::ComboBox::from_id_salt(format!("kit_asset_{t}_{p}"))
@@ -50447,7 +50442,7 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
                 reset_text: None,
                 reset_hover: "",
                 compact: false,
-                label_width: 0.0,
+                label_layout: crate::presetbar::PresetLabelLayout::Natural,
             };
             if let Some(act) = crate::presetbar::render(
                 ui,
@@ -83352,7 +83347,9 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         // Leading captions use the shared cell; mid-row captions stay natural width.
         assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 5, "mid-row captions stay natural width");
-        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 7, "seven leading captions ride the cell (v1075: + envelope row caption + its blank alignment cell), including the shared fade row");
+        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 6, "six local leading caption sites ride the cell");
+        let fades = include_str!("ui/sample_header_tools.rs");
+        assert_eq!(fades.matches(concat!("kit::caption_", "cell(")).count(), 1, "the seventh site is shared by both fade rows");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
@@ -83642,13 +83639,14 @@ mod tests {
         // Source polarity (concat-split needles): the six captions ride the cell.
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        for lab in ["\"pitch\"", "\"start\"", "\"attack skip\"", "\"save as\"", "label"] {
+        let fades = include_str!("ui/sample_header_tools.rs");
+        for (src, lab) in [(body, "\"pitch\""), (body, "\"start\""), (body, "\"attack skip\""), (body, "\"save as\""), (fades, "label")] {
             assert!(
-                body.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
+                src.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
                 "{lab} caption rides caption_cell"
             );
             assert!(
-                !body.contains(&format!("{}{}", concat!("kit::capt", "ion(ui, "), lab)),
+                !src.contains(&format!("{}{}", concat!("kit::capt", "ion(ui, "), lab)),
                 "{lab} must not use the natural-width caption"
             );
         }
@@ -102720,16 +102718,17 @@ mod tests {
             .expect("sample editor");
         let e1 = e0 + prod[e0..].find("fn rekey_path_state").expect("editor end");
         let body = &prod[e0..e1];
-        for (site, needle) in [
-            ("stretch slider", "Slider::new(&mut ed.stretch"),
-            ("bend start", "DragValue::new(&mut ed.bend_start_cents"),
-            ("fade ms pair", "DragValue::new(ms)"),
-            ("save-as box", "TextEdit::singleline(&mut self.se_name"),
+        let fades = include_str!("ui/sample_header_tools.rs");
+        for (site, src, needle) in [
+            ("stretch slider", body, "Slider::new(&mut ed.stretch"),
+            ("bend start", body, "DragValue::new(&mut ed.bend_start_cents"),
+            ("shared fade ms pair", fades, "DragValue::new(ms)"),
+            ("save-as box", body, "TextEdit::singleline(&mut self.se_name"),
         ] {
-            let i = body
+            let i = src
                 .find(needle)
                 .unwrap_or_else(|| panic!("{site} lost its call-site shape"));
-            let seg = &body[i..(i + 500).min(body.len())];
+            let seg = &src[i..(i + 500).min(src.len())];
             let seg = &seg[..seg.find(';').unwrap_or(seg.len())];
             assert!(
                 seg.contains("on_hover_text"),
@@ -102759,9 +102758,11 @@ mod tests {
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
             ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
-            ("drag-values: pitch, bend start/end, fade-ms row, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 10),
+            ("drag-values: pitch, bend start/end, attack skip, tail cut, env attack/decay/sustain/release (v1075)", "egui::DragValue::new(", 9),
             ("slider: stretch", "egui::Slider::new(", 1),
-            ("combos: bend curve, fade-curve row, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 4),
+            ("combos: bend curve, loop seam curve, env curve (v1075)", "egui::ComboBox::from_id_salt(", 3),
+            ("sample fade-in row (shared with the header)", "sample_header_tools::fade_in(", 1),
+            ("sample fade-out row (shared with the header)", "sample_header_tools::fade_out(", 1),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
             ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
             ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
@@ -132839,6 +132840,7 @@ mod tests {
     include!("ui/v1101_toolbar_tests.rs");
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
+    include!("ui/v1122_toolbar_deselect_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
     include!("ui/v1116_toolbar_redo_tests.rs");
     include!("ui/v1121_toolbar_rack_tests.rs");
@@ -132853,6 +132855,7 @@ mod tests {
     // v1105: configurable sample-tool group in the clip header (card t_f5effa73).
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
+    include!("ui/v1140_sample_header_fades_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
@@ -133414,3 +133417,7 @@ mod v1086_synth_kit_pins;
 #[cfg(test)]
 #[path = "ui/v1098_native_synth_style_tests.rs"]
 mod v1098_native_synth_style_pins;
+
+#[cfg(test)]
+#[path = "ui/v1135_native_synth_align_tests.rs"]
+mod v1135_native_synth_align_pins;
