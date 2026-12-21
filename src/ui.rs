@@ -51020,7 +51020,7 @@ mod tests {
     // ---- headless window tests (real widget tree, synthetic pointer) ----
 
     /// Capture the account's HOME before headless_app redirects it.
-    /// Plugin-fixture tests use this to locate binaries outside the sandbox.
+    /// The plugin-fixture helpers read it before changing HOME.
     fn real_home() -> String {
         use std::sync::OnceLock;
         static HOME: OnceLock<String> = OnceLock::new();
@@ -51036,10 +51036,8 @@ mod tests {
         app.show_binds = false;
     }
 
-    /// v33: pump the GUI loader + UI poller until track `t`'s async synth
-    /// binding lands (or ~15 s pass). `set_track_synth_stem` starts the
-    /// load on the VST GUI thread now; tests must pump what the real event
-    /// loop pumps (`poll_vst_opens` from the tick).
+    /// Pump the host/plugin poller until the first binding verdict arrives.
+    /// `poll_vst_opens` drains both the plugin scan and the binding results.
     fn pump_synth_bind(app: &mut App, t: usize) -> bool {
         for _ in 0..600 {
             app.poll_vst_opens();
@@ -52237,8 +52235,8 @@ mod tests {
     }
 
     /// Rack drag, then synthetic modifier/key events drive the clip shortcut
-    /// dispatcher across a ruler click. This exercises the key-event path;
-    /// the egui-winit Copy/Paste events have v22_egui_copy_paste_events_drive_the_clipboard.
+    /// dispatcher across a ruler click. For egui-winit's semantic events,
+    /// see v22_egui_copy_paste_events_drive_the_clipboard.
     #[test]
     fn clipboard_survives_real_click_flow() {
         let mut app = headless_app("clipflow");
@@ -52279,7 +52277,7 @@ mod tests {
         assert_eq!(total(&app), 1, "drop placed a clip");
         assert!(!app.sel_clips.is_empty(), "drop selected it");
 
-        // 2. Ctrl+C with a Ctrl-hold ModifiersChanged frame.
+        // 2. Exercise the synthetic Key-event copy path.
         frame_keys(
             &mut app,
             &ctx,
@@ -52318,8 +52316,8 @@ mod tests {
             ],
         );
         assert_eq!(total(&app), 2, "Ctrl+V placed the clip at the playhead");
-        // Paste must scroll the view to the new clip (the "paste does
-        // nothing" complaint = clip landed off-screen and nothing moved).
+        // Check that the reference position lies in the painted viewport.
+        // This assertion alone does not prove that Paste caused a scroll.
         assert!(
             app.hscroll_visible(48_000),
             "view scrolled so the pasted clip is visible"
@@ -52517,7 +52515,7 @@ mod tests {
             );
             frame(app, ctx, vec![btn(p, egui::PointerButton::Primary, false)]);
         };
-        // Find the painted kick row rather than assuming a rack x coordinate.
+        // Use the painted kick row's y position at the rack's test x.
         let kick = galley_centers(&mut app, &ctx, "kick", true);
         assert!(!kick.is_empty(), "rack row visible");
         let y_row = kick[0].y;
@@ -55122,11 +55120,9 @@ mod tests {
     // v1081: MIXER CHAIN label/control alignment (card t_0db40abf).
     include!("ui/v1081_chain_align_tests.rs");
 
-    /// Mixer chain regression pin: the "FX" chip opens the unified per-track
-    /// chain window, the "+ VST plugin" picker lists the folder-scanned
-    /// plugin, and clicking its row appends a loaded plugin slot to the
-    /// chain and persists it in `track_chain`. Uses a private scan folder;
-    /// skips without a local plugin.
+    /// The FX chip opens the chain window and a scanned plugin's row adds
+    /// a persisted slot. This optional local fixture returns without checking
+    /// when DragonflyHallReverb-vst.so is absent.
     #[test]
     #[ignore = "slow-tier: local display-dependent plugin fixture (known flake)"]
     fn chain_window_adds_scanned_plugin_slot() {
@@ -55242,8 +55238,7 @@ mod tests {
             &ctx,
             vec![btn(d, egui::PointerButton::Primary, false)],
         );
-        // Wait for the queued instance to land. Editor verification is a
-        // separate async result, checked below by chain_window_adds_scanned_plugin_slot.
+        // Wait for the instance entry; the editor can open later.
         let mut loaded = false;
         for _ in 0..400 {
             frame(&mut app, &ctx, vec![]);
@@ -55260,16 +55255,9 @@ mod tests {
         std::env::set_var("HOME", &home);
         assert!(loaded, "picked plugin loaded into a chain slot");
         assert!(app.vst_note.contains("loaded"), "{}", app.vst_note);
-        // v0.10 standard: adding an editor-capable plugin opens the plugin's
-        // OWN window right away. Let the editor thread settle (painted, or a
-        // clean refusal) BEFORE the temp plugin dir is removed: plugins load
-        // their UI assets lazily from beside the binary, and pulling the file
-        // out from under effEditOpen kills the process (GL-path crash).
-        // v23's crash guard opens the window only after the async editor
-        // probe clears the plugin, which can trail the entry landing by
-        // real-time frames — pump for the editor, don't demand it on the
-        // landing tick (environment-timing flake: slow X/wine states
-        // stretched the probe and this raced).
+        // After the instance lands, wait separately for an editor that
+        // either paints or cleanly refuses. Keep the plugin file in place
+        // until the editor has closed: it can read adjacent UI assets late.
         let editor = loop_pump(&mut app, &ctx, |a| a.fx_vst_editors.remove(&(0, 0)))
             .expect("adding an editor-capable plugin opens its own window");
         let t0 = std::time::Instant::now();
@@ -55604,9 +55592,8 @@ mod tests {
     // loaded plugins synchronously inside the click handler, freezing
     // every window mid-frame: the "buttons are unresponsive" report.)
 
-    /// v16 helper: fresh app whose (isolated) HOME/plugin folder holds
-    /// exactly ONE scannable VST2. `None` = skip without the plugin.
-    /// Returns (app, temp dir, REAL home) — the caller restores HOME.
+    /// One isolated VST2 fixture, or None when its local plugin is absent.
+    /// The caller restores HOME before dropping the temporary directory.
     fn v16_plugin_env(tag: &str) -> Option<(App, std::path::PathBuf, String)> {
         let home = real_home();
         let plugin = std::path::PathBuf::from(format!("{home}/.vst/DragonflyHallReverb-vst.so"));
@@ -55744,9 +55731,8 @@ mod tests {
             vec![btn(d, egui::PointerButton::Primary, false)],
         );
         let click_frame = t0.elapsed();
-        // THE pin: the click's frame is a queue-and-return — no plugin
-        // ever instantiated on this thread — and the row is visibly
-        // pending while the GUI thread does the work.
+        // Return from the queued add with an instance still absent and a
+        // loading row, then observe the landing in the following checks.
         assert!(
             click_frame < std::time::Duration::from_millis(150),
             "the add click blocked the frame loop for {:?}",
@@ -57623,9 +57609,8 @@ mod tests {
     #[test]
     fn v09_ui_split_gain_strip() {
         fn has_text(app: &mut App, _ctx: &egui::Context, needle: &str) -> bool {
-            // Fresh context: egui skips `run` on a warm context that sees no
-            // new input, which would yield empty shapes. The App itself holds
-            // all state, so a cold context paints the same frame.
+            // This scan uses a fresh Context; the clip selection comes
+            // from App state, not egui widget memory.
             let ctx = egui::Context::default();
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -58756,9 +58741,10 @@ mod tests {
         // The OS drops it onto the app while the sampler window is open.
         frame_files(&mut app, &ctx, vec![], vec![zap]);
 
-        // This is the UI pin for file ingestion and map insertion, not a
-        // live-output test. e2e_v13_sampler_patch_swap_live covers the
-        // older single-patch parameter path, not the key-map drop.
+        // Check file ingestion and map insertion here. This headless run
+        // does not drain the engine queue. Map edits on a live instance are
+        // pinned by synth::tests::v51_sampler_map_live_edit_and_spawn_fresh_carries.
+        // e2e_v13_sampler_patch_swap_live exercises the older parameter path.
         assert_eq!(
             app.assets.len(),
             2,
@@ -58809,8 +58795,7 @@ mod tests {
             egui::vec2(560.0, 280.0),
         );
 
-        // Rack folder (the one headless_app configured) gains a second
-        // wav; press its "scan" button to pick it up.
+        // Put a second WAV in the rack folder, then trigger its scan.
         let samples = std::env::temp_dir()
             .join("sp-uity-v13idrag")
             .join("samples");
@@ -59106,8 +59091,7 @@ mod tests {
     fn v18_osdrop_on_rack_imports_asset() {
         let mut app = headless_app("v18droprack");
         let ctx = egui::Context::default();
-        // The rack floats where the old dock was — drop point (120,400)
-        // lands on the WINDOW, which must own the drop.
+        // Leave the rack visible so it owns this file drop.
         app.show_binds = false;
         app.show_midi = false;
         frame(&mut app, &ctx, vec![]);
@@ -66329,10 +66313,8 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(v25_hits(&mut app, &ctx, "applied: 1 in / 2 out").len(), 1);
         app.show_settings = true;
-        // AUDIO PORTS is the last settings section — below the fold at the
-        // harness' 1440x853 screen, where egui 0.36 culls the clipped
-        // galleys. Probe AND click through a tall viewport, so the press
-        // coordinates are inside it too.
+        // Audio Ports is below the standard viewport fold. Use the same
+        // tall viewport for locating the control and for the click itself.
         let big = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -68383,8 +68365,8 @@ mod tests {
         // Node 1 rides value 1.0 of range 0..2, dead center of the canvas.
         let rect = painted_rect(&mut app, &ctx, (16, 18, 24)).expect("automation canvas");
         let c = rect.center();
-        // Double click = press+release, press+release, at ONE point (the
-        // v20 trap: split across points, headless double_clicked is dead).
+        // Two press/release pairs at one point form the double-click.
+        // (The click-count law is v1179_headless_double_click_recovers_after_an_unrelated_click.)
         frame(
             &mut app,
             &ctx,
@@ -68413,8 +68395,7 @@ mod tests {
             (ed.nodes[1].c - 0.75).abs() < 1e-6,
             "dbl-click sets curvature"
         );
-        // Let egui's double-click window expire, else the click counter
-        // climbs to 3 and double_clicked() never fires again.
+        // Advance 48 × 1/64 s, beyond egui's default triple-click window.
         for _ in 0..48 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -69569,8 +69550,7 @@ mod tests {
             app.backend.engine.tempo_map().is_some(),
             "the engine received the map"
         );
-        // Scroll bar 4 into the visible ruler before clicking its marker;
-        // at hscroll=0 it is beyond the headless panel's width.
+        // Scroll bar 4 into view before checking the marker's painted tag.
         app.hscroll = 800.0;
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
