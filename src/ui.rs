@@ -12069,9 +12069,16 @@ impl App {
                 }
                 let stretch_range = 0.25_f32..=4.0;
                 // ---- gestures -------------------------------------------------
+                let primary = egui::PointerButton::Primary;
+                let release = ui.input(|i| {
+                    i.events.iter().find_map(|event| match *event {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(pos),
+                        _ => None,
+                    })
+                });
                 // A handle owns the gesture only if the primary press hit it.
                 // Use that event's position, not a later move in this frame.
-                if resp.hovered() {
+                if release.is_none() && resp.hovered() {
                     let press = ui.input(|i| i.events.iter().rev().find_map(|event| match event {
                         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
                         _ => None,
@@ -12080,47 +12087,57 @@ impl App {
                         self.se_drag = Some(SeDrag { kind, start_x: pos.x, stretch0: ed.stretch });
                     }
                 }
-                if resp.dragged_by(egui::PointerButton::Primary) {
-                    if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), ui.input(|i| i.pointer.interact_pos())) {
-                        match drag.kind {
-                            SeDragKind::FadeIn => {
-                                let s = t_of(pos.x.max(rect.min.x)).max(0.0);
-                                ed.fade_in_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
-                            }
-                            SeDragKind::FadeOut => {
-                                // Same time scale as paint; measure back from the edited end.
-                                let s = (out_len as f64 - t_of(pos.x.min(rect.max.x))).max(0.0);
-                                ed.fade_out_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
-                            }
-                            SeDragKind::FadeInShape => {
-                                let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
-                                ed.fade_in = se_shape_at(g);
-                            }
-                            SeDragKind::FadeOutShape => {
-                                let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
-                                ed.fade_out = se_shape_at(g);
-                            }
-                            SeDragKind::Stretch => {
-                                // The painted end stays on the measured duration axis.
-                                // For input, map each side of the grab logarithmically
-                                // to the slider limit, one point inside the viewport.
-                                let view = ui.ctx().viewport_rect();
-                                let left = view.left() + 1.0;
-                                let right = view.right() - 1.0;
-                                let dx = pos.x - drag.start_x;
-                                let (travel, limit) = if dx < 0.0 {
-                                    (drag.start_x - left, *stretch_range.start())
-                                } else {
-                                    (right - drag.start_x, *stretch_range.end())
-                                };
-                                let t = (dx.abs() / travel.max(1.0)).min(1.0);
-                                let start = drag.stretch0.clamp(*stretch_range.start(), *stretch_range.end());
-                                ed.stretch = if t == 1.0 { limit } else { start * (limit / start).powf(t) };
-                            }
+                let drag_pos = if let Some(pos) = release {
+                    // Egui no longer reports `dragged_by` on primary-up.
+                    // Accept the release position of an armed drag, including
+                    // when its first movement crosses the threshold on up.
+                    (resp.drag_stopped() || ui.input(|i| i.pointer.is_decidedly_dragging())).then_some(pos)
+                } else if resp.dragged_by(primary) {
+                    ui.input(|i| i.pointer.interact_pos())
+                } else {
+                    None
+                };
+                if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), drag_pos) {
+                    match drag.kind {
+                        SeDragKind::FadeIn => {
+                            let s = t_of(pos.x.max(rect.min.x)).max(0.0);
+                            ed.fade_in_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
+                        }
+                        SeDragKind::FadeOut => {
+                            // Same time scale as paint; measure back from the edited end.
+                            let s = (out_len as f64 - t_of(pos.x.min(rect.max.x))).max(0.0);
+                            ed.fade_out_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
+                        }
+                        SeDragKind::FadeInShape => {
+                            let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
+                            ed.fade_in = se_shape_at(g);
+                        }
+                        SeDragKind::FadeOutShape => {
+                            let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
+                            ed.fade_out = se_shape_at(g);
+                        }
+                        SeDragKind::Stretch => {
+                            // The painted end stays on the measured duration axis.
+                            // For input, map each side of the grab logarithmically
+                            // to the slider limit, one point inside the viewport.
+                            let view = ui.ctx().viewport_rect();
+                            let left = view.left() + 1.0;
+                            let right = view.right() - 1.0;
+                            let dx = pos.x - drag.start_x;
+                            let (travel, limit) = if dx < 0.0 {
+                                (drag.start_x - left, *stretch_range.start())
+                            } else {
+                                (right - drag.start_x, *stretch_range.end())
+                            };
+                            let t = (dx.abs() / travel.max(1.0)).min(1.0);
+                            let start = drag.stretch0.clamp(*stretch_range.start(), *stretch_range.end());
+                            ed.stretch = if t == 1.0 { limit } else { start * (limit / start).powf(t) };
                         }
                     }
                 }
-                if !ui.input(|i| i.pointer.any_down()) {
+                // Clear before the single se_commit below, so a final value
+                // replaces (rather than separately flushing) a deferred edit.
+                if release.is_some() || !ui.input(|i| i.pointer.button_down(primary)) {
                     self.se_drag = None;
                 }
                 let resp = resp.on_hover_text(
@@ -12336,7 +12353,7 @@ impl App {
                     }
                     if ui.button("reset")
                         .on_hover_text(
-                            "throw away every edit in this editor \u{b7} the source file is never touched",
+                            "restore the source sound \u{b7} asks before clearing sampler settings \u{b7} the source file is never touched",
                         )
                         .clicked()
                     {
@@ -12394,6 +12411,38 @@ impl App {
     /// canvas drag on this asset. A same-value call on release flushes a
     /// pending render, but otherwise does not apply or publish again.
     pub(crate) fn se_commit(&mut self, key: &str, ed: SampleEdit, reset: bool) {
+        if reset && self.sample_edits.get(key).is_some_and(SampleEdit::has_sampler_settings) {
+            if self.pending_confirm.is_some() {
+                return;
+            }
+            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+                return;
+            };
+            self.pending_confirm = Some(PendingConfirm {
+                ask: crate::kit::ConfirmAsk {
+                    kind: "sample_reset",
+                    title: "Reset sample?",
+                    body: format!(
+                        "Resetting \u{201c}{}\u{201d} clears all of its sample edits, including sampler settings. \
+                         The source file stays unchanged.",
+                        asset.name
+                    ),
+                    note: Some("Ctrl+Z does not cover sample edits.".into()),
+                    confirm_label: "Reset sample",
+                    alt_label: None,
+                    alt_hover: None,
+                    never_warn_label: None,
+                    never_warn: false,
+                },
+                effect: ConfirmEffect::SampleReset { key: key.to_owned() },
+            });
+            return;
+        }
+        self.se_commit_now(key, ed, reset);
+    }
+
+    /// Apply an ordinary edit or a reset that has already passed its gate.
+    fn se_commit_now(&mut self, key: &str, ed: SampleEdit, reset: bool) {
         let ed = if reset { SampleEdit::default() } else { ed };
         let cur = self.sample_edits.get(key).cloned().unwrap_or_default();
         let dragging = self.se_drag.is_some() && self.sample_edit_win.as_deref() == Some(key);
@@ -37753,19 +37802,13 @@ fn rack_file_row(
     // leaving most of the row dead to clicks; available_size() sizing made
     // every row fill the panel (the "huge hat" bug).
     let w = ui.available_width();
-    // v202 (card t_150017ac): does this file carry a live sample edit?
-    // The row plays/auditions the RENDER, so the violet `edit` chip is
-    // the only in-place clue (the edit itself lives in the project JSON).
-    let edited = app
-        .sample_edits
-        .get(fp.to_string_lossy().as_ref())
-        .is_some_and(|e| !e.is_identity());
+    let chip = RackSampleChip::from_edit(app.sample_edits.get(fp.to_string_lossy().as_ref()));
     let row = ui
         .horizontal(|ui| {
             if indent > 0.0 {
                 ui.add_space(indent);
             }
-            let chip_w = if edited { 34.0 } else { 0.0 };
+            let chip_w = chip.width();
             let rw = if indent > 0.0 {
                 (w - indent - chip_w).max(24.0)
             } else {
@@ -37782,21 +37825,22 @@ fn rack_file_row(
                 ui,
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
-            );
-            if edited {
-                // v202: violet edit chip (rack_kind_color(ui, 3) — the ONE
-                // project-assets violet; v176 home count retargeted).
-                ui.label(
-                    RichText::new("edit")
-                        .small()
-                        .color(rack_kind_color(ui, 3)),
-                )
-                .on_hover_text(
-                    "sample edit active \u{b7} saved with the project \
-                     \u{b7} right-click the row > Edit sample to \
-                     adjust or reset",
-                );
-            }
+            )
+            .on_hover_text(format!(
+                "{} \u{b7} {} \u{b7} click to audition (preview), drag onto a lane to place a clip \u{b7} right-click to rename / move / delete{}",
+                fp.display(),
+                match kind {
+                    1 => "MIDI pattern",
+                    2 => "automation curve",
+                    _ => "audio",
+                },
+                match kind {
+                    1 => " \u{b7} plays through the track's synth",
+                    2 => " \u{b7} drives the control it targets, on the track it sits on",
+                    _ => "",
+                }
+            ));
+            chip.show(ui);
             b
         })
         .inner;
@@ -37921,20 +37965,47 @@ fn rack_file_row(
             ui.close();
         }
     });
-    row.on_hover_text(format!(
-        "{} \u{b7} {} \u{b7} click to audition (preview), drag onto a lane to place a clip \u{b7} right-click to rename / move / delete{}",
-        fp.display(),
-        match kind {
-            1 => "MIDI pattern",
-            2 => "automation curve",
-            _ => "audio",
-        },
-        match kind {
-            1 => " \u{b7} plays through the track's synth",
-            2 => " \u{b7} drives the control it targets, on the track it sits on",
-            _ => "",
+}
+
+/// Rack-only presentation. A remembered Keep pitch choice at unity is
+/// intentionally non-identity for persistence, but doesn't edit the audio.
+enum RackSampleChip {
+    None,
+    Preference,
+    ActiveEdit,
+}
+
+impl RackSampleChip {
+    fn from_edit(edit: Option<&SampleEdit>) -> Self {
+        match edit {
+            Some(e) if *e == (SampleEdit { preserve_pitch: false, ..SampleEdit::default() }) => {
+                Self::Preference
+            }
+            Some(e) if !e.is_identity() => Self::ActiveEdit,
+            _ => Self::None,
         }
-    ));
+    }
+
+    fn width(&self) -> f32 {
+        if matches!(self, Self::None) { 0.0 } else { 34.0 }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        let (label, hover) = match self {
+            Self::None => return,
+            Self::Preference => (
+                "pref",
+                "Keep pitch is off \u{b7} saved with the project \u{b7} only takes effect when stretching",
+            ),
+            Self::ActiveEdit => (
+                "edit",
+                "sample edit active \u{b7} saved with the project \
+                 \u{b7} right-click the row > Edit sample to adjust or reset",
+            ),
+        };
+        ui.label(RichText::new(label).small().color(rack_kind_color(ui, 3)))
+            .on_hover_text(hover);
+    }
 }
 
 /// v176 (TS-028): the ONE rack kind-color home. The badge painter
@@ -39202,19 +39273,9 @@ fn rack_project_row(
 ) {
         let sel = app.sel_asset == Some(k);
         let w = ui.available_width();
-        // v202 (card t_150017ac): violet `edit` chip (the SAME marker the
-        // folder rows wear) — the project area's rows audition the RENDER,
-        // so mark the live edit in place.
-        let akey = app
-            .assets
-            .get(k)
-            .map(|a| a.path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let edited = app
-            .sample_edits
-            .get(&akey)
-            .is_some_and(|e| !e.is_identity());
-        let chip_w = if edited { 34.0 } else { 0.0 };
+        let apath = app.assets.get(k).map(|a| a.path.clone()).unwrap_or_default();
+        let chip = RackSampleChip::from_edit(app.sample_edits.get(apath.to_string_lossy().as_ref()));
+        let chip_w = chip.width();
         let row = ui
             .horizontal(|ui| {
                 let rw = (w - chip_w).max(24.0);
@@ -39227,19 +39288,17 @@ fn rack_project_row(
                     ui,
                     egui::vec2(rw, 20.0),
                     egui::Button::selectable(sel, RichText::new(short).small()).truncate(),
-                );
-                if edited {
-                    ui.label(
-                        RichText::new("edit")
-                            .small()
-                            .color(rack_kind_color(ui, 3)),
-                    )
-                    .on_hover_text(
-                        "sample edit active \u{b7} saved with the project \
-                         \u{b7} right-click the row > Edit sample to \
-                         adjust or reset",
-                    );
-                }
+                )
+                .on_hover_text(format!(
+                    "{}part of this project (not a rack file) \u{2014} draggable \
+                     \u{b7} right-click to rename / move / delete",
+                    if apath.as_os_str().is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} \u{b7} ", apath.display())
+                    }
+                ));
+                chip.show(ui);
                 b
             })
             .inner;
@@ -39259,12 +39318,7 @@ fn rack_project_row(
         }
         // v29: same management menu as rack rows (the
         // file may live anywhere; move targets are the
-        // PRIMARY folder's sub-folders).
-        let apath = app
-            .assets
-            .get(k)
-            .map(|a| a.path.clone())
-            .unwrap_or_default();
+        // PRIMARY folder's sub-folders.
         if !apath.as_os_str().is_empty() {
             let apdisp = apath.display().to_string();
             dr.context_menu(|ui| {
@@ -39361,17 +39415,6 @@ fn rack_project_row(
                 }
             });
         }
-        row.on_hover_text(format!(
-            "{}part of this project (not a rack file) \u{2014} draggable \
-             \u{b7} right-click to rename / move / delete",
-            if apath.as_os_str().is_empty() {
-                String::new()
-            } else {
-                // v76 R4b: same full-path affordance
-                // the rack rows have.
-                format!("{} \u{b7} ", apath.display())
-            }
-        ));
 }
 
 
@@ -50599,6 +50642,8 @@ pub(crate) enum ConfirmEffect {
     /// (and its clips go with it) but the file stays on disk. Only
     /// raised when clips reference the asset.
     RemoveAssetFromProject { asset: usize },
+    /// v1169: clear only the per-asset edits for the sample named in the ask.
+    SampleReset { key: String },
     /// v1079 (card t_9a17215d): the sample editor's "apply to all" gate —
     /// `Yes` copies `env` (the values the popup named) onto every OTHER
     /// audio recording. No never-warn latch.
@@ -50907,6 +50952,9 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 // test/e2e use — the file leaves disk only through
                 // this accepted verdict.
                 ConfirmEffect::RackDeleteFile { path } => app.rack_del(&path),
+                ConfirmEffect::SampleReset { key } => {
+                    app.se_commit_now(&key, SampleEdit::default(), true);
+                }
                 ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
                     if asset < app.assets.len() {
@@ -50948,6 +50996,9 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                         .unwrap_or_default()
                         .to_string_lossy()
                 ),
+                ConfirmEffect::SampleReset { .. } => {
+                    "kept the sample edits \u{2014} nothing was reset".into()
+                }
                 ConfirmEffect::EnvApplyAll { .. } => {
                     "kept every recording\u{2019}s own envelope \u{2014} nothing was applied".into()
                 }
@@ -80705,10 +80756,9 @@ mod tests {
         }
         assert_eq!(
             rack.matches("rack_kind_color(").count(),
-            7,
-            "def + badge + section header + projects label + v200 pinned \
-             project-assets header + v202 folder-row edit chip + v202 \
-             project-row edit chip must share the home"
+            6,
+            "def + badge + section header + projects label + pinned \
+             project-assets header + shared sample chip must share the home"
         );
         assert_eq!(
             // v304 retarget (THEME-3): the delete sites read the palette now.
@@ -82475,6 +82525,100 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
+    // Replay the same final coordinate with and without a separate held frame.
+    fn v1151_sample_release_trace(stretch: bool, held_positions: &[f32]) -> (f32, Vec<f32>) {
+        let mut app = headless_app("v1151release");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1151release");
+        app.se_commit(&key, SampleEdit {
+            fade_in_ms: if stretch { 0.0 } else { 35.0 },
+            preserve_pitch: false,
+            ..Default::default()
+        }, false);
+        frame(&mut app, &ctx, vec![]);
+        let g = app.se_geom.expect("sample editor geometry");
+        let (from, dx) = if stretch {
+            (egui::pos2(g.stretch_x - 5.0, g.strip.center().y), -200.0)
+        } else {
+            (egui::pos2(g.fi_x, g.rect.min.y + 6.5), 100.0)
+        };
+        let primary = egui::PointerButton::Primary;
+        let pushes = |app: &App| app.backend.set_project_pushes.load(Ordering::Relaxed);
+        let initial_pushes = pushes(&app);
+        let initial_audio = app.assets[0].data.clone();
+        frame(&mut app, &ctx, vec![moved(from)]);
+        frame(&mut app, &ctx, vec![btn(from, primary, true)]);
+        assert!(app.se_drag.is_some(), "press on the handle armed the gesture");
+        for &fraction in held_positions {
+            frame(&mut app, &ctx, vec![moved(from + egui::vec2(dx * fraction, 0.0))]);
+        }
+        let to = from + egui::vec2(dx, 0.0);
+        let before_release = pushes(&app);
+        if stretch {
+            assert_eq!(before_release, initial_pushes, "stretch must not publish while held");
+            assert!(Arc::ptr_eq(&app.assets[0].data, &initial_audio), "stretch must not render while held");
+        }
+        frame(&mut app, &ctx, vec![moved(to), btn(to, primary, false)]);
+        let after_release = pushes(&app);
+        if stretch {
+            assert_eq!(after_release, before_release + 1, "stretch publishes exactly once on primary-up");
+            assert!(app.assets[0].data.len() < initial_audio.len(), "stretch rendered a shorter buffer");
+        }
+        assert!(app.se_drag.is_none() && app.se_defer.is_none(), "release consumed the gesture and pending render");
+        let audio = app.assets[0].data.clone();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(pushes(&app), after_release, "idle must not republish the edit");
+        assert!(Arc::ptr_eq(&app.assets[0].data, &audio), "idle must not render again");
+        let ed = &app.sample_edits[&key];
+        (if stretch { ed.stretch } else { ed.fade_in_ms }, audio.to_vec())
+    }
+
+    #[test]
+    fn v1151_sample_fade_commits_final_release_position() {
+        let held = v1151_sample_release_trace(false, &[0.4, 1.0]);
+        assert!(held.0 > 45.0, "the held trace reached the final coordinate: {} ms", held.0);
+        for steps in [&[0.4][..], &[]] {
+            let release = v1151_sample_release_trace(false, steps);
+            assert_eq!(release.0, held.0, "fade ms differs by event batching ({steps:?})");
+            assert!(release.1 == held.1, "fade audio differs by event batching ({steps:?})");
+        }
+    }
+
+    #[test]
+    fn v1151_sample_stretch_commits_final_release_position() {
+        let held = v1151_sample_release_trace(true, &[0.4, 1.0]);
+        assert!(held.0 < 0.75, "the held trace reached the final coordinate: x{}", held.0);
+        for steps in [&[0.4][..], &[]] {
+            let release = v1151_sample_release_trace(true, steps);
+            assert_eq!(release.0, held.0, "stretch ratio differs by event batching ({steps:?})");
+            assert!(release.1 == held.1, "stretch audio differs by event batching ({steps:?})");
+        }
+    }
+
+    #[test]
+    fn v1151_sample_release_does_not_edit_without_a_drag() {
+        let mut app = headless_app("v1151no-drag");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1151no-drag");
+        app.se_commit(&key, SampleEdit { fade_in_ms: 35.0, ..Default::default() }, false);
+        frame(&mut app, &ctx, vec![]);
+        let g = app.se_geom.expect("sample editor geometry");
+        let handle = egui::pos2(g.fi_x + 4.0, g.rect.min.y + 6.5);
+        let miss = handle + egui::vec2(35.0, 0.0);
+        let primary = egui::PointerButton::Primary;
+        let before = app.backend.set_project_pushes.load(Ordering::Relaxed);
+        // The first trace never hits until release; the second is a click
+        // slightly off the handle's center, not a fade nudge.
+        for from in [miss, handle] {
+            frame(&mut app, &ctx, vec![moved(from)]);
+            frame(&mut app, &ctx, vec![btn(from, primary, true)]);
+            frame(&mut app, &ctx, vec![moved(handle), btn(handle, primary, false)]);
+            assert_eq!(app.sample_edits[&key].fade_in_ms, 35.0);
+            assert!(app.se_drag.is_none() && app.se_defer.is_none());
+        }
+        assert_eq!(app.backend.set_project_pushes.load(Ordering::Relaxed), before);
+    }
+
     /// Waveform column segments inside the editor canvas, with heights.
     fn v63_wave_cols(app: &mut App, ctx: &egui::Context, rect: egui::Rect) -> Vec<(f32, f32)> {
         let col = COL_SE_WAVE.linear_multiply(0.9);
@@ -83603,7 +83747,7 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let name = SampleEdit::default().fade_in.name();
+        let name = format!("curve: {}", SampleEdit::default().fade_in.name());
         let rows = v589_se_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
         let seam_y = rows.iter().find(|(text, _)| text == "seam curve \u{b7}")
             .expect("loop seam caption paints below the fade rows").1.min.y;
@@ -83612,7 +83756,7 @@ mod tests {
             ["fade in", "fade out"].contains(&text.as_str()) && r.min.y > strip_y && r.max.y <= seam_y
         }).map(|(_, r)| r.center().y).collect();
         let centers: Vec<_> = rows.iter().filter(|(text, r)| {
-            text == name && fade_rows.iter().any(|y| (r.center().y - y).abs() < 4.0)
+            *text == name && fade_rows.iter().any(|y| (r.center().y - y).abs() < 4.0)
         }).map(|(_, r)| r.center()).collect();
         assert_eq!(centers.len(), 2, "both fade curve combos paint their selected label");
         for pos in centers {
@@ -108001,6 +108145,72 @@ mod tests {
             1,
             "the project-assets row marks its edit too"
         );
+    }
+
+    #[test]
+    fn v1170_rack_distinguishes_saved_keep_pitch_from_active_edits() {
+        let tag = "v1170-rack-keep-pitch";
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, tag);
+        let k = app.assets.iter().position(|a| a.path.to_string_lossy() == key).unwrap();
+        // Render the same asset in both rack sections; this is fixture setup,
+        // not an edit. Both edits below go through the real checkboxes.
+        app.assets[k].project = true;
+        let pristine = app.assets[k].data.clone();
+        let screen = egui::vec2(1440.0, 853.0);
+        let chips = |app: &mut App, label: &str| {
+            v589_se_texts(app, &ctx, screen).into_iter()
+                .filter_map(|(text, rect)| (text == label).then_some(rect.center()))
+                .collect::<Vec<_>>()
+        };
+        assert!(chips(&mut app, "edit").is_empty());
+        let keep_pitch = galley_at_last(&mut app, &ctx, "keep pitch")
+            .expect("editor Keep pitch checkbox").center();
+        click_pt(&mut app, &ctx, keep_pitch);
+        let pref_only = SampleEdit { preserve_pitch: false, ..Default::default() };
+        assert_eq!(app.sample_edits[&key], pref_only, "only Keep pitch changed at unity");
+        assert_eq!(app.assets[k].data, pristine, "preference alone does not edit the audio");
+        assert!(app.status.contains("keep pitch off"), "checkbox must still echo the setting");
+
+        // Keep the floating editor out of the rack's hover hit test.
+        let editor = app.sample_edit_win.take();
+        assert_eq!(chips(&mut app, "v63").len(), 2, "folder and project rows paint");
+        assert!(chips(&mut app, "edit").is_empty(), "preference alone is not an active edit");
+        let prefs = chips(&mut app, "pref");
+        assert_eq!(prefs.len(), 2, "both rack rows show the saved preference");
+        let pref_tip = "Keep pitch is off";
+        for p in prefs {
+            let tips = hover_until_tip(&mut app, &ctx, p, &[pref_tip]);
+            assert!(tips.iter().any(|s| s.contains(pref_tip) && s.contains("only takes effect when stretching")),
+                "both badges must explain the inactive preference: {tips:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("projects");
+        app.project_dir = dir.display().to_string();
+        app.do_save_now("keep-pitch-pref");
+        let saved = crate::project::load(&crate::project::project_path(&dir, "keep-pitch-pref")).unwrap();
+        assert_eq!(saved.sample_edits[&key], pref_only, "inactive Keep pitch still round-trips on disk");
+
+        app.sample_edit_win = editor;
+        frame(&mut app, &ctx, vec![]);
+        let reverse = galley_at_last(&mut app, &ctx, "reverse").expect("editor Reverse checkbox").center();
+        click_pt(&mut app, &ctx, reverse);
+        assert!(app.sample_edits[&key].reverse, "Reverse was applied through the editor");
+        assert!(!app.sample_edits[&key].preserve_pitch, "the preference is not cleared by a real edit");
+        app.sample_edit_win = None;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(0.0, 0.0))]);
+        for _ in 0..8 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(chips(&mut app, "pref").is_empty());
+        let edits = chips(&mut app, "edit");
+        assert_eq!(edits.len(), 2, "active edit takes precedence in both rack sections");
+        let edit_tip = "sample edit active";
+        for p in edits {
+            let tips = hover_until_tip(&mut app, &ctx, p, &[edit_tip]);
+            assert!(tips.iter().any(|s| s.contains(edit_tip)), "active edit hover: {tips:?}");
+        }
     }
 
     // ============ v204 (MIX-SC-2): mixer-native sidechain ============
@@ -133132,6 +133342,7 @@ mod tests {
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
     include!("ui/v1140_sample_header_fades_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");
+    include!("ui/v1169_sample_reset_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");

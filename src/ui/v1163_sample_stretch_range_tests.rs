@@ -54,10 +54,10 @@ fn check_marker_drag(edge: f32, limit: f32) {
     assert_eq!(app.sample_edits[&key].stretch, limit, "drag from {from:?} to {to:?}");
     frame(&mut app, vec![moved(from + egui::vec2(0.0, 12.0))]);
     assert_eq!(app.sample_edits[&key].stretch, 1.0, "same x as acquisition restores unity");
-    frame(&mut app, vec![moved(to)]);
+    // The release, not an earlier held frame, delivers the final x.
     frame(&mut app, vec![button(to, false)]);
-    frame(&mut app, vec![]);
     assert_eq!(app.sample_edits[&key].stretch, limit, "release commits the exact ratio");
+    frame(&mut app, vec![]);
     assert_eq!(app.assets[ai].data.len(), (original.len() as f32 * limit) as usize);
 }
 
