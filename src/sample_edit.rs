@@ -255,6 +255,24 @@ impl SampleEdit {
     pub fn is_identity(&self) -> bool {
         *self == SampleEdit::default()
     }
+
+    /// Includes saved loop settings even with looping off and explicit
+    /// envelope overrides even if they currently sound the same as auto.
+    pub(crate) fn has_sampler_settings(&self) -> bool {
+        let defaults = Self::default();
+        self.loop_on != defaults.loop_on
+            || self.loop_start_ms != defaults.loop_start_ms
+            || self.loop_end_ms != defaults.loop_end_ms
+            || self.attack_offset_ms != defaults.attack_offset_ms
+            || self.tail_cut_ms != defaults.tail_cut_ms
+            || self.loop_xf_curve != defaults.loop_xf_curve
+            || self.loop_xf_name != defaults.loop_xf_name
+            || self.env_attack_ms.is_some()
+            || self.env_decay_ms.is_some()
+            || self.env_sustain.is_some()
+            || self.env_release_ms.is_some()
+            || self.env_curve.is_some()
+    }
 }
 
 fn cubic_at(x: &[f32], pos: f64) -> f32 {
@@ -290,104 +308,57 @@ fn resample_to(x: &[f32], out_len: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Classic WSOLA: Hann-windowed overlap-add with best-continuity segment
-/// search (no FFT). `factor` = output length / input length.
+/// WSOLA: raised-cosine overlap-add with best-continuity segment search
+/// (no FFT). `factor` = output length / input length.
 pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
     let n = x.len();
-    // v63: the window must fit several times into the buffer — a 2048-px
-    // window on a 100 ms one-shot left barely two frames, the analysis
-    // cursor clamped against `n - w` and STALLED, stamping the last frame
-    // until the allocation was exhausted (a 0.86 stretch rendered LONGER
-    // than the source). Shrink the window for short buffers; long ones
-    // keep the original 2048 exactly.
-    let w = (n / 6).clamp(64, 2048) & !1; // window size (even)
-    if w < 64 || (factor - 1.0).abs() < 1e-3 || n <= w {
+    let want = (n as f64 * factor).max(1.0) as usize;
+    // v63: short one-shots need smaller windows. Use the shorter of
+    // the two spans so compression also has room for multiple frames.
+    let w = (n.min(want) / 6).clamp(64, 2048) & !1;
+    if (factor - 1.0).abs() < 1e-3 || n <= w {
         return x.to_vec();
     }
-    let h = w / 2; // synthesis hop
-    let hann: Vec<f32> = (0..w)
-        .map(|k| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * k as f32 / (w - 1) as f32).cos())
-        .collect();
-    let target = (h as f64 / factor).max(1.0); // analysis hop for this factor
-    let want = (n as f64 * factor).max(1.0) as usize;
-    let mut out = vec![0.0f32; want + 2 * h + 4];
-    let mut s = 0usize; // synthesis cursor
-    let mut a = 0usize; // analysis cursor
-    let mut guard = 0usize;
-    let search = h / 2; // candidate deviation for best continuity
-    while a + w <= n && s + w < out.len() && guard < 100_000 {
-        guard += 1;
-        // Best-continuity: minimize the diff of the h/2 samples BEFORE
-        // the previous frame's position against the h/2 samples before
-        // each candidate (they overlap at the same synth point, so the
-        // cheapest continuation is the right one).
-        let base = a + target as usize;
-        let mut best = base.min(n.saturating_sub(w));
-        let lo = base.saturating_sub(search).max(h / 2);
-        let hi = (base + search).min(n.saturating_sub(w));
-        if hi > lo && a >= h / 2 {
-            // v63: score = error + a tiny deviation-from-target penalty.
-            // On periodic material (pure tones) MANY candidates tie at
-            // ~zero error and the strict-less scan picked the EARLIEST
-            // (lo = base - search/2) every frame, so the analysis cursor
-            // crept backwards and a "compressed" stretch came out LONGER
-            // than the source. The penalty only decides near-exact ties.
-            // v720: it is scaled by the reference window's MEAN SQUARE
-            // (`err` scales with gain^2, so the old absolute 1e-6 vanished
-            // on quiet clips: 220 Hz tone + noise at factor 0.86, 48000 ->
-            // 41984 samples at unit gain but 42304 at gain <= 0.3, with a
-            // different frame alignment). Now the same clip stretches
-            // identically at any level; the floor keeps digital silence
-            // (all-zero err) tie-broken toward the target too.
-            let ms = (0..(h / 2))
-                .map(|u| {
-                    let v = x[a - h / 2 + u] as f64;
-                    v * v
-                })
-                .sum::<f64>()
-                / (h / 2) as f64;
-            let pen = 1e-6 * ms.max(1e-30);
-            let mut best_score = f64::MAX;
-            for cand in (lo..=hi).step_by(2) {
-                let mut err = 0.0f64;
-                for u in 0..(h / 2) {
-                    let d = x[a - h / 2 + u] as f64 - x[cand - h / 2 + u] as f64;
-                    err += d * d;
-                }
-                let dev = cand.abs_diff(base) as f64;
-                let score = err + dev * dev * pen;
-                if score < best_score {
-                    best_score = score;
-                    best = cand;
-                }
+    let h = w / 2;
+    let search = h / 2;
+    let mut out = Vec::with_capacity(want);
+    out.extend_from_slice(&x[..w.min(want)]);
+    let last = want.saturating_sub(w);
+    while out.len() < want {
+        // Anchor the analysis search to the synthesis schedule, not the
+        // previous winner. Phase-aligned offsets on periodic input can
+        // otherwise accumulate until the source end cuts the render short.
+        let s = (out.len() - h).min(last);
+        let base = ((n - w) as f64 * (s as f64 / last as f64)).round() as usize;
+        let lo = base.saturating_sub(search);
+        let hi = (base + search).min(n - w);
+        let reference = &out[s..s + search];
+        // v720: scale the near-tie bias with signal energy, so turning
+        // the source down does not change which frames win the search.
+        let ms = reference.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / search as f64;
+        let pen = 1e-6 * ms.max(1e-30);
+        let mut best = base;
+        let mut best_score = f64::MAX;
+        for cand in (lo..=hi).step_by(2).chain(std::iter::once(base)) {
+            let err = reference.iter().zip(&x[cand..cand + search])
+                .map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>();
+            let score = err + (cand.abs_diff(base) as f64).powi(2) * pen;
+            if score < best_score {
+                best_score = score;
+                best = cand;
             }
         }
-        // v63: no forward progress means the analysis material is
-        // exhausted — stamping the clamped frame again would repeat it
-        // forever (the stall above). Lay this last frame and stop.
-        if best <= a {
-            for k in 0..w {
-                out[s + k] += hann[k] * x[best + k];
-            }
-            s += h;
-            break;
+
+        // The final hop can be shorter than h. Crossfade the actual
+        // overlap rather than clipping a window or padding a short render.
+        let overlap = out.len() - s;
+        let frame = &x[best..best + w];
+        for (k, (dst, &src)) in out[s..].iter_mut().zip(frame).enumerate() {
+            let angle = std::f32::consts::PI * k as f32 / (overlap - 1) as f32;
+            let mix = 0.5 - 0.5 * angle.cos();
+            *dst += mix * (src - *dst);
         }
-        for k in 0..w {
-            out[s + k] += hann[k] * x[best + k];
-        }
-        // The next frame continues `target` input samples after the
-        // chosen point (search re-centres on that each iteration).
-        a = best;
-        s += h;
-    }
-    // Land on the requested length: `s + w` is where the frames stopped,
-    // `want + h` the closest honest bound — short buffers overshoot by
-    // the final window, and clipping it to `want` would chop the tail
-    // crossfade.
-    let end = (s + w).min(want + h);
-    out.truncate(end);
-    if out.is_empty() {
-        return vec![0.0];
+        out.extend_from_slice(&frame[overlap..]);
     }
     out
 }
@@ -397,10 +368,9 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
 /// consume `src` front to back; segment `j` is stretched by
 /// `out_len / in_len` (pitch preserved, ~1.0 copies verbatim) and laid at
 /// the running output offset, so the result is EXACTLY `sum(out_len)`
-/// samples. Seams: each stretched piece is rendered with pre/post-roll
-/// (WSOLA's own Hann ramp lands in discarded audio), its start lag is
-/// searched (+-`D`) against the previous piece's overhang so the two are in
-/// phase, then the overlap crossfades with complementary raised-cosine
+/// samples. Seams: each stretched piece is rendered with pre/post-roll.
+/// Its start lag is searched (+-`D`) against the previous piece's overhang
+/// so the two are in phase. The overlap uses complementary raised-cosine
 /// weights (the pieces are coherent, so amplitudes — not powers — sum to
 /// unity: no dip, no click). Deterministic.
 pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
@@ -429,18 +399,16 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
         let (y, pre_out) = if ident || piece.is_empty() {
             (piece.to_vec(), pre)
         } else {
-            // WSOLA's Hann ramps (clip head/tail) land in ZERO padding so
-            // the clip's own first/last samples are not attenuated.
+            // Supply silence as context where the source has no real
+            // pre/post-roll; seams inside the source use adjacent audio.
             let zp = if a == 0 { roll } else { 0 };
             let zq = if post < roll && b_end == src.len() { roll } else { 0 };
             let mut padded = Vec::with_capacity(zp + piece.len() + zq);
             padded.resize(zp, 0.0);
             padded.extend_from_slice(piece);
             padded.resize(zp + piece.len() + zq, 0.0);
-            // WSOLA lands SHORT on strongly periodic material (the analysis
-            // cursor outruns the target hop). A short render would leave a
-            // silent tail, so re-run with the factor corrected by the
-            // measured shortfall (<= 3 passes; the bake is off-RT).
+            // Allow extra synthesis room if this segment's estimated
+            // pre-roll and seam leave less than ol samples to copy.
             let need = ol + xf + (zp + pre) * 3 / 2 + 8;
             let mut f_try = factor;
             let mut y = wsola(&padded, f_try);
@@ -898,6 +866,24 @@ mod tests {
             let (f0, f) = (zc_freq(&s, 48_000), zc_freq(&o, 48_000));
             assert!((f - f0).abs() < 0.08 * f0, "pitch kept: {f0} -> {f}");
         }
+    }
+
+    #[test]
+    fn v1156_keep_pitch_lengthens_periodic_sample() {
+        let sr = 48_000;
+        let src: Vec<f32> = (0..96_000).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let edit = SampleEdit { stretch: 1.1509, preserve_pitch: true, ..Default::default() };
+        let out = render(&src, sr, &edit);
+        assert!(out.len() > src.len(), "stretch ×{}: {} -> {} frames", edit.stretch, src.len(), out.len());
+
+        // The added portion must still carry the original tone, not a
+        // pitch-shifted resample or a zero-padded tail.
+        let tail = &out[src.len()..];
+        assert!(tail.iter().any(|sample| sample.abs() > 0.2), "stretched tail is silent");
+        let original_hz = zc_freq(&src, sr);
+        let tail_hz = zc_freq(tail, sr);
+        assert!((tail_hz - original_hz).abs() < 0.08 * original_hz,
+            "pitch changed: {original_hz} -> {tail_hz} Hz");
     }
 
     /// v720: the same clip must stretch the same way at ANY level. The v63
