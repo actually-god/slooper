@@ -1510,7 +1510,7 @@ struct SeGeom {
     fi_mid: egui::Pos2,
     fo_x: f32,
     fo_mid: egui::Pos2,
-    /// A zero-length fade has no painted or grabbable handle.
+    /// Shape dots require a curve; duration rings stay reachable at zero.
     fi_active: bool,
     fo_active: bool,
     stretch_x: f32,
@@ -1526,7 +1526,7 @@ impl SeGeom {
         // Stagger only when the rings would overlap. Keep x on the time
         // axis, so the displaced ring still drags from its own time.
         let clearance = 2.0 * r + 1.0; // Outer diameters plus the existing 1 pt stroke.
-        let fo_y = if self.fi_active && self.fo_active && (fi_x - fo_x).abs() < clearance {
+        let fo_y = if (fi_x - fo_x).abs() < clearance {
             y + clearance
         } else {
             y
@@ -1540,11 +1540,7 @@ impl SeGeom {
         let frame = self.rect.shrink(SAMPLE_FADE_DOT_R);
         let place = |pos, other| {
             let pos = frame.clamp(pos);
-            let neighbors = [
-                self.fi_active.then_some((fi, SAMPLE_FADE_RING_R)),
-                self.fo_active.then_some((fo, SAMPLE_FADE_RING_R)),
-                other,
-            ];
+            let neighbors = [Some((fi, SAMPLE_FADE_RING_R)), Some((fo, SAMPLE_FADE_RING_R)), other];
             let clearance = |r| r + SAMPLE_FADE_DOT_R + 1.0;
             let clear = |p: egui::Pos2| neighbors.into_iter().flatten()
                 .all(|(c, r)| (c - p).length_sq() >= clearance(r) * clearance(r));
@@ -1565,8 +1561,8 @@ impl SeGeom {
     fn fade_targets(&self) -> impl Iterator<Item = (SeDragKind, egui::Pos2, egui::Color32, bool)> {
         let [fi, fo] = self.fade_endpoints();
         [
-            (self.fi_active, (SeDragKind::FadeIn, fi, COL_SE_FI, true)),
-            (self.fo_active, (SeDragKind::FadeOut, fo, COL_SE_FO, true)),
+            (true, (SeDragKind::FadeIn, fi, COL_SE_FI, true)),
+            (true, (SeDragKind::FadeOut, fo, COL_SE_FO, true)),
             (self.fi_active, (SeDragKind::FadeInShape, self.fi_mid, COL_SE_FI, false)),
             (self.fo_active, (SeDragKind::FadeOutShape, self.fo_mid, COL_SE_FO, false)),
         ].into_iter().filter_map(|(active, target)| active.then_some(target))
@@ -11734,11 +11730,11 @@ impl App {
             return;
         }
         let out = crate::sample_edit::render(&pristine, sr, &edit);
-        let secs = out.len() as f64 / sr as f64;
+        let duration = se_duration_change(pristine.len() as f64 / sr as f64, out.len() as f64 / sr as f64);
         self.assets[idx].data = std::sync::Arc::from(out);
         self.se_source.insert(key.to_string(), pristine);
         self.sample_edits.insert(key.to_string(), edit);
-        self.status = format!("sample edit: {secs:.2} s");
+        self.status = format!("sample edit: {duration}");
         // v63 ROOT-CAUSE FIX (user report: "the GUI shows the new
         // waveform, on playback nothing is changed"): the RT path reads
         // the engine's `AssetTable` Arc snapshot, which only refreshes on
@@ -11916,7 +11912,7 @@ impl App {
                     p.text(
                         egui::pos2(gx + 2.0, rect.max.y - 8.0),
                         egui::Align2::LEFT_CENTER,
-                        format!("{:.2}s", domain * gi as f64 / 8.0 / sr),
+                        se_seconds(domain * gi as f64 / 8.0 / sr),
                         egui::FontId::proportional(crate::kit::RULER_NUM_PX),
                         crate::kit::legible(ui.visuals(), crate::kit::RULER_NUM),
                     );
@@ -12018,6 +12014,18 @@ impl App {
                 let (src_txt, readout) = se_strip_captions(src_len as f64 / sr, out_len as f64 / sr, ed.stretch);
                 let rd_w = p.layout_no_wrap(readout.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
                 let src_w = p.layout_no_wrap(src_txt.clone(), egui::FontId::proportional(9.0), COL_SE_SRC_TXT).size().x;
+                // The buffer and marker still describe the rendered output.
+                // Only the stretch setting is pending; keep the measured duration.
+                let (readout, rd_w) = if self.se_defer.as_deref() == Some(key.as_str())
+                    && matches!(self.se_drag.as_ref().map(|d| d.kind), Some(SeDragKind::Stretch))
+                    && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_released())
+                {
+                    let text = format!("{readout} (on release)");
+                    let width = p.layout_no_wrap(text.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
+                    (text, width)
+                } else {
+                    (readout, rd_w)
+                };
                 let (rd_r, src_r) = se_strip_labels(strip, src_x, marker_x, rd_w, src_w);
                 p.text(
                     src_r.left_center(),
@@ -12115,9 +12123,17 @@ impl App {
                 if !ui.input(|i| i.pointer.any_down()) {
                     self.se_drag = None;
                 }
-                resp.on_hover_text(
+                let resp = resp.on_hover_text(
                     "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} strip: grey tick = source end, blue marker = edited end (drag it left to shorten, right / past the edge to lengthen)",
                 );
+                // Use the capture hit-test, including its overlap priority.
+                // Inert canvas leaves the cursor unclaimed.
+                if let Some(kind) = resp.hover_pos().and_then(|pos| se_hit(&geom, pos)) {
+                    ui.ctx().set_cursor_icon(match kind {
+                        SeDragKind::FadeIn | SeDragKind::FadeOut | SeDragKind::Stretch => egui::CursorIcon::ResizeHorizontal,
+                        SeDragKind::FadeInShape | SeDragKind::FadeOutShape => egui::CursorIcon::ResizeVertical,
+                    });
+                }
                 self.se_geom = Some(geom);
                 // ---- precision controls (unchanged contract) ---------------
                 ui.separator();
@@ -12286,7 +12302,7 @@ impl App {
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
                     sample_envelope_controls::release(ui, &mut ed, auto_r);
-                    sample_envelope_controls::curve(ui, &mut ed, "");
+                    sample_envelope_controls::curve(ui, &mut ed);
                     sample_envelope_controls::auto(ui, &mut ed, "auto");
                     // v1079 (card t_9a17215d): copy THIS envelope (shape +
                     // amounts) onto every other recording, behind the
@@ -12302,8 +12318,9 @@ impl App {
                 });
                 // ---- End sample envelope.
                 ui.separator();
-                let (source, edited) = se_strip_captions(src_len as f64 / sr, out_len as f64 / sr, ed.stretch);
-                ui.label(format!("{source} \u{b7} {edited} \u{b7} {:+.0} ct", ed.pitch_cents));
+                let duration = se_duration_change(src_len as f64 / sr, out_len as f64 / sr);
+                let stretch = se_stretch_caption(ed.stretch);
+                ui.label(format!("{duration} \u{b7} {stretch} \u{b7} {:+.0} ct", ed.pitch_cents));
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
                     ui.add(egui::TextEdit::singleline(&mut self.se_name).desired_width(140.0))
@@ -32167,18 +32184,29 @@ fn se_paint_bend_preview(ui: &mut egui::Ui, ed: &SampleEdit) {
     });
 }
 
+fn se_seconds(seconds: f64) -> String {
+    format!("{seconds:.2} s")
+}
+
+fn se_duration_change(src_s: f64, edited_s: f64) -> String {
+    format!("source {} to {}", se_seconds(src_s), se_seconds(edited_s))
+}
+
 /// Source and rendered durations are measurements; stretch is only one
 /// setting that affects the rendered length (along with pitch and ping-pong).
-fn se_strip_captions(src_s: f64, edited_s: f64, stretch: f32) -> (String, String) {
-    let eq = if edited_s == src_s { " = source" } else { "" };
-    let stretch = if stretch == 1.0 {
+fn se_stretch_caption(stretch: f32) -> String {
+    if stretch == 1.0 {
         "no stretch".to_owned()
     } else {
         format!("stretch \u{d7}{stretch:.2}")
-    };
+    }
+}
+
+fn se_strip_captions(src_s: f64, edited_s: f64, stretch: f32) -> (String, String) {
+    let eq = if edited_s == src_s { " = source" } else { "" };
     (
-        format!("source {src_s:.2}s"),
-        format!("edited {edited_s:.2}s{eq} \u{b7} {stretch}"),
+        format!("source {}", se_seconds(src_s)),
+        format!("edited {}{eq} \u{b7} {}", se_seconds(edited_s), se_stretch_caption(stretch)),
     )
 }
 
@@ -43785,20 +43813,27 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         ));
         // gain, in dB (the house convention: everything the user edits is dB)
         let mut db: f32 = (20.0f32 * cl.gain.max(1e-4).log10()).clamp(-60.0, 12.0);
-        // Reserve the complete rail + value field + label before wrapping,
-        // not just the rail: add_sized is a layout offer, not a hard cap.
-        let slider_size = |ui: &egui::Ui, label: &str| {
+        // Budget the rail, padded value (including its unit), and label as
+        // one wrap cell: add_sized is a layout offer, not a hard cap.
+        let db_unit = " dB";
+        let ms_unit = " ms";
+        let slider_size = |ui: &egui::Ui, label: &str, widest_number: &str, unit: &str| {
             let sp = ui.spacing();
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let label_w = ui.painter().layout_no_wrap(label.to_owned(), font, ui.visuals().text_color()).size().x;
-            let w = sp.slider_width + sp.interact_size.x + 2.0 * sp.item_spacing.x + label_w;
+            let width = |text: &str, style: &egui::TextStyle| {
+                ui.painter().layout_no_wrap(text.to_owned(), style.resolve(ui.style()), ui.visuals().text_color()).size().x
+            };
+            // egui's DragValue paints number and suffix as separate atoms.
+            let value_w = (width(widest_number, &ui.style().drag_value_text_style)
+                + width(unit, &egui::TextStyle::Button) + 2.0 * sp.button_padding.x).max(sp.interact_size.x);
+            let w = sp.slider_width + value_w + 2.0 * sp.item_spacing.x + width(label, &egui::TextStyle::Body);
             [w.max(crate::kit::CLIP_SLIDER_W), crate::kit::CLIP_SLIDER_H]
         };
         let before_g = db;
         let r = ui.add_sized(
-            slider_size(ui, "gain"),
+            slider_size(ui, "gain", "-59.5", db_unit),
             crate::kit::filled_slider(&mut db, -60.0..=12.0)
                 .text("gain")
+                .suffix(db_unit)
                 .step_by(0.5),
         );
         r.clone().on_hover_text(
@@ -43821,9 +43856,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
-                slider_size(ui, label),
+                slider_size(ui, label, "5000", ms_unit),
                 crate::kit::filled_slider(&mut ms, 0.0..=5000.0)
                     .text(label)
+                    .suffix(ms_unit)
                     .step_by(5.0),
             );
             r.clone().on_hover_text(if is_in {
@@ -82900,14 +82936,14 @@ mod tests {
     #[test]
     fn v1096_stretch_strip_captions_are_labeled() {
         let (s, e) = se_strip_captions(1.234, 1.234, 1.0);
-        assert_eq!(s, "source 1.23s");
-        assert_eq!(e, "edited 1.23s = source \u{b7} no stretch");
+        assert_eq!(s, "source 1.23 s");
+        assert_eq!(e, "edited 1.23 s = source \u{b7} no stretch");
         let (_, e) = se_strip_captions(1.0, 0.5, 0.5);
-        assert_eq!(e, "edited 0.50s \u{b7} stretch \u{d7}0.50");
+        assert_eq!(e, "edited 0.50 s \u{b7} stretch \u{d7}0.50");
         let (_, e) = se_strip_captions(1.0, 2.0, 2.0);
-        assert_eq!(e, "edited 2.00s \u{b7} stretch \u{d7}2.00");
+        assert_eq!(e, "edited 2.00 s \u{b7} stretch \u{d7}2.00");
         let (_, e) = se_strip_captions(1.0, 1.0, 2.0);
-        assert_eq!(e, "edited 1.00s = source \u{b7} stretch \u{d7}2.00");
+        assert_eq!(e, "edited 1.00 s = source \u{b7} stretch \u{d7}2.00");
         // painted in the real window at the default open
         let mut app = headless_app("v1096cap");
         let ctx = egui::Context::default();
@@ -82915,7 +82951,7 @@ mod tests {
         let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
         assert!(texts.iter().any(|(t, _, _)| t.starts_with("source ") && t.ends_with('s')), "source caption painted");
         assert!(
-            texts.iter().any(|(t, _, _)| t == "edited 0.10s = source \u{b7} no stretch"),
+            texts.iter().any(|(t, _, _)| t == "edited 0.10 s = source \u{b7} no stretch"),
             "edited caption with equality and stretch state painted"
         );
     }
@@ -82942,11 +82978,11 @@ mod tests {
         let visible: Vec<_> = texts.iter().filter(|(s, r, clip)| {
             (s.starts_with("source ") || s.starts_with("edited ")) && clip.contains_rect(*r)
         }).collect();
-        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10s" && strip.contains_rect(*r)),
+        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10 s" && strip.contains_rect(*r)),
             "the strip must paint the original time: {visible:?}");
-        assert!(visible.iter().any(|(s, r, _)| s == "edited 0.05s \u{b7} no stretch" && strip.contains_rect(*r)),
+        assert!(visible.iter().any(|(s, r, _)| s == "edited 0.05 s \u{b7} no stretch" && strip.contains_rect(*r)),
             "the strip must distinguish the shorter rendered time from no stretch: {visible:?}");
-        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10s \u{b7} edited 0.05s \u{b7} no stretch \u{b7} +1200 ct"
+        assert!(visible.iter().any(|(s, r, _)| s == "source 0.10 s to 0.05 s \u{b7} no stretch \u{b7} +1200 ct"
                 && r.top() > strip.bottom()),
             "the footer must show the same durations and stretch state alongside pitch: {visible:?}");
     }
@@ -83424,7 +83460,7 @@ mod tests {
     fn v592_strip_labels_layout_total() {
         for w in [666.0f32, 546.0, 300.0] {
             let strip = egui::Rect::from_min_size(egui::pos2(23.0, 291.0), egui::vec2(w, 18.0));
-            let (rd_w, src_w) = (118.0f32, 56.0f32); // v1096: "edited 1.23s  x1.00 = source" / "source 1.23s"
+            let (rd_w, src_w) = (118.0f32, 56.0f32); // representative caption widths
             let mut x = 0.0;
             while x <= 1.0 {
                 for y in [0.0f32, 0.1, 0.5, 0.9, 1.0] {
@@ -83502,17 +83538,12 @@ mod tests {
             assert_eq!(format.font_id, egui::TextStyle::Small.resolve(&style), "{name} is a kit caption");
             assert_eq!(format.color, style.visuals.weak_text_color(), "{name} uses the theme caption tone");
         }
-        // The seconds ruler paints `format!("{:.2}s", t)` — integer digits, a
-        // '.', EXACTLY two fractional digits, then 's' glued on (no space).
-        // Match that exact shape instead of a loose `ends_with('s')`: the
-        // editor window auto-places over the docked rack, and neighbour
-        // texts that also end in 's' (the rack's "0.10 s" readout, the " ms"
-        // drag-value suffixes, …) sit within a few px of the canvas edge —
-        // a different platform's layout drift slid one across the boundary
-        // and reddened the Windows lane with a phantom 8th "tick" that was
-        // never a ruler mark (the ruler loop is a fixed 1..8).
+        // Seconds are shared with other surfaces, so isolate the sample
+        // window's paint (after its title) before matching the tick format.
+        let title = texts.iter().rposition(|(s, _, _)| s.starts_with("Edit sample \u{2014}"))
+            .expect("sample editor title");
         let is_ruler_tick = |s: &str| {
-            let Some(body) = s.strip_suffix('s') else { return false };
+            let Some(body) = s.strip_suffix(" s") else { return false };
             let Some(dot) = body.find('.') else { return false };
             let (int_part, frac) = (&body[..dot], &body[dot + 1..]);
             !int_part.is_empty()
@@ -83520,7 +83551,7 @@ mod tests {
                 && frac.len() == 2
                 && frac.bytes().all(|b| b.is_ascii_digit())
         };
-        let ticks: Vec<_> = texts
+        let ticks: Vec<_> = texts[title..]
             .iter()
             .filter(|(s, r, _)| is_ruler_tick(s) && canvas.contains(r.center()))
             .collect();
