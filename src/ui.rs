@@ -6366,6 +6366,13 @@ impl App {
         self.save_config();
     }
 
+    /// True when Undo has nothing to step back to: the committed stack is
+    /// empty AND no finished-but-uncommitted edit is pending (the command
+    /// itself commits that edit first). Drives the toolbar's disabled state.
+    fn undo_unavailable(&self) -> bool {
+        self.hist.undo_len() == 0 && !self.hist_dirty()
+    }
+
     pub(crate) fn undo_project(&mut self) {
         self.history_observe(false, true);
         match self.hist.undo().cloned() {
@@ -133345,6 +133352,7 @@ mod tests {
     include!("ui/v1113_toolbar_delete_tests.rs");
     include!("ui/v1122_toolbar_deselect_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
+    include!("ui/v1115_toolbar_undo_tests.rs");
     include!("ui/v1116_toolbar_redo_tests.rs");
     include!("ui/v1121_toolbar_rack_tests.rs");
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
