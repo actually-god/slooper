@@ -25561,21 +25561,13 @@ impl App {
         self.synth_gui_open(t, true)
     }
 
-    /// v41: shared open path. `user_initiated` gates the crash-guard
-    /// PROBE: session restore (open_gui-on-land) must never spawn probe
-    /// child processes — the 2026-11 crash forensics showed a fresh
-    /// plugin mtime (package update) silently re-arming the probe for
-    /// every editor-heavy synth at launch, 13 s into boot, before the
-    /// user touched anything. Restore only opens editors already
-    /// verified safe; anything else waits for the Edit click, which is
-    /// an explicit "yes, that window please" and probes as before.
+    /// Open from the Edit control or when an explicit synth pick lands.
+    /// Rebuilding a restored binding does not request an editor open.
+    /// Pass the caller's intent through to the editor crash guard.
     fn synth_gui_open(&mut self, t: usize, user_initiated: bool) -> bool {
-        // v0.11 double-open guard: a second effEditOpen against the same
-        // live instance while an editor is open races two toolkit editor
-        // states (and silently leaked the first container when the map
-        // entry was replaced). Retire any old window FIRST — v20: close it
-        // IN PLACE (the slot gets overwritten below) so `reap_vst_editors`
-        // still sees the dying window and harvests its state chunk.
+        // Close a previous editor before requesting an open. Explicit
+        // toggle-close uses `close_live_synth_editor` and leaves the handle
+        // for the reaper; a successful open replaces this map entry.
         if let Some(w) = self.vst_editors.get_mut(&t) {
             w.close();
         }
@@ -25587,11 +25579,8 @@ impl App {
             _ => return false, // script synths keep their slider editor
         };
         if !entry.has_editor() {
-            // v36: a plugin with NO window of its own (CLAP per the v34
-            // doctrine, GUI-less VST3) gets the host PARAMETER window —
-            // that IS its editor, and it docks like every other window.
-            // Before v36 this path returned silently: the GUI button was
-            // a dead click for every CLAP instrument.
+            // Plugins without a usable native editor use the dockable host
+            // parameter window, regardless of plugin format.
             self.params_win = Some(GuiTarget::Synth(t));
             self.params_filter.clear();
             self.status = format!(
@@ -25676,11 +25665,7 @@ impl App {
             self.open_plugin_gui(GuiTarget::Chain(t, row), entry, true);
             return;
         }
-        // v0.11 R3: hosted plugins with their own window never got a
-        // slider window. v36: a plugin with NO drawable editor now opens
-        // the host parameter window (the v34 doctrine for CLAP: the
-        // slider window IS the editor) instead of the old dead-end
-        // "its controls are not editable" status.
+        // Plugins without a usable native editor use the host parameter window.
         self.params_win = Some(GuiTarget::Chain(t, row));
         self.params_filter.clear();
         self.status = format!(
@@ -25689,16 +25674,16 @@ impl App {
         );
     }
 
-    /// Close editor windows that are user-closed, failed, or whose track
-    /// no longer hosts the plugin they were opened for.
+    /// Remove closed or failed editors and handles whose plugin path no
+    /// longer matches the current track or chain row.
     fn reap_vst_editors(&mut self) {
         let mut closed: Vec<usize> = Vec::new();
         // v85: WHO refused to draw — the echo must name every dead editor
         // (was one anonymous generic sentence for an app that can host
         // many windows at once).
         let mut refused: Vec<String> = Vec::new();
-        // Chain-slot editors: drop when the window dies, when the plugin
-        // refused to draw, or when the row moved/no longer holds it.
+        // Match the chain slot by path; only a matching row receives the
+        // harvested state.
         let mut fx_closed: Vec<(usize, usize)> = Vec::new();
         for ((t, r), w) in self.fx_vst_editors.iter() {
             let cur = match self.fx_rows.get(*t).and_then(|rows| rows.get(*r)) {
@@ -25786,11 +25771,8 @@ impl App {
     // title-bar right-click menu docks it back. W12c closed the DPI
     // battery on the chrome side: the plugin's effEditRect px are the
     // container's PHYSICAL size at any scale, the chrome slot is
-    // px / live pixels_per_point (`editor_slot_points`). Still open,
-    // and deliberately: per-monitor rescaling of the plugin's CONTENT
-    // (bitmap-scaled editors) — a WS_CHILD paints live, we do not
-    // rescale its drawing; fixed-size top-levels already refuse the
-    // DPI-scaled frame — see `dpi_target`.
+    // px / live pixels_per_point (`editor_slot_points`). The native child
+    // paints at its own resolution; the host sizes the slot, not its bitmap.
 
     /// Embedding is asked for by the Settings switch (config-backed) or
     /// forced by `SLOOPER_WIN_EMBED` (power users / CI, live env read).
@@ -26036,11 +26018,9 @@ impl App {
     /// container. MUST run right after `side_frames` (float bodies record
     /// their slot in the pass, docked bodies record HERE) and post every
     /// window call to the vst2-gui thread — containers are owned there.
-    /// Hide policy (the p1 popup limitation, now closed): a native child
-    /// paints OVER egui's GL surface, so while a menu/popup is open (any
-    /// Foreground-order area — egui popups, menus, ComboBoxes) or a window
-    /// is being carried across the dock, containers vanish instead of
-    /// swallowing the popup.
+    /// Native children paint above egui's GL surface. Hide embedded
+    /// children during a dock carry or when egui reports a Foreground
+    /// layer; detached top-level editors manage their own visibility.
     fn embed_sync_pass(&mut self, ctx: &egui::Context) {
         if !self.embed_wanted() || self.embed_hwnd.is_none() {
             return;
@@ -26119,10 +26099,8 @@ impl App {
     /// v22: persist plugin edits WHILE the editor is open. The teardown
     /// harvest alone lost settings to the window-close rebuild path,
     /// crashes, and WM kills — and nothing reached config or project
-    /// saves. This sweep (≤5 Hz) mirrors each open editor's cell values
-    /// and (VST3) state chunk into its chain row / synth binding and
-    /// writes config the moment anything changed: "saved" means "what the
-    /// plugin shows right now". Cheap — two Vec comparisons per editor.
+    /// Every 200 ms at most, read chunks and parameter cells from open
+    /// editors. Persist the row or binding to config when its snapshot changes.
     fn tick_plugin_persist(&mut self) {
         let now = std::time::Instant::now();
         if self.vst_persist_next.is_some_and(|t| now < t) {
@@ -26380,29 +26358,18 @@ impl App {
         };
     }
 
-    /// v169: start the transport straight from the GUI thread, exactly
-    /// mirroring `Cmd::PlayAll`'s engine semantics (play at/past the end
-    /// restarts at the top; auditions clear before a real take). The engine
-    /// atomics are the single transport truth the GUI mirrors, so a direct
-    /// poke needs no manager round trip — the record buttons arm synchronously
-    /// (v29 doctrine) and the take's `rec_at` snapshot lands on the running
-    /// position. Shared by the audio, MIDI and automation record arms so no
-    /// recorder can drift from the "recording starts playback" contract.
+    /// Start recording transport from the GUI thread without a manager
+    /// round trip. A stopped transport keeps its seek position and requests
+    /// count-in; an already rolling transport is left rolling. All three
+    /// recorder arms (audio, MIDI, automation) share this path.
     fn start_transport_now(&mut self) {
         if self.sample_rate == 0 {
             return;
         }
-        // v203: publish the RT recording exemption BEFORE the transport
-        // opens. (The v474 transport no longer parks at the project end,
-        // so the end-park half of the original reason is gone.) What
-        // remains load-bearing: in LOOP mode an empty project wraps a
-        // degenerate 1-sample region (proj_len floored to 1) - a frozen
-        // playhead that reads as "playback does not roll" - unless
-        // Engine::recording() is set (v37 R5) before the first RT block;
-        // the per-frame mirror at the top of logic() publishes it a frame
-        // late. Pinned by audio::tests::v545_loop_on_empty_project_rolls_
-        // only_with_recording_exemption. logic()'s mirror stays the OWNER:
-        // it clears this pre-set on the next frame if no recorder armed.
+        // Publish the recording exemption before the first rolling block:
+        // whole-project LOOP otherwise wraps an empty project in a one-sample
+        // region (`v545_loop_on_empty_project_rolls_only_with_recording_exemption`).
+        // `logic` then keeps this flag synchronized with the recorder arms.
         self.backend.engine.set_recording(true);
         if self.backend.engine.transport_on() {
             return;
@@ -27398,8 +27365,8 @@ impl App {
                     }
                     None => {
                         missing += 1;
-                        // Keep the id space intact: missing audio becomes a
-                        // silent placeholder (its clips simply play nothing).
+                        // Keep the asset id addressable with an empty buffer
+                        // and include the missing file in the load summary.
                         // v339: membership survives the missing file — a
                         // project take whose wav left disk still belongs to
                         // the project (the pre-v339 empty path rode the
@@ -27483,7 +27450,7 @@ impl App {
                     .map(|s| ChainSave::Fx {
                         stem: s.stem.clone(),
                         params: s.params.clone(),
-                        bypass: false, // legacy fx list predate per-slot mute
+                        bypass: false, // legacy fx list predates per-slot mute
                         sc_srcs: Vec::new(), // ... and per-slot SC feeds (v189)
                     })
                     .collect()
@@ -27532,10 +27499,9 @@ impl App {
                 .collect();
             self.rebuild_fx(t);
         }
-        // v272 (card t_caf1b643): the master channel's chain restore —
-        // script-only law: a Vst row (only reachable from a future
-        // format) is skipped with an honest echo. Absent/empty = the
-        // bit-exact legacy migration (§ 13.4).
+        // When importing FX, restore script rows only. The project schema
+        // can represent hosted rows, so count and report any such skips.
+        // Missing or empty master chains leave the master bus unprocessed.
         if sel.fx {
             let mut rows: Vec<ChainRow> = Vec::new();
             let mut skipped = 0usize;
@@ -27951,7 +27917,7 @@ impl App {
     /// v115: live automation clips whose well-formed plugin target cannot
     /// route with TODAY's layout (RT semantics: fx = row exists on the
     /// clip's track; synth = track has a bound instrument). Deduped,
-    /// clip-track order. Malformed targets stay silent — RT ignores them.
+    /// clip-track order. Targets the RT parser rejects are not reported here.
     fn dead_auto_targets(&self) -> Vec<(usize, String)> {
         use crate::audio::{parse_plugin_target, PluginTarget};
         let mut seen: std::collections::BTreeSet<(usize, String)> = Default::default();
@@ -28082,21 +28048,13 @@ impl App {
         self.export_job = ExportJob::Rendering { id, target };
     }
 
-    /// v351 (card t_83a74caa, dedup of the v34 R10 mirror): the engine
-    /// snapshot EVERY export scope shares. The render happens on a
-    /// WORKER thread against a snapshot the GUI applies to the engine
-    /// SYNCHRONOUSLY first: the queue may still hold older SetProject
-    /// copies from this frame's edits, and the worker must see exactly
-    /// the arrangement the user is looking at. ONE HOME for the law —
-    /// the next publish-table addition (set_auto_assets was the last)
-    /// lands here once and every scope sees it, so a per-track export
-    /// can never again silently render a stale arrangement against the
-    /// single-file scopes. Returns the engine handle the worker renders
-    /// against.
+    /// Publish the current GUI tables before starting any export scope.
+    /// This gives the worker an initial view without waiting for the manager
+    /// queue (`v351_export_snapshot_mirrors_the_live_state`). The returned
+    /// engine is shared, not a frozen snapshot: older queued SetProject
+    /// commands can still replace that view before the worker reads it.
     fn sync_export_snapshot(&mut self) -> std::sync::Arc<crate::audio::Engine> {
-        // Apply the on-screen truth to the engine NOW (same snapshot the
-        // queue would carry — the queued copies are harmless duplicates
-        // that keep the manager in sync).
+        // Queue the normal live update as well as publishing immediately.
         self.push_project();
         let engine = self.backend.engine.clone();
         let table: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
@@ -28126,15 +28084,7 @@ impl App {
     }
 
     fn do_export(&mut self) {
-        // v34 R10: the render happens on a WORKER thread against a
-        // snapshot the GUI applies to the engine SYNCHRONOUSLY first.
-        // Previously the export rode the command queue: it could capture
-        // a snapshot that lagged the arrangement on screen (the
-        // "export starts at a random point / depends on where the main
-        // GUI sits" report), and worse, a multi-minute render ran ON the
-        // audio thread — every other queued command (and the RT clock
-        // itself) stalled behind it, so a second export or a transport
-        // move raced the first render's state.
+        // Render off the manager thread so it can keep serving commands.
         use crate::audio_io::ExportFormat;
         let fmt = ExportFormat::ALL[self.export_fmt];
         // v212: the per-track batch scope owns a folder-shaped destination
@@ -28151,8 +28101,8 @@ impl App {
                 .insert("export".into(), par.to_string_lossy().into_owned());
         }
         if path.as_os_str().is_empty() || path.to_string_lossy() == "." {
-            // v34 R9: a default name — project + scope, into the project
-            // folder — so Export always works and always says what it is.
+            // With no file specified, derive a name from the project and
+            // scope and place it in the project folder.
             let dir = self.projects_dir().join(&self.proj_name);
             let _ = std::fs::create_dir_all(&dir);
             let stem = if self.export_sel {
@@ -28193,11 +28143,6 @@ impl App {
         } else {
             None
         };
-        // v34 R10 / v351: mirror the on-screen truth into the engine
-        // snapshot the worker renders against — the shared home every
-        // export scope routes through (ONE place for the law, ONE place
-        // for the next publish-table addition). The queued copies are
-        // harmless duplicates that keep the manager in sync.
         let engine = self.sync_export_snapshot();
         let done = self.export_tx.clone();
         let label = path.display().to_string();
@@ -28260,9 +28205,8 @@ impl App {
     /// tails intact) and writes one file per track — `track-<N>.<ext>`,
     /// stem through `sanitize_name` (Windows-reserved characters), 1-based
     /// like every other track label — into the destination FOLDER. Empty
-    /// tracks are skipped and counted; the render rides the worker thread
-    /// against the engine snapshot applied synchronously first (v34 R10
-    /// law, identical to the single-file scopes).
+    /// tracks are skipped and counted. Publish the live tables before
+    /// starting the worker, just as for single-file export.
     fn do_export_tracks(&mut self, fmt: crate::audio_io::ExportFormat) {
         let ext = fmt.extension();
         let mut folder = PathBuf::from(self.export_path.trim());
@@ -28270,9 +28214,8 @@ impl App {
             // v34 R9 default, folder form: the project folder.
             folder = self.projects_dir().join(&self.proj_name);
         }
-        // A FILE path typed into the field exports into its folder —
-        // the forgiving fallback for users who pick a file name out of
-        // habit (the single-file scopes treat the field as a file).
+        // A dot in the final component is treated as a filename hint and
+        // selects the parent; this does not distinguish dotted folders.
         if folder
             .file_name()
             .and_then(|n| n.to_str())
@@ -28290,10 +28233,7 @@ impl App {
             self.status = format!("export: cannot create folder {}", folder.display());
             return;
         }
-        // v34 R10 / v351: the SAME mirror home as the single-file scopes
-        // (one place for the law, one place for the next publish-table
-        // addition). The queued copies are harmless duplicates that keep
-        // the manager in sync.
+        // Publish through the same seam as the single-file scopes.
         let engine = self.sync_export_snapshot();
         let done = self.export_tx.clone();
         let label = folder.display().to_string();
@@ -28313,8 +28253,7 @@ impl App {
                             skipped += 1;
                             continue;
                         };
-                        // Track numbers are 1-based everywhere in slooper;
-                        // sanitize_name guards the (future) named case.
+                    // Use the same one-based track number as the UI.
                         let stem = crate::project::sanitize_name(&format!("track-{}", t + 1));
                         crate::audio_io::export(
                             &folder.join(format!("{stem}.{ext}")),
@@ -28367,7 +28306,7 @@ impl App {
                 // both entry points (strip = single source of truth).
                 self.toggle_metro();
             }
-            // Selection NEVER wraps: it stops at track 1 and track 16.
+            // Selection steps stop at the first and last configured tracks.
             MidiAction::SelectNext => {
                 // v94: routed through the select seam so the set
                 // invariant follows every active-track move.
@@ -28570,8 +28509,8 @@ impl App {
 
             Evt::Midi(raw) => {
                 if let Some(msg) = MidiMsg::parse(&raw.bytes) {
-                    // Bindable messages drive every bound action (Settings →
-                    // MIDI Bindings); value/velocity are ignored.
+                    // Match bindable messages by identity (or axis for
+                    // continuous actions); value controls also read the data below.
                     if let Some(bind) = MidiBind::from_msg(&msg) {
                         // v29 R7: a value-bind SWITCH listener claims the
                         // first bindable message too.
@@ -28810,15 +28749,10 @@ impl App {
     }
 }
 
-/// v172 (edo-3, card t_7ca820d3): merge the validated notation font packs
-/// into egui's font definitions. Each pack becomes a STANDALONE named
-/// family (never appended to Proportional — that would make the pack font
-/// the global fallback). The bytes have already passed the exact skrifa
-/// parse epaint performs (`tune::validate_font_bytes`), so this can never
-/// trip egui's `Error parsing … font file` panic; and because every pack
-/// in the tune registry passes through here FIRST, a registry family is
-/// always a bound family (egui's other font panic, `not bound to any
-/// fonts`, is unreachable by construction — see the edo-3 law block).
+/// Queue egui font definitions containing the validated notation packs.
+/// Each pack gets its own named family, not a Proportional fallback.
+/// `v172_malformed_pack_rescan_echoes_and_never_panics` exercises rejection
+/// before install; `v172_roll_pack_glyph_paints_and_unbind_restores` covers use.
 fn apply_edo_fonts(ctx: &egui::Context, packs: &[crate::tune::PackInfo]) {
     let mut fd = egui::FontDefinitions::default();
     for p in packs {
@@ -28833,10 +28767,9 @@ fn apply_edo_fonts(ctx: &egui::Context, packs: &[crate::tune::PackInfo]) {
     ctx.set_fonts(fd);
 }
 
-/// v172 (edo-3): re-read `<data_dir>/edo-fonts` and publish — fonts FIRST
-/// into egui, then the tune registry (the edo-3 ordering law), so a
-/// family-FontId can never be referenced before it exists. Status echo:
-/// loaded count plus the first skip reason (a bad file is never fatal).
+/// Rescan `<data_dir>/edo-fonts`, queue their definitions, then publish the
+/// pack registry. egui applies the definitions at the start of the next pass.
+/// Report the loaded count and, if any files were skipped, the first reason.
 fn rescan_edo_packs(app: &mut App, ctx: &egui::Context) {
     let scan = crate::tune::scan_packs();
     apply_edo_fonts(ctx, &scan.packs);
@@ -29073,10 +29006,9 @@ impl eframe::App for App {
         // above bounds the worst case for any source that forgot one.
         self.mcp_frame(ctx);
 
-        // v37 R5: publish "a recorder is armed" to the RT thread every
-        // tick (atomic write, zero cost when unchanged) — while ANY take /
-        // MIDI / automation recorder is armed the transport must run past
-        // the project end instead of parking on it.
+        // Mirror the recorder arms into the RT flag. Whole-project LOOP
+        // suspends wrapping while that flag is set; ordinary play runs past
+        // the project end regardless (`v203_rt_transport_rolls_past_end_with_or_without_recorder`).
         let rec_any = (0..MAX_LOOPS).any(|t| {
             self.backend.engine.rec_state_of(t) == TR_REC
                 || self.midi_rec[t].armed
@@ -29151,10 +29083,8 @@ impl eframe::App for App {
         if crate::vstedit::clap_editors_active() > 0 {
             ctx.request_repaint();
         }
-        // VST2 editor windows: drop ones the user closed (or whose plugin
-        // refused to open), and stale ones whose track swapped plugins —
-        // before the held-drop below, so `effEditClose` always precedes
-        // plugin teardown.
+        // Reap closed, failed or stale hosted editors before releasing the
+        // held plugin instances below.
         self.reap_vst_editors();
         // W8b: Windows embed mode — draw the chrome of every embedded
         // plugin editor and mirror its rect into the child HWND. Early
@@ -29345,14 +29275,7 @@ impl App {
         }
     }
 
-    /// The whole window's content. Split out from [`eframe::App::ui`] so
-    /// headless tests can drive the real widget tree (panels, DnD, mixer)
-    /// through `egui::Context::run` without an eframe frame.
-    /// v331 (THEME-7): build the T4 view-model snapshot — read-only,
-    /// bounded, no handles/paths/names (§ 11.3). Called ONLY when the
-    /// active theme declares overlays/skins that bind `$vm.*` (the
-    /// needs_vm flags gate it: zero cost for the built-in look and for
-    /// themes without overlays — the AC2 pin owns that).
+    /// Test view of the overlay view-model, without pointer-dependent data.
     #[cfg(test)]
     fn overlay_vm(&self) -> crate::theme::overlay::OverlayVm {
         self.overlay_vm_at(None)
@@ -29658,6 +29581,7 @@ impl App {
         );
     }
 
+    /// Draw the main UI; headless tests can call this without an eframe Frame.
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
         if self.drum_wheel_claimed {
             // egui's wheel accumulator is private and keeps emitting deltas
@@ -29683,10 +29607,8 @@ impl App {
         // visibility flag — surfaces that need the expensive pump
         // re-arm it as they paint (master_out_body).
         self.meter_live = false;
-        // v172 (edo-3): install pending notation font packs BEFORE anything
-        // in this frame can lay out text — a pack family FontId may only be
-        // referenced once egui knows the family (edo-3 ordering law; both
-        // publish points keep this hook as the single install seam).
+        // Queue changed notation fonts before laying out text. Suppress
+        // pack labels until egui applies the new definitions on the next pass.
         if self.edo_fonts_gen != self.edo_fonts_installed_gen {
             self.edo_fonts_installed_gen = self.edo_fonts_gen;
             self.edo_packs_active = false; // queued definitions activate at the START of the next pass
@@ -29707,9 +29629,8 @@ impl App {
             // Popup, so any_popup_open() is false while it is up — cover it
             // via its own state, and keep the wheel live over its layer.
             let mini_menu = self.value_menu.is_some();
-            // v930: the Popup::menu family (Windows menu, snap/quantize combos,
-            // context menus) registers in egui::Popup, which the legacy
-            // `any_popup_open()` memory query does not see — ask both.
+            // Check both the current pass's visible popups and egui's
+            // open-popup memory. The Set value window is tracked separately.
             if ctx.any_popup_open() || egui::Popup::is_any_open(&ctx) || mini_menu {
                 let hover = ctx.input(|i| i.pointer.hover_pos());
                 let over_popup = hover.is_some_and(|p| {
@@ -29768,11 +29689,9 @@ impl App {
                 if let Some(pp) = self.auto_press_pt {
                     if (pp - rp).length() <= 4.0 {
                         self.auto_click_pt = Some(rp);
-                        // A zero-movement press that armed a clip drag or
-                        // an edge resize was really a click: drop those
-                        // now (egui's drag_stopped never fires without
-                        // movement, so they would sit until the watchdog
-                        // and mask the click from the grid).
+                        // Exact-position release calls off a press-armed
+                        // clip drag/resize so the grid can consume the click.
+                        // A release within 4 px still records the click point.
                         if rp == pp {
                             self.drag_clip = None;
                             self.clip_resize = None;
@@ -29783,10 +29702,8 @@ impl App {
             }
         }
         // v25 + THEME-2 (card t_f90cff4d): the ONE theme apply seam. The
-        // key is (variant, ui_theme id, registry generation): any theme
-        // change restores the base Style snapshot, then pushes the theme
-        // once; deselecting restores the compiled-in look byte-for-byte
-        // (law 9). The no-theme path is the legacy v25 set_visuals call.
+        // Theme sync keys on the light/dark variant, theme id and registry
+        // generation. The built-in path clears the theme and applies stock visuals.
         if let Some(msg) = self.theme_state.sync(ui.ctx(), self.light_theme, &self.ui_theme) {
             self.status = msg;
         }
@@ -29890,14 +29807,8 @@ impl App {
                 }
             }
         }
-        // ---- global wheel routing (must run first thing in the frame) ----
-        // v184 (MIX-SCR-1): the router runs before any panel layout, so
-        // the mixer yield test uses LAST frame's mixer panel rect (the
-        // reset below re-seeds it from this frame's paint). Over the mix
-        // page — a full-window view where the grid is not even visible —
-        // or over the docked mixer strips, shift+wheel is the mixer's
-        // horizontal scroller; claiming it for the timeline there was a
-        // dead gesture (the mix-page hint has always promised it sideways).
+        // Route the wheel before laying out panels. Preserve last frame's
+        // mixer rect for hit tests; the current paint records a fresh rect.
         let prev_mix_rect =
             std::mem::replace(&mut self.mix_panel_rect, egui::Rect::NOTHING);
         // v334: the curve-canvas rect follows the same per-frame reset
@@ -29918,30 +29829,15 @@ impl App {
             }
         }
         self.roll_painted = false;
-        // v335: the mix page no longer takes over the center area —
-        // BOTH mixer layouts publish `mix_panel_rect` (the window-body
-        // wrapper), so the pointer test alone yields shift+wheel over
-        // the mixer wherever it is docked or floating.
+        // Both mixer layouts publish the same hit-test rect.
         let over_mix = ui
             .ctx()
             .pointer_hover_pos()
             .is_some_and(|p| prev_mix_rect.contains(p));
-        // v575 (card t_04a64130): shift+wheel is the horizontal pan of
-        // WHATEVER surface is under the pointer. v1057 (card t_80caad3d)
-        // COMPLETED the law: the timeline claims it only where NO docked
-        // window is under the pointer at all — `over_docked` (the v580
-        // gate, computed below) now guards the shift branch too. v575
-        // had yielded only the docked windows that host their own
-        // horizontal content (`over_docked_win`, kept as a now-subsumed
-        // condition), leaving rack / bindings / MIDI monitor / master /
-        // automation / chain / fx answering the timeline behind them —
-        // against the documented rule ("the wheel goes to the window
-        // under the cursor"; USAGE.md: "Docked windows own the gesture
-        // over their own body — it never pans the timeline behind
-        // them"). Docked windows paint on the Background layer (same as
-        // the grid), so the layer-aware `covered` test below cannot see
-        // them; the rect tests use LAST frame's dock rects (this router
-        // runs before any panel paints, same as `prev_mix_rect`).
+        // Shift+wheel yields to docked panels even if they do not scroll.
+        // Panels share the grid's Background layer, so this pre-paint
+        // router checks the previous frame's dock rects as well as layers.
+        // See `v1057_shift_wheel_over_docked_panel_does_not_pan_timeline`.
         let over_docked_win = ui
             .ctx()
             .pointer_hover_pos()
@@ -30276,9 +30172,8 @@ impl App {
             self.save_config();
         }
 
-        // v25: status staleness watch — the text is compared at frame top,
-        // so every write site stays untouched while the top bar can tell a
-        // FRESH message from history (see `top_bar` for the display rules).
+        // Reset the status strip's age when the text changes, just before
+        // laying out the top bar.
         if self.status != self.status_seen {
             self.status_seen = self.status.clone();
             self.status_at = std::time::Instant::now();
@@ -30651,11 +30546,10 @@ impl App {
         if !adopt_forced {
             return (w, false);
         }
-        // v305 (card t_34178526): a geometry writer (windows.move/resize,
-        // undock, layout restore) staged a forced rect — default_* is
-        // ignored once the Area/Resize state exists, so consume the
-        // request through the two public levers. Skipped while the user
-        // carries the window (the request survives to the next frame).
+        // Existing Area/Resize state takes precedence over default size and
+        // position. Apply the staged request explicitly unless the window is
+        // being carried; a carry leaves the request queued for a later frame.
+        // See `v305_float_rect_adoption_in_every_float_builder`.
         let forced = if dragging {
             None
         } else {
@@ -30845,10 +30739,6 @@ impl App {
                 self.rack_newsub = Some((fi, draft));
             }
         }
-        // ---- v29→v200: delete-file confirmation runs through the ONE
-        // standard seam (pending_confirm / kit::confirm) — the pre-v170
-        // hand-rolled window that lived here is retired (card t_3d0dfae8
-        // standard, dispatch in standard_confirm_window).
         // ---- Set value dialog ----
         if let Some((track, target, mut txt)) = self.value_dialog.clone() {
             let unit = value_unit_label(&target);
@@ -30971,9 +30861,9 @@ impl App {
                 mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
                 master_win: Some(egui::Id::new("master_out_window")),
                 params_win: Some(egui::Id::new("slooper_params_win")),
-                // v1: the resolve-time protected-anchor rejection (row
-                // 19) IS the contract; the paint-time overlap drop stays
-                // empty until the protected-rect registry lands.
+                // Named protected anchors are rejected at resolve time
+                // (`v331_overlay_protected_anchor_rejected`). The app does
+                // not supply rectangles for paint-time overlap rejection.
                 protected: &[],
             });
             let _ = stats;
@@ -30981,18 +30871,10 @@ impl App {
     }
 }
 
-/// v182 (TS-026): the top-bar geometry homes, measured off the real painter
-/// (probe): the FULL row (title · strip · PLAY · skip · REC GROUP · LOOP REC ·
-/// COUNT-IN · position · METRO · bpm/beat ‖ Export Windows Load Save as Save)
-/// needs
-/// ≈1350 px while the window floor is 780 px (`with_min_inner_size`). Below
-/// `TOPBAR_FOLD_AVAIL` the grid zone (REC GROUP / position / bpm / beat)
-/// folds into the More… popup; below `TOPBAR_COMPACT_AVAIL` the view
-/// button (Export) folds into it too — nothing is ever
-/// clipped or overlapped (v30/v44 horizontal-clip trap, v18 title-push).
-/// The status field takes the leftover width; `TOPBAR_TAIL_*` are the
-/// reserved widths of everything that follows it in the row (fold tier /
-/// compact tier / full row), measured at the painted clusters.
+/// Top-bar layout budgets. Automatic tiers fold skips, record, position and
+/// grid controls into More… at `TOPBAR_FOLD_AVAIL`, then fold Export, Load and
+/// Save as at `TOPBAR_COMPACT_AVAIL`. Each `TOPBAR_TAIL_*` reserves space for
+/// its tier's inline controls; status takes the remaining width.
 const TOPBAR_TITLE_W: f32 = 140.0;
 /// Heading line height + the row gap under it (probe-measured 25.75/2.0).
 const TOPBAR_TITLE_H: f32 = 25.75;
@@ -31051,12 +30933,8 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     n if n.is_empty() => "slooper · untitled".to_string(),
                     n => format!("slooper · {n}"),
                 };
-                // v91 (card t_05002c1e): the PUBLIC version rides directly
-                // under the project name. env! is the single source — the
-                // same value vsthost/claphost report to hosts and crash.rs
-                // puts in reports — so this line can never drift from the
-                // tagged release. The internal series stamp is NOT here
-                // (settings footer only; pins v91_* hold the seam).
+                // Show the Cargo package version, including on untagged
+                // development builds. The settings footer carries build details.
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     // add_sized (0.36 Label has no max_width): fixed slot,
@@ -31096,10 +30974,8 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 //    old ladder kept the raw text fully lit for a full
                 //    minute, then carried it for TEN minutes behind a "· Nm
                 //    ago" suffix).
-                // v182 (TS-026): the strip is the app's ONE feedback home;
-                // the lifetime constants above freeze the fade/TTL, and
-                // within a frame the LAST write wins (single `status` field,
-                // freshness detected at frame top — see the status_seen seam).
+                // The status strip reads one field, so within a frame the
+                // last write wins. `status_seen` tracks changes to the text.
                 let avail = ui.available_width();
                 // THEME-3 (v304, card t_fdd2a34f): the `topbar.tier` surface
                 // hook forces an EXISTING tier at any width (design § 3.2 —
@@ -31307,11 +31183,6 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // the single source of truth whichever way it changed.
                     app.toggle_metro();
                 }
-                // v411: the ONE global loop-record toggle (rides the same
-                // selectable-button family; at the fold tier it moves into the
-                // More… hub with the other grid-zone controls, so the
-                // fold/compact tail budgets stay frozen). v1061: it now sits
-                // in the record cluster beside REC GROUP (above), not here.
                 if !fold {
                     grid_boxes(ui, app);
                 } else {
@@ -32804,11 +32675,6 @@ fn value_user_parse(target: &str, s: &str) -> Option<f32> {
     }
 }
 
-/// Target id list for one track: the fixed per-track controls, the bound
-/// synth's parameters (script or plugin — plugin parameters carry the
-/// NAMES the plugin publishes through its parameter description, the
-/// documented host-visible value system), the FX chain rows, and the two
-/// global controls.
 /// True while `pt` sits inside one of the OPEN FREE-FLOATING side
 /// windows. Lane strips use this so an OS file drop onto (say) the asset
 /// rack imports into the rack instead of placing a clip on the grid
@@ -33485,19 +33351,16 @@ pub(crate) fn win_id_hints(app: &App) -> String {
     }
     v.join(" ")
 }
-/// v385 (card t_c3d6ff65): the piano roll's floating-window id — ONE
-/// home shared by its builder (the `dyn_window` call in `roll_pass`)
-/// and its wheel-ownership lookups (the roll's own router + the global
-/// pre-pass). Drift here = the gate checks a layer nobody paints on =
-/// the roll silently yields the wheel forever.
+/// Piano-roll window ID shared by the floating builder and the local and
+/// global wheel routers. See `v385_wheel_gate_single_home`.
 const ROLL_WIN_ID: &str = "piano_roll_win";
 /// v505: ctx temp-data key of the roll body scroll extent (content, viewport).
 const ROLL_SCROLL_EXTENT: &str = "roll_scroll_extent";
 const AUTO_SCROLL_EXTENT: &str = "auto_scroll_extent";
 /// v512: (content, viewport) of the main toolbar scroll, read by the pin.
 const TOOLBAR_SCROLL_EXTENT: &str = "toolbar_scroll_extent";
-/// v512: the grid toolbar's natural single-row width (measured 1254.8 off
-/// the painter, +margin) and row height; below the width it scrolls.
+/// Natural width and height of the grid value row. At narrower widths the
+/// value row scrolls horizontally; the separate action controls stay reachable.
 const TOOLBAR_NATURAL_W: f32 = 1256.0;
 const TOOLBAR_ROW_H: f32 = 19.0;
 /// v596: ctx temp-data key of the sample-editor body scroll extent (content, viewport).
@@ -33547,21 +33410,10 @@ const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
 /// v1074 (card t_2d212502): ctx temp-data key of the SYNTHS picker body
 /// scroll extent (content, viewport), read by the v1074 pin.
 const SYNTPICK_SCROLL_EXTENT: &str = "synthpick_scroll_extent";
-/// v596 (card t_cc74bcbb, UI sweep sampleedit-scroll): the Edit-sample
-/// window's natural OUTER size. The body's scroll wrapper replaces the
-/// content-min auto-expand a plain auto-sized `egui::Window` relied on
-/// (a ScrollArea only contributes its viewport to the parent min), so the
-/// open size is this constant - the v512 TOOLBAR_NATURAL_W precedent: the
-/// v596 pin measures the laid-out content and demands it FITS (no bar at
-/// the default open). Measured on the painter: content 656x483 (canvas+
-/// strip 231, the six control rows, the save-as row), window chrome
-/// (title+frame) 48, +25 px platform-metric margin. 680 keeps the
-/// historical default width. v1075 (t_11f2375d): the envelope section added
-/// two rows + a separator (content 483 -> 534), so H 556 -> 586 = 534 + 48
-/// chrome + 4 margin: the no-bar-at-default-open law holds AND the window
-/// still fits the 853x600 fold case (v592) without a clamp shift.
-/// v1103: reserve room for the labeled bend preview while keeping the
-/// default open scroll-free. Smaller screens use the existing scroll body.
+/// Sample editor default outer size. Its scroll body only contributes
+/// the viewport to window sizing, so the initial dimensions are explicit.
+/// `v596_sample_edit_body_scrolls_when_it_cannot_fit` covers the fitted and
+/// constrained cases; v1103 added room for the labeled bend preview.
 const SE_WIN_W: f32 = 680.0;
 const SE_WIN_H: f32 = 652.0;
 
@@ -33613,10 +33465,9 @@ fn dyn_wheel_layer(app: &App, kind: DynKind, float_id: egui::Id) -> egui::LayerI
 /// consume nor zero the wheel (the reported "piano roll steals the
 /// wheel from a synth window stacked on top of it" class).
 ///
-/// Deliberately NOT `Context::rect_contains_pointer`: that one keys on
-/// `interact_pos` (press-aware) while slooper's wheel gates have always
-/// read `hover_pos`, and the headless harness only ever reports plain
-/// hovers (the v240 measurement). Same layer semantics otherwise.
+/// Use the hover position, not `Context::rect_contains_pointer`'s
+/// press-aware interaction position: wheel events follow the hovered layer.
+/// See `v385_wheel_follows_cursor_roll_under_synth_picker`.
 fn wheel_layer_owns(ctx: &egui::Context, owner: egui::LayerId, hover: Option<egui::Pos2>) -> bool {
     hover.is_some_and(|p| ctx.layer_id_at(p) == Some(owner))
 }
@@ -33661,18 +33512,11 @@ fn wheel_uncovered(ctx: &egui::Context) -> bool {
     })
 }
 
-/// v575 (card t_04a64130): is `p` inside a DOCKED, visible dynamic window's
-/// panel (last frame's `dock_rects`)? Those windows host their own
-/// horizontally scrollable content (roll, drums, params, sampler map, hosted frames):
-/// the timeline's shift+wheel pan must yield to them. The primary docked
-/// panels (rack / bindings / midi log: vertical lists, no horizontal
-/// content) and the mixer (`over_mix`) keep their existing handling.
+/// Identify a docked dynamic body that handles horizontal wheel input.
+/// This is narrower than `docked_panel_at`, which also protects vertical
+/// and fixed panels from timeline pan and zoom.
 fn docked_dyn_win_at(app: &App, p: egui::Pos2) -> bool {
     (4..win_count(app)).any(|i| {
-        // Only kinds whose body scrolls/pans horizontally themselves
-        // (roll canvas, drum grid, params + hosted-frame ScrollArea::both,
-        // sampler map). Vertical-only / fixed bodies (chain, master, auto
-        // canvas, fx) keep the timeline pan under the pointer.
         matches!(
             app.dyn_wins[i - 4].kind,
             DynKind::Roll
@@ -33989,16 +33833,8 @@ fn def_w(idx: usize) -> f32 {
         0 => 340.0,
         1 => 300.0,
         2 => 520.0,
-        // v44: was 250 — the dock used to end up ~361 wide only because
-        // the master section inside the mixer forced its content min that
-        // wide. With the master controls gone (R4) the band collapsed to
-        // 250 and every strip header row wrapped. Keep the COMFORTABLE
-        // default explicitly; windows can still shrink freely by hand.
-        // v52 R4 added the strip's group ('G') toggle — 360 then clipped
-        // the child-lane '+' off the row (pinned by v32_mixer_state_swaps).
-        // v171 retired the 'G' toggle again; 390 stays the COMFORTABLE
-        // default (the pins own this width budget — do not squeeze it back
-        // just because the row lost one widget).
+        // Default width for the mixer strip header, not a minimum.
+        // See `v32_mixer_state_swaps_do_not_reflow`.
         3 => 390.0,
         _ => 440.0,
     }
@@ -34039,13 +33875,8 @@ fn snap_zone(vp: egui::Rect, pt: egui::Pos2) -> Option<i16> {
     }
 }
 
-/// v344 (DOCK-CORNERS discoverability, card t_fee57d58): the corner
-/// vocabulary in ONE home (bridge-kit law 6). v299 kept the meeting-edge
-/// table local to each consumer; the dock corner map (a second consumer
-/// of the SAME words) made the duplication a drift smell, so the tables
-/// live here. The v299 source-shape pin that pinned the table inside
-/// `corner_toggle` was retargeted to this home in the same commit
-/// (mirror rule, doctrine law 10).
+/// Per-corner pairs of competing dock edges, shared by the toggle and
+/// corner map. Indices refer to `CORNER_EDGE_NAME`.
 const CORNER_MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
 const CORNER_EDGE_NAME: [&str; 4] = ["left", "right", "bottom", "top"];
 const CORNER_TAG: [&str; 4] = ["TL", "TR", "BL", "BR"];
