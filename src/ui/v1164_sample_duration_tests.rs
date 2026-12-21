@@ -47,7 +47,9 @@ fn v1164_sample_duration_surfaces_agree() {
 
     let g = app.se_geom.expect("painted duration strip");
     let from = egui::pos2(g.stretch_x - 5.0, g.strip.center().y);
-    let to = egui::pos2(g.rect.left() + 1.6 * g.rect.width(), from.y);
+    // From unity, x1.60 is this fraction of the log travel to x4.00.
+    let fraction = 1.6_f32.ln() / 4.0_f32.ln();
+    let to = egui::pos2(egui::lerp(from.x..=(ctx.viewport_rect().right() - 1.0), fraction), from.y);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(from)]);
     frame(&mut app, &ctx, vec![button(from, true)]);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
