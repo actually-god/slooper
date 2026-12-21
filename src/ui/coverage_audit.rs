@@ -1312,10 +1312,9 @@ fn v173_surface_roster_scan() {
 
 /// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
 /// `v173_hover_program_scan` skips them (module doc, known scope limits), so
-/// this sibling pin counts every production `Slider::new(` / `DragValue::new(`
-/// in ui.rs and requires an `on_hover_text`/`on_hover` within a 25-line window
-/// from the constructor. The exemption set is intentionally EMPTY: a new
-/// unhovered slider is a regression, not an accepted gap.
+/// this sibling pin scans production sliders and DragValues in ui.rs and the
+/// shared sample tools. It requires hover within 25 lines of each constructor
+/// or kit call site, where the widget's tooltip is attached. No exemptions.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
     let raw = include_str!("../ui.rs");
@@ -1323,24 +1322,25 @@ fn v581_slider_dragvalue_hover_scan() {
         Some(i) => &raw[..i],
         None => raw,
     };
-    let lines: Vec<&str> = prod.lines().collect();
     let mut sites = 0usize;
     let mut gaps: Vec<String> = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        if l.trim_start().starts_with("//") {
-            continue;
-        }
-        if !(l.contains("Slider::new(") || l.contains("DragValue::new(")) {
-            continue;
-        }
-        sites += 1;
-        let win = lines[i..(i + 25).min(lines.len())].join("\n");
-        if !(win.contains("on_hover_text") || win.contains("on_hover(")) {
-            gaps.push(format!("ui.rs:{} {}", i + 1, l.trim()));
+    for (file, source) in [("ui.rs", prod), ("sample_header_tools.rs", include_str!("sample_header_tools.rs"))] {
+        let lines: Vec<&str> = source.lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if l.trim_start().starts_with("//") {
+                continue;
+            }
+            if !(l.contains("Slider::new(") || l.contains("DragValue::new(") || l.contains("kit::filled_slider(")) {
+                continue;
+            }
+            sites += 1;
+            let win = lines[i..(i + 25).min(lines.len())].join("\n");
+            if !(win.contains("on_hover_text") || win.contains("on_hover(")) {
+                gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
+            }
         }
     }
-    // broken-scan guard: production ui.rs carries 37 Slider/DragValue sites
-    // (measured v581); a floor below that catches a scan that stopped matching.
+    // Keep the v581 floor when a widget moves to a shared renderer.
     assert!(sites >= 37, "slider scan found only {sites} sites — broken scan");
     assert!(
         gaps.is_empty(),
