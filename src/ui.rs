@@ -12217,7 +12217,7 @@ impl App {
                 ui.horizontal(|ui| {
                     crate::kit::caption_cell(ui, "", crate::kit::SE_CAPTION_COL_W);
                     sample_envelope_controls::release(ui, &mut ed, auto_r);
-                    sample_envelope_controls::curve(ui, &mut ed, "");
+                    sample_envelope_controls::curve(ui, &mut ed);
                     sample_envelope_controls::auto(ui, &mut ed, "auto");
                     // v1079 (card t_9a17215d): copy THIS envelope (shape +
                     // amounts) onto every other recording, behind the
