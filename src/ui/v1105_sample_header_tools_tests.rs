@@ -172,3 +172,35 @@ fn v1117_old_and_unknown_tool_ids_load_without_error() {
     app.save_config();
     assert_eq!(crate::config::Config::load().sample_header_tools, vec!["reverse".to_string()]);
 }
+
+#[test]
+fn v1158_clip_header_hover_distinguishes_sample_edit_scope() {
+    let (mut app, ctx, asset, _) = v1105_selected_sample("v1158samplescope");
+    app.sample_header_tools.insert("reverse".into());
+    assert!(galley_at(&mut app, &ctx, "reverse").is_some(), "Reverse paints in the header");
+
+    let clip_label = format!("{} \u{b7}", app.assets[asset as usize].name);
+    let clip = galley_at(&mut app, &ctx, &clip_label).expect("clip header label").center();
+    let mut tip = |pos, marker| {
+        hover_until_tip(&mut app, &ctx, pos, &[marker])
+            .into_iter()
+            .find(|t| t.contains(marker))
+            .unwrap_or_else(|| panic!("missing painted hover help: {marker}"))
+    };
+    let clip_tip = tip(clip, "track 1 \u{b7} lane 1");
+    let sample = v1105_sample_anchor(&mut app, &ctx);
+    let sample_tip = hover_until_tip(&mut app, &ctx, sample, &["click to choose"])
+        .into_iter()
+        .find(|t| t.contains("click to choose"))
+        .expect("Sample caption explains how to choose controls");
+    let edit = galley_at(&mut app, &ctx, "Edit sample").expect("Edit sample button").center();
+    let edit_tip = hover_until_tip(&mut app, &ctx, edit, &["save-as keeps the original"]);
+
+    let shared = "affect all clips that use this sample";
+    assert!(
+        clip_tip.contains("Gain and fades affect only this clip") && clip_tip.contains(shared),
+        "clip-name hover must distinguish local and shared edits: {clip_tip}"
+    );
+    assert!(sample_tip.contains(shared), "Sample caption must explain shared scope: {sample_tip}");
+    assert!(edit_tip.iter().any(|t| t.contains("edits apply to this asset across the project")));
+}

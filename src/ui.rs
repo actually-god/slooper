@@ -43720,11 +43720,16 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 .small(),
         )
         .on_hover_text(format!(
-            "{name} \u{b7} {:.2}s \u{b7} track {} \u{b7} lane {} \u{b7} the sliders below \
-             change THIS clip only \u{b7} the asset itself is untouched",
+            "{name} \u{b7} {:.2}s \u{b7} track {} \u{b7} lane {}\n\
+             Gain and fades affect only this clip.{}",
             span as f64 / sr,
             t + 1,
-            k + 1
+            k + 1,
+            if edit_key.is_some() {
+                " Sample tool edits affect all clips that use this sample."
+            } else {
+                ""
+            },
         ));
         // gain, in dB (the house convention: everything the user edits is dB)
         let mut db: f32 = (20.0f32 * cl.gain.max(1e-4).log10()).clamp(-60.0, 12.0);
@@ -43811,8 +43816,8 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let cap = crate::kit::caption(ui, "sample", false)
                 .interact(egui::Sense::click())
                 .on_hover_text(
-                    "Sample tools \u{b7} right-click to choose which sample-editor controls \
-                     show here",
+                    "Sample tool edits affect all clips that use this sample. \
+                     Right-click to choose which sample-editor controls show here.",
                 );
             // Do not short-circuit the draw on a caption right-click: every
             // selected tool keeps its slot even on the popup's opening frame.
@@ -100797,11 +100802,12 @@ mod tests {
         );
         // Identity label → full-identity tooltip (name · length · place).
         let idl = painted_text_rect(&ctx, &mut app, "kick \u{b7}").expect("strip identity painted");
-        let texts2 = hover_until_tip(&mut app, &ctx, idl.center(), &["asset itself is untouched"]);
+        let scope = "Gain and fades affect only this clip";
+        let texts2 = hover_until_tip(&mut app, &ctx, idl.center(), &[scope]);
         let tip2 = texts2
             .iter()
             .map(|t| t.replace('\n', " "))
-            .find(|t| t.contains("asset itself is untouched"))
+            .find(|t| t.contains(scope))
             .unwrap_or_else(|| panic!("identity tooltip painted: {texts2:?}"));
         assert!(tip2.contains("track 1"), "identity names the track: {tip2:?}");
         assert!(tip2.contains("lane 1"), "identity names the lane: {tip2:?}");
