@@ -78,6 +78,18 @@ const ACTIONS: &[Action] = &[
         run: App::select_all_clips,
     },
     Action {
+        id: "deselect",
+        label: "Deselect",
+        help: "Clear the clip selection without changing selected assets, tracks or notes.",
+        default_visible: false,
+        paint: paint_empty_marquee,
+        shortcut: |_| Some("Esc".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("No clips selected."),
+        run: |app| {
+            app.deselect_clips();
+        },
+    },
+    Action {
         id: "duplicate",
         label: "Duplicate",
         help: "Duplicate the selected clips at the playhead on the target track.",
@@ -307,9 +319,9 @@ fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([v(6.0, -2.0), v(3.0, 1.0)], stroke);
 }
 
-fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
+// Deselect is the empty marquee; Select all adds the two clip marks.
+fn paint_empty_marquee(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
-    // Marquee corners enclose both clip marks. All strokes use the kit tone.
     for x in [-1.0, 1.0] {
         for y in [-1.0, 1.0] {
             let corner = c + egui::vec2(x * 6.0, y * 5.0);
@@ -317,6 +329,11 @@ fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
             p.line_segment([corner, c + egui::vec2(x * 6.0, y * 2.0)], stroke);
         }
     }
+}
+
+fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_empty_marquee(p, r, stroke);
+    let c = r.center();
     p.line_segment([c + egui::vec2(-3.5, -1.5), c + egui::vec2(1.5, -1.5)], stroke);
     p.line_segment([c + egui::vec2(-1.5, 1.5), c + egui::vec2(3.5, 1.5)], stroke);
 }
