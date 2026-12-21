@@ -12319,7 +12319,7 @@ impl App {
                     }
                     if ui.button("reset")
                         .on_hover_text(
-                            "throw away every edit in this editor \u{b7} the source file is never touched",
+                            "restore the source sound \u{b7} asks before clearing sampler settings \u{b7} the source file is never touched",
                         )
                         .clicked()
                     {
@@ -12377,6 +12377,38 @@ impl App {
     /// canvas drag on this asset. A same-value call on release flushes a
     /// pending render, but otherwise does not apply or publish again.
     pub(crate) fn se_commit(&mut self, key: &str, ed: SampleEdit, reset: bool) {
+        if reset && self.sample_edits.get(key).is_some_and(SampleEdit::has_sampler_settings) {
+            if self.pending_confirm.is_some() {
+                return;
+            }
+            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+                return;
+            };
+            self.pending_confirm = Some(PendingConfirm {
+                ask: crate::kit::ConfirmAsk {
+                    kind: "sample_reset",
+                    title: "Reset sample?",
+                    body: format!(
+                        "Resetting \u{201c}{}\u{201d} clears all of its sample edits, including sampler settings. \
+                         The source file stays unchanged.",
+                        asset.name
+                    ),
+                    note: Some("Ctrl+Z does not cover sample edits.".into()),
+                    confirm_label: "Reset sample",
+                    alt_label: None,
+                    alt_hover: None,
+                    never_warn_label: None,
+                    never_warn: false,
+                },
+                effect: ConfirmEffect::SampleReset { key: key.to_owned() },
+            });
+            return;
+        }
+        self.se_commit_now(key, ed, reset);
+    }
+
+    /// Apply an ordinary edit or a reset that has already passed its gate.
+    fn se_commit_now(&mut self, key: &str, ed: SampleEdit, reset: bool) {
         let ed = if reset { SampleEdit::default() } else { ed };
         let cur = self.sample_edits.get(key).cloned().unwrap_or_default();
         let dragging = self.se_drag.is_some() && self.sample_edit_win.as_deref() == Some(key);
@@ -50563,6 +50595,8 @@ pub(crate) enum ConfirmEffect {
     /// (and its clips go with it) but the file stays on disk. Only
     /// raised when clips reference the asset.
     RemoveAssetFromProject { asset: usize },
+    /// v1169: clear only the per-asset edits for the sample named in the ask.
+    SampleReset { key: String },
     /// v1079 (card t_9a17215d): the sample editor's "apply to all" gate —
     /// `Yes` copies `env` (the values the popup named) onto every OTHER
     /// audio recording. No never-warn latch.
@@ -50871,6 +50905,9 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                 // test/e2e use — the file leaves disk only through
                 // this accepted verdict.
                 ConfirmEffect::RackDeleteFile { path } => app.rack_del(&path),
+                ConfirmEffect::SampleReset { key } => {
+                    app.se_commit_now(&key, SampleEdit::default(), true);
+                }
                 ConfirmEffect::EnvApplyAll { src, env } => app.do_env_apply_all(&src, &env),
                 ConfirmEffect::RemoveAssetFromProject { asset } => {
                     if asset < app.assets.len() {
@@ -50912,6 +50949,9 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
                         .unwrap_or_default()
                         .to_string_lossy()
                 ),
+                ConfirmEffect::SampleReset { .. } => {
+                    "kept the sample edits \u{2014} nothing was reset".into()
+                }
                 ConfirmEffect::EnvApplyAll { .. } => {
                     "kept every recording\u{2019}s own envelope \u{2014} nothing was applied".into()
                 }
@@ -133101,6 +133141,7 @@ mod tests {
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
     include!("ui/v1140_sample_header_fades_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");
+    include!("ui/v1169_sample_reset_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
