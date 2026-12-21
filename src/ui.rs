@@ -132819,6 +132819,7 @@ mod tests {
     include!("ui/v1072_midi_monitor_style_tests.rs");
     // v1085: include v1085 mixer align tests
     include!("ui/v1085_mixer_align_tests.rs");
+    include!("ui/v1136_toolbar_mixer_tests.rs");
     // v1080: MIDI MONITOR label/control alignment (card t_06d0acb9).
     include!("ui/v1080_midi_monitor_align_tests.rs");
 
