@@ -46,7 +46,7 @@ fn v1162_stretch_ratio_is_pending_until_the_canvas_drag_releases() {
     for _ in 0..4 {
         frame(&mut app, &ctx, vec![]);
     }
-    let (before, idle, from) = stretch_strip(&mut app, &ctx);
+    let (_, idle, from) = stretch_strip(&mut app, &ctx);
     assert!(idle.iter().any(|t| t.starts_with("edited 2.00 s")), "idle strip: {idle:?}");
     let button = |pos, pressed| egui::Event::PointerButton {
         pos,
@@ -58,7 +58,9 @@ fn v1162_stretch_ratio_is_pending_until_the_canvas_drag_releases() {
     frame(&mut app, &ctx, vec![button(from, true)]);
     let (_, pressed, _) = stretch_strip(&mut app, &ctx);
     assert!(pressed.iter().all(|t| !t.contains("on release")), "an unmoved press is not pending: {pressed:?}");
-    let to = egui::pos2(egui::lerp(before.rect.x_range(), 0.69), from.y);
+    // From unity, x0.69 is this fraction of the log travel to x0.25.
+    let fraction = 0.69_f32.ln() / 0.25_f32.ln();
+    let to = egui::pos2(egui::lerp(from.x..=(ctx.viewport_rect().left() + 1.0), fraction), from.y);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(to)]);
     let (_, held, held_grip) = stretch_strip(&mut app, &ctx);
     let ratio = app.sample_edits[&key].stretch;
