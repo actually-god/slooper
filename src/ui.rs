@@ -12012,7 +12012,8 @@ impl App {
                                 ed.fade_in_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
                             }
                             SeDragKind::FadeOut => {
-                                let s = (domain - t_of(pos.x.min(rect.max.x))).max(0.0);
+                                // Same time scale as paint; measure back from the edited end.
+                                let s = (out_len as f64 - t_of(pos.x.min(rect.max.x))).max(0.0);
                                 ed.fade_out_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
                             }
                             SeDragKind::FadeInShape => {
@@ -82601,6 +82602,73 @@ mod tests {
             app.backend.set_project_pushes.load(Ordering::Relaxed) > base,
             "the fade edit pushed the engine table"
         );
+    }
+
+    #[test]
+    fn v1152_fade_out_drag_tracks_the_shortened_sample_end() {
+        let tag = "v1152fadeout";
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        let key = v63_open_editor(&mut app, &ctx, tag);
+        assert_eq!(app.assets[0].data.len(), 4800, "100 ms source at 48 kHz");
+        // Seed the initial fade; the checkbox, stretch, and fade drag all
+        // go through the real app frame at the gesture audit viewport.
+        app.se_commit(&key, SampleEdit { fade_out_ms: 20.0, ..Default::default() }, false);
+        let screen = egui::vec2(1080.0, 640.0);
+        let paint = |app: &mut App, events| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen)),
+                time: Some(test_time()),
+                events,
+                ..Default::default()
+            }, |ui| app.ui_root(ui));
+            drop(ctx.tessellate(out.shapes.clone(), out.pixels_per_point));
+            out.textures_delta.clear();
+            out
+        };
+        let primary = egui::PointerButton::Primary;
+        let drag = |app: &mut App, from, to| {
+            paint(app, vec![moved(from)]);
+            paint(app, vec![btn(from, primary, true)]);
+            paint(app, vec![moved(from + (to - from) * 0.25)]);
+            paint(app, vec![moved(to)]);
+            paint(app, vec![btn(to, primary, false)]);
+            paint(app, vec![])
+        };
+        let keep_pitch = v589_se_texts(&mut app, &ctx, screen)
+            .into_iter()
+            .find(|(text, _)| text.eq_ignore_ascii_case("keep pitch"))
+            .expect("Keep pitch checkbox paints")
+            .1.center();
+        paint(&mut app, vec![moved(keep_pitch)]);
+        paint(&mut app, vec![btn(keep_pitch, primary, true)]);
+        paint(&mut app, vec![btn(keep_pitch, primary, false)]);
+        assert!(!app.sample_edits[&key].preserve_pitch, "Keep pitch switched off");
+
+        let g = app.se_geom.expect("stretch strip paints");
+        let y = g.strip.center().y;
+        let short = drag(&mut app, egui::pos2(g.stretch_x - 5.0, y), egui::pos2(g.rect.center().x, y));
+        assert_eq!(app.assets[0].data.len(), 2400, "stretch committed 50 ms");
+        assert_eq!(app.sample_edits[&key].fade_out_ms, 20.0);
+
+        let canvas = app.se_geom.unwrap().rect;
+        let fade_ring = |out: &egui::FullOutput| {
+            out.shapes.iter().find_map(|cs| match &cs.shape {
+                egui::epaint::Shape::Circle(c) if canvas.contains(c.center)
+                    && cs.clip_rect.contains(c.center)
+                    && c.stroke.color == COL_SE_FO.linear_multiply(0.5) => Some(c.center),
+                _ => None,
+            }).expect("fade-out ring paints on the waveform")
+        };
+        let from = fade_ring(&short);
+        let to = from + egui::vec2(14.0, 0.0);
+        let settled = drag(&mut app, from, to);
+        let ms = app.sample_edits[&key].fade_out_ms;
+        assert!((ms - 17.87).abs() < 0.1, "14 pt right should commit ~17.87 ms, got {ms:.2} ms");
+        assert!((fade_ring(&settled).x - to.x).abs() < 0.1, "the committed ring follows the pointer");
+        assert!(app.status.contains(&format!("fade out {ms:.0} ms")), "fade echo: {}", app.status);
+        assert_eq!(app.assets[0].data.len(), 2400, "fading does not change the edited length");
     }
 
     /// R2: the dot riding the curve morphs its SHAPE by vertical drag
