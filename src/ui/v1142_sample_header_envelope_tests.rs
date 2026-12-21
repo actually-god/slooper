@@ -18,14 +18,14 @@ fn v1142_text(
     text
 }
 
-fn v1142_hit(app: &mut App, ctx: &egui::Context, needle: &str, exact: bool) -> (String, egui::Pos2) {
+pub(in crate::ui) fn v1142_hit(app: &mut App, ctx: &egui::Context, needle: &str, exact: bool) -> (String, egui::Pos2) {
     v1142_text(app, ctx, egui::vec2(1440.0, 853.0)).into_iter().rev()
         .find(|(s, r, clip)| clip.contains(r.center()) && if exact { s == needle } else { s.starts_with(needle) })
         .map(|(s, r, _)| (s, r.center()))
         .unwrap_or_else(|| panic!("missing visible {needle:?}"))
 }
 
-fn v1142_click(app: &mut App, ctx: &egui::Context, label: &str) {
+pub(in crate::ui) fn v1142_click(app: &mut App, ctx: &egui::Context, label: &str) {
     let (_, pos) = v1142_hit(app, ctx, label, true);
     click_pt(app, ctx, pos);
     frame(app, ctx, vec![]);
@@ -98,7 +98,7 @@ fn v1142_header_envelope_shares_values_and_restores_inherited_defaults() {
     let explicit = v1142_fields(&mut app, &ctx);
     assert!(explicit.iter().all(|s| !s.contains("(auto)")), "{explicit:?}");
     v1142_click(&mut app, &ctx, "ADSR");
-    v1142_click(&mut app, &ctx, "curve: linear");
+    v1142_click(&mut app, &ctx, "curve: linear (auto)");
     v1142_click(&mut app, &ctx, "exp in");
     assert_eq!(v1079_five(&app.sample_edits[&key]), (Some(3.5), Some(40.0), Some(0.5), Some(12.0), Some(3)));
     assert!(app.status.contains("env curve \u{b7} exp in"), "{}", app.status);
@@ -106,7 +106,7 @@ fn v1142_header_envelope_shares_values_and_restores_inherited_defaults() {
     v1142_click(&mut app, &ctx, "Edit sample");
     assert_eq!(app.sample_edit_win.as_deref(), Some(key.as_str()));
     assert_eq!(v1142_fields(&mut app, &ctx), explicit, "editor paints the committed header values");
-    let (_, editor_curve) = v1142_hit(&mut app, &ctx, "exp in", true);
+    let (_, editor_curve) = v1142_hit(&mut app, &ctx, "curve: exp in", true);
     assert_eq!(ctx.layer_id_at(editor_curve).unwrap().order, egui::Order::Middle);
     app.sample_edit_win = None;
     frame(&mut app, &ctx, vec![]);
@@ -138,7 +138,7 @@ fn v1142_header_envelope_inventory_fits_minimum_with_a_dock() {
     let ruler = app.ruler_rect.expect("ruler painted");
     let dock = app.dock_rects[3][0];
     assert!(dock > ruler.min.x && dock < size.x);
-    for label in ["ADSR", "curve: linear", "env auto", "Edit sample"] {
+    for label in ["ADSR", "curve: linear (auto)", "env auto", "Edit sample"] {
         let matching: Vec<_> = text.iter().filter(|(s, r, _)| {
             s == label && r.min.x >= ruler.min.x - 0.5 && r.max.y <= ruler.min.y
         }).collect();
