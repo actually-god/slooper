@@ -47,7 +47,7 @@ fn v1162_stretch_ratio_is_pending_until_the_canvas_drag_releases() {
         frame(&mut app, &ctx, vec![]);
     }
     let (before, idle, from) = stretch_strip(&mut app, &ctx);
-    assert!(idle.iter().any(|t| t.starts_with("edited 2.00s")), "idle strip: {idle:?}");
+    assert!(idle.iter().any(|t| t.starts_with("edited 2.00 s")), "idle strip: {idle:?}");
     let button = |pos, pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -66,15 +66,15 @@ fn v1162_stretch_ratio_is_pending_until_the_canvas_drag_releases() {
     assert!(Arc::ptr_eq(&original, &app.assets[ai].data), "holding must not render");
     assert_eq!(held_grip, from, "the marker still describes the committed output");
     let cue = format!("\u{d7}{ratio:.2} (on release)");
-    assert!(held.iter().any(|t| t.starts_with("edited 2.00s") && t.contains(&cue)),
+    assert!(held.iter().any(|t| t.starts_with("edited 2.00 s") && t.contains(&cue)),
         "held strip must distinguish the rendered duration and pending ratio: {held:?}");
 
     frame(&mut app, &ctx, vec![button(to, false)]);
     assert!(app.se_defer.is_none(), "release consumed the deferred render");
     let new_len = app.assets[ai].data.len();
     assert!(new_len < original.len(), "release commits a shorter buffer");
-    let duration = format!("edited {:.2}s", new_len as f64 / f64::from(app.sample_rate));
-    assert_ne!(duration, "edited 2.00s");
+    let duration = format!("edited {:.2} s", new_len as f64 / f64::from(app.sample_rate));
+    assert_ne!(duration, "edited 2.00 s");
     let (_, released, released_grip) = stretch_strip(&mut app, &ctx);
     assert!(released_grip.x < from.x, "the marker now reflects the shorter buffer");
     assert!(released.iter().any(|t| t.starts_with(&duration)), "released strip: {released:?}");
