@@ -35,11 +35,12 @@ fn time_or_level(ui: &mut Ui, value: &mut Option<f32>, fallback: f32, label: &st
     }
 }
 
-pub(super) fn curve(ui: &mut Ui, ed: &mut SampleEdit, prefix: &str) -> Response {
+pub(super) fn curve(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     let cur_id = ed.env_curve.unwrap_or(0);
+    let suffix = if ed.env_curve.is_none() { " (auto)" } else { "" };
     let mut picked = None;
     let mut response = egui::ComboBox::from_id_salt("se_env_curve")
-        .selected_text(format!("{prefix}{}", XfCurve::from_id(cur_id).label()))
+        .selected_text(format!("curve: {}{suffix}", XfCurve::from_id(cur_id).label()))
         .show_ui(ui, |ui| {
             for k in [XfCurve::Linear, XfCurve::Sine, XfCurve::Cosine, XfCurve::ExpIn, XfCurve::ExpOut, XfCurve::Log] {
                 if ui.selectable_label(cur_id == k.id(), RichText::new(k.label()).small())

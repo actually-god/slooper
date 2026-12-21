@@ -60,7 +60,7 @@ pub(super) const TOOLS: &[Tool] = &[
         label: "Curve",
         help: "Choose the recording's envelope ramp shape",
         width: Some(crate::kit::CLIP_SLIDER_W),
-        draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::curve(ui, ed, "curve: ")),
+        draw: ToolDraw::Edit(super::sample_envelope_controls::curve),
     },
     Tool {
         id: "envelope_auto",
