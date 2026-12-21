@@ -16,6 +16,7 @@ struct Action {
     run: fn(&mut App),
 }
 
+const CLIP_COLOR: &str = "clip_color";
 const PAINT_NOTES: &str = "paint_notes";
 
 const ACTIONS: &[Action] = &[
@@ -28,6 +29,16 @@ const ACTIONS: &[Action] = &[
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
         disabled_reason: |_| None,
         run: App::split_selection,
+    },
+    Action {
+        id: CLIP_COLOR,
+        label: "Clip color",
+        help: "Paint the selected clip(s) a palette color, or pick Track / default to clear it. Same palette as right-click > Color.",
+        default_visible: true,
+        paint: paint_clip_color,
+        shortcut: |_| None,
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select one or more clips first."),
+        run: |_| {}, // No command on click: only a palette pick edits the selection.
     },
     Action {
         id: "copy",
@@ -135,6 +146,19 @@ const ACTIONS: &[Action] = &[
         shortcut: |_| Some(key_display(egui::Key::Delete)),
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select arranger clips first to delete them."),
         run: App::delete_selection,
+    },
+    Action {
+        id: "undo",
+        label: "Undo",
+        help: "Undo the latest project edit (clips, tempo, bindings). The piano roll and curve editors keep their own undo.",
+        default_visible: false,
+        paint: paint_undo,
+        // The history pair is a Ctrl/Cmd combo on the rebindable Undo key.
+        shortcut: |app| {
+            app.short_keys[MidiAction::idx(MidiAction::Undo)].map(|k| format!("Ctrl+{}", key_display(k)))
+        },
+        disabled_reason: |app| app.undo_unavailable().then_some("Nothing to undo."),
+        run: App::undo_project,
     },
     Action {
         id: "add_lane",
@@ -386,6 +410,14 @@ impl Action {
     }
 }
 
+fn paint_clip_color(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let m = pos2(c.x + dx * 3.0, c.y + dy * 3.0);
+        p.rect_stroke(Rect::from_center_size(m, egui::vec2(4.0, 4.0)), 0.0, stroke, egui::StrokeKind::Inside);
+    }
+}
+
 fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     for dx in [-1.0, 1.0] {
@@ -397,6 +429,18 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([pos2(outer, c.y - 3.5), pos2(outer, c.y + 3.5)], stroke);
     }
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
+}
+
+/// Curved arrow pointing back (left), vector strokes only.
+fn paint_undo(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    let path = [(-6.0, -2.0), (3.0, -2.0), (6.0, 0.0), (6.0, 3.0), (3.0, 5.0), (-2.0, 5.0)];
+    for w in path.windows(2) {
+        p.line_segment([v(w[0].0, w[0].1), v(w[1].0, w[1].1)], stroke);
+    }
+    p.line_segment([v(-6.0, -2.0), v(-3.0, -5.0)], stroke);
+    p.line_segment([v(-6.0, -2.0), v(-3.0, 1.0)], stroke);
 }
 
 /// Two overlapping outlined squares (the front one offset down-right).
@@ -539,7 +583,16 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         right_clicked |= response.secondary_clicked() || (!response.enabled()
             && response.contains_pointer()
             && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
-        if response.clicked() {
+        // Popup tools are keyed separately so command rows keep Action::run.
+        if action.id == CLIP_COLOR {
+            let pick = Popup::menu(&response)
+                .id(egui::Id::new(("main_toolbar_palette", action.id)))
+                .show(super::clip_color_items)
+                .and_then(|popup| popup.inner);
+            if let Some(col) = pick {
+                app.color_selection(col);
+            }
+        } else if response.clicked() {
             (action.run)(app);
         }
     }

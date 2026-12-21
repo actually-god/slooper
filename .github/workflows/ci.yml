@@ -135,8 +135,6 @@ jobs:
           echo "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=$RUNNER_TEMP/llvm-mingw-20261104-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-gcc" >> "$GITHUB_ENV"
       - name: Add rustup target
         run: rustup target add x86_64-pc-windows-gnullvm
-      - name: cargo check --all-targets
-        run: cargo check --target x86_64-pc-windows-gnullvm --all-targets --locked
       # v375: the Windows leg of the BOTH-OS clippy-zero law — cfg(windows)
       # items are never compiled by the native clippy gate.
       - name: Clippy zero (gnullvm)

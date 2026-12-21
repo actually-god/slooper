@@ -19,6 +19,9 @@
 #[path = "v1066_plugin_folders_tests.rs"] mod v1066_plugin_folders_pins;
 // v1032: chain / synth picker / rack overlap sweep pins.
 #[path = "v1032_panels_overlap_tests.rs"] mod v1032_panels_overlap_pins;
+
+// v1039: SYNTHS picker caption and scan status share one row.
+#[path = "v1039_synth_pick_header_tests.rs"] mod v1039_synth_pick_header_pins;
 // v1071: chain window shared-scroll pins.
 #[path = "v1071_chain_scroll_tests.rs"] mod v1071_chain_scroll_pins;
 // v1073: asset rack shared-scroll pins.
