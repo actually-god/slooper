@@ -133272,6 +133272,9 @@ mod tests {
     // v594: SETTINGS / MIDI BINDINGS / MIDI MONITOR header consolidation.
     include!("ui/v594_settings_header_tests.rs");
 
+    // v1004: small-dialogs/popups header-row lock (audit: surface already minimal).
+    include!("ui/v1004_dialogs_misc_header_tests.rs");
+
     // v598: SETTINGS / MIDI BINDINGS / MIDI MONITOR overlap sweep.
     include!("ui/v598_settings_overlap_tests.rs");
 
