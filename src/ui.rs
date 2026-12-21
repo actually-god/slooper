@@ -12068,9 +12068,16 @@ impl App {
                     }
                 }
                 // ---- gestures -------------------------------------------------
+                let primary = egui::PointerButton::Primary;
+                let release = ui.input(|i| {
+                    i.events.iter().find_map(|event| match *event {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(pos),
+                        _ => None,
+                    })
+                });
                 // A handle owns the gesture only if the primary press hit it.
                 // Use that event's position, not a later move in this frame.
-                if resp.hovered() {
+                if release.is_none() && resp.hovered() {
                     let press = ui.input(|i| i.events.iter().rev().find_map(|event| match event {
                         egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
                         _ => None,
@@ -12079,48 +12086,57 @@ impl App {
                         self.se_drag = Some(SeDrag { kind, e0: ed.clone() });
                     }
                 }
-                if resp.dragged_by(egui::PointerButton::Primary) {
-                    if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), ui.input(|i| i.pointer.interact_pos())) {
-                        let e0 = drag.e0.clone();
-                        match drag.kind {
-                            SeDragKind::FadeIn => {
-                                let s = t_of(pos.x.max(rect.min.x)).max(0.0);
-                                ed.fade_in_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
-                            }
-                            SeDragKind::FadeOut => {
-                                // Same time scale as paint; measure back from the edited end.
-                                let s = (out_len as f64 - t_of(pos.x.min(rect.max.x))).max(0.0);
-                                ed.fade_out_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
-                            }
-                            SeDragKind::FadeInShape => {
-                                let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
-                                ed.fade_in = se_shape_at(g);
-                            }
-                            SeDragKind::FadeOutShape => {
-                                let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
-                                ed.fade_out = se_shape_at(g);
-                            }
-                            SeDragKind::Stretch => {
-                                // Multiplicative from the grabbed value: the
-                                // marker's x is the target OUTPUT length; the
-                                // pitch stage is untouched during this drag,
-                                // so scaling `stretch` by target/current lands
-                                // the exact target regardless of pitch state.
-                                // v1096: only the LOW end clamps to the
-                                // canvas. At x1 the marker sits ON the right
-                                // edge (domain = max(source, edited)), so the
-                                // old upper clamp trapped the drag and
-                                // lengthening was unreachable by gesture.
-                                // The drag keeps tracking past the edge; the
-                                // x4 cap below still bounds the result.
-                                let target = t_of(pos.x.max(rect.min.x)).max(domain * 0.01);
-                                let f = target / (out_len.max(1) as f64);
-                                ed.stretch = (e0.stretch as f64 * f).clamp(0.25, 4.0) as f32;
-                            }
+                let drag_pos = if let Some(pos) = release {
+                    // Egui no longer reports `dragged_by` on primary-up.
+                    // Accept the release position of an armed drag, including
+                    // when its first movement crosses the threshold on up.
+                    (resp.drag_stopped() || ui.input(|i| i.pointer.is_decidedly_dragging())).then_some(pos)
+                } else if resp.dragged_by(primary) {
+                    ui.input(|i| i.pointer.interact_pos())
+                } else {
+                    None
+                };
+                if let (Some(drag), Some(pos)) = (self.se_drag.as_ref(), drag_pos) {
+                    match drag.kind {
+                        SeDragKind::FadeIn => {
+                            let s = t_of(pos.x.max(rect.min.x)).max(0.0);
+                            ed.fade_in_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
+                        }
+                        SeDragKind::FadeOut => {
+                            // Same time scale as paint; measure back from the edited end.
+                            let s = (out_len as f64 - t_of(pos.x.min(rect.max.x))).max(0.0);
+                            ed.fade_out_ms = (s * 1000.0 / sr).clamp(0.0, 60_000.0) as f32;
+                        }
+                        SeDragKind::FadeInShape => {
+                            let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
+                            ed.fade_in = se_shape_at(g);
+                        }
+                        SeDragKind::FadeOutShape => {
+                            let g = ((rect.max.y - 2.0 - pos.y) / (rect.height() - 4.0)).clamp(0.0, 1.0);
+                            ed.fade_out = se_shape_at(g);
+                        }
+                        SeDragKind::Stretch => {
+                            // Multiplicative from the grabbed value: the
+                            // marker's x is the target OUTPUT length; the
+                            // pitch stage is untouched during this drag,
+                            // so scaling `stretch` by target/current lands
+                            // the exact target regardless of pitch state.
+                            // v1096: only the LOW end clamps to the
+                            // canvas. At x1 the marker sits ON the right
+                            // edge (domain = max(source, edited)), so the
+                            // old upper clamp trapped the drag and
+                            // lengthening was unreachable by gesture.
+                            // The drag keeps tracking past the edge; the
+                            // x4 cap below still bounds the result.
+                            let target = t_of(pos.x.max(rect.min.x)).max(domain * 0.01);
+                            let f = target / (out_len.max(1) as f64);
+                            ed.stretch = (drag.e0.stretch as f64 * f).clamp(0.25, 4.0) as f32;
                         }
                     }
                 }
-                if !ui.input(|i| i.pointer.any_down()) {
+                // Clear before the single se_commit below, so a final value
+                // replaces (rather than separately flushing) a deferred edit.
+                if release.is_some() || !ui.input(|i| i.pointer.button_down(primary)) {
                     self.se_drag = None;
                 }
                 let resp = resp.on_hover_text(
@@ -82473,6 +82489,100 @@ mod tests {
             vec![moved(to), btn(to, egui::PointerButton::Primary, false)],
         );
         frame(app, ctx, vec![]);
+    }
+
+    // Replay the same final coordinate with and without a separate held frame.
+    fn v1151_sample_release_trace(stretch: bool, held_positions: &[f32]) -> (f32, Vec<f32>) {
+        let mut app = headless_app("v1151release");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1151release");
+        app.se_commit(&key, SampleEdit {
+            fade_in_ms: if stretch { 0.0 } else { 35.0 },
+            preserve_pitch: false,
+            ..Default::default()
+        }, false);
+        frame(&mut app, &ctx, vec![]);
+        let g = app.se_geom.expect("sample editor geometry");
+        let (from, dx) = if stretch {
+            (egui::pos2(g.stretch_x - 5.0, g.strip.center().y), -200.0)
+        } else {
+            (egui::pos2(g.fi_x, g.rect.min.y + 6.5), 100.0)
+        };
+        let primary = egui::PointerButton::Primary;
+        let pushes = |app: &App| app.backend.set_project_pushes.load(Ordering::Relaxed);
+        let initial_pushes = pushes(&app);
+        let initial_audio = app.assets[0].data.clone();
+        frame(&mut app, &ctx, vec![moved(from)]);
+        frame(&mut app, &ctx, vec![btn(from, primary, true)]);
+        assert!(app.se_drag.is_some(), "press on the handle armed the gesture");
+        for &fraction in held_positions {
+            frame(&mut app, &ctx, vec![moved(from + egui::vec2(dx * fraction, 0.0))]);
+        }
+        let to = from + egui::vec2(dx, 0.0);
+        let before_release = pushes(&app);
+        if stretch {
+            assert_eq!(before_release, initial_pushes, "stretch must not publish while held");
+            assert!(Arc::ptr_eq(&app.assets[0].data, &initial_audio), "stretch must not render while held");
+        }
+        frame(&mut app, &ctx, vec![moved(to), btn(to, primary, false)]);
+        let after_release = pushes(&app);
+        if stretch {
+            assert_eq!(after_release, before_release + 1, "stretch publishes exactly once on primary-up");
+            assert!(app.assets[0].data.len() < initial_audio.len(), "stretch rendered a shorter buffer");
+        }
+        assert!(app.se_drag.is_none() && app.se_defer.is_none(), "release consumed the gesture and pending render");
+        let audio = app.assets[0].data.clone();
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(pushes(&app), after_release, "idle must not republish the edit");
+        assert!(Arc::ptr_eq(&app.assets[0].data, &audio), "idle must not render again");
+        let ed = &app.sample_edits[&key];
+        (if stretch { ed.stretch } else { ed.fade_in_ms }, audio.to_vec())
+    }
+
+    #[test]
+    fn v1151_sample_fade_commits_final_release_position() {
+        let held = v1151_sample_release_trace(false, &[0.4, 1.0]);
+        assert!(held.0 > 45.0, "the held trace reached the final coordinate: {} ms", held.0);
+        for steps in [&[0.4][..], &[]] {
+            let release = v1151_sample_release_trace(false, steps);
+            assert_eq!(release.0, held.0, "fade ms differs by event batching ({steps:?})");
+            assert!(release.1 == held.1, "fade audio differs by event batching ({steps:?})");
+        }
+    }
+
+    #[test]
+    fn v1151_sample_stretch_commits_final_release_position() {
+        let held = v1151_sample_release_trace(true, &[0.4, 1.0]);
+        assert!(held.0 < 0.75, "the held trace reached the final coordinate: x{}", held.0);
+        for steps in [&[0.4][..], &[]] {
+            let release = v1151_sample_release_trace(true, steps);
+            assert_eq!(release.0, held.0, "stretch ratio differs by event batching ({steps:?})");
+            assert!(release.1 == held.1, "stretch audio differs by event batching ({steps:?})");
+        }
+    }
+
+    #[test]
+    fn v1151_sample_release_does_not_edit_without_a_drag() {
+        let mut app = headless_app("v1151no-drag");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1151no-drag");
+        app.se_commit(&key, SampleEdit { fade_in_ms: 35.0, ..Default::default() }, false);
+        frame(&mut app, &ctx, vec![]);
+        let g = app.se_geom.expect("sample editor geometry");
+        let handle = egui::pos2(g.fi_x + 4.0, g.rect.min.y + 6.5);
+        let miss = handle + egui::vec2(35.0, 0.0);
+        let primary = egui::PointerButton::Primary;
+        let before = app.backend.set_project_pushes.load(Ordering::Relaxed);
+        // The first trace never hits until release; the second is a click
+        // slightly off the handle's center, not a fade nudge.
+        for from in [miss, handle] {
+            frame(&mut app, &ctx, vec![moved(from)]);
+            frame(&mut app, &ctx, vec![btn(from, primary, true)]);
+            frame(&mut app, &ctx, vec![moved(handle), btn(handle, primary, false)]);
+            assert_eq!(app.sample_edits[&key].fade_in_ms, 35.0);
+            assert!(app.se_drag.is_none() && app.se_defer.is_none());
+        }
+        assert_eq!(app.backend.set_project_pushes.load(Ordering::Relaxed), before);
     }
 
     /// Waveform column segments inside the editor canvas, with heights.
