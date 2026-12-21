@@ -132764,6 +132764,7 @@ mod tests {
     include!("ui/v1121_toolbar_rack_tests.rs");
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
     include!("ui/v1128_toolbar_add_lane_tests.rs");
+    include!("ui/v1130_toolbar_remove_lane_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
@@ -133175,21 +133176,6 @@ mod tests {
     }
 }
 
-// v405: the `.slscript` runner pins seed private App fields, so they live under ui.
-#[cfg(test)]
-#[path = "mcp/script/tests.rs"]
-mod v405_script_pins;
-
-// v500: script-FX automation / value-bind native-range pins (private App fields).
-#[cfg(test)]
-#[path = "ui/v500_fx_native_range_tests.rs"]
-mod v500_fx_native_range_pins;
-
-// v507: script-synth automation / value-bind native-range pins (private App fields).
-#[cfg(test)]
-#[path = "ui/v507_synth_native_range_tests.rs"]
-mod v507_synth_native_range_pins;
-
 #[cfg(test)]
 mod v880_grid_resolver_tests {
     use super::tests::headless_app;
@@ -133216,128 +133202,6 @@ mod v880_grid_resolver_tests {
         assert_eq!(app.q_label(), SUBDIVISIONS[last].1);
     }
 }
-// v711: chain-window latency readout pins (private App fields + frame()).
-#[cfg(test)]
-#[path = "ui/v711_chain_latency_tests.rs"]
-mod v711_chain_latency_pins;
-// v1027: chain-window header consolidation pins (private App fields + frame()).
-#[cfg(test)]
-#[path = "ui/v1027_chain_header_tests.rs"]
-mod v1027_chain_header_pins;
-// v1066: shared plugin-folders renderer pins (chain window + synth picker).
-#[cfg(test)]
-#[path = "ui/v1066_plugin_folders_tests.rs"]
-mod v1066_plugin_folders_pins;
-// v1032: chain / synth picker / rack overlap sweep pins.
-#[cfg(test)]
-#[path = "ui/v1032_panels_overlap_tests.rs"]
-mod v1032_panels_overlap_pins;
-// v1071: chain window shared-scroll pins.
-#[cfg(test)]
-#[path = "ui/v1071_chain_scroll_tests.rs"]
-mod v1071_chain_scroll_pins;
-// v1073: asset rack shared-scroll pins.
-#[cfg(test)]
-#[path = "ui/v1073_rack_scroll_tests.rs"]
-mod v1073_rack_scroll_pins;
-
-// v513: main-GUI control-style token pins (private App fields).
-#[cfg(test)]
-#[path = "ui/v513_main_style_tests.rs"]
-mod v513_main_style_pins;
-
-// v514: main-GUI row alignment pins (private App fields).
-#[cfg(test)]
-#[path = "ui/v514_main_align_tests.rs"]
-mod v514_main_align_pins;
-
-// v1006 (card t_2fc37f4b): a failed config save must reach the user
-// (status line), not just stderr.
-#[cfg(test)]
-#[path = "ui/v1006_config_save_tests.rs"]
-mod v1006_config_save_pins;
-
-// v1008: native synth/sampler/drum header-row consolidation pins (card
-// t_1c0dff76). Split file keeps the ui.rs EOF hotspot untouched.
-#[cfg(test)]
-#[path = "ui/v1008_header_tests.rs"]
-mod v1008_header_pins;
-
-// v1034: native effect window header-row consolidation pins (card t_11da752f).
-#[cfg(test)]
-#[path = "ui/v1034_native_fx_header_tests.rs"]
-mod v1034_native_fx_header_pins;
-
-// v1045: native effect window overlap sweep pins (card t_32d82606).
-#[cfg(test)]
-#[path = "ui/v1045_native_fx_overlap_tests.rs"]
-mod v1045_native_fx_overlap_pins;
-
-// v1093: native synth/sampler/drum window scroll pins (card t_4c63c928).
-#[cfg(test)]
-#[path = "ui/v1093_native_synth_scroll_tests.rs"]
-mod v1093_native_synth_scroll_pins;
-
-// v1106: native synth kit pad-velocity clip pins (card t_e64e83c3).
-#[cfg(test)]
-#[path = "ui/v1106_kit_velocity_tests.rs"]
-mod v1106_kit_velocity_pins;
-
-// v1046: native effect window scroll pins (card t_e3f1c6f5).
-#[cfg(test)]
-#[path = "ui/v1046_native_fx_scroll_tests.rs"]
-mod v1046_native_fx_scroll_pins;
-
-// v1065: native effect window control-style pins (card t_747a4ba4).
-#[cfg(test)]
-#[path = "ui/v1065_native_fx_style_tests.rs"]
-mod v1065_native_fx_style_pins;
-
-// v1066: native effect window label/control alignment pins (card t_82fc8c0e).
-#[cfg(test)]
-#[path = "ui/v1066_native_fx_align_tests.rs"]
-mod v1066_native_fx_align_pins;
-
-// v1031: file-dialog header-row consolidation pins (card t_c2a4e250).
-#[cfg(test)]
-#[path = "ui/v1031_file_header_tests.rs"]
-mod v1031_header_pins;
-
-// v1041 (card t_0bc54562): asset rack body-header consolidation pins.
-#[cfg(test)]
-#[path = "ui/v1041_rack_header_tests.rs"]
-mod v1041_rack_header_pins;
-
-// v1033: file-dialogs overlap sweep pins (card t_fefd1954).
-#[cfg(test)]
-#[path = "ui/v1033_file_dialogs_overlap_tests.rs"]
-mod v1033_overlap_pins;
-
-// v1054 (card t_f94e8b7f): roll hint hover names the sweep's legacy-glide case.
-#[cfg(test)]
-#[path = "ui/v1054_sweep_hover_tests.rs"]
-mod v1054_sweep_hover_pins;
-
-// v1068 (card t_aa6b2b50): space_echo knob captions never overlap.
-#[cfg(test)]
-#[path = "ui/v1068_space_echo_caption_tests.rs"]
-mod v1068_space_echo_caption_pins;
-
-// v1074 (card t_2d212502): synth picker shared-scroll pins.
-#[cfg(test)]
-#[path = "ui/v1074_synth_pick_scroll_tests.rs"]
-mod v1074_synth_pick_scroll_pins;
-
-// v1086: native synth kit toolbar overlap pin (t_a17e16ce).
-#[cfg(test)]
-#[path = "ui/v1086_synth_kit_tests.rs"]
-mod v1086_synth_kit_pins;
-
-// v1098: native instrument control styling pins (card t_d83b3ccd).
-#[cfg(test)]
-#[path = "ui/v1098_native_synth_style_tests.rs"]
-mod v1098_native_synth_style_pins;
 
 #[cfg(test)]
-#[path = "ui/v1135_native_synth_align_tests.rs"]
-mod v1135_native_synth_align_pins;
+include!("ui/pins.rs");
