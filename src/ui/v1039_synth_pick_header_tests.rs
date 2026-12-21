@@ -173,7 +173,7 @@ fn v1039_synth_pick_caption_in_horizontal_row_source() {
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     let s = prod.find("fn synth_pick_body(").unwrap();
     let body = &prod[s..];
-    let needle = concat!("ui.label(RichText::new(\"Synthesizers (click binds", " to this track):\").strong());");
+    let needle = concat!("ui.label(", "caption);");
     let at = body.find(needle).expect("caption call");
     let last = body[..at].lines().rev().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//")).unwrap();
     assert!(last.contains("horizontal_wrapped"), "scan-state caption is not inside the shared row: `{}`", last.trim());

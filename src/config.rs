@@ -1087,6 +1087,15 @@ pub struct Config {
     /// byte-identical until the user resizes.
     #[serde(default = "default_vel_lane_h")]
     pub vel_lane_h: f32,
+    /// v1114 (card t_0bd59dcb): arranger toolbar icon visibility, keyed by the
+    /// stable action IDs of `ui::main_toolbar::ACTIONS` (never labels or
+    /// order). Sparse: only a user choice that differs from the action's
+    /// default is stored, so a missing key (older config) = the initial
+    /// defaults, and an all-hidden toolbar is every ID stored `false`.
+    /// Unknown IDs are dropped on load. Separate from the sample-header
+    /// tool preferences.
+    #[serde(default)]
+    pub main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v268 (t_91a42416): pitch-curve DRAW mode — 0 = continuous (the
     /// smart-fit multi-point curve, the pre-v268 behaviour), 1 = simple
     /// (every stroke commits as ONE curve point: a single segment start
@@ -1102,6 +1111,13 @@ pub struct Config {
     /// load bars.
     #[serde(default)]
     pub vel_edit_mode: u8,
+    /// v1117 (card t_fc0c5e07): the enabled header sample tools, as the
+    /// stable IDs of `ui::sample_header_tools::TOOLS` (never labels or
+    /// order). A UI preference shared across projects - never stored in a
+    /// project or asset. A missing key (older config) and `[]` both mean
+    /// "no optional tools"; unknown IDs are dropped on load.
+    #[serde(default)]
+    pub sample_header_tools: Vec<String>,
     /// v408 (card t_63650ba8): automation-manager freehand DRAW mode —
     /// 0 = continuous (the smart-fit multi-point curve, the v406 behaviour),
     /// 1 = simple (every Z+drag stroke commits as ONE curve point: a
@@ -1268,6 +1284,16 @@ pub struct Config {
     /// pitch and the ladder fans out from it; inert at N = 12.
     #[serde(default = "default_edo_root")]
     pub edo_root: u8,
+    /// v1055 (card t_fbce4948): the A4 REFERENCE in Hz — the frequency
+    /// the tuning model calls A4 (default 440.0, the shipped standard;
+    /// 432/415/442 or any custom value). Every runtime note→frequency
+    /// conversion derives from it (`crate::tune` is the single home: the
+    /// script synths take it through the `a4_hz` host callback, hosted
+    /// plugins through the staged residual). CONTINUOUS f64, sanitized
+    /// to [tune::A4_MIN_HZ, tune::A4_MAX_HZ]. Runtime truth is the
+    /// `tune` atomic; this is persistence (Settings ▸ Tuning).
+    #[serde(default = "default_a4_ref")]
+    pub a4_ref: f64,
     /// v172 (card t_7ca820d3, edo-3): EDO -> notation font pack bindings
     /// (pack = folder or loose font under `<data_dir>/edo-fonts`; see
     /// `crate::tune`'s pack section). v336 (card t_76bb6854): an ABSENT 24
@@ -1306,7 +1332,7 @@ pub struct Config {
     /// mode. True = the spectrum paints a persistent max-hold trace of
     /// the display projection (no decay) until the user toggles it off
     /// (which clears the table). The MASTER OUT panel carries the toggle
-    /// beside "reset I" (the peak-button family); the single entry point
+    /// in the spectrum's config row; the single entry point
     /// is App::set_spec_peak_hold (one seam: state + save + echo).
     #[serde(default)]
     pub spec_peak_hold: bool,
@@ -1480,8 +1506,10 @@ impl Default for Config {
             snap_sub: default_grid_sub(),
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
+            main_toolbar_visibility: Default::default(),
             nb_draw_mode: 0,
             vel_edit_mode: 0,
+            sample_header_tools: Vec::new(),
             auto_draw_mode: 0,
             auto_snap_on: false,
             auto_snap_sub: default_grid_sub(),
@@ -1535,6 +1563,7 @@ impl Default for Config {
             track_bend_ranges: Vec::new(),
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
             edo_packs: std::collections::BTreeMap::new(),
             show_rack: true,
             show_mixer: true,
@@ -1614,6 +1643,12 @@ pub(crate) fn default_edo_n() -> u32 {
 /// v164: root C4 = MIDI 60 serde default for Config and Project.
 pub(crate) fn default_edo_root() -> u8 {
     crate::tune::EDO_DEFAULT_ROOT
+}
+
+/// v1055 (card t_fbce4948): the 440 Hz standard serde default for
+/// Config and Project.
+pub(crate) fn default_a4_ref() -> f64 {
+    crate::tune::A4_DEFAULT_HZ
 }
 
 /// Convert a pre-0.3 MIDI-linear fader (0 = silence, 127 = 0 dB, plain
@@ -2576,6 +2611,7 @@ mod tests {
             auto_snap_sub: 8,
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
+            main_toolbar_visibility: Default::default(),
             dir_memo: Default::default(),
             n_tracks: 16,
             shortcuts: vec![Some("R".into()), None, Some("Space".into())],
@@ -3187,6 +3223,29 @@ mod tests {
             (legacy.edo_n, legacy.edo_root),
             (crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT),
             "pre-v164 file defaults to standard tuning"
+        );
+    }
+
+    // v1055 (card t_fbce4948): the A4 reference round-trips through the
+    // serialized Config, and a pre-v1055 file (key stripped) defaults to
+    // the 440 standard — old files keep loading bit-identically.
+    #[test]
+    fn v1055_ref_config_roundtrip_and_legacy_default() {
+        let cfg = Config {
+            a4_ref: 432.0,
+            ..Config::default()
+        };
+        let s = serde_json::to_string(&cfg).unwrap();
+        assert!(s.contains("\"a4_ref\":432.0"), "the key is written: {s}");
+        let back: Config = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.a4_ref.to_bits(), 432.0f64.to_bits());
+        let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
+        j.as_object_mut().unwrap().remove("a4_ref");
+        let legacy: Config = serde_json::from_str(&j.to_string()).unwrap();
+        assert_eq!(
+            legacy.a4_ref.to_bits(),
+            crate::tune::A4_DEFAULT_HZ.to_bits(),
+            "pre-v1055 file defaults to the 440 standard"
         );
     }
 
