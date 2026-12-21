@@ -25,7 +25,10 @@ enum ToolDraw {
     Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
     EnvelopeAdsr,
     Export,
+    Reset,
 }
+
+pub(super) const RESET_HELP: &str = "Restore the source sound \u{b7} asks before clearing sampler settings \u{b7} the source file and clip gain/fades stay unchanged";
 
 const EXPORT_LABEL: &str = "save as new asset";
 const EXPORT_HELP: &str = "render into the recordings folder (right-click a folder to set it); existing files are kept";
@@ -93,6 +96,13 @@ pub(super) const TOOLS: &[Tool] = &[
         help: EXPORT_HELP,
         width: None,
         draw: ToolDraw::Export,
+    },
+    Tool {
+        id: "reset",
+        label: "Reset sample",
+        help: RESET_HELP,
+        width: None,
+        draw: ToolDraw::Reset,
     },
 ];
 
@@ -344,6 +354,14 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
             ToolDraw::EnvelopeAdsr => adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key),
             ToolDraw::Export => {
                 right |= header_export(ui, app, key, asset_name, fence);
+                continue;
+            }
+            ToolDraw::Reset => {
+                let r = super::sample_reset_button(ui, tool.label);
+                if r.clicked() {
+                    app.se_commit(key, SampleEdit::default(), true);
+                }
+                right |= r.secondary_clicked();
                 continue;
             }
         };
