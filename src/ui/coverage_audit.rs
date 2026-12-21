@@ -1313,7 +1313,7 @@ fn v173_surface_roster_scan() {
 /// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
 /// `v173_hover_program_scan` skips them (module doc, known scope limits), so
 /// this sibling pin counts production `Slider::new(` / `DragValue::new(`
-/// in ui.rs and the extracted envelope renderer, and requires an
+/// in ui.rs and the shared sample tools and envelope renderers. It requires
 /// `on_hover_text`/`on_hover` within a 25-line window from the constructor.
 /// The exemption set is intentionally EMPTY: an unhovered slider is a regression.
 #[test]
@@ -1323,15 +1323,15 @@ fn v581_slider_dragvalue_hover_scan() {
         Some(i) => &raw[..i],
         None => raw,
     };
-    let mut sites = 0usize;
     let mut gaps: Vec<String> = Vec::new();
     for (file, src, floor) in [
-        // v1142 merged four inline envelope constructors into one shared site.
-        ("ui.rs", prod, 37 - 4),
+        // v1141 and v1142 moved three pitch/bend and four envelope sites out of ui.rs.
+        ("ui.rs", prod, 37 - 3 - 4),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 2),
         ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
     ] {
         let lines: Vec<&str> = src.lines().collect();
-        let before = sites;
+        let mut sites = 0usize;
         for (i, l) in lines.iter().enumerate() {
             if l.trim_start().starts_with("//") {
                 continue;
@@ -1345,7 +1345,7 @@ fn v581_slider_dragvalue_hover_scan() {
                 gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
             }
         }
-        assert!(sites - before >= floor, "{file}: slider scan found only {} sites — broken scan", sites - before);
+        assert!(sites >= floor, "{file}: slider scan found only {sites} sites — broken scan");
     }
     assert!(
         gaps.is_empty(),
