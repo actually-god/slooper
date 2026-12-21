@@ -78,6 +78,18 @@ const ACTIONS: &[Action] = &[
         run: App::select_all_clips,
     },
     Action {
+        id: "deselect",
+        label: "Deselect",
+        help: "Clear the clip selection without changing selected assets, tracks or notes.",
+        default_visible: false,
+        paint: paint_empty_marquee,
+        shortcut: |_| Some("Esc".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("No clips selected."),
+        run: |app| {
+            app.deselect_clips();
+        },
+    },
+    Action {
         id: "duplicate",
         label: "Duplicate",
         help: "Duplicate the selected clips at the playhead on the target track.",
@@ -86,6 +98,16 @@ const ACTIONS: &[Action] = &[
         shortcut: |_| Some("Ctrl+D".into()),
         disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips first."),
         run: App::duplicate_selection,
+    },
+    Action {
+        id: "delete",
+        label: "Delete",
+        help: "Remove the selected arranger clips. The source assets stay in the rack.",
+        default_visible: false,
+        paint: paint_delete,
+        shortcut: |_| Some(key_display(egui::Key::Delete)),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select arranger clips first to delete them."),
+        run: App::delete_selection,
     },
     Action {
         id: "nudge_later",
@@ -190,6 +212,17 @@ fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
 }
 
+fn paint_delete(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| c + egui::vec2(x, y);
+    // Bin lid, handle, and body (vector, not a font glyph).
+    p.line_segment([at(-6.0, -3.5), at(6.0, -3.5)], stroke);
+    p.line_segment([at(-2.0, -5.5), at(2.0, -5.5)], stroke);
+    p.line_segment([at(-4.5, -1.5), at(-3.5, 5.5)], stroke);
+    p.line_segment([at(-3.5, 5.5), at(3.5, 5.5)], stroke);
+    p.line_segment([at(3.5, 5.5), at(4.5, -1.5)], stroke);
+}
+
 fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     let at = |x, y| pos2(c.x + x, c.y + y);
@@ -282,9 +315,9 @@ fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([v(6.0, -2.0), v(3.0, 1.0)], stroke);
 }
 
-fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
+// Deselect is the empty marquee; Select all adds the two clip marks.
+fn paint_empty_marquee(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
-    // Marquee corners enclose both clip marks. All strokes use the kit tone.
     for x in [-1.0, 1.0] {
         for y in [-1.0, 1.0] {
             let corner = c + egui::vec2(x * 6.0, y * 5.0);
@@ -292,6 +325,11 @@ fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
             p.line_segment([corner, c + egui::vec2(x * 6.0, y * 2.0)], stroke);
         }
     }
+}
+
+fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_empty_marquee(p, r, stroke);
+    let c = r.center();
     p.line_segment([c + egui::vec2(-3.5, -1.5), c + egui::vec2(1.5, -1.5)], stroke);
     p.line_segment([c + egui::vec2(-1.5, 1.5), c + egui::vec2(3.5, 1.5)], stroke);
 }

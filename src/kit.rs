@@ -183,6 +183,9 @@ pub(crate) const FX_VALUE_BOX_W: f32 = 48.0;
 /// box measures 18 px); `set_row_height` pins every cell's centre to one line
 /// (was a 1.75 px drift label -> gain -> fade in -> fade out -> reset).
 pub(crate) const CLIP_ROW_H: f32 = 18.0;
+/// v1140: reserve the whole sample fade label, time and curve cell before
+/// the header wraps. Uses the clip-property row's existing width scale.
+pub(crate) const SAMPLE_FADE_TOOL_W: f32 = 2.0 * CLIP_SLIDER_W;
 /// v513: the timeline lane captions ("T1 track" tag, the REC take readout,
 /// the "original" length mark) were 9 / 9 / 8 px literals - one caption
 /// size. (Clip names stay 10 px, the ruler tempo tag reads `RULER_NUM_PX`.)
