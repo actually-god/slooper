@@ -235,15 +235,12 @@ fn v1075_env_section_rides_kit_chrome() {
         2,
         "leading caption + its blank alignment cell"
     );
-    assert_eq!(active.matches(concat!("egui::DragValue::", "new(")).count(), 4, "attack/decay/sustain/release");
-    assert_eq!(
-        active.matches(concat!("ComboBox::from_id_salt(\"se_env_", "curve\")")).count(),
-        1,
-        "ONE curve combo"
-    );
-    // 4 values + combo row + closed combo + auto button = 7 hovers; v1079
-    // adds the `apply to all` button (+1 hover, +1 disabled hover).
-    assert_eq!(active.matches(concat!("on_hover_", "text(")).count(), 8, "every control explains itself");
-    assert_eq!(active.matches(concat!("on_disabled_hover_", "text(")).count(), 2, "disabled buttons explain themselves");
+    for call in ["ads", "release", "curve", "auto"] {
+        assert_eq!(active.matches(&format!("sample_envelope_controls::{call}(")).count(), 1,
+            "editor delegates each envelope control to the shared renderer: {call}");
+    }
+    // Editor-only Apply to all still has its own enabled and disabled help.
+    assert_eq!(active.matches(concat!("on_hover_", "text(")).count(), 1);
+    assert_eq!(active.matches(concat!("on_disabled_hover_", "text(")).count(), 1);
     assert!(active.contains(concat!("se_auto_", "env(&data")), "auto values come from the shared v445 rule");
 }
