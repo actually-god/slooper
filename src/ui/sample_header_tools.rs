@@ -3,8 +3,8 @@
 //! controls with STABLE ids; the user right-clicks the group to show/hide
 //! each one. Membership is pure visibility (the checklist never edits a
 //! value); every tool draws through the SAME renderer the editor window
-//! uses and commits through `App::se_commit`, so header and editor are one
-//! state (`App.sample_edits`, keyed by the asset path).
+//! uses. Edits commit through `App::se_commit`, and export uses the same
+//! per-asset name draft and save action as the editor.
 
 use super::App;
 use crate::sample_edit::{Curve, SampleEdit};
@@ -24,7 +24,11 @@ pub(super) struct Tool {
 enum ToolDraw {
     Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
     EnvelopeAdsr,
+    Export,
 }
+
+const EXPORT_LABEL: &str = "save as new asset";
+const EXPORT_HELP: &str = "render into the recordings folder (right-click a folder to set it); existing files are kept";
 
 pub(super) const TOOLS: &[Tool] = &[
     Tool {
@@ -60,7 +64,7 @@ pub(super) const TOOLS: &[Tool] = &[
         label: "Curve",
         help: "Choose the recording's envelope ramp shape",
         width: Some(crate::kit::CLIP_SLIDER_W),
-        draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::curve(ui, ed, "curve: ")),
+        draw: ToolDraw::Edit(super::sample_envelope_controls::curve),
     },
     Tool {
         id: "envelope_auto",
@@ -68,6 +72,13 @@ pub(super) const TOOLS: &[Tool] = &[
         help: "Restore the recording's automatic envelope",
         width: None,
         draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::auto(ui, ed, "env auto")),
+    },
+    Tool {
+        id: "save-as-new-asset",
+        label: "Save as new asset",
+        help: EXPORT_HELP,
+        width: None,
+        draw: ToolDraw::Export,
     },
 ];
 
@@ -109,6 +120,39 @@ pub(super) fn reverse_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
         .on_hover_text("play the sample backwards")
 }
 
+pub(super) fn export_default_name(asset_name: &str) -> String {
+    format!("{asset_name} (edit)")
+}
+
+/// The editor and header use the same input and action (law 6).
+pub(super) fn export_controls(ui: &mut Ui, key: &str, name: &mut String) -> (Response, Response) {
+    let name = ui.add(egui::TextEdit::singleline(name)
+        .id_salt(("sample-export-name", key))
+        .desired_width(crate::kit::SE_EXPORT_NAME_W))
+        .on_hover_text("new asset name (empty = original name + \" (edit)\")");
+    let save = ui.button(EXPORT_LABEL).on_hover_text(EXPORT_HELP);
+    (name, save)
+}
+
+fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
+    let sp = ui.spacing();
+    let button_text = ui.painter().layout_no_wrap(
+        EXPORT_LABEL.to_owned(), egui::TextStyle::Button.resolve(ui.style()), ui.visuals().text_color(),
+    );
+    let button_w = (button_text.size().x.ceil() + 2.0 * sp.button_padding.x).max(sp.interact_size.x);
+    let width = crate::kit::SE_EXPORT_NAME_W + sp.item_spacing.x + button_w;
+    let name = app.se_export_name(key, asset_name);
+    let (field, button) = ui.allocate_ui_with_layout(
+        egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| export_controls(ui, key, name),
+    ).inner;
+    if button.clicked() {
+        app.se_save_draft(key);
+    }
+    field.secondary_clicked() || button.secondary_clicked()
+}
+
 pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str) -> Response {
     fade(ui, label, &mut ed.fade_in_ms, &mut ed.fade_in)
 }
@@ -130,7 +174,10 @@ fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
     let edited_time = super::p_changed(&time, before_ms, ms);
     let before_curve = *curve;
     let picker = egui::ComboBox::from_id_salt(("se-curve", label))
-        .selected_text(curve.name())
+        // Keep the existing ComboBox geometry; use the kit's compact label
+        // text so the closed readout fits even in the docked header.
+        .selected_text(egui::RichText::new(format!("curve: {}", curve.name())).small())
+        .wrap_mode(egui::TextWrapMode::Extend)
         .show_ui(ui, |ui| {
             for k in Curve::ALL {
                 if ui.selectable_label(*curve == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
@@ -165,10 +212,9 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
     app.sample_header_tools.contains(id)
 }
 
-/// The enabled tools, drawn against the asset's committed edit record; a
-/// change commits through `se_commit` (the editor's own path). Returns
-/// true when any tool was right-clicked (opens the checklist).
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, fence: egui::Rect) -> bool {
+/// Draw the enabled tools for this asset. Values commit through `se_commit`;
+/// export uses its own action. A right-click opens the toolbar checklist.
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
@@ -188,6 +234,10 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 }
             }
             ToolDraw::EnvelopeAdsr => adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key),
+            ToolDraw::Export => {
+                right |= header_export(ui, app, key, asset_name, fence);
+                continue;
+            }
         };
         // Disabled tools (e.g. already-auto) can still open the checklist.
         right |= r.secondary_clicked() || (!r.enabled() && r.contains_pointer()

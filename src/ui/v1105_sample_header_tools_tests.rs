@@ -1,5 +1,5 @@
 // Drive the sample header through the real strip, not direct widget calls.
-fn v1105_selected_sample(tag: &str) -> (App, egui::Context, u32, String) {
+pub(in crate::ui) fn v1105_selected_sample(tag: &str) -> (App, egui::Context, u32, String) {
     let (mut app, ctx, asset) = v1102_audio_clip_app(tag);
     app.select_one((0, 0, 0));
     for _ in 0..3 {
