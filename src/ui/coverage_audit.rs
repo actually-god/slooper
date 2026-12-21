@@ -1312,9 +1312,9 @@ fn v173_surface_roster_scan() {
 
 /// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
 /// `v173_hover_program_scan` skips them (module doc, known scope limits), so
-/// this sibling pin scans production sliders and DragValues in ui.rs and the
-/// shared sample tools. It requires hover within 25 lines of each constructor
-/// or kit call site, where the widget's tooltip is attached. No exemptions.
+/// this sibling pin scans production sliders and DragValues in ui.rs and both
+/// shared sample renderers. Each constructor or kit call site must attach
+/// hover within 25 lines. No exemptions.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
     let raw = include_str!("../ui.rs");
@@ -1324,8 +1324,14 @@ fn v581_slider_dragvalue_hover_scan() {
     };
     let mut sites = 0usize;
     let mut gaps: Vec<String> = Vec::new();
-    for (file, source) in [("ui.rs", prod), ("sample_header_tools.rs", include_str!("sample_header_tools.rs"))] {
-        let lines: Vec<&str> = source.lines().collect();
+    for (file, src, floor) in [
+        // Four inline envelope constructors and the stretch slider moved out of ui.rs.
+        ("ui.rs", prod, 37 - 4 - 1),
+        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 2),
+    ] {
+        let lines: Vec<&str> = src.lines().collect();
+        let before = sites;
         for (i, l) in lines.iter().enumerate() {
             if l.trim_start().starts_with("//") {
                 continue;
@@ -1339,9 +1345,8 @@ fn v581_slider_dragvalue_hover_scan() {
                 gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
             }
         }
+        assert!(sites - before >= floor, "{file}: slider scan found only {} sites — broken scan", sites - before);
     }
-    // Keep the v581 floor when a widget moves to a shared renderer.
-    assert!(sites >= 37, "slider scan found only {sites} sites — broken scan");
     assert!(
         gaps.is_empty(),
         "Slider/DragValue without hover text (v581: add on_hover_text naming what it does + range/gesture):\n{}",
