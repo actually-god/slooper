@@ -412,6 +412,20 @@ the `E2E_LOCK` mutex serialization in `tests/e2e.rs`** — concurrent e2e runs
 starve each other's JACK clients ("ensemble stalled"). Tests never open
 JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
 
+For new UI pins, add a standalone `src/ui/vNN_<area>_tests.rs` file and
+append one complete registration line to `src/ui/pins.rs`, for example:
+
+```rust
+#[path = "vNN_area_tests.rs"] mod vNN_area_pins;
+```
+
+The registry is included at `ui` module scope under `#[cfg(test)]`, so
+pins can use `super::*` and the shared helpers in `super::tests`. Keep
+one registration per line: the registry uses Git's `union` merge driver
+so concurrent additions survive. Do not add new registrations or pin
+`include!` calls to `src/ui.rs`. Verify discovery with
+`cargo test --lib vNN_ -- --list` before running the pins.
+
 ## Runtime state (outside the repo)
 
 - Base dirs resolve through `paths.rs` (W2): Linux `$XDG_CONFIG_HOME/slooper`
