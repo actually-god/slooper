@@ -96,8 +96,8 @@ fn v1075_env_controls_commit_echo_publish_and_stay_isolated() {
     v1075_type(&mut app, &ctx, "release ", "12");
     assert_eq!(app.sample_edits[&ka].env_release_ms, Some(12.0), "release commits");
     assert!(app.status.contains("env release 12.0 ms"), "release echoes: {:?}", app.status);
-    // Curve through the REAL combo (the closed button shows the auto 'linear').
-    let cb = v1075_at(&mut app, &ctx, "linear");
+    // Curve through the REAL combo (the closed button says the automatic shape is inherited).
+    let cb = v1075_at(&mut app, &ctx, "curve: linear (auto)");
     click_pt(&mut app, &ctx, cb);
     let item = galley_at_last(&mut app, &ctx, "exp in").expect("env curve popup row").center();
     click_pt(&mut app, &ctx, item);
@@ -120,7 +120,7 @@ fn v1075_env_controls_commit_echo_publish_and_stay_isolated() {
 #[test]
 fn v1075_env_auto_values_painted_and_reset_to_auto() {
     let (mut app, ctx, ka, _kb) = v1075_open("v1075auto");
-    assert_eq!(v1075_n_auto(&mut app, &ctx), 4, "attack/decay/sustain/release all paint (auto)");
+    assert_eq!(v1075_n_auto(&mut app, &ctx), 5, "all five envelope controls paint (auto)");
     // The DC-offset recording needs a real declick: the v445 rule is > 0 and
     // inside the documented caps (the editor paints exactly this value).
     let ia = app.assets.iter().position(|a| a.path.to_string_lossy() == ka).unwrap();
@@ -145,12 +145,12 @@ fn v1075_env_auto_values_painted_and_reset_to_auto() {
     assert!(!app.sample_edits.contains_key(&ka), "disabled auto does not create a record");
     // Touching fields drops THEIR (auto); the others keep theirs.
     v1075_type(&mut app, &ctx, "attack ", "2");
-    assert_eq!(v1075_n_auto(&mut app, &ctx), 3, "attack now explicit; three still auto");
+    assert_eq!(v1075_n_auto(&mut app, &ctx), 4, "attack now explicit; four still auto");
     v1075_type(&mut app, &ctx, "sustain ", "0.8");
-    assert_eq!(v1075_n_auto(&mut app, &ctx), 2);
+    assert_eq!(v1075_n_auto(&mut app, &ctx), 3);
     v1075_type(&mut app, &ctx, "decay ", "5");
     v1075_type(&mut app, &ctx, "release ", "9");
-    let cb = v1075_at(&mut app, &ctx, "linear");
+    let cb = v1075_at(&mut app, &ctx, "curve: linear (auto)");
     click_pt(&mut app, &ctx, cb);
     let item = galley_at_last(&mut app, &ctx, "exp in").expect("curve popup row").center();
     click_pt(&mut app, &ctx, item);
@@ -181,7 +181,7 @@ fn v1075_env_auto_values_painted_and_reset_to_auto() {
         app.status.contains("env curve \u{b7} auto"),
     ];
     assert_eq!(echo, [true; 5], "every field echoes as auto: {:?}", app.status);
-    assert_eq!(v1075_n_auto(&mut app, &ctx), 4, "all four paint (auto) again");
+    assert_eq!(v1075_n_auto(&mut app, &ctx), 5, "all five paint (auto) again");
     v1075_host_clear();
 }
 
@@ -199,8 +199,8 @@ fn v1075_env_persists_close_reopen_and_json_round_trip() {
     assert_eq!((ed.env_release_ms, ed.env_decay_ms), (Some(7.0), Some(25.0)), "survived the panel cycle");
     assert_eq!(
         v1075_n_auto(&mut app, &ctx),
-        2,
-        "reopened panel: attack + sustain still auto, decay + release explicit"
+        3,
+        "reopened panel: attack, sustain and curve still auto; decay and release explicit"
     );
     // Project save/reload = the record's JSON round trip (field names are the
     // v442 contract; unset fields stay out of the file).
@@ -221,7 +221,8 @@ fn v1075_env_section_rides_kit_chrome() {
         .expect("section marker");
     let e1 = e0
         + prod[e0..]
-            .find(concat!("ui.separator();\n                ui.label(format!(", "\n                    \"source"))
+            // Bound the audit by the section, not the footer's wording.
+            .find(concat!("// ---- End ", "sample envelope."))
             .expect("section end");
     let sec = &prod[e0..e1];
     let active: String = sec
@@ -235,15 +236,12 @@ fn v1075_env_section_rides_kit_chrome() {
         2,
         "leading caption + its blank alignment cell"
     );
-    assert_eq!(active.matches(concat!("egui::DragValue::", "new(")).count(), 4, "attack/decay/sustain/release");
-    assert_eq!(
-        active.matches(concat!("ComboBox::from_id_salt(\"se_env_", "curve\")")).count(),
-        1,
-        "ONE curve combo"
-    );
-    // 4 values + combo row + closed combo + auto button = 7 hovers; v1079
-    // adds the `apply to all` button (+1 hover, +1 disabled hover).
-    assert_eq!(active.matches(concat!("on_hover_", "text(")).count(), 8, "every control explains itself");
-    assert_eq!(active.matches(concat!("on_disabled_hover_", "text(")).count(), 2, "disabled buttons explain themselves");
+    for call in ["ads", "release", "curve", "auto"] {
+        assert_eq!(active.matches(&format!("sample_envelope_controls::{call}(")).count(), 1,
+            "editor delegates each envelope control to the shared renderer: {call}");
+    }
+    // Editor-only Apply to all still has its own enabled and disabled help.
+    assert_eq!(active.matches(concat!("on_hover_", "text(")).count(), 1);
+    assert_eq!(active.matches(concat!("on_disabled_hover_", "text(")).count(), 1);
     assert!(active.contains(concat!("se_auto_", "env(&data")), "auto values come from the shared v445 rule");
 }
