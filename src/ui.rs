@@ -11991,16 +11991,15 @@ impl App {
                     stretch_x,
                 };
                 // ---- gestures -------------------------------------------------
-                // Arm on PRESS directly on a handle (the automation-manager
-                // lesson: arm-on-click never lets a press flow into a drag).
-                let press_hit = resp.hovered()
-                    && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
-                let start_hit = resp.drag_started_by(egui::PointerButton::Primary);
-                if press_hit || start_hit {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        if let Some(kind) = se_hit(&geom, pos) {
-                            self.se_drag = Some(SeDrag { kind, e0: ed.clone() });
-                        }
+                // A handle owns the gesture only if the primary press hit it.
+                // Use that event's position, not a later move in this frame.
+                if resp.hovered() {
+                    let press = ui.input(|i| i.events.iter().rev().find_map(|event| match event {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
+                        _ => None,
+                    }));
+                    if let Some(kind) = press.and_then(|pos| se_hit(&geom, pos)) {
+                        self.se_drag = Some(SeDrag { kind, e0: ed.clone() });
                     }
                 }
                 if resp.dragged_by(egui::PointerButton::Primary) {
@@ -82601,6 +82600,49 @@ mod tests {
             app.backend.set_project_pushes.load(Ordering::Relaxed) > base,
             "the fade edit pushed the engine table"
         );
+    }
+
+    #[test]
+    fn v1153_se_fade_drag_captures_only_on_press() {
+        let mut app = headless_app("v1153-fade-press");
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, "v1153-fade-press");
+        app.sample_edits.insert(
+            key.clone(),
+            SampleEdit { fade_in_ms: 35.0, ..Default::default() },
+        );
+        app.se_apply(&key);
+        frame(&mut app, &ctx, vec![]);
+        let g = app.se_geom.expect("fade ring is on the sample canvas");
+        let grip = egui::pos2(g.fi_x, g.rect.min.y + 6.5);
+        let miss = grip + egui::vec2(15.0, 0.0);
+        let dest = grip - egui::vec2(50.0, 0.0);
+        let primary = egui::PointerButton::Primary;
+
+        // Cross the ring on the first held move, on a later frame or
+        // batched with the press in the same frame.
+        for batched in [false, true] {
+            frame(&mut app, &ctx, vec![moved(miss)]);
+            let press = btn(miss, primary, true);
+            if batched {
+                frame(&mut app, &ctx, vec![press, moved(grip)]);
+            } else {
+                frame(&mut app, &ctx, vec![press]);
+                frame(&mut app, &ctx, vec![moved(grip)]);
+            }
+            frame(&mut app, &ctx, vec![moved(dest)]);
+            assert_eq!(app.sample_edits[&key].fade_in_ms, 35.0,
+                "a press off the ring must not capture it during held motion (batched={batched})");
+            frame(&mut app, &ctx, vec![btn(dest, primary, false)]);
+            assert_eq!(app.sample_edits[&key].fade_in_ms, 35.0,
+                "releasing the missed gesture must not edit the fade (batched={batched})");
+        }
+
+        // Same ring and destination, but this time the press hits the ring.
+        v63_drag(&mut app, &ctx, grip, dest);
+        let ms = app.sample_edits[&key].fade_in_ms;
+        assert!(ms > 0.0 && ms < 35.0, "direct drag should shorten the fade: {ms} ms");
+        assert!(app.se_drag.is_none(), "button-up must clear capture");
     }
 
     /// R2: the dot riding the curve morphs its SHAPE by vertical drag
