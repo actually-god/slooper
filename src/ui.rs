@@ -4284,23 +4284,19 @@ impl App {
             }
         }
         let sel_in: HashSet<String> = cfg.ports_in.iter().cloned().collect();
-        let sel_out: HashMap<String, u8> = cfg
+        let saved_outs: Vec<OutSel> = cfg
             .ports_out
             .iter()
             .enumerate()
             .map(|(i, n)| (n.clone(), cfg_lr(&cfg.ports_out_lr, i)))
             .collect();
-        let applied_ports = if cfg.ports_in.is_empty() && cfg.ports_out.is_empty() {
+        // Keep the saved order for reconnect; the Settings map uses the
+        // last mask if a name occurs more than once.
+        let sel_out = saved_outs.iter().cloned().collect();
+        let applied_ports = if cfg.ports_in.is_empty() && saved_outs.is_empty() {
             None
         } else {
-            Some((
-                cfg.ports_in.clone(),
-                cfg.ports_out
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (n.clone(), cfg_lr(&cfg.ports_out_lr, i)))
-                    .collect(),
-            ))
+            Some((cfg.ports_in.clone(), saved_outs))
         };
         // Bundled 808 pack: seed it into the app data dir. v28: the default
         // rack folder is the SAMPLES ROOT (the pack's parent), so every pack
