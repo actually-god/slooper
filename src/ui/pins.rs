@@ -100,3 +100,4 @@
 #[path = "v1177_ui3_comments_tests.rs"] mod v1177_ui3_comments_pins;
 #[path = "v1178_track_step_tests.rs"] mod v1178_track_step_pins;
 #[path = "v1179_click_timing_tests.rs"] mod v1179_click_timing_pins;
+#[path = "v1183_rack_refresh_tests.rs"] mod v1183_rack_refresh_pins;
