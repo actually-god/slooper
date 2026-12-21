@@ -221,7 +221,8 @@ fn v1075_env_section_rides_kit_chrome() {
         .expect("section marker");
     let e1 = e0
         + prod[e0..]
-            .find(concat!("ui.separator();\n                ui.label(format!(", "\n                    \"source"))
+            // Bound the audit by the section, not the footer's wording.
+            .find(concat!("// ---- End ", "sample envelope."))
             .expect("section end");
     let sec = &prod[e0..e1];
     let active: String = sec
