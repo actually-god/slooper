@@ -102766,7 +102766,8 @@ mod tests {
             ("sample fade-out row (shared with the header)", "sample_header_tools::fade_out(", 1),
             ("text box: save-as name", "egui::TextEdit::singleline(", 1),
             ("buttons: play/stop, env auto (v1075), env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 3),
-            ("buttons: save as new asset, reset", concat!(".but", "ton("), 2),
+            ("button: save as new asset", concat!(".but", "ton("), 1),
+            ("sample Reset button (shared with the header)", concat!("sample_reset_", "button("), 1),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
             assert_eq!(
