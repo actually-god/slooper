@@ -11959,6 +11959,18 @@ impl App {
                 let (src_txt, readout) = se_strip_captions(src_len as f64 / sr, out_len as f64 / sr, ed.stretch);
                 let rd_w = p.layout_no_wrap(readout.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
                 let src_w = p.layout_no_wrap(src_txt.clone(), egui::FontId::proportional(9.0), COL_SE_SRC_TXT).size().x;
+                // The buffer and marker still describe the rendered output.
+                // Only the stretch setting is pending; keep the measured duration.
+                let (readout, rd_w) = if self.se_defer.as_deref() == Some(key.as_str())
+                    && matches!(self.se_drag.as_ref().map(|d| d.kind), Some(SeDragKind::Stretch))
+                    && ui.input(|i| i.pointer.primary_down() && !i.pointer.primary_released())
+                {
+                    let text = format!("{readout} (on release)");
+                    let width = p.layout_no_wrap(text.clone(), egui::FontId::proportional(9.0), COL_SE_READOUT).size().x;
+                    (text, width)
+                } else {
+                    (readout, rd_w)
+                };
                 let (rd_r, src_r) = se_strip_labels(strip, src_x, marker_x, rd_w, src_w);
                 p.text(
                     src_r.left_center(),
