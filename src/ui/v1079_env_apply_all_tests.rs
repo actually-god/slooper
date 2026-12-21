@@ -40,7 +40,7 @@ fn v1079_set_source(app: &mut App, ctx: &egui::Context) {
     v1075_type(app, ctx, "decay ", "40");
     v1075_type(app, ctx, "sustain ", "0.5");
     v1075_type(app, ctx, "release ", "12");
-    let cb = v1075_at(app, ctx, "linear");
+    let cb = v1075_at(app, ctx, "curve: linear (auto)");
     click_pt(app, ctx, cb);
     let item = galley_at_last(app, ctx, "exp in").expect("env curve popup row").center();
     click_pt(app, ctx, item);
