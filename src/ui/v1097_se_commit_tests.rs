@@ -2,12 +2,39 @@
 // the same asset edit record and publish path, not clip-local properties.
 fn v1097_assets(tag: &str) -> (App, [usize; 2]) {
     let mut app = headless_app(tag);
-    let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("samples");
+    // These assets are loaded directly. Keep them outside the watched
+    // `samples` rack so a live scan cannot replace the edit's status echo.
+    let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("edit-fixtures");
     let ids = ["a.wav", "b.wav"].map(|name| {
         v28_wav(&dir, name);
         app.ensure_asset(&dir.join(name)).expect("fixture asset")
     });
     (app, ids)
+}
+
+#[test]
+fn v1174_sample_edit_fixtures_do_not_echo_rack_updates() {
+    use crate::assets::{run_index_job, IndexKind};
+
+    let (mut app, [a, _]) = v1097_assets("v1174sampleecho");
+    let key = app.assets[a].path.to_string_lossy().into_owned();
+    let rack = &app.rack[0];
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Queue real scan results without racing a worker. Deliver them in the
+    // frame after the commit: this is where v1097 lost its editor echo.
+    run_index_job(Path::new(&rack.path), IndexKind::Scan, tx);
+    app.rack_index_jobs.push(RackIndexJob {
+        path: rack.path.clone(),
+        kind: IndexKind::Scan,
+        rx,
+        echo_old: rack.files.iter().map(|f| f.path.clone()).collect(),
+        echo: RackIndexEcho::Live,
+    });
+    app.se_commit(&key, SampleEdit { reverse: true, ..Default::default() }, false);
+    assert!(app.status.contains("reverse on"), "commit echo: {}", app.status);
+    frame(&mut app, &egui::Context::default(), vec![]);
+    assert!(!app.rack_indexing(0), "live scan must have landed");
+    assert!(app.status.contains("reverse on"), "echo after live scan: {}", app.status);
 }
 
 #[test]
