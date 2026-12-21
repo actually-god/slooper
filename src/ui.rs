@@ -83572,7 +83572,7 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let name = SampleEdit::default().fade_in.name();
+        let name = format!("curve: {}", SampleEdit::default().fade_in.name());
         let rows = v589_se_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
         let seam_y = rows.iter().find(|(text, _)| text == "seam curve \u{b7}")
             .expect("loop seam caption paints below the fade rows").1.min.y;
@@ -83581,7 +83581,7 @@ mod tests {
             ["fade in", "fade out"].contains(&text.as_str()) && r.min.y > strip_y && r.max.y <= seam_y
         }).map(|(_, r)| r.center().y).collect();
         let centers: Vec<_> = rows.iter().filter(|(text, r)| {
-            text == name && fade_rows.iter().any(|y| (r.center().y - y).abs() < 4.0)
+            *text == name && fade_rows.iter().any(|y| (r.center().y - y).abs() < 4.0)
         }).map(|(_, r)| r.center()).collect();
         assert_eq!(centers.len(), 2, "both fade curve combos paint their selected label");
         for pos in centers {

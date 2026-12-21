@@ -130,7 +130,10 @@ fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
     let edited_time = super::p_changed(&time, before_ms, ms);
     let before_curve = *curve;
     let picker = egui::ComboBox::from_id_salt(("se-curve", label))
-        .selected_text(curve.name())
+        // Keep the existing ComboBox geometry; use the kit's compact label
+        // text so the closed readout fits even in the docked header.
+        .selected_text(egui::RichText::new(format!("curve: {}", curve.name())).small())
+        .wrap_mode(egui::TextWrapMode::Extend)
         .show_ui(ui, |ui| {
             for k in Curve::ALL {
                 if ui.selectable_label(*curve == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
