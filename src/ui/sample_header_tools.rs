@@ -7,7 +7,7 @@
 //! state (`App.sample_edits`, keyed by the asset path).
 
 use super::App;
-use crate::sample_edit::SampleEdit;
+use crate::sample_edit::{Curve, SampleEdit};
 use egui::{Popup, PopupCloseBehavior, Response, SetOpenCommand, Ui};
 
 pub(super) struct Tool {
@@ -47,6 +47,20 @@ pub(super) const TOOLS: &[Tool] = &[
         help: KEEP_PITCH_HELP,
         width: None,
         draw: keep_pitch_toggle,
+    },
+    Tool {
+        id: "fade-in",
+        label: "Sample fade in",
+        help: "Fade up at the start of the sample (not a clip fade)",
+        width: Some(crate::kit::SAMPLE_FADE_TOOL_W),
+        draw: |ui, ed| fade_in(ui, ed, "sample fade in"),
+    },
+    Tool {
+        id: "fade-out",
+        label: "Sample fade out",
+        help: "Fade down at the end of the sample (not a clip fade)",
+        width: Some(crate::kit::SAMPLE_FADE_TOOL_W),
+        draw: |ui, ed| fade_out(ui, ed, "sample fade out"),
     },
 ];
 
@@ -137,6 +151,49 @@ fn header_stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
 fn secondary_on(ui: &Ui, response: &Response) -> bool {
     ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary))
         && ui.rect_contains_pointer(response.rect)
+}
+
+pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str) -> Response {
+    fade(ui, label, &mut ed.fade_in_ms, &mut ed.fade_in)
+}
+
+pub(super) fn fade_out(ui: &mut Ui, ed: &mut SampleEdit, label: &str) -> Response {
+    fade(ui, label, &mut ed.fade_out_ms, &mut ed.fade_out)
+}
+
+/// One sample fade renderer for the editor and the header. The caption is
+/// surface-specific; the asset values and both controls are not.
+fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
+    let caption = crate::kit::caption_cell(ui, label, crate::kit::SE_CAPTION_COL_W)
+        .interact(egui::Sense::click())
+        .on_hover_text("Edits the sample itself, not this clip's fade");
+    let before_ms = *ms;
+    let time = ui.add(egui::DragValue::new(ms).range(0.0..=60_000.0).speed(1.0).suffix(" ms"))
+        .on_hover_text("Sample fade length (drag the matching handle in the sample editor for the same edit)");
+    // DragValue also reacts to secondary drags. Those must never edit the sample.
+    let edited_time = super::p_changed(&time, before_ms, ms);
+    let before_curve = *curve;
+    let picker = egui::ComboBox::from_id_salt(("se-curve", label))
+        .selected_text(curve.name())
+        .show_ui(ui, |ui| {
+            for k in Curve::ALL {
+                if ui.selectable_label(*curve == k, k.name()).on_hover_text("fade curve shape: how the gain ramps").clicked() {
+                    *curve = k;
+                }
+            }
+        })
+        .response
+        .on_hover_text("fade curve shape: how the gain ramps");
+    // ComboBox does not mark its button changed for a menu selection. Also
+    // don't fold in the raw DragValue's changed flag if p_changed rejected it.
+    let mut response = caption | picker;
+    if time.secondary_clicked() {
+        response |= time;
+    }
+    if edited_time || *curve != before_curve {
+        response.mark_changed();
+    }
+    response
 }
 
 /// Config ids -> the live set: unknown/duplicate ids drop (an id from a
