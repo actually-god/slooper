@@ -2129,6 +2129,35 @@ fn track_tint(app: &App, t: usize, surface: TintSurface, base: Color32) -> Optio
     Some(base.lerp_to_gamma(sw, a))
 }
 
+/// v58 + v1107: the ONE clip-color palette body (ten swatches + "Track /
+/// default"). The grid's clip right-click `Color` submenu and the arranger
+/// toolbar's Clip color icon both render it, so the two entry points cannot
+/// drift. Returns the pick (`Some(None)` = clear back to the track default);
+/// the caller applies it through [`App::color_selection`].
+fn clip_color_items(ui: &mut egui::Ui) -> Option<Option<u8>> {
+    let mut pick: Option<Option<u8>> = None;
+    for (i, sw) in CLIP_PALETTE.iter().enumerate() {
+        let nm = CLIP_PALETTE_NAMES[i];
+        if ui
+            .button(RichText::new(format!("\u{25a0} {nm}")).color(*sw))
+            .on_hover_text("paint the selected clips this color")
+            .clicked()
+        {
+            pick = Some(Some(i as u8));
+            ui.close();
+        }
+    }
+    if ui
+        .button("Track / default")
+        .on_hover_text("clear this clip's own color \u{b7} follow the track default (built-in blue, red for automation)")
+        .clicked()
+    {
+        pick = Some(None);
+        ui.close();
+    }
+    pick
+}
+
 /// v59: the shared "Track color" submenu — BOTH the grid's empty-track
 /// menu (v58) and the mixer strip's right-click (v59) call this, so the
 /// two entry points can never drift (same swatches, same Reset, same
@@ -6335,6 +6364,13 @@ impl App {
         self.sel_anchor = None;
         self.push_project();
         self.save_config();
+    }
+
+    /// True when Undo has nothing to step back to: the committed stack is
+    /// empty AND no finished-but-uncommitted edit is pending (the command
+    /// itself commits that edit first). Drives the toolbar's disabled state.
+    fn undo_unavailable(&self) -> bool {
+        self.hist.undo_len() == 0 && !self.hist_dirty()
     }
 
     pub(crate) fn undo_project(&mut self) {
@@ -12180,60 +12216,12 @@ impl App {
                         .on_hover_text("play forward, then the mirror, back-to-back");
                 });
                 ui.horizontal(|ui| {
-                    crate::kit::caption_cell(ui, "pitch", crate::kit::SE_CAPTION_COL_W);
-                    ui.add(
-                        egui::DragValue::new(&mut ed.pitch_cents)
-                            .range(-2400.0..=2400.0)
-                            .speed(5.0)
-                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
-                            .suffix(" ct"),
-                    )
-                        .on_hover_text("whole-sample pitch offset in cents (100 ct = 1 semitone; + raises, \u{2212} lowers)");
+                    sample_header_tools::pitch_control(ui, &mut ed);
                     sample_header_tools::stretch_ratio(ui, &mut ed);
                     sample_header_tools::keep_pitch_toggle(ui, &mut ed);
                 });
                 ui.label(crate::kit::section_title("Pitch bend"));
-                ui.horizontal_wrapped(|ui| {
-                    crate::kit::caption_cell(ui, "start", crate::kit::SE_CAPTION_COL_W);
-                    ui.add(
-                        egui::DragValue::new(&mut ed.bend_start_cents)
-                            .range(-2400.0..=2400.0)
-                            .speed(5.0)
-                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
-                            .suffix(" ct"),
-                    )
-                        // v178 (TS-023) family: the numeric control explains
-                        // itself (the canvas dot it replaces is gone).
-                        .on_hover_text("pitch-bend offset at the START of the sample, in cents (100 ct = 1 semitone; the preview's left end)");
-                    crate::kit::caption(ui, "end", false);
-                    ui.add(
-                        egui::DragValue::new(&mut ed.bend_end_cents)
-                            .range(-2400.0..=2400.0)
-                            .speed(5.0)
-                            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
-                            .suffix(" ct"),
-                    )
-                        .on_hover_text("pitch-bend offset at the END of the sample, in cents (the preview's right end)");
-                    crate::kit::caption(ui, "curve", false);
-                    egui::ComboBox::from_id_salt("se_bend_curve")
-                        .selected_text(se_bend_shape_name(ed.bend_shape))
-                        .show_ui(ui, |ui| {
-                            // Flat is fade-only (the renderer maps it to
-                            // Linear for bends), so it is not offered here.
-                            for k in SeCurve::ALL.into_iter().filter(|k| *k != SeCurve::Flat) {
-                                if ui
-                                    .selectable_label(se_bend_shape_name(ed.bend_shape) == k.name(), k.name())
-                                    .on_hover_text("how the pitch offset travels from start to end")
-                                    .clicked()
-                                {
-                                    ed.bend_shape = k;
-                                }
-                            }
-                        })
-                        .response
-                        .on_hover_text("the shape of the pitch sweep between start and end (linear = straight)");
-                    se_paint_bend_preview(ui, &ed);
-                });
+                ui.horizontal_wrapped(|ui| sample_header_tools::bend_controls(ui, &mut ed));
                 ui.separator();
                 ui.horizontal(|ui| sample_header_tools::fade_in(ui, &mut ed, "fade in"));
                 ui.horizontal(|ui| sample_header_tools::fade_out(ui, &mut ed, "fade out"));
@@ -12349,12 +12337,7 @@ impl App {
                     crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
                     let name = self.se_export_name(&key, &aname);
                     save_as = sample_header_tools::export_controls(ui, &key, name).1.clicked();
-                    if ui.button("reset")
-                        .on_hover_text(
-                            "restore the source sound \u{b7} asks before clearing sampler settings \u{b7} the source file is never touched",
-                        )
-                        .clicked()
-                    {
+                    if sample_reset_button(ui, "reset").clicked() {
                         reset = true;
                     }
                 });
@@ -32186,6 +32169,12 @@ fn se_paint_fade(
     egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)))
 }
 
+/// Both surfaces use the same sample Reset affordance; their labels differ
+/// because the header also has a separate clip-properties Reset.
+fn sample_reset_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.button(label).on_hover_text(sample_header_tools::RESET_HELP)
+}
+
 /// Flat is a fade-only curve. Legacy stored Flat bends render as Linear;
 /// show that effective shape without writing back until the user edits it.
 fn se_bend_shape_name(shape: SeCurve) -> &'static str {
@@ -42937,13 +42926,17 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.vst_rescan();
     }
     let cur = app.track_synth[t].clone().unwrap_or_default();
-    ui.label(crate::kit::section_title("Synthesizers (click binds to this track):"));
-    // v76 R1a: an in-flight scan says so even when cached rows already
-    // fill the list.
+    let caption = crate::kit::section_title("Synthesizers (click binds to this track):");
+    // Keep the v76 in-flight cue visible even with cached rows. The short
+    // note shares the caption's row when it fits; the explanation is on hover.
     if app.vst_scan_rx.is_some() {
-        ui.label(crate::kit::dialog_note(
-            "scanning plugin folders\u{2026} instruments appear as they are found",
-        ));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(caption);
+            ui.label(crate::kit::dialog_note("scanning plugin folders\u{2026}"))
+                .on_hover_text("instruments appear as they are found");
+        });
+    } else {
+        ui.label(caption);
     }
     // (tag, label, stem-to-bind, on-disk file for the row's identity) for
     // every choice: the default, every script synth, every scanned plugin
@@ -43834,7 +43827,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
     // v30-batch-2: WRAPPED — with the side windows docked the row is far
     // narrower than the old dockless canvas; unwrapped it silently pushed
     // the fade-out slider past the clip rect (invisible, unclickable).
-    ui.horizontal_wrapped(|ui| {
+    // A numeric draft and bend popup belong to this asset, not the strip's
+    // screen position. A new selection must not inherit the old interaction.
+    let strip_id = egui::Id::new(("clip_props_asset", edit_key.as_deref()));
+    ui.scope_builder(egui::UiBuilder::new().id(strip_id), |ui| ui.horizontal_wrapped(|ui| {
         ui.shrink_clip_rect(fence);
         // v514: every cell of the strip centres on ONE line — the row height is
         // fixed up front (the strip's tallest cell: the slider's value box).
@@ -43976,7 +43972,7 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 app.status = format!("{name}: sample editor open");
             }
         }
-    });
+    }));
 }
 
 /// Seconds -> x within a strip starting at `x0`.
@@ -46596,25 +46592,7 @@ fn grid_context_menu(
         {
             let mut pick: Option<Option<u8>> = None;
             ui.menu_button("Color", |ui| {
-                for (i, sw) in CLIP_PALETTE.iter().enumerate() {
-                    let nm = CLIP_PALETTE_NAMES[i];
-                    if ui
-                        .button(RichText::new(format!("\u{25a0} {nm}")).color(*sw))
-                        .on_hover_text("paint the selected clips this color")
-                        .clicked()
-                    {
-                        pick = Some(Some(i as u8));
-                        ui.close();
-                    }
-                }
-                if ui
-                    .button("Track / default")
-                    .on_hover_text("clear this clip's own color \u{b7} follow the track default (built-in blue, red for automation)")
-                    .clicked()
-                {
-                    pick = Some(None);
-                    ui.close();
-                }
+                pick = clip_color_items(ui);
             });
             if let Some(col) = pick {
                 app.color_selection(col);
@@ -83717,14 +83695,13 @@ mod tests {
 
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        // Leading captions use the shared cell; mid-row captions stay natural width.
         let tools = include_str!("ui/sample_header_tools.rs");
-        assert_eq!(body.matches(concat!("kit::", "caption(")).count(), 4, "mid-row captions stay natural width");
-        let stretch = v86_fn_region(tools, "fn stretch_ratio(");
-        assert_eq!(stretch.matches(concat!("kit::", "caption(")).count(), 1, "stretch keeps the kit caption");
-        assert_eq!(body.matches(concat!("kit::caption_", "cell(")).count(), 6, "six local leading caption sites ride the cell");
-        let fades = v86_fn_region(tools, "fn fade(");
-        assert_eq!(fades.matches(concat!("kit::caption_", "cell(")).count(), 1, "the seventh site is shared by both fade rows");
+        let shared = ["fn pitch_control(", "fn bend_controls(", "fn fade(", "fn stretch_ratio("]
+            .map(|anchor| tools.split_once(anchor).unwrap().1.split_once("\n\x7d").unwrap().0);
+        // Leading captions use the shared cell; mid-row captions stay natural width.
+        let stretch = shared[3];
+        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 5, "mid-row captions stay natural width");
+        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption sites, including the shared pitch, bend and fade renderers");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
@@ -84014,8 +83991,11 @@ mod tests {
         // Source polarity (concat-split needles): the six captions ride the cell.
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        let fades = include_str!("ui/sample_header_tools.rs");
-        for (src, lab) in [(body, "\"pitch\""), (body, "\"start\""), (body, "\"attack skip\""), (body, "\"save as\""), (fades, "label")] {
+        let shared = include_str!("ui/sample_header_tools.rs");
+        for (src, lab) in [
+            (shared, "\"pitch\""), (shared, "\"start\""),
+            (body, "\"attack skip\""), (body, "\"save as\""), (shared, "label"),
+        ] {
             assert!(
                 src.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
                 "{lab} caption rides caption_cell"
@@ -87256,7 +87236,7 @@ mod tests {
         frame(&mut app2, &ctx2, vec![]);
         frame(&mut app2, &ctx2, vec![]);
         assert!(
-            painted_text_rect(&ctx2, &mut app2, "instruments appear as they are found").is_some(),
+            painted_text_rect(&ctx2, &mut app2, "scanning plugin folders").is_some(),
             "synth picker must show the in-flight scan even with cached rows"
         );
         assert!(
@@ -103096,10 +103076,9 @@ mod tests {
         let tools = include_str!("ui/sample_header_tools.rs");
         let stretch = v86_fn_region(tools, "fn stretch_ratio(");
         assert!(stretch.contains(".on_hover_text(STRETCH_HELP)"), "shared stretch control explains its ratio");
-        let fades = v86_fn_region(tools, "fn fade(");
         for (site, src, needle) in [
-            ("bend start", body, "DragValue::new(&mut ed.bend_start_cents"),
-            ("shared fade ms pair", fades, "DragValue::new(ms)"),
+            ("shared pitch and bend cents", v86_fn_region(tools, "fn cents("), "DragValue::new(value)"),
+            ("shared fade ms pair", v86_fn_region(tools, "fn fade("), "DragValue::new(ms)"),
         ] {
             let i = src
                 .find(needle)
@@ -103140,9 +103119,11 @@ mod tests {
             ("checkboxes: ping-pong and loop", "ui.checkbox(", 2usize),
             ("shared reverse", "sample_header_tools::reverse_toggle(", 1),
             ("shared keep pitch", "sample_header_tools::keep_pitch_toggle(", 1),
-            ("drag-values: pitch, bend start/end, attack skip, tail cut", "egui::DragValue::new(", 5),
+            ("drag-values: attack skip, tail cut", "egui::DragValue::new(", 2),
             ("shared stretch slider", "sample_header_tools::stretch_ratio(", 1),
-            ("combos: bend curve, loop seam curve", "egui::ComboBox::from_id_salt(", 2),
+            ("combo: loop seam curve", "egui::ComboBox::from_id_salt(", 1),
+            ("shared pitch offset (v1141)", "sample_header_tools::pitch_control(", 1),
+            ("shared bend endpoints, curve and preview (v1141)", "sample_header_tools::bend_controls(", 1),
             ("envelope: attack, decay, sustain (shared with the header)", "sample_envelope_controls::ads(", 1),
             ("envelope: release (shared with the header)", "sample_envelope_controls::release(", 1),
             ("envelope: curve (shared with the header)", "sample_envelope_controls::curve(", 1),
@@ -103151,7 +103132,7 @@ mod tests {
             ("sample fade-out row (shared with the header)", "sample_header_tools::fade_out(", 1),
             ("shared export name and button (v1149)", "sample_header_tools::export_controls(", 1),
             ("buttons: play/stop, env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 2),
-            ("button: reset", concat!(".but", "ton("), 1),
+            ("sample Reset button (shared with the header)", concat!("sample_reset_", "button("), 1),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
             assert_eq!(
@@ -133334,12 +133315,17 @@ mod tests {
     include!("ui/v1113_toolbar_delete_tests.rs");
     include!("ui/v1122_toolbar_deselect_tests.rs");
     include!("ui/v1114_toolbar_persist_tests.rs");
+    include!("ui/v1115_toolbar_undo_tests.rs");
     include!("ui/v1116_toolbar_redo_tests.rs");
     include!("ui/v1121_toolbar_rack_tests.rs");
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
     include!("ui/v1128_toolbar_add_lane_tests.rs");
     include!("ui/v1130_toolbar_remove_lane_tests.rs");
     include!("ui/v1129_toolbar_unsolo_all_tests.rs");
+    include!("ui/v1126_toolbar_select_all_tracks_tests.rs");
+
+    // v1107: Clip color icon in the arranger toolbar (card t_12f86809).
+    include!("ui/v1107_toolbar_clip_color_tests.rs");
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
@@ -133351,10 +133337,12 @@ mod tests {
     include!("ui/v1105_sample_header_tools_tests.rs");
     include!("ui/v1119_sample_toolbar_wrap_tests.rs");
     include!("ui/v1140_sample_header_fades_tests.rs");
+    include!("ui/v1141_sample_header_pitch_tests.rs");
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");
     include!("ui/v1169_sample_reset_tests.rs");
     include!("ui/v1146_sample_stretch_tests.rs");
+    include!("ui/v1148_sample_header_reset_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
