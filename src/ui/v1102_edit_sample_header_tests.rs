@@ -39,7 +39,7 @@ fn v1102_header_edit_sample_opens_selected_asset() {
         "editor opened for the SELECTED clip's asset"
     );
     assert_eq!(
-        app.se_name,
+        app.se_names[&key],
         format!("{} (edit)", app.assets[a as usize].name),
         "save-as default name pre-filled like the clip menu"
     );
