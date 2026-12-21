@@ -740,6 +740,8 @@ struct PianoRoll {
     /// Ctrl+C/V/A and Delete, and NO main-GUI shortcut fires (space must
     /// not start the transport behind the roll).
     focused: bool,
+    /// Main-toolbar paint toggle; None while the roll body is not shown.
+    toolbar_paint: Option<bool>,
     /// Full window frame (INCLUDING the title bar) from the last painted
     /// frame. `WindowResponse.response.rect` excludes the title bar, so
     /// anything that locates the title bar (tests, close logic) needs this.
@@ -10082,6 +10084,46 @@ impl App {
         self.clipboard_paste();
     }
 
+    fn merge_clip_source(&self, (t, k, c): ClipId) -> Option<(Clip, &Asset)> {
+        let clip = *self.arr.tracks.get(t)?.lanes.get(k)?.clips.get(c)?;
+        Some((clip, self.assets.get(clip.asset as usize)?))
+    }
+
+    /// The command and toolbar share the same rejection reasons. This
+    /// pass can run during paint without allocating or rendering audio.
+    fn merge_selection_info(&self) -> Result<(bool, u64), &'static str> {
+        const TOO_FEW: &str = "select two or more clips first";
+        if self.sel_clips.len() < 2 {
+            return Err(TOO_FEW);
+        }
+        let (mut audio, mut midi) = (0, 0);
+        let (mut start, mut end) = (u64::MAX, 0);
+        for &id in &self.sel_clips {
+            let Some((clip, asset)) = self.merge_clip_source(id) else { continue; };
+            if asset.automation.is_some() {
+                return Err("automation clips cannot be merged");
+            }
+            if asset.pattern.is_some() {
+                midi += 1;
+            } else {
+                audio += 1;
+                start = start.min(clip.pos);
+                end = end.max(clip.end(asset.timeline_len(self.sample_rate)));
+            }
+        }
+        if audio + midi < 2 {
+            return Err(TOO_FEW);
+        }
+        if audio > 0 && midi > 0 {
+            return Err("clips must all be audio or all MIDI");
+        }
+        let len = end.saturating_sub(start);
+        if midi == 0 && (len == 0 || len > (1u64 << 31)) {
+            return Err("the selection is empty or absurdly long");
+        }
+        Ok((midi > 0, len))
+    }
+
     /// v46: Merge selected clips of one kind (all audio, or all MIDI)
     /// into a single NEW asset, laid out exactly as they sit on the grid:
     /// the result spans earliest clip start → latest clip end, overlapping
@@ -10092,49 +10134,18 @@ impl App {
     /// one merged clip at the earliest position, on the earliest clip's
     /// lane.
     fn merge_selection(&mut self) {
-        if self.sel_clips.len() < 2 {
-            self.status = "merge: select two or more clips first".into();
-            return;
-        }
-        let mut ids = self.sel_clips.clone();
-        ids.sort();
-        // Resolve and type-check the selection up front.
-        let mut resolved: Vec<(usize, usize, usize, crate::arrange::Clip)> = Vec::new();
-        let mut kind: Option<bool> = None; // Some(true) = MIDI, Some(false) = audio
-        for &(t, k, c) in &ids {
-            let Some(cl) = self
-                .arr
-                .tracks
-                .get(t)
-                .and_then(|tr| tr.lanes.get(k))
-                .and_then(|ln| ln.clips.get(c))
-                .copied()
-            else {
-                continue;
-            };
-            let Some(a) = self.assets.get(cl.asset as usize) else {
-                continue;
-            };
-            if a.automation.is_some() {
-                self.status = "merge: automation clips cannot be merged".into();
+        let (is_midi, len) = match self.merge_selection_info() {
+            Ok(info) => info,
+            Err(reason) => {
+                self.status = format!("merge: {reason}");
                 return;
             }
-            let is_midi = a.pattern.is_some();
-            match kind {
-                Some(k0) if k0 != is_midi => {
-                    self.status = "merge: clips must all be audio or all MIDI".into();
-                    return;
-                }
-                None => kind = Some(is_midi),
-                _ => {}
-            }
-            resolved.push((t, k, c, cl));
-        }
-        if resolved.len() < 2 {
-            self.status = "merge: select two or more clips first".into();
-            return;
-        }
-        let is_midi = kind.unwrap_or(false);
+        };
+        let mut ids = self.sel_clips.clone();
+        ids.sort();
+        let resolved: Vec<_> = ids.iter().filter_map(|&(t, k, c)| {
+            self.merge_clip_source((t, k, c)).map(|(clip, _)| (t, k, c, clip))
+        }).collect();
         let base = resolved.iter().map(|x| x.3.pos).min().unwrap_or(0);
         let (ht, hk) = resolved
             .iter()
@@ -10240,16 +10251,6 @@ impl App {
         } else {
             // Audio: sum the laid-out slices, clip gain + fades baked in
             // (exact same windows/fade law the mix render uses).
-            let end = resolved
-                .iter()
-                .map(|x| x.3.end(self.asset_len(x.3.asset)))
-                .max()
-                .unwrap_or(0);
-            let len = end.saturating_sub(base);
-            if len == 0 || len > (1u64 << 31) {
-                self.status = "merge: the selection is empty or absurdly long".into();
-                return;
-            }
             let mut buf = vec![0.0f32; len as usize];
             for (.., cl) in &resolved {
                 let data = match self.assets.get(cl.asset as usize) {
@@ -19470,6 +19471,7 @@ impl App {
         curve_echo: &mut Option<String>,
     ) {
         self.roll_painted = true; // v650: the body is on screen this frame
+        roll.toolbar_paint.get_or_insert(false);
         // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
         // natural size (the window floor is 80x70, far under the toolbar's
         // width and the canvas's 120 px floor) the toolbar's trailing
@@ -21101,9 +21103,10 @@ impl App {
         let (mods, z_down, rmb_down) = ui.input(|i| {
             (i.modifiers, i.key_down(egui::Key::Z), i.pointer.secondary_down())
         });
-        // Shift alone arms paint (primary) or sweep / single delete
-        // (secondary). Use the same gate for the cursor and both buttons.
+        // Shift still arms both keyboard gestures. The toolbar toggle feeds
+        // only primary paint, leaving modified gestures and RMB alone.
         let shift_tool = mods.shift && !mods.command && !mods.alt;
+        let paint_tool = shift_tool || (roll.toolbar_paint == Some(true) && mods.is_none());
         let rmb_surface = |p| in_grid(p) && !in_ruler(p) && !in_vel(p);
         let z_note_hit = |notes: &[crate::midipat::Note], bends: &[crate::midipat::NoteBend], p| {
             if z_down { note_hit(notes, bends, p) } else { None }
@@ -21144,7 +21147,7 @@ impl App {
                 Some(egui::CursorIcon::PointingHand)
             } else if in_grid(hp) {
                 // Same primary priority as the press: lanes first, then
-                // Z over a note, then a curve dot, then Shift paint.
+                // Z over a note, then a curve dot, then paint.
                 if !in_vel(hp) && !in_bend(hp) {
                     if z_note_hit(&roll.pat.notes, &roll.pat.note_bends, hp).is_some() {
                         return Some(egui::CursorIcon::Crosshair);
@@ -21152,7 +21155,7 @@ impl App {
                     if hover_dot.is_some() {
                         return Some(egui::CursorIcon::Grab);
                     }
-                    if shift_tool {
+                    if paint_tool {
                         return Some(ROLL_PAINT_CURSOR);
                     }
                 }
@@ -21553,9 +21556,9 @@ impl App {
                         "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
                          \u{b7} wheel = amount \u{b7} toolbar = type"
                             .into();
-                    } else if shift_tool {
-                        // v386 (card t_e3392369): Shift+LMB = PAINT (the FL
-                        // paint-tool gesture). The row is LOCKED to the
+                    } else if paint_tool {
+                        // v386 (card t_e3392369): Shift+LMB and the toolbar
+                        // mode share this gesture. The row is LOCKED to the
                         // pressed row; the stroke lays one note per snap
                         // step as the pointer travels (the drag handler
                         // extends the visited span). This REPLACES the old
@@ -21578,13 +21581,19 @@ impl App {
                             vhi: k0,
                             n: laid,
                         };
+                        if !shift_tool {
+                            // The toolbar is outside the roll. A stroke takes
+                            // keyboard ownership so undo reaches this buffer.
+                            roll.focused = true;
+                        }
                         if laid > 0 {
                             roll.changed = true;
                             *placed = Some(row);
                         }
                         self.status = format!(
-                            "paint: drag along a row \u{b7} release to finish \u{b7} {} (Shift held)",
-                            note_name(row)
+                            "paint: drag along a row \u{b7} release to finish \u{b7} {} ({})",
+                            note_name(row),
+                            if shift_tool { "Shift held" } else { "Paint notes on" }
                         );
                     } else {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
@@ -21723,10 +21732,10 @@ impl App {
             } else if resp.dragged() {
                 match roll.gesture {
                     RollGesture::Paint { row, vlo, vhi, n } => {
-                        // v386: extend the stroke to the pointer's snap step
-                        // (the row stays LOCKED). Shift released = the stroke
-                        // stops laying notes.
-                        if mods.shift {
+                        // v386: extend to the pointer's snap step, keeping
+                        // the pressed row. Preserve the Shift release/pause
+                        // rule; the toolbar toggle can also sustain a stroke.
+                        if mods.shift || roll.toolbar_paint == Some(true) {
                             let x = pt.x.clamp(grid_x0, rect.max.x - SB);
                             let k = ((sec_at(x) / paint_step_sec).floor() as i64).max(0);
                             let (mut lo, mut hi) = (vlo, vhi);
@@ -22845,6 +22854,7 @@ impl App {
                     gesture: RollGesture::None,
                     canvas_rect: None,
                     new_vel: 100,
+                    toolbar_paint: None,
                     sel_notes: Vec::new(),
                     drag_notes: Vec::new(),
                     focused: true,
@@ -22936,6 +22946,7 @@ impl App {
         pat.bpm = self.bpm().clamp(20, 999) as u16;
         rb.pat = pat;
         rb.hist.reset(); // v377: a retargeted buffer starts a fresh history
+        rb.toolbar_paint = None;
         rb.edit_asset = Some(id);
         rb.changed = false;
         rb.sel_notes.clear();
@@ -30314,6 +30325,14 @@ impl App {
         }
         if self.piano_roll.is_some() {
             self.piano_roll_window(ui);
+        }
+        // The toolbar is between the docked and floating passes. An
+        // unpainted roll (collapsed or in a background tab) cannot retain
+        // its mode; the next body paint makes it available but unarmed.
+        if !self.roll_painted
+            && self.piano_roll.as_mut().and_then(|roll| roll.toolbar_paint.take()) == Some(true)
+        {
+            self.status = "Paint notes off: piano roll is not active".into();
         }
         if self.auto_edit.is_some() {
             self.auto_window(ui);
@@ -59614,6 +59633,7 @@ mod tests {
             gesture: RollGesture::None,
             canvas_rect: None,
             new_vel: 100,
+            toolbar_paint: None,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
@@ -59885,6 +59905,7 @@ mod tests {
             gesture: RollGesture::None,
             canvas_rect: None,
             new_vel: 100,
+            toolbar_paint: None,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: true,
@@ -74108,6 +74129,8 @@ mod tests {
         );
     }
 
+    include!("ui/v1111_toolbar_merge_tests.rs");
+
     /// v46: merging audio clips sums them AT THEIR POSITIONS — overlap
     /// adds, a gap stays silent, the span is earliest→latest, and the
     /// selection becomes the one merged clip.
@@ -78364,6 +78387,8 @@ mod tests {
             vec![egui::Event::ModifiersChanged(Default::default())],
         );
     }
+
+    include!("ui/v1120_toolbar_paint_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
@@ -97862,6 +97887,7 @@ mod tests {
             gesture: RollGesture::None,
             canvas_rect: None,
             new_vel: 100,
+            toolbar_paint: None,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
