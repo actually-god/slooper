@@ -12340,12 +12340,7 @@ impl App {
                     crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
                     let name = self.se_export_name(&key, &aname);
                     save_as = sample_header_tools::export_controls(ui, &key, name).1.clicked();
-                    if ui.button("reset")
-                        .on_hover_text(
-                            "restore the source sound \u{b7} asks before clearing sampler settings \u{b7} the source file is never touched",
-                        )
-                        .clicked()
-                    {
+                    if sample_reset_button(ui, "reset").clicked() {
                         reset = true;
                     }
                 });
@@ -32175,6 +32170,12 @@ fn se_paint_fade(
         );
     }
     egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)))
+}
+
+/// Both surfaces use the same sample Reset affordance; their labels differ
+/// because the header also has a separate clip-properties Reset.
+fn sample_reset_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.button(label).on_hover_text(sample_header_tools::RESET_HELP)
 }
 
 /// Flat is a fade-only curve. Legacy stored Flat bends render as Linear;
@@ -103130,7 +103131,7 @@ mod tests {
             ("sample fade-out row (shared with the header)", "sample_header_tools::fade_out(", 1),
             ("shared export name and button (v1149)", "sample_header_tools::export_controls(", 1),
             ("buttons: play/stop, env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 2),
-            ("button: reset", concat!(".but", "ton("), 1),
+            ("sample Reset button (shared with the header)", concat!("sample_reset_", "button("), 1),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
             assert_eq!(
@@ -133339,6 +133340,7 @@ mod tests {
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");
     include!("ui/v1169_sample_reset_tests.rs");
+    include!("ui/v1148_sample_header_reset_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
