@@ -95,3 +95,4 @@
 #[path = "v1162_stretch_pending_tests.rs"] mod v1162_stretch_pending_pins;
 #[path = "v1165_clip_property_units_tests.rs"] mod v1165_clip_property_units_pins;
 #[path = "v1166_envelope_curve_tests.rs"] mod v1166_envelope_curve_pins;
+#[path = "v1179_click_timing_tests.rs"] mod v1179_click_timing_pins;
