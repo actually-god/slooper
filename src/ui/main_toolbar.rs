@@ -30,6 +30,23 @@ const ACTIONS: &[Action] = &[
         run: App::split_selection,
     },
     Action {
+        id: "copy",
+        label: "Copy",
+        help: "Copy the selected clip(s) as a group; with no clip selected, copies the selected rack asset. Paste puts it at the playhead.",
+        // Opt-in like the other extra tools: the existing toolbar defaults stay.
+        default_visible: false,
+        paint: paint_copy,
+        // Ctrl+C is the always-live route; an extra bound key is appended.
+        shortcut: |app| {
+            Some(match app.short_keys[MidiAction::idx(MidiAction::CopyClips)] {
+                Some(k) => format!("Ctrl+C / {}", key_display(k)),
+                None => "Ctrl+C".to_owned(),
+            })
+        },
+        disabled_reason: |_| None,
+        run: App::clipboard_copy,
+    },
+    Action {
         id: "merge",
         label: "Merge",
         help: "Replace the selected audio or MIDI clips with one new asset, keeping their timeline positions.",
@@ -38,6 +55,16 @@ const ACTIONS: &[Action] = &[
         shortcut: |_| Some("Ctrl+M".to_owned()),
         disabled_reason: |app| app.merge_selection_info().err(),
         run: App::merge_selection,
+    },
+    Action {
+        id: "cut",
+        label: "Cut",
+        help: "Copy the selected clip(s) to the clip clipboard, then remove them from the arrangement. Rack audio files stay; Ctrl+Z restores them.",
+        default_visible: false,
+        paint: paint_cut,
+        shortcut: |_| Some("Ctrl+X".into()),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select clips to cut first."),
+        run: App::clipboard_cut,
     },
     Action {
         id: "paste",
@@ -119,6 +146,21 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| (app.n_tracks == 0 || app.selected >= app.n_tracks)
             .then_some("No track selected."),
         run: |app| app.add_child_lane(app.selected),
+    },
+    Action {
+        id: "remove_lane",
+        label: "Remove child lane",
+        help: "Remove the selected track's last child lane. Clips on that lane are removed too; their assets stay in the rack.",
+        default_visible: false,
+        paint: paint_remove_lane,
+        shortcut: |_| None,
+        disabled_reason: |app| app.arr.tracks.get(app.selected)
+            .is_none_or(|t| t.lanes.len() <= 1)
+            .then_some("Track has no child lane."),
+        run: |app| {
+            let t = app.selected;
+            app.request_lane_removal(t);
+        },
     },
     Action {
         id: "nudge_later",
@@ -313,6 +355,15 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
 }
 
+/// Two overlapping outlined squares (the front one offset down-right).
+fn paint_copy(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let back = Rect::from_min_max(pos2(c.x - 6.0, c.y - 6.0), pos2(c.x + 2.0, c.y + 2.0));
+    let front = Rect::from_min_max(pos2(c.x - 2.0, c.y - 2.0), pos2(c.x + 6.0, c.y + 6.0));
+    p.rect_stroke(back, 0.0, stroke, egui::StrokeKind::Inside);
+    p.rect_stroke(front, 0.0, stroke, egui::StrokeKind::Inside);
+}
+
 fn paint_merge(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     // Two strokes converge into one, like the two clips into one asset.
@@ -323,6 +374,15 @@ fn paint_merge(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([bend, join], stroke);
     }
     p.line_segment([join, pos2(c.x + 6.5, c.y)], stroke);
+}
+
+fn paint_cut(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    p.line_segment([pos2(c.x - 4.5, c.y - 6.0), pos2(c.x + 2.0, c.y + 2.0)], stroke);
+    p.line_segment([pos2(c.x + 4.5, c.y - 6.0), pos2(c.x - 2.0, c.y + 2.0)], stroke);
+    for dx in [-3.0, 3.0] {
+        p.circle_stroke(pos2(c.x + dx, c.y + 5.0), 2.0, stroke);
+    }
 }
 
 fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
@@ -352,12 +412,22 @@ fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
 }
 
 fn paint_add_lane(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_lane_action(p, r, stroke, true);
+}
+
+fn paint_remove_lane(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_lane_action(p, r, stroke, false);
+}
+
+fn paint_lane_action(p: &Painter, r: Rect, stroke: Stroke, add: bool) {
     let c = r.center();
     let at = |x, y| pos2(c.x + x, c.y + y);
-    // Parent lane on top, a shorter child lane below, plus mark beside it.
+    // Parent lane on top, a shorter child lane below, plus or minus beside it.
     p.rect_stroke(Rect::from_min_max(at(-6.0, -6.0), at(6.0, -2.5)), 0.0, stroke, egui::StrokeKind::Inside);
     p.rect_stroke(Rect::from_min_max(at(-6.0, 1.5), at(-0.5, 6.0)), 0.0, stroke, egui::StrokeKind::Inside);
-    p.line_segment([at(3.5, 2.0), at(3.5, 6.0)], stroke);
+    if add {
+        p.line_segment([at(3.5, 2.0), at(3.5, 6.0)], stroke);
+    }
     p.line_segment([at(1.5, 4.0), at(5.5, 4.0)], stroke);
 }
 
