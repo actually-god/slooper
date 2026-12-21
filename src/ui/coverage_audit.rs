@@ -1312,10 +1312,10 @@ fn v173_surface_roster_scan() {
 
 /// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
 /// `v173_hover_program_scan` skips them (module doc, known scope limits), so
-/// this sibling pin counts every production `Slider::new(` / `DragValue::new(`
-/// in ui.rs and its shared sample controls, and requires an `on_hover_text`/
-/// `on_hover` within a 25-line window from the constructor. The exemption set
-/// is intentionally EMPTY: a new unhovered slider is a regression.
+/// this sibling pin counts production `Slider::new(` / `DragValue::new(`
+/// in ui.rs and the shared sample controls, and requires an
+/// `on_hover_text`/`on_hover` within a 25-line window from the constructor.
+/// The exemption set is intentionally EMPTY: an unhovered slider is a regression.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
     let raw = include_str!("../ui.rs");
@@ -1325,8 +1325,14 @@ fn v581_slider_dragvalue_hover_scan() {
     };
     let mut sites = 0usize;
     let mut gaps: Vec<String> = Vec::new();
-    for (file, source) in [("ui.rs", prod), ("sample_header_tools.rs", include_str!("sample_header_tools.rs"))] {
-        let lines: Vec<&str> = source.lines().collect();
+    for (file, src, floor) in [
+        // v1142 extracted four envelope sites; v1147 extracted both trim sites.
+        ("ui.rs", prod, 37 - 4 - 2),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 2),
+        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
+    ] {
+        let lines: Vec<&str> = src.lines().collect();
+        let before = sites;
         for (i, l) in lines.iter().enumerate() {
             if l.trim_start().starts_with("//") {
                 continue;
@@ -1340,10 +1346,8 @@ fn v581_slider_dragvalue_hover_scan() {
                 gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
             }
         }
+        assert!(sites - before >= floor, "{file}: slider scan found only {} sites — broken scan", sites - before);
     }
-    // Broken-scan guard: the initial sweep measured 37 sites. Attack skip
-    // and tail cut now share one DragValue constructor across both surfaces.
-    assert!(sites >= 37, "slider scan found only {sites} sites — broken scan");
     assert!(
         gaps.is_empty(),
         "Slider/DragValue without hover text (v581: add on_hover_text naming what it does + range/gesture):\n{}",

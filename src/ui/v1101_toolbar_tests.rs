@@ -23,6 +23,19 @@ fn v1101_toolbar_app(tag: &str) -> (App, egui::Context) {
 fn v1101_split_icon(
     app: &mut App, ctx: &egui::Context, width: f32,
 ) -> Option<(egui::Rect, Option<String>, bool)> {
+    toolbar_icon_probe(app, ctx, width, "Split").map(|icon| (icon.rect, icon.key, icon.vector))
+}
+
+struct ToolbarIconProbe {
+    rect: egui::Rect,
+    key: Option<String>,
+    vector: bool,
+    disabled: bool,
+}
+
+fn toolbar_icon_probe(
+    app: &mut App, ctx: &egui::Context, width: f32, label: &str,
+) -> Option<ToolbarIconProbe> {
     let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 853.0))),
         time: Some(test_time()),
@@ -30,10 +43,10 @@ fn v1101_split_icon(
     }, |ui| app.ui_root(ui));
     let tree = out.platform_output.accesskit_update.take().expect("accessibility enabled");
     let mut icons = tree.nodes.iter().filter(|(_, node)| {
-        node.role() == egui::accesskit::Role::Button && node.label() == Some("Split")
+        node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
     });
     let result = icons.next().map(|(_, node)| {
-        let b = node.bounds().expect("Split button bounds");
+        let b = node.bounds().expect("toolbar icon bounds");
         let rect = egui::Rect::from_min_max(
             egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32),
         );
@@ -41,9 +54,9 @@ fn v1101_split_icon(
             matches!(&cs.shape, egui::epaint::Shape::LineSegment { points, .. }
                      if points.iter().all(|p| rect.contains(*p) && cs.clip_rect.contains(*p)))
         });
-        (rect, node.keyboard_shortcut().map(str::to_owned), vector)
+        ToolbarIconProbe { rect, key: node.keyboard_shortcut().map(str::to_owned), vector, disabled: node.is_disabled() }
     });
-    assert!(icons.next().is_none(), "one accessible Split button");
+    assert!(icons.next().is_none(), "one accessible {label} button");
     out.textures_delta.clear();
     result
 }
@@ -110,6 +123,106 @@ fn v1101_toolbar_picker_toggles_visibility_only() {
     frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::S, egui::Modifiers::NONE)]);
     assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 2,
                "the original shortcut still works when hidden: {}", app.status);
+}
+
+#[test]
+fn v1112_toolbar_cut_preserves_sources_and_undoes() {
+    let (mut app, ctx) = v1101_toolbar_app("v1112-cut");
+    let kick = app.rack[0].files[0].path.clone();
+    let before = std::fs::read(&kick).unwrap();
+    let asset = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
+    let mut first = Clip::new(asset, 0);
+    first.cut = 400;
+    let second = Clip::new(asset, 24_000);
+    let untouched = Clip::new(asset, 48_000);
+    app.arr.tracks[0].lanes[0].clips[0] = first;
+    app.arr.insert(1, 0, second);
+    app.arr.insert(2, 0, untouched);
+    app.sel_clips = vec![(0, 0, 0), (1, 0, 0)];
+    frame_keys(&mut app, &ctx, vec![]);
+
+    v1112_show_cut(&mut app, &ctx);
+    let icon = toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").expect("Cut enabled via Tools");
+    assert!(!icon.disabled && icon.vector && (icon.rect.width() - icon.rect.height()).abs() < 0.1);
+    assert_eq!(icon.key.as_deref(), Some("Ctrl+X"));
+    click_pt(&mut app, &ctx, icon.rect.center());
+
+    assert!(app.arr.tracks[0].lanes[0].clips.is_empty() && app.arr.tracks[1].lanes[0].clips.is_empty());
+    assert_eq!(app.arr.tracks[2].lanes[0].clips, vec![untouched]);
+    assert!(app.sel_clips.is_empty());
+    let items = &app.clipboard.as_ref().expect("Cut filled the clip clipboard").items;
+    assert_eq!(items.iter().map(|i| (i.asset, i.t_off, i.pos_off, i.cut)).collect::<Vec<_>>(),
+               vec![(asset, 0, 0, 400), (asset, 1, 24_000, 0)]);
+    assert!(app.assets.get(asset as usize).is_some());
+    assert_eq!(std::fs::read(&kick).expect("source WAV still exists"), before);
+    assert!(app.status.contains("2 clip(s) removed"), "status: {}", app.status);
+
+    v377_combo(&mut app, &ctx, egui::Key::Z, false);
+    assert_eq!(app.arr.tracks[0].lanes[0].clips, vec![first]);
+    assert_eq!(app.arr.tracks[1].lanes[0].clips, vec![second]);
+    assert_eq!(app.arr.tracks[2].lanes[0].clips, vec![untouched]);
+}
+
+fn v1112_tools(app: &mut App, ctx: &egui::Context) {
+    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools is reachable");
+    click_pt(app, ctx, tools.center());
+    frame(app, ctx, vec![]);
+}
+
+fn v1112_toggle_cut(app: &mut App, ctx: &egui::Context) {
+    let row = painted_text_rect(ctx, app, "Cut").expect("Cut checklist row");
+    click_pt(app, ctx, row.center());
+}
+
+fn v1112_show_cut(app: &mut App, ctx: &egui::Context) {
+    v1112_tools(app, ctx);
+    v1112_toggle_cut(app, ctx);
+    v1112_tools(app, ctx);
+}
+
+#[test]
+fn v1112_toolbar_cut_visibility_is_independent_of_commands() {
+    let (mut app, ctx) = v1101_toolbar_app("v1112-cut-picker");
+    assert!(toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").is_none(), "Cut is opt-in");
+    v1112_tools(&mut app, &ctx);
+    v1112_toggle_cut(&mut app, &ctx);
+    assert_eq!(app.status, "Toolbar: Cut shown");
+    assert!(toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").is_some());
+    v1112_toggle_cut(&mut app, &ctx);
+    assert_eq!(app.status, "Toolbar: Cut hidden");
+    assert!(toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").is_none());
+    assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "Cut does not toggle Split");
+    assert_eq!(app.sel_clips, vec![(0, 0, 0)]);
+    assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 1);
+    assert!(app.clipboard.is_none(), "picker is visibility only");
+    v1112_tools(&mut app, &ctx);
+
+    // The event egui-winit emits for the original Ctrl+X shortcut.
+    frame_keys(&mut app, &ctx, vec![egui::Event::Cut]);
+    assert!(app.arr.tracks[0].lanes[0].clips.is_empty(), "hidden Cut still works by keyboard");
+    assert_eq!(app.clipboard.as_ref().map(|c| c.items.len()), Some(1));
+    v377_combo(&mut app, &ctx, egui::Key::Z, false);
+    let body = COL_CLIP.linear_multiply(0.45).to_tuple();
+    let clip = painted_rects(&mut app, &ctx, (body.0, body.1, body.2)).first().copied().expect("restored clip body");
+    rmb(&mut app, &ctx, clip.center());
+    let menu = galley_at(&mut app, &ctx, "Cut  (Ctrl+X)").expect("clip menu still offers Cut");
+    click_pt(&mut app, &ctx, menu.center());
+    assert!(app.arr.tracks[0].lanes[0].clips.is_empty(), "hidden Cut still works in the clip menu");
+    assert_eq!(app.clipboard.as_ref().map(|c| c.items.len()), Some(1));
+}
+
+#[test]
+fn v1112_toolbar_cut_explains_empty_selection() {
+    let (mut app, ctx) = v1101_toolbar_app("v1112-cut-disabled");
+    app.sel_clips.clear();
+    v1112_show_cut(&mut app, &ctx);
+    let icon = toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").expect("disabled Cut is still visible");
+    assert!(icon.disabled, "no clip selection disables Cut");
+    let tips = hover_until_tip(&mut app, &ctx, icon.rect.center(), &["Select clips to cut first."]);
+    assert!(tips.iter().any(|s| s.contains("Select clips to cut first.")), "disabled hover: {tips:?}");
+    click_pt(&mut app, &ctx, icon.rect.center());
+    assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 1);
+    assert!(app.clipboard.is_none());
 }
 
 #[test]
