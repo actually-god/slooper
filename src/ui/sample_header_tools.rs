@@ -39,6 +39,20 @@ pub(super) const TOOLS: &[Tool] = &[
         draw: ToolDraw::Edit(reverse_toggle),
     },
     Tool {
+        id: "pitch",
+        label: "Pitch",
+        help: PITCH_HELP,
+        width: Some(crate::kit::CLIP_SLIDER_W),
+        draw: ToolDraw::Edit(pitch_control),
+    },
+    Tool {
+        id: "pitch_bend",
+        label: "Pitch bend",
+        help: BEND_HELP,
+        width: None,
+        draw: ToolDraw::Edit(bend_popup),
+    },
+    Tool {
         id: "fade-in",
         label: "Sample fade in",
         help: "Fade up at the start of the sample (not a clip fade)",
@@ -151,6 +165,100 @@ fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence:
         app.se_save_draft(key);
     }
     field.secondary_clicked() || button.secondary_clicked()
+}
+
+const PITCH_HELP: &str = "whole-sample pitch offset in cents (100 ct = 1 semitone; + raises, \u{2212} lowers)";
+const BEND_HELP: &str = "Edit the start and end pitch offsets, choose a curve and preview the sweep";
+
+fn cents(ui: &mut Ui, value: &mut f32, help: &str) -> Response {
+    let before = *value;
+    let response = ui.add(
+        egui::DragValue::new(value)
+            .range(-2400.0..=2400.0)
+            .speed(5.0)
+            .custom_formatter(|v, decimals| format!("{v:+.*}", *decimals.start()))
+            .suffix(" ct"),
+    ).on_hover_text(help);
+    // Secondary drag must not edit the value while reaching for the picker.
+    let _ = super::p_changed(&response, before, value);
+    response
+}
+
+pub(super) fn pitch_control(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let caption = crate::kit::caption_cell(ui, "pitch", crate::kit::SE_CAPTION_COL_W)
+        .interact(egui::Sense::click()).on_hover_text(PITCH_HELP);
+    caption | cents(ui, &mut ed.pitch_cents, PITCH_HELP)
+}
+
+/// Render the editor's existing bend row, including its effective curve and
+/// fixed-scale preview. Report whether the curve menu owned the input at the
+/// start of this frame (used only by the compact popup's dismissal policy).
+pub(super) fn bend_controls(ui: &mut Ui, ed: &mut SampleEdit) -> bool {
+    crate::kit::caption_cell(ui, "start", crate::kit::SE_CAPTION_COL_W);
+    cents(ui, &mut ed.bend_start_cents,
+        "pitch-bend offset at the START of the sample, in cents (100 ct = 1 semitone; the preview's left end)");
+    crate::kit::caption(ui, "end", false);
+    cents(ui, &mut ed.bend_end_cents,
+        "pitch-bend offset at the END of the sample, in cents (the preview's right end)");
+    crate::kit::caption(ui, "curve", false);
+    let curve_id = "se_bend_curve";
+    let menu_was_open = egui::ComboBox::is_open(ui.ctx(), ui.make_persistent_id(egui::IdSalt::new(curve_id)));
+    egui::ComboBox::from_id_salt(curve_id)
+        .selected_text(super::se_bend_shape_name(ed.bend_shape))
+        .show_ui(ui, |ui| {
+            // Flat is fade-only; legacy Flat bends render and read as Linear.
+            for k in Curve::ALL.into_iter().filter(|k| *k != Curve::Flat) {
+                if ui.selectable_label(super::se_bend_shape_name(ed.bend_shape) == k.name(), k.name())
+                    .on_hover_text("how the pitch offset travels from start to end")
+                    .clicked()
+                {
+                    ed.bend_shape = k;
+                }
+            }
+        })
+        .response
+        .on_hover_text("the shape of the pitch sweep between start and end (linear = straight)");
+    super::se_paint_bend_preview(ui, ed);
+    menu_was_open
+}
+
+fn bend_popup(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let id = ui.id().with("sample_header_bend");
+    let frame = ui.ctx().cumulative_frame_nr();
+    // Only continue a popup drawn on this asset last frame. Hiding the tool
+    // or switching selection must discard the popup, not transfer its focus.
+    let mut open = ui.data(|d| d.get_temp::<u64>(id))
+        .is_some_and(|last| frame.saturating_sub(last) <= 1);
+    let mut button = ui.add(egui::Button::new("Pitch bend").selected(open)).on_hover_text(BEND_HELP);
+    let opening = button.clicked() && !open;
+    if button.clicked() {
+        open = !open;
+    } else if button.secondary_clicked() {
+        open = false;
+    }
+    let before = (ed.bend_start_cents, ed.bend_end_cents, ed.bend_shape);
+    // egui grants only one memory-backed popup per viewport; let the EXISTING
+    // ComboBox own it. Ignore clicks in the parent while the combo handles a
+    // choice or an outside click, instead of closing the parent on the pick.
+    let popup = Popup::from_response(&button)
+        .id(id)
+        .open_bool(&mut open)
+        .close_behavior(PopupCloseBehavior::IgnoreClicks)
+        .show(|ui| ui.horizontal_wrapped(|ui| bend_controls(ui, ed)).inner);
+    if !opening && popup.is_some_and(|popup| !popup.inner && popup.response.clicked_elsewhere()) {
+        open = false;
+    }
+    ui.data_mut(|d| {
+        if open {
+            d.insert_temp(id, frame);
+        } else {
+            d.remove_temp::<u64>(id);
+        }
+    });
+    if before != (ed.bend_start_cents, ed.bend_end_cents, ed.bend_shape) {
+        button.mark_changed();
+    }
+    button
 }
 
 pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str) -> Response {
