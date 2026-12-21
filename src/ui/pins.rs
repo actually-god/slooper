@@ -97,3 +97,4 @@
 #[path = "v1166_envelope_curve_tests.rs"] mod v1166_envelope_curve_pins;
 #[path = "v1176_master_anchor_tests.rs"] mod v1176_master_anchor_pins;
 #[path = "v1175_ui1_comment_tests.rs"] mod v1175_ui1_comment_pins;
+#[path = "v1177_ui3_comments_tests.rs"] mod v1177_ui3_comments_pins;
