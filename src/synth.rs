@@ -461,24 +461,38 @@ pub fn trim_window(id: u32, len: usize) -> Option<(f64, f64)> {
             _ => return None,
         }
     };
-    let rate = host_rate();
-    let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
-    if n1 < MIN_LOOP_FRAMES {
-        return None; // cannot hold the floor window at all
+    h.window(len, host_rate())
+}
+
+impl HostTrim {
+    fn window(self, len: usize, rate: f64) -> Option<(f64, f64)> {
+        let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
+        if n1 < MIN_LOOP_FRAMES {
+            return None; // cannot hold the floor window at all
+        }
+        let fpm = rate / 1000.0;
+        let tail = if self.tail_ms.is_finite() {
+            (self.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
+        } else {
+            0.0
+        };
+        let e = n1 - tail;
+        let atk = if self.attack_ms.is_finite() { (self.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
+        let s = atk.min(e - MIN_LOOP_FRAMES);
+        if s == 0.0 && e == n1 {
+            return None; // the trims folded away: the asset plays untouched
+        }
+        Some((s, e))
     }
-    let fpm = rate / 1000.0;
-    let tail = if h.tail_ms.is_finite() {
-        (h.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
-    } else {
-        0.0
-    };
-    let e = n1 - tail;
-    let atk = if h.attack_ms.is_finite() { (h.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
-    let s = atk.min(e - MIN_LOOP_FRAMES);
-    if s == 0.0 && e == n1 {
-        return None; // the trims folded away: the asset plays untouched
+
+    /// Effective (attack skip, tail cut) in ms for the rendered buffer.
+    /// Use the same clamp as the host without waiting for SetProject to
+    /// publish the new buffer on the engine side.
+    pub(crate) fn effective_ms(self, len: usize, rate: f64) -> (f64, f64) {
+        let Some((start, end)) = self.window(len, rate) else { return (0.0, 0.0) };
+        let fpm = rate / 1000.0;
+        (start / fpm, (len as f64 - 1.0 - end) / fpm)
     }
-    Some((s, e))
 }
 
 /// Script-facing query ([`SynthHostV1::load_trim`]): 1 with the clamped
