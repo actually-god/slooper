@@ -100,6 +100,16 @@ const ACTIONS: &[Action] = &[
         run: App::duplicate_selection,
     },
     Action {
+        id: "delete",
+        label: "Delete",
+        help: "Remove the selected arranger clips. The source assets stay in the rack.",
+        default_visible: false,
+        paint: paint_delete,
+        shortcut: |_| Some(key_display(egui::Key::Delete)),
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select arranger clips first to delete them."),
+        run: App::delete_selection,
+    },
+    Action {
         id: "nudge_later",
         label: "Nudge later",
         help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
@@ -124,7 +134,17 @@ const ACTIONS: &[Action] = &[
         paint: paint_rack,
         shortcut: |_| None,
         disabled_reason: |_| None,
-        run: toggle_rack,
+        run: |app| toggle_window(app, 0, "Rack"),
+    },
+    Action {
+        id: "mixer",
+        label: "Mixer",
+        help: "Show the mixer window. MIX is a separate layout control.",
+        default_visible: false,
+        paint: paint_mixer,
+        shortcut: |_| None,
+        disabled_reason: |_| None,
+        run: |app| toggle_window(app, 3, "Mixer"),
     },
     Action {
         id: PAINT_NOTES,
@@ -158,15 +178,30 @@ const TOGGLES: &[Toggle] = &[
         active: |app| super::win_visible(app, 0),
         active_help: "Hide the asset rack.",
     },
+    Toggle {
+        id: "mixer",
+        active: |app| super::win_visible(app, 3),
+        active_help: "Hide the mixer window. MIX is a separate layout control.",
+    },
 ];
 
 /// Same route as the Ctrl+K palette ToggleWin row: one setter (sets
 /// side_dirty), one config save, one status echo.
-fn toggle_rack(app: &mut App) {
-    let show = !super::win_visible(app, 0);
-    super::set_visible(app, 0, show);
+fn toggle_window(app: &mut App, idx: usize, label: &str) {
+    let show = !super::win_visible(app, idx);
+    super::set_visible(app, idx, show);
     app.save_config();
-    app.status = format!("Rack {}", if show { "shown" } else { "hidden" });
+    app.status = format!("{label} {}", if show { "shown" } else { "hidden" });
+}
+
+fn paint_mixer(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    // Three faders with staggered handles, not a dock-side panel outline.
+    for (x, y) in [(-5.0, -2.0), (0.0, 2.0), (5.0, -0.5)] {
+        let at = |dx, dy| pos2(c.x + x + dx, c.y + dy);
+        p.line_segment([at(0.0, -5.5), at(0.0, 5.5)], stroke);
+        p.line_segment([at(-1.5, y), at(1.5, y)], stroke);
+    }
 }
 
 fn paint_rack(p: &Painter, r: Rect, stroke: Stroke) {
@@ -200,6 +235,17 @@ fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([edge[0], edge[1]], stroke);
     }
     p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
+}
+
+fn paint_delete(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| c + egui::vec2(x, y);
+    // Bin lid, handle, and body (vector, not a font glyph).
+    p.line_segment([at(-6.0, -3.5), at(6.0, -3.5)], stroke);
+    p.line_segment([at(-2.0, -5.5), at(2.0, -5.5)], stroke);
+    p.line_segment([at(-4.5, -1.5), at(-3.5, 5.5)], stroke);
+    p.line_segment([at(-3.5, 5.5), at(3.5, 5.5)], stroke);
+    p.line_segment([at(3.5, 5.5), at(4.5, -1.5)], stroke);
 }
 
 fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
