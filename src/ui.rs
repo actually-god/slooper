@@ -133290,6 +133290,7 @@ mod tests {
     include!("ui/v1115_toolbar_undo_tests.rs");
     include!("ui/v1116_toolbar_redo_tests.rs");
     include!("ui/v1121_toolbar_rack_tests.rs");
+    include!("ui/v1123_toolbar_palette_tests.rs");
     include!("ui/v1124_toolbar_nudge_earlier_tests.rs");
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
     include!("ui/v1128_toolbar_add_lane_tests.rs");

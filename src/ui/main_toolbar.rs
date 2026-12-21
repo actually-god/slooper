@@ -161,6 +161,17 @@ const ACTIONS: &[Action] = &[
         run: App::undo_project,
     },
     Action {
+        id: "palette",
+        label: "Command palette",
+        help: "Search windows, layouts and settings categories.",
+        default_visible: false,
+        paint: paint_palette,
+        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::CommandPalette)]
+            .map_or_else(|| "Ctrl+K".into(), |key| format!("Ctrl+K / {}", key_display(key)))),
+        disabled_reason: |_| None,
+        run: App::toggle_palette,
+    },
+    Action {
         id: "add_lane",
         label: "Add child lane",
         help: "Add a child lane to the selected track. Stacked lanes play additively through the same instrument and effect chain.",
@@ -299,6 +310,11 @@ struct Toggle {
 
 const TOGGLES: &[Toggle] = &[
     Toggle {
+        id: "palette",
+        active: |app| app.palette.is_some(),
+        active_help: "Close the command palette.",
+    },
+    Toggle {
         id: PAINT_NOTES,
         active: |app| roll_paint_state(app) == Some(true),
         active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click to turn off.",
@@ -346,6 +362,14 @@ fn paint_rack(p: &Painter, r: Rect, stroke: Stroke) {
     for y in [-2.0, 1.0] {
         p.line_segment([at(-4.5, y), at(-3.5, y)], stroke);
     }
+}
+
+fn paint_palette(p: &Painter, r: Rect, stroke: Stroke) {
+    // Magnifier: lens up-left, handle running to the lower right.
+    let c = r.center();
+    let lens = pos2(c.x - 1.5, c.y - 1.5);
+    p.circle_stroke(lens, 4.0, stroke);
+    p.line_segment([pos2(lens.x + 2.9, lens.y + 2.9), pos2(c.x + 5.5, c.y + 5.5)], stroke);
 }
 
 /// Vector arrow, mirrored by direction without changing the toolbar chrome.
