@@ -7,7 +7,7 @@
 //! work is bounded by a node budget the caller threads through
 //! [`parse`] and by [`max_depth`] (nesting <= 16).
 
-use crate::kit::contrast_ratio;
+use crate::kit::{composited_contrast_ratio, contrast_ratio};
 use egui::Color32;
 
 /// A resolved value.
@@ -423,7 +423,10 @@ fn call(name: &str, v: &[Value]) -> Result<Value, String> {
             let mut best = fg;
             for step in 0..=64u32 {
                 best = mix_rgb(fg, pole, step as f64 / 64.0);
-                if contrast_ratio(to_color32(best), bgc) >= want {
+                // v1018 (card t_4c2d282a): judge the COMPOSITED pixel — when
+                // `fg` carries alpha the nudge must reach the floor on what
+                // actually paints (source-over blend), not on raw RGB.
+                if composited_contrast_ratio(to_color32(best), bgc) >= want {
                     break;
                 }
             }

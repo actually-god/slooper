@@ -971,7 +971,7 @@ fn v302_theme_builtin_palette_equals_consts() {
 #[test]
 fn v302_theme_empty_resolved_apply_is_noop() {
     // Law 9: an empty theme (no tokens) leaves the Style bit-identical.
-    let ctx = Context::default();
+    let ctx = Context::default(); ctx.set_visuals(kit::dark_visuals());
     let before: Style = (*ctx.global_style()).clone();
     let mut st = before.clone();
     apply(&mut st, &empty_resolved());
@@ -994,7 +994,7 @@ fn v302_theme_apply_then_restore_style_equal() {
     let flat = entries.iter().find(|e| e.id == "flat").expect("flat discovered");
     assert!(flat.valid, "{:?}", flat.first_error());
 
-    let ctx = Context::default();
+    let ctx = Context::default(); ctx.set_visuals(kit::dark_visuals());
     let before: Style = (*ctx.global_style()).clone();
     let mut ts = ThemeState::default();
     assert!(ts.sync(&ctx, false, "flat").is_none(), "valid theme applies silently");
@@ -1065,6 +1065,24 @@ fn v302_theme_tokens_table_in_schema_file() {
         assert!(schema::token(&key).is_some(), "Palette field {f} has no chrome token");
         assert!(SCHEMA_SRC.contains(&key), "{key} missing from theme_schema.jsonc");
     }
+}
+
+#[test]
+fn v984_theme_tokens_resolve_without_mapping_metadata() {
+    let spec = schema::token("spacing.indent").expect("indent token is still registered");
+    let &schema::Token { key, kind } = spec;
+    assert_eq!(key, "spacing.indent");
+    assert_eq!(kind, schema::Kind::Num("px", 0.0, 24.0));
+
+    let good = ok(r#"{"slooper-theme":1,"spacing":{"indent":24},"visuals":{"striped":true}}"#);
+    assert!(good.warnings.is_empty(), "warnings: {:?}", warns(&good));
+    assert_eq!(good.tokens.get(key), Some(&TokenValue::Num(24.0)));
+    assert_eq!(good.tokens.get("visuals.striped"), Some(&TokenValue::Bool(true)));
+
+    let bad = ok(r#"{"slooper-theme":1,"spacing":{"indent":25}}"#);
+    assert!(!bad.tokens.contains_key(key), "out-of-range indent must inherit the base");
+    assert_eq!(bad.warnings.len(), 1, "warnings: {:?}", warns(&bad));
+    assert!(bad.warnings[0].msg.contains("spacing.indent 25 outside"));
 }
 
 /// v327 (card t_ef7c20a4): the `layout.scale_interactables` opt-in token —
@@ -1178,6 +1196,66 @@ fn v302_theme_floor_violation_rejected() {
 }
 
 #[test]
+fn v1018_theme_floor_composites_alpha_before_judging() {
+    // card t_4c2d282a (law 8): the 3:1 floor must judge the COMPOSITED pixel.
+    // egui's Color32 stores PREMULTIPLIED alpha (ecolor 0.36.2), so the
+    // alpha-blind check on the stored bytes is CONSERVATIVE on dark surfaces
+    // (a translucent tone stores dark) but PERMISSIVE on light ones: dark text
+    // `alpha(#1b1c20, 0.2)` on a LIGHT theme stores (5,6,6), the raw floor
+    // passes it at ~16.9:1, yet the pixel it paints measures ~1.5:1. That is
+    // the law-8 bypass — invisible in any dark-surface example.
+    //
+    // The theme supplies EVERY chrome token that pairs against its light
+    // surfaces: an unsupplied built-in dark-theme tone fails vs the light
+    // panel and gets the SURFACE rejected first (victim = bg when fg is
+    // unsupplied), which would drop the text token for the wrong reason and
+    // vacate the proof.
+    let light_theme = |text_tok: &str| {
+        format!(r##"{{"slooper-theme":1,"chrome":{{"text":"{text_tok}","muted":"#4a4d55","accent":"#2f5fd0","danger":"#b3402f","destroy":"#7e2f3c","warn":"#8a6d1f","rec_on":"#c0392b","auto":"#2e7d5b","caption":"#5a5e68","readout":"#374052"}},"visuals":{{"panel_fill":"#e8eaef","window_fill":"#f2f3f7","selection_bg":"#c9ccd4"}}}}"##)
+    };
+    // (a) translucent dark text on light surfaces: REJECTED with its composited
+    // ratio (~1.5:1). The alpha-blind floor passed the stored premultiplied
+    // bytes at ~16.9:1 and kept the token — this assertion IS the bypass.
+    let r = ok(&light_theme("=alpha(#1b1c20, 0.2)"));
+    let w = warns(&r);
+    assert!(
+        w.iter().any(|m| m.contains("chrome.text") && m.contains("ratio") && m.contains("3.00")),
+        "translucent text must be rejected with its ratio: {w:?}"
+    );
+    assert!(
+        !r.chrome.contains_key("chrome.text"),
+        "the sub-floor translucent tone must be dropped"
+    );
+    // (b) opaque text token (alpha 1.0): UNCHANGED — kept, no ratio warning
+    // (the fix is not over-broad; dark-on-light opaque clears 10:1+ everywhere).
+    let r2 = ok(&light_theme("=alpha(#1b1c20, 1.0)"));
+    assert!(
+        r2.chrome.contains_key("chrome.text"),
+        "alpha 1.0 must be unchanged (kept): {:?}, warns: {:?}",
+        r2.chrome.keys().collect::<Vec<_>>(),
+        warns(&r2)
+    );
+    assert!(
+        !warns(&r2).iter().any(|m| m.contains("chrome.text") && m.contains("ratio")),
+        "alpha 1.0 must not trip the floor: {:?}",
+        warns(&r2)
+    );
+    // (c) the 8-digit `#rrggbbaa` literal sibling: alpha 0x33 = 51 — the same
+    // premultiplied (5,6,6), the same composited ~1.5:1 pixel: rejected too
+    // (parse_hex carries alpha into the same floor).
+    let r3 = ok(&light_theme("#1b1c2033"));
+    let w3 = warns(&r3);
+    assert!(
+        w3.iter().any(|m| m.contains("chrome.text") && m.contains("ratio") && m.contains("3.00")),
+        "8-digit-hex translucent text must be rejected with its ratio: {w3:?}"
+    );
+    assert!(
+        !r3.chrome.contains_key("chrome.text"),
+        "the sub-floor hex-alpha tone must be dropped"
+    );
+}
+
+#[test]
 fn v302_theme_var_cycle_fatal() {
     // Row 8: a var cycle rejects the WHOLE theme.
     let e = res(r##"{"slooper-theme":1,"vars":{"a":"=$b","b":"=$a"},"chrome":{"accent":"$a"}}"##)
@@ -1264,7 +1342,7 @@ fn v302_theme_unavailable_keeps_builtin() {
     // built-in with a stated message.
     let _dir = ThemesDir::new("unavail");
     set_registry(vec![]);
-    let ctx = Context::default();
+    let ctx = Context::default(); ctx.set_visuals(kit::dark_visuals());
     let before: Style = (*ctx.global_style()).clone();
     let mut ts = ThemeState::default();
     let msg = ts.sync(&ctx, false, "ghost");
@@ -1335,6 +1413,49 @@ fn v302_theme_scan_file_cap() {
 }
 
 #[test]
+fn v1013_theme_choices_skip_empty_id() {
+    // t_2de056d2: with more than MAX_FILES theme files scan() appends a
+    // nameless registry entry (empty id) carrying the "too many theme files"
+    // diagnostic. choices() must NOT publish that empty id as a selectable
+    // theme — the Settings combo, the Ctrl+K palette and the MCP `ui_theme`
+    // enum all iterate choices() — while the diagnostic itself stays
+    // reachable through echo (the note rides the scan output).
+    let _dir = ThemesDir::new("v1013cap");
+    let d = default_dir();
+    for i in 0..(MAX_FILES + 6) {
+        std::fs::write(
+            d.join(format!("cap{i:03}.theme.jsonc")),
+            r##"{"slooper-theme":1,"name":"Cap"}"##,
+        )
+        .unwrap();
+    }
+    let entries = scan(&d);
+    set_registry(entries.clone());
+
+    let ch = choices();
+    // R1: the nameless note never becomes a choice.
+    assert!(
+        !ch.iter().any(|c| c.is_empty()),
+        "choices() publishes an empty theme id: {ch:?}"
+    );
+    // R3: the filter drops ONLY the nameless note — real ids stay selectable.
+    assert!(ch.contains(&"cap000".to_string()), "{ch:?}");
+    assert!(ch.contains(&BUILTIN_ID.to_string()), "{ch:?}");
+    // R2: the diagnostic surface is intact — the note is still in the scan
+    // output, and echo still names the cap.
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.id.is_empty() && e.first_error().unwrap().contains("too many")),
+        "the cap note is still in the scan output"
+    );
+    let e = echo(&entries);
+    assert!(e.contains("too many theme files"), "{e}");
+
+    set_registry(vec![]);
+}
+
+#[test]
 fn v302_theme_hot_reload_poll() {
     // D5: the active file's (mtime, len) change is picked up by poll().
     let _dir = ThemesDir::new("hot");
@@ -1359,6 +1480,36 @@ fn v302_theme_hot_reload_poll() {
 }
 
 #[test]
+fn v1008_theme_hot_reload_same_second_same_length_edit_is_seen() {
+    // t_32a4b2b9: the (mtime, len) stamp used WHOLE-second mtime, so a
+    // same-length save inside the same second as the load was invisible.
+    // Pin the race exactly: both writes land in the SAME whole second, with
+    // the same length, and only the sub-second mtime differs.
+    use std::time::{Duration, SystemTime};
+    let _dir = ThemesDir::new("nanos");
+    let d = default_dir();
+    let f = d.join("nanos.theme.jsonc");
+    let whole = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000_000);
+    std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[3,2]}}"##).unwrap();
+    std::fs::File::options().write(true).open(&f).unwrap()
+        .set_modified(whole + Duration::from_millis(100)).unwrap();
+    rescan(&d);
+    let ctx = Context::default();
+    let mut ts = ThemeState::default();
+    ts.sync(&ctx, false, "nanos");
+    assert!(ctx.global_style().spacing.item_spacing.x < 3.5, "baseline resolved");
+    // Same length ("3,2" -> "4,2"), same whole second, later sub-second mtime.
+    std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[4,2]}}"##).unwrap();
+    std::fs::File::options().write(true).open(&f).unwrap()
+        .set_modified(whole + Duration::from_millis(900)).unwrap();
+    let now = std::time::Instant::now();
+    assert!(ts.poll(now), "same-second same-length edit must be noticed");
+    ts.sync(&ctx, false, "nanos");
+    assert!((ctx.global_style().spacing.item_spacing.x - 4.0).abs() < 0.01, "re-resolved to 4.0");
+    kit::set_active_palette(None);
+}
+
+#[test]
 fn v302_theme_no_theme_env() {
     // D5 row 15: SLOOPER_NO_THEME forces the built-in even with an id set.
     std::env::set_var(NO_THEME_ENV, "1");
@@ -1376,7 +1527,7 @@ fn v302_theme_no_theme_env() {
     )
     .unwrap();
     rescan(&d);
-    let ctx = Context::default();
+    let ctx = Context::default(); ctx.set_visuals(kit::dark_visuals());
     let before: Style = (*ctx.global_style()).clone();
     let mut ts = ThemeState::with_no_theme(true);
     assert!(ts.sync(&ctx, false, "x").is_none());
@@ -2938,5 +3089,290 @@ fn v960_theme_png_texture_outlives_its_upload_frame() {
     .textures_delta
     .clear();
     assert!(ctx.tex_manager().read().meta(id).is_some());
+    crate::theme::set_active_theme(None);
+}
+
+/// v1014 (card t_6006be3b): theme PNG hot reload. The asset cache used to
+/// key `(theme, name)` forever — a PNG that was missing at first paint
+/// cached `tex: None` PERMANENTLY, so adding the file later (or editing an
+/// image the theme already used) needed an app restart, even though
+/// docs/THEMING.md promises "save it in your editor, alt-tab back, and the
+/// change is in". The cache now carries the file's (mtime_ns, len) stamp
+/// and `load_asset` re-stats on every call. Pin 1: a cached MISS recovers
+/// once the PNG appears.
+#[test]
+fn v1014_cached_miss_recovers_when_png_appears() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1014miss");
+    let theme = "v1014missimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    // First paint: the PNG does not exist yet -> flat fill (None), cached.
+    let mut id = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        id = overlay::load_asset(&ctx, "late.png");
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(id, None, "a missing PNG flat-fills");
+    // The user drops the PNG in (hot reload: no restart).
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([30, 200, 30, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(tdir.join("late.png"), &png).unwrap();
+    // Next frame MUST decode it — pre-fix the cached `None` answered forever.
+    ctx.run_ui(Default::default(), |_ui| {
+        id = overlay::load_asset(&ctx, "late.png");
+    })
+    .textures_delta
+    .clear();
+    let id = id.expect("a PNG appearing on disk must be picked up without a restart");
+    assert!(ctx.tex_manager().read().meta(id).is_some());
+    // v1014: the budget counts the decoded bytes exactly once. v1019: the
+    // unit is DECODED RGBA (w*h*4), not the compressed file length.
+    assert_eq!(
+        overlay::asset_budget_for_test(theme),
+        4 * 4 * 4,
+        "budget = the one decoded asset (4x4 RGBA = 64 decoded bytes)"
+    );
+    crate::theme::set_active_theme(None);
+}
+
+/// v1014 pin 2: editing an image the theme ALREADY used re-decodes — the
+/// cache key must include the file stamp, not just `(theme, name)`. A
+/// different-size PNG guarantees a stamp change (len differs; mtime_ns
+/// differs too). Pre-fix the old texture id was served forever.
+#[test]
+fn v1014_edited_png_redecodes_on_stamp_change() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1014edit");
+    let theme = "v1014editimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    let path = tdir.join("icon.png");
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&path, &png).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    let mut id1 = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        id1 = overlay::load_asset(&ctx, "icon.png");
+    })
+    .textures_delta
+    .clear();
+    let id1 = id1.expect("first PNG decodes");
+    // Unchanged file -> same id (no re-upload churn; v960 contract holds).
+    ctx.run_ui(Default::default(), |_ui| {
+        assert_eq!(overlay::load_asset(&ctx, "icon.png"), Some(id1));
+    })
+    .textures_delta
+    .clear();
+    // The user edits the PNG (different size -> different (mtime_ns, len)).
+    let mut png2: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 30, 200, 255]))
+        .write_to(&mut Cursor::new(&mut png2), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&path, &png2).unwrap();
+    let mut id2 = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        id2 = overlay::load_asset(&ctx, "icon.png");
+    })
+    .textures_delta
+    .clear();
+    let id2 = id2.expect("the edited PNG still decodes");
+    assert_ne!(id1, id2, "an edited image must re-decode, not serve the stale texture");
+    assert!(ctx.tex_manager().read().meta(id2).is_some());
+    // v1014: the stale entry's budget credit was reclaimed BEFORE the
+    // re-decode — the budget is the new image's DECODED bytes (v1019:
+    // w*h*4), not new+old stacked.
+    assert_eq!(
+        overlay::asset_budget_for_test(theme),
+        8 * 8 * 4,
+        "re-decode reclaims the stale credit; no stacking"
+    );
+    crate::theme::set_active_theme(None);
+}
+
+/// v1014 pin 3: deleting the PNG falls back to the flat fill (the stale
+/// texture must not keep painting — row 20 contract on a missing asset).
+#[test]
+fn v1014_deleted_png_falls_back_to_flat_fill() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1014del");
+    let theme = "v1014delimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    let path = tdir.join("gone.png");
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([30, 30, 200, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(&path, &png).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    ctx.run_ui(Default::default(), |_ui| {
+        assert!(overlay::load_asset(&ctx, "gone.png").is_some());
+    })
+    .textures_delta
+    .clear();
+    std::fs::remove_file(&path).unwrap();
+    ctx.run_ui(Default::default(), |_ui| {
+        assert_eq!(
+            overlay::load_asset(&ctx, "gone.png"),
+            None,
+            "a deleted PNG must flat-fill again, not keep the stale texture"
+        );
+    })
+    .textures_delta
+    .clear();
+    crate::theme::set_active_theme(None);
+}
+
+/// v1019 (card t_547c0839): the per-theme image budget charges DECODED
+/// RGBA bytes, not the compressed FILE length. Pre-fix a flat 2048x2048
+/// PNG (~86 KiB on disk, ~1000:1) was admitted 48 times under the
+/// documented 4 MiB cap = 768 MiB of RGBA + ~0.7 s of GUI-thread decode.
+/// Post-fix the single image's decoded size (2048*2048*4 = 16 MiB) exceeds
+/// the 4 MiB budget on its own: refused, flat fill, zero charge. RED
+/// before the fix (file-byte accounting admits it).
+#[test]
+fn v1019_theme_image_budget_charges_decoded_bytes() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1019decoded");
+    let theme = "v1019decodedimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(2048, 2048, image::Rgba([10, 200, 90, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    // The FILE is legal on every per-file cap (<= 512 KiB, dims <= 2048
+    // px): only the per-theme DECODED budget can refuse it.
+    assert!(
+        png.len() as u64 <= overlay::MAX_IMAGE_BYTES,
+        "fixture stays under the per-file cap ({} bytes)",
+        png.len()
+    );
+    std::fs::write(tdir.join("big.png"), &png).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    let mut id = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        id = overlay::load_asset(&ctx, "big.png");
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(
+        id,
+        None,
+        "a 2048x2048 image decodes to 16 MiB RGBA > the 4 MiB per-theme \
+         DECODED budget — refused even though the PNG file is ~86 KiB"
+    );
+    assert_eq!(
+        overlay::asset_budget_for_test(theme),
+        0,
+        "a refused image charges nothing"
+    );
+    crate::theme::set_active_theme(None);
+}
+
+/// v1019 pin 2: the budget ACCUMULATES in decoded bytes and refuses at the
+/// documented boundary. 4x 512x512 flat PNGs = 4 x 1 MiB decoded = exactly
+/// the 4 MiB cap: all four admitted (budget reads exactly 4 MiB), the
+/// FIFTH is refused. Under the old file-byte accounting the five tiny
+/// files (~2 KiB total) all fit, so this pin is RED pre-fix. It also proves
+/// the fix does not over-reject: ordinary theme icons keep loading.
+#[test]
+fn v1019_theme_image_budget_accumulates_decoded_bytes() {
+    use std::io::Cursor;
+    let td = ThemesDir::new("v1019accum");
+    let theme = "v1019accumimg";
+    let tdir = td.dir.join(theme);
+    std::fs::create_dir_all(&tdir).unwrap();
+    crate::theme::set_active_theme(Some(ActiveTheme {
+        id: theme.to_string(),
+        base: Base::Dark,
+        surfaces: BTreeMap::new(),
+        windows: BTreeMap::new(),
+        scale_interactables: false,
+        overlay: None,
+        skins: None,
+        track_tint_alpha: None,
+    }));
+    let ctx = Context::default();
+    let mut png: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(512, 512, image::Rgba([200, 60, 30, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(512u64 * 512 * 4, 1024 * 1024, "one image = 1 MiB decoded");
+    let mut loaded = 0;
+    for i in 0..5u32 {
+        let name = format!("img{i}.png");
+        std::fs::write(tdir.join(&name), &png).unwrap();
+        let mut id = None;
+        ctx.run_ui(Default::default(), |_ui| {
+            id = overlay::load_asset(&ctx, &name);
+        })
+        .textures_delta
+        .clear();
+        if i < 4 {
+            assert!(id.is_some(), "image {i} fits the 4 MiB decoded budget");
+            loaded += 1;
+        } else {
+            assert_eq!(
+                id,
+                None,
+                "the 5th 1 MiB image crosses the 4 MiB DECODED cap"
+            );
+        }
+    }
+    assert_eq!(loaded, 4);
+    assert_eq!(
+        overlay::asset_budget_for_test(theme),
+        4 * 1024 * 1024,
+        "budget = exactly the four decoded 1 MiB images (w*h*4 each)"
+    );
     crate::theme::set_active_theme(None);
 }

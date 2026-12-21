@@ -66,7 +66,7 @@ run live and in export.
 
 | Region | Contents |
 | --- | --- |
-| **Top bar** | ☰ settings · status/echo strip · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO/STOP** button + bpm + beats/measure · **Windows** menu · **Load / Save as / Save / Export** — in a narrow window the grid and view controls fold into a **More…** popup (nothing is ever clipped) |
+| **Top bar** | ☰ settings · status/echo strip · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO** button + bpm + beats/measure · **Windows** menu · **Load / Save as / Save / Export** — in a narrow window the grid and view controls fold into a **More…** popup (nothing is ever clipped) |
 | **Left panel** | the [asset rack](#the-asset-rack); ☰ docks the **settings panel to its left**, ☰ again closes it |
 | **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **✎ Automation** ([automation manager](#automation-and-value-automation)), **MIX** mixer-layout flip ([mixer layouts](#the-mixer-layouts-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider |
 | **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, a **high-contrast divider at every child-lane boundary**, hairline separators between tracks (no gaps between lanes), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
@@ -124,7 +124,9 @@ disagree about where you are (v340):
 
 A project that fits the window shows no bar at all — nothing dead to
 grab. **Ctrl/Cmd + wheel** zooms time instead of panning; the full
-gesture table is under [Modifier cursors](#modifier-cursors).
+gesture table is under [Modifier cursors](#modifier-cursors). With
+windows overlapping, the wheel acts on the topmost surface under the
+pointer — see [the wheel routing rule](#modifier-cursors).
 
 ### The mixer layouts (F9)
 
@@ -165,7 +167,9 @@ layout** switch — linked (the default), docked strips mirror the main
 GUI's track heights and scroll; own layout gives the mixer uniform
 strips and its own scroll — and a thin scrollbar appears on its right
 edge when the strips overflow. Linking applies **only to left/right
-docks**: docked top/bottom or floating, the mixer runs on its own
+docks** (with windows overlapping, the wheel still goes to the topmost
+surface under the pointer — see [the wheel routing
+rule](#modifier-cursors)): docked top/bottom or floating, the mixer runs on its own
 layout automatically — the chip shows the effective state and says so
 on hover, while your stored choice is **remembered** and re-applies
 when you dock to a side. There is deliberately **no master column**:
@@ -276,8 +280,52 @@ the active theme (a `<id>.theme.jsonc` file in `~/.local/share/slooper/themes`,
 Windows `%LOCALAPPDATA%\slooper\themes`; `built-in` is the compiled-in look,
 and the bundled `minimal` theme ships with slooper). **reload** rescans the
 folder; a theme that fails validation is rejected with a stated reason and the
-built-in look stays active. Writing one:
+built-in look stays active. An agent can trigger the same rescan with the
+MCP tool `settings.reload_themes` ([docs/MCP.md](MCP.md)). Writing one:
 [docs/THEMING.md](THEMING.md).
+
+**The bundled `analog` theme** — the hardware-console look — sits in the
+same **ui theme** combo (and is an MCP `ui_theme` choice,
+`src/mcp_settings/mod.rs`): warm charcoal panels, amber accents, patch
+cables between the mixer's jack plates, and console skins for the level
+controls, switches, lamp and the MASTER OUT analyzer. It is compiled into
+the binary (the `BUNDLED` list in `src/theme/mod.rs`, beside `minimal`),
+so it is always offered — with no themes folder at all — and survives a
+deleted disk copy. Everything it does is PAINT-ONLY: hit-tests, drags,
+ranges, hover text and status echoes stay the base control's, and
+selecting **built-in** restores the pre-theme look byte-for-byte (pin
+`v338_analog_live_restyle`, `src/ui.rs`). The December 2026 overhaul
+slices that shipped it:
+
+- **Replacing skins for the console controls** (v398, PR #427): every
+  fader (mix page, dock strips, master), the pan control and the REC/STOP
+  lamp are fully replaced paints, not covers — a printed scale with a
+  unity / centre notch, a knurled cap, lever-style mute / solo switches, a
+  REC bezel with lens and armed glow. The old `ticks` overlay is retired.
+- **Knob faces on every FX parameter row** (v396, PR #419): stock effect
+  editors, hosted PARAMETERS windows and script `tr_slider` rows share one
+  knob seam (`fxgui::param_row`, `src/fxgui.rs`) — the knob face replaces
+  the slider rail / handle while the value box, label and drag stay; enum
+  picker rows keep their old look.
+- **MASTER OUT spectrum + meter, console treatment** (v390 tokens,
+  PR #403; v397 skins, PR #424): an amber/cream level ramp on the console
+  bed through the `data.*` tokens (`themes/theme_schema.jsonc`), walnut
+  bezel rings, an LED-ladder mask inside the lit bars and a phosphor
+  trace under the LINE curve (`skins.spectrum` / `skins.meter`,
+  `src/theme/overlay.rs`). Tones and housing only: bar geometry, the dB /
+  frequency mapping and the −12 / −3 dB band edges are the engine's and
+  unchanged, and the VU needle no longer covers the dB scale numbers.
+- **The skin engine underneath** — skins paint into the host's own layer,
+  clipped to it, so nothing bleeds over a neighbouring header and a
+  floating window covers them (v388, PR #399); they read the control's
+  live state — `$hover` / `$active` / `$kind` / `$unity` / `$rect.*` — so
+  rims brighten under the pointer and marks sit at the real unity point
+  (v390, PR #404); and `skins.<kind>.paint` (up to 12 primitives,
+  `SKIN_PRIM_CAP`) with `"replace": true` suppresses the base rail /
+  handle paint entirely (v392, PR #412).
+
+The piece-by-piece table — every skin and its alternate path — and the
+patch-cable gestures live in [docs/themes/analog.md](themes/analog.md).
 
 ## Modifier cursors
 
@@ -641,6 +689,41 @@ xf curve. Loop and trim settings travel with the project and apply at once.
 A rack row whose sample carries a project-side edit wears a violet **edit**
 chip.
 
+### Sampler envelope (declick)
+
+A sample that does not start or end at silence jumps at the edge of every
+note — the speaker goes from 0 to the sample's first value in one step and
+you hear a click (the same at the end, or at note-off). The **envelope** row
+in the sample editor ramps each note in and out to hide that step. It is
+**per recording** (each sample keeps its own), applies to **sampler playback
+only** (clips on the timeline are unaffected), and is saved with the project.
+It is separate from **attack skip**, which moves where the sample starts.
+
+The controls, in the window's *envelope* rows:
+
+- **attack** — ramp up at each note start, in ms.
+- **decay** — time from the attack peak down to the sustain level, in ms.
+- **sustain** — the level held after the decay, 0 to 1.
+- **release** — ramp out on note-off, tail cut and sample end, in ms.
+- **curve** picker — the shape of the attack, decay and release ramps
+  (linear, sine, cosine, exp in, exp out, log).
+
+**Auto is the default.** A control you have not touched shows `(auto)` and
+follows the sample: the attack and release are the shortest ramp that hides
+the edge step (at most 5 ms attack, 10 ms release), and a sample that
+already starts or ends near silence, or rises sharply through its first
+samples like a drum hit, gets none, so its attack is kept. Auto decay is 0,
+sustain 1 and the curve linear (no audible decay stage). Moving a control
+sets that one value; the **auto** button returns all five to automatic.
+
+**apply to all** copies the five envelope values (including any left on
+auto) onto every other recording in the project, overwriting their own
+envelope settings; their fades, pitch, loop and trims are untouched. It asks
+first — the confirmation names how many recordings it will change and the
+values it will copy. `Ctrl+Z` does not cover sample edits, so use a
+recording's own **auto** button to put it back. The button is greyed out
+when the project has only one recording.
+
 ## Piano roll
 
 The grid toolbar's **♫ Piano roll** opens a full-window MIDI note editor.
@@ -654,9 +737,13 @@ new asset:
   marquee box to select, **Ctrl/Cmd**-click for groups, **Ctrl + A / C / V**,
   Delete removes. Note placement follows the grid-toolbar **snap** setting
   (off = any sample).
-- **Paint a line of notes** — hold **Shift** and drag with the left button:
-  the row is locked to the one you pressed on, and one note lands on every
-  snap step the pointer travels across (each note is one step long, at the
+- **Paint a line of notes** — hold **Shift** and drag with the left button,
+  or enable **Paint notes** in the main **Tools** checklist and click its
+  pencil icon while the piano roll is open. With the pencil active, drag
+  without Shift. Click it again to return to normal drawing; hiding it also
+  turns the mode off. In either case, the row is locked to the one you
+  pressed on, and one note lands on every snap step the pointer travels
+  across (each note is one step long, at the
   roll's **vel** setting; with snap off the step is a sixteenth). Steps that
   already hold a same-pitch note are skipped, and dragging back over your own
   stroke adds nothing. Each new note sounds as it lands, and the whole stroke
@@ -685,7 +772,9 @@ new asset:
   value is the curve's height at the bar's horizontal **midpoint**
   (start + length/2), interpolated between your drawn samples, rounded and
   kept within 1–127. Bars outside the stroke's horizontal extent are left
-  alone; with notes selected, only the selected notes are set. The whole
+  alone; with notes selected, only the selected notes are set, and the
+  status line says so ("3 of 7 bar(s) under the stroke set · selected notes
+  only — Ctrl+A or deselect for all"). The whole
   stroke is **one undo step** (Ctrl+Z). Hold **Z** while dragging in the lane
   to draw a curve without switching the toggle (the crosshair cursor tells
   you the lane is in curve mode). In **bars** mode the lane works exactly as
@@ -696,11 +785,12 @@ new asset:
   headless voice, it never starts the transport, never feeds the track's
   live synth, and goes silent the moment you release (or stop the
   playback preview) — no stuck notes, ever.
-- The toolbar carries **−bar / +bar** (pattern length), **quantize** (snap
-  every note start onto the NEAREST quantize grid line — ties round up — and
-  each length to the nearest step, never below one step), **▶ preview**, **clear**, and
-  **save**. The status shows `notes · bars · bpm` — the tempo **is** the
-  metronome's; change the bpm up top and the roll follows.
+- The toolbar carries **quantize** (snap every note start onto the NEAREST
+  quantize grid line — ties round up — and each length to the nearest step,
+  never below one step), **preview** (reads **STOP** while auditioning),
+  **clear**, and **save**. The pattern has no length control — it ends at
+  the last note's tail. The status shows `notes · seconds · bpm` — the tempo
+  **is** the metronome's; change the bpm up top and the roll follows.
 - **Same-pitch notes never overlap** (a `.mid` file cannot hold two
   overlapping notes of one pitch): when a **paste**, a **move/resize** drag, an
   **octave nudge** or the `midi.note.set` MCP tool lands a note on top of
@@ -715,7 +805,10 @@ new asset:
   asset's file in place — no new asset, no new clip.
 - Scrolling: the wheel scrolls the keyboard (up = higher notes), **Ctrl +
   wheel** zooms time, **Alt + wheel** zooms rows — the same as the two
-  **zoom time** / **zoom rows** sliders in the roll's toolbar.
+  **zoom time** / **zoom rows** sliders in the roll's toolbar. With the
+  roll stacked under another window, the wheel goes to the topmost
+  surface under the pointer — see [the wheel routing
+  rule](#modifier-cursors).
 - The roll **fills the window** with its own H/V scrollbars and takes
   keyboard focus when clicked — while it holds focus, main-window shortcuts
   (Space included) don't fire; the **X** in its title bar closes just the
@@ -885,7 +978,7 @@ The metronome **defines the project grid**: **bpm** (20–300, default 120),
 **beats/measure** (1–16), and **subdivision** all come from the transport
 bar (both numbers are editable text boxes — type and press Enter), and the
 ruler/bar numbers/quantize/snap grids all derive from them. Click **METRO**
-to start the click (the button reads **STOP** while running; click again to
+to start the click (the button lights up while running; click again to
 stop).
 
 - Three tones: high = downbeat (beat 1), mid = quarter notes, low = chosen
@@ -993,13 +1086,14 @@ dock deliberately carries no master controls of its own:
   fader — a master EQ for cutting a universal noise floor or tuning the
   mix for a room. Script effects only; an empty chain passes the mix
   through untouched (bit-identical to releases without it);
-- **master volume** (−∞…+6 dB) with a **reset I** button that restarts the
-  integrated-loudness measurement pass;
+- **master volume** (−∞…+6 dB);
 - **peak L / R** meters in dBFS with sample-peak hold and a red clip LED
   that lights on any full-scale sample;
 - **BS.1770-4 loudness** readouts — momentary, short-term, integrated
   **LUFS** plus **LRA** — the same measurement basis as dedicated loudness
-  meters, so you can check a mix against a streaming target before export;
+  meters, so you can check a mix against a streaming target before export.
+  The **reset I** button below these readouts restarts the integrated
+  loudness and LRA measurements and clears the clip LED;
 - a **real-time spectrum viewer** (log-frequency, equal-width bars,
   post-master-gain) for spotting build-up and holey EQ at a glance; a
   **points / line** switch above it (also in Settings) draws bars or one
@@ -1208,16 +1302,35 @@ pan → output buses`. The same chain runs during export renders.
 Every channel's **Route** popup (mixer strip or MIX-page column) picks where
 its output goes: MASTER, any other track, several at once, or nothing. Click
 toggles an entry, Shift+click turns a run on, and a destination that would
-close a loop is greyed with the reason. A strip whose route is not plain
-"master only" wears an **R<n>** badge (**R0** for nowhere). A routed edge
-carries the sender's post-fader signal into the destination's effect chain,
-so effects can be chained across tracks; **None** feeds neither master nor
-any bus — silent everywhere, exports included, a routing choice and not a
-mute — while sidechain keys keep working. Routes are saved with the project
+close a loop is greyed with the reason. The badge beside **Route** lists
+output destinations (e.g. **Master, T2**); master-only stays blank and **None**
+means nowhere. If the badge ends in **…**, hover it or **Route** for the full
+list. A routed edge carries the sender's post-fader signal into the
+destination's effect chain, so effects can be chained across tracks.
+**None** feeds neither master nor any bus — silent everywhere, exports
+included. It's a routing choice, not a mute, so sidechain keys keep working.
+Routes are saved with the project
 (old projects load routed to master). The MASTER OUT **FX · N** chain
 processes the sum of everything routed to MASTER (see
 [Master out](#master-out--loudness)). Full law:
 [MIXER-ROUTING.md](MIXER-ROUTING.md).
+
+**Patch cables (analog theme).** With a theme that draws jack plates (the
+bundled **analog** theme), every track shows an OUT and an IN jack. Routes
+and sidechains are drawn as cables between tracks, each with a small label
+naming its kind and 1-based endpoints (`T2 -> T4`, `SC T3 -> T5`); cables
+stay visible while a Route or SC popup is open (only a cable touching the
+open popup steps aside), and grow with track height (PR #395). To patch by
+hand, press a jack (OUT or IN), drag to another track — its jack, strip or
+column body — and release: a chooser opens at the drop point with
+**Route (audio)**, **Sidechain** (whole track) and one
+row per sidechain-capable effect on the receiving track. The OUT side is
+always the sender, whichever way you drag; `Esc`, dropping on the same
+track or on empty space changes nothing. The chooser uses the same rows and
+status line as the Route and SC popups. The normal track-to-master route
+has no cable — use the Route popup (PR #397;
+`src/ui/cable_drag.rs`). Not available with the built-in look. Cable and
+theme details: [themes/analog.md](themes/analog.md).
 
 ### Sidechain sends
 
