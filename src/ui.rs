@@ -12386,10 +12386,10 @@ impl App {
         let dragging = self.se_drag.is_some() && self.sample_edit_win.as_deref() == Some(key);
         let pending = self.se_defer.as_deref() == Some(key);
         if ed != cur {
-            let Some(asset) = self.assets.iter().find(|a| a.path.to_string_lossy() == key) else {
+            let Some(asset_idx) = self.assets.iter().position(|a| a.path.to_string_lossy() == key) else {
                 return;
             };
-            let aname = asset.name.clone();
+            let aname = self.assets[asset_idx].name.clone();
             self.sample_edits.insert(key.to_string(), ed.clone());
             let heavy = (ed.pitch_cents - cur.pitch_cents).abs() > 1e-6
                 || (ed.bend_start_cents - cur.bend_start_cents).abs() > 1e-6
@@ -12468,11 +12468,31 @@ impl App {
                 if ed.loop_on != cur.loop_on {
                     v.push(format!("loop {}", if ed.loop_on { "on" } else { "off" }));
                 }
-                if (ed.attack_offset_ms - cur.attack_offset_ms).abs() > 0.01 {
-                    v.push(format!("attack skip {:.0} ms", ed.attack_offset_ms));
-                }
-                if (ed.tail_cut_ms - cur.tail_cut_ms).abs() > 0.01 {
-                    v.push(format!("tail cut {:.0} ms", ed.tail_cut_ms));
+                let attack_changed = (ed.attack_offset_ms - cur.attack_offset_ms).abs() > 0.01;
+                let tail_changed = (ed.tail_cut_ms - cur.tail_cut_ms).abs() > 0.01;
+                if attack_changed || tail_changed {
+                    let trim = crate::synth::HostTrim {
+                        attack_ms: ed.attack_offset_ms,
+                        tail_ms: ed.tail_cut_ms,
+                    };
+                    // Use the post-render buffer at the playback rate (not
+                    // the source duration or the editor's render-rate floor).
+                    let rate = if self.sample_rate == 0 { 48_000 } else { self.sample_rate };
+                    let effective = (!heavy || !dragging)
+                        .then(|| trim.effective_ms(self.assets[asset_idx].data.len(), f64::from(rate)));
+                    let echo = |label, request: f32, effective: Option<f64>| match effective {
+                        Some(ms) if (ms - f64::from(request)).abs() > 1e-6 => {
+                            format!("{label} {request:.0} ms requested ({ms:.2} ms effective)")
+                        }
+                        Some(_) => format!("{label} {request:.0} ms"),
+                        None => format!("{label} {request:.0} ms requested"),
+                    };
+                    if attack_changed {
+                        v.push(echo("attack skip", trim.attack_ms, effective.map(|(attack, _)| attack)));
+                    }
+                    if tail_changed {
+                        v.push(echo("tail cut", trim.tail_ms, effective.map(|(_, tail)| tail)));
+                    }
                 }
                 // v1075: the envelope rows share the commit home, so they
                 // share the verb family (auto = unset, named as such).
@@ -107156,6 +107176,40 @@ mod tests {
         // earlier — FRAME-exact host behavior, pinned.
         assert_eq!(e, 4415.0, "8 ms @48k ends at len-1-384 + host clamp");
         v198_host_clear();
+    }
+
+    #[test]
+    fn v1159_se_trim_echo_matches_sampler_window() {
+        let (mut app, ctx, key) = v198_open_editor("v1159trim");
+        app.sample_rate = 48_000;
+        let idx = app.assets.iter().position(|a| a.path.to_string_lossy() == key).unwrap();
+        let (mut start, mut end) = (0.0, 0.0);
+        let mut echoed = Vec::new();
+        for (row, label) in [(1, "tail cut"), (0, "attack skip")] {
+            let value = v198_trim_values(&mut app, &ctx)[row];
+            click_pt(&mut app, &ctx, value);
+            type_into_focused(&mut app, &ctx, "500");
+            let ed = &app.sample_edits[&key];
+            assert_eq!([ed.attack_offset_ms, ed.tail_cut_ms][row], 500.0);
+            // The null backend doesn't consume SetProject. Give the host
+            // the actual frame-produced buffers, not a synthetic length.
+            let len = app.assets[idx].data.len();
+            assert_eq!(len, 4800, "the fixture must be 100 ms at 48 kHz");
+            crate::synth::set_host_assets(
+                Arc::new(app.assets.iter().map(|a| a.data.clone()).collect()), app.sample_rate,
+            );
+            assert_eq!((crate::synth::HOST.load_trim)(idx as u32, &mut start, &mut end), 1);
+            let frames = if row == 1 { len as f64 - 1.0 - end } else { start };
+            let ms = frames / 48.0;
+            assert!(ms < 100.0);
+            echoed.push((app.status.clone(), format!("{label} 500 ms requested ({ms:.2} ms effective)")));
+        }
+        v198_host_clear();
+        crate::synth::set_host_assets(Arc::new(vec![]), 48_000);
+        assert_eq!(start, 0.0, "the capped tail leaves no room for attack skip");
+        for (status, expected) in echoed {
+            assert!(status.contains(&expected), "expected {expected:?}, got {status:?}");
+        }
     }
 
     #[test]
