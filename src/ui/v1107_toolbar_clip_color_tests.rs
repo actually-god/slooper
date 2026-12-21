@@ -1,4 +1,4 @@
-fn v1107_app(tag: &str, selected: bool) -> (App, egui::Context) {
+fn v1107_clip_color_app(tag: &str, selected: bool) -> (App, egui::Context) {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
@@ -22,7 +22,7 @@ fn v1107_app(tag: &str, selected: bool) -> (App, egui::Context) {
 
 // (screen-reader rect, disabled, a vector stroke inside that rect) for the
 // toolbar icon with this accessible name.
-fn v1107_icon(app: &mut App, ctx: &egui::Context, label: &str) -> Option<(egui::Rect, bool, bool)> {
+fn v1107_clip_color_button(app: &mut App, ctx: &egui::Context, label: &str) -> Option<(egui::Rect, bool, bool)> {
     let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
         time: Some(test_time()),
@@ -88,7 +88,7 @@ fn v1137_toolbar_paste_then_color_only_the_new_clip() {
     assert_eq!(app.sel_clips, [(1, 0, 0)], "Paste selects its new clip");
     assert!(v1107_exact(&mut app, &ctx, "Track / default").is_none());
 
-    let (color, _, _) = v1107_icon(&mut app, &ctx, "Clip color").expect("palette icon");
+    let (color, _, _) = v1107_clip_color_button(&mut app, &ctx, "Clip color").expect("palette icon");
     v1107_click(&mut app, &ctx, color.center(), Primary);
     let amber = v1107_exact(&mut app, &ctx, "\u{25a0} amber").expect("palette opened");
     assert_eq!(app.arr.tracks[1].lanes[0].clips[0].color, None, "opening isn't a pick");
@@ -99,8 +99,8 @@ fn v1137_toolbar_paste_then_color_only_the_new_clip() {
 
 #[test]
 fn v1107_clip_color_icon_opens_the_palette_and_colors_only_the_selection() {
-    let (mut app, ctx) = v1107_app("v1107-pick", true);
-    let (r, disabled, vector) = v1107_icon(&mut app, &ctx, "Clip color").expect("Clip color icon visible by default");
+    let (mut app, ctx) = v1107_clip_color_app("v1107-pick", true);
+    let (r, disabled, vector) = v1107_clip_color_button(&mut app, &ctx, "Clip color").expect("Clip color icon visible by default");
     assert!((r.width() - r.height()).abs() < 0.1 && vector && !disabled, "square vector enabled icon: {r:?}");
     assert!(v1107_exact(&mut app, &ctx, "\u{25a0} amber").is_none(), "palette closed until clicked");
     v1107_click(&mut app, &ctx, r.center(), egui::PointerButton::Primary);
@@ -118,11 +118,11 @@ fn v1107_clip_color_icon_opens_the_palette_and_colors_only_the_selection() {
 
 #[test]
 fn v1107_clip_color_icon_track_default_clears_only_the_selection() {
-    let (mut app, ctx) = v1107_app("v1107-reset", true);
+    let (mut app, ctx) = v1107_clip_color_app("v1107-reset", true);
     for c in app.arr.tracks[0].lanes[0].clips.iter_mut() {
         c.color = Some(4);
     }
-    let (r, _, _) = v1107_icon(&mut app, &ctx, "Clip color").unwrap();
+    let (r, _, _) = v1107_clip_color_button(&mut app, &ctx, "Clip color").unwrap();
     v1107_click(&mut app, &ctx, r.center(), egui::PointerButton::Primary);
     let td = v1107_exact(&mut app, &ctx, "Track / default").expect("reset row");
     v1107_click(&mut app, &ctx, td.center(), egui::PointerButton::Primary);
@@ -133,8 +133,8 @@ fn v1107_clip_color_icon_track_default_clears_only_the_selection() {
 
 #[test]
 fn v1107_clip_color_icon_is_disabled_without_a_selection() {
-    let (mut app, ctx) = v1107_app("v1107-disabled", false);
-    let (r, disabled, vector) = v1107_icon(&mut app, &ctx, "Clip color").expect("still shown while unavailable");
+    let (mut app, ctx) = v1107_clip_color_app("v1107-disabled", false);
+    let (r, disabled, vector) = v1107_clip_color_button(&mut app, &ctx, "Clip color").expect("still shown while unavailable");
     assert!(disabled && vector, "unavailable is a disabled state, not hidden");
     let before = app.status.clone();
     v1107_click(&mut app, &ctx, r.center(), egui::PointerButton::Primary);
@@ -150,20 +150,20 @@ fn v1107_clip_color_icon_is_disabled_without_a_selection() {
     assert!(tips.iter().any(|s| s.contains("Select one or more clips first.")), "disabled hover explains why: {tips:?}");
     app.select_one((0, 0, 1));
     frame(&mut app, &ctx, vec![]);
-    let (_, disabled, _) = v1107_icon(&mut app, &ctx, "Clip color").unwrap();
+    let (_, disabled, _) = v1107_clip_color_button(&mut app, &ctx, "Clip color").unwrap();
     assert!(!disabled, "selecting a clip enables it");
 }
 
 #[test]
 fn v1107_clip_color_visibility_is_independent_and_keeps_the_context_menu() {
     use egui::PointerButton::{Primary, Secondary};
-    let (mut app, ctx) = v1107_app("v1107-hide", true);
-    let (r, _, _) = v1107_icon(&mut app, &ctx, "Clip color").unwrap();
+    let (mut app, ctx) = v1107_clip_color_app("v1107-hide", true);
+    let (r, _, _) = v1107_clip_color_button(&mut app, &ctx, "Clip color").unwrap();
     v1107_click(&mut app, &ctx, r.center(), Secondary);
     let row = v1107_exact(&mut app, &ctx, "Clip color").expect("checklist row");
     v1107_click(&mut app, &ctx, row.center(), Primary);
-    assert!(v1107_icon(&mut app, &ctx, "Clip color").is_none(), "Clip color hidden");
-    assert!(v1107_icon(&mut app, &ctx, "Split").is_some(), "Split unaffected by hiding Clip color");
+    assert!(v1107_clip_color_button(&mut app, &ctx, "Clip color").is_none(), "Clip color hidden");
+    assert!(v1107_clip_color_button(&mut app, &ctx, "Split").is_some(), "Split unaffected by hiding Clip color");
     assert_eq!(app.status, "Toolbar: Clip color hidden");
     assert!(app.arr.tracks[0].lanes[0].clips.iter().all(|c| c.color.is_none()), "visibility toggle recolors nothing");
     // The original command (the grid's right-click Color menu rides the same
@@ -173,8 +173,8 @@ fn v1107_clip_color_visibility_is_independent_and_keeps_the_context_menu() {
     // Rows are independent: hide Split too, then show Clip color alone.
     let split_row = v1107_exact(&mut app, &ctx, "Split").expect("checklist stays open");
     v1107_click(&mut app, &ctx, split_row.center(), Primary);
-    assert!(v1107_icon(&mut app, &ctx, "Split").is_none() && v1107_icon(&mut app, &ctx, "Clip color").is_none());
+    assert!(v1107_clip_color_button(&mut app, &ctx, "Split").is_none() && v1107_clip_color_button(&mut app, &ctx, "Clip color").is_none());
     let row = v1107_exact(&mut app, &ctx, "Clip color").unwrap();
     v1107_click(&mut app, &ctx, row.center(), Primary);
-    assert!(v1107_icon(&mut app, &ctx, "Clip color").is_some() && v1107_icon(&mut app, &ctx, "Split").is_none());
+    assert!(v1107_clip_color_button(&mut app, &ctx, "Clip color").is_some() && v1107_clip_color_button(&mut app, &ctx, "Split").is_none());
 }
