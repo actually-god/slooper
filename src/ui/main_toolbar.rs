@@ -173,6 +173,20 @@ const ACTIONS: &[Action] = &[
         run: App::unsolo_all,
     },
     Action {
+        id: "select_all_tracks",
+        label: "Select all tracks",
+        help: "Select every arranger track (Ctrl+A over the mixer does the same). Clip selection is unchanged.",
+        default_visible: false,
+        paint: paint_select_all_tracks,
+        shortcut: |_| Some("Ctrl+A".into()),
+        disabled_reason: |app| if app.n_tracks == 0 {
+            Some("No tracks to select.")
+        } else {
+            (0..app.n_tracks).all(|t| app.track_sel.contains(&t)).then_some("All tracks already selected.")
+        },
+        run: App::select_all_tracks,
+    },
+    Action {
         id: "nudge_later",
         label: "Nudge later",
         help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
@@ -286,6 +300,15 @@ fn paint_nudge_later(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], stroke);
     p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y - 4.0)], stroke);
     p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y + 4.0)], stroke);
+}
+
+fn paint_select_all_tracks(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    // Three stacked track rows, outlined in the kit tone.
+    for y in [-5.5, -1.5, 2.5] {
+        let (a, b) = (c + egui::vec2(-6.0, y), c + egui::vec2(6.0, y + 3.0));
+        p.rect_stroke(Rect::from_min_max(a, b), 0.0, stroke, egui::StrokeKind::Inside);
+    }
 }
 
 fn paint_unsolo_all(p: &Painter, r: Rect, stroke: Stroke) {
