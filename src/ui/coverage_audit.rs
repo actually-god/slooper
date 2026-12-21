@@ -1325,9 +1325,9 @@ fn v581_slider_dragvalue_hover_scan() {
     };
     let mut gaps: Vec<String> = Vec::new();
     for (file, src, floor) in [
-        // v1141 and v1142 moved three pitch/bend and four envelope sites out of ui.rs.
-        ("ui.rs", prod, 37 - 3 - 4),
-        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 2),
+        // v1141, v1142 and v1147 moved pitch/bend, envelope and trim sites out of ui.rs.
+        ("ui.rs", prod, 37 - 3 - 4 - 2),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 3),
         ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
     ] {
         let lines: Vec<&str> = src.lines().collect();

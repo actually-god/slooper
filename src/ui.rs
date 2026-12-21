@@ -12258,82 +12258,16 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| sample_header_tools::fade_in(ui, &mut ed, "fade in"));
                 ui.horizontal(|ui| sample_header_tools::fade_out(ui, &mut ed, "fade out"));
-                // ---- v198 (SAMP-LP-4, card t_38df95b4): loop section ----
-                // The LP-1/LP-2/LP-3 runtime fields per asset (SAMP-
-                // XFADE § 7's seam curve included). Every control writes
-                // `ed`; the window's ONE commit home (the `ed != cur`
-                // block below) persists the record and runs se_apply ->
-                // push_project, which publishes the HostLoop + HostTrim
-                // tables (v63 rule) — so these controls are live with
-                // zero new plumbing. Units: ms, the module convention
-                // (fade rows); ALL clamping stays in the host authority
-                // (trim_window / load_loop law — the UI never pre-
-                // clamps, so the echo can never lie about what plays).
+                // Sampler-only edits: the same controls also run in the header.
+                // The existing commit below publishes the HostLoop and HostTrim tables.
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut ed.loop_on, "loop")
-                        .on_hover_text("loop this sample while a sampler voice lives (sampler playback only \u{b7} clips keep playing one-shot); the looped region is everything between the attack skip and the tail cut below");
-                    crate::kit::caption(ui, "seam curve \u{b7}", false);
-                    let mut picked_seam: Option<crate::xfcurve::XfCurve> = None;
-                    egui::ComboBox::from_id_salt("se_loop_xfcurve")
-                        .selected_text(crate::xfcurve::XfCurve::from_id(ed.loop_xf_curve).label())
-                        .show_ui(ui, |ui| {
-                            for a in [
-                                crate::xfcurve::XfCurve::Linear,
-                                crate::xfcurve::XfCurve::Sine,
-                                crate::xfcurve::XfCurve::Cosine,
-                                crate::xfcurve::XfCurve::ExpIn,
-                                crate::xfcurve::XfCurve::ExpOut,
-                                crate::xfcurve::XfCurve::Custom,
-                            ] {
-                                if ui
-                                    .selectable_label(
-                                        ed.loop_xf_curve == a.id(),
-                                        RichText::new(a.label()).small(),
-                                    )
-                                    .on_hover_text("crossfade shape at the loop wrap (tail blends into head across the seam span); inert while the loop is off")
-                                    .clicked()
-                                {
-                                    picked_seam = Some(a);
-                                }
-                            }
-                        })
-                        // v86 doctrine: the CLOSED combo explains itself
-                        // (the v194 idiom — hover rides the show_ui
-                        // response, never only the popup rows).
-                        .response
-                        .on_hover_text("how the loop tail fades into the head at each wrap; drawn in the preview at right, live from the next loop turn");
-                    if let Some(a) = picked_seam {
-                        ed.loop_xf_curve = a.id();
-                    }
-                    // Same component as the XF-2 map row (shared
-                    // xf_shape_preview, one weight law). Custom (255)
-                    // previews the documented linear stub here: this
-                    // editor is asset-side and has no track context;
-                    // at play the seam evaluates the TRACK's selected
-                    // crossfade preset, linear while none is selected
-                    // (the § 4 degrade law).
-                    xf_shape_preview(ui, ed.loop_xf_curve, &[]).on_hover_text(
-                        "loop-seam shape \u{b7} left = the loop tail leaving the wrap, right = the head coming back in; curve height = the head's level at each point \u{b7} custom = the track's selected crossfade preset at play (linear while none is)",
-                    );
+                    sample_header_tools::loop_toggle(ui, &mut ed);
+                    sample_header_tools::loop_seam_curve(ui, &mut ed);
                 });
                 ui.horizontal(|ui| {
-                    crate::kit::caption_cell(ui, "attack skip", crate::kit::SE_CAPTION_COL_W);
-                    ui.add(
-                        egui::DragValue::new(&mut ed.attack_offset_ms)
-                            .range(0.0..=60_000.0)
-                            .speed(1.0)
-                            .suffix(" ms"),
-                    )
-                    .on_hover_text("skip leading silence or click: sampler voices START here, and the loop region can never begin earlier; clips are unaffected");
-                    crate::kit::caption(ui, "tail cut", false);
-                    ui.add(
-                        egui::DragValue::new(&mut ed.tail_cut_ms)
-                            .range(0.0..=60_000.0)
-                            .speed(1.0)
-                            .suffix(" ms"),
-                    )
-                    .on_hover_text("cut this much off the end: voices STOP here and the loop wraps before it (the loop can never reach into the cut tail); clips are unaffected");
+                    sample_header_tools::attack_skip(ui, &mut ed);
+                    sample_header_tools::tail_cut(ui, &mut ed);
                 });
                 // ---- v1075 (card t_11f2375d, sampler envelope series): per-recording
                 // amplitude envelope. The header shares these controls and their
@@ -83729,11 +83663,13 @@ mod tests {
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         let tools = include_str!("ui/sample_header_tools.rs");
-        let shared = ["fn pitch_control(", "fn bend_controls(", "fn fade("]
-            .map(|anchor| tools.split_once(anchor).unwrap().1.split_once("\n\x7d").unwrap().0);
+        let shared = [
+            "fn pitch_control(", "fn bend_controls(", "fn fade(",
+            "fn loop_seam_curve(", "fn attack_skip(", "fn tail_cut(",
+        ].map(|anchor| tools.split_once(anchor).unwrap().1.split_once("\n\x7d").unwrap().0);
         // Leading captions use the shared cell; mid-row captions stay natural width.
         assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 5, "mid-row captions stay natural width");
-        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption sites, including the shared pitch, bend and fade renderers");
+        assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption sites across the editor and shared renderers");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
@@ -84026,7 +83962,7 @@ mod tests {
         let shared = include_str!("ui/sample_header_tools.rs");
         for (src, lab) in [
             (shared, "\"pitch\""), (shared, "\"start\""),
-            (body, "\"attack skip\""), (body, "\"save as\""), (shared, "label"),
+            (shared, "\"attack skip\""), (body, "\"save as\""), (shared, "label"),
         ] {
             assert!(
                 src.contains(&format!("{}{}", concat!("kit::caption_", "cell(ui, "), lab)),
@@ -84037,6 +83973,9 @@ mod tests {
                 "{lab} must not use the natural-width caption"
             );
         }
+        assert!(body.contains(concat!("sample_header_tools::", "attack_skip(")));
+        let attack = v86_fn_region(shared, "fn attack_skip(");
+        assert!(attack.contains(concat!("kit::caption_", "cell(ui, \"attack skip\"")));
     }
 
     // ================= v64: roll retarget + note clipboard across tracks ====
@@ -103147,10 +103086,10 @@ mod tests {
         let body = &prod[e0..e1];
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
-            ("checkboxes: ping-pong, keep pitch, loop (reverse rides the shared v1105 renderer)", "ui.checkbox(", 3usize),
-            ("drag-values: attack skip, tail cut", "egui::DragValue::new(", 2),
+            ("checkboxes: ping-pong, keep pitch", "ui.checkbox(", 2usize),
+            ("drag-values now use shared renderers", "egui::DragValue::new(", 0),
             ("slider: stretch", "egui::Slider::new(", 1),
-            ("combo: loop seam curve", "egui::ComboBox::from_id_salt(", 1),
+            ("bend and seam combos now use shared renderers", "egui::ComboBox::from_id_salt(", 0),
             ("shared pitch offset (v1141)", "sample_header_tools::pitch_control(", 1),
             ("shared bend endpoints, curve and preview (v1141)", "sample_header_tools::bend_controls(", 1),
             ("envelope: attack, decay, sustain (shared with the header)", "sample_envelope_controls::ads(", 1),
@@ -103159,6 +103098,10 @@ mod tests {
             ("envelope: auto (shared with the header)", "sample_envelope_controls::auto(", 1),
             ("sample fade-in row (shared with the header)", "sample_header_tools::fade_in(", 1),
             ("sample fade-out row (shared with the header)", "sample_header_tools::fade_out(", 1),
+            ("sampler loop (shared with the header)", "sample_header_tools::loop_toggle(", 1),
+            ("sampler seam (shared with the header)", "sample_header_tools::loop_seam_curve(", 1),
+            ("sampler attack trim (shared with the header)", "sample_header_tools::attack_skip(", 1),
+            ("sampler tail trim (shared with the header)", "sample_header_tools::tail_cut(", 1),
             ("shared export name and button (v1149)", "sample_header_tools::export_controls(", 1),
             ("buttons: play/stop, env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 2),
             ("sample Reset button (shared with the header)", concat!("sample_reset_", "button("), 1),
@@ -133373,6 +133316,9 @@ mod tests {
     include!("ui/v1149_sample_header_export_tests.rs");
     include!("ui/v1169_sample_reset_tests.rs");
     include!("ui/v1148_sample_header_reset_tests.rs");
+
+    // v1147: per-asset sampler loop controls in the sample toolbar.
+    include!("ui/v1147_sample_header_loop_tests.rs");
 
     // v1009: small dialogs / popups overlap survey (card t_cb8526e8).
     include!("ui/v1009_dialogs_overlap_tests.rs");
