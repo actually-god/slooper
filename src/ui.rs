@@ -132754,6 +132754,7 @@ mod tests {
     include!("ui/v1103_sample_bend_tests.rs");
 
     include!("ui/v1101_toolbar_tests.rs");
+    include!("ui/v1107_toolbar_copy_tests.rs");
     include!("ui/v1107_toolbar_paste_tests.rs");
     include!("ui/v1110_toolbar_duplicate_tests.rs");
     include!("ui/v1113_toolbar_delete_tests.rs");
