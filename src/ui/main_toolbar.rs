@@ -16,6 +16,7 @@ struct Action {
     run: fn(&mut App),
 }
 
+const CLIP_COLOR: &str = "clip_color";
 const PAINT_NOTES: &str = "paint_notes";
 
 const ACTIONS: &[Action] = &[
@@ -28,6 +29,16 @@ const ACTIONS: &[Action] = &[
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
         disabled_reason: |_| None,
         run: App::split_selection,
+    },
+    Action {
+        id: CLIP_COLOR,
+        label: "Clip color",
+        help: "Paint the selected clip(s) a palette color, or pick Track / default to clear it. Same palette as right-click > Color.",
+        default_visible: true,
+        paint: paint_clip_color,
+        shortcut: |_| None,
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select one or more clips first."),
+        run: |_| {}, // No command on click: only a palette pick edits the selection.
     },
     Action {
         id: "copy",
@@ -386,6 +397,14 @@ impl Action {
     }
 }
 
+fn paint_clip_color(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let m = pos2(c.x + dx * 3.0, c.y + dy * 3.0);
+        p.rect_stroke(Rect::from_center_size(m, egui::vec2(4.0, 4.0)), 0.0, stroke, egui::StrokeKind::Inside);
+    }
+}
+
 fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     for dx in [-1.0, 1.0] {
@@ -539,7 +558,16 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         right_clicked |= response.secondary_clicked() || (!response.enabled()
             && response.contains_pointer()
             && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
-        if response.clicked() {
+        // Popup tools are keyed separately so command rows keep Action::run.
+        if action.id == CLIP_COLOR {
+            let pick = Popup::menu(&response)
+                .id(egui::Id::new(("main_toolbar_palette", action.id)))
+                .show(super::clip_color_items)
+                .and_then(|popup| popup.inner);
+            if let Some(col) = pick {
+                app.color_selection(col);
+            }
+        } else if response.clicked() {
             (action.run)(app);
         }
     }
