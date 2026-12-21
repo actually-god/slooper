@@ -10527,10 +10527,7 @@ impl App {
                 "paste: clipboard is empty \u{b7} select clips, then Ctrl+C copies them".into();
             return;
         };
-        let t_target = self
-            .last_click_track
-            .unwrap_or(self.selected)
-            .min(self.n_tracks - 1);
+        let t_target = self.playhead_target_track();
         let pos = self.backend.engine.pos();
         let mut sel: Vec<(usize, usize, usize)> = Vec::new();
         // v0.15 bug hunt: asset ids inside the clipboard are kept in sync
@@ -10543,25 +10540,19 @@ impl App {
                 .map(|a| a.samples())
                 .unwrap_or(0);
             let span = it.pre_pad + it.play_len.unwrap_or(alen.saturating_sub(it.cut)).max(1);
-            let lane = self.arr.place_auto(
-                t,
-                Clip {
-                    asset: it.asset,
-                    pos: pos + it.pos_off,
-                    cut: it.cut,
-                    pre_pad: it.pre_pad,
-                    play_len: it.play_len,
-                    gain: it.gain,
-                    fade_in: it.fade_in,
-                    fade_out: it.fade_out,
-                    color: it.color,
-                    follow: it.follow.unwrap_or(self.follow_default),
-                },
-                span,
-                &arr_alen(&self.assets, self.sample_rate),
-            );
-            let li = self.arr.tracks[t].lanes[lane].clips.len() - 1;
-            sel.push((t, lane, li));
+            let clip = Clip {
+                asset: it.asset,
+                pos: pos + it.pos_off,
+                cut: it.cut,
+                pre_pad: it.pre_pad,
+                play_len: it.play_len,
+                gain: it.gain,
+                fade_in: it.fade_in,
+                fade_out: it.fade_out,
+                color: it.color,
+                follow: it.follow.unwrap_or(self.follow_default),
+            };
+            sel.push(self.insert_on_free_lane(t, clip, span));
         }
         if sel.is_empty() {
             self.status = "paste: nothing to paste (assets were deleted)".into();
@@ -10577,6 +10568,45 @@ impl App {
             "pasted {} clip(s) at the playhead \u{b7} track {}",
             npaste,
             t_target + 1
+        );
+    }
+
+    fn playhead_target_track(&self) -> usize {
+        self.last_click_track.unwrap_or(self.selected).min(self.n_tracks - 1)
+    }
+
+    /// Paste and Place asset share lane allocation and selection IDs, but
+    /// supply their own clip fields and span (paste retains its legacy span).
+    fn insert_on_free_lane(&mut self, t: usize, clip: Clip, span: u64) -> (usize, usize, usize) {
+        let lane = self.arr.place_auto(t, clip, span, &arr_alen(&self.assets, self.sample_rate));
+        (t, lane, self.arr.tracks[t].lanes[lane].clips.len() - 1)
+    }
+
+    fn selected_placeable_asset(&self) -> Option<(u32, &Asset, u64)> {
+        let k = self.sel_asset?;
+        let asset = self.assets.get(k)?;
+        let span = asset.timeline_len(self.sample_rate);
+        (asset.automation.is_none() && span > 0).then_some((k as u32, asset, span))
+    }
+
+    fn place_asset_blocker(&self) -> Option<&'static str> {
+        self.selected_placeable_asset().is_none().then_some("Select an asset in the rack first.")
+    }
+
+    /// v1131 (card t_624dfc7d): resolve the current rack selection at click
+    /// time and place it without involving either clipboard.
+    fn place_selected_asset(&mut self) {
+        let Some((id, asset, span)) = self.selected_placeable_asset() else { return };
+        let name = asset.name.clone();
+        let t = self.playhead_target_track();
+        let pos = self.backend.engine.pos();
+        let placed = self.insert_on_free_lane(t, self.new_clip(id, pos), span);
+        self.select_one(placed);
+        self.push_project();
+        self.scroll_view_to(pos);
+        self.status = format!(
+            "placed \u{201c}{name}\u{201d} at the playhead \u{b7} track {}",
+            t + 1
         );
     }
 
@@ -133317,11 +133347,13 @@ mod tests {
     include!("ui/v1115_toolbar_undo_tests.rs");
     include!("ui/v1116_toolbar_redo_tests.rs");
     include!("ui/v1121_toolbar_rack_tests.rs");
+    include!("ui/v1124_toolbar_nudge_earlier_tests.rs");
     include!("ui/v1125_toolbar_nudge_later_tests.rs");
     include!("ui/v1128_toolbar_add_lane_tests.rs");
     include!("ui/v1130_toolbar_remove_lane_tests.rs");
     include!("ui/v1129_toolbar_unsolo_all_tests.rs");
     include!("ui/v1126_toolbar_select_all_tracks_tests.rs");
+    include!("ui/v1131_toolbar_place_asset_tests.rs");
 
     // v1107: Clip color icon in the arranger toolbar (card t_12f86809).
     include!("ui/v1107_toolbar_clip_color_tests.rs");
