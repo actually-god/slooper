@@ -83,6 +83,8 @@ pub(crate) fn caption_cell(ui: &mut Ui, text: impl Into<String>, w: f32) -> Resp
 /// v1030: width of the Edit-sample leading-caption cell (widest caption
 /// "attack skip" = 42.5 px at the small style; 1.5 px of slack).
 pub(crate) const SE_CAPTION_COL_W: f32 = 44.0;
+/// Preferred width of the shared sample export name field.
+pub(crate) const SE_EXPORT_NAME_W: f32 = 140.0;
 fn caption_w(ui: &mut Ui, text: impl Into<String>, truncate: bool, min_w: f32) -> Response {
     let base = |g: &egui::Galley| g.rows.first().map_or(0.0, |r| r.pos.y + r.glyphs.first().map_or(0.0, |gl| gl.pos.y));
     let row_h = ui.spacing().interact_size.y;

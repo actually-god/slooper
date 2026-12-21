@@ -4,7 +4,7 @@
 //! each one. Membership is pure visibility (the checklist never edits a
 //! value); every tool draws through the SAME renderer the editor window
 //! uses. Edits commit through `App::se_commit`; audition uses the existing
-//! preview action. Neither path keeps a toolbar-only copy of the state.
+//! preview action, and export shares the editor's per-asset draft and save action.
 
 use super::App;
 use crate::sample_edit::{Curve, SampleEdit};
@@ -27,7 +27,11 @@ enum ToolDraw {
     EnvelopeAdsr,
     /// Playback is an action, not a sample edit.
     Audition,
+    Export,
 }
+
+const EXPORT_LABEL: &str = "save as new asset";
+const EXPORT_HELP: &str = "render into the recordings folder (right-click a folder to set it); existing files are kept";
 
 pub(super) const TOOLS: &[Tool] = &[
     Tool {
@@ -86,6 +90,13 @@ pub(super) const TOOLS: &[Tool] = &[
         width: None,
         draw: ToolDraw::Edit(pingpong_toggle),
     },
+    Tool {
+        id: "save-as-new-asset",
+        label: "Save as new asset",
+        help: EXPORT_HELP,
+        width: None,
+        draw: ToolDraw::Export,
+    },
 ];
 
 #[cfg(test)]
@@ -124,6 +135,39 @@ fn tools(ui: &Ui) -> impl Iterator<Item = &'static Tool> {
 pub(super) fn reverse_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
     ui.checkbox(&mut ed.reverse, "reverse")
         .on_hover_text("play the sample backwards")
+}
+
+pub(super) fn export_default_name(asset_name: &str) -> String {
+    format!("{asset_name} (edit)")
+}
+
+/// The editor and header use the same input and action (law 6).
+pub(super) fn export_controls(ui: &mut Ui, key: &str, name: &mut String) -> (Response, Response) {
+    let name = ui.add(egui::TextEdit::singleline(name)
+        .id_salt(("sample-export-name", key))
+        .desired_width(crate::kit::SE_EXPORT_NAME_W))
+        .on_hover_text("new asset name (empty = original name + \" (edit)\")");
+    let save = ui.button(EXPORT_LABEL).on_hover_text(EXPORT_HELP);
+    (name, save)
+}
+
+fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
+    let sp = ui.spacing();
+    let button_text = ui.painter().layout_no_wrap(
+        EXPORT_LABEL.to_owned(), egui::TextStyle::Button.resolve(ui.style()), ui.visuals().text_color(),
+    );
+    let button_w = (button_text.size().x.ceil() + 2.0 * sp.button_padding.x).max(sp.interact_size.x);
+    let width = crate::kit::SE_EXPORT_NAME_W + sp.item_spacing.x + button_w;
+    let name = app.se_export_name(key, asset_name);
+    let (field, button) = ui.allocate_ui_with_layout(
+        egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| export_controls(ui, key, name),
+    ).inner;
+    if button.clicked() {
+        app.se_save_draft(key);
+    }
+    field.secondary_clicked() || button.secondary_clicked()
 }
 
 pub(super) fn fade_in(ui: &mut Ui, ed: &mut SampleEdit, label: &str) -> Response {
@@ -209,10 +253,9 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
     app.sample_header_tools.contains(id)
 }
 
-/// Draw against the selected asset. Edits use the editor's commit path;
-/// audition only runs the preview action. Returns true on a right-click
-/// that should open the tool checklist.
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, fence: egui::Rect) -> bool {
+/// Draw the enabled tools for this asset. Edits commit through `se_commit`;
+/// audition and export use their own actions. A right-click opens the checklist.
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
@@ -243,6 +286,10 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                     app.preview_asset(asset);
                 }
                 (r, None)
+            }
+            ToolDraw::Export => {
+                right |= header_export(ui, app, key, asset_name, fence);
+                continue;
             }
         };
         // Disabled controls can still open the checklist from their visible rect.
