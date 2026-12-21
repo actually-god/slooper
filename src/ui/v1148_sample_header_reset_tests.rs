@@ -70,6 +70,7 @@ fn v1148_header_reset_matches_editor_without_resetting_clip_props() {
         assert_eq!(app.sample_edits.get(&key), Some(&edit), "picker/open/RMB must not edit the sample");
         assert!(std::sync::Arc::ptr_eq(&rendered, &app.assets[selected].data));
         click_pt(&mut app, &ctx, button);
+        frame(&mut app, &ctx, vec![]);
         assert!(app.pending_confirm.is_some(), "Reset asks before clearing sampler settings ({tag})");
         assert_eq!(app.sample_edits.get(&key), Some(&edit), "the prompt keeps edits until confirmation ({tag})");
         assert!(std::sync::Arc::ptr_eq(&rendered, &app.assets[selected].data), "the prompt keeps the rendered audio ({tag})");
