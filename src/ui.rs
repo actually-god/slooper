@@ -37801,19 +37801,13 @@ fn rack_file_row(
     // leaving most of the row dead to clicks; available_size() sizing made
     // every row fill the panel (the "huge hat" bug).
     let w = ui.available_width();
-    // v202 (card t_150017ac): does this file carry a live sample edit?
-    // The row plays/auditions the RENDER, so the violet `edit` chip is
-    // the only in-place clue (the edit itself lives in the project JSON).
-    let edited = app
-        .sample_edits
-        .get(fp.to_string_lossy().as_ref())
-        .is_some_and(|e| !e.is_identity());
+    let chip = RackSampleChip::from_edit(app.sample_edits.get(fp.to_string_lossy().as_ref()));
     let row = ui
         .horizontal(|ui| {
             if indent > 0.0 {
                 ui.add_space(indent);
             }
-            let chip_w = if edited { 34.0 } else { 0.0 };
+            let chip_w = chip.width();
             let rw = if indent > 0.0 {
                 (w - indent - chip_w).max(24.0)
             } else {
@@ -37830,21 +37824,22 @@ fn rack_file_row(
                 ui,
                 egui::vec2(rw, 20.0),
                 egui::Button::selectable(sel, RichText::new(short).small()),
-            );
-            if edited {
-                // v202: violet edit chip (rack_kind_color(ui, 3) — the ONE
-                // project-assets violet; v176 home count retargeted).
-                ui.label(
-                    RichText::new("edit")
-                        .small()
-                        .color(rack_kind_color(ui, 3)),
-                )
-                .on_hover_text(
-                    "sample edit active \u{b7} saved with the project \
-                     \u{b7} right-click the row > Edit sample to \
-                     adjust or reset",
-                );
-            }
+            )
+            .on_hover_text(format!(
+                "{} \u{b7} {} \u{b7} click to audition (preview), drag onto a lane to place a clip \u{b7} right-click to rename / move / delete{}",
+                fp.display(),
+                match kind {
+                    1 => "MIDI pattern",
+                    2 => "automation curve",
+                    _ => "audio",
+                },
+                match kind {
+                    1 => " \u{b7} plays through the track's synth",
+                    2 => " \u{b7} drives the control it targets, on the track it sits on",
+                    _ => "",
+                }
+            ));
+            chip.show(ui);
             b
         })
         .inner;
@@ -37969,20 +37964,47 @@ fn rack_file_row(
             ui.close();
         }
     });
-    row.on_hover_text(format!(
-        "{} \u{b7} {} \u{b7} click to audition (preview), drag onto a lane to place a clip \u{b7} right-click to rename / move / delete{}",
-        fp.display(),
-        match kind {
-            1 => "MIDI pattern",
-            2 => "automation curve",
-            _ => "audio",
-        },
-        match kind {
-            1 => " \u{b7} plays through the track's synth",
-            2 => " \u{b7} drives the control it targets, on the track it sits on",
-            _ => "",
+}
+
+/// Rack-only presentation. A remembered Keep pitch choice at unity is
+/// intentionally non-identity for persistence, but doesn't edit the audio.
+enum RackSampleChip {
+    None,
+    Preference,
+    ActiveEdit,
+}
+
+impl RackSampleChip {
+    fn from_edit(edit: Option<&SampleEdit>) -> Self {
+        match edit {
+            Some(e) if *e == (SampleEdit { preserve_pitch: false, ..SampleEdit::default() }) => {
+                Self::Preference
+            }
+            Some(e) if !e.is_identity() => Self::ActiveEdit,
+            _ => Self::None,
         }
-    ));
+    }
+
+    fn width(&self) -> f32 {
+        if matches!(self, Self::None) { 0.0 } else { 34.0 }
+    }
+
+    fn show(&self, ui: &mut egui::Ui) {
+        let (label, hover) = match self {
+            Self::None => return,
+            Self::Preference => (
+                "pref",
+                "Keep pitch is off \u{b7} saved with the project \u{b7} only takes effect when stretching",
+            ),
+            Self::ActiveEdit => (
+                "edit",
+                "sample edit active \u{b7} saved with the project \
+                 \u{b7} right-click the row > Edit sample to adjust or reset",
+            ),
+        };
+        ui.label(RichText::new(label).small().color(rack_kind_color(ui, 3)))
+            .on_hover_text(hover);
+    }
 }
 
 /// v176 (TS-028): the ONE rack kind-color home. The badge painter
@@ -39250,19 +39272,9 @@ fn rack_project_row(
 ) {
         let sel = app.sel_asset == Some(k);
         let w = ui.available_width();
-        // v202 (card t_150017ac): violet `edit` chip (the SAME marker the
-        // folder rows wear) — the project area's rows audition the RENDER,
-        // so mark the live edit in place.
-        let akey = app
-            .assets
-            .get(k)
-            .map(|a| a.path.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let edited = app
-            .sample_edits
-            .get(&akey)
-            .is_some_and(|e| !e.is_identity());
-        let chip_w = if edited { 34.0 } else { 0.0 };
+        let apath = app.assets.get(k).map(|a| a.path.clone()).unwrap_or_default();
+        let chip = RackSampleChip::from_edit(app.sample_edits.get(apath.to_string_lossy().as_ref()));
+        let chip_w = chip.width();
         let row = ui
             .horizontal(|ui| {
                 let rw = (w - chip_w).max(24.0);
@@ -39275,19 +39287,17 @@ fn rack_project_row(
                     ui,
                     egui::vec2(rw, 20.0),
                     egui::Button::selectable(sel, RichText::new(short).small()).truncate(),
-                );
-                if edited {
-                    ui.label(
-                        RichText::new("edit")
-                            .small()
-                            .color(rack_kind_color(ui, 3)),
-                    )
-                    .on_hover_text(
-                        "sample edit active \u{b7} saved with the project \
-                         \u{b7} right-click the row > Edit sample to \
-                         adjust or reset",
-                    );
-                }
+                )
+                .on_hover_text(format!(
+                    "{}part of this project (not a rack file) \u{2014} draggable \
+                     \u{b7} right-click to rename / move / delete",
+                    if apath.as_os_str().is_empty() {
+                        String::new()
+                    } else {
+                        format!("{} \u{b7} ", apath.display())
+                    }
+                ));
+                chip.show(ui);
                 b
             })
             .inner;
@@ -39307,12 +39317,7 @@ fn rack_project_row(
         }
         // v29: same management menu as rack rows (the
         // file may live anywhere; move targets are the
-        // PRIMARY folder's sub-folders).
-        let apath = app
-            .assets
-            .get(k)
-            .map(|a| a.path.clone())
-            .unwrap_or_default();
+        // PRIMARY folder's sub-folders.
         if !apath.as_os_str().is_empty() {
             let apdisp = apath.display().to_string();
             dr.context_menu(|ui| {
@@ -39409,17 +39414,6 @@ fn rack_project_row(
                 }
             });
         }
-        row.on_hover_text(format!(
-            "{}part of this project (not a rack file) \u{2014} draggable \
-             \u{b7} right-click to rename / move / delete",
-            if apath.as_os_str().is_empty() {
-                String::new()
-            } else {
-                // v76 R4b: same full-path affordance
-                // the rack rows have.
-                format!("{} \u{b7} ", apath.display())
-            }
-        ));
 }
 
 
@@ -80761,10 +80755,9 @@ mod tests {
         }
         assert_eq!(
             rack.matches("rack_kind_color(").count(),
-            7,
-            "def + badge + section header + projects label + v200 pinned \
-             project-assets header + v202 folder-row edit chip + v202 \
-             project-row edit chip must share the home"
+            6,
+            "def + badge + section header + projects label + pinned \
+             project-assets header + shared sample chip must share the home"
         );
         assert_eq!(
             // v304 retarget (THEME-3): the delete sites read the palette now.
@@ -108151,6 +108144,72 @@ mod tests {
             1,
             "the project-assets row marks its edit too"
         );
+    }
+
+    #[test]
+    fn v1170_rack_distinguishes_saved_keep_pitch_from_active_edits() {
+        let tag = "v1170-rack-keep-pitch";
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        let key = v63_open_editor(&mut app, &ctx, tag);
+        let k = app.assets.iter().position(|a| a.path.to_string_lossy() == key).unwrap();
+        // Render the same asset in both rack sections; this is fixture setup,
+        // not an edit. Both edits below go through the real checkboxes.
+        app.assets[k].project = true;
+        let pristine = app.assets[k].data.clone();
+        let screen = egui::vec2(1440.0, 853.0);
+        let chips = |app: &mut App, label: &str| {
+            v589_se_texts(app, &ctx, screen).into_iter()
+                .filter_map(|(text, rect)| (text == label).then_some(rect.center()))
+                .collect::<Vec<_>>()
+        };
+        assert!(chips(&mut app, "edit").is_empty());
+        let keep_pitch = galley_at_last(&mut app, &ctx, "keep pitch")
+            .expect("editor Keep pitch checkbox").center();
+        click_pt(&mut app, &ctx, keep_pitch);
+        let pref_only = SampleEdit { preserve_pitch: false, ..Default::default() };
+        assert_eq!(app.sample_edits[&key], pref_only, "only Keep pitch changed at unity");
+        assert_eq!(app.assets[k].data, pristine, "preference alone does not edit the audio");
+        assert!(app.status.contains("keep pitch off"), "checkbox must still echo the setting");
+
+        // Keep the floating editor out of the rack's hover hit test.
+        let editor = app.sample_edit_win.take();
+        assert_eq!(chips(&mut app, "v63").len(), 2, "folder and project rows paint");
+        assert!(chips(&mut app, "edit").is_empty(), "preference alone is not an active edit");
+        let prefs = chips(&mut app, "pref");
+        assert_eq!(prefs.len(), 2, "both rack rows show the saved preference");
+        let pref_tip = "Keep pitch is off";
+        for p in prefs {
+            let tips = hover_until_tip(&mut app, &ctx, p, &[pref_tip]);
+            assert!(tips.iter().any(|s| s.contains(pref_tip) && s.contains("only takes effect when stretching")),
+                "both badges must explain the inactive preference: {tips:?}");
+        }
+
+        let dir = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("projects");
+        app.project_dir = dir.display().to_string();
+        app.do_save_now("keep-pitch-pref");
+        let saved = crate::project::load(&crate::project::project_path(&dir, "keep-pitch-pref")).unwrap();
+        assert_eq!(saved.sample_edits[&key], pref_only, "inactive Keep pitch still round-trips on disk");
+
+        app.sample_edit_win = editor;
+        frame(&mut app, &ctx, vec![]);
+        let reverse = galley_at_last(&mut app, &ctx, "reverse").expect("editor Reverse checkbox").center();
+        click_pt(&mut app, &ctx, reverse);
+        assert!(app.sample_edits[&key].reverse, "Reverse was applied through the editor");
+        assert!(!app.sample_edits[&key].preserve_pitch, "the preference is not cleared by a real edit");
+        app.sample_edit_win = None;
+        frame(&mut app, &ctx, vec![moved(egui::pos2(0.0, 0.0))]);
+        for _ in 0..8 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(chips(&mut app, "pref").is_empty());
+        let edits = chips(&mut app, "edit");
+        assert_eq!(edits.len(), 2, "active edit takes precedence in both rack sections");
+        let edit_tip = "sample edit active";
+        for p in edits {
+            let tips = hover_until_tip(&mut app, &ctx, p, &[edit_tip]);
+            assert!(tips.iter().any(|s| s.contains(edit_tip)), "active edit hover: {tips:?}");
+        }
     }
 
     // ============ v204 (MIX-SC-2): mixer-native sidechain ============
