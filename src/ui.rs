@@ -1510,7 +1510,7 @@ struct SeGeom {
     fi_mid: egui::Pos2,
     fo_x: f32,
     fo_mid: egui::Pos2,
-    /// A zero-length fade has no painted or grabbable handle.
+    /// Shape dots require a curve; duration rings stay reachable at zero.
     fi_active: bool,
     fo_active: bool,
     stretch_x: f32,
@@ -1526,7 +1526,7 @@ impl SeGeom {
         // Stagger only when the rings would overlap. Keep x on the time
         // axis, so the displaced ring still drags from its own time.
         let clearance = 2.0 * r + 1.0; // Outer diameters plus the existing 1 pt stroke.
-        let fo_y = if self.fi_active && self.fo_active && (fi_x - fo_x).abs() < clearance {
+        let fo_y = if (fi_x - fo_x).abs() < clearance {
             y + clearance
         } else {
             y
@@ -1540,11 +1540,7 @@ impl SeGeom {
         let frame = self.rect.shrink(SAMPLE_FADE_DOT_R);
         let place = |pos, other| {
             let pos = frame.clamp(pos);
-            let neighbors = [
-                self.fi_active.then_some((fi, SAMPLE_FADE_RING_R)),
-                self.fo_active.then_some((fo, SAMPLE_FADE_RING_R)),
-                other,
-            ];
+            let neighbors = [Some((fi, SAMPLE_FADE_RING_R)), Some((fo, SAMPLE_FADE_RING_R)), other];
             let clearance = |r| r + SAMPLE_FADE_DOT_R + 1.0;
             let clear = |p: egui::Pos2| neighbors.into_iter().flatten()
                 .all(|(c, r)| (c - p).length_sq() >= clearance(r) * clearance(r));
@@ -1565,8 +1561,8 @@ impl SeGeom {
     fn fade_targets(&self) -> impl Iterator<Item = (SeDragKind, egui::Pos2, egui::Color32, bool)> {
         let [fi, fo] = self.fade_endpoints();
         [
-            (self.fi_active, (SeDragKind::FadeIn, fi, COL_SE_FI, true)),
-            (self.fo_active, (SeDragKind::FadeOut, fo, COL_SE_FO, true)),
+            (true, (SeDragKind::FadeIn, fi, COL_SE_FI, true)),
+            (true, (SeDragKind::FadeOut, fo, COL_SE_FO, true)),
             (self.fi_active, (SeDragKind::FadeInShape, self.fi_mid, COL_SE_FI, false)),
             (self.fo_active, (SeDragKind::FadeOutShape, self.fo_mid, COL_SE_FO, false)),
         ].into_iter().filter_map(|(active, target)| active.then_some(target))
