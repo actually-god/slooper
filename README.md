@@ -63,6 +63,11 @@ and a Linux tarball.
   a resizable velocity lane, and per-note pitch curves drawn right on the
   note body (`Z`+drag — 808-style slides, smart-fitted to the fewest
   points); previews through the target track's synth + FX chain.
+- **Custom snap fractions** — snap and quantize to your own grid division:
+  the grid header, the piano roll and the automation manager all carry a
+  `1 / [N]` entry row (N up to 1024); saved fractions appear in every snap
+  and quantize dropdown, survive restarts, and delete with × —
+  [docs/USAGE.md](docs/USAGE.md).
 - **23 bundled effects** — EQ, dynamics, delay/reverb, modulation,
   distortion, pitch and spectral tools, all runtime-compiled, hot-reloadable
   Rust scripts. Write your own with the same ABI.
@@ -97,9 +102,11 @@ and a Linux tarball.
   rounding, text scale) and folds secondary chrome away — flat buttons, one
   accent, quieter hairlines. Pick one in Settings ▸ GUI ▸ ui theme (bundled
   `minimal` and `analog` themes ship with it; `analog` is a warm
-  hardware-console look with textured faders, switch plates, a VU needle and
-  patch cables drawn over the real mixer routing); invalid files are rejected
-  with a stated reason and the built-in look stays — [docs/THEMING.md](docs/THEMING.md).
+  hardware-console restyle — printed-scale faders, pan and mute/solo skins
+  with unity notches, knob faces on every effect parameter row, skinned
+  meters and spectrum, a VU needle and patch cables over the real mixer
+  routing); invalid files are rejected with a stated reason and the built-in
+  look stays — [docs/THEMING.md](docs/THEMING.md).
 - **Bundled TR-808 pack** — 24 one-shots plus an 808-Kit preset, so a drum
   track makes sound on first launch.
 

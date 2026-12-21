@@ -192,7 +192,7 @@ fn kit_map(note: u8) -> (u8, f64) {
         51 => (RIDE, 36.0),
         // Pitched tom fallback: f0 follows the note, quarter-register.
         _ => {
-            let f = (440.0 * (2.0f64).powf((slooper_vnote(note) - 60.0 - 24.0) / 12.0))
+            let f = (slooper_a4_hz() * (2.0f64).powf((slooper_vnote(note) - 60.0 - 24.0) / 12.0))
                 .clamp(55.0, 400.0);
             (TOM, f)
         }

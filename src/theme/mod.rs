@@ -78,7 +78,7 @@ pub enum Base {
 impl Base {
     pub fn visuals(self) -> egui::Visuals {
         match self {
-            Base::Dark => egui::Visuals::dark(),
+            Base::Dark => crate::kit::dark_visuals(),
             Base::Light => crate::kit::light_visuals(),
         }
     }
@@ -1571,7 +1571,7 @@ impl ThemeState {
                 }
                 crate::kit::set_active_palette(None);
             }
-            ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+            ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
             return None;
         }
         let entry = crate::theme::with_entry(id, Entry::clone);
@@ -1625,7 +1625,7 @@ impl ThemeState {
                     }
                     crate::kit::set_active_palette(None);
                 }
-                ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+                ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
                 Some(format!(
                     "theme \"{}\" unavailable — using built-in{}",
                     e.id,
@@ -1640,7 +1640,7 @@ impl ThemeState {
                     }
                     crate::kit::set_active_palette(None);
                 }
-                ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+                ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
                 Some(format!("theme \"{id}\" unavailable — using built-in"))
             }
         }
