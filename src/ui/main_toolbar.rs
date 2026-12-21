@@ -148,6 +148,19 @@ const ACTIONS: &[Action] = &[
         run: App::delete_selection,
     },
     Action {
+        id: "undo",
+        label: "Undo",
+        help: "Undo the latest project edit (clips, tempo, bindings). The piano roll and curve editors keep their own undo.",
+        default_visible: false,
+        paint: paint_undo,
+        // The history pair is a Ctrl/Cmd combo on the rebindable Undo key.
+        shortcut: |app| {
+            app.short_keys[MidiAction::idx(MidiAction::Undo)].map(|k| format!("Ctrl+{}", key_display(k)))
+        },
+        disabled_reason: |app| app.undo_unavailable().then_some("Nothing to undo."),
+        run: App::undo_project,
+    },
+    Action {
         id: "add_lane",
         label: "Add child lane",
         help: "Add a child lane to the selected track. Stacked lanes play additively through the same instrument and effect chain.",
@@ -416,6 +429,18 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([pos2(outer, c.y - 3.5), pos2(outer, c.y + 3.5)], stroke);
     }
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
+}
+
+/// Curved arrow pointing back (left), vector strokes only.
+fn paint_undo(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    let path = [(-6.0, -2.0), (3.0, -2.0), (6.0, 0.0), (6.0, 3.0), (3.0, 5.0), (-2.0, 5.0)];
+    for w in path.windows(2) {
+        p.line_segment([v(w[0].0, w[0].1), v(w[1].0, w[1].1)], stroke);
+    }
+    p.line_segment([v(-6.0, -2.0), v(-3.0, -5.0)], stroke);
+    p.line_segment([v(-6.0, -2.0), v(-3.0, 1.0)], stroke);
 }
 
 /// Two overlapping outlined squares (the front one offset down-right).
