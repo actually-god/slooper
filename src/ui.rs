@@ -12111,9 +12111,17 @@ impl App {
                 if !ui.input(|i| i.pointer.any_down()) {
                     self.se_drag = None;
                 }
-                resp.on_hover_text(
+                let resp = resp.on_hover_text(
                     "drag: fade handles = length \u{b7} dots on the curves = shape \u{b7} strip: grey tick = source end, blue marker = edited end (drag it left to shorten, right / past the edge to lengthen)",
                 );
+                // Use the capture hit-test, including its overlap priority.
+                // Inert canvas leaves the cursor unclaimed.
+                if let Some(kind) = resp.hover_pos().and_then(|pos| se_hit(&geom, pos)) {
+                    ui.ctx().set_cursor_icon(match kind {
+                        SeDragKind::FadeIn | SeDragKind::FadeOut | SeDragKind::Stretch => egui::CursorIcon::ResizeHorizontal,
+                        SeDragKind::FadeInShape | SeDragKind::FadeOutShape => egui::CursorIcon::ResizeVertical,
+                    });
+                }
                 self.se_geom = Some(geom);
                 // ---- precision controls (unchanged contract) ---------------
                 ui.separator();
