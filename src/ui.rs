@@ -35086,12 +35086,8 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
     }
     let now = ui.ctx().input(|i| i.time);
     if pressed && down && app.free_drag.is_none() && !dbl && !btn_hit {
-        // v321: a press held across frames KEEPS its pending record and
-        // its original t0 — the hold timer must not restart every frame a
-        // press event is present (the real app gets ONE press event;
-        // re-injection is the pins' idiom). A press more than
-        // DOCK_CARRY_ARM_PX away from the pending press point is a NEW
-        // press and replaces the record.
+        // v321: a repeated press within DOCK_CARRY_ARM_PX keeps the
+        // original hold timer. A farther press starts a new candidate.
         let same_pending = app.drag_pending.is_some_and(|(_, _, _)| {
             let a = egui::pos2(app.drag_press_pt[0], app.drag_press_pt[1]);
             press_pos.distance(a) <= DOCK_CARRY_ARM_PX
@@ -35803,8 +35799,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
         ApplyLayout(usize),
         Settings(Option<String>),
         Theme,
-        // THEME-3 (v304, design § 6 Wire item 3): appended — the enum is
-        // fn-local, so new rows may only be APPENDED, never inserted.
+        // Theme commands are local to this palette; their enum is not persisted.
         UiTheme(String),
         ReloadThemes,
     }
@@ -35817,9 +35812,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
     for i in 0..win_count(app) {
         let vis = win_visible(app, i);
         let t = win_title(app, i);
-        // Opening a plugin-specific window needs its live target — only
-        // offer what a toggle can honestly deliver (v1081: the Windows
-        // popup roster shares this one predicate).
+        // The Windows popup and the palette both hide closed plugin
+        // windows that cannot be reopened without a live instance (v1083).
         if win_unreachable(app, i) {
             continue;
         }
@@ -36318,14 +36312,9 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                         remember_dock_size(ui, app, *i, ir.response.rect, true);
                     } else {
                         let sized = (wants[n] * scale).max(48.0);
-                        // v49 R4: NO ScrollArea wrap any more. It was a
-                        // pre-v44 hack to stop a top panel sizing to its
-                        // content's DESIRED height; body_clipped now caps
-                        // every docked body to the offered rect. Worse,
-                        // the ScrollArea's own drag sensing sat right on
-                        // the divider seam and ate the resize-handle hit
-                        // — stacked windows then could not be resized AT
-                        // ALL (egui's panel docs call this out by name).
+                        // Leave the divider hit target to Panel::top.
+                        // body_clipped caps the docked body without a competing
+                        // scroll drag (v49_right_stack_divider_roundtrip_both_ways).
                         let rem = (ui.max_rect().max.y
                             - ui.cursor().min.y.max(ui.max_rect().min.y))
                             .max(0.0);
@@ -37277,8 +37266,8 @@ fn roll_segment_hits_rect(a: egui::Pos2, b: egui::Pos2, body: egui::Rect) -> boo
     true
 }
 
-/// The legacy glide lane's sample points, about 1 px apart including both
-/// ends. Notes use continuous intersection instead.
+/// Glide-lane sweep samples include both ends and use ceil(length)
+/// intervals, clamped to 1..=4000. Notes use continuous intersection.
 fn roll_sweep_samples(a: egui::Pos2, b: egui::Pos2) -> Vec<egui::Pos2> {
     let len = (b - a).length();
     let n = (len.ceil() as usize).clamp(1, 4000);
@@ -37536,9 +37525,8 @@ struct RackDirCache {
 }
 
 impl RackDirCache {
-    /// Placeholder slot so the cache Vec stays index-parallel to the rack
-    /// table; always replaced the same frame it is pushed (a placeholder is
-    /// never painted).
+    /// Filler for skipped indices, keeping the cache parallel to the rack.
+    /// Each folder slot is validated before its model is rendered.
     fn empty() -> Self {
         RackDirCache {
             path: String::new(),
@@ -38065,9 +38053,8 @@ pub(crate) fn rack_set_cull_suppressed(v: bool) {
     RACK_CULL_SUPPRESSED.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 #[cfg(test)]
-/// v316: extent markers. The guard is bound ONCE per call — a lock()
-/// temporary in an `if`/`if-let` SCRUTINEE lives through the block, so
-/// re-locking inside deadlocks the test thread (paid for in v316 WIP).
+/// Bind the rack extent guard once. Its mutex is not reentrant, and an
+/// `if let` scrutinee can keep the guard alive through the branch.
 #[cfg(test)]
 pub(crate) fn rack_mark_top(path: &str, y: f32) {
     let mut m = rack_extent();
@@ -38129,9 +38116,8 @@ fn rack_win_scrolled(ui: &mut egui::Ui, app: &mut App) {
     });
 }
 
-/// The asset rack: folders (primary first = recordings land there), one
-/// draggable row per audio file, project-only assets below, and the
-/// selected-asset toolbar (quantize / trim / remove).
+/// The asset rack: pinned project assets, folder trees and the selected
+/// asset toolbar. Folder rows mark the resolved recordings target.
 fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     // v211 (card t_e2a4aebd): live refresh — a throttled disk-state poll so
     // files copied in from outside (and takes/renders committed this
@@ -38542,13 +38528,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                     .color(crate::kit::active_palette().danger),
                             );
                         }
-                        // v29: sub-folders in DISPLAY order (user order
-                        // first, new ones alphabetically) — v237: served
-                        // from the CACHED view model, rebuilt only when
-                        // (path, rack_files_gen, rack_dirorder_gen) move.
-                        // In the PRIMARY folder the FIRST entry is the
-                        // recordings target (see `record_dir`) and keeps
-                        // the '*' marker.
+                        // v237: the cached model uses the user's subfolder
+                        // order, then sorts new entries alphabetically.
                         // The gen key must be the value the SNAPSHOT was
                         // taken with: a v288 write-site prune lands INSIDE
                         // the frame (a drag drop moves files mid-paint) and
@@ -38592,16 +38573,10 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         let cache = &tree_cache[fi];
                         let dirs: &[String] = &cache.dirs;
                         let kind_of = rack_kind_of;
-                        // v30 R2: sub-folders NEST two levels deep —
-                        // "kringle/dry" renders as a child group under a
-                        // single "kringle" parent header instead of a flat
-                        // row of siblings. The parent collapses its entire
-                        // subtree; files directly inside the parent get
-                        // their own rows under it. The first entry of the
-                        // display order is the recordings target and keeps
-                        // the '*' marker — v50 R5: the marker now simply
-                        // marks whichever folder `record_dir()` resolves to
-                        // (explicit target included).
+                        // Parents can have their own file rows as well as
+                        // child groups. Collapsing a parent hides both. The
+                        // recordings marker comes from record_dir(), not
+                        // from a folder's position in the tree.
                         // Shared tree renderer for both grouping modes.
                         // v237: `slot` picks which files of a group get rows
                         // — 0 = every kind (folder view), 1..=3 = kind
@@ -38837,9 +38812,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 open
                             };
                             for g in cache.groups.iter() {
-                                // v237: every number and index list below
-                                // is baked in rack_tree_model — this pass
-                                // renders, it no longer searches `files`.
+                                // Use the cached membership flags and row
+                                // indices; `files` supplies the row data.
                                 if !g.any[slot as usize] {
                                     continue;
                                 }
@@ -39029,9 +39003,8 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         app.status = format!("rack folder removed \u{b7} {gone}");
                         app.save_config();
                     }
-                    // v29: apply a sub-folder reorder and persist it — this
-                    // is the "the session saves your sub-folder setup" half;
-                    // the primary TOP sub-folder is the recordings target.
+                    // Apply and persist the reorder. The first primary
+                    // subfolder is the implicit recordings target.
                     if let Some((folder, dir, dlt)) = fold {
                         let pref = app
                             .rack_dir_order
@@ -39720,9 +39693,7 @@ fn paint_spectrum(
             txt,
         );
     }
-    // v163: constant strings (the old per-frame format! made the paint
-    // path allocate for text that never changes — `v163_paint_path_
-    // never_allocates` forbids it).
+    // Static tick labels avoid per-frame number formatting.
     let db_lines: &[(&str, f32)] = if rect.height() >= 120.0 {
         &[("-30 dB", -30.0f32), ("-60 dB", -60.0), ("-90 dB", -90.0)]
     } else {
@@ -39750,21 +39721,10 @@ fn paint_spectrum(
             );
         }
         Some(m) => {
-            // v163 (card t_5cf0f288): the equal-per-octave display
-            // projection lives in `MasterMeter::disp_db`/`disp_pk` — the
-            // UI pump computes it ONCE per frame (`refresh_display`) and
-            // BOTH trace modes paint from that one seam: identical SOURCE
-            // by construction, and this paint path allocates
-            // nothing (the old per-frame coldb/colpk scratch vecs lived
-            // right here). v162 R2/R3 — equal-per-octave cells with
-            // uniform on-screen spacing, max-hold + nearest-bin
-            // fallback — is unchanged; it now happens upstream, once,
-            // not per mode. v185 (card t_07b9213f): LINE additionally
-            // paints the smoothed COPY (`line_db`/`line_pk`) the same
-            // refresh_display seam fills — POINTS keeps the RAW
-            // projection (unchanged look), LINE stops rendering the raw
-            // max-hold spikes / sub-bin plateaus the spline only could
-            // faithfully reproduce.
+            // refresh_display prepares both projections for this frame.
+            // POINTS paints the raw max-hold cells; LINE paints the
+            // smoothed cells, with one batched mesh per curve
+            // (v329_line_mode_curve_batched_single_mesh).
             let npts = crate::meter::DISPLAY_POINTS;
             if m.disp_db.len() == npts
                 && m.disp_pk.len() == npts
@@ -39827,8 +39787,8 @@ fn spec_color(pal: &crate::kit::Palette, db: f32) -> Color32 {
 /// `pitch − 1` px with a 1 px gap — the parametric EQ analyser's visual
 /// language. Skips bars deeper than −118 dB; the pale peak cap rides
 /// more than 1.5 dB above the bar top, the same rule as pre-v274.
-/// Allocation-free: the nested scan visits every cell exactly once, no
-/// scratch (`v163_paint_path_never_allocates`).
+/// The scan reads the projection directly into bar geometry; it needs
+/// no intermediate cell vector. The emitted meshes own their buffers.
 fn paint_trace_points(
     p: &egui::Painter,
     rect: egui::Rect,
@@ -39858,7 +39818,7 @@ fn paint_trace_points(
         let c0 = crate::meter::spec_bar_first_cell(j, npts, n_bars);
         let c1 = crate::meter::spec_bar_first_cell(j + 1, npts, n_bars);
         if c0 >= c1 {
-            continue; // empty bar (only possible when n_bars > npts)
+            continue; // empty cell range
         }
         let mut db = f32::MIN;
         let mut pk = f32::MIN;
@@ -39967,9 +39927,9 @@ const BEZIER_SUBDIV: usize = 8;
 /// gradient stays the shared [`spec_color`] rule).
 ///
 /// v329 (card t_b8e71eeb): BATCHED — the v328 audit measured this loop
-/// pushing ONE `Shape::CubicBezier` per cell pair (1023/curve, 2046/
-/// frame in LINE mode, a third when hold rides), each flattened and
-/// stroke-tessellated separately under the llvmpipe CPU path: +5-6
+/// pushing one Bézier shape per cell pair (1023 per curve, 2046 for
+/// trace and peak hold), then flattening and tessellating these
+/// individually under the llvmpipe CPU path: +5-6
 /// ms/frame over POINTS. The curve is now ONE `Shape::Mesh`: the SAME
 /// control points, the SAME cubic sampled at [`BEZIER_SUBDIV`] steps,
 /// every sample expanded into a stroke cross-section (±width/2
@@ -40123,12 +40083,9 @@ const MIX_COL_GAP: f32 = 8.0;
 /// widest row fits a 296pt natural width PROBE-MEASURED at worst-case
 /// content (synth slot + GUI + both badges + +/- + counter).
 const MIX_STRIP_CONTENT_W: f32 = 296.0;
-/// v218 (MIX-DENSE): the strip fills ANY height with no dead band:
-/// 6 rows (header / vol / gain / pan / chain / tail); row_h = clamp((h -
-/// 5*GAP_MIN)/6, MIN, MAX), leftover becomes uniform gaps (capped
-/// GAP_MAX; taller strips center). At the 96pt floor this yields row_h
-/// ~15pt — every control paints at the floor, which is what retired the
-/// "… more" fold (R1).
+/// Default strip row height. Only layout.scale_interactables grows and
+/// centers the six-row stack; the default remains top-anchored
+/// (v327_strip_controls_keep_fixed_rects_across_track_heights).
 const MIX_STRIP_ROW_MIN_H: f32 = 15.0;
 const MIX_STRIP_ROW_MAX_H: f32 = 26.0;
 const MIX_STRIP_GAP_MIN: f32 = 4.0;
@@ -40160,12 +40117,9 @@ const MIX_STRIP_POLY_W: f32 = 38.0;
 /// long device names clip inside this slot (v87 pre-paint probe +
 /// full-identity hover, unchanged).
 const MIX_STRIP_SYNTH_W: f32 = 56.0;
-/// v184: fixed flow rows ABOVE the mix-page faders (probe: EXACTLY 60.0
-/// pt at every viewport height — headers + rec/mute row + labels +
-/// spacing) and the v99 reserve BELOW them. The fader budget becomes
-/// `(viewport - top - reserve)` — identical to today's
-/// `available_height() - reserve` while unscrolled, but scroll-stable:
-/// a per-column vertical shift must not resize faders mid-gesture.
+/// Reserved row space before and after the column faders. The theme's
+/// proportional layout budgets from the viewport rather than the flow
+/// cursor so scrolling a column does not resize its faders.
 const MIX_COL_FH_TOP: f32 = 82.0; // v215: +22 for the SOLO row (v204 row-bump precedent)
 const MIX_COL_FH_RESERVE: f32 = 180.0; // v204: +22 for the SC row (v197 route-row precedent)
 // v327 (card t_ef7c20a4) FIXED-INTERACTABLES: the mix-column fader's
@@ -40187,9 +40141,6 @@ const MIX_COL_FADER_H: f32 = 100.0;
 /// floor — the content minimum is honest again (82 + 100 + 180 = 362).
 const MIX_COL_MIN_H: f32 = MIX_COL_FH_TOP + MIX_COL_FADER_H + MIX_COL_FH_RESERVE;
 
-// v260 (SC-LISTEN): sc_pan_text (v99 send-pan "L40"/"C"/"R40" readout)
-// was REMOVED together with the sender-side send/pan rows.
-
 /// v68: screen rects the mix page painted THIS frame (the v63 SeGeom
 /// pattern): pins hit-test exact column rects instead of guessing.
 /// Length ALWAYS equals `n_tracks` — columns scrolled off carry
@@ -40200,10 +40151,7 @@ struct MixGeom {
     fader: Vec<egui::Rect>,
     gain: Vec<egui::Rect>,
     pan: Vec<egui::Rect>,
-    // v260 (SC-LISTEN): send_gain/send_pan rects retired with the v99 rows.
-    // v331 (THEME-7): the T4 anchor registry — per-track recorded rects.
-    // Length ALWAYS equals `n_tracks` for the mix-page vecs; off-screen
-    // entries carry `Rect::NOTHING` so callers index by track.
+    // Theme anchors indexed by track; off-screen entries use Rect::NOTHING.
     column: Vec<egui::Rect>,
     strip: Vec<egui::Rect>,
     /// v358 (ANALOG-2): the patch-cable jack plates, one per track in
@@ -40219,9 +40167,9 @@ struct MixGeom {
     /// v331: fx-chain param-row rects, recorded by params_body.
     /// v711: (owning track, kind 0 slider / 1 picker, norm 0..1, rect).
     param_rows: Vec<(u16, u8, f32, egui::Rect)>,
-    /// v331: master-section rects. Schema surfaces for now — recording
-    /// is a follow-up; until then their anchors drop (the hidden-surface
-    /// rule, § 11.6).
+    /// The MASTER OUT meter and fader record these theme anchors when painted.
+    /// The next frame starts with Rect::NOTHING, so closing the panel leaves
+    /// neither anchor behind (v1176_master_anchors_follow_panel_visibility_across_float).
     master_meter: egui::Rect,
     master_fader: egui::Rect,
 }
@@ -40251,11 +40199,9 @@ impl Default for MixGeom {
 /// chips. Every control rides the SAME setter / display / hover sources
 /// as the dock strips (goal 3 parity). NO master column: MASTER OUT is
 /// the only master section (AGENT-GUIDE rule).
-/// v184 (MIX-SCR-1): ONE renderer for the scroll-mode button — the
-/// mix-page header row hosts it (the mixer's one always-painted header;
-/// the docked MIXER strips follow the same global mode), SETTINGS
-/// mirrors the choice as a checkbox, and every entry point rides the
-/// ONE `set_mixer_scroll_linked` seam (state + save + echo).
+/// The scroll-mode toggle changes the same persisted setting as Settings
+/// via set_mixer_scroll_linked. The docked column header hosts it when
+/// wide enough; the column body is the fallback (v455).
 /// v455 (card t_aeba5266): the reserved slot width of the mixer's
 /// scroll-mode toggle — the wider of its two labels, formerly a literal
 /// inside `mix_scroll_mode_toggle`. ONE home read by the toggle's
@@ -40828,23 +40774,9 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         ui.spacing_mut().item_spacing.x = 6.0;
         [52.0, 36.0].map(|width| ui.allocate_space(egui::vec2(width, 12.0)).1)
     }).inner;
-    // Reserve the rows that come AFTER the faders: dB readouts (14) +
-    // pan slider (18) + pan readout (14) + send gain row (18) + send pan
-    // row (18) [v99] + chips (20) + route row (18) [v197] + spacing slack.
-    // v184 (MIX-SCR-1): faders budget from the VIEWPORT height (row_h),
-    // not the flow cursor: with the per-column vertical scroll the rect
-    // starts above the viewport and grows, so available_height() would
-    // resize faders mid-gesture. The flow above the faders is FIXED at
-    // MIX_COL_FH_TOP (probe-verified 60.0 pt at every viewport), so
-    // unscrolled this is identical to the old `avail - reserve` formula.
-    // v327 (card t_ef7c20a4) FIXED-INTERACTABLES: the fader's flow reserve
-    // is a CONSTANT — MIX_COL_FADER_H, the length egui actually paints a
-    // vertical slider at (Spacing::slider_width). The rows below the fader
-    // keep their position at every page height; a taller page grows the
-    // blank below the column. The v184 viewport-budget reserve survives
-    // ONLY behind layout.scale_interactables (theme opt-in); the v184
-    // scroll contract (vover from MIX_COL_MIN_H) now budgets the DRAWN
-    // fader, so the old sub-362px overlap band is gone.
+    // The default fader keeps its drawn height. A theme can opt into
+    // proportional scaling based on the viewport, not available_height():
+    // the column's flow rect grows when scrolled, but the viewport does not.
     let fh = if crate::theme::scale_interactables() {
         (view_h - MIX_COL_FH_TOP - MIX_COL_FH_RESERVE).clamp(MIX_COL_FADER_H, 360.0)
     } else {
@@ -40964,10 +40896,8 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             .selectable(false),
         );
     });
-    // ---- v260 (SC-LISTEN): the v99 sender `send`/`s-pan` rows are ----
-    // REMOVED here (listen-only model, docs/SIDECHAIN.md). The column
-    // keeps only the consumer-side SC control; `v260_sc_no_sender_rows_`
-    // `paint` pins the negative.
+    // Sidechain controls are receiver-side only (docs/SIDECHAIN.md;
+    // v260_sc_no_sender_rows_paint covers both mixer surfaces).
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         // v555 (card t_1d9ec2bf): the column's FX / synth entries wear the
@@ -41009,7 +40939,6 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.fader.push(rv.rect);
     app.mix_geom.gain.push(rg.rect);
     app.mix_geom.pan.push(rp.rect);
-    // v260 (SC-LISTEN): send_gain/send_pan geometry retired with the rows.
     // v331 (THEME-7): paint-only skin seams over the vol + gain faders —
     // the base widgets keep hit-testing, ranges and hover text (AC4).
     if crate::theme::active_skins().is_some() {
@@ -41025,12 +40954,6 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         app.skin_seam(ui, "fader", rg.rect, true, app.seam_vars_for(t, gn, crate::theme::overlay::SEAM_KIND_GAIN, &rg));
     }
 }
-
-// v277 (card t_e780ec9c): v253's 26 px header-band constant is RETIRED —
-// the link toggle moved to the window header (docked: the docked_head
-// widget beside "float"; floating: the title-bar chip beside the v44 dock
-// button), so the body reserves no band. The tied-mode band below stays as
-// the grid-anchored hiding backdrop; independent strips use the full panel.
 
 /// v279 (card t_b3777f34): the mixer's vertical scrollbar at FULL reveal
 /// — the main GUI's floating-scroll-bar width (egui 0.36
@@ -41233,16 +41156,9 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     };
     let scroll_y = if tied { app.vscroll } else { free_scroll };
     let mut y = top - scroll_y;
-    // Master strip in the header band: from the panel header down
-    // to where the track stack begins — the band level with the
-    // timeline grid header. v44 R4: the band is now EMPTY — the old
-    // embedded master strip duplicated the MASTER OUT window (volume,
-    // meter, loudness twice). The band keeps its opaque backdrop: it
-    // hides track strips scrolling up through the header area.
-    // v277 (card t_e780ec9c): the band's v253 toggle floor is GONE — in
-    // tied mode it stays the grid-anchored hiding backdrop; independent
-    // mode has no band at all (strips start at the panel top), so the
-    // clip shrink below backs the strips themselves.
+    // In tied mode this backdrop covers strips scrolling behind the
+    // grid header. Independent strips start at the panel top and need
+    // no header band (v277_band_retired_and_chip_geometry_single_source).
     let band_bottom = top.max(base.min.y);
     if band_bottom - base.min.y > 24.0 {
         let band = egui::Rect::from_min_max(
@@ -41364,12 +41280,6 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     cable_drag::cable_drag_pass(ui, app, false);
         },
     );
-    // v277 (card t_e780ec9c): the link toggle's body scope is GONE — the
-    // toggle moved to the window header (docked: the docked_head widget
-    // next to "float"; floating: the title-bar chip beside the v44 dock
-    // button). The old header band left NO placeholder behind:
-    // independent strips start at the panel top, tied strips at the grid
-    // anchor.
     // v254 (card t_2408681d): the mixer's OWN vertical scrollbar, drawn
     // LAST (owns its pixels over the scrolling strips, the v253/v89 house
     // law). Until now the shared scroll position was reachable only by
@@ -41477,11 +41387,9 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
         }
         app.mix_sb_rect = vbar;
     }
-    // v541 (card t_1a87f830): the strip view's HORIZONTAL bar. Below
-    // MIX_STRIP_CONTENT_W the strips scroll sideways (v184) but only by
-    // shift+wheel — nothing visible. Same floating chrome on the bottom
-    // edge (dormant = invisible, so it overlays like egui's own floating bar);
-    // it stops short of the vertical bar's gutter.
+    // Below MIX_STRIP_CONTENT_W the horizontal bar gives the same
+    // offset as shift+wheel a drag target. Its dormant chrome overlays
+    // the strips, stopping short of the vertical bar's gutter.
     app.mix_hsb_rect = egui::Rect::NOTHING;
     if hover_w > 0.01 {
         let hbar = egui::Rect::from_min_max(
@@ -41723,12 +41631,8 @@ fn route_hover(app: &App, t: usize) -> String {
     )
 }
 
-/// v197 (MIX-RT-2): the ONE destination-item list (Master first, then
-/// every other live track, § 10) — shared by the Route popup AND the
-/// dock strip's "… more" fold section so the surfaces cannot drift.
-/// (A nested `Popup::menu` inside another popup does NOT survive — the
-/// child tears both down the frame it opens; the fold hosts the items
-/// inline instead, like the sliders it already hosts.)
+/// Shared Route popup contents: None, Master, then the other tracks.
+/// The strip and column buttons open this same list.
 fn route_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // v254 (§ 7 amendment): the nowhere choice — selected exactly while
     // the destination set is empty, one click clears everything. Listed
@@ -41855,16 +41759,8 @@ fn route_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32, trailing: f3
     }
 }
 
-// v218 (MIX-DENSE): `route_compact` RETIRED — the five-row law paints the
-// full Route control on EVERY strip including the 96pt floor, so the
-// height-driven compact tier (v197) has no reachable state left. The
-// at-a-glance badge law now holds UNCONDITIONALLY.
-
-// ---- v204 (MIX-SC-2): the SC popup family — the track-level sidechain ----
-// editor, relocated from the MIXER CHAIN window (an effects-window editor
-// for mixer state). Same at-a-glance/badge/fold behavior as the v197 Route
-// family, same t_d4479e3d item language; the popup NEVER shows or mutates
-// routing (docs/MIXER-ROUTING.md § 9-10: a route never implies a key).
+// The mixer strip and column share the sidechain popup. Routing is
+// independent: a route never implies a key (docs/MIXER-ROUTING.md § 9–10).
 
 /// v204: "T2 + T4" for a source mask (self bit never stored — the seams
 /// clear it; the `T{r}` receiver is NOT part of the string).
@@ -42131,9 +42027,6 @@ fn sc_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32, trailing: f32) 
     }
 }
 
-// v218 (MIX-DENSE): `sc_compact` RETIRED — the SC row is unconditional
-// on every strip (route_compact precedent, same law).
-
 /// v387 (card t_b470fb82, law 6): the ONE per-effect key row (slot `k` of
 /// track `t` listens to source track `s`) — shared by the strip SC
 /// popup's per-effect scope and the cable-drag chooser. Returns true when a
@@ -42187,21 +42080,10 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
     let nl = app.arr.tracks[t].lanes.len();
     let clips: usize = app.arr.tracks[t].lanes.iter().map(|l| l.clips.len()).sum();
-    // v218 (MIX-DENSE): the row law fills the strip with NO dead band:
-    // header / vol / gain / pan / tail, +1 conditional chain row when
-    // slots are loaded (see the const home). The old room/92/70 ladder
-    // and the "… more" fold are RETIRED — every control paints on
-    // EVERY strip, at the 96pt floor too (AC: none tooltip-only).
-    // v327 (card t_ef7c20a4) FIXED-INTERACTABLES overrules the "no dead
-    // band" half ONLY: the row geometry is now CONSTANT (the floor
-    // tokens — every control already paints at them on the 96pt floor),
-    // TOP-ANCHORED (pad = 0), so resizing the track (or the dock) grows
-    // just the blank BELOW the stack and never moves or resizes a
-    // control. The v218 floor guarantee stays INTACT: below the natural
-    // stack the gap compresses exactly as the v218 law did (row_h clamps
-    // at the floor there too), so the 96pt band is byte-identical. A
-    // theme can opt back into the proportional law with
-    // layout.scale_interactables.
+    // Six rows: header, vol, gain, pan, chain, and tail. The chain row
+    // always includes its opener, even with no slots loaded. By default
+    // keep row height fixed and put surplus space below the stack; only
+    // the theme's layout.scale_interactables opt-in grows and centers it.
     let sh_h = strip_rect.height();
     let rows = 6.0;
     let scale = crate::theme::scale_interactables();
@@ -42363,17 +42245,8 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         }) {
             app.skin_label(ui, rec_resp.rect, rec_lbl);
         }
-        // v52 R4: RECORD GROUP membership (joined tracks arm/stop together
-        // via the top-bar master; the loop "l" selector below is LINKED
-        // across members). v171: the strip "G" checkbox is RETIRED — the
-        // head menu carries join/leave for the whole selection, and the
-        // v94 selection-join seam is the single entry point.
-        // v218 (MIX-DENSE): the source checkboxes are compact TOGGLE
-        // BUTTONS (14pt) — a checkbox box is wider than its glyph and
-        // reads weak gray on the dark strip; the selectable button
-        // carries the accent fill (state readable at a glance) and the
-        // hover texts are UNCHANGED. Mutability flows through a flag
-        // table because the loop owns the glyph/hover pairs.
+        // These four compact toggles select which sources REC arms.
+        // Record group membership is managed separately in the track head menu.
         let mut src = app.rec_src[t];
         let mut sf = [src.audio, src.preview, src.midi, src.auto];
         let mut src_chg = false;
