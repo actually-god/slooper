@@ -18,7 +18,7 @@ fn v1146_stretch_rig(tag: &str) -> (App, egui::Context, u32, String) {
     app.assets[id as usize].data = vec![0.0; 48_000].into();
     // A trimmed clip: the duration captions describe the whole asset.
     app.arr.tracks[0].lanes[0].clips[0].cut = 12_000;
-    assert!(galley_at(&mut app, &ctx, "edited 1.00s").is_none(), "stretch is opt-in");
+    assert!(galley_at(&mut app, &ctx, "edited 1.00 s").is_none(), "stretch is opt-in");
     let anchor = v1105_sample_anchor(&mut app, &ctx);
     v1105_secondary_click(&mut app, &ctx, anchor);
     v1146_stretch_click(&mut app, &ctx, "Stretch");
@@ -39,8 +39,8 @@ fn v1146_stretch_type(app: &mut App, ctx: &egui::Context, old: &str, new: &str) 
 #[test]
 fn v1146_sample_stretch_round_trips_between_header_and_editor() {
     let (mut app, ctx, id, key) = v1146_stretch_rig("v1146-stretch-sync");
-    v1146_stretch_point(&mut app, &ctx, "source 1.00s");
-    v1146_stretch_point(&mut app, &ctx, "edited 1.00s  ×1.00 = source");
+    v1146_stretch_point(&mut app, &ctx, "source 1.00 s");
+    v1146_stretch_point(&mut app, &ctx, "edited 1.00 s = source · no stretch");
     v1146_stretch_click(&mut app, &ctx, "keep pitch");
     assert!(!app.sample_edits[&key].preserve_pitch);
     assert!(app.status.contains("keep pitch off"));
@@ -48,12 +48,12 @@ fn v1146_sample_stretch_round_trips_between_header_and_editor() {
     assert_eq!(app.sample_edits[&key].stretch, 0.50);
     assert_eq!(app.assets[id as usize].data.len(), 24_000);
     assert!(app.status.contains("stretch ×0.50"));
-    v1146_stretch_point(&mut app, &ctx, "edited 0.50s  ×0.50");
+    v1146_stretch_point(&mut app, &ctx, "edited 0.50 s · stretch ×0.50");
 
     v1146_stretch_click(&mut app, &ctx, "Edit sample");
     assert_eq!(app.sample_edit_win.as_deref(), Some(key.as_str()));
     let (texts, _) = v592_items(&mut app, &ctx, egui::vec2(1440.0, 853.0));
-    for text in ["source 1.00s", "edited 0.50s  ×0.50", "0.50", "keep pitch"] {
+    for text in ["source 1.00 s", "edited 0.50 s · stretch ×0.50", "0.50", "keep pitch"] {
         assert!(texts.iter().any(|(s, r, clip)| s == text && clip.contains(r.center())), "editor: {text}");
     }
     // The editor click must start from the header's off value, not a local default.
@@ -68,9 +68,9 @@ fn v1146_sample_stretch_round_trips_between_header_and_editor() {
 
     // WSOLA's frame/hop granularity need not produce exactly 72,000 samples.
     // Both surfaces report the actual rendered length, not source × ratio.
-    let edited = format!("edited {:.2}s  ×1.50", rendered_len as f64 / 48_000.0);
+    let edited = format!("edited {:.2} s · stretch ×1.50", rendered_len as f64 / 48_000.0);
     let texts = v589_se_texts(&mut app, &ctx, egui::vec2(1440.0, 853.0));
-    for text in ["source 1.00s", &edited] {
+    for text in ["source 1.00 s", &edited] {
         assert_eq!(texts.iter().filter(|(s, _)| s == text).count(), 2, "header and editor paint {text}");
     }
     assert_eq!(texts.iter().filter(|(s, _)| s == "1.50").count(), 2, "the numeric ratio is shared too");
@@ -99,15 +99,15 @@ fn v1146_sample_stretch_picker_preserves_the_edit() {
     assert_eq!(app.sample_edits[&key], edit, "right-clicking the rail is not a ratio edit");
     v1146_stretch_click(&mut app, &ctx, "Keep pitch");
     assert!(galley_at(&mut app, &ctx, "keep pitch").is_none());
-    v1146_stretch_point(&mut app, &ctx, "edited 0.75s  ×0.75");
+    v1146_stretch_point(&mut app, &ctx, "edited 0.75 s · stretch ×0.75");
     v1146_stretch_click(&mut app, &ctx, "Stretch");
-    assert!(galley_at(&mut app, &ctx, "edited 0.75s").is_none());
+    assert!(galley_at(&mut app, &ctx, "edited 0.75 s").is_none());
     v1146_stretch_click(&mut app, &ctx, "Keep pitch");
     v1146_stretch_click(&mut app, &ctx, "Stretch");
     assert_eq!(app.sample_edits[&key], edit);
     assert!(std::sync::Arc::ptr_eq(&audio, &app.assets[id as usize].data));
     v1146_stretch_point(&mut app, &ctx, "0.75");
-    v1146_stretch_point(&mut app, &ctx, "edited 0.75s  ×0.75");
+    v1146_stretch_point(&mut app, &ctx, "edited 0.75 s · stretch ×0.75");
     v1146_stretch_point(&mut app, &ctx, "keep pitch");
 }
 
@@ -129,7 +129,7 @@ fn v1146_sample_stretch_wraps_at_the_docked_minimum() {
         .unwrap_or_else(|| panic!("missing {label:?} at minimum window size")).1;
     let clip_fade = find("fade out");
     let edit_sample = find("Edit sample");
-    for label in ["stretch", "1.00", "×", "source 1.00s", "edited 1.00s  ×1.00 = source", "keep pitch"] {
+    for label in ["stretch", "1.00", "×", "source 1.00 s", "edited 1.00 s = source · no stretch", "keep pitch"] {
         let rect = find(label);
         assert!(rect.min.x >= ruler.min.x - 0.5 && rect.max.x <= dock_x + 0.5 && rect.max.y <= ruler.min.y,
             "{label:?} clipped or overlaps the dock/ruler: {rect:?}, dock={dock_x}, ruler={ruler:?}");
