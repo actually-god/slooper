@@ -23,6 +23,7 @@ pub(super) struct Tool {
 
 enum ToolDraw {
     Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
+    EnvelopeAdsr,
     Export,
 }
 
@@ -50,6 +51,27 @@ pub(super) const TOOLS: &[Tool] = &[
         help: "Fade down at the end of the sample (not a clip fade)",
         width: Some(crate::kit::SAMPLE_FADE_TOOL_W),
         draw: ToolDraw::Edit(|ui, ed| fade_out(ui, ed, "sample fade out")),
+    },
+    Tool {
+        id: "envelope_adsr",
+        label: "ADSR",
+        help: "Edit the recording's attack, decay, sustain and release in a popup",
+        width: None,
+        draw: ToolDraw::EnvelopeAdsr,
+    },
+    Tool {
+        id: "envelope_curve",
+        label: "Curve",
+        help: "Choose the recording's envelope ramp shape",
+        width: Some(crate::kit::CLIP_SLIDER_W),
+        draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::curve(ui, ed, "curve: ")),
+    },
+    Tool {
+        id: "envelope_auto",
+        label: "Auto",
+        help: "Restore the recording's automatic envelope",
+        width: None,
+        draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::auto(ui, ed, "env auto")),
     },
     Tool {
         id: "save-as-new-asset",
@@ -189,34 +211,57 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
 
 /// Draw the enabled tools for this asset. Values commit through `se_commit`;
 /// export uses its own action. A right-click opens the toolbar checklist.
-pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
+pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
             continue;
         }
-        let ToolDraw::Edit(draw) = tool.draw else {
-            right |= header_export(ui, app, key, asset_name, fence);
-            continue;
-        };
         let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
-        // A composite renderer may open its own horizontal UI. Reserve its
-        // cell before calling it, so its children move to the next row as
-        // a unit rather than growing the strip past the dock edge.
-        let r = if let Some(width) = tool.width {
-            let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
-            ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                draw(ui, &mut ed)
-            }).inner
-        } else {
-            draw(ui, &mut ed)
+        let r = match tool.draw {
+            ToolDraw::Edit(draw) => {
+                // Reserve a composite's cell so it wraps as a unit before drawing.
+                if let Some(width) = tool.width {
+                    let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
+                    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        draw(ui, &mut ed)
+                    }).inner
+                } else {
+                    draw(ui, &mut ed)
+                }
+            }
+            ToolDraw::EnvelopeAdsr => adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key),
+            ToolDraw::Export => {
+                right |= header_export(ui, app, key, asset_name, fence);
+                continue;
+            }
         };
-        right |= r.secondary_clicked();
+        // Disabled tools (e.g. already-auto) can still open the checklist.
+        right |= r.secondary_clicked() || (!r.enabled() && r.contains_pointer()
+            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
         if r.changed() {
             app.se_commit(key, ed, false);
         }
     }
     right
+}
+
+fn adsr_popup(ui: &mut Ui, ed: &mut SampleEdit, data: &[f32], sample_rate: u32, key: &str) -> Response {
+    use super::sample_envelope_controls;
+    let mut r = ui.button("ADSR").on_hover_text("Edit attack, decay, sustain and release for this recording");
+    let before = ed.clone();
+    Popup::menu(&r)
+        .id(r.id.with(key))
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let (attack, release) = super::se_auto_env(data, sample_rate.max(48_000) as f64, ed);
+            sample_envelope_controls::ads(ui, ed, attack);
+            sample_envelope_controls::release(ui, ed, release);
+        });
+    if *ed != before {
+        r.mark_changed();
+    }
+    r
 }
 
 /// The right-click checklist. Anchored on the group's caption (always
