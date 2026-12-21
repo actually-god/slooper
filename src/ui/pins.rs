@@ -88,3 +88,4 @@
 #[path = "v1160_zero_fade_tests.rs"] mod v1160_zero_fade_pins;
 #[path = "v1161_sample_grip_hover_tests.rs"] mod v1161_sample_grip_hover_pins;
 #[path = "v1162_stretch_pending_tests.rs"] mod v1162_stretch_pending_pins;
+#[path = "v1165_clip_property_units_tests.rs"] mod v1165_clip_property_units_pins;

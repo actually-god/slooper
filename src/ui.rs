@@ -43801,20 +43801,27 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
         ));
         // gain, in dB (the house convention: everything the user edits is dB)
         let mut db: f32 = (20.0f32 * cl.gain.max(1e-4).log10()).clamp(-60.0, 12.0);
-        // Reserve the complete rail + value field + label before wrapping,
-        // not just the rail: add_sized is a layout offer, not a hard cap.
-        let slider_size = |ui: &egui::Ui, label: &str| {
+        // Budget the rail, padded value (including its unit), and label as
+        // one wrap cell: add_sized is a layout offer, not a hard cap.
+        let db_unit = " dB";
+        let ms_unit = " ms";
+        let slider_size = |ui: &egui::Ui, label: &str, widest_number: &str, unit: &str| {
             let sp = ui.spacing();
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            let label_w = ui.painter().layout_no_wrap(label.to_owned(), font, ui.visuals().text_color()).size().x;
-            let w = sp.slider_width + sp.interact_size.x + 2.0 * sp.item_spacing.x + label_w;
+            let width = |text: &str, style: &egui::TextStyle| {
+                ui.painter().layout_no_wrap(text.to_owned(), style.resolve(ui.style()), ui.visuals().text_color()).size().x
+            };
+            // egui's DragValue paints number and suffix as separate atoms.
+            let value_w = (width(widest_number, &ui.style().drag_value_text_style)
+                + width(unit, &egui::TextStyle::Button) + 2.0 * sp.button_padding.x).max(sp.interact_size.x);
+            let w = sp.slider_width + value_w + 2.0 * sp.item_spacing.x + width(label, &egui::TextStyle::Body);
             [w.max(crate::kit::CLIP_SLIDER_W), crate::kit::CLIP_SLIDER_H]
         };
         let before_g = db;
         let r = ui.add_sized(
-            slider_size(ui, "gain"),
+            slider_size(ui, "gain", "-59.5", db_unit),
             crate::kit::filled_slider(&mut db, -60.0..=12.0)
                 .text("gain")
+                .suffix(db_unit)
                 .step_by(0.5),
         );
         r.clone().on_hover_text(
@@ -43837,9 +43844,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
             let mut ms = cur as f64 * 1000.0 / sr;
             let before_f = ms;
             let r = ui.add_sized(
-                slider_size(ui, label),
+                slider_size(ui, label, "5000", ms_unit),
                 crate::kit::filled_slider(&mut ms, 0.0..=5000.0)
                     .text(label)
+                    .suffix(ms_unit)
                     .step_by(5.0),
             );
             r.clone().on_hover_text(if is_in {
