@@ -1,5 +1,5 @@
-//! Optional action shortcuts in the arranger header. The checklist changes
-//! visibility only; command behavior lives with the original App handlers.
+//! Optional action shortcuts in the arranger header. The checklist never runs
+//! a command; hiding an armed editing mode also clears that mode.
 
 use super::{key_display, App, MidiAction};
 use egui::{pos2, Painter, Popup, PopupCloseBehavior, Rect, SetOpenCommand, Stroke, Ui};
@@ -15,6 +15,8 @@ struct Action {
     disabled_reason: fn(&App) -> Option<&'static str>,
     run: fn(&mut App),
 }
+
+const PAINT_NOTES: &str = "paint_notes";
 
 const ACTIONS: &[Action] = &[
     Action {
@@ -50,6 +52,19 @@ const ACTIONS: &[Action] = &[
         run: App::clipboard_paste,
     },
     Action {
+        id: "redo",
+        label: "Redo",
+        help: "Redo the latest undone project edit (clips, tempo, bindings). The piano roll and curve editors keep their own redo.",
+        default_visible: false,
+        paint: paint_redo,
+        // The history pair is a Ctrl/Cmd combo on the rebindable Redo key.
+        shortcut: |app| {
+            app.short_keys[MidiAction::idx(MidiAction::Redo)].map(|k| format!("Ctrl+{}", key_display(k)))
+        },
+        disabled_reason: |app| app.redo_unavailable().then_some("Nothing to redo."),
+        run: App::redo_project,
+    },
+    Action {
         id: "select_all_clips",
         label: "Select all clips",
         help: "Replace the selection with every placed clip on every arranger track.",
@@ -73,6 +88,23 @@ const ACTIONS: &[Action] = &[
         run: App::duplicate_selection,
     },
     Action {
+        id: "nudge_later",
+        label: "Nudge later",
+        help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
+        default_visible: false,
+        paint: paint_nudge_later,
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(key_display),
+        disabled_reason: |app| if app.sel_clips.is_empty() {
+            Some("Select clips first.")
+        } else if app.drag_clip.is_some() || app.clip_resize.is_some() {
+            Some("Finish the current clip drag first.")
+        } else {
+            None
+        },
+        // Arranger seam, not nudge_selection: that one retargets a focused roll.
+        run: |app| app.nudge_clips(1, false),
+    },
+    Action {
         id: "rack",
         label: "Rack",
         help: "Show the asset rack.",
@@ -81,6 +113,16 @@ const ACTIONS: &[Action] = &[
         shortcut: |_| None,
         disabled_reason: |_| None,
         run: toggle_rack,
+    },
+    Action {
+        id: PAINT_NOTES,
+        label: "Paint notes",
+        help: "Paint notes by dragging along a piano-roll row. Shift+drag also works with this mode off.",
+        default_visible: false,
+        paint: paint_pencil,
+        shortcut: |_| None,
+        disabled_reason: |app| roll_paint_state(app).is_none().then_some("Open or expand the piano roll to paint notes."),
+        run: toggle_paint_notes,
     },
 ];
 
@@ -93,11 +135,18 @@ struct Toggle {
     active_help: &'static str,
 }
 
-const TOGGLES: &[Toggle] = &[Toggle {
-    id: "rack",
-    active: |app| super::win_visible(app, 0),
-    active_help: "Hide the asset rack.",
-}];
+const TOGGLES: &[Toggle] = &[
+    Toggle {
+        id: PAINT_NOTES,
+        active: |app| roll_paint_state(app) == Some(true),
+        active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click to turn off.",
+    },
+    Toggle {
+        id: "rack",
+        active: |app| super::win_visible(app, 0),
+        active_help: "Hide the asset rack.",
+    },
+];
 
 /// Same route as the Ctrl+K palette ToggleWin row: one setter (sets
 /// side_dirty), one config save, one status echo.
@@ -122,6 +171,13 @@ fn paint_rack(p: &Painter, r: Rect, stroke: Stroke) {
     }
 }
 
+fn paint_nudge_later(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    p.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], stroke);
+    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y - 4.0)], stroke);
+    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y + 4.0)], stroke);
+}
+
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     let at = |x, y| pos2(c.x + x, c.y + y);
@@ -132,6 +188,27 @@ fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([edge[0], edge[1]], stroke);
     }
     p.line_segment([rear[0], at(-2.0, 2.0)], stroke);
+}
+
+fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    let outline = [at(-5.0, 5.0), at(-4.0, 1.0), at(2.5, -5.5), at(5.5, -2.5), at(-1.0, 4.0), at(-5.0, 5.0)];
+    for edge in outline.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([at(0.5, -3.5), at(3.5, -0.5)], stroke);
+}
+
+fn roll_paint_state(app: &App) -> Option<bool> {
+    app.piano_roll.as_ref()?.toolbar_paint
+}
+
+fn toggle_paint_notes(app: &mut App) {
+    if let Some(on) = app.piano_roll.as_mut().and_then(|roll| roll.toolbar_paint.as_mut()) {
+        *on = !*on;
+        app.status = if *on { "Paint notes on: drag in the piano roll" } else { "Paint notes off" }.into();
+    }
 }
 
 /// Keep only overrides for registry IDs that differ from the action default:
@@ -187,6 +264,19 @@ fn paint_paste(p: &Painter, r: Rect, stroke: Stroke) {
     for y in [0.0, 2.5] {
         p.line_segment([at(-2.5, y), at(2.5, y)], stroke);
     }
+}
+
+/// Curved arrow pointing forward (right), vector strokes only; the mirror of
+/// the Undo icon.
+fn paint_redo(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    let path = [(6.0, -2.0), (-3.0, -2.0), (-6.0, 0.0), (-6.0, 3.0), (-3.0, 5.0), (2.0, 5.0)];
+    for w in path.windows(2) {
+        p.line_segment([v(w[0].0, w[0].1), v(w[1].0, w[1].1)], stroke);
+    }
+    p.line_segment([v(6.0, -2.0), v(3.0, -5.0)], stroke);
+    p.line_segment([v(6.0, -2.0), v(3.0, 1.0)], stroke);
 }
 
 fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
@@ -266,7 +356,11 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             for action in ACTIONS {
                 let mut visible = action.visible(app);
                 if ui.checkbox(&mut visible, action.label)
-                    .on_hover_text("Show or hide this toolbar icon. Does not run the action.")
+                    .on_hover_text(if action.id == PAINT_NOTES {
+                        "Show or hide this toolbar icon. Hiding it turns off Paint notes."
+                    } else {
+                        "Show or hide this toolbar icon. Does not run the action."
+                    })
                     .changed()
                 {
                     if visible == action.default_visible {
@@ -274,7 +368,12 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                     } else {
                         app.main_toolbar_visibility.insert(action.id.to_owned(), visible);
                     }
-                    app.status = format!("Toolbar: {} {}", action.label, if visible { "shown" } else { "hidden" });
+                    let disarmed = !visible && action.id == PAINT_NOTES && roll_paint_state(app) == Some(true);
+                    if disarmed {
+                        toggle_paint_notes(app);
+                    }
+                    let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
+                    app.status = format!("Toolbar: {} {visibility}", action.label);
                     app.save_config();
                 }
             }
