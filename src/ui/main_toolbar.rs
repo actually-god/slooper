@@ -110,11 +110,30 @@ const ACTIONS: &[Action] = &[
         run: App::delete_selection,
     },
     Action {
+        id: "nudge_earlier",
+        label: "Nudge earlier",
+        help: "Move the selected clips one snap step earlier (1 sample with snap off). Shift+key moves one bar.",
+        default_visible: false,
+        paint: |p, r, stroke| paint_nudge(p, r, stroke, -1.0),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)].map(key_display),
+        disabled_reason: |app| {
+            if app.sel_clips.is_empty() {
+                Some("Select clips first.")
+            } else if app.drag_clip.is_some() || app.clip_resize.is_some() {
+                Some("Finish the current drag first.")
+            } else {
+                None
+            }
+        },
+        // Arranger-scoped seam, NOT nudge_selection: that retargets a focused roll.
+        run: |app| app.nudge_clips(-1, false),
+    },
+    Action {
         id: "nudge_later",
         label: "Nudge later",
         help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
         default_visible: false,
-        paint: paint_nudge_later,
+        paint: |p, r, stroke| paint_nudge(p, r, stroke, 1.0),
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(key_display),
         disabled_reason: |app| if app.sel_clips.is_empty() {
             Some("Select clips first.")
@@ -218,11 +237,13 @@ fn paint_rack(p: &Painter, r: Rect, stroke: Stroke) {
     }
 }
 
-fn paint_nudge_later(p: &Painter, r: Rect, stroke: Stroke) {
+/// Vector arrow, mirrored by direction without changing the toolbar chrome.
+fn paint_nudge(p: &Painter, r: Rect, stroke: Stroke, dir: f32) {
     let c = r.center();
-    p.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], stroke);
-    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y - 4.0)], stroke);
-    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y + 4.0)], stroke);
+    let at = |x: f32, y| pos2(c.x + dir * x, c.y + y);
+    p.line_segment([at(-6.0, 0.0), at(6.0, 0.0)], stroke);
+    p.line_segment([at(6.0, 0.0), at(2.0, -4.0)], stroke);
+    p.line_segment([at(6.0, 0.0), at(2.0, 4.0)], stroke);
 }
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
