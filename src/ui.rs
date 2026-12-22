@@ -45020,7 +45020,7 @@ fn lane_row(
                         egui::pos2(rect.max.x, rect.max.y + ((lanes - 1 - k) as f32) * lh),
                     );
                     let target_t = app.track_at_y(t, &track_rect, pt.y);
-                    if target_t != tt {
+                    let moved = if target_t != tt {
                         // v34 R17: inside the TARGET track the pointer's Y
                         // picks the lane — drop onto the parent or any
                         // child, not the lane the old keep-the-slot rule
@@ -45030,24 +45030,8 @@ fn lane_row(
                             let (bt, top) = app.track_block_at(t, &track_rect, pt.y);
                             app.lane_at(bt, top, pt.y)
                         };
-                        if let Some((nl, ni)) =
-                            app.arr.move_clip_to(tt, cur, cc, target_t, Some(tgt_lane))
-                        {
-                            if let Some(dd) = app.drag_clip.as_mut() {
-                                dd.items[0] = (target_t, nl, ni, dd.items[0].3, dd.items[0].4);
-                            }
-                            let old = (tt, cur, cc);
-                            let fresh = app
-                                .sel_clips
-                                .iter()
-                                .map(|x| if *x == old { (target_t, nl, ni) } else { *x })
-                                .collect::<Vec<_>>();
-                            app.sel_clips = fresh;
-                            app.sel_clips.sort();
-                            if app.sel_anchor == Some(old) {
-                                app.sel_anchor = Some((target_t, nl, ni));
-                            }
-                        }
+                        app.arr.move_clip_to(tt, cur, cc, target_t, Some(tgt_lane))
+                            .map(|(lane, index)| (target_t, lane, index))
                     } else if tt == t {
                         // Lane slot only while the drag still lives on this
                         // block's track; once the clip lives elsewhere this
@@ -45056,23 +45040,29 @@ fn lane_row(
                         let nl = app.arr.tracks[tt].lanes.len() as i64;
                         let target = (l0 as i64 + dl).clamp(0, nl - 1) as usize;
                         if target != cur {
-                            if let Some(ni) = app.arr.move_clip_lane(tt, cur, target, cc) {
-                                if let Some(dd) = app.drag_clip.as_mut() {
-                                    dd.items[0].1 = target;
-                                    dd.items[0].2 = ni;
-                                }
-                                let old = (tt, cur, cc);
-                                let fresh = app
-                                    .sel_clips
-                                    .iter()
-                                    .map(|x| if *x == old { (tt, target, ni) } else { *x })
-                                    .collect::<Vec<_>>();
-                                app.sel_clips = fresh;
-                                app.sel_clips.sort();
-                                if app.sel_anchor == Some(old) {
-                                    app.sel_anchor = Some((tt, target, ni));
-                                }
+                            app.arr.move_clip_lane(tt, cur, target, cc)
+                                .map(|index| (tt, target, index))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((track, lane, index)) = moved {
+                        if let Some(dd) = app.drag_clip.as_mut() {
+                            let item = &mut dd.items[0];
+                            (item.0, item.1, item.2) = (track, lane, index);
+                        }
+                        let old = (tt, cur, cc);
+                        let new = (track, lane, index);
+                        for id in &mut app.sel_clips {
+                            if *id == old {
+                                *id = new;
                             }
+                        }
+                        app.sel_clips.sort_unstable();
+                        if app.sel_anchor == Some(old) {
+                            app.sel_anchor = Some(new);
                         }
                     }
                 } else {
