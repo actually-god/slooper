@@ -112304,16 +112304,10 @@ mod tests {
         assert!(bump < filt, "set rebuild must precede the pinned-assets filter");
     }
 
-    /// AC6 completeness audit (operating rule 4): the rescan has ONE home;
-    /// every production rack rescan and table edit rides the gen bumpers;
-    /// mcp_mixer carries zero direct rescans; the counter stays test-only.
-    ///
-    /// v286 (card t_8fc836c2) extends the one-home law: the SYNC rescan
-    /// home stays for the in-app file-write sites + boot, and every
-    /// FOLDER-LEVEL index action (import, OS drop, add, refresh, swap,
-    /// live tick, MCP list) rides the async lane instead —
-    /// `rack_index_start` is its one spawn home, `poll_rack_index` its
-    /// one landing home.
+    /// Rack scanning has one inline fallback (`rack_index_start`) and one
+    /// worker result drain (`poll_rack_index`). Boot scans its local rack;
+    /// folder operations and file writes use the worker lane. This pin also
+    /// checks the generation bump sites and that MCP never rescans directly.
     #[test]
     fn v225_rack_rescan_one_home() {
         let srcs = include_str!("ui.rs");
@@ -112891,14 +112885,9 @@ mod tests {
     /// the sweep's "GUI drops to ~19 fps for minutes" report). Row
     /// virtualization now culls rows outside the scroll viewport.
     ///
-    /// Assertions (deterministic, no wall-clock race):
-    /// - rows REALLY built per painted frame stay a small constant (the
-    ///   painted-row counter), not O(files): this is the shape that fails
-    ///   the moment anyone reintroduces full-list row building;
-    /// - the per-frame work stays inside the frame budget on every profile
-    ///   (debug and release both, with a generous bound for CI boxes);
-    /// - the rack fills PROGRESSIVELY and lands complete (AC2), so the
-    ///   culling cannot quietly drop or duplicate rows.
+    /// The batch gate makes progressive fill observable before the full
+    /// 12,000-file listing lands. The structural limit is 512 rows built in
+    /// any sampled frame; the separate wall-clock smoke guard is 250 ms.
     #[test]
     fn v316_rack_import_keeps_the_frame_budget_bounded() {
         use crate::mcp::testkit::structured;
@@ -113021,34 +113010,17 @@ mod tests {
             painted_max <= 512,
             "per-frame row building must be bounded (worst frame built {painted_max} rows)"
         );
-        // AC1 budget: worst frame stays inside a 20 ms-class budget with a
-        // CI-safety margin (release profile measures ~3 ms here; the pre-fix
-        // code measured ~70-110 ms on the same rig).
+        // Wall-clock smoke guard after four warm-up frames; row count above
+        // is the structural check against full-list painting.
         assert!(
             worst_frame <= 250.0,
             "worst painted frame {worst_frame:.1} ms exceeds the frame budget"
         );
     }
 
-    /// v316 AC1 companion: row virtualization must be GEOMETRY-EXACT. A
-    /// culled row that reserves a different height than the row it replaces
-    /// shifts every row below it (and the scroll extent) silently. The rack
-    /// paint pass records folder 0's content extent with culling on; the
-    /// recorded extent must match the pre-v316 full-list paint, which this
-    /// pin pins by an independent construction: N rows of measured row
-    /// height + the layout's item spacing, exactly as egui lays them out.
-    ///
-    /// RED on a cull that reserves the wrong height (sabotage: allocate a
-    /// fixed 20.0 instead of the measured row height).
-    /// v316 AC1 companion: row virtualization must be GEOMETRY-EXACT. A
-    /// culled row that reserves a different height than the row it replaces
-    /// shifts every row below it and silently changes the scroll extent —
-    /// the pin measures folder 0's content extent with culling ON and with
-    /// culling OFF (the test-only suppression seam below) and demands the
-    /// two be byte-identical.
-    ///
-    /// RED on a cull that reserves the wrong height (sabotage: reserve a
-    /// fixed 20.0 instead of the measured row height, or drop the reserve).
+    /// v316 AC1: compare the folder's measured content extent with row
+    /// culling enabled and suppressed. Both endpoints must match exactly:
+    /// even a small per-row height error would shift the lower rows.
     #[test]
     fn v316_rack_row_culling_preserves_the_scroll_extent() {
         use crate::mcp::testkit::structured;
@@ -113875,15 +113847,10 @@ mod tests {
         LANE_BODIES.lock().unwrap().clear();
     }
 
-    /// v240 helper: scroll the grid's ScrollArea to the BOTTOM through
-    /// egui's own state seam (`scroll_area::State.offset` under the
-    /// published id — the very field egui's wheel handler writes). The
-    /// headless harness cannot land a wheel event on the area:
-    /// `rect_contains_pointer` demands an `interact_pos` the harness
-    /// only ever reports as a plain hover (measured v240: the smoothed
-    /// delta arrives and decays unconsumed), so a wheel-event pin would
-    /// pin egui internals rather than slooper. Driving the real state
-    /// still exercises the real clamp + the real `vscroll` mirror.
+    /// Set the grid ScrollArea's published offset to a bottom-scroll
+    /// request, then let real frames clamp and mirror it to `app.vscroll`.
+    /// This sets up a deterministic layout state, not a wheel gesture;
+    /// `v1190_plain_wheel_scrolls_overflowing_timeline` covers wheel input.
     fn v240_scroll_bottom(app: &mut App, ctx: &egui::Context) {
         let id = app
             .grid_scroll_id
@@ -114205,13 +114172,9 @@ mod tests {
         assert_eq!(app.wave.len(), 0, "clear empties every variant");
     }
 
-    /// R2 end-to-end: a REAL grid paint of TWO clips of the SAME asset
-    /// (the pair whose cols_req is structurally identical — see the
-    /// 34934-34940 design note) shares ONE cached table, and BOTH clips
-    /// still paint full waveforms from it. The old cache cloned a fresh
-    /// 32 KB copy per clip per frame to achieve the same pixels; the
-    /// thrash case (cols differing ±1 px between clip geometries) is
-    /// pinned at the API level in v245_wave_cache_variants_coexist_no_thrash.
+    /// Two equal-width clips of the same asset borrow one cached column
+    /// table and both paint waveforms. `v245_wave_cache_variants_coexist_no_thrash`
+    /// covers the separate case where `cols_req` differs between clips.
     #[test]
     fn v245_grid_shared_table_serves_every_clip() {
         let mut app = headless_app("v245grid");
@@ -114680,11 +114643,10 @@ mod tests {
         );
     }
 
-    /// Source law: the heartbeat is exactly one unconditional
-    /// request_repaint_after of self.paint_tick_ms; the tiers are 20/1000;
-    /// the audition arm is present; the old 100 ms tier is GONE from
-    /// `fn logic`. Windowed to the logic body so this test's own literals
-    /// can never satisfy a needle.
+    /// `logic` schedules one heartbeat using `self.paint_tick_ms` and
+    /// includes audition in the active predicate. It must not restore the
+    /// fixed 100 ms timer. `v257_paint_tier_table` pins the tier values.
+    /// Only the production `logic` body is scanned.
     #[test]
     fn v251_heartbeat_shape_source_pin() {
         let src = include_str!("ui.rs");
@@ -114834,21 +114796,10 @@ mod tests {
             .iter()
             .find(|(_, r)| r.width() <= 84.0 + 0.5 && (14.0..=16.0).contains(&r.height()))
             .unwrap_or_else(|| panic!("combo label must paint truncated into the 84-px slot; galleys: {galleys:?}"));
-        // The full stem identity must REMAIN VISIBLE (the v178 law). The
-        // deterministic carrier is the selected-asset readout ("asset:
-        // <stem>"), which WRAPS but never truncates, so its galley text is
-        // always the whole stem. The counter-entry this pin used before
-        // (v252) was the project-assets row painting the stem at full
-        // natural width (> 300 px) — but that row is SCAN-TIMING DEPENDENT:
-        // the async rack scan (v286) indexes the freshly imported file and
-        // moves it out of "project assets" into the folder tree, where the
-        // v76 row honestly truncates it. The Windows runner's faster scan
-        // lands inside this pin's 3-frame read window (the stem is already a
-        // folder row, so no > 300 px galley exists); the slower Linux scan
-        // does not (the stem is still a full-width project row). A
-        // natural-width rack row is therefore NOT a stable anchor across
-        // OS/speed — the readout plus the hover below are. (v336, card
-        // t_76bb6854, law 10.)
+        // Keep a positive control for the complete identity: the selected
+        // asset readout carries the full stem regardless of whether the
+        // worker has already moved the imported file into a truncated rack
+        // row. The hover below checks the full name on the combo itself.
         assert!(
             galleys
                 .iter()
@@ -115387,7 +115338,7 @@ mod tests {
         );
     }
 
-    /// AC-2+AC-3 (the :2013 tap-vs-drag law): a TAP on the docked toggle
+    /// AC-2+AC-3: a TAP on the docked toggle
     /// flips the bit — `mixer_independent()` reflects it while docked —
     /// but never docks/floats/moves the window; a DRAG starting on the
     /// toggle never carries the window (the header-strip exclusion owns
@@ -115727,10 +115678,9 @@ mod tests {
         assert!(cal[73].is_some() && cal[45].is_some(), "current-era live slots kept in place");
     }
 
-    /// AC3 (negative pin, :53595 style): the retired knob actions never
-    /// appear as rows in the SETTINGS bindings section NOR in the project
-    /// MIDI BINDINGS window — while their LIVE neighbours paint (the read
-    /// is only meaningful with those present).
+    /// Retired knob actions must not paint in either the SETTINGS bindings
+    /// section or the project MIDI BINDINGS window. Live neighboring rows
+    /// are the positive control for both surfaces.
     #[test]
     fn v255_retired_knob_rows_never_paint() {
         let mut app = headless_app("v255knobrows");
@@ -115785,10 +115735,8 @@ mod tests {
         );
     }
 
-    /// AC4: the keyboard defaults law after the shrink — every shipped
-    /// default lands on its ACTION via idx() (numbers are never hardcoded
-    /// in a pin again), Home/End/S occupy their relocated slots, and the
-    /// empty-table load self-heals to exactly these defaults.
+    /// Check relocated keyboard defaults by action, not numeric slot.
+    /// An empty table must load those same defaults.
     #[test]
     fn v255_key_defaults_relocated() {
         let want: [(MidiAction, egui::Key); 11] = [
@@ -116057,9 +116005,9 @@ mod tests {
         );
     }
 
-    /// v254 AC2b (coherence): the bar MIRRORS a grid-side scroll too —
-    // a direct state write (the v240 wheel stand-in; headless cannot
-    // pass egui's wheel hover gate) moves the thumb down proportionally.
+    /// v254 AC2b: the linked thumb follows the grid's published vertical
+    /// offset. Set the offset directly here to isolate the thumb mirror;
+    /// `v1190_plain_wheel_scrolls_overflowing_timeline` covers grid input.
     #[test]
     fn v254_mix_sb_linked_knob_follows_grid() {
         let mut app = headless_app("v254knob");
@@ -116080,7 +116028,7 @@ mod tests {
             .find(|t| bar.contains(t.center()))
             .map(|t| t.min.y)
             .expect("thumb at the top while unscrolled");
-        // The v240 wheel stand-in: drive the grid's own state seam.
+        // Request the grid's bottom offset without moving the mixer thumb.
         v240_scroll_bottom(&mut app, &ctx);
         let after = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB_HI, x0, x1);
         let top1 = after
@@ -116330,18 +116278,10 @@ mod tests {
         v
     }
 
-    /// v279 AC1 (card t_b3777f34): the tied wheel — the dead gesture
-    /// (the free-scroll path only ran when !tied, and the grid's
-    /// ScrollArea only reacts inside its OWN rect) — now drives the SAME
-    /// linked scroll the bar drag drives. REAL frame() + REAL wheel
-    /// injection (the v184_wheel idiom: v254_mix_sb_unlinked_island
-    /// proves it reaches mixer_body's wheel read; the v240 "headless
-    /// cannot wheel" limitation was the grid ScrollArea's internal hover
-    /// gate, not this panel-level path). The v240-precedent contract:
-    /// the published state seam moves, `vscroll` mirrors it, the strips
-    /// follow (v34 R6 alignment), and the grid viewport really moves.
-    /// Negative control (AC2): Ctrl+wheel over the panel stays the
-    /// router's timeline zoom — the new path never steals it.
+    /// A plain wheel notch over the linked mixer changes the grid's
+    /// ScrollArea state, its `vscroll` mirror, and the strip positions.
+    /// Ctrl+wheel over the docked mixer changes neither the linked scroll
+    /// nor the timeline zoom (v580 surface-ownership contract).
     #[test]
     fn v279_mixer_tied_wheel_drives_linked_scroll() {
         let mut app = headless_app("v279wheel");
@@ -116366,11 +116306,8 @@ mod tests {
             &ctx,
             v184_wheel(panel.center().x, panel.center().y, 0.0, -180.0, false),
         );
-        // egui's WheelState SMOOTHS the delta across frames (the
-        // `unprocessed_wheel_delta` tail), so the scroll is still moving
-        // right after the gesture — settle until `vscroll` stops changing
-        // before reading the alignment law (what the user sees once the
-        // gesture ends; the grid's own wheel scroll smooths identically).
+        // egui smooths wheel input across frames. Check strip alignment
+        // after the mirrored offset stabilizes for three frames.
         let mut prev = app.vscroll;
         let mut stable = 0;
         for _ in 0..120 {
@@ -117429,11 +117366,9 @@ mod tests {
         );
     }
 
-    /// The producer side: the RT tick must bump `audio_activity` behind
-    /// the audible-floor guard (behavioral pins bump via the seam, so
-    /// only a source pin catches a missing/buried live bump — v251
-    /// worker-ping doctrine, incl. the active-line scan: a commented
-    /// bump must not count).
+    /// Producer-side smoke check: the audio source contains an active
+    /// `audio_activity` bump on the engine (not just the test helper).
+    /// This counts call sites; it does not measure the RT signal floor.
     #[test]
     fn v258_rt_bump_source_pin() {
         let src = include_str!("audio/mod.rs");
@@ -117888,10 +117823,9 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: real bridge/CLAP loads (v266 repro)"]
     fn v266_repro_remove_mid_open() {
-        // Fixture convention (v259 evidence-pin doctrine): explicit
-        // V266_PLUGIN, else the CI-installed real CLAP, else SKIP loudly
-        // — the CI evidence steps grep for a run marker so a silent skip
-        // there is impossible; locally this is the slow-tier manual lane.
+        // Manual fixture: use V266_PLUGIN, falling back to SLOOPER_CLAP_REAL_TEST.
+        // A fixture-less skip is not evidence of a successful repro; look
+        // for V266REPRO ALIVE. The CI marker gate runs a separate v259 test.
         let Some(dirs) = std::env::var("V266_PLUGIN")
             .or_else(|_| std::env::var("SLOOPER_CLAP_REAL_TEST"))
             .ok()
@@ -120200,7 +120134,7 @@ mod tests {
         assert!(v301_galleys(&sh, "midi_in").is_empty(), "no MIDI rows by default");
         assert!(!v301_galleys(&sh, "capture pool").is_empty(), "pool-semantics legend (Law 6.4)");
         assert!(v301_galleys(&sh, "No other slooper").is_empty(), "not the empty state");
-        // wires: 2 curves + 1 stub segment = bezier shapes for the 2 slooper<->slooper edges
+        // Count only instance-to-instance cubic curves; the external stub is a line.
         let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
         assert_eq!(curves, 2, "one cubic per instance-to-instance connection");
         // MIDI toggle through the window's checkbox: wires + rows appear, echo says so.
@@ -121495,12 +121429,8 @@ mod tests {
     fn v307_ledger_matches_theme_surfaces() {
         let theme = crate::theme::bundled_entries().remove(0).theme.expect("minimal resolves");
         let rows = v307_ledger_surfaces();
-        // v325 (card t_3b671b9d): the floor was 8 while `settings.
-        // dev_chain_row` was a foldable surface; v325 retired it with the
-        // footer row it folded — the minimal theme now folds 7 surfaces and
-        // the ledger carries 7 rows (the bijection pins below hold both).
-        // v447 (card t_1b6068af): `roll.zoom_buttons` retired with the roll's
-        // `-`/`+` pair -> 6 surfaces.
+        // At least six foldable surfaces; the two membership checks below
+        // require the ledger and the bundled minimal theme to agree exactly.
         assert!(rows.len() >= 6, "ledger lists every surface (got {})", rows.len());
         let mut seen = std::collections::BTreeSet::new();
         for (key, hidden, alt) in &rows {
@@ -121599,9 +121529,9 @@ mod tests {
             let off = galley_at(&mut a, &c, "(off: 1 sample)").is_some();
             let drag = galley_at(&mut a, &c, "(drag the ruler handles)").is_some();
             if theme.is_empty() {
-                // The loop-handles hint sits past the toolbar's clip at 1440 px;
-                // its read site is pinned by v307_no_private_back_door_and_
-                // hooks_read_once (3 reads of hints.inline).
+                // This probe samples the initial toolbar position only.
+                // `v512_main_toolbar_scrolls_when_it_cannot_fit` checks
+                // overflow reachability; the source pin counts the theme gates.
                 assert!(off, "built-in paints the snap hint (drag={drag})");
             } else {
                 assert!(!off && !drag, "minimal folds both hints (off={off} drag={drag})");
@@ -122421,10 +122351,9 @@ mod tests {
         app.piano_roll.as_mut().unwrap().sel_notes = (0..10_000usize).collect();
         let sel = v319_ms_per_frame(&mut app, &ctx, 10, None);
         eprintln!("V319 plain={plain:.1} hover={hover:.1} select-all={sel:.1} ms/frame");
-        // Absolute CI-safe wall-clock guard (release-class measure ~15-20 ms here,
-        // pre-v319 ~37 ms; debug ~340 ms never runs this tier). The STRUCTURAL pin
-        // for the cap is v319_roll_selection_caps_* (timing alone cannot be tight
-        // on a shared CI box).
+        // Smoke guard on the mean of ten select-all frames, not a
+        // per-frame latency ceiling. The structural cap is checked by
+        // `v319_roll_selection_caps_capped_on_dense_select_all_kept_for_few`.
         assert!(sel <= 250.0, "select-all 10k frame {sel:.1} ms (plain {plain:.1}) exceeds the budget");
     }
 
@@ -122538,8 +122467,8 @@ mod tests {
         let spb = 0.5;
         // readable: untouched
         assert_eq!(roll_grid_step_sec(spb / 4.0, spb, 60.0), spb / 4.0);
-        // snap OFF (1 sample @ 48k), ppb 30 => pps 60: coarsens to 1/8 beat
-        // (7.5 px), never below 4 px, always a beat-power-of-two.
+        // Snap off (one sample at 48 kHz), 60 px/s: coarsen this to a
+        // readable step (at least 4 px) that still divides the beat by powers of two.
         let g = roll_grid_step_sec(1.0 / 48000.0, spb, 60.0);
         assert!(g * 60.0 >= 4.0 && g * 60.0 < 16.0, "drawn step {} px", g * 60.0);
         assert!(((spb / g).log2() - (spb / g).log2().round()).abs() < 1e-9, "beat-anchored: {g}");
@@ -122653,12 +122582,10 @@ mod tests {
     /// state: for EVERY scheme x surface x swatch, every text tone that
     /// paints directly on the tinted surface and was already >= 3:1 on the
     /// UNTINTED base keeps >= 3:1 on the tinted surface (the KEEP contract —
-    /// the const comments state the worst measured ratio per row); the
-    /// pre-existing sub-3 classes (built-in dark weak text, the known law-9
-    /// exception) degrade no further than the stated bound. Tone lists are
-    /// the REAL painted classes (verified against the painters): lane = the
-    /// muted tag; strip = weak readout + the FIXED gray(140) level caption +
-    /// the auto caption + the label/button-text fallbacks (the value label
+    /// the const comments state the worst measured ratio per row). Baseline
+    /// tones below 3:1 may lose at most 0.5 ratio points. The lane uses the
+    /// muted tag; the strip uses weak readout, the auto caption, a historical
+    /// dark caption comparison tone, and label/button fallbacks (the value label
     /// rides the inactive fg; the head label too); head = the inactive fg
     /// ONLY — the plate is visible exactly while the head is UNSELECTED
     /// (selectable => frame_when_inactive(false)); the selected head shows
@@ -122686,8 +122613,8 @@ mod tests {
             let style = ctx.global_style();
             let v = style.visuals.clone();
             let pal = crate::kit::active_palette();
-            // The level caption's fixed gray(140) is scheme-invariant —
-            // level_row hardcodes Visuals::dark().
+            // The matrix retains the historical dark caption as a comparison
+            // tone; `v555_mixer_style_completeness_audit` pins live caption sourcing.
             let caption_fixed = egui::Visuals::dark().widgets.noninteractive.fg_stroke.color;
             let head_tones = [v.widgets.inactive.fg_stroke.color];
             let strip_tones = [
@@ -123128,13 +123055,9 @@ mod tests {
         );
     }
 
-    /// v334: the roll's ONE unclaimed canvas region — the bottom band under
-    /// the piano strip (hover_icon returns None there, and hbar/vbar stop
-    /// short of it) — wears the zoom hints. ctrl = time zoom, alt = row
-    /// zoom; egui ships ONE zoom glyph (the ZoomIn/ZoomOut pair encodes
-    /// wheel DIRECTION, unknowable at hover time — the documented gap), so
-    /// both wheel-zoom modifiers read ZoomIn. Shift has no roll entry (the
-    /// pan is the timeline's). Release restores Default.
+    /// The unclaimed bottom band uses `ZoomIn` for both Ctrl (time zoom)
+    /// and Alt (row zoom) before any wheel direction is known. Without a
+    /// zoom modifier, including Shift alone, it uses `Default`.
     #[test]
     fn v334_roll_unclaimed_band_cursors() {
         let mut app = headless_app("v334roll");
@@ -123142,9 +123065,8 @@ mod tests {
         clear_canvas(&mut app);
         let canvas = open_roll_headless(&mut app, &ctx);
         let grid_x0 = canvas.min.x + 58.0; // v38's piano-strip width law
-        // Bottom band UNDER the strip: y in (max.y - 10, max.y], x left of
-        // hbar (which starts at grid_x0) — unclaimed by hover_icon AND by
-        // the scrollbar hovers (verified against the 18953 geometry).
+        // Sample left of the horizontal scrollbar and inside the strip's
+        // bottom band, outside the roll's edit-hit region.
         let p = egui::pos2(canvas.min.x + 20.0, canvas.max.y - 5.0);
         assert!(p.x < grid_x0 && p.y > canvas.max.y - 10.0);
         assert_eq!(
@@ -124714,8 +124636,9 @@ mod tests {
             v383_labels(&out).iter().any(|(t, _)| t.ends_with("T2 -> T1")),
             "and carries its label"
         );
-        // (v441: the strip popup covers the receiver plate, so the "never on
-        // the open menu" half is pinned by v383_unrelated_popup_* siblings.)
+        // This is the new cable's appearance check. The unrelated-popup
+        // control is `v383_unrelated_popup_does_not_hide_cables`; chooser
+        // occlusion is checked by `v890_open_cable_chooser_yields_cables_and_labels`.
         egui::Popup::close_all(&ctx);
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
@@ -126265,9 +126188,8 @@ mod tests {
         assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap, "nothing moved");
         assert_eq!(SHORTCUT_DEFAULTS[108], Some(egui::Key::Z));
         assert_eq!(SHORTCUT_DEFAULTS[109], Some(egui::Key::Y));
-        // persisted tables of EVERY earlier width (104 = v255..v362, 108 = v363)
-        // migrate 1:1 and the new pair fills from the defaults on load —
-        // NON-default keys so a defaults-fill cannot fake the carry-over
+        // Cover the 104- and 108-slot layouts with non-default rebinds.
+        // Carried slots retain their keys; Undo and Redo take defaults.
         for width in [104usize, 108] {
             let mut old: Vec<Option<egui::Key>> = vec![None; width];
             old[0] = Some(egui::Key::Q);
@@ -126602,8 +126524,8 @@ mod tests {
         );
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
         if app.auto_edit.as_ref().unwrap().nodes.len() != n0 {
-            // Windows-only red (CI 49072458009): split dispatch from body —
-            // call the body directly and report whether IT removes the node.
+            // Failure-only diagnostic: probe the body directly to separate
+            // dispatch from hit-testing. The pin still fails on either result.
             let direct = app.delete_key_auto_node(p);
             panic!(
                 "Delete removed the node under the pointer: DIAG {pre} p={p:?} rect={:?} pts={:?} \
@@ -128641,10 +128563,10 @@ mod tests {
         }
     }
 
-    /// v392 (ANALOG-S3): `paint[]` is capped at `SKIN_PRIM_CAP` per kind
-    /// (12 resolves, 13 drops that skin with a stated warning, the block
-    /// lives) - and the worst real frame (64 tracks x vol+gain+pan+mute+
-    /// solo+rec, every skin at the cap) stays inside `FRAME_BUDGET_MS`.
+    /// At `SKIN_PRIM_CAP` the fader skin resolves; one over drops only
+    /// that skin and reports why. The timing check measures skin painting
+    /// (best of five) for `MAX_LOOPS` strips in a clipped 1440×853 host;
+    /// it does not time the full mixer frame or assert the all-visible case.
     #[test]
     fn v392_skin_prim_cap_and_budget() {
         use crate::theme::overlay::{skin_paint, SeamVars, SkinHost, FRAME_BUDGET_MS, SKIN_PRIM_CAP};
@@ -128679,11 +128601,9 @@ mod tests {
             "stated: {:?}",
             over.warnings.iter().map(|d| d.msg.clone()).collect::<Vec<_>>()
         );
-        // (b) budget: 64 strips x 6 controls, every skin at the cap, laid
-        // out like the REAL mixer (130 px columns, controls stacked) inside
-        // a real 1440x853 host clip. Strips scrolled out of the clip cost
-        // nothing (skin_paint culls them) - which is exactly the real
-        // frame; the all-visible synthetic is DIAG-logged, not asserted.
+        // Six controls per strip, laid out in 130 px columns inside a
+        // 1440×853 host clip. Only the mixer-like layout is budget-checked;
+        // the all-visible synthetic stress case is logged for comparison.
         let all = format!(
             r#"{{ "fader": {{ "paint": [ {p} ], "replace": true }}, "toggle": {{ "paint": [ {p} ], "replace": true }},
                  "led": {{ "paint": [ {p} ], "replace": true }} }}"#,
@@ -128694,8 +128614,7 @@ mod tests {
             assert!(crate::theme::active_skins().is_some(), "the skin theme is active");
             let n = crate::audio::MAX_LOOPS;
             let kinds = ["fader", "fader", "fader", "toggle", "toggle", "led"];
-            // (pitch, hosts-clip): real = 130 px columns in the viewport;
-            // synthetic = 3 px pitch, all 64 columns on screen.
+            // 130 px pitch clips most columns; 3 px pitch fits them all.
             let measure = |pitch: f32| -> f32 {
                 let mut best = f32::MAX;
                 for _ in 0..5 {
@@ -128728,7 +128647,7 @@ mod tests {
             let synthetic = measure(3.0);
             let best = measure(130.0);
             eprintln!("DIAG v392 all-visible synthetic: {synthetic:.3} ms/frame (informational)");
-            eprintln!("DIAG v392 budget: {best:.3} ms/frame (64 tracks x 6 skins x {SKIN_PRIM_CAP} prims) vs {FRAME_BUDGET_MS} ms");
+            eprintln!("DIAG v392 budget: {best:.3} ms/frame ({n} tracks x 6 skins x {SKIN_PRIM_CAP} prims) vs {FRAME_BUDGET_MS} ms");
             assert!(best < FRAME_BUDGET_MS, "skin paint {best:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget");
         });
     }
@@ -131709,7 +131628,7 @@ mod tests {
     }
 
 
-    // ---- v580 PROBE (temporary) ----
+    // v580 wheel matrix helpers: send modifiers through RawInput, then settle.
     fn v580_frame(app: &mut App, ctx: &egui::Context, m: egui::Modifiers, events: Vec<egui::Event>) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
