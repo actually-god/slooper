@@ -114,3 +114,4 @@
 #[path = "v1193_clip_drag_tests.rs"] mod v1193_clip_drag_pins;
 #[path = "v1202_mixer_galley_tests.rs"] mod v1202_mixer_galley_pins;
 #[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
+#[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;

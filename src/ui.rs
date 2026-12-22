@@ -120341,6 +120341,21 @@ mod tests {
         assert_eq!(win_min_size(&app, params), [80.0, 70.0]);
     }
 
+    /// Source window shared by the v305/v348 docking guards. Filter only
+    /// standalone `//` lines; keep indentation and inline/block comments.
+    pub(super) fn docking_pin_source(src: &str) -> String {
+        let prod = src.split_once("\nmod tests").map_or(src, |(prod, _)| prod);
+        let mut lines = prod.lines().filter(|line| !line.trim_start().starts_with("//"));
+        let Some(first) = lines.next() else { return String::new() };
+        let mut active = String::with_capacity(prod.len());
+        active.push_str(first);
+        for line in lines {
+            active.push('\n');
+            active.push_str(line);
+        }
+        active
+    }
+
     /// v305 source law (RETARGETED by v348): EVERY floating-window builder
     /// consumes the staged forced rect and reads the ONE floor home. The
     /// card's bug class was "builders apply default_* only, which egui
@@ -120358,18 +120373,7 @@ mod tests {
     /// column-0 `mod tests` keeps the pin out of its own scan.
     #[test]
     fn v305_float_rect_adoption_in_every_float_builder() {
-        let src = include_str!("ui.rs");
-        let prod: String = src
-            .split("\nmod tests")
-            .next()
-            .unwrap()
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with("//") && !t.starts_with("///")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let prod = docking_pin_source(include_str!("ui.rs"));
         let flat: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
         // Polarity floor: the truncation must not have emptied the window.
         assert!(
@@ -120432,18 +120436,7 @@ mod tests {
     /// body still carries each step (so a gutted scaffold goes red too).
     #[test]
     fn v348_dyn_window_scaffold_single_home() {
-        let src = include_str!("ui.rs");
-        let prod: String = src
-            .split("\nmod tests")
-            .next()
-            .unwrap()
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with("//") && !t.starts_with("///")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let prod = docking_pin_source(include_str!("ui.rs"));
         assert!(prod.len() > 100_000, "prod window vacated");
         // fn region: from `fn name(` to the next fn/attr boundary.
         let region = |name: &str| -> String {
@@ -120567,18 +120560,7 @@ mod tests {
     fn v305_resize_floor_single_source() {
         // ui/mcp_windows.rs — this pin lives in src/ui.rs, so the include
         // path is relative to src/.
-        let src = include_str!("ui/mcp_windows.rs");
-        let prod: String = src
-            .split("\nmod tests")
-            .next()
-            .unwrap()
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with("//") && !t.starts_with("///")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let prod = docking_pin_source(include_str!("ui/mcp_windows.rs"));
         let flat: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(flat.len() > 10_000, "mcp prod window vacated");
         assert_eq!(
