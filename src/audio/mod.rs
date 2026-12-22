@@ -9981,23 +9981,9 @@ impl Proc {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
     use crate::arrange::Clip;
-
-    // Drive exactly one queued project publish without opening an audio device.
-    pub(crate) fn drain_project_cmd(engine: &Arc<Engine>, cmd: Cmd) {
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (evt_tx, _evt_rx) = mpsc::sync_channel(8);
-        cmd_tx.send(cmd).unwrap();
-        cmd_tx.send(Cmd::Quit).unwrap();
-        assert_eq!(
-            manager_loop(&cmd_rx, &EvtTx(evt_tx), engine, engine.sample_rate(), &mut NullSession),
-            ManagerExit::Quit,
-        );
-    }
-
-    /// The project render must run each track's effect chain (on private
     /// instances, leaving the live ones untouched) after the vol x gain trim,
     /// and honour per-track play/stop, panning and clip placement.
     #[test]
@@ -15509,6 +15495,21 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert_eq!(calls, 2, "RT-harness proc construction sites");
     }
 }
+
+#[cfg(test)]
+// Drive exactly one queued project publish without opening an audio device.
+pub(crate) fn drain_project_cmd(engine: &Arc<Engine>, cmd: Cmd) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (evt_tx, _evt_rx) = mpsc::sync_channel(8);
+    cmd_tx.send(cmd).unwrap();
+    cmd_tx.send(Cmd::Quit).unwrap();
+    assert_eq!(
+        manager_loop(&cmd_rx, &EvtTx(evt_tx), engine, engine.sample_rate(), &mut NullSession),
+        ManagerExit::Quit,
+    );
+}
+
+/// The project render must run each track's effect chain (on private
 
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
 /// stay backend-neutral, the jack shim must stay ~pure plumbing, and the

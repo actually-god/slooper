@@ -123072,7 +123072,7 @@ mod tests {
         let len = app.total_len() as usize;
         let snapshot = app.capture_export_snapshot();
         assert!(app.backend.engine.arrangement().is_empty(), "capture must not publish live");
-        crate::audio::tests::drain_project_cmd(&app.backend.engine, older);
+        crate::audio::drain_project_cmd(&app.backend.engine, older);
         assert!(app.backend.engine.arrangement().is_empty(), "older publish must land");
 
         // The worker starts AFTER the manager receives that older command.
@@ -123110,7 +123110,7 @@ mod tests {
         let older = Cmd::SetProject { assets: Arc::new(vec![]), arr: Arc::new(app.arr.clone()), len: 1 };
         app.arr.tracks[0].lanes[0].clips.push(Clip::new(1, 0));
         let snapshot = app.capture_export_snapshot();
-        crate::audio::tests::drain_project_cmd(&app.backend.engine, older);
+        crate::audio::drain_project_cmd(&app.backend.engine, older);
         let stem = std::thread::spawn(move || snapshot.prepare().render_track(0)).join().unwrap().unwrap();
         assert!(stem.iter().any(|s| s.abs() > 0.05), "a queued publish emptied the sampler's source rack");
     }
