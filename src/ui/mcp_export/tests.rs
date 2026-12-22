@@ -256,6 +256,75 @@ fn v293_export_overwrite_gate() {
 }
 
 #[test]
+fn v1199_export_tracks_respects_existing_dotted_folder() {
+    let mut app = headless_app("v1199write");
+    let out = out_dir("v1199write");
+    let folder = out.join("take.1");
+    std::fs::create_dir(&folder).unwrap();
+    setup(&mut app, &[0]);
+
+    // Bypass the MCP precheck so this pin detects the writer's routing alone.
+    structured(&mut app, "export.render", json!({
+        "scope": "tracks", "path": folder.to_string_lossy(), "overwrite": true,
+    }));
+    let done = poll_done(&mut app);
+    assert_eq!(done["ok"], json!(true), "{done}");
+    assert!(folder.join("track-1.wav").is_file(), "expected output inside take.1: {done}");
+    assert!(!out.join("track-1.wav").exists(), "no output beside take.1");
+}
+
+#[test]
+fn v1199_export_tracks_prechecks_only_the_dotted_folder() {
+    let mut app = headless_app("v1199check");
+    let out = out_dir("v1199check");
+    let folder = out.join("take.1");
+    std::fs::create_dir(&folder).unwrap();
+    let sibling = out.join("track-1.wav");
+    std::fs::write(&sibling, b"outside target").unwrap();
+    setup(&mut app, &[0]);
+    let args = json!({"scope": "tracks", "path": folder.to_string_lossy()});
+
+    // A collision outside the destination cannot block export.
+    structured(&mut app, "export.render", args.clone());
+    let done = poll_done(&mut app);
+    assert_eq!(done["ok"], json!(true), "{done}");
+    assert_eq!(std::fs::read(&sibling).unwrap(), b"outside target");
+    std::fs::remove_file(sibling).unwrap();
+
+    // Only the file inside the destination can cause this refusal.
+    let target = folder.join("track-1.wav");
+    std::fs::write(&target, b"inside target").unwrap();
+    let e = is_error(&mut app, "export.render", args);
+    let msg = e["message"].as_str().unwrap();
+    assert!(msg.contains("already exists") && msg.contains(target.to_str().unwrap()), "{e}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"inside target");
+}
+
+#[test]
+fn v1199_export_typed_filename_preserves_scope_semantics() {
+    let mut app = headless_app("v1199typed");
+    let out = out_dir("v1199typed");
+    let typed = out.join("mix.wav");
+    let path = typed.to_string_lossy();
+    setup(&mut app, &[0]);
+
+    let batch = json!({"scope": "tracks", "path": path});
+    structured(&mut app, "export.render", batch.clone());
+    let done = poll_done(&mut app);
+    assert_eq!(done["ok"], json!(true), "{done}");
+    let track = std::fs::read(out.join("track-1.wav")).unwrap();
+    assert!(!typed.exists(), "batch uses mix.wav as a parent-folder hint");
+    let e = is_error(&mut app, "export.render", batch);
+    assert!(e["message"].as_str().unwrap().contains("already exists"), "{e}");
+
+    structured(&mut app, "export.render", json!({"scope": "whole", "path": path}));
+    let done = poll_done(&mut app);
+    assert_eq!(done["ok"], json!(true), "{done}");
+    assert!(typed.is_file(), "single-file scope writes mix.wav");
+    assert_eq!(std::fs::read(out.join("track-1.wav")).unwrap(), track);
+}
+
+#[test]
 fn v293_export_busy_while_rendering() {
     let mut app = headless_app("v293busy");
     let out = out_dir("busy");
