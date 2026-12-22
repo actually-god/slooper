@@ -23,7 +23,7 @@ extern "C" fn process(s: *mut c_void, input: f32, _p: *const f32) -> f32 {
     *lp += 0.125 * (input - *lp);
     let output = *lp * 0.5;
     unsafe {
-        (*s).capture.record(&(*s).history, Peaks { input, output, key: 0.0, gain_reduction_db: 6.020_6 });
+        (*s).capture.record(&(*s).history, || Peaks { input, output, key: 0.0, gain_reduction_db: 6.020_6 });
     }
     output
 }

@@ -4,7 +4,7 @@ use egui::epaint::ColorMode;
 fn level_fixture() -> (fx::Registry, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("slooper-v1215-level-history-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("level_fixture.rs"), include_str!("fixtures/level_history.rs")).unwrap();
+    std::fs::write(dir.join("level_fixture.rs"), include_str!("fixtures/level_history.rs.txt")).unwrap();
     let mut reg = fx::Registry::open(dir.clone());
     reg.rescan();
     assert!(reg.gui("level_fixture").is_some(), "fixture rejected: {:?}",

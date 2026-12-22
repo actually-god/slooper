@@ -7,27 +7,27 @@ fn v1215_history_preserves_bucket_peaks_and_resets_on_reopen() {
     let mut capture = PeakCapture::new(48_000.0);
     let hit = Peaks { input: -0.9, output: 0.3, key: -0.4, gain_reduction_db: 9.0 };
     for _ in 0..960 {
-        capture.record(&history, hit);
+        capture.record(&history, || panic!("closed capture must skip the meter callback"));
     }
     assert!(history.snapshot().is_empty(), "initially closed");
 
     history.set_open(true);
-    capture.record(&history, hit);
+    capture.record(&history, || hit);
     for _ in 0..958 {
-        capture.record(&history, Peaks::default());
+        capture.record(&history, Peaks::default);
     }
     history.set_open(true); // GUI may repeat the open flag every draw.
     assert!(history.snapshot().is_empty(), "not yet one 20 ms audio bucket");
-    capture.record(&history, Peaks { input: f32::INFINITY, output: -0.5, key: f32::NAN, gain_reduction_db: -4.0 });
+    capture.record(&history, || Peaks { input: f32::INFINITY, output: -0.5, key: f32::NAN, gain_reduction_db: -4.0 });
     assert_eq!(history.snapshot(), [Peaks { input: 0.9, output: 0.5, key: 0.4, gain_reduction_db: 9.0 }]);
 
     // Start a bucket, then close and reopen between two audio frames.
-    capture.record(&history, hit);
+    capture.record(&history, || hit);
     history.set_open(false);
     history.set_open(true);
     assert!(history.snapshot().is_empty(), "last session must not flash on reopen");
     for _ in 0..960 {
-        capture.record(&history, Peaks::default());
+        capture.record(&history, Peaks::default);
     }
     assert_eq!(history.snapshot(), [Peaks::default()], "discard old partial bucket");
     history.set_open(false);
@@ -42,9 +42,9 @@ fn v1215_history_wraps_in_order_without_audio_allocations() {
     let allocations = allocs_during(|| {
         for i in 0..CAPACITY + 7 {
             let p = Peaks { input: i as f32, output: 0.0, key: 0.0, gain_reduction_db: 0.0 };
-            capture.record(&history, p);
+            capture.record(&history, || p);
             for _ in 1..882 {
-                capture.record(&history, Peaks::default());
+                capture.record(&history, Peaks::default);
             }
         }
     });
@@ -63,7 +63,7 @@ fn v1215_history_reader_never_returns_torn_buckets() {
     let mut capture = PeakCapture::new(50.0); // one sample per bucket
     let publish = |capture: &mut PeakCapture, i: u32| {
         let n = i as f32;
-        capture.record(&history, Peaks { input: n, output: n + 1.0, key: n + 2.0, gain_reduction_db: n + 3.0 });
+        capture.record(&history, || Peaks { input: n, output: n + 1.0, key: n + 2.0, gain_reduction_db: n + 3.0 });
     };
     publish(&mut capture, 0);
     std::thread::scope(|s| {

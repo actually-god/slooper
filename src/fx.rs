@@ -8851,5 +8851,6 @@ mod v550_tests {
 }
 
 #[cfg(test)]
-#[path = "fx/v1215_level_history_tests.rs"]
-mod v1215_level_history_tests;
+mod v1215_level_history_tests {
+    include!("fx/v1215_level_history_tests.inc");
+}
