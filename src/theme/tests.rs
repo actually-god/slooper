@@ -394,6 +394,52 @@ fn v331_overlay_unknown_anchor_dropped() {
     );
 }
 
+/// Exercise the geometric paint hook separately from the Row 19 resolver
+/// pin. Explicit rectangles are a fixture, not the app's frame input.
+#[test]
+fn v1207_overlay_protected_rect_probe() {
+    use crate::theme::overlay::{paint, AnchorGeom, OverlayFrame, OverlayVm};
+    use egui::{pos2, vec2, Rect};
+
+    let doc = ok(r##"{
+      "slooper-theme": 1,
+      "overlay": { "elements": [
+        { "id": "p", "layer": "canvas",
+          "anchors": [ { "surface": "mixer.head", "track": 0 } ],
+          "primitives": [ { "kind": "circle", "cx": "=$a[0].x", "cy": "=$a[0].y",
+                            "r": 5, "fill": "#fff" } ] }
+      ] }
+    }"##).overlay.expect("resolved overlay");
+    assert_eq!(doc.elements.len(), 1, "mixer.head is a legal anchor");
+    let head = Rect::from_min_size(pos2(20.0, 30.0), vec2(40.0, 20.0));
+    let heads = [head];
+    let overlap = [Rect::from_center_size(head.center(), vec2(4.0, 4.0))];
+    let disjoint = [overlap[0].translate(vec2(80.0, 0.0))];
+    let ctx = Context::default();
+    let vm = OverlayVm::default();
+    let run = |protected: &[Rect]| paint(&OverlayFrame {
+        ctx: &ctx,
+        doc: &doc,
+        vm: &vm,
+        geom: AnchorGeom {
+            column: &[], head: &heads, fader: &[], gain: &[], pan: &[], strip: &[],
+            strip_jack: &[], column_jack: &[], mixer_view: Rect::NOTHING,
+            master_meter: Rect::NOTHING, master_fader: Rect::NOTHING, params: &[],
+        },
+        labels: None, protected, edge_slots: &[],
+        mixer_win: None, master_win: None, params_win: None,
+    });
+    let empty = run(&[]);
+    let away = run(&disjoint);
+    let hit = run(&overlap);
+    eprintln!("canvas: empty drawn={}, disjoint drawn={}, overlap drawn={}, dropped={}",
+        empty.drawn, away.drawn, hit.drawn, hit.dropped);
+    assert_eq!((empty.drawn, empty.dropped), (1, 0));
+    assert_eq!((away.drawn, away.dropped), (1, 0));
+    assert_eq!((hit.drawn, hit.dropped), (0, 1));
+    assert!(hit.first_diag.as_deref().is_some_and(|d| d.contains("anchor union overlaps")));
+}
+
 /// Row 19 (exact text): an anchor on a PROTECTED surface is rejected —
 /// including by NAME (topbar.status is protected but not in the anchor
 /// registry; the protection check runs first).
