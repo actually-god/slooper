@@ -80,6 +80,7 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
                 "dock-constrained narrow window must produce more sample rows");
             // RMB the last tool, not the fixed caption: it must still be
             // reachable on its overflow row and leave the audio edit alone.
+            let picked_tools = app.sample_header_tools.clone();
             let target = rects[rects.len() - 2].center();
             frame_at(&mut app, &ctx, size, vec![moved(target)]);
             frame_at(&mut app, &ctx, size, vec![btn(target, egui::PointerButton::Secondary, true)]);
@@ -87,10 +88,15 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             let opened = frame_at(&mut app, &ctx, size, vec![]);
             assert!(opened.iter().any(|(s, _, _)| s == "sample tools"), "wrapped tool opens the picker");
             assert!(!app.sample_edits.contains_key(&key), "right-click is not a sample edit");
-            let caption = rects[0].center();
-            frame_at(&mut app, &ctx, size, vec![moved(caption)]);
-            frame_at(&mut app, &ctx, size, vec![btn(caption, egui::PointerButton::Primary, true)]);
-            frame_at(&mut app, &ctx, size, vec![btn(caption, egui::PointerButton::Primary, false)]);
+            // Popup placement can cover the caption when the checklist grows.
+            // Dismiss without clicking any checklist row before remeasuring.
+            frame_at(&mut app, &ctx, size, vec![
+                key_ev(egui::Key::Escape, egui::Modifiers::NONE),
+                key_up(egui::Key::Escape, egui::Modifiers::NONE),
+            ]);
+            let closed = frame_at(&mut app, &ctx, size, vec![]);
+            assert!(!closed.iter().any(|(s, _, _)| s == "sample tools"), "Escape dismisses the picker");
+            assert_eq!(app.sample_header_tools, picked_tools, "dismissal must not toggle tools");
         } else if wide.is_empty() {
             wide = rects;
         } else {
