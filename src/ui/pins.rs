@@ -109,3 +109,5 @@
 #[path = "v1187_drum_commit_tests.rs"] mod v1187_drum_commit_pins;
 #[path = "v1190_grid_wheel_tests.rs"] mod v1190_grid_wheel_pins;
 #[path = "v1189_route_hover_tests.rs"] mod v1189_route_hover_pins;
+#[path = "v1192_reserved_f9_tests.rs"] mod v1192_reserved_f9_pins;
+#[path = "v1188_tempo_hover_tests.rs"] mod v1188_tempo_hover_pins;
