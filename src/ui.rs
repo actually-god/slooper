@@ -105494,7 +105494,7 @@ mod tests {
     /// with 4 tracks — the window floats wide enough for all four
     /// columns (130+8 pitch) with MASTER OUT off, so the `Route`
     /// buttons exist exactly once per column, left to right.
-    fn v197_mix(tag: &str) -> (App, egui::Context) {
+    pub(in crate::ui) fn v197_mix(tag: &str) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
         clear_canvas(&mut app);
@@ -105508,11 +105508,9 @@ mod tests {
         (app, ctx)
     }
 
-    /// Centres of the per-column `Route` buttons (853 viewport — the
-    /// mix page's fader height is viewport-dependent, so the tall
-    /// 2600 probe would lie here), left-to-right = track order.
-    /// Re-probed immediately before every click (v82/v50 law).
-    fn v197_route_btns(app: &mut App, ctx: &egui::Context) -> Vec<egui::Pos2> {
+    /// Exact-label galley centers in the 853 viewport, sorted left-to-right.
+    /// Probe immediately before clicking: the mixer reflows in a taller viewport.
+    pub(in crate::ui) fn mixer_galley_centers(app: &mut App, ctx: &egui::Context, text: &str) -> Vec<egui::Pos2> {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -105527,7 +105525,7 @@ mod tests {
             .iter()
             .filter_map(|cs| {
                 if let egui::Shape::Text(t) = &cs.shape {
-                    if t.galley.text() == "Route" {
+                    if t.galley.text() == text {
                         let local = t.galley.rect;
                         return Some(t.pos + (local.center() - local.min));
                     }
@@ -105544,7 +105542,7 @@ mod tests {
 
     /// Open track `t`'s Route popup (fresh probe, press+release, settle).
     fn v197_open(app: &mut App, ctx: &egui::Context, t: usize) {
-        let pts = v197_route_btns(app, ctx);
+        let pts = mixer_galley_centers(app, ctx, "Route");
         assert!(pts.len() > t, "column {t} painted its Route button: {pts:?}");
         click_pt(app, ctx, pts[t]);
         for _ in 0..2 {
@@ -107186,38 +107184,9 @@ mod tests {
         (app, ctx)
     }
 
-    /// Centers of the exact-label SC galleys at the 853 viewport,
-    /// left-to-right = track order (v197_route_btns pattern). The button
-    /// label never changes ("SC"); badges are their own galleys, so this
-    /// probe always addresses BUTTONS.
+    /// The exact label "SC" addresses buttons, not their separate badge galleys.
     fn v204_sc_pts(app: &mut App, ctx: &egui::Context, text: &str) -> Vec<egui::Pos2> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let mut hits: Vec<egui::Pos2> = out
-            .shapes
-            .iter()
-            .filter_map(|cs| {
-                if let egui::Shape::Text(t) = &cs.shape {
-                    if t.galley.text() == text {
-                        let local = t.galley.rect;
-                        return Some(t.pos + (local.center() - local.min));
-                    }
-                }
-                None
-            })
-            .collect();
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        hits.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
-        hits
+        mixer_galley_centers(app, ctx, text)
     }
 
     /// Open column `t`'s SC popup (fresh probe immediately before the
