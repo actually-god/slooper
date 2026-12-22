@@ -101,3 +101,4 @@
 #[path = "v1178_track_step_tests.rs"] mod v1178_track_step_pins;
 #[path = "v1179_click_timing_tests.rs"] mod v1179_click_timing_pins;
 #[path = "v1184_preview_pcm_tests.rs"] mod v1184_preview_pcm_pins;
+#[path = "v1190_grid_wheel_tests.rs"] mod v1190_grid_wheel_pins;
