@@ -55535,45 +55535,14 @@ mod tests {
     // ================= v0.7 acceptance-criteria pins ======================
     // (requirements list: scratch slooper-v07/REQUIREMENTS.md)
 
-    fn galley_at(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Rect> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let hit = out.shapes.iter().find_map(|cs| {
-            if let egui::epaint::Shape::Text(t) = &cs.shape {
-                if t.galley.text().contains(needle) {
-                    // `galley.rect` is LOCAL to the shape; the absolute
-                    // center is `t.pos + (local.center() - local.min)`.
-                    // Adding then subtracting `t.pos` (the old code)
-                    // collapsed to the raw local center and pointed every
-                    // click at the screen origin.
-                    let local = t.galley.rect;
-                    return Some(t.pos + (local.center() - local.min));
-                }
-            }
-            None
-        });
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        hit.map(|c| egui::Rect::from_center_size(c, egui::vec2(6.0, 10.0)))
-    }
-
-    /// Absolute Rect of the LAST painted `Shape::Text` whose galley text
-    /// contains `needle` (windows paint last), read from one extra
-    /// zero-input 853-viewport frame. `galley_at`'s rect is a synthetic
-    /// 6x10 center marker — this is the variant that measures real galley
-    /// extent (width checks for collapsed/justified text bugs).
-    fn painted_text_rect(
-        ctx: &egui::Context,
+    // One no-input frame at the normal click viewport. Use the last match
+    // for windows that paint over earlier labels with the same text.
+    fn probe_galley(
         app: &mut App,
+        ctx: &egui::Context,
         needle: &str,
+        last: bool,
+        rect_of: impl FnOnce(&egui::epaint::TextShape) -> egui::Rect,
     ) -> Option<egui::Rect> {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -55584,52 +55553,41 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let hit = out.shapes.iter().rev().find_map(|cs| {
-            if let egui::epaint::Shape::Text(t) = &cs.shape {
-                if t.galley.text().contains(needle) {
-                    let local = t.galley.rect;
-                    return Some(egui::Rect::from_min_size(
-                        t.pos + local.min.to_vec2(),
-                        local.size(),
-                    ));
-                }
-            }
-            None
+        let mut hits = out.shapes.iter().filter_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => Some(t),
+            _ => None,
         });
+        let hit = if last { hits.next_back() } else { hits.next() }.map(rect_of);
         let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         drop(prims);
         out.textures_delta.clear();
         hit
     }
 
-    fn galley_at_last(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Rect> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let hit = out.shapes.iter().rev().find_map(|cs| {
-            if let egui::epaint::Shape::Text(t) = &cs.shape {
-                if t.galley.text().contains(needle) {
-                    // `galley.rect` is LOCAL to the shape; the absolute
-                    // center is `t.pos + (local.center() - local.min)`.
-                    // Adding then subtracting `t.pos` (the old code)
-                    // collapsed to the raw local center and pointed every
-                    // click at the screen origin.
-                    let local = t.galley.rect;
-                    return Some(t.pos + (local.center() - local.min));
-                }
-            }
-            None
-        });
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        hit.map(|c| egui::Rect::from_center_size(c, egui::vec2(6.0, 10.0)))
+    fn galley_marker(t: &egui::epaint::TextShape) -> egui::Rect {
+        let local = t.galley.rect;
+        let center = t.pos + (local.center() - local.min);
+        egui::Rect::from_center_size(center, egui::vec2(6.0, 10.0))
+    }
+
+    pub(in crate::ui) fn galley_at(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Rect> {
+        probe_galley(app, ctx, needle, false, galley_marker)
+    }
+
+    /// Actual extent of the last substring match, rather than a 6x10 click marker.
+    pub(in crate::ui) fn painted_text_rect(
+        ctx: &egui::Context,
+        app: &mut App,
+        needle: &str,
+    ) -> Option<egui::Rect> {
+        probe_galley(app, ctx, needle, true, |t| {
+            let local = t.galley.rect;
+            egui::Rect::from_min_size(t.pos + local.min.to_vec2(), local.size())
+        })
+    }
+
+    pub(in crate::ui) fn galley_at_last(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Rect> {
+        probe_galley(app, ctx, needle, true, galley_marker)
     }
 
     /// Biggest painted rect of an exact fill color.
