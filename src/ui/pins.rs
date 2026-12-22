@@ -109,3 +109,4 @@
 #[path = "v1187_drum_commit_tests.rs"] mod v1187_drum_commit_pins;
 #[path = "v1190_grid_wheel_tests.rs"] mod v1190_grid_wheel_pins;
 #[path = "v1189_route_hover_tests.rs"] mod v1189_route_hover_pins;
+#[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
