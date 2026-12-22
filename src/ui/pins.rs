@@ -128,3 +128,4 @@
 #[path = "v1218_compressor_history_tests.rs"] mod v1218_compressor_history_pins;
 #[path = "v1219_instrument_output_tests.rs"] mod v1219_instrument_output_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
+#[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;
