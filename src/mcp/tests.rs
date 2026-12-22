@@ -716,10 +716,8 @@ fn v107_mcp_socket_roundtrip_e2e() {
     // live lazily-started server — port 0 + discovery file, full protocol
     // shape + gate refusals on the wire (design §7 slow tier).
     //
-    // Pumping model: serve_conn parses, queues, and THEN parks on the
-    // oneshot — so after writing a request we sleep, execute one real
-    // `McpServer::drain` on this thread (= the frame-loop role), and only
-    // then read the response. Deterministic, single-threaded, bounded.
+    // The socket harness pumps the real UI-thread queue until the reply.
+    // The frozen-frame-loop probe below bypasses it to exercise the timeout.
     let dir = isolated_data_dir("v107sock");
     let mut app = headless_app("v107sock");
     let ctx = egui::Context::default();
