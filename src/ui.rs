@@ -1262,11 +1262,10 @@ fn snap_selector_body(
     }
     // The saved list scrolls inside its own capped band so the entry row
     // below stays on screen at any list length (cap = SNAP_CUSTOM_CAP).
-    egui::ScrollArea::vertical()
+    crate::kit::floating_scroll(ui, |a| a.hscroll(false)
         .id_salt("snap_saved_fractions")
         .max_height(SNAP_SAVED_BAND_H)
-        .auto_shrink([true, true])
-        .show(ui, |ui| {
+        .auto_shrink([true, true]), |ui| {
             for n in presets.clone() {
                 let on = *custom == Some(n);
                 ui.horizontal(|ui| {
@@ -7782,15 +7781,14 @@ impl App {
         // reads). The viewport is fenced to the width available NOW and
         // a fixed height (the repo idiom, cf. the v35 panel bodies).
         let body_w = ui.available_width().max(240.0);
-        egui::ScrollArea::both()
+        crate::kit::floating_scroll(ui, |a| a
             .id_salt("slooper-params-body")
             .auto_shrink([false, true])
             .max_width(body_w)
             // v1011: 360 -> 370 — the header consolidation reclaimed 10 px
             // (see the row comment above); the cap grows with it so the
             // reclaimed band lands in the parameter list.
-            .max_height(370.0)
-            .show(ui, |ui| {
+            .max_height(370.0), |ui| {
             // v34 R2: user preset bar — save/load the CURRENT value
             // snapshot for ANY hosted plugin (works even when the
             // plugin has no usable window of its own).
@@ -8693,7 +8691,7 @@ impl App {
             true,
             RichText::new(title).strong(),
             egui::Id::new(("fxeditor", t, r)),
-            |w| w.resizable(true).default_size([hw.max(crate::fxgui::FX_BODY_MIN_W) + 16.0 + egui::style::ScrollStyle::solid().allocated_width(), hh + 64.0]),
+            |w| w.resizable(true).default_size([hw.max(crate::fxgui::FX_BODY_MIN_W) + 16.0 + crate::kit::SCROLLBAR_W, hh + 64.0]),
             false,
             |app, ui| app.fx_editor_body(ui, t, r),
         );
@@ -11873,7 +11871,7 @@ impl App {
                 // WIDTH against the content min) or the screen clamp at the
                 // 780x480 app floor - the loop / fade / save-as rows were
                 // silently CLIPPED with no scrollbar. The whole body now rides
-                // the shared `kit::solid_scroll` (law 6, the v505/v587 idiom):
+                // the shared `kit::floating_scroll` (law 6, the v505/v587 idiom):
                 // bars paint ONLY on overflow, none when it fits. Rows keep
                 // wrapping at the VIEWPORT width (`set_max_width`, minus the
                 // SOLID bar band the wrapper installs); an unbounded region
@@ -12236,8 +12234,8 @@ impl App {
                     body(ui);
                     return;
                 }
-                let w = (ui.available_width() - egui::style::ScrollStyle::solid().allocated_width()).max(40.0);
-                let out = crate::kit::solid_scroll(
+                let w = (ui.available_width() - crate::kit::SCROLLBAR_W).max(40.0);
+                let out = crate::kit::floating_scroll(
                     ui,
                     |a| a.id_salt("se_body_scroll").auto_shrink([false, false]),
                     |ui| {
@@ -14821,10 +14819,9 @@ impl App {
                 );
                 let q = target_search_box(ui, "filter parameter names");
                 let ql = q.to_lowercase();
-                egui::ScrollArea::vertical()
+                crate::kit::floating_scroll(ui, |a| a.hscroll(false)
                     .max_height(PICK_SCROLL_H)
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
+                    .auto_shrink([false; 2]), |ui| {
                         // ---- the mixer: one strip per track + master ----
                         ui.label(RichText::new("MIXER").strong().small());
                         ui.horizontal(|ui| {
@@ -15161,7 +15158,7 @@ impl App {
 
     /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the DRUM MACHINE
     /// body (toolbar row + step grid + footer note) rides ONE shared
-    /// `kit::solid_scroll` (law 6, the v1071/v1073 idiom): below its roomy
+    /// `kit::floating_scroll` (law 6, the v1071/v1073 idiom): below its roomy
     /// size the toolbar's trailing buttons and footer would otherwise clip
     /// with no bar (the grid itself already scrolls, v178). Bars paint ONLY
     /// on overflow; the inner grid area keeps its bounded scroll. Float
@@ -15171,7 +15168,7 @@ impl App {
             return self.drum_win_body(ui);
         }
         let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-        let out = crate::kit::solid_scroll(
+        let out = crate::kit::floating_scroll(
             ui,
             |a| {
                 a.id_salt("drum_body_scroll")
@@ -16043,17 +16040,12 @@ impl App {
         // floor and columns at the right — the exact v89 sampler-map
         // class. Vertical is bounded against the offered height (floored
         // so tiny frames still show a strip of pads, the v44 kit-list
-        // rule); an unbounded (auto-sized) window keeps painting straight
-        // through. Solid chrome per v89: dormant 2-px scrollbars read as
-        // "no scroll here".
+        // rule). The chrome is shared with the outer scroll (v1236).
         let grid_h = (ui.available_height() - 42.0).max(88.0);
-        let old_scroll_style = ui.spacing().scroll;
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::both()
-            .id_salt("drumgrid")
-            .max_height(grid_h)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+        crate::kit::floating_scroll(
+            ui,
+            |a| a.id_salt("drumgrid").max_height(grid_h).auto_shrink([false, true]),
+            |ui| {
                 egui::Grid::new("drum_grid")
                     .num_columns(self.drum.steps + 3)
                     .spacing([2.0, 3.0])
@@ -16212,8 +16204,8 @@ impl App {
                     ui.end_row();
                 }
                     });
-            });
-        ui.spacing_mut().scroll = old_scroll_style;
+            },
+        );
         ui.label(crate::kit::dialog_note(format!(
             "kit of track {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
@@ -16463,7 +16455,7 @@ impl App {
     /// scroll frame. Below the content's natural size (the window floor is
     /// 80x70; the canvas alone is 596x240 and the v44 `body_clipped` floor
     /// silently CLIPPED the preset / Save rows) the body now rides the shared
-    /// `kit::solid_scroll` (law 6, the roll's v505 idiom): bars paint only on
+    /// `kit::floating_scroll` (law 6, the roll's v505 idiom): bars paint only on
     /// overflow, none when it fits. Rows keep wrapping at the VIEWPORT width
     /// (`set_max_width`) - only the canvas / unbreakable rows widen the
     /// content into the horizontal bar. Unbounded region (auto-sized float):
@@ -16485,7 +16477,7 @@ impl App {
             return self.auto_inner(ui, ed, targets, sr, bpm, beats, beat_s, bar_s, action);
         }
         let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-        let out = crate::kit::solid_scroll(
+        let out = crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("auto_body_scroll").auto_shrink([false, false]),
             |ui| {
@@ -19280,7 +19272,7 @@ impl App {
         // natural size (the window floor is 80x70, far under the toolbar's
         // width and the canvas's 120 px floor) the toolbar's trailing
         // controls, the canvas and the footer were silently CLIPPED. The
-        // whole body now rides the shared `kit::solid_scroll` (v89 chrome):
+        // whole body now rides the shared `kit::floating_scroll` (v1236 chrome):
         // bars paint only on overflow, none when it fits. An unbounded
         // region (auto-sized float) has no frame to scroll inside, so it
         // paints straight through (the `body_clipped` rule).
@@ -19290,7 +19282,7 @@ impl App {
                 save, clear, preview, stop_preview, audition, placed, curve_echo,
             );
         }
-        let out = crate::kit::solid_scroll(
+        let out = crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("roll_body_scroll").auto_shrink([false, false]),
             |ui| {
@@ -19300,13 +19292,7 @@ impl App {
                 )
             },
         );
-        // Published for the v505 pin: (content size, viewport size).
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                egui::Id::new(ROLL_SCROLL_EXTENT),
-                (out.content_size, out.inner_rect.size()),
-            )
-        });
+        publish_scroll_extent(ui.ctx(), ROLL_SCROLL_EXTENT, &out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -19873,7 +19859,7 @@ impl App {
         // after `ui`-mutating widgets never races).
         let painter = ui.painter_at(rect);
 
-        const SB: f32 = 10.0; // scrollbar thickness
+        use crate::kit::SCROLLBAR_W as SB;
         const KEYS_W: f32 = 58.0;
         let grid_x0 = rect.min.x + KEYS_W;
         let view_w = (rect.max.x - SB - grid_x0).max(40.0);
@@ -22203,80 +22189,47 @@ impl App {
             egui::pos2(rect.max.x - SB, rect.min.y),
             egui::pos2(rect.max.x, rect.max.y - SB),
         );
-        // v565 (card t_380a6329): the roll's hand-painted bars take the ONE
-        // kit scrollbar chrome (palette sb_track / sb_thumb, hot face
-        // sb_thumb_hi on hover/drag - the grid + mixer bars' contract; the
-        // idle values are the same bytes the roll's own consts held).
-        let sb_pal = crate::kit::active_palette();
-        let sb_hot = |r: egui::Rect, id: &str| {
-            hover.is_some_and(|p| r.contains(p))
-                || ui.ctx().dragged_id() == Some(egui::Id::new(id))
-        };
-        let h_hot = sb_hot(hbar, "roll_hsb");
-        let v_hot = sb_hot(vbar, "roll_vsb");
-        let h_thumb = if h_hot { sb_pal.sb_thumb_hi } else { sb_pal.sb_thumb };
-        let v_thumb = if v_hot { sb_pal.sb_thumb_hi } else { sb_pal.sb_thumb };
-        painter.rect_filled(hbar, 0.0, sb_pal.sb_track);
-        painter.rect_filled(vbar, 0.0, sb_pal.sb_track);
         let h_max_px = (content_w - view_w as f64).max(0.0);
-        let thumb_w = (view_w as f64 / content_w * view_w as f64).clamp(24.0, view_w as f64) as f32;
-        let hx = hbar.min.x
-            + if h_max_px > 0.0 {
-                (roll.scroll_sec * px_per_sec / h_max_px) as f32 * (hbar.width() - thumb_w)
-            } else {
-                0.0
-            };
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(hx, hbar.min.y + 1.5),
-                egui::pos2(hx + thumb_w, hbar.max.y - 1.5),
-            ),
-            3.0,
-            h_thumb,
-        );
-        let thumb_h = (view_h / (128.0 * roll.row_h) * view_h).clamp(24.0, view_h);
-        let v_frac = if v_max > 0.0 {
-            (roll.vscroll_px / v_max).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        // Bottom-anchored: fraction 0 (note 0 at the bottom) puts
-        // the thumb at the bar's bottom edge.
-        let vy = vbar.max.y - thumb_h - v_frac * (vbar.height() - thumb_h);
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(vbar.min.x + 1.5, vy),
-                egui::pos2(vbar.max.x - 1.5, vy + thumb_h),
-            ),
-            3.0,
-            v_thumb,
-        );
-        // Alloced AFTER the canvas so the bars steal their pixels.
-        let hresp = ui.interact(hbar, egui::Id::new("roll_hsb"), Sense::drag());
-        if hresp.dragged_by(egui::PointerButton::Primary) || hresp.clicked() {
-            if let Some(hp) = hresp.interact_pointer_pos() {
-                if h_max_px > 0.0 && hbar.width() > thumb_w {
-                    let r = ((hp.x - hbar.min.x - thumb_w / 2.0) / (hbar.width() - thumb_w))
-                        .clamp(0.0, 1.0) as f64;
-                    roll.scroll_sec = r * h_max_px / px_per_sec;
-                }
+        let area_hover = ui.rect_contains_pointer(rect);
+        // Each canvas bar owns only its axis and only while that axis overflows.
+        // The pitch axis remains bottom-anchored; the kit just paints its thumb.
+        if h_max_px > 0.0 && hbar.width() >= 24.0 {
+            let thumb_w = (view_w as f64 / content_w * view_w as f64)
+                .clamp(24.0, hbar.width() as f64) as f32;
+            let hx = hbar.min.x + (roll.scroll_sec * px_per_sec / h_max_px) as f32 * (hbar.width() - thumb_w);
+            let resp = ui.interact(hbar, egui::Id::new("roll_hsb"), Sense::drag());
+            crate::kit::paint_floating_scrollbar(
+                ui, resp.id, &painter, hbar, 0, hx..hx + thumb_w,
+                resp.hovered() || resp.dragged(), area_hover,
+            );
+            if let Some(hp) = resp.interact_pointer_pos().filter(|_| {
+                (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked()) && hbar.width() > thumb_w
+            }) {
+                let r = ((hp.x - hbar.min.x - thumb_w / 2.0) / (hbar.width() - thumb_w)).clamp(0.0, 1.0);
+                roll.scroll_sec = r as f64 * h_max_px / px_per_sec;
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
         }
-        if hresp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-        let vresp = ui.interact(vbar, egui::Id::new("roll_vsb"), Sense::drag());
-        if vresp.dragged_by(egui::PointerButton::Primary) || vresp.clicked() {
-            if let Some(hp) = vresp.interact_pointer_pos() {
-                if v_max > 0.0 && vbar.height() > thumb_h {
-                    let r = ((vbar.max.y - hp.y - thumb_h / 2.0) / (vbar.height() - thumb_h))
-                        .clamp(0.0, 1.0) as f64;
-                    roll.vscroll_px = (r * v_max as f64) as f32;
-                }
+        if v_max > 0.0 && vbar.height() >= 24.0 {
+            let thumb_h = (view_h / (128.0 * roll.row_h) * view_h).clamp(24.0, vbar.height());
+            let frac = (roll.vscroll_px / v_max).clamp(0.0, 1.0);
+            let vy = vbar.max.y - thumb_h - frac * (vbar.height() - thumb_h);
+            let resp = ui.interact(vbar, egui::Id::new("roll_vsb"), Sense::drag());
+            crate::kit::paint_floating_scrollbar(
+                ui, resp.id, &painter, vbar, 1, vy..vy + thumb_h,
+                resp.hovered() || resp.dragged(), area_hover,
+            );
+            if let Some(hp) = resp.interact_pointer_pos().filter(|_| {
+                (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked()) && vbar.height() > thumb_h
+            }) {
+                let r = ((vbar.max.y - hp.y - thumb_h / 2.0) / (vbar.height() - thumb_h)).clamp(0.0, 1.0);
+                roll.vscroll_px = r * v_max;
             }
-        }
-        if vresp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
         }
 
         ui.separator();
@@ -23730,23 +23683,10 @@ impl App {
                 }
             }
         }
-        // v89 (card t_3bee89a5): BOTH axes, with SOLID bars. One lane row
-        // per mapped sample (24px, cap 64) outgrows the clipped window body
-        // vertically too — with only horizontal enabled the lower samples
-        // were unreachable (no bar, no wheel), and the unbounded inner
-        // height also pushed the bottom scroll chrome off-screen. And the
-        // egui 0.36 DEFAULT floating style (2px, dormant opacity 0 until
-        // hovered) reads as "no scrollbar" — the acceptance bar is visible
-        // chrome; chrome still appears only when the content overflows
-        // (ScrollBarVisibility::VisibleWhenNeeded, the default). Vertical
-        // scroll follows the same live-scrolled-rect rule the horizontal
-        // drags already use.
-        let old_scroll_style = ui.spacing().scroll;
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.smap_body(ui, t, col_w));
-        ui.spacing_mut().scroll = old_scroll_style;
+        // v89 reachability stays; v1236 replaces the solid chrome (UX intake item 6).
+        crate::kit::floating_scroll(ui, |a| a.auto_shrink([false, false]), |ui| {
+            self.smap_body(ui, t, col_w);
+        });
     }
 
     /// v373: the audio-asset picker snapshot, memoised behind
@@ -24599,7 +24539,7 @@ impl App {
     /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the synth /
     /// sampler window body (`synth_sliders_body`: preset bar, sliders, sampler
     /// picker + drop zone + key map, drum-kit chrome) rides ONE shared
-    /// `kit::solid_scroll` (law 6, the v1071 chain / v1073 rack idiom): when
+    /// `kit::floating_scroll` (law 6, the v1071 chain / v1073 rack idiom): when
     /// the window shrinks, the tail stays reachable with a solid bar only on
     /// overflowing axes. The width is fenced by the bar's allocated width.
     /// The inner areas (kit pad list, sampler key map) keep their own bounded
@@ -24610,7 +24550,7 @@ impl App {
             return self.synth_sliders_body(ui, t);
         }
         let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-        let out = crate::kit::solid_scroll(
+        let out = crate::kit::floating_scroll(
             ui,
             |a| {
                 a.id_salt(("synth_body_scroll", t))
@@ -24990,12 +24930,11 @@ impl App {
         // unbounded auto-size branch are unchanged.
         let avail_h = ui.available_height();
         let pad_list_h = (avail_h - 150.0).max(88.0).min(avail_h).max(KIT_LIST_MIN_H);
-        let kitlist_out = egui::ScrollArea::vertical()
+        let kitlist_out = crate::kit::floating_scroll(ui, |a| a.hscroll(false)
             .id_salt(("kitlist", t))
             .max_height(pad_list_h)
             .min_scrolled_height(pad_list_h)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+            .auto_shrink([false, true]), |ui| {
                 for p in 0..kit.len() {
                     let rowr = ui.horizontal(|ui| {
                         if ui
@@ -25675,15 +25614,11 @@ impl App {
             (0.0, 0.0)
         };
         if xid != 0 && (max.0 > 0.0 || max.1 > 0.0) {
-            let old_scroll_style = ui.spacing().scroll;
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            let out = egui::ScrollArea::both()
-                .id_salt(("embed-scroll", xid))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.allocate_exact_size(want, egui::Sense::hover());
-                });
-            ui.spacing_mut().scroll = old_scroll_style;
+            let out = crate::kit::floating_scroll(
+                ui,
+                |a| a.id_salt(("embed-scroll", xid)).auto_shrink([false, false]),
+                |ui| { ui.allocate_exact_size(want, egui::Sense::hover()); },
+            );
             let vp = out.inner_rect;
             let vmax = crate::vstedit::embed_scroll_extent((sw, sh), (vp.width(), vp.height()));
             let off = crate::vstedit::embed_scroll_offset_px(
@@ -33121,10 +33056,7 @@ const NATIVE_SCROLL_WIN_MIN_H: f32 = 88.0;
 /// overruns the outer scroll's viewport (no dead zone at any window size).
 const KIT_LIST_MIN_H: f32 = 38.0;
 const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
-/// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
-/// outer viewport height published for the folder list's fill height, and the
-/// (content, viewport) extent read by the v1073 pin.
-const RACK_VIEWPORT_H: &str = "rack_viewport_h";
+/// v1073/v1236: extent of the asset rack’s single scroll viewport.
 const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
 /// v1074 (card t_2d212502): ctx temp-data key of the SYNTHS picker body
 /// scroll extent (content, viewport), read by the v1074 pin.
@@ -35516,13 +35448,13 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             }
             ui.separator();
             // v1036 (card t_433f7af3, law 6): the list rides the shared
-            // `kit::solid_scroll` (was a themed raw ScrollArea) and its
+            // `kit::floating_scroll` (was a themed raw ScrollArea) and its
             // height is capped by the room BELOW the cursor as well as the
             // old 320 px: at the 780x480 window floor the fixed 320 ended
             // at 482 px - the last rows sat off-screen with no bar.
             let list_h = (ui.ctx().content_rect().max.y - ui.cursor().min.y - PALETTE_BOTTOM_PAD)
                 .clamp(PALETTE_MIN_LIST_H, 320.0);
-            let out = crate::kit::solid_scroll(
+            let out = crate::kit::floating_scroll(
                 ui,
                 |a| {
                     a.id_salt("palette_scroll")
@@ -35651,11 +35583,11 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             // v1036 (card t_433f7af3, law 6): the entries scroll on the
-            // shared `kit::solid_scroll` once they outgrow the viewport
+            // shared `kit::floating_scroll` once they outgrow the viewport
             // (dock edges + tab-merge rows grow with the window count);
             // no bar while they fit.
             let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
-            let out = crate::kit::solid_scroll(
+            let out = crate::kit::floating_scroll(
                 ui,
                 |a| {
                     a.id_salt("win_menu_scroll")
@@ -36531,7 +36463,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
 /// v1028 (card t_940aba7f, UI sweep settings-scroll): the MIDI BINDINGS body
 /// used to be a bare `body_clipped` list — at the minimum float size the
 /// last row's relearn/× buttons never painted (the v598 sweep's routed
-/// finding). The whole body now rides the shared `kit::solid_scroll`
+/// finding). The whole body now rides the shared `kit::floating_scroll`
 /// (law 6, the v505/v587/v596/v512 idiom): bars paint only on overflow,
 /// none when the content fits. An unbounded region (auto-sized float) has
 /// no frame to scroll inside, so it paints straight through (the
@@ -36554,7 +36486,7 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
         return;
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt("vb_body_scroll").auto_shrink([false, false]),
         |ui| {
@@ -37684,37 +37616,19 @@ pub(crate) fn rack_arm_extent(paths: &[&str]) {
 pub(crate) static RACK_ROWS_CULLED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// v1073 (card t_fb491afb, UI sweep panels-scroll-c): the ASSET RACK body rides
-/// ONE shared `kit::solid_scroll` (law 6, the v1071 chain idiom): at the
-/// window floor the header row, pinned project section, folder list and
-/// selected-asset toolbar used to clip out of reach with no bar. Bars paint
-/// ONLY on overflow (none at the default open - the folder list takes the
-/// viewport's remaining height, `rack_body`); the width is fenced by the bar's
-/// allocated width so rows truncate instead of sliding under it. The inner
-/// areas (pinned list, folder list) keep their own pre-existing bar style. An
-/// unbounded region paints straight through (the `body_clipped` rule).
+/// The rack has one scroll owner (2026-12-22 UX intake, item 6). Header,
+/// project rows, folder tree and asset actions share the same viewport;
+/// there is no nested list to catch the wheel or paint over its rows.
 fn rack_win_scrolled(ui: &mut egui::Ui, app: &mut App) {
     if !ui.available_size().is_finite() {
-        ui.ctx().data_mut(|d| d.remove::<f32>(egui::Id::new(RACK_VIEWPORT_H)));
         return rack_body(ui, app);
     }
-    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let vh = ui.available_height();
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(RACK_VIEWPORT_H), vh));
-    let inner_scroll = ui.spacing().scroll;
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt("rack_body_scroll").auto_shrink([false, false]),
-        |ui| {
-            ui.spacing_mut().scroll = inner_scroll;
-            ui.set_max_width(w);
-            rack_body(ui, app)
-        },
+        |ui| rack_body(ui, app),
     );
-    // Published for the v1073 pin: (content size, viewport size).
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::new(RACK_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
-    });
+    publish_scroll_extent(ui.ctx(), RACK_SCROLL_EXTENT, &out);
 }
 
 /// The asset rack: pinned project assets, folder trees and the selected
@@ -37913,29 +37827,13 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                  appear here",
         ));
     } else {
-        egui::ScrollArea::vertical()
-            .max_height(132.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (k, name, dirty, kind) in extra {
-                    rack_project_row(ui, app, k, &name, dirty, kind);
-                }
-            });
+        for (k, name, dirty, kind) in extra {
+            rack_project_row(ui, app, k, &name, dirty, kind);
+        }
     }
     ui.add_space(2.0);
-    // v1073 (card t_fb491afb): under the rack's shared outer scroll
-    // (`rack_win_scrolled`) the folder list keeps the height the viewport has
-    // left, floored at 120 - at the minimum window the header +
-    // pinned section eat the viewport and this floor overflows INTO the outer
-    // bar instead of clipping out of reach.
-    let mut folder_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-    if let Some(vh) = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(RACK_VIEWPORT_H))) {
-        let used = ui.cursor().top() - ui.min_rect().top();
-        let h = (vh - used - ui.spacing().item_spacing.y).max(120.0);
-        folder_area = folder_area.max_height(h).min_scrolled_height(h);
-    }
-    let folder_out = folder_area
-                .show(ui, |ui| {
+    // Keep the folder tree's existing stable widget scope; it doesn't scroll independently.
+    ui.scope(|ui| {
                     // Snapshot so rows can call &mut App methods (ensure_asset).
                     let snap: Vec<RackRow> = app
                         .rack
@@ -38783,8 +38681,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                             );
                         }
                     }
-                });
-    if std::env::var("V1073_FOLDER").is_ok() { eprintln!("V1073FOLDER inner {:?} content {:?} offset {:?}", folder_out.inner_rect, folder_out.content_size, folder_out.state.offset); }
+    });
 }
 
 /// v200 (card t_f8d94d5c): ONE renderer for a row of the PINNED project-assets
@@ -40569,23 +40466,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.protected.record(ui, footprints);
 }
 
-/// v279 (card t_b3777f34): the mixer's vertical scrollbar at FULL reveal
-/// — the main GUI's floating-scroll-bar width (egui 0.36
-/// `ScrollStyle::floating()` `bar_width` = 10.0). This overrules v254's
-/// 12 px SOLID chrome on the user's explicit ask (report 2026-12-05:
-/// "smaller and only appears when mouse is near"); the v89 solid-chrome
-/// law it cited belongs to the SAMPLER-MAP surface and stays there.
-/// ONE home, read only by `mixer_body` (hit band + chrome paint).
-const MIX_SB_W: f32 = 10.0;
-
-/// v279 (card t_b3777f34): the DORMANT width — egui 0.36
-/// `ScrollStyle::floating()` `floating_width` = 2.0. Dormant the bar is
-/// INVISIBLE (opacity 0, the main GUI's law); it grows to MIX_SB_W only
-/// while the pointer hovers the bar band. The HIT rect stays the full
-/// MIX_SB_W band in every state (egui: "we always sense interaction with
-/// the full width"), so a dormant bar is still grabbable and hovering
-/// where it will be reveals it.
-const MIX_SB_W_DORMANT: f32 = 2.0;
+use crate::kit::SCROLLBAR_W as MIX_SB_W;
 
 /// v475 (card t_3e12c3ce): does the strip view's vertical scrollbar paint
 /// (and sense) this frame? ONE pure home for the overflow law the bar's own
@@ -40917,8 +40798,7 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // v89 OVERFLOW-REACHABILITY half stays: overflow publishes the bar
     // and the clipped content stays reachable (wheel in every placement
     // + drag + the pointer-near reveal below); ZERO chrome when
-    // everything fits. The sampler-map surface keeps its solid law
-    // (v89) — a different surface.
+    // everything fits. v1236 extends the same chrome to the sampler map.
     let view_top = band_bottom.max(base.min.y);
     let stack_h: f32 = (0..app.n_tracks)
         .map(|t| {
@@ -41070,55 +40950,15 @@ fn mix_float_bar(
     let resp = ui.interact(hit, egui::Id::new(id), Sense::drag()).on_hover_text(hover);
     let bar_hover = resp.hovered() || resp.dragged();
     let panel_hover = ui.rect_contains_pointer(panel);
-    let width_t = ui
-        .ctx()
-        .animate_bool_responsive(egui::Id::new((id, "bar_hover")), bar_hover);
-    let outer_t = ui
-        .ctx()
-        .animate_bool_responsive(egui::Id::new((id, "outer_hover")), panel_hover);
-    let band_w = MIX_SB_W_DORMANT + (MIX_SB_W - MIX_SB_W_DORMANT) * width_t;
-    let band = if vertical {
-        egui::Rect::from_min_max(egui::pos2(hit.max.x - band_w, hit.min.y), hit.max)
-    } else {
-        egui::Rect::from_min_max(egui::pos2(hit.min.x, hit.max.y - band_w), hit.max)
-    };
-    let (track_a, handle_a) = if bar_hover {
-        (0.7, 1.0)
-    } else if panel_hover {
-        (0.4, 0.6 * outer_t)
-    } else {
-        (0.0, 0.0)
-    };
-    let len = if vertical { hit.height() } else { hit.width() }.max(1.0);
+    let axis = usize::from(vertical);
+    let len = hit.size()[axis].max(1.0);
     let thumb_len = (view / content.max(1.0) * len).clamp(24.0, len);
-    let lo = if vertical { hit.min.y } else { hit.min.x };
+    let lo = hit.min[axis];
     let off = lo + (scroll / max) * (len - thumb_len);
-    if track_a > 0.0 {
-        ui.painter()
-            .rect_filled(band, 0.0, crate::kit::active_palette().sb_track.gamma_multiply(track_a));
-    }
-    let thumb = if bar_hover {
-        crate::kit::active_palette().sb_thumb_hi
-    } else {
-        crate::kit::active_palette().sb_thumb
-    };
-    // The v254 1.5 px inset scales with the animated width so the thumb
-    // never degenerates while the bar is thin.
-    let inset = 1.5 * (band_w / MIX_SB_W);
-    if handle_a > 0.0 {
-        let r = if vertical {
-            egui::Rect::from_min_max(
-                egui::pos2(band.min.x + inset, off + 1.5),
-                egui::pos2(band.max.x - inset, off + thumb_len - 1.5),
-            )
-        } else {
-            egui::Rect::from_min_max(
-                egui::pos2(off + 1.5, band.min.y + inset),
-                egui::pos2(off + thumb_len - 1.5, band.max.y - inset),
-            )
-        };
-        ui.painter().rect_filled(r, 3.0, thumb.gamma_multiply(handle_a));
-    }
+    crate::kit::paint_floating_scrollbar(
+        ui, resp.id, ui.painter(), hit, axis, off + 1.5..off + thumb_len - 1.5,
+        bar_hover, panel_hover,
+    );
     if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
         if let Some(pp) = resp.interact_pointer_pos() {
             let travel = (len - thumb_len).max(1.0);
@@ -42341,7 +42181,7 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
 }
 
 /// v1074 (card t_2d212502, UI sweep panels-scroll-b): the SYNTHS picker body
-/// (`synth_pick_body`, the real controls) rides ONE shared `kit::solid_scroll`
+/// (`synth_pick_body`, the real controls) rides ONE shared `kit::floating_scroll`
 /// (law 6, the v1071 chain idiom): the folder section used to sit below the
 /// fixed 340 px list and clip out of reach with no bar — unreachable at the
 /// 460 px default open (v1066's own settle note) AND at the 240x120 float
@@ -42355,7 +42195,7 @@ fn synth_pick_scrolled(ui: &mut egui::Ui, app: &mut App, t: usize) {
         return synth_pick_body(ui, app, t);
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt(("synthpick_body_scroll", t)).auto_shrink([false, false]),
         |ui| {
@@ -42426,7 +42266,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         ));
     }
     let scanning = !app.vst_scanned || app.vst_scan_rx.is_some();
-    egui::ScrollArea::vertical()
+    crate::kit::floating_scroll(ui, |a| a.hscroll(false)
         .id_salt(("synthpicklist", t))
         // Tier 2 grew the stock synth list (8 scripts + plugins); 190 px
         // hid the plugin rows below the fold. The window itself is still
@@ -42436,8 +42276,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // scroll (min_scrolled_height) — without it the nested area shrank to
         // the outer viewport's remaining height (the v1071 chain trap).
         .min_scrolled_height(340.0)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .auto_shrink([false, false]), |ui| {
             let full_w = ui.available_width();
             let n_rows = rows.len();
             let mut pick: Option<String> = None;
@@ -42894,11 +42733,10 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
 /// the main GUI's floating chrome on the kit scrollbar family (the v279
 /// mixer idiom, law 6/7). Band thicknesses at the grid's bottom edge:
 /// GRID_HSB_W at full reveal (= the main GUI's egui floating bar_width),
-/// GRID_HSB_W_DORMANT dormant; the HIT band stays the full GRID_HSB_W in
+/// crate::kit::SCROLLBAR_IDLE_W dormant; the HIT band stays the full GRID_HSB_W in
 /// every state (egui: a dormant bar is still grabbable). ONE home: the bar
 /// drives `app.hscroll`, the field the wheel router + pan clamp own.
-const GRID_HSB_W: f32 = 10.0;
-const GRID_HSB_W_DORMANT: f32 = 2.0;
+use crate::kit::SCROLLBAR_W as GRID_HSB_W;
 
 fn central_panels(ui: &mut egui::Ui, app: &mut App) {
     egui::CentralPanel::default().show(ui, |ui| {
@@ -42914,7 +42752,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar
         // row is wider than the docked canvas / the 780 px window floor
         // ("loop" / "current longest" sat off-screen). It rides the shared
-        // `kit::solid_scroll` horizontally: the bar paints ONLY while the
+        // `kit::floating_scroll` horizontally: the bar paints ONLY while the
         // row overflows. `TOOLBAR_SCROLL_EXTENT` = (content, viewport).
         // The scroll wrapper engages by the CONSTANT natural width
         // (`TOOLBAR_NATURAL_W`, pinned against the measured content) so the
@@ -42927,15 +42765,15 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             // clip properties and ruler get their own layout below it.
             ui.shrink_clip_rect(rect);
             if rect.width() < TOOLBAR_NATURAL_W {
-                // Constant height from frame 1: one row + the SOLID bar band,
+                // Constant height from frame 1: one row + the scrollbar gutter,
                 // allocated exactly (an unfenced horizontal-only area claims
                 // the whole canvas height; a content-sized one resizes when
                 // the bar appears and shifts every row below).
-                let band = egui::style::ScrollStyle::solid().allocated_width();
+                let band = crate::kit::SCROLLBAR_W;
                 let h = (TOOLBAR_ROW_H + band).min(rect.height());
                 let (slot, _) = ui.allocate_exact_size(egui::vec2(rect.width(), h), egui::Sense::hover());
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
-                let o = crate::kit::solid_scroll(
+                let o = crate::kit::floating_scroll(
                     &mut child,
                     |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
                     |ui| grid_toolbar(ui, app),
@@ -43141,7 +42979,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // measurement ordering above is untouched. Chrome = the v279
         // mixer idiom on the kit tokens (law 6/7): DORMANT invisible
         // until pointer-near, faint on grid hover (track 0.4, handle
-        // 0.6·outer_t, GRID_HSB_W_DORMANT tall), full + hot face on band
+        // 0.6·outer_t, crate::kit::SCROLLBAR_IDLE_W tall), full + hot face on band
         // hover/drag (track 0.7, handle 1.0, GRID_HSB_W tall); the HIT
         // band stays the full GRID_HSB_W in every state. ONE home: the
         // drag writes `app.hscroll` — the field the wheel router, the
@@ -43177,27 +43015,6 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 || app
                     .ruler_rect
                     .is_some_and(|r| ui.rect_contains_pointer(r));
-            let width_t = ui
-                .ctx()
-                .animate_bool_responsive(egui::Id::new("grid_hsb_bar_hover"), bar_hover);
-            let outer_t = ui
-                .ctx()
-                .animate_bool_responsive(egui::Id::new("grid_hsb_outer_hover"), grid_hover);
-            let band_h = GRID_HSB_W_DORMANT + (GRID_HSB_W - GRID_HSB_W_DORMANT) * width_t;
-            // The paint band spans the SAME clamped x-range as the hit
-            // band — a track running past the clip would paint dead
-            // pixels the hit band does not own.
-            let band = egui::Rect::from_min_max(
-                egui::pos2(grid_area.min.x, grid_area.max.y - band_h),
-                egui::pos2(grid_right, grid_area.max.y),
-            );
-            let (track_a, handle_a) = if bar_hover {
-                (0.7, 1.0)
-            } else if grid_hover {
-                (0.4, 0.6 * outer_t)
-            } else {
-                (0.0, 0.0)
-            };
             let bar_w = hit.width().max(1.0);
             // The thumb spans the VISIBLE fraction of the content — the
             // mixer bar's `view_h / stack_h` shape with the band's own
@@ -43212,31 +43029,10 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             // `clamp(24.0, bar_w)` with bar_w < 24 would PANIC min>max.
             let thumb_w = (bar_w / w.max(1.0) * bar_w).clamp(24.0f32.min(bar_w), bar_w);
             let tx = hit.min.x + (app.hscroll / h_max).min(1.0) * (bar_w - thumb_w);
-            if track_a > 0.0 {
-                ui.painter().rect_filled(
-                    band,
-                    0.0,
-                    crate::kit::active_palette().sb_track.gamma_multiply(track_a),
-                );
-            }
-            let thumb = if bar_hover {
-                crate::kit::active_palette().sb_thumb_hi
-            } else {
-                crate::kit::active_palette().sb_thumb
-            };
-            // The 1.5 px inset scales with the animated thickness so the
-            // thumb never degenerates while the bar is thin (v279).
-            let inset = 1.5 * (band_h / GRID_HSB_W);
-            if handle_a > 0.0 {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(tx + inset, band.min.y + inset),
-                        egui::pos2(tx + thumb_w - inset, band.max.y - inset),
-                    ),
-                    3.0,
-                    thumb.gamma_multiply(handle_a),
-                );
-            }
+            crate::kit::paint_floating_scrollbar(
+                ui, resp.id, ui.painter(), hit, 0, tx + 1.5..tx + thumb_w - 1.5,
+                bar_hover, grid_hover,
+            );
             if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
                 if let Some(pp) = resp.interact_pointer_pos() {
                     let travel = (bar_w - thumb_w).max(1.0);
@@ -47104,12 +46900,12 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
         .min_width(440.0)
         .show(ui, |ui| {
           // v1038 (card t_5ee11138, law 6): the whole body rides the shared
-          // `kit::solid_scroll` (the mixer/roll/sample-edit idiom). EXPORT is
+          // `kit::floating_scroll` (the mixer/roll/sample-edit idiom). EXPORT is
           // resizable: dragged smaller than its radios/destination rows the
           // body used to clip with no way to reach it; the bars paint only
           // while the content overflows. max_height keeps the window on screen.
           let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
-          let sc = crate::kit::solid_scroll(
+          let sc = crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("export_scroll").max_height(max_h).auto_shrink([true, true]),
             |ui| {
@@ -47363,7 +47159,7 @@ fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
 }
 
 /// v1071 (card t_6011f1f7, UI sweep panels-scroll-a): the MIXER CHAIN body
-/// (`chain_win_body`, the real controls) rides ONE shared `kit::solid_scroll` (law 6, the v1028 binds/monitor
+/// (`chain_win_body`, the real controls) rides ONE shared `kit::floating_scroll` (law 6, the v1028 binds/monitor
 /// idiom): at the 240x120 float floor the add rows, folder rows and footer
 /// used to clip out of reach with no bar. Bars paint ONLY on overflow (none
 /// at the default open); the width is fenced by the bar's allocated width so
@@ -47375,7 +47171,7 @@ fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         return chain_win_body(ui, app, loop_i);
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt(("chain_body_scroll", loop_i)).auto_shrink([false, false]),
         |ui| {
@@ -47415,11 +47211,10 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // v1071: the slot list keeps its 210 px viewport INSIDE the body's shared
     // scroll (min_scrolled_height) - without it the nested area shrank to the
     // outer viewport's remaining height (64 px at the float floor).
-    egui::ScrollArea::vertical()
+    crate::kit::floating_scroll(ui, |a| a.hscroll(false)
         .max_height(210.0)
         .min_scrolled_height(210.0)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .auto_shrink([false, false]), |ui| {
             for (k, row) in rows.iter().enumerate() {
                 // v80: the row knows its FULL state: tag, name, loaded,
                 // muted (v80), and whether its plugin bridge died (v42
@@ -47681,9 +47476,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                                      Rescan Plugins below",),
                     );
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
+                crate::kit::floating_scroll(ui, |a| a.hscroll(false)
+                    .max_height(240.0), |ui| {
                         for e in app.vst_scan.clone() {
                             if let Some(err) = e.error.as_ref() {
                                 // v76 R1b: broken files are LISTED, dimmed
@@ -48179,7 +47973,7 @@ fn midi_msg_row(
 /// used to keep its status row + Clear button OUTSIDE the log's own
 /// default-style ScrollArea — at the minimum float size those top controls
 /// clipped out of reach (the v598 sweep's routed finding). The whole body
-/// now rides ONE shared `kit::solid_scroll` (law 6, the v505/v587/v596/v512
+/// now rides ONE shared `kit::floating_scroll` (law 6, the v505/v587/v596/v512
 /// idiom): bars paint only on overflow, none when the content fits; the
 /// inner log-only area is retired into it (no twin, no nested areas). An
 /// unbounded region (auto-sized float) paints straight through.
@@ -48189,7 +47983,7 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
         return monitor_inner(ui, app, wide);
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt("midi_monitor_scroll").auto_shrink([false, false]),
         |ui| {
@@ -48360,7 +48154,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
         // Keep horizontal layout while scrolling Settings vertically:
         // the binding rows use their natural width. See
         // v1028_settings_footer_reaches_wheel for footer reachability.
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        crate::kit::floating_scroll(ui, |a| a.hscroll(false), |ui| {
 
             // ---- v43 R5: navigation -----------------------------------------
             // The panel is one long scroll otherwise; finding (say) the MPE
@@ -49862,7 +49656,7 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
             // footer and cap the list viewport at 340 points (120 minimum).
             // See v1038_load_scroll_extent_covers_content.
             let list_max_h = 340.0_f32.min((ui.available_height() - 40.0).max(120.0));
-            let sc = crate::kit::solid_scroll(
+            let sc = crate::kit::floating_scroll(
                 ui,
                 |a| a.id_salt("load_scroll").max_height(list_max_h),
                 |ui| {
@@ -82962,7 +82756,7 @@ mod tests {
     /// viewport (the v505 reachability idiom - a fully clipped control
     /// emits NO galley, so `!shown` IS the unreachable premise). At the
     /// default open the content fits and NO bar paints. Source polarity:
-    /// the body rides the shared kit::solid_scroll.
+    /// the body rides the shared kit::floating_scroll.
     #[test]
     fn v596_sample_edit_body_scrolls_when_it_cannot_fit() {
         // Run the editor open at `scr`, optionally wheeling down over the
@@ -83083,7 +82877,7 @@ mod tests {
         // Source polarity (split needles): the body rides the shared helper.
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        assert!(body.contains(concat!("kit::solid_", "scroll(")), "body uses the shared helper");
+        assert!(body.contains(concat!("kit::floating_", "scroll(")), "body uses the shared helper");
         assert!(body.contains(concat!("se_body_", "scroll")), "the ONE scroll id_salt");
     }
 
@@ -88842,16 +88636,9 @@ mod tests {
             1,
             "the title string must not fork again"
         );
-        // The list scroll is the honest both()-scroll with a stable id.
-        assert_eq!(
-            ui_src
-                .matches(concat!(
-                    "ScrollArea::both().id_salt(\"slooper",
-                    "-params-body\")"
-                ))
-                .count(),
-            1
-        );
+        // v1236 (2026-12-22 UX intake, item 6): use the shared floating
+        // chrome, keeping the two scroll axes and the stable body id.
+        assert_eq!(ui_src.matches(concat!("crate::kit::floating_", "scroll(ui,|a|a.id_salt(\"slooper", "-params-body\")")).count(), 1);
         // ...and BOTH of its extents are fenced (the floating-window
         // size-feedback loop: an unbounded scroll inside a
         // content-sized window grows it a few px per frame). v1011: the
@@ -90201,10 +89988,8 @@ mod tests {
         }
     }
 
-    /// v89 helper: one zero-input frame; collect thin filled prims —
-    /// vertical scrollbar candidates (width 4..18, height >= 60) and
-    /// horizontal ones (height 4..18, width >= 60). Lane rows and keys
-    /// paint roll_w-wide (excluded); separators are ~1px thick (excluded).
+    /// v89 reachability with the floating bars (2026-12-22 UX intake, item 6).
+    /// Scan the thin filled tracks after revealing them with a pointer move.
     /// animation_time is zeroed FIRST (egui 0.36 fades Areas; card rule).
     fn v89_scroll_chrome(
         app: &mut App,
@@ -90228,9 +90013,10 @@ mod tests {
                 if rs.fill.a() == 0 || rs.rect.is_negative() {
                     continue;
                 }
-                if (4.0..=18.0).contains(&w) && h >= 60.0 {
+                let width = crate::kit::SCROLLBAR_IDLE_W..=crate::kit::SCROLLBAR_W;
+                if width.contains(&w) && h >= 60.0 {
                     vbars.push(rs.rect);
-                } else if (4.0..=18.0).contains(&h) && w >= 60.0 {
+                } else if width.contains(&h) && w >= 60.0 {
                     hbars.push(rs.rect);
                 }
             }
@@ -90265,6 +90051,7 @@ mod tests {
             (20.0..=40.0).contains(&pitch),
             "lane pitch sane, measured {pitch}"
         );
+        frame(&mut app, &ctx, vec![moved(egui::pos2(lx0 + 400.0, ly0 + 40.0))]);
         let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
         let fit_vbars: Vec<egui::Rect> =
             vb.into_iter().filter(|v| hb.iter().any(|h| (h.max.x - v.max.x).abs() < 16.0 && h.width() >= 300.0)).collect();
@@ -90299,7 +90086,8 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let (kx, ky, lx, ly, _) = app.smap_probe.expect("map painted");
+        let (_, _, lx, ly, _) = app.smap_probe.expect("map painted");
+        frame(&mut app, &ctx, vec![moved(egui::pos2(lx + 400.0, ly + 40.0))]);
         let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
         let h = hb
             .iter()
@@ -90308,10 +90096,7 @@ mod tests {
             .expect("horizontal bar exists (roll wider than viewport)");
         let paired: Vec<egui::Rect> = vb
             .into_iter()
-            // Solid bars reserve their 6px INSIDE the offered rect, so the
-            // vertical bar can sit up to one bar-width outside the
-            // horizontal bar's x-range (6px bar + 4px inner margin); 16px pairs
-            // the corner for either allocation order.
+            // A shared, at most 10 px gutter separates the axes at the corner.
             .filter(|v| (h.max.x - v.max.x).abs() < 16.0)
             .collect();
         assert!(
@@ -90319,7 +90104,6 @@ mod tests {
             "overflowing map must paint a vertical scrollbar meeting the \
              horizontal bar's right corner (h={h:?})"
         );
-        let _ = (kx, ky, lx, ly);
         // -- wheel scrolls the lane stack through the viewport.
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![moved(egui::pos2(lx0 + 400.0, ly + 40.0))]);
@@ -90356,6 +90140,7 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         let (_, _, lx, ly, _) = app.smap_probe.expect("map painted");
+        frame(&mut app, &ctx, vec![moved(egui::pos2(lx + 400.0, ly + 40.0))]);
         let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
         let h = hb
             .iter()
@@ -101291,14 +101076,18 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
+        // v1236 (2026-12-22 UX intake, item 6): idle is hidden; hover reveals
+        // the same thin, translucent thumb as the arranger, expanding at the edge.
+        app.piano_roll.as_mut().unwrap().pat.len_ticks = 64 * u32::from(PPQ);
         let pal = crate::kit::active_palette();
         let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas painted");
         let hbar_y = cv.max.y - 5.0;
         let in_hbar = |r: &egui::Rect| r.center().y > cv.max.y - 10.0 && r.center().y < cv.max.y && r.width() > 10.0;
         let (_, rects) = v565_roll_paint(&mut app, &ctx, vec![]);
-        assert!(rects.iter().any(|(r, f)| *f == pal.sb_track && r.width() > 100.0 && r.center().y > cv.max.y - 10.0), "h bar bed paints the kit sb_track");
-        assert!(rects.iter().any(|(r, f)| *f == pal.sb_thumb && in_hbar(r)), "resting h thumb = kit sb_thumb");
-        assert!(!rects.iter().any(|(r, f)| *f == pal.sb_thumb_hi && in_hbar(r)), "no hot face at rest");
+        let faint = pal.sb_thumb.gamma_multiply(0.6);
+        assert!(!rects.iter().any(|(r, f)| in_hbar(r) && [pal.sb_thumb, faint, pal.sb_thumb_hi].contains(f)), "no thumb at rest");
+        let (_, rects) = v565_roll_paint(&mut app, &ctx, vec![moved(cv.center())]);
+        assert!(rects.iter().any(|(r, f)| *f == faint && in_hbar(r) && r.height() <= crate::kit::SCROLLBAR_IDLE_W), "pointer over canvas reveals the thin thumb");
         // Hover the bar: the thumb takes the hot face.
         let over = egui::pos2(cv.min.x + 80.0, hbar_y);
         let mut got = false;
@@ -101513,8 +101302,9 @@ mod tests {
             match &cs.shape {
                 egui::epaint::Shape::Rect(rs) => {
                     let (w, h) = (rs.rect.width(), rs.rect.height());
-                    // solid bar chrome: ~4..12 px thick, below the canvas, inside the window
-                    if rs.fill.a() > 0 && h > 3.0 && h <= 12.0 && w >= 20.0 && wr.contains_rect(rs.rect) {
+                    // The floating outer bar can reveal at its thin width.
+                    if rs.fill.a() > 0 && (crate::kit::SCROLLBAR_IDLE_W..=crate::kit::SCROLLBAR_W).contains(&h)
+                        && w >= 20.0 && wr.contains_rect(rs.rect) {
                         bars.push(rs.rect);
                     }
                 }
@@ -101536,7 +101326,7 @@ mod tests {
 
     #[test]
     fn v505_roll_body_scrolls_when_it_cannot_fit() {
-        // Law 6: the bars come from the shared `kit::solid_scroll`. Default
+        // Law 6: the bars come from the shared `kit::floating_scroll`. Default
         // size: the content fits, NO scroll chrome. Folded / minimum / tiny
         // windows: the body overflows, the extent covers the whole content
         // (content > viewport on the overflowing axis) and a bar paints.
@@ -101553,9 +101343,13 @@ mod tests {
             for _ in 0..4 {
                 r = v505_roll_run(&mut app, &ctx, sz, vec![]);
             }
-            let ((content, view), bars, _) = r;
-            // the bar TRACK spans the viewport width (footer slider rails are 100 px)
-            let bars: Vec<egui::Rect> = bars.into_iter().filter(|b| b.width() >= view.x - 2.0).collect();
+            let (_, view) = r.0;
+            let (center, _): (egui::Pos2, egui::Vec2) = ctx.data(|d| d.get_temp(egui::Id::new((ROLL_SCROLL_EXTENT, "probe")))).unwrap();
+            let viewport = egui::Rect::from_center_size(center, view);
+            let ((content, view), bars, _) = v505_roll_run(&mut app, &ctx, sz, vec![moved(center)]);
+            let bars: Vec<egui::Rect> = bars.into_iter().filter(|b| {
+                b.width() >= view.x - 2.0 && (b.bottom() - viewport.bottom() - crate::kit::SCROLLBAR_W).abs() < 1.0
+            }).collect();
             if over_x {
                 assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow viewport {view:?} horizontally");
                 assert!(!bars.is_empty(), "{label}: an overflowing roll body paints a scrollbar");
@@ -101568,7 +101362,7 @@ mod tests {
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
         let inner = v86_fn_region(prod, "fn roll_inner(");
         assert!(
-            inner.contains(concat!("kit::solid_", "scroll(")),
+            inner.contains(concat!("kit::floating_", "scroll(")),
             "roll_inner rides the shared kit helper (no twin)"
         );
         assert!(!inner.contains("ScrollArea::"), "no hand-rolled ScrollArea in roll_inner");
@@ -116426,7 +116220,7 @@ mod tests {
         let thumb_a = crate::kit::SB_THUMB.gamma_multiply(0.6);
         let track = fam
             .iter()
-            .find(|(r, f)| *f == track_a && (r.width() - MIX_SB_W_DORMANT).abs() < 0.6)
+            .find(|(r, f)| *f == track_a && (r.width() - crate::kit::SCROLLBAR_IDLE_W).abs() < 0.6)
             .map(|(r, _)| *r)
             .expect("faint track bed at the dormant width");
         assert!(
@@ -116978,7 +116772,7 @@ mod tests {
         let thumb_a = crate::kit::SB_THUMB.gamma_multiply(0.6);
         let track = fam
             .iter()
-            .find(|(r, f)| *f == track_a && (r.height() - GRID_HSB_W_DORMANT).abs() < 0.6)
+            .find(|(r, f)| *f == track_a && (r.height() - crate::kit::SCROLLBAR_IDLE_W).abs() < 0.6)
             .map(|(r, _)| *r)
             .expect("faint track bed at the dormant thickness");
         assert!(
@@ -123152,6 +122946,9 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         let canvas = open_roll_headless(&mut app, &ctx);
+        // v1236 (2026-12-22 UX intake, item 6): use an overflowing timeline.
+        // An axis that fits no longer has a thumb or claims the cursor.
+        app.piano_roll.as_mut().unwrap().pat.len_ticks = 64 * u32::from(PPQ);
         let grid_x0 = canvas.min.x + 58.0;
         // v38 vocabulary: the empty grid (no notes) reads Crosshair — the
         // hover owner must KEEP it under ctrl, not swap in the zoom hint.
@@ -131579,7 +131376,7 @@ mod tests {
 
     /// v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar row
     /// outgrows narrow windows; it scrolls horizontally on the shared
-    /// `kit::solid_scroll` and paints NO bar while it fits. At 780x480 the
+    /// `kit::floating_scroll` and paints NO bar while it fits. At 780x480 the
     /// scroll content must be wider than the viewport, the whole content is
     /// reachable (hit-tested via max offset), and a bar paints; at 1440 the
     /// row fits and nothing paints.
@@ -131632,7 +131429,7 @@ mod tests {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
         let cp = &prod[prod.find(concat!("fn central_", "panels(")).unwrap()..];
-        assert!(cp.contains(concat!("kit::solid_", "scroll(")), "toolbar uses the shared helper");
+        assert!(cp.contains(concat!("kit::floating_", "scroll(")), "toolbar uses the shared helper");
     }
 
 

@@ -97,6 +97,7 @@ fn v1086_add_pad_fits_and_works_in_kit_toolbar() {
             let (_, size) = ctx.data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(egui::Id::new(SYNTH_SCROLL_EXTENT)))
                 .expect("minimum window scroll extent");
             let view = egui::Rect::from_center_size(center, size);
+            shapes = frame(&mut app, &ctx, screen, vec![egui::Event::PointerMoved(center)]);
             let start = painted_thumb(&shapes, view, 1).expect("overflow has a vertical thumb").center();
             let end = egui::pos2(start.x, view.bottom() + 10.0);
             let primary = |pos, pressed| egui::Event::PointerButton {
