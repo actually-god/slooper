@@ -181,11 +181,12 @@ fn install_x_error_handler() {
 /// exist, idle-cost-zero while none do).
 static EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// v259: CLAP editors are pumped on the MAIN thread (App::update); the
-/// UI needs to know when to keep frames coming even with no animation.
+/// v259/v266: CLAP editors live on the clap-gui OWNER thread (`App::update`
+/// no longer pumps them); the UI needs to know when to keep frames coming
+/// even with no animation.
 static CLAP_EDITORS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// How many CLAP editor windows the main thread is pumping right now.
+/// How many CLAP editor windows the clap-gui owner thread is pumping right now.
 pub(crate) fn clap_editors_active() -> usize {
     CLAP_EDITORS_ACTIVE.load(Ordering::Relaxed)
 }
@@ -292,20 +293,9 @@ unsafe fn lock_wm_size(d: *mut Display, win: XWindow, size: Option<(i32, i32)>) 
 
 // VST2 editor opcodes (aeff.h / vestige.h, cross-checked against the
 // vendored vst2 crate's OpCode enum).
-const EFF_EDIT_GET_RECT: i32 = 13;
 const EFF_EDIT_OPEN: i32 = 14;
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_EDIT_IDLE: i32 = 19;
-
-/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ERect {
-    top: i16,
-    left: i16,
-    bottom: i16,
-    right: i16,
-}
 
 /// Opaque XImage handle (ZPixmap snapshot of the editor container).
 #[repr(C)]
@@ -331,7 +321,7 @@ extern "C" {
 
 /// `XWindowAttributes` (X11/X.h) treated as an opaque 136-byte buffer on
 /// x86_64: we read only two fields, `width` (offset 8) and `map_state`
-/// (offset 92), whose layout is pinned by the `v102_xattr_offsets_pinned`
+/// (offset 92), whose layout is pinned by the `v102_xattr_map_state_pin`
 /// test against the live X server. Declaring the real field types instead
 /// would depend on a 40-year-old header layout staying frozen.
 #[repr(C, align(8))]
@@ -629,29 +619,6 @@ unsafe fn content_pixels(d: *mut Display, win: XWindow, w: u32, h: u32) -> u64 {
     content
 }
 
-/// Query the plugin's preferred editor size via `effEditGetRect`.
-pub fn edit_rect(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let mut rect: *mut ERect = ptr::null_mut();
-    handle.dispatch(
-        EFF_EDIT_GET_RECT,
-        0,
-        0,
-        &mut rect as *mut *mut ERect as *mut c_void,
-        0.0,
-    );
-    if rect.is_null() {
-        return None;
-    }
-    let r = unsafe { *rect };
-    let w = (r.right as i32 - r.left as i32).max(0);
-    let h = (r.bottom as i32 - r.top as i32).max(0);
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
 /// Shared state between an `EditorWindow` handle and its `Editor` running
 /// on the VST GUI thread.
 #[derive(Clone)]
@@ -678,6 +645,7 @@ struct Shared {
 }
 
 use super::SharedPatch;
+use super::{edit_rect, edit_rect_locked, id_cell_index, route_param_edits3};
 
 impl Shared {
     fn new() -> Self {
@@ -1043,13 +1011,6 @@ unsafe fn make_editor(
         house: Instant::now(),
         dead_ticks: 0,
     })
-}
-
-/// `edit_rect` under the loader lock (every GUI-thread AEffect call
-/// serializes with instantiation through it).
-fn edit_rect_locked(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let _loader = crate::vsthost::vst_loader_lock();
-    edit_rect(handle)
 }
 
 impl Editor {
@@ -1420,6 +1381,8 @@ struct Editor3 {
     /// The shadow instance, owned by the GUI thread. `Option` so
     /// teardown can retire it under the loader lock exactly once.
     plugin: Option<vst3_host::Plugin>,
+    /// A refused seed permits parameter edits, but never a replacement chunk.
+    state_untrusted: bool,
     /// v36: `Some(size)` while the WM frame is pinned (the view reported
     /// `canResize == false`, or a plugin-side request pinned it). Same
     /// contract as the VST2 editor's field.
@@ -1589,36 +1552,6 @@ pub fn mutate_shadow_model(xid: u64, cell: usize, v: f32) {
     })
 }
 
-/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
-/// consults. Build ONCE per editor — `ids` never changes. Duplicate ids
-/// keep `Vec::position` semantics (FIRST occurrence wins) so a buggy
-/// plugin's repeated id never re-targets a later cell.
-pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
-    let mut m = std::collections::HashMap::with_capacity(ids.len());
-    for (cell, &id) in ids.iter().enumerate() {
-        m.entry(id).or_insert(cell);
-    }
-    m
-}
-
-/// The host half of VST3 editor→sound sync: an edit reported as
-/// (parameter id, normalized value) lands in the `VstParams` CELL with
-/// that id; unknown ids are dropped. Ids and cells are separate spaces —
-/// the plugin speaks ids, automation and sliders speak cell indices.
-/// `id_cells` is the [`id_cell_index`] of the editor's `ids`: whole-model
-/// edit dumps (the vendor-UI norm) route in O(batch), not O(batch×N).
-pub(crate) fn route_param_edits3(
-    changes: Vec<(u32, f64)>,
-    id_cells: &std::collections::HashMap<u32, usize>,
-    params: &crate::vsthost::VstParams,
-) {
-    for (id, value) in changes {
-        if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
-        }
-    }
-}
-
 /// Advance every open VST3 editor one step; called by `pump_editors` on
 /// the shared GUI-thread cadence — `service_run_loop` IS the VST3 editor's
 /// idle pump (timers + X fds registered with the host frame).
@@ -1691,20 +1624,8 @@ unsafe fn make_editor3(
             }
         }
     };
-    // v20: restore the live instance's state chunk FIRST when it has one
-    // (the instance was (re)opened from a harvested preset), then layer the
-    // cell mirror on top: cells hold everything the user moved since, and
-    // both come from the SAME instance the previous editor kept in sync.
-    // A refused chunk (vendor quirks) degrades to cell-only priming.
-    if let Some(bytes) = &state {
-        if let Err(e) = plugin.load_state(bytes) {
-            if std::env::var_os("SLOOPER_VSTEDIT_DEBUG").is_some() {
-                eprintln!(
-                    "[vstedit3] {title}: shadow load_state refused ({e}) — cell priming only"
-                );
-            }
-        }
-    }
+    // Restore the sounding chunk first, then layer the live cells on top.
+    let state_untrusted = super::restore_shadow_state(&mut plugin, state.as_deref(), &title);
     // Prime from the sounding instance BEFORE the view exists, so the
     // editor paints its real current state, and adopt the preferred size.
     for (id, v) in &initial {
@@ -1753,6 +1674,7 @@ unsafe fn make_editor3(
     let id_cells = id_cell_index(&ids);
     Some(Editor3 {
         plugin: Some(plugin),
+        state_untrusted,
         fixed: None,
         ids,
         id_cells,
@@ -1991,7 +1913,7 @@ impl Editor3 {
                         // for host-set params, which (a) the teardown
                         // flush still covers in full and (b) the cell
                         // mirror persists separately anyway.
-                        if self.harvest.due() {
+                        if !self.state_untrusted && self.harvest.due() {
                             if let Ok(bytes) = plugin.save_state() {
                                 if let Ok(mut cell) = self.shared.state.lock() {
                                     *cell = Some(bytes);
@@ -2072,23 +1994,14 @@ impl Editor3 {
         XFlush(self.d);
     }
 
-    /// v20/v22: serialize a shadow's component state into `shared.state` —
-    /// silent-block flush first (v20 PROBE FACT, kept verbatim in the body),
-    /// then `save_state`. Free function on loose fields so both callers can
-    /// run it while `self.plugin` is already re-borrowed inside the pump.
-    /// Safe to call any number of times: teardown calls it once at close.
-    /// While the window is open the Live phase keeps the chunk fresh with
-    /// periodic chunk-only saves (v22; v221: after a quiescent period,
-    /// see [`super::HarvestGate`]), so a crash or WM kill can never lose
-    /// the visible patch more than a couple of seconds.
-    fn harvest3(
+    /// Flush trusted state through silent audio before saving (v20): some
+    /// plugins do not include host-set parameter values until processing.
+    fn save_harvest_chunk(
         p: &mut vst3_host::Plugin,
         sr: u32,
         dbg: bool,
         title: &str,
-        shared: &Shared,
-        edited: &std::collections::HashSet<u32>,
-    ) {
+    ) -> Option<Vec<u8>> {
         // v20 PROBE FACT (v20_chunkdiff example): host-set parameter values
         // are NOT part of a plugin's serializable state until the plugin
         // has actually RUN audio with them — wolf-shaper and 3BandEQ wrote
@@ -2117,38 +2030,33 @@ impl Editor3 {
             let _ = p.stop_processing();
         }
         match p.save_state() {
-            Ok(bytes) => {
-                let all = p
-                    .get_parameters()
-                    .ok()
-                    .map(|v| v.into_iter().map(|x| (x.id, x.value)));
-                super::commit_harvest(&shared.state, &shared.params, bytes, all, edited);
-            }
+            Ok(bytes) => Some(bytes),
             Err(e) => {
                 if dbg {
                     eprintln!("[vstedit3] {title}: save_state failed: {e}");
                 }
+                None
             }
         }
     }
 
-    /// v20/v22: harvest the shadow's chunk (see [`harvest3`]). v221: the
-    /// STICKY gate half (`is_changed`) — the periodic saves commit the
-    /// pending half, never this one: the flush + param snapshot below are
-    /// the only path that lands host-set values in the chunk (v20).
+    /// Harvest on close even if the live snapshot already ran (v221).
+    /// A refused shadow can hand off edited parameters, never its chunk.
     fn harvest(&mut self) {
         if !self.harvest.is_changed() {
             return;
         }
         if let Some(p) = self.plugin.as_mut() {
-            Self::harvest3(
-                p,
-                self.sr,
-                self.dbg,
-                &self.title,
-                &self.shared,
-                &self.edited,
-            );
+            let bytes = if self.state_untrusted {
+                None
+            } else {
+                Self::save_harvest_chunk(p, self.sr, self.dbg, &self.title)
+            };
+            if bytes.is_none() && !self.state_untrusted {
+                return; // preserve the last live snapshot if a trusted save fails
+            }
+            let all = p.get_parameters().ok().map(|v| v.into_iter().map(|x| (x.id, x.value)));
+            super::commit_harvest(&self.shared.state, &self.shared.params, bytes, all, &self.edited);
         }
     }
 
@@ -2704,9 +2612,11 @@ thread_local! {
     static REG4: std::cell::RefCell<Vec<EditorClap>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Pump the CLAP editor state machines. CALL EVERY FRAME from the main
-/// thread (`App::update`) — these editors live and die there (main-thread
-/// gui requirement, see [`open_clap_editor`]). Free no-op when none exist.
+/// Pump the CLAP editor state machines. Called on the clap-gui OWNER thread
+/// (claphost `clap_owner_tx` loop, v266) — these editors live and die there
+/// (main-thread gui requirement, see [`open_clap_editor`]); probe children
+/// and headless pins call it inline on their own thread. Free no-op when
+/// none exist.
 pub(crate) fn pump_clap_editors() {
     // v287 (card t_ac31c384): the host event-loop services (timer-support /
     // posix-fd / request_callback) run on the SAME thread as the editor
@@ -2896,8 +2806,9 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
-    // v259: CLAP editors are MAIN-thread state machines — the probe
-    // child's sleep loop must pump them itself (no egui loop here).
+    // v259/v266: CLAP editors are single-owner state machines — in a probe
+    // child `clap_inline` makes THIS thread the owner, so its sleep loop must
+    // pump them itself (no clap-gui thread, no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pump_clap_editors();
@@ -3054,6 +2965,80 @@ pub fn container_is_detached(_handle: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "slow-tier: loads VST3 fixture and waits for X11 editor housekeeping"]
+    fn v970_refused_shadow_cannot_replace_sounding_bank() {
+        use crate::vsthost::{open_pid, RtStageEntry, VstKind, VstPatch};
+        if !x11_available() {
+            eprintln!("skip: v970 fixture needs X11 (use xvfb-run locally)");
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests").join("fixtures").join("v970").join("refuse-vst3.so");
+        // VST3 host envelope (v66) with one private i32 component field.
+        let mut chunk = b"VST3HOST_STATE\0\0".to_vec();
+        for word in [1, 4, u32::MAX, 42] {
+            chunk.extend(word.to_le_bytes());
+        }
+        let seed = VstPatch { chunk, params: Vec::new(), program: None };
+        let open = |patch: &VstPatch| {
+            open_pid(&path, VstKind::V3, None, 48_000, None, Some(patch))
+                .expect("v970 fixture loads").entry
+        };
+        let bank = |entry: &dyn crate::vsthost::StageEntry| {
+            let snapshot = entry.as_any().downcast_ref::<RtStageEntry>().unwrap().save_state().unwrap();
+            assert_eq!(&snapshot[..16], b"VST3HOST_STATE\0\0");
+            assert_eq!(&snapshot[20..24], &4_u32.to_le_bytes());
+            i32::from_le_bytes(snapshot[28..32].try_into().unwrap())
+        };
+        let wait_until = |timeout: Duration, ready: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ready() && start.elapsed() < timeout {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ready()
+        };
+        let sounding = open(&seed);
+        assert_eq!(bank(sounding.as_ref()), 42, "original private bank loaded");
+        let level = sounding.descs().iter().position(|d| d.id == 100).expect("level param");
+        let mut editor = sounding.open_vst3_editor(48_000, "v970 refusal").expect("editor queued");
+        assert!(wait_until(Duration::from_secs(4), &|| editor.painted() || editor.open_failed()));
+        assert!(editor.painted(), "refusal must not prevent the editor opening");
+        inject_shadow_edit(editor.xid(), level, 0.875);
+        assert!(wait_until(Duration::from_secs(2), &|| sounding.params().get(level) == 0.875));
+        let _ = wait_until(super::super::HarvestGate::QUIESCE + 2 * HOUSEKEEPING, &|| {
+            editor.state_snapshot().is_some()
+        });
+        let published_live = editor.state_snapshot().is_some();
+        editor.close();
+        let patch = editor.take_patch().expect("edited parameter must still be harvested");
+        assert_eq!(patch.params, vec![(100, 0.875)]);
+        // Same reopen operation the UI performs for a chunk-bearing patch.
+        let sounding_after = if patch.chunk.is_empty() { sounding } else { open(&patch) };
+        assert_eq!(bank(sounding_after.as_ref()), 42, "shadow replaced bank 42 with its default (live snapshot: {published_live})");
+        assert!(!published_live, "the live snapshot would overwrite the persisted bank");
+        assert!(patch.chunk.is_empty(), "no refused shadow chunk at teardown");
+
+        // Control: a different bank is accepted by both instances. Trusted
+        // shadows must still publish at housekeeping and at close.
+        let mut trusted_seed = seed.clone();
+        trusted_seed.chunk[28..32].copy_from_slice(&7_u32.to_le_bytes());
+        let trusted = open(&trusted_seed);
+        let mut editor = trusted.open_vst3_editor(48_000, "v970 accepted").expect("editor queued");
+        assert!(wait_until(Duration::from_secs(4), &|| editor.painted()));
+        inject_shadow_edit(editor.xid(), level, 0.75);
+        assert!(wait_until(Duration::from_secs(2), &|| trusted.params().get(level) == 0.75));
+        assert!(wait_until(super::super::HarvestGate::QUIESCE + 2 * HOUSEKEEPING, &|| {
+            editor.state_snapshot().is_some()
+        }), "trusted shadow must still publish a live snapshot");
+        assert!(editor.take_state().is_some()); // drain the live publication; require a fresh chunk at close
+        editor.close();
+        let trusted_patch = editor.take_patch().expect("trusted shadow hands off a patch");
+        assert_eq!(trusted_patch.params, vec![(100, 0.75)]);
+        assert!(!trusted_patch.chunk.is_empty());
+        assert_eq!(bank(open(&trusted_patch).as_ref()), 7);
+    }
 
     /// Real-plugin editor smoke: loads the first VST2 present,
     /// opens its editor in a live X11 window, pumps idle, and verifies the

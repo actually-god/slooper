@@ -33,8 +33,9 @@
 # Windows ships from CI's MSVC host on purpose: the windows-native CI job
 # already proved the MSVC target green (W10), rc.exe is present there for
 # the icon resource, and users get a same-OS build. The gnullvm cross
-# target stays the compile-guard (windows-cross job); it cannot embed the
-# icon (no supported resource compiler) and is not a shipping vehicle.
+# target stays the compile-guard (windows-cross job) and is not a shipping
+# vehicle: build.rs embeds the icon there only when a windres sits next to
+# the cross linker, else warns and ships none.
 name: Release
 
 on:

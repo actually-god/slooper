@@ -387,7 +387,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 | Command | Notes |
 | --- | --- |
 | `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~22 MB binary |
-| `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]`) + gnullvm compile check + clippy-zero. Run after every change. |
+| `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]` and NOT in `scripts/quick-skip.txt`, the ≥ 1 s pins; `SLOOPER_QUICK_ALL=1` includes them) + gnullvm clippy + native clippy-zero. Single process on purpose (shared 16 GiB citest cgroup — never shard). A pin you just wrote that is on the skip list: `cargo test vNN_` it directly. CI + `test-full.sh` still run every pin. |
 | `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates + an informational version/CHANGELOG drift report (never fails the gate). Run before a release tag; CI runs the same coverage on every push/PR. |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
 | `cargo test --release` | the release suite is the clean reference — the DEBUG lib suite has a known intermittent glibc `corrupted size vs. prev_size` abort inside dlopen (~15–30 % of runs) unrelated to correctness; verify with `--release` before chasing |
@@ -411,6 +411,20 @@ processing in export, export, MIDI monitor, mixing/routing). **Never remove
 the `E2E_LOCK` mutex serialization in `tests/e2e.rs`** — concurrent e2e runs
 starve each other's JACK clients ("ensemble stalled"). Tests never open
 JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
+
+For new UI pins, add a standalone `src/ui/vNN_<area>_tests.rs` file and
+append one complete registration line to `src/ui/pins.rs`, for example:
+
+```rust
+#[path = "vNN_area_tests.rs"] mod vNN_area_pins;
+```
+
+The registry is included at `ui` module scope under `#[cfg(test)]`, so
+pins can use `super::*` and the shared helpers in `super::tests`. Keep
+one registration per line: the registry uses Git's `union` merge driver
+so concurrent additions survive. Do not add new registrations or pin
+`include!` calls to `src/ui.rs`. Verify discovery with
+`cargo test --lib vNN_ -- --list` before running the pins.
 
 ## Runtime state (outside the repo)
 
@@ -678,6 +692,23 @@ JACK for app startup (`SLOOPER_NULL_AUDIO=1` in `test_app`).
   [EFFECT-SUITE.md](EFFECT-SUITE.md)
 - Import formats: `IMPORT_EXTENSIONS` (`src/audio_io.rs`)
 - Export formats: `ExportFormat` (`src/audio_io.rs`)
+
+## Writing slooper scripts (for agents)
+
+A `.slscript` is a deterministic list of MCP calls run by
+`slooper --run-script` (same tools as [MCP.md](MCP.md); not the rust-script
+effect/synth system). Full how-to, exit codes and a copy-paste prompt:
+[SCRIPTING.md](SCRIPTING.md#writing-scripts-with-an-agent).
+
+1. Discover tools: `cargo run --example mcp_tool_dump` (exact names, args, modes).
+2. Start from [docs/scripting/skeleton.slscript](scripting/skeleton.slscript),
+   the same file SCRIPTING.md embeds and the pin
+   `v427_scripting_agent_section_pins_the_skeleton_file` checks.
+3. Validate: `slooper --run-script <file> --dry-run` (offline), then `--live`.
+4. Do not break: validate before the first call; stop at first failure; never
+   retry `-32002`; same script + vars + project = same request bytes; scripts
+   cannot touch `mcp_enabled`/`mcp_port`/`mcp_read_only`. Works the same on
+   Linux and Windows (`slooper.exe`).
 
 ## Docs map
 

@@ -184,6 +184,7 @@ impl TempoMap {
         self.sections.is_empty()
     }
 
+    #[cfg(test)]
     /// Index of the section containing measure `bar` (0-based).
     pub fn index_at_bar(&self, bar: u32) -> usize {
         self.sections
@@ -403,6 +404,7 @@ impl CompiledMap {
             .saturating_sub(1)
     }
 
+    #[cfg(test)]
     /// Section containing measure `bar` (0-based).
     pub fn section_at_bar(&self, bar: u32) -> usize {
         self.secs
@@ -500,7 +502,7 @@ impl CompiledMap {
 
     /// Absolute quarters from bar 0 -> timeline sample (inverse of
     /// [`Self::samples_to_q`]). One section: `q * beat_samples(sr, bpm)`.
-    pub fn q_to_samples(&self, q: f64) -> f64 {
+    pub(crate) fn q_to_samples(&self, q: f64) -> f64 {
         let k = self
             .secs
             .partition_point(|c| c.start_q <= q)
@@ -541,6 +543,7 @@ impl CompiledMap {
 
     // ---- integer-bar law ------------------------------------------------
 
+    #[cfg(test)]
     /// Bar length (samples) in the section containing `s` — the
     /// `App::bar_samples()` law (rounded to an integer, >= 1).
     pub fn bar_len_at(&self, s: u64) -> u64 {
@@ -559,6 +562,7 @@ impl CompiledMap {
         }
     }
 
+    #[cfg(test)]
     /// First bar edge at or after `s` (== `s` when it sits on one). Across a
     /// section end it is the next section's downbeat.
     pub fn bar_edge_at_or_after(&self, s: u64) -> u64 {
@@ -568,6 +572,7 @@ impl CompiledMap {
         self.bar_edge(k, j)
     }
 
+    #[cfg(test)]
     /// Round `s` up to a bar edge (project-length padding; one section =
     /// `quantize::round_up_to(s, bar_samples)`).
     pub fn round_up_to_bar(&self, s: u64) -> u64 {
@@ -578,17 +583,12 @@ impl CompiledMap {
 
     /// Grid step of `1/denom` of a whole note at `s` (== `unit_samples_denom`
     /// for one section; independent of the section's `den`).
-    pub fn unit_at(&self, s: u64, denom: u32) -> f64 {
+    pub(crate) fn unit_at(&self, s: u64, denom: u32) -> f64 {
         let c = &self.secs[self.section_at_sample(s)];
         c.spq_grid * crate::quantize::BEATS_PER_WHOLE as f64 / denom.max(1) as f64
     }
 
-    /// Grid step of `steps` per BEAT at `s` (== `unit_samples` for den 4).
-    pub fn unit_steps_at(&self, s: u64, steps: u32) -> f64 {
-        let c = &self.secs[self.section_at_sample(s)];
-        c.spq_grid * c.beat_q / steps.max(1) as f64
-    }
-
+    #[cfg(test)]
     /// True when a `1/denom` step is at least one sample long at `s`.
     pub fn denominator_fits_at(&self, s: u64, denom: u32) -> bool {
         self.unit_at(s, denom) >= 1.0
@@ -882,8 +882,8 @@ mod tests {
                     }
                     for &steps in &[1u32, 2, 3, 4, 6, 8] {
                         assert_eq!(
-                            m.unit_steps_at(0, steps).to_bits(),
-                            quantize::unit_samples(sr, bpm, steps).to_bits()
+                            m.unit_at(0, quantize::denom_of_steps(steps)).to_bits(),
+                            quantize::unit_samples_denom(sr, bpm, quantize::denom_of_steps(steps)).to_bits()
                         );
                     }
                     // tick domain (C1/C2): walk == Pattern::ticks_to_samples.
@@ -1135,5 +1135,39 @@ mod tests {
         assert_eq!(TempoMap::from_sections(vec![], fb).sections(), &[fb]);
         assert_eq!(r.index_at_bar(8), 0);
         assert_eq!(r.index_at_bar(9), 1);
+    }
+
+    /// v700: the lookup/round-up/fit helpers kept only as the single-section
+    /// bit-identity oracle (design 3.3 table) have ZERO production callers;
+    /// they stay compiled for tests only, so a new prod caller fails to
+    /// build instead of silently reviving a second grid-math path.
+    #[test]
+    fn v700_tempo_oracle_helpers_are_test_only() {
+        let src = include_str!("tempo.rs");
+        let cut = src.find(concat!("\n#[cfg(", "test)]\nmod tests")).expect("tests mod");
+        let prod: Vec<&str> = src[..cut].lines().collect();
+        for name in [
+            "index_at_bar",
+            "section_at_bar",
+            "bar_len_at",
+            "bar_edge_at_or_after",
+            "round_up_to_bar",
+            "denominator_fits_at",
+        ] {
+            let needle = format!("fn {name}(");
+            let i = prod
+                .iter()
+                .position(|l| l.contains(&needle))
+                .unwrap_or_else(|| panic!("{name} def present"));
+            let mut j = i;
+            while prod[j - 1].trim_start().starts_with("///") {
+                j -= 1;
+            }
+            assert_eq!(
+                prod[j - 1].trim(),
+                concat!("#[cfg(", "test)]"),
+                "{name} must stay cfg(test)-gated (zero prod callers)"
+            );
+        }
     }
 }

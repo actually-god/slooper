@@ -1,4 +1,5 @@
-//! slooper — a minimalist clip-based audio DAW for Linux (JACK / PipeWire).
+//! slooper — a minimalist clip-based audio DAW for Linux (JACK / PipeWire)
+//! and Windows (native WASAPI; see the README).
 //!
 //! Library surface:
 //! - [`audio`]: JACK/PipeWire-JACK backend (manager thread + realtime
@@ -54,6 +55,7 @@ pub mod sample_edit;
 pub mod samples808;
 pub mod scriptbuild;
 pub mod synth;
+pub mod hosttransport;
 pub mod tempo;
 pub mod theme;
 /// v164: arbitrary N-EDO tuning (single primitive + live atomics).
@@ -92,8 +94,9 @@ pub use midi::{MidiAction, MidiBind, MidiMsg};
 /// was unavailable at build time (release tarballs, hosts without git).
 /// Baked by build.rs; it CHANGES with every commit, so one Settings-footer
 /// screenshot proves which build is running (desktop freshness triage).
-/// v325: the base is the latest RELEASE tag (v0.24.0 — the plain invocation
-/// saw only annotated tags and pinned the base at v0.8.0). The footer's
+/// v325: the base is the latest RELEASE tag (v0.24.0 when v325 landed; it
+/// moves with each release — the plain invocation saw only annotated tags
+/// and pinned the base at v0.8.0). The footer's
 /// PRIMARY row leads with the public version and carries this stamp
 /// (`version: v<semver> · build <stamp>`). Pins v91_*/v217_*/v325_* hold
 /// the wiring, sentinel, format.
@@ -180,6 +183,13 @@ pub fn test_real_home() -> String {
 /// the block must stay byte-identical to its committed golden copy.
 #[cfg(test)]
 mod readme;
+
+/// Per-thread counting allocator for lib-test binaries (v560: shared so a
+/// second module can measure allocations — rustc allows ONE
+/// `#[global_allocator]` per binary; theme/expr.rs v451 was the first
+/// user, audio v560 the second).
+#[cfg(test)]
+mod testing_alloc;
 
 /// Repo-hygiene pins (vNN series). These walk the checkout on disk — keep
 /// them cheap: bounded dirs, nothing inside `target/` or `.git/`.

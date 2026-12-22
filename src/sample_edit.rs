@@ -85,6 +85,12 @@ impl Curve {
             Curve::Flat => 1.0,
         }
     }
+
+    /// Interpolation progress for sample pitch bends, shared with the
+    /// curve preview. Flat is a fade-only shape; treat it as Linear here.
+    pub fn bend_progress(self, t: f32) -> f32 {
+        if self == Curve::Flat { Curve::Linear.gain(t) } else { self.gain(t) }
+    }
 }
 
 /// Per-asset sample settings; stored in the project keyed by asset path.
@@ -94,10 +100,14 @@ pub struct SampleEdit {
     /// Append the reversed copy after the forward one (ping-pong loop).
     pub pingpong: bool,
     pub pitch_cents: f32,
-    /// Linear pitch-bend sweep added on top of `pitch_cents`, evolving
-    /// from start to end across the clip (pitch-bend envelope).
+    /// Pitch-bend offsets added on top of `pitch_cents`, evolving from
+    /// start to end across the sample.
     pub bend_start_cents: f32,
     pub bend_end_cents: f32,
+    /// Interpolation shape between the bend endpoints. Missing/Linear
+    /// uses the legacy straight sweep. Flat is fade-only (Linear fallback).
+    #[serde(default = "default_bend_shape", skip_serializing_if = "is_linear_shape")]
+    pub bend_shape: Curve,
     /// Output length multiplier. 2.0 = twice as long.
     pub stretch: f32,
     /// true: WSOLA time stretch (pitch preserved, hardware-stretch
@@ -198,6 +208,14 @@ fn default_loop_xf() -> u8 {
     1
 }
 
+fn default_bend_shape() -> Curve {
+    Curve::Linear
+}
+
+fn is_linear_shape(c: &Curve) -> bool {
+    *c == Curve::Linear
+}
+
 impl Default for SampleEdit {
     fn default() -> Self {
         Self {
@@ -206,6 +224,7 @@ impl Default for SampleEdit {
             pitch_cents: 0.0,
             bend_start_cents: 0.0,
             bend_end_cents: 0.0,
+            bend_shape: Curve::Linear,
             stretch: 1.0,
             preserve_pitch: true,
             fade_in_ms: 0.0,
@@ -235,6 +254,24 @@ impl SampleEdit {
     /// reset path), even though `render` leaves the buffer unchanged.
     pub fn is_identity(&self) -> bool {
         *self == SampleEdit::default()
+    }
+
+    /// Includes saved loop settings even with looping off and explicit
+    /// envelope overrides even if they currently sound the same as auto.
+    pub(crate) fn has_sampler_settings(&self) -> bool {
+        let defaults = Self::default();
+        self.loop_on != defaults.loop_on
+            || self.loop_start_ms != defaults.loop_start_ms
+            || self.loop_end_ms != defaults.loop_end_ms
+            || self.attack_offset_ms != defaults.attack_offset_ms
+            || self.tail_cut_ms != defaults.tail_cut_ms
+            || self.loop_xf_curve != defaults.loop_xf_curve
+            || self.loop_xf_name != defaults.loop_xf_name
+            || self.env_attack_ms.is_some()
+            || self.env_decay_ms.is_some()
+            || self.env_sustain.is_some()
+            || self.env_release_ms.is_some()
+            || self.env_curve.is_some()
     }
 }
 
@@ -271,90 +308,57 @@ fn resample_to(x: &[f32], out_len: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Classic WSOLA: Hann-windowed overlap-add with best-continuity segment
-/// search (no FFT). `factor` = output length / input length.
+/// WSOLA: raised-cosine overlap-add with best-continuity segment search
+/// (no FFT). `factor` = output length / input length.
 pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
     let n = x.len();
-    // v63: the window must fit several times into the buffer — a 2048-px
-    // window on a 100 ms one-shot left barely two frames, the analysis
-    // cursor clamped against `n - w` and STALLED, stamping the last frame
-    // until the allocation was exhausted (a 0.86 stretch rendered LONGER
-    // than the source). Shrink the window for short buffers; long ones
-    // keep the original 2048 exactly.
-    let w = (n / 6).clamp(64, 2048) & !1; // window size (even)
-    if w < 64 || (factor - 1.0).abs() < 1e-3 || n <= w {
+    let want = (n as f64 * factor).max(1.0) as usize;
+    // v63: short one-shots need smaller windows. Use the shorter of
+    // the two spans so compression also has room for multiple frames.
+    let w = (n.min(want) / 6).clamp(64, 2048) & !1;
+    if (factor - 1.0).abs() < 1e-3 || n <= w {
         return x.to_vec();
     }
-    let h = w / 2; // synthesis hop
-    let hann: Vec<f32> = (0..w)
-        .map(|k| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * k as f32 / (w - 1) as f32).cos())
-        .collect();
-    let target = (h as f64 / factor).max(1.0); // analysis hop for this factor
-    let want = (n as f64 * factor).max(1.0) as usize;
-    let mut out = vec![0.0f32; want + 2 * h + 4];
-    let mut s = 0usize; // synthesis cursor
-    let mut a = 0usize; // analysis cursor
-    let mut guard = 0usize;
-    let search = h / 2; // candidate deviation for best continuity
-    while a + w <= n && s + w < out.len() && guard < 100_000 {
-        guard += 1;
-        // Best-continuity: minimize the diff of the h/2 samples BEFORE
-        // the previous frame's position against the h/2 samples before
-        // each candidate (they overlap at the same synth point, so the
-        // cheapest continuation is the right one).
-        let base = a + target as usize;
-        let mut best = base.min(n.saturating_sub(w));
-        let lo = base.saturating_sub(search).max(h / 2);
-        let hi = (base + search).min(n.saturating_sub(w));
-        if hi > lo && a >= h / 2 {
-            // v63: score = error + a tiny deviation-from-target penalty.
-            // On periodic material (pure tones) MANY candidates tie at
-            // ~zero error and the strict-less scan picked the EARLIEST
-            // (lo = base - search/2) every frame, so the analysis cursor
-            // crept backwards and a "compressed" stretch came out LONGER
-            // than the source. The penalty is negligible against real
-            // signal errors (hundreds) and only decides exact ties.
-            let mut best_score = f64::MAX;
-            for cand in (lo..=hi).step_by(2) {
-                let mut err = 0.0f64;
-                for u in 0..(h / 2) {
-                    let d = x[a - h / 2 + u] as f64 - x[cand - h / 2 + u] as f64;
-                    err += d * d;
-                }
-                let dev = cand.abs_diff(base) as f64;
-                let score = err + dev * dev * 1e-6;
-                if score < best_score {
-                    best_score = score;
-                    best = cand;
-                }
+    let h = w / 2;
+    let search = h / 2;
+    let mut out = Vec::with_capacity(want);
+    out.extend_from_slice(&x[..w.min(want)]);
+    let last = want.saturating_sub(w);
+    while out.len() < want {
+        // Anchor the analysis search to the synthesis schedule, not the
+        // previous winner. Phase-aligned offsets on periodic input can
+        // otherwise accumulate until the source end cuts the render short.
+        let s = (out.len() - h).min(last);
+        let base = ((n - w) as f64 * (s as f64 / last as f64)).round() as usize;
+        let lo = base.saturating_sub(search);
+        let hi = (base + search).min(n - w);
+        let reference = &out[s..s + search];
+        // v720: scale the near-tie bias with signal energy, so turning
+        // the source down does not change which frames win the search.
+        let ms = reference.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / search as f64;
+        let pen = 1e-6 * ms.max(1e-30);
+        let mut best = base;
+        let mut best_score = f64::MAX;
+        for cand in (lo..=hi).step_by(2).chain(std::iter::once(base)) {
+            let err = reference.iter().zip(&x[cand..cand + search])
+                .map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>();
+            let score = err + (cand.abs_diff(base) as f64).powi(2) * pen;
+            if score < best_score {
+                best_score = score;
+                best = cand;
             }
         }
-        // v63: no forward progress means the analysis material is
-        // exhausted — stamping the clamped frame again would repeat it
-        // forever (the stall above). Lay this last frame and stop.
-        if best <= a {
-            for k in 0..w {
-                out[s + k] += hann[k] * x[best + k];
-            }
-            s += h;
-            break;
+
+        // The final hop can be shorter than h. Crossfade the actual
+        // overlap rather than clipping a window or padding a short render.
+        let overlap = out.len() - s;
+        let frame = &x[best..best + w];
+        for (k, (dst, &src)) in out[s..].iter_mut().zip(frame).enumerate() {
+            let angle = std::f32::consts::PI * k as f32 / (overlap - 1) as f32;
+            let mix = 0.5 - 0.5 * angle.cos();
+            *dst += mix * (src - *dst);
         }
-        for k in 0..w {
-            out[s + k] += hann[k] * x[best + k];
-        }
-        // The next frame continues `target` input samples after the
-        // chosen point (search re-centres on that each iteration).
-        a = best;
-        s += h;
-    }
-    // Land on the requested length: `s + w` is where the frames stopped,
-    // `want + h` the closest honest bound — short buffers overshoot by
-    // the final window, and clipping it to `want` would chop the tail
-    // crossfade.
-    let end = (s + w).min(want + h);
-    out.truncate(end);
-    if out.is_empty() {
-        return vec![0.0];
+        out.extend_from_slice(&frame[overlap..]);
     }
     out
 }
@@ -364,10 +368,9 @@ pub(crate) fn wsola(x: &[f32], factor: f64) -> Vec<f32> {
 /// consume `src` front to back; segment `j` is stretched by
 /// `out_len / in_len` (pitch preserved, ~1.0 copies verbatim) and laid at
 /// the running output offset, so the result is EXACTLY `sum(out_len)`
-/// samples. Seams: each stretched piece is rendered with pre/post-roll
-/// (WSOLA's own Hann ramp lands in discarded audio), its start lag is
-/// searched (+-`D`) against the previous piece's overhang so the two are in
-/// phase, then the overlap crossfades with complementary raised-cosine
+/// samples. Seams: each stretched piece is rendered with pre/post-roll.
+/// Its start lag is searched (+-`D`) against the previous piece's overhang
+/// so the two are in phase. The overlap uses complementary raised-cosine
 /// weights (the pieces are coherent, so amplitudes — not powers — sum to
 /// unity: no dip, no click). Deterministic.
 pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
@@ -396,18 +399,16 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
         let (y, pre_out) = if ident || piece.is_empty() {
             (piece.to_vec(), pre)
         } else {
-            // WSOLA's Hann ramps (clip head/tail) land in ZERO padding so
-            // the clip's own first/last samples are not attenuated.
+            // Supply silence as context where the source has no real
+            // pre/post-roll; seams inside the source use adjacent audio.
             let zp = if a == 0 { roll } else { 0 };
             let zq = if post < roll && b_end == src.len() { roll } else { 0 };
             let mut padded = Vec::with_capacity(zp + piece.len() + zq);
             padded.resize(zp, 0.0);
             padded.extend_from_slice(piece);
             padded.resize(zp + piece.len() + zq, 0.0);
-            // WSOLA lands SHORT on strongly periodic material (the analysis
-            // cursor outruns the target hop). A short render would leave a
-            // silent tail, so re-run with the factor corrected by the
-            // measured shortfall (<= 3 passes; the bake is off-RT).
+            // Allow extra synthesis room if this segment's estimated
+            // pre-roll and seam leave less than ol samples to copy.
             let need = ol + xf + (zp + pre) * 3 / 2 + 8;
             let mut f_try = factor;
             let mut y = wsola(&padded, f_try);
@@ -461,6 +462,41 @@ pub fn warp(src: &[f32], segs: &[(u64, u64)]) -> Vec<f32> {
     out
 }
 
+/// Rate-table resolution for shaped pitch bends (512 steps spans the sweep;
+/// the legacy linear path keeps its own exact loop).
+const BEND_SHAPE_STEPS: usize = 512;
+
+/// Render a nonlinear bend. Pitch specifies source frames per output
+/// frame, so the mean of *rate*, not of cents, sets the duration. Integrate
+/// the linearly interpolated rate table to span the source without cutting
+/// the ramp short or holding the ending pitch for an extra tail.
+fn render_shaped_bend(src: &[f32], p0: f32, p1: f32, shape: Curve) -> Vec<f32> {
+    let rates: [f64; BEND_SHAPE_STEPS + 1] = std::array::from_fn(|i| {
+        let progress = shape.bend_progress(i as f32 / BEND_SHAPE_STEPS as f32) as f64;
+        let cents = p0 as f64 + (p1 as f64 - p0 as f64) * progress;
+        2f64.powf(cents / 1200.0)
+    });
+    let mut area = [0.0; BEND_SHAPE_STEPS + 1];
+    for (i, pair) in rates.windows(2).enumerate() {
+        area[i + 1] = area[i] + (pair[0] + pair[1]) * 0.5;
+    }
+    let frames_per_step = (src.len() - 1) as f64 / area[BEND_SHAPE_STEPS];
+    let duration = frames_per_step * BEND_SHAPE_STEPS as f64;
+    if !duration.is_finite() {
+        return src.to_vec();
+    }
+    (0..(duration.ceil() as usize).max(1))
+        .map(|i| {
+            let t = i as f64 / frames_per_step;
+            let step = (t as usize).min(BEND_SHAPE_STEPS - 1);
+            let f = t - step as f64;
+            let a = rates[step];
+            let within_step = f * (a + 0.5 * f * (rates[step + 1] - a));
+            cubic_at(src, (area[step] + within_step) * frames_per_step)
+        })
+        .collect()
+}
+
 /// Render `src` (mono, at `sr`) through `e`. Deterministic; identity
 /// edits clone. See module docs for the pipeline order.
 pub fn render(src: &[f32], sr: u32, e: &SampleEdit) -> Vec<f32> {
@@ -484,30 +520,36 @@ pub fn render(src: &[f32], sr: u32, e: &SampleEdit) -> Vec<f32> {
         };
     }
 
-    // 2) pitch + linear bend sweep. Sample-window semantics: pitch is
+    // 2) pitch + bend sweep. Sample-window semantics: pitch is
     // a PLAYBACK-RATE change, so the buffer length follows the rate
     // (one octave up = half as long). The bend ramp spans the output.
     let p0 = e.pitch_cents + e.bend_start_cents;
     let p1 = e.pitch_cents + e.bend_end_cents;
     let bent = p0.abs() > 0.01 || p1.abs() > 0.01;
     if bent && buf.len() > 2 {
-        let n = buf.len();
-        let avg = 0.5 * (p0 + p1) as f64;
-        let exp_len = ((n as f64) / (2f64).powf(avg / 1200.0)).max(1.0) as usize;
-        let mut out = Vec::with_capacity(exp_len + 8);
-        let mut pos = 0.0f64;
-        let mut k = 0usize;
-        while pos + 2.0 < n as f64 && k <= exp_len * 2 + 8 {
-            let tt = (k as f64 / exp_len.max(1) as f64).clamp(0.0, 1.0);
-            let cents = p0 as f64 + (p1 - p0) as f64 * tt;
-            out.push(cubic_at(&buf, pos));
-            pos += (2f64).powf(cents / 1200.0);
-            k += 1;
+        if p0 != p1 && !matches!(e.bend_shape, Curve::Linear | Curve::Flat) {
+            buf = render_shaped_bend(&buf, p0, p1, e.bend_shape);
+        } else {
+            // Keep the exact operations (including f32 endpoint math),
+            // rounding and stop condition for legacy/Linear projects.
+            let n = buf.len();
+            let avg = 0.5 * (p0 + p1) as f64;
+            let exp_len = ((n as f64) / (2f64).powf(avg / 1200.0)).max(1.0) as usize;
+            let mut out = Vec::with_capacity(exp_len + 8);
+            let mut pos = 0.0f64;
+            let mut k = 0usize;
+            while pos + 2.0 < n as f64 && k <= exp_len * 2 + 8 {
+                let tt = (k as f64 / exp_len.max(1) as f64).clamp(0.0, 1.0);
+                let cents = p0 as f64 + (p1 - p0) as f64 * tt;
+                out.push(cubic_at(&buf, pos));
+                pos += (2f64).powf(cents / 1200.0);
+                k += 1;
+            }
+            if out.is_empty() {
+                out.push(buf[0]);
+            }
+            buf = out;
         }
-        if out.is_empty() {
-            out.push(buf[0]);
-        }
-        buf = out;
     }
 
     // 3) reverse.
@@ -679,6 +721,64 @@ mod tests {
     }
 
     #[test]
+    fn v1095_bend_shape_legacy_exact_and_roundtrip() {
+        // Fractional offsets also pin the legacy f32 average/delta math.
+        let old = r#"{"reverse":false,"pingpong":false,"pitch_cents":57.1,
+            "bend_start_cents":-37.2,"bend_end_cents":1123.4,"stretch":1.0,
+            "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
+            "fade_out_ms":0.0,"fade_out":"Sin"}"#;
+        let edit: SampleEdit = serde_json::from_str(old).unwrap();
+        let linear = SampleEdit { bend_shape: Curve::Linear, ..edit.clone() };
+        assert_eq!(edit, linear);
+        assert!(!serde_json::to_value(&linear).unwrap().as_object().unwrap().contains_key("bend_shape"));
+
+        let src = sine(8192, 200.0, 48000);
+        let start = 57.1f32 - 37.2;
+        let end = 57.1f32 + 1123.4;
+        let expected_frames = (src.len() as f64 / 2f64.powf((start + end) as f64 / 2400.0)) as usize;
+        let mut pos = 0.0;
+        let mut legacy = Vec::new();
+        for i in 0..=expected_frames * 2 + 8 {
+            if pos + 2.0 >= src.len() as f64 { break; }
+            legacy.push(cubic_at(&src, pos));
+            let t = (i as f64 / expected_frames as f64).min(1.0);
+            pos += 2f64.powf((start as f64 + (end - start) as f64 * t) / 1200.0);
+        }
+        assert_eq!(render(&src, 48000, &edit), legacy);
+        assert_eq!(render(&src, 48000, &linear), legacy);
+
+        let shaped = SampleEdit { bend_shape: Curve::Exp, ..linear };
+        let json = serde_json::to_value(&shaped).unwrap();
+        assert_eq!(json["bend_shape"], "Exp");
+        let restored: SampleEdit = serde_json::from_value(json).unwrap();
+        assert_eq!(restored, shaped);
+        assert_eq!(render(&src, 48000, &restored), render(&src, 48000, &shaped));
+    }
+
+    #[test]
+    fn v1095_bend_shape_changes_mid_pitch_but_keeps_both_rates() {
+        // A sine makes the midpoint frequency directly measurable. A
+        // sample-index ramp reveals the consumed source frames per output
+        // frame near both ends, independently of tone-period quantization.
+        let sine = sine(48000, 200.0, 48000);
+        let ramp: Vec<_> = (0..48000).map(|i| i as f32).collect();
+        let mid_hz = |buf: &[f32]| zc_freq(&buf[3 * buf.len() / 8..5 * buf.len() / 8], 48000);
+        for (start, end) in [(0.0, 1200.0), (1200.0, 0.0)] {
+            let linear = SampleEdit { bend_start_cents: start, bend_end_cents: end, ..Default::default() };
+            let shaped = SampleEdit { bend_shape: Curve::Exp, ..linear.clone() };
+            let delta_hz = mid_hz(&render(&sine, 48000, &shaped)) - mid_hz(&render(&sine, 48000, &linear));
+            assert!(delta_hz * (start - end).signum() > 30.0, "midpoint must stay closer to start: {delta_hz} Hz");
+            let pos = render(&ramp, 48000, &shaped);
+            let n = pos.len();
+            let head = (pos[32] - pos[8]) / 24.0;
+            let tail = (pos[n - 8] - pos[n - 32]) / 24.0;
+            assert!((head - 2f32.powf(start / 1200.0)).abs() < 0.01, "start rate: {head}");
+            assert!((tail - 2f32.powf(end / 1200.0)).abs() < 0.01, "end rate: {tail}");
+            assert!(pos[n - 1] > 47996.0, "bend should span source: {}", pos[n - 1]);
+        }
+    }
+
+    #[test]
     fn stretch_compress_changes_length() {
         let s: Vec<f32> = sine(48000, 200.0, 48000)
             .into_iter()
@@ -765,6 +865,55 @@ mod tests {
             }
             let (f0, f) = (zc_freq(&s, 48_000), zc_freq(&o, 48_000));
             assert!((f - f0).abs() < 0.08 * f0, "pitch kept: {f0} -> {f}");
+        }
+    }
+
+    #[test]
+    fn v1156_keep_pitch_lengthens_periodic_sample() {
+        let sr = 48_000;
+        let src: Vec<f32> = (0..96_000).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
+        let edit = SampleEdit { stretch: 1.1509, preserve_pitch: true, ..Default::default() };
+        let out = render(&src, sr, &edit);
+        assert!(out.len() > src.len(), "stretch ×{}: {} -> {} frames", edit.stretch, src.len(), out.len());
+
+        // The added portion must still carry the original tone, not a
+        // pitch-shifted resample or a zero-padded tail.
+        let tail = &out[src.len()..];
+        assert!(tail.iter().any(|sample| sample.abs() > 0.2), "stretched tail is silent");
+        let original_hz = zc_freq(&src, sr);
+        let tail_hz = zc_freq(tail, sr);
+        assert!((tail_hz - original_hz).abs() < 0.08 * original_hz,
+            "pitch changed: {original_hz} -> {tail_hz} Hz");
+    }
+
+    /// v720: the same clip must stretch the same way at ANY level. The v63
+    /// tie-break penalty was absolute while the continuity error scales with
+    /// gain^2, so quiet material lost the tie-break (longer output, different
+    /// frame alignment). Measured pre-fix: 220 Hz tone + noise, factor 0.86,
+    /// 48000 -> 41984 samples at unit gain, 42304 at gain <= 0.3.
+    #[test]
+    fn v720_wsola_length_and_alignment_independent_of_gain() {
+        let mut st = 777u32;
+        let base: Vec<f32> = (0..48_000)
+            .map(|i| {
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                let n = (st >> 8) as f32 / 8_388_608.0 - 1.0;
+                0.3 * n + 0.5 * (i as f32 * 2.0 * std::f32::consts::PI * 220.0 / 48_000.0).sin()
+            })
+            .collect();
+        let edit = |f: f32| SampleEdit { stretch: f, preserve_pitch: true, ..Default::default() };
+        for factor in [0.86f32, 0.6, 1.3] {
+            let r1 = render(&base, 48_000, &edit(factor));
+            let ratio = r1.len() as f64 / base.len() as f64;
+            assert!((ratio - factor as f64).abs() < 0.08, "unit-gain ratio {factor}: {ratio}");
+            let peak = r1.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            for g in [0.3f32, 0.03, 1e-3] {
+                let xs: Vec<f32> = base.iter().map(|v| v * g).collect();
+                let rg = render(&xs, 48_000, &edit(factor));
+                assert_eq!(rg.len(), r1.len(), "factor {factor} gain {g}: length differs with level");
+                let worst = rg.iter().zip(&r1).fold(0.0f32, |m, (a, b)| m.max((a - g * b).abs()));
+                assert!(worst < 1e-2 * g * peak.max(1e-3), "factor {factor} gain {g}: alignment differs, worst {worst}");
+            }
         }
     }
 

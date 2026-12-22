@@ -360,7 +360,7 @@ whose function would be unreachable cannot ship. Setting a PROTECTED surface to
 | `topbar.applied_label` | bool | the `applied: N in / M out` I/O suffix (status strip echoes it) |
 | `hints.inline` | bool | parenthetical hints such as `(off: 1 sample)` / `(drag the ruler handles)` |
 | `mixer.strip_readout` | bool | the strip's `0c/1L` clip/lane counter (arrangement lane rows remain) |
-| `fx.preset_label` | bool | the plugin editor's `user preset` caption (combo + Load/Save/Delete remain) |
+| `fx.preset_label` | bool | the plugin editor's `user preset` caption (apply via combo; Save and Delete remain) |
 | `topbar.xruns`, `topbar.status`, `topbar.transport`, `topbar.auto_miss`, `mixer.rows`, `mixer.master` | — | PROTECTED — refuse `false` |
 
 ### `suggest.windows` — explicit apply only
@@ -397,6 +397,7 @@ The catalogue, with the real messages (paths shortened) and the fix:
 | `needs slooper-theme ABI 2, this build supports 1` | error | the file targets a newer/older major — this build speaks exactly 1 |
 | `base must be "dark" or "light", got a string` | error | `base` is one of those two words |
 | `file too large (262145 > 262144)` | error | over the 256 KiB cap |
+| `too many object members (max 512)` | error | one object carries more than 512 members — split it up; real themes stay far below (a whole theme is <200 keys) |
 | `file is not valid UTF-8` | error | save as UTF-8 |
 | `id "BadID" is not valid ([a-z0-9_-], max 32 chars)` | error | rename the file (lowercase, digits, `-`, `_`) |
 | `id "dark" is reserved` | error | reserved ids: `builtin`, `dark`, `light`, `default`, `minimal`, `analog` |
@@ -509,7 +510,8 @@ theme stays data by design).
 `overlay.elements[]` lists elements; each element carries:
 
 - `id` (unique string), `layer`: `"surface"` (L1 — clipped to the anchor's
-  rect) or `"canvas"` (L2 — above the panels, clip = the anchor union),
+  rect) or `"canvas"` (L2 — above the panels, clipped to the anchor union
+  minus visible protected controls and readouts),
   an optional `when` bool-expression gate (v358: a gate is a BOOL binding
   — `$show`, `$hot`, `$track.mute`, `and(…)`/`or(…)`/`not(…)` over them;
   the language has no comparison operators or bool literals, so a number
@@ -523,8 +525,8 @@ theme stays data by design).
   optional `clip: "mixer.view"` (v358 — clip the element to the mixer's
   viewport instead of the anchor union, so a slack loop that bulges
   outside its two jack rects still draws, and a cable to a scrolled-away
-  strip runs to the viewport edge; the element drops when no mixer is
-  painted).
+  strip runs to the viewport edge; protected footprints are still
+  excluded from canvas paint, and the element drops when no mixer is painted).
 - `anchors[]`: `{ "surface": <name>, "track": <int or "=expr"> }` — a
   surface is one of `mixer.column|head|fader|gain|pan|strip`,
   `mixer.strip_jack|column_jack` (v358 — the patch-cable jack plates, one
@@ -540,8 +542,9 @@ theme stays data by design).
 
 An `image` `src` names a file inside the theme's OWN asset folder
 (`themes/<name>/`); names are validated (no traversal, lowercase, PNG,
-≤ 2048 px, ≤ 4 MiB per theme). A decode failure falls back to a flat
-fill + a diagnostic — never a crash.
+≤ 2048 px, ≤ 4 MiB DECODED per theme — the cap counts w*h*4 RGBA bytes
+per image, never the compressed file length). A decode failure falls back
+to a flat fill + a diagnostic — never a crash.
 
 ### The view-model `$vm.*` (read-only)
 
@@ -578,12 +581,14 @@ data, bounded (≤ 512 edges, truncated-with-diagnostic above that).
 
 `skins.fader|knob|toggle|led` each accept
 `{ "chrome": { "fill" | "src" | "stroke" | "stroke_width" | "radius", "fit" },
-"indicator": "cap" | "pointer", "hide_base_indicator": bool,
+"indicator": "cap" | "pointer",
 "paint": [ …primitives… ], "replace": bool }`.
 (`skins.spectrum|meter` take a narrower shape — see *Data-surface skins* below.)
 A skin re-paints ONLY: the base widget keeps hit-testing, ranges, hover
-text, keyboard/MIDI-learn behavior and cursor. `hide_base_indicator`
-requires an indicator AND a chrome (a rejection otherwise — never a hole).
+text, keyboard/MIDI-learn behavior and cursor. To cover the base widget
+use `"replace": true` (below). The old `hide_base_indicator` key (v331) never
+had a painter after v392 — it is still ACCEPTED so old themes load, but it is
+ignored and logs one deprecation diagnostic.
 
 **`paint` + `replace` (v392).** `paint` is a list of the SAME primitives an
 overlay element takes (`rect circle line arc bezier polyline text image`),
@@ -631,8 +636,8 @@ rides on top of the bars) and two engine toggles: `"mask": "ladder"` (on
 (`SPEC_BAR_PITCH_PX`) **inside each lit bar's own x-extent** so the bars read as
 stacked LED segments, and `"trace": "phosphor"` (on `spectrum` only) adds ONE
 wide dim stroke (4 px, 25 % alpha) under the LINE-mode curve — POINTS mode never
-gets a stroke. Both toggles default off. A `chrome`, `indicator`,
-`hide_base_indicator` or `replace` on these two kinds is rejected with a stated
+gets a stroke. Both toggles default off. A `chrome`, `indicator`
+or `replace` on these two kinds is rejected with a stated
 warning (a chrome would cover the bars; there is no base widget to replace), and
 a bad `mask` / `trace` value drops that skin, the rest of the block lives. Paint
 only: bar rects, the dB / frequency mapping, the −12 / −3 dB band edges, hit
@@ -653,7 +658,8 @@ hover / pressed feedback back without changing what the control does.
 ### Budgets and the failure model (design § 11.5)
 
 Caps: 256 elements, 64 primitives per element, 1024 primitives total,
-512 edges, 256 binding nodes, 2048 px images, 4 MiB of assets per theme.
+512 edges, 256 binding nodes, 2048 px images, 4 MiB of DECODED image data
+per theme (w*h*4 RGBA bytes per image, v1019 — not compressed file bytes).
 A budget violation rejects the whole `overlay` block (tokens and skins
 survive); an element-level problem (malformed binding, unknown anchor,
 sub-floor text color) drops ONLY that element. Every diagnosis carries

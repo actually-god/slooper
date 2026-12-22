@@ -43,7 +43,18 @@
 
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use level_history::{DbPlot, History, PeakCapture, Peaks, Rgba};
+use level_history::palette::{AXIS, GRID, INPUT, OUTPUT, rgb};
+
 struct Compressor {
+    dsp: Dynamics,
+    capture: PeakCapture,
+    history: History,
+}
+
+// Audio-only: the editor borrows only the separate atomic history field.
+struct Dynamics {
     sr: f64,
     /// Detector envelope (linear), smoothed toward |input|.
     env: f32,
@@ -72,16 +83,21 @@ const P_EXT_SC: usize = 7;   // 0..1 detector key blend (v207, appended)
 const P_DUCK: usize = 8;     // 0..1 reduction scale (v349, appended)
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
+    let sr = sample_rate.max(1.0);
     Box::into_raw(Box::new(Compressor {
-        sr: sample_rate.max(1.0),
-        env: 0.0,
-        k_att: f32::NAN,
-        k_rel: f32::NAN,
-        k_ratio: f32::NAN,
-        c_att: 0.9,
-        c_rel: 0.99,
-        slope: -0.75,
-    })) as *mut core::ffi::c_void
+        dsp: Dynamics {
+            sr,
+            env: 0.0,
+            k_att: f32::NAN,
+            k_rel: f32::NAN,
+            k_ratio: f32::NAN,
+            c_att: 0.9,
+            c_rel: 0.99,
+            slope: -0.75,
+        },
+        capture: PeakCapture::new(sr),
+        history: History::new(),
+    })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
@@ -106,11 +122,37 @@ extern "C" fn process_sc(
     run(state, input, params, sc)
 }
 
+fn passthrough(threshold: f32, makeup: f64, amt: f32) -> bool {
+    threshold >= -0.01 && (makeup - 1.0).abs() < 0.01 && amt <= 0.0
+}
+
+#[inline]
+fn reduction(over: f32, knee: f32, slope: f32, duck: f32) -> f32 {
+    // dB above threshold: unity, quadratic knee, then the ratio slope.
+    let gr = if over <= 0.0 {
+        0.0
+    } else if knee > 0.0 && over < knee {
+        slope * over * over / (2.0 * knee)
+    } else {
+        slope * (over - 0.5 * knee)
+    };
+    gr * duck // v349: duck = 1 leaves gr bit-identical
+}
+
+#[inline]
+fn apply_gain(x: f32, gr: f32, makeup: f64, mix: f32) -> f32 {
+    let gain = (gr as f64 * 0.16610).exp2() as f32; // 10^(gr/20) = 2^(gr*log2(10)/20)
+    let wet = x * gain * makeup as f32;
+    x * (1.0 - mix) + wet * mix
+}
+
 fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -> f32 {
     if state.is_null() {
         return input;
     }
-    let st = unsafe { &mut *(state as *mut Compressor) };
+    let state = state.cast::<Compressor>();
+    // Do not take &mut Compressor: draw can borrow history concurrently.
+    let (st, capture, history) = unsafe { (&mut (*state).dsp, &mut (*state).capture, &(*state).history) };
 
     let threshold = unsafe { *params.add(P_THRESHOLD) }.clamp(-60.0, 0.0);
     let ratio = unsafe { *params.add(P_RATIO) }.clamp(1.0, 24.0);
@@ -125,8 +167,10 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     // Threshold 0 dB with makeup at unity = pass-through (skip the maths).
     // With an external key blended (amt > 0) the KEY can drive reduction
     // even at 0 dB threshold, so the skip must stay amt-only.
-    if threshold >= -0.01 && (makeup - 1.0).abs() < 0.01 && amt <= 0.0 {
+    if passthrough(threshold, makeup, amt) {
         st.env = 0.0;
+        // Nothing is being detected in this fast path: meter, but no dot.
+        capture.record(history, || Peaks { input, output: input, ..Peaks::default() });
         return input;
     }
 
@@ -164,29 +208,21 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
         st.env = 0.0;
     }
 
-    // --- soft-knee gain computer (W3C dynamic-compressor formulas, dB):
-    //   over <= 0        -> 0 dB
-    //   0 < over < knee  -> (1/R-1) * over^2 / (2*knee)   (quadratic knee)
-    //   over >= knee     -> (1/R-1) * (over - knee/2)     (hard slope)
-    let over = dsp::db(st.env) - threshold;
-    let gr = if over <= 0.0 {
-        0.0
-    } else if knee > 0.0 && over < knee {
-        st.slope * over * over / (2.0 * knee)
-    } else {
-        st.slope * (over - 0.5 * knee)
-    };
-    let gr = gr * duck; // v349: duck = 1 leaves gr bit-identical
-    let gain = (gr as f64 * 0.16610).exp2() as f32; // 10^(gr/20) = 2^(gr*log2(10)/20)
-
-    let wet = x * gain * makeup as f32;
-    let out = x * (1.0 - mix) + wet * mix;
-    if out.is_finite() {
+    let gr = reduction(dsp::db(st.env) - threshold, knee, st.slope, duck);
+    let out = apply_gain(x, gr, makeup, mix);
+    let output = if out.is_finite() {
         out
     } else {
         st.env = 0.0;
         0.0
-    }
+    };
+    capture.record_with_detector(history, || (Peaks {
+        input: x,
+        output,
+        key: if amt > 0.0 { sc } else { 0.0 },
+        gain_reduction_db: -gr,
+    }, st.env));
+    output
 }
 
 static PARAMS: [EffectParamV1; 9] = [
@@ -259,4 +295,143 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+// Read-only inline canvas. The host still owns the preset strip, actual
+// sliders and sidechain routing. The script ABI always supplies a dark bed.
+// Opaque WCAG contrast vs KIT_BG, stock dark and stock light panels:
+const KEY: Rgba = rgb(157, 117, 190);        // 4.89 / 4.69 / 3.46 : 1
+const REDUCTION: Rgba = rgb(199, 117, 80);   // 5.20 / 4.99 / 3.25 : 1
+const THRESHOLD: Rgba = rgb(169, 126, 49);   // 4.88 / 4.69 / 3.46 : 1
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<History>())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // The bridge keeps the audio instance alive through this callback.
+    let history = *unsafe { Box::from_raw(gui.cast::<*const History>()) };
+    if let Some(history) = unsafe { history.as_ref() } {
+        history.set_open(false);
+    }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+fn draw_history(api: &GuiApiV1, right: f32, height: f32, threshold: f32, show_key: bool, frames: &[Peaks]) {
+    let [left, top, bottom] = [44.0, 48.0, height - 23.0];
+    let Some(plot) = DbPlot::new([left, top, right - left, bottom - top], [-60.0, 0.0]) else { return; };
+    let mut x = 10.0;
+    let legends = [(c"Input", INPUT), (c"Output", OUTPUT), (c"Reduction", REDUCTION), (c"SC key", KEY)];
+    for (text, color) in legends.iter().take(if show_key { 4 } else { 3 }) {
+        caption(api, x, 14.0, 0, *color, text);
+        x += (api.text_width)(api.ctx, 12.0, text.as_ptr()) + 12.0;
+    }
+    caption(api, 10.0, 32.0, 0, AXIS, c"dBFS");
+    if let Ok(text) = std::ffi::CString::new(format!("Threshold {threshold:.1} dB")) {
+        caption(api, right, 32.0, 2, THRESHOLD, &text);
+    }
+    caption(api, left, bottom + 12.0, 0, AXIS, c"3 s ago");
+    caption(api, right, bottom + 12.0, 2, AXIS, c"Now");
+
+    plot.draw_grid(api, [3, 3], GRID);
+    let y_at = |db: f32| top + (bottom - top) * (-db / 60.0);
+    for (db, text) in [(0.0, c"0"), (-20.0, c"-20"), (-40.0, c"-40"), (-60.0, c"-60")] {
+        caption(api, left - 7.0, y_at(db), 2, AXIS, text);
+    }
+    // Draw a dashed reference so the current threshold reads differently
+    // from the measured envelopes, including when it meets a grid line.
+    let y = y_at(threshold);
+    let [r, g, b, a] = THRESHOLD;
+    let mut x = left;
+    while x < right {
+        (api.line)(api.ctx, x, y, (x + 6.0).min(right), y, 1.25, r, g, b, a);
+        x += 10.0;
+    }
+    plot.draw_history(api, frames, [
+        Some(INPUT), Some(OUTPUT), show_key.then_some(KEY),
+        frames.iter().any(|p| p.gain_reduction_db > 0.0).then_some(REDUCTION),
+    ]);
+}
+
+fn draw_transfer(
+    api: &GuiApiV1, [left, top, right, bottom]: [f32; 4],
+    detector: Option<f32>, output_db: impl Fn(f32) -> f32,
+) {
+    const MIN_DB: f32 = -60.0;
+    const MAX_DB: f32 = 12.0;
+    let Some(plot) = DbPlot::new([left, top, right - left, bottom - top], [MIN_DB, MAX_DB]) else { return; };
+    let center = (left + right) * 0.5;
+    caption(api, center, top - 34.0, 1, THRESHOLD, c"Transfer");
+    caption(api, left - 7.0, top - 16.0, 0, AXIS, c"Output dBFS");
+    caption(api, left - 7.0, top, 2, AXIS, c"+12 dB");
+    caption(api, left - 7.0, bottom, 2, AXIS, c"-60 dB");
+    caption(api, left, bottom + 12.0, 0, AXIS, c"-60");
+    caption(api, right, bottom + 12.0, 2, AXIS, c"+12");
+    caption(api, center, bottom + 12.0, 1, AXIS, c"Detector dBFS");
+    plot.draw_grid(api, [3, 3], GRID);
+    plot.draw_transfer(api, THRESHOLD, &output_db);
+    if let Some(level) = detector {
+        let db = dsp::db(level).clamp(MIN_DB, MAX_DB);
+        let [x, y] = plot.transfer_point(db, output_db(db));
+        let [r, g, b, a] = INPUT;
+        (api.rect_filled)(api.ctx, x - 3.5, y - 3.5, 7.0, 7.0, r, g, b, a);
+    }
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (history, frame, api) = unsafe { (&(*state.cast::<Compressor>()).history, &*frame, &*api) };
+    unsafe { *gui.cast::<*const History>() = history; }
+    history.set_open(true);
+    if frame.width < 210.0 { return; }
+
+    let param = |index: usize| {
+        let p = &PARAMS[index];
+        (api.get_param)(api.ctx, index as u32).clamp(p.min, p.max)
+    };
+    let threshold = param(P_THRESHOLD);
+    let amt = param(P_EXT_SC);
+    let makeup = f64::from(param(P_MAKEUP));
+    let slope = 1.0 / param(P_RATIO) - 1.0;
+    let knee = param(P_KNEE);
+    let duck = param(P_DUCK);
+    let mix = param(P_MIX);
+    let unity = passthrough(threshold, makeup, amt);
+    // Steady-state response with the program at the detector's level.
+    // Under external keying the dot shows where the detector sits on this
+    // law, not the actual output (which is separately drawn in history).
+    let output_db = |db: f32| {
+        if unity { return db; }
+        let x = 10.0_f32.powf(db / 20.0);
+        dsp::db(apply_gain(x, reduction(dsp::db(x) - threshold, knee, slope, duck), makeup, mix))
+    };
+    let (frames, detector) = history.snapshot_with_detector();
+    let right = frame.width - 12.0;
+    let (history_right, history_height, transfer_left, transfer_top) = if frame.width >= 480.0 {
+        let split = frame.width * 0.57;
+        (split, frame.height, split + 60.0, 48.0)
+    } else {
+        let split = frame.height * 0.5;
+        (right, split, 54.0, split + 48.0)
+    };
+    draw_history(api, history_right, history_height, threshold, amt > 0.0, &frames);
+    draw_transfer(api, [transfer_left, transfer_top, right, frame.height - 23.0],
+        detector.filter(|_| !unity), output_db);
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 560.0,
+    want_height: 224.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }

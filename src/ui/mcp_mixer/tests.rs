@@ -501,7 +501,7 @@ fn v110_mcp_assets_assign_sampler_keymap_pad() {
     let map = app.sampler_maps[1].clone().expect("map seeded");
     assert_eq!(map.slots[0].root, 48, "the Empty zone creates the C3 layer");
 
-    // target=pad: the per-pad "wav" button seam (kit take-put flow).
+    // target=pad: the pad-row file-drop seam (kit take-put flow).
     let pads = app.kit(0).len();
     assert!(pads > 0, "the default kit has pads");
     let a = structured(
@@ -1244,4 +1244,56 @@ fn v403_mcp_chain_on_guards() {
     assert_eq!(e["error"], "invalid_params", "needs a track: {e}");
     let e = is_error(&mut app, "mixer.set", json!({"track": 999, "control": "chain_on", "value": false}));
     assert_eq!(e["error"], "out_of_range", "{e}");
+}
+
+/// v710 (card t_473f1089): `chain.list` reports each slot's plugin latency.
+/// A loaded fixture-latency plugin reports its 100 samples; a script slot
+/// and a still-loading plugin row report 0 (negative controls).
+#[test]
+fn v710_chain_list_reports_slot_latency() {
+    let mut app = headless_app("v710lat");
+    let fx = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/v710")
+        .join(if cfg!(windows) { "v710-lat-vst2.dll" } else { "v710-lat-vst2.so" });
+    assert!(fx.is_file(), "v710 fixture missing: {}", fx.display());
+    let entry = crate::vsthost::open(&fx, crate::vsthost::VstKind::V2, 48_000, None)
+        .expect("fixture opens")
+        .entry;
+    app.fx_rows[0].push(crate::ui::ChainRow::Vst {
+        state: None,
+        path: fx.to_string_lossy().into_owned(),
+        kind: crate::vsthost::VstKind::V2,
+        plugin_id: None,
+        name: "Lat".into(),
+        params: Vec::new(),
+        entry: Some(entry),
+        open_rx: None,
+        program: None,
+        bypass: false,
+        sc_srcs: 0,
+    });
+    let (_tx, rx) = std::sync::mpsc::channel();
+    app.fx_rows[0].push(crate::ui::ChainRow::Vst {
+        state: None,
+        path: "/fake/held.vst3".into(),
+        kind: crate::vsthost::VstKind::V3,
+        plugin_id: None,
+        name: "Held".into(),
+        params: Vec::new(),
+        entry: None,
+        open_rx: Some(rx),
+        program: None,
+        bypass: false,
+        sc_srcs: 0,
+    });
+    let pick = structured(&mut app, "chain.pick", json!({"track":0,"plugin":"chorus"}));
+    assert_eq!(pick["status"], "added");
+    let l = structured(&mut app, "chain.list", json!({"track":0}));
+    let rows = l["rows"].as_array().expect("rows array");
+    assert_eq!(rows.len(), 3, "{l}");
+    let by_name = |n: &str| rows.iter().find(|r| r["name"] == n).unwrap_or_else(|| panic!("{n} in {l}"));
+    assert_eq!(by_name("Lat")["latency_samples"], json!(100), "loaded plugin reports its latency");
+    assert_eq!(by_name("Held")["latency_samples"], json!(0), "loading row reports 0");
+    let script = rows.iter().find(|r| r["kind"] == "script").expect("script row");
+    assert_eq!(script["latency_samples"], json!(0), "script slot reports 0");
 }

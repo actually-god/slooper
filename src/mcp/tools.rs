@@ -7,7 +7,8 @@
 //! heuristic: `mcp_read_only` refuses every tool whose flag is false.
 //!
 //! Extension contract for MCP-02..05: add a module with a
-//! `register(&mut Vec<ToolDef>)` fn and ONE line in [`install_all`].
+//! `register(&mut Vec<ToolDef>)` fn and ONE line in `build` (the table
+//! [`install_all`] fills once).
 //! The dispatcher, bridge and lifecycle never change for a new tool.
 //! Names follow `^[a-z_]+\.[a-z_.]+$` (pinned by v107_mcp_tool_table_invariants);
 //! units are the native currency of each setter seam (§6).
@@ -21,7 +22,10 @@ use crate::ui::App;
 /// gets a fixable message, not a transport error.
 #[derive(Debug, Clone)]
 pub struct ToolError {
-    /// invalid_params | not_found | out_of_range | wrong_kind | read_only | busy
+    /// invalid_params | not_found | out_of_range | wrong_kind | busy (the
+    /// `read_only` kind of `rpc::ERROR_KINDS` has no constructor: the latch
+    /// refuses at the JSON-RPC layer, -32003 — pin
+    /// `v810_tool_error_constructors_match_error_kinds`).
     pub kind: &'static str,
     pub message: String,
 }

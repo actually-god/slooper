@@ -18,8 +18,9 @@
 //!   (0600 on unix, atomic tmp+rename) — the `--mcp-bridge` stdio shim
 //!   and the tests discover the live endpoint there. Port 0 = ephemeral.
 //!
-//! Domain tools (MCP-02..05) add rows through `tools::install_all` — the
-//! core dispatcher, bridge and lifecycle never change for a new tool.
+//! Domain tools add rows through ONE `register(&mut Vec<ToolDef>)` line each
+//! in `tools::build` (run once by `tools::install_all`) — the core
+//! dispatcher, bridge and lifecycle never change for a new tool.
 
 pub mod bridge;
 pub(crate) mod http;
@@ -39,11 +40,11 @@ pub(crate) mod testkit;
 
 use std::io;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -204,11 +205,15 @@ impl McpServer {
             let id = cmd.req.get("id").cloned().unwrap_or(Value::Null);
             // Outer firewall: dispatch already firewalls tool bodies; this
             // net catches a bug in the dispatcher itself so a panic can
-            // never ride into the frame loop (v23 guard doctrine).
+            // never ride into the frame loop (v23 guard doctrine). Holds
+            // the shared guard depth (v830) so main.rs's abort-at-panic-
+            // start hook stands down for it, exactly like the inner site.
+            let guard = crate::theme::GuardDepth::enter();
             let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rpc::dispatch(&cmd.req, app)
             }))
             .unwrap_or_else(|_| Some(rpc::err_resp(&id, -32000, "internal error (caught panic); server still alive")));
+            drop(guard);
             // A timed-out worker has dropped its oneshot — send fails, the
             // late result is simply discarded (and logged nowhere, cheap).
             let _ = cmd.tx.send(resp);
@@ -220,9 +225,14 @@ impl McpServer {
         if let Some(mut r) = self.running.take() {
             r.stop.store(true, Ordering::Relaxed);
             if let Some(h) = r.accept.take() {
-                // The accept loop notices within its 50 ms poll; give it a
-                // grace, then detach (it self-exits — a leaked idle thread
-                // is bounded and harmless, the design's stated allowance).
+                // The accept loop notices `stop` within its 50 ms poll; give
+                // it up to 8 x 25 ms, then detach. Detaching never leaves the
+                // port bound: the loop owns the only `TcpListener` and drops
+                // it on exit, and a late-exiting loop spawns nothing (the
+                // `stop` flag is re-checked every iteration). Measured: worst
+                // hot-stop wall time over 40 cycles ~25 ms, and the port
+                // rebinds immediately after every one — pinned by
+                // `v810_mcp_stop_releases_the_port_for_an_immediate_rebind`.
                 for _ in 0..8 {
                     if h.is_finished() {
                         break;
@@ -327,31 +337,34 @@ impl Drop for Running {
     }
 }
 
-/// 32 hex chars. NOT crypto RNG — this is a same-user loopback secret
-/// (threat model, design §3: defends against browser drive-by, not the
-/// account owner). Seed entropy: wall clock + pid + counter + a stack
-/// address, mixed through SplitMix64 rounds.
+/// 32 lowercase hex chars = 16 bytes straight from the OS CSPRNG
+/// (v840: was clock+pid+stack-address SplitMix64, <=64 effective bits).
+/// The port is open to every local user, so the token must be unguessable.
 fn gen_token() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let stack_probe = &nanos as *const u64 as u64;
-    let mut s = nanos ^ ((std::process::id() as u64) << 33) ^ stack_probe ^ 0x9E37_79B9_7F4A_7C15;
-    let mut out = String::with_capacity(32);
-    for _ in 0..2 {
-        s = splitmix64(s);
-        out.push_str(&format!("{s:016x}"));
-    }
-    // The counter keeps tokens distinct even within one clock tick.
-    let _ = COUNTER.fetch_add(1, Ordering::Relaxed);
-    out
+    token_from(os_random16())
 }
 
-fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
+/// Pure seam: 16 bytes -> 32 lowercase hex.
+fn token_from(b: [u8; 16]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[cfg(unix)]
+fn os_random16() -> [u8; 16] {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .expect("OS CSPRNG (/dev/urandom) unavailable");
+    b
+}
+
+#[cfg(windows)]
+fn os_random16() -> [u8; 16] {
+    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let mut b = [0u8; 16];
+    // SAFETY: valid mutable buffer; null alg handle + system-preferred-RNG flag.
+    let st = unsafe { BCryptGenRandom(None, &mut b, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    assert!(st.0 >= 0, "BCryptGenRandom failed: {:#x}", st.0);
+    b
 }

@@ -1307,10 +1307,12 @@ mod tests {
         let l = wins(&mut app2);
         assert_eq!(
             find(&l, "drums")["float_rect"],
-            // v178: the drum grid is a ScrollArea — the window's minimum
-            // content height (and thus a restored rect that under-fits)
-            // is 10 px shorter than the old flat grid.
-            json!([140.0, 80.0, 260.0, 170.0]),
+            // v178: the drum grid was a ScrollArea, so the window's minimum
+            // content height (a restored rect that under-fits) read 10 px
+            // shorter than the old flat grid (170). v1093: the whole body now
+            // rides the shared scroll wrapper, which replaces the content-min
+            // auto-shrink - the restored 180 px rect is HELD exactly.
+            json!([140.0, 80.0, 260.0, 180.0]),
             "float geometry reproduced after drawing"
         );
     }
@@ -1636,28 +1638,22 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: real socket"]
     fn v111_mcp_windows_socket_e2e() {
-        // v107 pump model: the worker parks on the oneshot after queueing,
-        // so we sleep, run the frame-loop role (drain + one drawn frame),
-        // then read the response. Deterministic, bounded, port 0.
+        // The socket harness pumps the real queue until the reply, then
+        // draws one frame so our following reads observe window geometry.
         let _dir = testkit::isolated_data_dir("v111sock");
         let mut app = headless_app("v111sock");
         let ctx = egui::Context::default();
         let (port, token) = testkit::start_mcp_socket(
             &mut app, &ctx, Some(std::time::Duration::from_millis(800)));
 
-        let mut call = |body: &str| -> (u16, Option<String>) {
-            testkit::socket_request_with(&mut app, port, &token, body, |a| tick(a, &ctx))
-        };
         let mut tcall = |name: &str, args: Value| -> Value {
-            let (st, body) = call(
+            testkit::socket_json_with(
+                &mut app, port, &token,
                 &json!({"jsonrpc":"2.0","id":7,"method":"tools/call",
                         "params":{"name":name,"arguments":args}})
                     .to_string(),
-            );
-            assert_eq!(st, 200, "{name} over the wire");
-            serde_json::from_str::<Value>(body.as_ref().unwrap()).unwrap()["result"]
-                ["structuredContent"]
-                .clone()
+                |a| tick(a, &ctx),
+            )["result"]["structuredContent"].clone()
         };
         let ack = tcall("windows.open", json!({"id": "drums"}));
         assert_eq!(ack["window"]["open"], true);
@@ -1772,12 +1768,11 @@ mod tests {
     /// is not).
     #[test]
     fn v305_mcp_float_rect_clamp_acks_and_lands() {
-        // (id, floor w, floor h): drums rides the tool floor (builder 80x70
-        // < tool 120x80); chain:0 rides its BUILDER floor (240x120) — the
-        // tool must clamp to the floor the builder actually enforces or the
-        // next frame pops the window back up (list ≠ ack).
+        // Both use the shared builder floor on at least one axis. Drums
+        // needs 88 pt vertically for the solid bar; the tool still imposes
+        // its 120 pt minimum width (builder width is 80).
         for (i, (id, fw, fh)) in [
-            ("drums", 120.0f32, 80.0f32),
+            ("drums", 120.0f32, NATIVE_SCROLL_WIN_MIN_H),
             ("chain:0", 240.0, 120.0),
         ]
         .iter()

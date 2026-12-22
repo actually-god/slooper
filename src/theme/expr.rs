@@ -5,9 +5,9 @@
 //!
 //! Every function is total (bad input is an `Err(String)`, never a panic);
 //! work is bounded by a node budget the caller threads through
-//! [`parse`] and by [`MAX_DEPTH_FN`].
+//! [`parse`] and by [`max_depth`] (nesting <= 16).
 
-use crate::kit::contrast_ratio;
+use crate::kit::{composited_contrast_ratio, contrast_ratio};
 use egui::Color32;
 
 /// A resolved value.
@@ -145,6 +145,9 @@ impl Parser<'_> {
         }
     }
     fn unary(&mut self, depth: usize) -> Result<Ex, ExprErr> {
+        if depth > max_depth() {
+            return Err("expression budget exceeded: nested deeper than 16".to_string().into());
+        }
         self.skip();
         if self.s.get(self.i) == Some(&b'-') {
             self.i += 1;
@@ -420,7 +423,10 @@ fn call(name: &str, v: &[Value]) -> Result<Value, String> {
             let mut best = fg;
             for step in 0..=64u32 {
                 best = mix_rgb(fg, pole, step as f64 / 64.0);
-                if contrast_ratio(to_color32(best), bgc) >= want {
+                // v1018 (card t_4c2d282a): judge the COMPOSITED pixel — when
+                // `fg` carries alpha the nudge must reach the floor on what
+                // actually paints (source-over blend), not on raw RGB.
+                if composited_contrast_ratio(to_color32(best), bgc) >= want {
                     break;
                 }
             }
@@ -546,36 +552,11 @@ mod tests {
 
     // v451: a per-THREAD counting allocator (lib-test binary only) so the
     // no-alloc pin measures just its own thread — backend threads other
-    // tests spawned cannot perturb the count. The cell is const-init, so
-    // touching it never allocates.
-    struct CountingAlloc;
-    thread_local! {
-        static ALLOCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-    // SAFETY: pure delegation to `System`; the counter is a const-init
-    // thread-local `Cell` (no allocation, no reentrancy).
-    unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
-        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
-            unsafe { std::alloc::System.alloc(l) }
-        }
-        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
-            unsafe { std::alloc::System.dealloc(p, l) }
-        }
-        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, n: usize) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
-            unsafe { std::alloc::System.realloc(p, l, n) }
-        }
-    }
-    #[global_allocator]
-    static COUNTING: CountingAlloc = CountingAlloc;
-
-    /// Heap allocations THIS thread made while `f` ran.
-    fn allocs_during(f: impl FnOnce()) -> usize {
-        let before = ALLOCS.with(|c| c.get());
-        f();
-        ALLOCS.with(|c| c.get()) - before
-    }
+    // tests spawned cannot perturb the count. v560: the allocator itself
+    // moved to `crate::testing_alloc` (one `#[global_allocator]` per
+    // binary — the audio v560 pin shares it); `allocs_during` semantics
+    // are unchanged.
+    use crate::testing_alloc::allocs_during;
 
     /// v451: the call arms (<= 3 args — every function but `rgba`) evaluate
     /// into a stack buffer, so a call node costs ZERO heap allocations. The
@@ -677,6 +658,22 @@ mod tests {
             let e = run(src).unwrap_err();
             assert!(e.contains(needle), "{src}: {e}");
         }
+    }
+
+    #[test]
+    fn v960_unary_minus_run_is_depth_bounded_on_a_small_stack() {
+        // 5000 `-` is inside MAX_NODES; must Err, not overflow the stack.
+        let src = format!("{}1", "-".repeat(5000));
+        let h = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut b = 100_000usize;
+                parse(&src, &mut b).is_err()
+            })
+            .expect("spawn");
+        assert!(h.join().expect("no stack overflow"), "5000 minuses must be an Err");
+        assert_eq!(run("--3"), Ok(Value::Num(3.0)));
+        assert!(run(&format!("{}1", "-".repeat(16))).is_ok(), "16 minuses stay legal");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! v107 MCP quick-tier pins (docs/MCP-DESIGN.md D6): the REAL dispatcher
 //! and the REAL pure gate, zero sockets. Slow tier (real socket / bridge
 //! child) lives at the bottom, `#[ignore = "slow-tier: …"]` — CI runs it
-//! via the windows-native full suite (`--include-ignored`).
+//! in the Linux slow tier (`--ignored`) and the windows-native full suite
+//! (`--include-ignored`).
 //!
 //! Contract: pins drive `rpc::dispatch` / `http::gate` / `McpServer` —
 //! never the tool fns — so gate order, taxonomy, latch, firewall and the
@@ -199,7 +200,7 @@ fn v107_mcp_tools_list_shape() {
     assert_eq!(echo["annotations"]["openWorldHint"], false);
     assert!(echo["annotations"].get("destructiveHint").is_some());
     assert!(echo["annotations"].get("idempotentHint").is_some());
-    // 206-era CacheableResult fields ride along (older clients ignore).
+    // 2026-07-28 CacheableResult fields ride along (older clients ignore).
     assert!(r["result"].get("ttlMs").is_some());
     assert_eq!(r["result"]["cacheScope"], "private");
 }
@@ -274,6 +275,74 @@ fn v107_mcp_rpc_panic_firewall() {
     // Server alive: the very next call works.
     let ok = call(&mut app, "probe.echo", json!({"text": "still here"})).unwrap();
     assert_eq!(ok["result"]["structuredContent"]["got"], "still here");
+}
+
+/// v830 (card t_8e8e689e): the firewall above was UNREACHABLE in the shipped
+/// app — main.rs's panic hook aborts at panic START (v42) unless
+/// `theme::guarded()`, and the MCP dispatch never held the guard, so any
+/// tool-body panic killed the process before `catch_unwind` could return.
+/// libtest installs no such hook, which is why the pin above stayed green.
+/// Behavior leg: a recording hook with main.rs's EXACT policy (abort unless
+/// `guarded()`, recorded instead of executed) must see guarded=true for a
+/// tool panic, still get -32000, keep serving, and leave the depth balanced.
+/// Source legs: both firewall sites (rpc.rs inner, mod.rs drain outer) enter
+/// the depth BEFORE their catch.
+#[test]
+fn v830_mcp_tool_panic_hook_stands_down_inside_the_firewall() {
+    use std::sync::atomic::AtomicU32;
+    static WOULD_ABORT: AtomicU32 = AtomicU32::new(0);
+    static STOOD_DOWN: AtomicU32 = AtomicU32::new(0);
+    WOULD_ABORT.store(0, Ordering::SeqCst);
+    STOOD_DOWN.store(0, Ordering::SeqCst);
+
+    let mut app = headless_app("v830fire");
+    register_probes(&mut app);
+    assert!(!crate::theme::guarded(), "outside dispatch: not guarded");
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {
+        // main.rs policy: `if guarded() { return } abort()` — abort recorded.
+        if crate::theme::guarded() {
+            STOOD_DOWN.fetch_add(1, Ordering::SeqCst);
+        } else {
+            WOULD_ABORT.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let r = call(&mut app, "probe.panic", json!({}));
+    std::panic::set_hook(prev);
+    let r = r.unwrap();
+
+    assert_eq!(
+        WOULD_ABORT.load(Ordering::SeqCst),
+        0,
+        "the production hook would have ABORTED the process on a tool panic"
+    );
+    assert_eq!(STOOD_DOWN.load(Ordering::SeqCst), 1, "hook stood down inside the firewall");
+    assert_eq!(r["error"]["code"], -32000, "caught panic -> -32000");
+    assert!(!crate::theme::guarded(), "depth balanced after the unwind");
+    let ok = call(&mut app, "probe.echo", json!({"text": "still here"})).unwrap();
+    assert_eq!(ok["result"]["structuredContent"]["got"], "still here", "next call works");
+
+    // Source legs: the depth is entered before each catch (active lines only).
+    let first_active = |src: &'static str, needle: &str| -> usize {
+        let mut off = 0usize;
+        for line in src.lines() {
+            if line.contains(needle) && !line.trim_start().starts_with("//") {
+                return off;
+            }
+            off += line.len() + 1;
+        }
+        panic!("no active line containing {needle:?}");
+    };
+    let rpc_src: &'static str = include_str!("rpc.rs");
+    let mod_src: &'static str = include_str!("mod.rs");
+    for (name, src, catch) in [
+        ("rpc.rs", rpc_src, concat!("let r = catch_", "unwind(")),
+        ("mod.rs", mod_src, concat!("let resp = std::panic::catch_", "unwind(")),
+    ] {
+        let d = first_active(src, concat!("GuardDepth::", "enter()"));
+        let c = first_active(src, catch);
+        assert!(d < c, "{name}: GuardDepth entered before the catch");
+    }
 }
 
 #[test]
@@ -715,10 +784,8 @@ fn v107_mcp_socket_roundtrip_e2e() {
     // live lazily-started server — port 0 + discovery file, full protocol
     // shape + gate refusals on the wire (design §7 slow tier).
     //
-    // Pumping model: serve_conn parses, queues, and THEN parks on the
-    // oneshot — so after writing a request we sleep, execute one real
-    // `McpServer::drain` on this thread (= the frame-loop role), and only
-    // then read the response. Deterministic, single-threaded, bounded.
+    // The socket harness pumps the real UI-thread queue until the reply.
+    // The frozen-frame-loop probe below bypasses it to exercise the timeout.
     let dir = isolated_data_dir("v107sock");
     let mut app = headless_app("v107sock");
     let ctx = egui::Context::default();
@@ -1167,4 +1234,222 @@ fn v400_scripting_design_anchors_exist() {
     // tools and destructive write tools (the mode model's premise).
     let t = super::tools::table();
     assert!(t.iter().any(|d| d.read) && t.iter().any(|d| !d.read && d.destructive));
+}
+
+#[test]
+fn v840_gen_token_is_os_csprng_hex_and_distinct() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..1000 {
+        let t = super::gen_token();
+        assert_eq!(t.len(), 32);
+        assert!(t.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)), "{t}");
+        assert!(seen.insert(t));
+    }
+    // Pure seam: exact byte->hex mapping.
+    assert_eq!(super::token_from([0, 1, 15, 16, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 171]),
+               "00010f10ff00000000000000000000ab");
+    // Second 8 bytes are NOT a function of the first 8 (old SplitMix chain was).
+    let t = super::gen_token();
+    let u = super::gen_token();
+    assert_ne!(t[16..], u[16..]);
+    }
+
+// ── v810 (card t_7f9a3e8e): comment-sweep measurements ──────────────────
+
+/// v810: `McpServer::stop_now` documents the accept-thread detach as
+/// "bounded and harmless". The invariant that makes it harmless: by the time
+/// a hot stop returns, the LISTENER is closed — the same port rebinds at once
+/// (a lingering accept thread would hold the socket and fail the rebind).
+/// 40 start/stop cycles on one fixed port; the worst stop wall time is
+/// printed as the measurement.
+#[test]
+fn v810_mcp_stop_releases_the_port_for_an_immediate_rebind() {
+    let dir = isolated_data_dir("v810stop");
+    let mut app = headless_app("v810stop");
+    let ctx = egui::Context::default();
+    let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    app.mcp_port = port;
+    let mut worst = std::time::Duration::ZERO;
+    for cycle in 0..40 {
+        app.mcp_enabled = true;
+        app.mcp_frame(&ctx);
+        assert!(app.mcp.as_ref().unwrap().is_running(), "cycle {cycle}: starts on the fixed port");
+        let t0 = std::time::Instant::now();
+        app.mcp_enabled = false;
+        app.mcp_frame(&ctx);
+        worst = worst.max(t0.elapsed());
+        assert!(!app.mcp.as_ref().unwrap().is_running(), "cycle {cycle}: stopped");
+        let rebound = std::net::TcpListener::bind(("127.0.0.1", port));
+        assert!(rebound.is_ok(), "cycle {cycle}: the listener outlived stop_now: {:?}", rebound.err());
+    }
+    eprintln!("v810 measurement: worst hot-stop wall time over 40 cycles = {worst:?}");
+    clear_data_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v810: the bridge's POST head states its Content-Type exactly once (the
+/// shipped line carried `application/json application/json`). Drives the
+/// real `forward_full` against a one-shot fake server that captures the head.
+#[test]
+fn v810_bridge_post_head_has_one_clean_content_type() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if s.read(&mut b).unwrap_or(0) == 0 {
+                break;
+            }
+            head.push(b[0]);
+        }
+        let _ = s.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        String::from_utf8_lossy(&head).into_owned()
+    });
+    let (code, body) = crate::mcp::bridge::forward_full(port, "tok", b"{}").unwrap();
+    assert_eq!((code, body.is_none()), (202, true));
+    let head = srv.join().unwrap();
+    let ct: Vec<&str> = head.lines().filter(|l| l.starts_with("Content-Type:")).collect();
+    // Needle concat-split: v154 forbids the literal POST-header text in test files.
+    assert_eq!(ct, [concat!("Content-", "Type: application/json")], "one clean Content-Type line: {head:?}");
+}
+
+/// v810: tokens are 32 lowercase hex chars and never repeat within a burst
+/// (the doc promised a counter keeps them distinct inside one clock tick).
+#[test]
+fn v810_gen_token_shape_and_burst_distinct() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..50_000 {
+        let t = super::gen_token();
+        assert_eq!(t.len(), 32, "{t}");
+        assert!(t.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{t}");
+        assert!(seen.insert(t.clone()), "token repeated within one burst: {t}");
+    }
+}
+
+/// v810: `http::MAX_BODY` is documented as the hard request cap. Measured on
+/// a real server: a Content-Length one byte over the cap is refused with 400
+/// BEFORE any body byte is read or anything is queued for the UI thread (no
+/// pump needed — the refusal never reaches `drain`).
+#[test]
+fn v810_mcp_oversize_body_is_refused_400_before_the_queue() {
+    use std::io::{Read, Write};
+    let dir = isolated_data_dir("v810big");
+    let mut app = headless_app("v810big");
+    let ctx = egui::Context::default();
+    let (port, token) = testkit::start_mcp_socket(&mut app, &ctx, None);
+    let mut sock = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {} {token}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "Bearer",
+        http::MAX_BODY + 1
+    );
+    sock.write_all(head.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    sock.read_to_end(&mut raw).unwrap();
+    let (status, _) = parse_http(&raw);
+    assert_eq!(status, 400, "oversize Content-Length refused: {}", String::from_utf8_lossy(&raw));
+    clear_data_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v810: `rpc::ERROR_KINDS` is the documented domain-error set. Every
+/// `ToolError` constructor must emit a kind from it, and the ONE documented
+/// kind no constructor emits is `read_only` — the latch refuses at the
+/// JSON-RPC layer (-32003), never as a domain error. A new constructor or a
+/// new kind goes red here instead of silently drifting from docs/MCP.md.
+#[test]
+fn v810_tool_error_constructors_match_error_kinds() {
+    let made = [
+        ToolError::invalid("x"),
+        ToolError::not_found("x"),
+        ToolError::out_of_range("x"),
+        ToolError::wrong_kind("x"),
+        ToolError::busy("x"),
+    ];
+    for e in &made {
+        assert!(rpc::ERROR_KINDS.contains(&e.kind), "constructor kind {} not in ERROR_KINDS", e.kind);
+    }
+    let unemitted: Vec<&&str> =
+        rpc::ERROR_KINDS.iter().filter(|k| !made.iter().any(|e| e.kind == **k)).collect();
+    assert_eq!(unemitted, [&"read_only"], "only the latch kind is not a ToolError constructor");
+}
+
+/// v860: the MCP scope's zero-external-caller items stay narrow. Each was
+/// `pub` with no user outside its own file (grep over src/, tests/, examples/
+/// on the sweep date); `pub` hides that from dead_code/unused. Re-widening one
+/// without a real external caller goes red here. `Cond`/`PlanStep`/`Cli` stay
+/// `pub` only because pub signatures name them (private_interfaces lint).
+/// Needles are concat!-split so this file can never match itself (v154).
+#[test]
+fn v860_mcp_scope_private_items_stay_private() {
+    let pubw = concat!("p", "ub ");
+    let files: [(&str, &str, &[&str]); 5] = [
+        ("http", include_str!("http.rs"), &["fn host_ok", "fn origin_ok", "fn token_ok"]),
+        ("rpc", include_str!("rpc.rs"), &["const PROTOCOLS", "fn ok_resp"]),
+        (
+            "script",
+            include_str!("script.rs"),
+            &["fn of_tool", "fn effective_vars", "struct NoSleep"],
+        ),
+        ("script_cli", include_str!("script_cli.rs"), &["struct HttpTransport"]),
+        ("mcp_plugins", include_str!("../mcp_plugins/mod.rs"), &["const MIDI_MAX_GROW_BARS"]),
+    ];
+    for (file, src, decls) in files {
+        for d in decls {
+            let needle = format!("{pubw}{d}");
+            let widened = src.lines().filter(|l| !l.trim_start().starts_with("//")).any(|l| l.contains(&needle));
+            assert!(!widened, "{file}: `{d}` was re-widened to pub - it has no external caller (v860)");
+        }
+    }
+}
+
+#[test]
+fn v1210_mcp_accepted_socket_is_forced_blocking() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    // Model Winsock accept() inheriting nonblocking mode, even on Linux.
+    accepted.set_nonblocking(true).unwrap();
+    let request = json!({"jsonrpc":"2.0","id":7,"method":"tools/list"});
+    let wire = testkit::post_request(addr.port(), "test-token", &request.to_string());
+    let (prefix, last) = wire.as_bytes().split_at(wire.len() - 1);
+    client.write_all(prefix).unwrap();
+    client.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+    let (tx, rx) = sync_channel(1);
+    std::thread::scope(move |scope| {
+        // Drop the client before joining the worker, including on panic.
+        let mut client = client;
+        scope.spawn(move || {
+            http::serve_conn(accepted, "test-token", &tx, Duration::from_secs(3), egui::Context::default());
+        });
+        let waiting = client.peek(&mut [0; 1]);
+        assert!(matches!(&waiting, Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+                "an incomplete request must keep the connection open: {waiting:?}");
+
+        client.write_all(last).unwrap();
+        let cmd = rx.recv_timeout(Duration::from_secs(2)).expect("complete request reaches the UI queue");
+        assert_eq!(cmd.req, request);
+        let reply = json!({"jsonrpc":"2.0","id":7,"result":{}});
+        cmd.tx.send(Some(reply.clone())).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        let (status, body) = parse_http(&raw);
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body.expect("JSON body")).unwrap(), reply);
+    });
 }

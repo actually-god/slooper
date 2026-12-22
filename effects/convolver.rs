@@ -46,7 +46,7 @@
 // scale rides the OLA multiply (power of two — exact).
 //
 // Params:
-//   ir   — impulse index (see the editor list; 0 = built-in hall)
+//   ir   — impulse index (0 = built-in hall)
 //   mix  — dry/wet (0 = dry, 1 = wet)
 //   gain — wet trim
 //   damp — input low-pass Hz feeding the convolver (100..20000)
@@ -359,7 +359,6 @@ fn half_forward(vr: &[f32; FM], vi: &[f32; FM], xr: &mut [f32; NB], xi: &mut [f3
 // ----------------------------------------------------------- Convolver ---
 
 struct Ir {
-    name: String,
     spectra: Vec<(Box<[f32; NB]>, Box<[f32; NB]>)>, // half-spectrum per FL-hop partition
 }
 
@@ -422,7 +421,7 @@ fn impulses_dir() -> std::path::PathBuf {
     base.join("slooper").join("impulses")
 }
 
-fn make_ir(name: &str, x: &[f64]) -> Option<Ir> {
+fn make_ir(x: &[f64]) -> Option<Ir> {
     if x.is_empty() {
         return None;
     }
@@ -447,10 +446,7 @@ fn make_ir(name: &str, x: &[f64]) -> Option<Ir> {
         spectra.push((xr, xi));
         p += 1;
     }
-    Some(Ir {
-        name: name.to_string(),
-        spectra,
-    })
+    Some(Ir { spectra })
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -481,7 +477,7 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let mut irs = Vec::new();
     // Index 0: built-in hall.
     let hall = tidy(builtin_ir(sr), sr);
-    if let Some(ir) = make_ir("built-in hall", &hall) {
+    if let Some(ir) = make_ir(&hall) {
         irs.push(ir);
     }
     // Files.
@@ -503,11 +499,7 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         if let Some((x, hz)) = load_wav(&path) {
             let mono = resample(&x, hz, sr);
             let mono = tidy(mono, sr);
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "ir".into());
-            if let Some(ir) = make_ir(&name, &mono) {
+            if let Some(ir) = make_ir(&mono) {
                 irs.push(ir);
             }
         }
@@ -743,102 +735,6 @@ pub static DESC4: EffectInfoV4 = EffectInfoV4 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
     &DESC
-}
-
-// ------------------------------------------------------------ child GUI --
-
-extern "C" fn gui_create(_sample_rate: f64) -> *mut core::ffi::c_void {
-    std::ptr::null_mut()
-}
-
-extern "C" fn gui_destroy(_gs: *mut core::ffi::c_void) {}
-
-fn cstr(s: &str) -> std::ffi::CString {
-    std::ffi::CString::new(s.chars().filter(|c| c.is_ascii()).collect::<String>()).unwrap()
-}
-
-extern "C" fn gui_draw(
-    _gs: *mut core::ffi::c_void,
-    state: *mut core::ffi::c_void,
-    frame: *const GuiFrameV1,
-    api: *const GuiApiV1,
-) {
-    if state.is_null() || api.is_null() {
-        return;
-    }
-    let f = unsafe { &*frame };
-    let api = unsafe { &*api };
-    let c = unsafe { &*(state as *const Conv) }; // immutable reads + atomics only
-    let cur = c.cur.load(Relaxed).min(c.irs.len() - 1);
-
-    let head = cstr(&format!("Convolver - {} impulse(s) loaded", c.irs.len()));
-    (api.text)(api.ctx, 14.0, 18.0, 15.0, 0, 0.95, 0.95, 0.95, 1.0, head.as_ptr());
-    let sel = cstr(&format!("IR {}: {}", cur, c.irs[cur].name));
-    (api.text)(api.ctx, 14.0, 40.0, 13.0, 0, 0.6, 0.85, 0.6, 1.0, sel.as_ptr());
-    let dir = cstr(&format!("folder: {}", impulses_dir().display()));
-    (api.text)(api.ctx, 14.0, 58.0, 11.0, 0, 0.6, 0.6, 0.65, 1.0, dir.as_ptr());
-    (api.text)(
-        api.ctx,
-        14.0,
-        74.0,
-        11.0,
-        0,
-        0.55,
-        0.55,
-        0.6,
-        1.0,
-        c"drop .wav files there, then Rescan the Effects window".as_ptr(),
-    );
-
-    // Slider row: ir, mix, gain, damp.
-    let mut v = (api.get_param)(api.ctx, 0);
-    if (api.slider)(
-        api.ctx, 14.0, 100.0, f.width - 30.0, 26.0,
-        c"ir index".as_ptr(), &mut v, 0.0, (c.irs.len() - 1) as f32, 1.0,
-    ) == 1
-    {
-        (api.set_param)(api.ctx, 0, v.round().max(0.0));
-    }
-    let mut v = (api.get_param)(api.ctx, 1);
-    if (api.slider)(api.ctx, 14.0, 132.0, f.width - 30.0, 26.0, c"mix".as_ptr(), &mut v, 0.0, 1.0, 1.0) == 1 {
-        (api.set_param)(api.ctx, 1, v);
-    }
-    let mut v = (api.get_param)(api.ctx, 2);
-    if (api.slider)(api.ctx, 14.0, 164.0, f.width - 30.0, 26.0, c"gain".as_ptr(), &mut v, 0.0, 2.0, 1.0) == 1 {
-        (api.set_param)(api.ctx, 2, v);
-    }
-    let mut v = (api.get_param)(api.ctx, 3);
-    if (api.slider)(api.ctx, 14.0, 196.0, f.width - 30.0, 26.0, c"damp Hz".as_ptr(), &mut v, 100.0, 20000.0, 0.0) == 1 {
-        (api.set_param)(api.ctx, 3, v);
-    }
-
-    // IR name list.
-    for (i, ir) in c.irs.iter().enumerate().take(MAX_IR) {
-        let y = 236.0 + i as f32 * 16.0;
-        if y > f.height - 8.0 {
-            break;
-        }
-        let nm = cstr(&format!("{}  {}", if i == cur { ">" } else { " " }, ir.name));
-        if i == cur {
-            (api.text)(api.ctx, 14.0, y, 12.0, 0, 0.95, 0.9, 0.5, 1.0, nm.as_ptr());
-        } else {
-            (api.text)(api.ctx, 14.0, y, 12.0, 0, 0.7, 0.7, 0.75, 1.0, nm.as_ptr());
-        }
-    }
-}
-
-pub static GUI: EffectGuiV1 = EffectGuiV1 {
-    abi: SLOOPER_EFFECT_GUI_ABI,
-    want_width: 460.0,
-    want_height: 400.0,
-    create: gui_create,
-    draw: gui_draw,
-    destroy: gui_destroy,
-};
-
-#[no_mangle]
-pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 {
-    &GUI
 }
 
 #[no_mangle]

@@ -157,7 +157,7 @@ fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, ToolError> {
     }
 }
 
-fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
+pub(super) fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -167,7 +167,7 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, ToolError> {
     }
 }
 
-fn ranged(args: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u32>, ToolError> {
+pub(super) fn ranged(args: &Value, key: &str, lo: u64, hi: u64) -> Result<Option<u32>, ToolError> {
     match opt_u64(args, key)? {
         None => Ok(None),
         Some(n) if (lo..=hi).contains(&n) => Ok(Some(n as u32)),
