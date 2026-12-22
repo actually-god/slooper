@@ -105,6 +105,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **More room for controls in smaller windows.** Settings, the asset rack,
+  built-in synth editors, and hosted plugin parameter windows use fewer
+  header rows; the mixer, sample editor, MIDI Bindings, and MIDI Monitor
+  scroll when their controls don't fit. Open Master Out and Drum Machine
+  from the Windows menu, and use **Rescan Plugins** in Mixer Chain rather
+  than the synth picker.
+
 - **The full test script now runs the live-audio slow-tier test.** `scripts/test-full.sh` gained an e2e slow-tier step, so the live-JACK routing test (`e2e_v186_rt_fanout_live_mix`) is no longer skipped by every gate. It runs when an audio server is up, and the step says plainly when it was skipped because none was.
 - **Overdrive and Pitch Shifter use less CPU.** Overdrive runs about 20% faster and Pitch Shifter about 5% faster (measured per sample); their sound is bit-for-bit unchanged. Dead code and redundant `unsafe` blocks were also removed from the bundled effect scripts.
 - **New clips follow the project's tempo-follow default.** Recorded takes,
@@ -130,6 +137,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   sampler-map window the selected lane is dropped; on an FX-chain row that
   row is removed. Neither key acts while a text field has focus.
 - **Alternative-tuning note names no longer flip at exact half-steps in 88-note-per-octave tuning.** With the root between A4 and C6 (MIDI 69-84), 16 keys were labelled as the upper note minus 50 cents instead of the lower note plus 50 cents. Every tuning, root and key now follows the same lower-note rule, checked against exact arithmetic.
+- **A buggy MCP tool can no longer take the whole app down.** A panic inside a tool call is now caught and answered with a `-32000` error while the app and the MCP server keep running; before, the app's abort-on-panic safety net fired first and the whole DAW exited. A tool that panics part-way through a change can leave that one change half-applied, so re-read state after a `-32000`.
 - **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you

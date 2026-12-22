@@ -145,6 +145,7 @@ static HOST_TABLE: RwLock<Option<(Arc<Vec<crate::assets::AssetData>>, u32)>> = R
 thread_local! {
     static HOST_KEEP: std::cell::RefCell<Option<Arc<Vec<crate::assets::AssetData>>>> =
         const { std::cell::RefCell::new(None) };
+    static OFFLINE_RACK: std::cell::RefCell<Option<OfflineRack>> = const { std::cell::RefCell::new(None) };
     // The instance the host is currently INSIDE (set by the entry guards on
     // Instance). host_load_map reads it: the map is per track, and this is
     // the only way a bare fn-pointer host call can find "its" instance.
@@ -166,16 +167,71 @@ impl Drop for InstGuard {
     }
 }
 
+/// Sample settings indexed in lockstep with the rack PCM.
+#[derive(Clone)]
+pub(crate) struct SamplerAssetEdits {
+    pub loops: Arc<Vec<HostLoop>>,
+    pub trims: Arc<Vec<HostTrim>>,
+    pub envs: Arc<Vec<HostEnv>>,
+}
+
+struct OfflineRack {
+    assets: Arc<Vec<crate::assets::AssetData>>,
+    rate: u32,
+    edits: SamplerAssetEdits,
+}
+
+/// Private script instances run synchronously on the export worker. Their
+/// host callbacks must read that job's rack, not the manager's live table.
+pub(crate) fn with_offline_rack<R>(
+    assets: Arc<Vec<crate::assets::AssetData>>,
+    rate: u32,
+    edits: SamplerAssetEdits,
+    render: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<OfflineRack>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OFFLINE_RACK.with(|rack| rack.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(OFFLINE_RACK.with(|rack| rack.replace(Some(OfflineRack { assets, rate, edits }))));
+    render()
+}
+
+fn with_asset_table<R>(f: impl FnOnce(&Arc<Vec<crate::assets::AssetData>>, u32) -> R) -> Option<R> {
+    OFFLINE_RACK.with(|rack| {
+        if let Some(rack) = rack.borrow().as_ref() {
+            return Some(f(&rack.assets, rack.rate));
+        }
+        let live = HOST_TABLE.read().ok()?;
+        live.as_ref().map(|(assets, rate)| f(assets, *rate))
+    })
+}
+
+fn host_edit<T: Copy>(
+    id: u32,
+    offline: impl FnOnce(&SamplerAssetEdits) -> &[T],
+    live: &RwLock<Option<Arc<Vec<T>>>>,
+) -> Option<T> {
+    OFFLINE_RACK.with(|rack| {
+        if let Some(rack) = rack.borrow().as_ref() {
+            return offline(&rack.edits).get(id as usize).copied();
+        }
+        let table = live.read().ok()?;
+        table.as_ref()?.get(id as usize).copied()
+    })
+}
+
+fn host_asset_len(id: u32) -> usize {
+    with_asset_table(|assets, _| assets.get(id as usize).map_or(0, |d| d.len())).unwrap_or(0)
+}
+
 /// The published asset table's sample rate in Hz (>= 1), 48 kHz before the
 /// first publish. v454: the single home of the lookup `host_load_loop` and
 /// [`trim_window`] each carried as a private copy.
 fn host_rate() -> f64 {
-    HOST_TABLE
-        .read()
-        .ok()
-        .and_then(|t| t.as_ref().map(|(_, r)| *r))
-        .unwrap_or(48_000)
-        .max(1) as f64
+    with_asset_table(|_, rate| rate).unwrap_or(48_000).max(1) as f64
 }
 
 pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
@@ -270,10 +326,7 @@ pub fn set_host_envs(envs: Arc<Vec<HostEnv>>) {
 /// voice), a negative time folds to 0, times cap at [`ENV_MAX_MS`],
 /// sustain clamps into 0..=1, an unknown curve id folds to linear (0).
 pub fn env_params(id: u32) -> Option<SynthEnvV1> {
-    let h = {
-        let t = HOST_ENVS.read().ok()?;
-        t.as_ref().and_then(|v| v.get(id as usize)).copied()?
-    };
+    let h = host_edit(id, |edits| &edits.envs, &HOST_ENVS)?;
     let time = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, ENV_MAX_MS));
     let mut o = SynthEnvV1::default();
     if let Some(v) = time(h.attack_ms) {
@@ -330,27 +383,13 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     if start.is_null() || end.is_null() {
         return 0;
     }
-    let len = {
-        let Ok(t) = HOST_TABLE.read() else {
-            return 0;
-        };
-        let Some((table, _)) = t.as_ref() else {
-            return 0;
-        };
-        match table.get(id as usize) {
-            Some(d) if (d.len() as f64) >= MIN_LOOP_FRAMES + 1.0 => d.len(),
-            _ => return 0,
-        }
-    };
+    let len = host_asset_len(id);
+    if (len as f64) < MIN_LOOP_FRAMES + 1.0 {
+        return 0;
+    }
     let rate = host_rate();
-    let h = {
-        let Ok(l) = HOST_LOOPS.read() else {
-            return 0;
-        };
-        match l.as_ref().and_then(|v| v.get(id as usize)).copied() {
-            Some(h) if h.on => h,
-            _ => return 0,
-        }
+    let Some(h) = host_edit(id, |edits| &edits.loops, &HOST_LOOPS).filter(|h| h.on) else {
+        return 0;
     };
     let fpm = rate / 1000.0; // frames per millisecond
     let n1 = len as f64 - 1.0; // inclusive last addressable start frame
@@ -400,33 +439,25 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
 /// vtable field: old scripts never touch it
 /// (`synth_api.rs` APPEND-ONLY law).
 extern "C" fn host_load_loop_xf(id: u32) -> u32 {
-    let l = HOST_LOOPS.read().ok();
-    match l.as_ref().and_then(|t| t.as_ref()).and_then(|v| v.get(id as usize)) {
+    match host_edit(id, |edits| &edits.loops, &HOST_LOOPS) {
         Some(h) if h.on => h.xf_curve as u32,
         _ => 0,
     }
 }
 
 extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
-    let Ok(t) = HOST_TABLE.read() else {
-        return 0;
-    };
-    let Some((table, rate)) = t.as_ref() else {
-        return 0;
-    };
-    let Some(data) = table.get(id as usize) else {
-        return 0;
-    };
-    if data.is_empty() {
-        return 0;
-    }
-    HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
-    unsafe {
-        (*out).data = data.as_ptr();
-        (*out).len = data.len() as u32;
-        (*out).sample_rate = *rate;
-    }
-    1
+    with_asset_table(|table, rate| {
+        let Some(data) = table.get(id as usize).filter(|d| !d.is_empty()) else {
+            return 0;
+        };
+        HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
+        unsafe {
+            (*out).data = data.as_ptr();
+            (*out).len = data.len() as u32;
+            (*out).sample_rate = rate;
+        }
+        1
+    }).unwrap_or(0)
 }
 
 /// v164 (card t_0c73850c): host trampoline for the live N-EDO tuning —
@@ -452,33 +483,40 @@ extern "C" fn host_a4_hz() -> f64 {
 /// Callers substitute `(0.0, len - 1.0)` — `host_load_loop` does exactly
 /// that to fold the loop region into the window.
 pub fn trim_window(id: u32, len: usize) -> Option<(f64, f64)> {
-    let h = {
-        let Ok(t) = HOST_TRIMS.read() else {
-            return None;
-        };
-        match t.as_ref().and_then(|v| v.get(id as usize)).copied() {
-            Some(h) if h.attack_ms != 0.0 || h.tail_ms != 0.0 => h,
-            _ => return None,
+    let h = host_edit(id, |edits| &edits.trims, &HOST_TRIMS)
+        .filter(|h| h.attack_ms != 0.0 || h.tail_ms != 0.0)?;
+    h.window(len, host_rate())
+}
+
+impl HostTrim {
+    fn window(self, len: usize, rate: f64) -> Option<(f64, f64)> {
+        let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
+        if n1 < MIN_LOOP_FRAMES {
+            return None; // cannot hold the floor window at all
         }
-    };
-    let rate = host_rate();
-    let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
-    if n1 < MIN_LOOP_FRAMES {
-        return None; // cannot hold the floor window at all
+        let fpm = rate / 1000.0;
+        let tail = if self.tail_ms.is_finite() {
+            (self.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
+        } else {
+            0.0
+        };
+        let e = n1 - tail;
+        let atk = if self.attack_ms.is_finite() { (self.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
+        let s = atk.min(e - MIN_LOOP_FRAMES);
+        if s == 0.0 && e == n1 {
+            return None; // the trims folded away: the asset plays untouched
+        }
+        Some((s, e))
     }
-    let fpm = rate / 1000.0;
-    let tail = if h.tail_ms.is_finite() {
-        (h.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
-    } else {
-        0.0
-    };
-    let e = n1 - tail;
-    let atk = if h.attack_ms.is_finite() { (h.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
-    let s = atk.min(e - MIN_LOOP_FRAMES);
-    if s == 0.0 && e == n1 {
-        return None; // the trims folded away: the asset plays untouched
+
+    /// Effective (attack skip, tail cut) in ms for the rendered buffer.
+    /// Use the same clamp as the host without waiting for SetProject to
+    /// publish the new buffer on the engine side.
+    pub(crate) fn effective_ms(self, len: usize, rate: f64) -> (f64, f64) {
+        let Some((start, end)) = self.window(len, rate) else { return (0.0, 0.0) };
+        let fpm = rate / 1000.0;
+        (start / fpm, (len as f64 - 1.0 - end) / fpm)
     }
-    Some((s, e))
 }
 
 /// Script-facing query ([`SynthHostV1::load_trim`]): 1 with the clamped
@@ -488,18 +526,10 @@ extern "C" fn host_load_trim(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     if start.is_null() || end.is_null() {
         return 0;
     }
-    let len = {
-        let Ok(t) = HOST_TABLE.read() else {
-            return 0;
-        };
-        let Some((table, _)) = t.as_ref() else {
-            return 0;
-        };
-        match table.get(id as usize) {
-            Some(d) if !d.is_empty() => d.len(),
-            _ => return 0,
-        }
-    };
+    let len = host_asset_len(id);
+    if len == 0 {
+        return 0;
+    }
     match trim_window(id, len) {
         Some((s, e)) => {
             unsafe {

@@ -66,12 +66,19 @@ run live and in export.
 
 | Region | Contents |
 | --- | --- |
-| **Top bar** | ☰ settings · status/echo strip · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO** button + bpm + beats/measure · **Windows** menu · **Load / Save as / Save / Export** — in a narrow window the grid and view controls fold into a **More…** popup (nothing is ever clipped) |
+| **Top bar** | ☰ settings · status/echo strip · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO** button + bpm + beats/measure · **Windows** menu · **Load / Save as / Save / Export** — look in **More…** if a top-bar control is missing in a narrow window |
 | **Left panel** | the [asset rack](#the-asset-rack); ☰ docks the **settings panel to its left**, ☰ again closes it |
 | **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **✎ Automation** ([automation manager](#automation-and-value-automation)), **MIX** mixer-layout flip ([mixer layouts](#the-mixer-layouts-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider |
 | **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, a **high-contrast divider at every child-lane boundary**, hairline separators between tracks (no gaps between lanes), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
 | **Mixer** (right dock) | one strip per track, aligned to the exact pixel its timeline block occupies (shared heights + scroll): **name · REC/STOP · on/mute · MREC · +/− child** header row, then **vol / gain / pan** sliders (−∞…+6 dB / raw MIDI readout / **0** reset button), an **FX** chip + enabled chain-slot buttons, and a **synth picker** + **sliders** — strips scroll in lockstep with the timeline. (The master volume/meters are NOT here — they live in the **master out** window, one place, one set of controls. **F9** flips the mixer window between its strip and column layouts — see [the mixer layouts](#the-mixer-layouts-f9).) |
 | **Bottom** | MIDI monitor (every event on `slooper:midi_in`) |
+
+Open **Master out** or **Drum machine** from the top bar's **Windows** menu.
+If the grid toolbar is too wide, drag its own horizontal scrollbar, just
+below the controls and above the ruler. This scrolls the controls, not the
+arrangement.
+
+<!-- UI sweep: #480 (v450), #489 (v457), #557 (v512). -->
 
 Each **mixer strip** holds the track's whole control surface: the name row
 (click it to select the track — the strip tints), **REC** (turns **STOP**
@@ -153,14 +160,20 @@ Columns are a fixed width and every control keeps its size and position
 as the window grows (the fixed-interactables law, v327 — a taller
 window adds blank below the column). **Shift + wheel** (or the trackpad
 sideways) scrolls across columns when they don't all fit — and on a
-short window the plain wheel also scrolls column content vertically. A
-**scroll:** header button toggles the scroll **mode**: **linked** (the
-default — every column or strip moves together) or **per-strip** (only
-the column/strip under the cursor moves; the others hold their place).
-The mode also governs the strip view: a dock too narrow for a strip's
-full row scrolls its clipped tail into view — all strips together, or
-just the one under the cursor. The choice is remembered across restarts
-(Settings carries the mirrored checkbox).
+short window the plain wheel also scrolls column content vertically.
+Drag the mixer's bottom or right scrollbar to reach overflowing content.
+The bars reveal on hover and appear only where there is more to scroll.
+In column view, the **scroll: linked / scroll: per-strip** button sits
+in the window header when docked with enough room, or just below it in
+a narrow dock or a floating window. **Linked** is the default (every
+column or strip moves together); **per-strip** means only
+the column or strip under the cursor moves with the wheel. In per-strip
+mode, dragging a column scrollbar or the strip view's horizontal bar
+uses the selected track instead. The same mode
+applies to horizontal scrolling in strip view. The choice is remembered
+across restarts (Settings carries the mirrored checkbox).
+
+<!-- UI sweep: #491 (v455), #525 (v541). -->
 
 The mixer's window header also carries a **link: main GUI / link: own
 layout** switch — linked (the default), docked strips mirror the main
@@ -222,17 +235,15 @@ either **docked** into a screen edge or a **free-floating** window:
   shows the size you will get. A spot you have never used simply opens
   with the default size. Floating windows remember their last float
   rect the same way.
-- **Windows shrink as small as you drag them.** A window never holds a
-  minimum size dictated by its contents — panels fold instead (the MIDI
-  monitor drops the hex tail first and truncates or stacks its rows, master out folds its meter
-  column, headers shorten their titles) and whatever is left clips
-  inside. Tiny windows stay usable, and the bottom bar can hold every
-  window at once.
-- The top bar's **Windows** menu lists every window with a live checkmark
-  — INCLUDING open plugin param / FX-editor windows — plus **dock all
-  windows / float all windows / reset window layout** (stock slots,
-  sizes and un-collapsed headers). The same three actions are in
-  **Settings ▸ GUI**.
+- **In a narrow or short window**, controls may wrap and the body may
+  scroll. Use the body's scrollbar if a control is out of view. The MIDI
+  monitor keeps **Clear** with its status and lets you scroll the log.
+- The top bar's **Windows** menu lists open windows and windows you can
+  reopen. It includes open plugin parameter and FX editor windows; a
+  closed editor that cannot reopen from the menu is hidden. Scroll if
+  the list doesn't fit. The menu also has **dock all windows / float all
+  windows / reset window layout** (stock slots, sizes and un-collapsed
+  headers). The same three actions are in **Settings ▸ GUI**.
 - **Layout templates** (same menu): name a view, **capture** it, and one
   click later the whole arrangement — slots, sizes, tab groups, what was
   floating, what was open — is back. Delete with the little `x`. Good
@@ -253,17 +264,16 @@ either **docked** into a screen edge or a **free-floating** window:
   ghost still predicts the exact slot you land in, the setting survives
   restarts, and it rides window-layout templates.
 - **Corner map (on the dock).** While windows are docked on two or more
-  edges, a small chip sits in each corner of the dock area. It reads the
-  corner and the winning strip: `TL·L` = top-left, left strip (L / R / B /
-  T = left / right / bottom / top). With the defaults you see `TL·L`,
-  `TR·R`, `BL·L`, `BR·R`. Hover a chip and it names where to change it:
-  "Set it in the Windows menu, "dock corners"." Chips are paint and hover
-  only — clicks pass through to the window header under them — and they
-  vanish when fewer than two edges hold a docked window. One limit: the
-  two "pinwheel" setups (all four corners owned by the next strip around)
-  cannot be built from nested panels, so one corner falls back to the
-  default owner. That chip's hover adds "Your pick (…) is overridden
-  here", and the toggle's hover mentions the fallback too.
+  edges, small chips label the corners of the dock area. `TL·L` means
+  top-left, left strip (L / R / B / T = left / right / bottom / top).
+  Chips yield to floating windows and Asset Rack text. Hover a visible
+  chip to find the **dock corners** control in the **Windows** menu.
+  Chips are paint and hover only; clicks pass through to the window
+  header underneath. They vanish when fewer than two edges hold a docked
+  window. One limit: the two "pinwheel" setups (all four corners owned by
+  the next strip around) cannot be built from nested panels, so one corner
+  falls back to the default owner. That chip's hover adds "Your pick (…)
+  is overridden here", and the toggle's hover mentions the fallback too.
   (Code: `src/ui.rs` `corner_toggle`, `corner_map_pass`; pins
   `v344_sixteen_corner_configs_realize_their_owner`,
   `v344_corner_map_labels_the_effective_owner`,
@@ -271,9 +281,13 @@ either **docked** into a screen edge or a **free-floating** window:
 - **Ctrl+K — command palette.** One box for everything the Windows menu
   does plus every settings category: type to filter (`mixer`, `ports`,
   `reset`…), `↑`/`↓` to choose, `Enter` runs, `Esc` closes. Settings
-  rows open Settings straight at that category.
-- **Settings** has a search box and category chips: type (e.g. `theme`)
-  or tap a chip to hide everything unrelated.
+  rows open Settings straight at that category. Scroll the results if they
+  don't all fit.
+- **Settings** has a search box beside the heading and category chips
+  below it. Type (e.g. `theme`) or tap a chip to filter; click **all** to
+  clear the filter.
+
+<!-- UI sweep: #611 (v593), #615 (v594), #724 (v1036), #737 (v1028), #822 (v1083). -->
 
 **Custom themes** sit in the same GUI section: the **ui theme** combo picks
 the active theme (a `<id>.theme.jsonc` file in `~/.local/share/slooper/themes`,
@@ -420,10 +434,13 @@ on the clip). Three buttons then act on the selected asset:
   where they were. Automation assets never merge (their curves bind to one
   control — two sources would fight).
 
-- **+ folder** adds a folder (`[...]` browse dialog); **x** removes a folder
-  from the rack (files stay on disk); **scan** re-reads it after external
-  changes. The first entry is tagged *primary* — that's where recordings are
-  saved.
+- The rack toolbar groups **+ folder**, **collapse all**, **expand all**
+  and the grouping toggle. **x** on a folder removes it from the rack
+  (files stay on disk); **scan** re-reads it after external changes.
+  Scroll the rack when its contents don't fit.
+- To send new recordings to a folder or subfolder, right-click it and
+  choose **use for recordings**. To go back to the default, right-click
+  a top-level folder's title and choose **clear recordings target**.
 - Supported formats: WAV, MP3, OGG/OGA, FLAC, M4A, AAC, AIFF/AIF — decoded
   and resampled to the engine rate on first use — plus **SMF format-0
   `.mid`** files; listed alphabetically.
@@ -438,6 +455,8 @@ on the clip). Three buttons then act on the selected asset:
   that asks first. Both lists drag. (`src/assets.rs:50` `Asset.project`, set
   by `mark_project`; filter at `src/ui.rs:34492`; PR #182 (v200) pinned the
   section, PR #337 (v339) made membership a permanent flag.)
+
+<!-- UI sweep: #638 (v980), #734 (v1041), #804 (v1073). -->
 
 ## Clips & lanes
 
@@ -575,12 +594,14 @@ Each track plays its MIDI clips through its own **synth binding** (the
 - **drums** — a bundled analog drum kit driven straight from MIDI keys:
   kick (C1), snare (D1), closed/open hats (F#1/G#1, the open hat chokes on
   note-off), tom, crash, clap, ride, and a pitched tom on any other key.
+- **Drum kit editor** — click **+ add pad** next to **stock kit**. Drop
+  an audio file from your file manager onto a pad row to assign it.
 - **pad** — a bundled warm subtractive pad (three detuned partials, slow
   filter + LFO shimmer), plays polyphonically from any chord.
 - **sampler** — a bundled script that plays any rack asset pitched around a
-  **root note** (the slider shows `C3`-style note names). Pick a patch from
-  its dropdown, or **drag any audio file onto its drop zone** — from the
-  asset rack *or straight from your file manager*: the file is decoded,
+  **root note** (the slider shows `C3`-style note names). Choose an asset in
+  the **sample** picker or **drag an audio file onto its drop zone** from
+  the rack or your file manager: the file is decoded,
   joins the rack, and replaces the live patch immediately, even while the
   track plays and MIDI streams in (no restart, no re-selection).
   Releasing a key now stops **that** key's note — a quick ~0.3 s release
@@ -600,11 +621,19 @@ Each track plays its MIDI clips through its own **synth binding** (the
   out, or a custom curve you save as a named preset; a live shape preview
   sits beside the picker — [SAMPLER-XFADE.md](SAMPLER-XFADE.md)). Loop and
   trim controls for one sample live in [Editing samples](#editing-samples).
-- **other script synths** — plain Rust files in
-  `~/.local/share/slooper/synths`, compiled on first load (⟳ re-scans);
-  they share the preset/param machinery of effect scripts.
-- **VSTi / CLAP instruments** — any scanned VST2/VST3/CLAP *instrument*
-  appears as a picker entry and is played by the track's MIDI clips.
+- **Other script synths** — use **Rescan scripts** in **SYNTHS** after
+  adding a Rust script to the configured synth folder. They compile on
+  first load and share the preset and parameter controls of effect scripts.
+- **VSTi / CLAP instruments** — scanned instruments appear in the picker
+  and play the track's MIDI clips. To scan for newly installed plugins,
+  use **Rescan Plugins** in **MIXER CHAIN**.
+
+In **SYNTHS**, any scan notice appears beside the heading. Scroll down
+past the instrument list to reach the folder controls. Native synth, kit,
+sampler and drum-machine windows scroll when their controls don't fit,
+whether docked or floating.
+
+<!-- UI sweep: #638 (v980), #671 (v1004), #688 (v1008), #731 (v1039), #805 (v1074), #825 (v1086), #846 (v1093). -->
 
 **Bend range (hosted instruments)** — pitch bends from a hardware wheel
 and pitch curves drawn in the roll are written in **semitones**, and a
@@ -624,7 +653,12 @@ the plugin's OWN window — every hosted generation, VST2, VST3 and CLAP
 alike (requires an X11 display on Linux; XWayland counts). Plugins without
 a drawable editor say so in the status line (a CLAP without a GUI opens its
 automatic parameter window); script synths keep the **sliders**
-window. Details and design notes in [PLUGINS.md](PLUGINS.md).
+window. In **PARAMETERS**, the filter, result count and help text share
+one row above the parameter list and wrap if needed. On Windows, an embedded plugin editor can
+scroll if it is larger than its slot. On Linux, an X11 plugin editor is
+its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
+
+<!-- UI sweep: #690 (v1011), #495 (v456). -->
 
 The preview path is the same: piano-roll and rack auditions of MIDI go
 through the *picked track's* synth + chain, so what you audition is what
@@ -676,10 +710,15 @@ child lanes, or fade the halves around a cut.
 Select one clip (or an asset in the rack) and press **Edit sample** — a
 sample-properties window for that asset: **reverse**, **ping-pong**,
 **fade in / fade out**, **pitch** and **bend**, and **time stretch**.
-Edits apply live, are saved with the project, and **never touch the
-source file** — every other clip of the same asset keeps its own view,
-and the original can always be re-dropped clean. (Destructive
-render-to-file stays available via export + re-import.)
+The audition button is next to the sample information at the top. In a
+short window, scroll the body to reach the loop and save-as controls.
+
+<!-- UI sweep: #602 (v589), train #639 (v596). -->
+
+Sample edits are saved with the project. If two clips use the same asset,
+both play the edited audio. Each clip keeps its own gain and clip fades;
+changing those controls affects only that clip. The original audio file
+on disk is unchanged.
 
 A **loop** switch makes the sample loop, and the window then carries the
 loop controls: **attack skip** and **tail cut** in milliseconds (sampler
@@ -809,10 +848,11 @@ new asset:
   roll stacked under another window, the wheel goes to the topmost
   surface under the pointer — see [the wheel routing
   rule](#modifier-cursors).
-- The roll **fills the window** with its own H/V scrollbars and takes
-  keyboard focus when clicked — while it holds focus, main-window shortcuts
-  (Space included) don't fire; the **X** in its title bar closes just the
-  roll.
+- The roll scrolls when its contents don't fit. If toolbar controls run
+  off the right edge, drag the horizontal scrollbar to reach them. The
+  roll takes keyboard focus when clicked. While it holds focus,
+  main-window shortcuts (Space included) don't fire; the title-bar **X**
+  closes just the roll.
 
 ### Pitch curves on the notes
 
@@ -849,7 +889,11 @@ the note body, no separate lane to discover:
   migrate onto their notes automatically on load. The strip itself
   only appears for projects that still hold glides drawn in *gaps*
   (no owning note) — those keep baking and playing exactly as before,
-  never silently rewritten.
+  never silently rewritten. Select a legacy glide to see its numeric
+  controls in the toolbar. Press **Delete** with the glide selected and
+  no notes selected, or **Shift + right-click** the glide to remove it.
+
+<!-- UI sweep: #481 (v447), #486 (v452), #496 (v463), #508 (v505). -->
 
 Design record and engine details: [SAMPLER-PITCH.md](SAMPLER-PITCH.md).
 
@@ -890,7 +934,13 @@ notices in every release artifact.
 
 **✎ Automation** on the grid toolbar opens the automation manager — a
 curve editor driving any automatable control (track volume, pan, sends,
-plugin/effect parameters, grid tempo, …):
+plugin/effect parameters, grid tempo, …). Look for **Select value…** and
+**draw mode** alongside the target search. If the window is too short,
+scroll the body to reach the controls below the curve. Use the title-bar
+**X** to close the window. When choosing a track's volume as the target,
+click its volume fader in the picker.
+
+<!-- UI sweep: #554 (v583), #562 (v584), #582 (v587). -->
 
 - With a red **automation clip** selected (or an AUTO asset picked in the
   rack) it opens THAT curve; otherwise it starts a fresh one, and **save**
@@ -912,12 +962,13 @@ plugin/effect parameters, grid tempo, …):
 - **MIDI-to-value bindings** map a controller knob or button onto a
   project value (e.g. a hardware fader → track volume, a pad → mute).
   Open the dockable **MIDI bindings** window (Windows menu or Settings →
-  GUI), pick a target with **bind to →** (searchable), and **learn** —
-  knobs read the raw 0–127, switches toggle. Each bound row carries
-  **relearn** and an **✕** to unbind. These bindings save with the
-  project, separately from the global action bindings above. The window
-  can be dragged to any height; with a short list the space below the
-  rows stays empty (v342).
+  GUI). The search, **bind to** picker and **bind knob…** or **bind switch**
+  button are grouped above the bound controls. Knobs read the raw 0–127;
+  switches toggle. Scroll to reach bound controls that don't fit in the
+  window. Each bound row carries **relearn** and an **✕** to unbind. These
+  bindings save with the project, separately from global action bindings.
+
+<!-- UI sweep: #615 (v594), #737 (v1028). -->
 
 ## Transport & playhead
 
@@ -1044,10 +1095,12 @@ windowing lives on the clip — see [Clip trimming](#clip-trimming).)
   after that the same key saves straight into
   `<projects folder>/<name>.slooper`. **Ctrl+Shift+S** always re-asks
   (save-as). The **Save** button mirrors the key; **Save as** opens the
-  prompt.
-- **Load** lists every project in the projects folder, newest first —
-  clicking one asks first (**Load project?**): *Load* proceeds, *Cancel*
-  (or `Esc`) keeps your current session untouched, and when your session
+  prompt. Use the **X** in the **Save Project** title bar to close it
+  without writing a file.
+- **Load** lists every project in the projects folder, newest first.
+  Scroll the list when it doesn't fit. Clicking a project asks first
+  (**Load project?**): *Load* proceeds, *Cancel* (or `Esc`) keeps your
+  current session untouched, and when your session
   already has a name a one-step **Save current & load** saves it before
   loading. Saving a session under a name that is already a DIFFERENT
   project file asks before overwriting (with a remembered *Never warn
@@ -1073,6 +1126,8 @@ windowing lives on the clip — see [Clip trimming](#clip-trimming).)
   `<projects folder>/<name> audio/`, and a moved or renamed file is
   re-found by file name inside the project's audio folder or the rack
   folders when loading.
+
+<!-- UI sweep: #647 (v988), #730 (v1038). -->
 
 ## Master out & loudness
 
@@ -1135,8 +1190,13 @@ selection export cuts at the selection edges.
 | FLAC | built in |
 | MP3 / OGG | requires `ffmpeg` |
 
-The destination dialog suggests the project name; changing the format
-changes the file extension at save automatically.
+The **Export** dialog groups the destination field and browse button
+on one row. The destination dialog suggests the project name; changing
+the format changes the file extension at save automatically. Scroll the
+Export window if its controls don't fit. To leave without rendering,
+click the title-bar **X**.
+
+<!-- UI sweep (file dialogs): #647 (v988), #721 (v1031), #730 (v1038). -->
 
 ## Keyboard shortcuts
 
@@ -1185,6 +1245,11 @@ the dialog's own buttons still work. The same holds for the Save, Load, Load-opt
 Track templates, Export, Rename, New folder and Set value boxes and the drum "commit"
 notice: Space, Home and End don't reach the transport until you close them. A button
 you reached with Tab uses `Space` / `Enter` for itself and does not also start playback.
+
+To discard unsubmitted input in **Rename asset**, **New sub-folder** or
+**Set value**, press `Esc` or click the title-bar **X**.
+
+<!-- UI sweep: #660 (v602). -->
 
 ## MIDI control
 
@@ -1294,6 +1359,13 @@ the list = first in the signal path). Open it with the strip's **FX** chip:
 - Instances are **per-track** (the same plugin/effect on two tracks = two
   independent instances).
 
+In **MIXER CHAIN**, look for the effects and plugin folder captions beside
+their controls. Scroll the window to reach any controls outside the view.
+Native effect editors also scroll when their preset controls, sliders or
+custom interface don't fit.
+
+<!-- UI sweep: #720 (v1027), #802 (v1071), #781 (v1046). -->
+
 Signal order per track: `clip × volume × gain → chain in order →
 pan → output buses`. The same chain runs during export renders.
 
@@ -1313,7 +1385,10 @@ Routes are saved with the project
 (old projects load routed to master). The MASTER OUT **FX · N** chain
 processes the sum of everything routed to MASTER (see
 [Master out](#master-out--loudness)). Full law:
-[MIXER-ROUTING.md](MIXER-ROUTING.md).
+[MIXER-ROUTING.md](MIXER-ROUTING.md). If the **Instance routing** window
+is too small to show its contents, scroll the body.
+
+<!-- UI sweep: #724 (v1036). -->
 
 **Patch cables (analog theme).** With a theme that draws jack plates (the
 bundled **analog** theme), every track shows an OUT and an IN jack. Routes
@@ -1369,11 +1444,16 @@ are the reference implementations.
 
 ### Presets
 
-Every effect editor carries the same preset strip, and there is exactly
-**one preset format**: a flat JSON file in
+Choose a preset in the native effect editor's picker to apply it. Pick it
+again to restore its saved settings after an edit. The shared preset
+format is a flat JSON file in
 `<effects folder>/user presets/` named `{plugin stem}-{preset name}.json`
 (the stem prefix is the ownership marker — each plugin lists only its own
-files, so one folder serves them all). Content::
+files, so one folder serves them all).
+
+<!-- UI sweep: #661 (v997). -->
+
+Example:
 
     {"plugin": "parametric_eq", "name": "Podcast voice",
      "params": {"mix": 1.0, "B1 freq": 90.0, ...}}
@@ -1446,7 +1526,7 @@ reference: **[docs/MCP.md](MCP.md)**.
 | Recorded clip starts early/late | Settings → latency (ms); and check **auto-quantize**/**snap** for grid drift you can *hear*. |
 | Clips skip at the loop wrap | Lengths that don't divide the bar grid: select the asset → **Quantize**, or enable **auto-quantize**. |
 | MIDI not seen | Check the bottom MIDI monitor panel; make sure a source is connected to `slooper:midi_in`. |
-| MIDI clip plays nothing | Check the track's **♪ synth** combo (default piano plays anything), and whether the bound script/VSTi loaded — the status line reports synth load errors; **⟳** / **Rescan Plugins** re-scan after installs. |
+| MIDI clip plays nothing | Check the track's **♪ synth** combo (default piano plays anything), and whether the bound script or plugin loaded. The status line reports synth load errors. Use **Rescan scripts** in **SYNTHS**, or **Rescan Plugins** in **MIXER CHAIN**. |
 | Effect scripts "compile failed" | Fix the script (error text is in the chain window) → **Rescan**. Missing rustc entirely → every script effect and synth (bundled ones included) is rejected with `rustc not found — install Rust (rustup) …`: install the Rust toolchain; clips, recording, export and hosted plugins keep working. |
 | MP3/OGG export does nothing | Install `ffmpeg`. |
 | Where do my files live? | Config: `$XDG_CONFIG_HOME/slooper/config.json` · projects: `~/slooper-projects/` (a setting; Windows `%USERPROFILE%\slooper-projects`) · takes: the **recordings folder** (marked with *use for recordings*, else the primary folder's top sub-folder) · effects: `share/slooper/effects/` next to the installed program, else `~/.local/share/slooper/effects/` · synth scripts: `~/.local/share/slooper/synths/`. |

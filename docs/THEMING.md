@@ -510,7 +510,8 @@ theme stays data by design).
 `overlay.elements[]` lists elements; each element carries:
 
 - `id` (unique string), `layer`: `"surface"` (L1 — clipped to the anchor's
-  rect) or `"canvas"` (L2 — above the panels, clip = the anchor union),
+  rect) or `"canvas"` (L2 — above the panels, clipped to the anchor union
+  minus visible protected controls and readouts),
   an optional `when` bool-expression gate (v358: a gate is a BOOL binding
   — `$show`, `$hot`, `$track.mute`, `and(…)`/`or(…)`/`not(…)` over them;
   the language has no comparison operators or bool literals, so a number
@@ -524,8 +525,8 @@ theme stays data by design).
   optional `clip: "mixer.view"` (v358 — clip the element to the mixer's
   viewport instead of the anchor union, so a slack loop that bulges
   outside its two jack rects still draws, and a cable to a scrolled-away
-  strip runs to the viewport edge; the element drops when no mixer is
-  painted).
+  strip runs to the viewport edge; protected footprints are still
+  excluded from canvas paint, and the element drops when no mixer is painted).
 - `anchors[]`: `{ "surface": <name>, "track": <int or "=expr"> }` — a
   surface is one of `mixer.column|head|fader|gain|pan|strip`,
   `mixer.strip_jack|column_jack` (v358 — the patch-cable jack plates, one

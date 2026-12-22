@@ -96,9 +96,12 @@ On Windows the same works with `curl.exe` in PowerShell.
 - **Bounded**: at most 8 live connections and 16 queued commands (full
   queue → JSON-RPC `-32001`); a call whose result hasn't reached the app's
   frame loop within 5 s gets `-32002`. Neither hangs the app or the client.
-- **The DAW never dies for an agent bug**: every tool runs inside a panic
-  firewall (`-32000`, server keeps serving) and touches app state only on
-  the UI frame loop, through the same setter seams the GUI uses.
+- **A panicking tool does not kill the DAW**: every tool runs inside a
+  panic firewall (`-32000`, server keeps serving; the app's abort-on-panic
+  hook stands down only inside it) and touches app state only on the UI
+  frame loop, through the same setter seams the GUI uses. The firewall does
+  not roll back: a tool that panicked mid-write can leave that one change
+  half-applied, so re-read state after a `-32000`.
 - **Read-only latch**: while ticked, write tools answer JSON-RPC error
   `-32003` until you untick it.
 
