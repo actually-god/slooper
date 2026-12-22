@@ -42,9 +42,10 @@
 //! Known W8a deviations from the X11 path (documented on purpose, none
 //! silent): no `audioMasterSizeWindow` synthetic Configure routing (children
 //! get real `WM_SIZE`s), no key/focus relay (Win32 focus is standard), no
-//! per-editor display connection, and VST3 content-scale/DPI plumbing is
-//! W12 polish — geometry follows `WM_DPICHANGED` but the plugin is not
-//! re-scaled through the host frame.
+//! per-editor display connection. v710: VST3 shadow editors are offered
+//! the container's DPI as an `IPlugViewContentScaleSupport` factor at
+//! attach and again on every `WM_DPICHANGED` (a view that declines is the
+//! normal answer); VST2 bitmap editors are still not re-scaled.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -54,6 +55,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateSolidBrush, EndPaint, GetDC, GetPixel, ReleaseDC, PAINTSTRUCT,
@@ -83,7 +85,6 @@ use crate::vsthost::Vst2Handle;
 
 /// VST2 editor opcodes (aeff.h / vestige.h, cross-checked against the
 /// vendored vst2 crate's OpCode enum).
-const EFF_EDIT_GET_RECT: i32 = 13;
 const EFF_EDIT_OPEN: i32 = 14;
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_EDIT_IDLE: i32 = 19;
@@ -91,16 +92,6 @@ const EFF_EDIT_IDLE: i32 = 19;
 // VST2.4 editor resize negotiation (aeff.h).
 const EFF_EDIT_CAN_SIZE: i32 = 79;
 const EFF_EDIT_SIZE: i32 = 80;
-
-/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ERect {
-    top: i16,
-    left: i16,
-    bottom: i16,
-    right: i16,
-}
 
 /// Distinctive container background (COLORREF 0x00BBGGRR of RGB(42,22,180)
 /// — the X twin's `0x2A16B4`). The "did the plugin paint?" probe compares
@@ -167,7 +158,8 @@ pub fn set_probe_mode(v: bool) -> bool {
 // ordered around the call) and carry it into the job
 // ([`create_container_at`]). The frozen `x11.rs` twin keeps its exact
 // signatures. Probe children never set a parent; embed mode is opt-in
-// via `SLOOPER_WIN_EMBED` until the v47 dock integration (W8b p2) ships.
+// via the Settings switch `win_editor_embed` (W8b p2, shipped) or the
+// `SLOOPER_WIN_EMBED` force-override.
 
 static EMBED_PARENT: AtomicUsize = AtomicUsize::new(0);
 
@@ -182,8 +174,9 @@ pub fn set_embed_parent(handle: u64) {
     EMBED_PARENT.store(handle as usize, Ordering::SeqCst);
 }
 
-/// Is in-window embedding wanted? Live env read (the suite's env-swap
-/// discipline, same rule as `SLOOPER_SCAN_INLINE`), default OFF.
+/// Is the `SLOOPER_WIN_EMBED` force-override set? Live env read (the suite's
+/// env-swap discipline, same rule as `SLOOPER_SCAN_INLINE`), default OFF; the
+/// UI ORs it with the Settings switch (`ui.rs` `embed_wanted`).
 pub fn embed_requested() -> bool {
     std::env::var_os("SLOOPER_WIN_EMBED").is_some_and(|v| !v.is_empty())
 }
@@ -466,6 +459,10 @@ struct Tables {
     /// top-level frame and the user asks for it back from the native
     /// title-bar menu.
     parent: HashMap<isize, isize>,
+    /// v710: newest DPI a container's `WM_DPICHANGED` reported, consumed
+    /// by the VST3 Live phase to re-offer the content scale (the window
+    /// procedure must never call into the plugin).
+    dpi: HashMap<isize, u32>,
 }
 
 fn tables() -> &'static Mutex<Tables> {
@@ -476,6 +473,7 @@ fn tables() -> &'static Mutex<Tables> {
             pinned: HashMap::new(),
             resizes: HashMap::new(),
             parent: HashMap::new(),
+            dpi: HashMap::new(),
         })
     })
 }
@@ -514,7 +512,27 @@ fn forget_window(win: HWND) {
         t.pinned.remove(&k);
         t.resizes.remove(&k);
         t.parent.remove(&k);
+        t.dpi.remove(&k);
     }
+}
+
+/// v710: record the DPI a `WM_DPICHANGED` announced for `win`.
+fn note_dpi(win: HWND, dpi: u32) {
+    if dpi == 0 {
+        return;
+    }
+    if let Ok(mut t) = tables().lock() {
+        t.dpi.insert(win.0 as isize, dpi);
+    }
+}
+
+/// v710: take the pending DPI change for `win` (the Live phase re-offers
+/// the content scale to the VST3 view).
+fn take_dpi_change(win: HWND) -> Option<u32> {
+    tables()
+        .lock()
+        .ok()
+        .and_then(|mut t| t.dpi.remove(&(win.0 as isize)))
 }
 
 fn note_parent(win: HWND, parent: HWND) {
@@ -676,6 +694,9 @@ unsafe extern "system" fn container_proc(
             DefWindowProcW(win, msg, wparam, lparam)
         }
         WM_DPICHANGED => {
+            // v710: remember the new DPI for the VST3 content-scale
+            // re-offer (consumed on the editor's own pump, never here).
+            note_dpi(win, super::dpi_from_wparam(wparam.0));
             // Apply the DPI verdict synchronously (SetWindowPos may
             // re-enter messages, so do it before any table lock).
             if lparam.0 != 0 {
@@ -1022,36 +1043,6 @@ fn lock_wm_size(win: HWND, size: Option<(i32, i32)>) {
 
 // ----------------------------------------------------------------- VST2 core
 
-/// Query the plugin's preferred editor size via `effEditGetRect`.
-pub fn edit_rect(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let mut rect: *mut ERect = ptr::null_mut();
-    handle.dispatch(
-        EFF_EDIT_GET_RECT,
-        0,
-        0,
-        &mut rect as *mut *mut ERect as *mut c_void,
-        0.0,
-    );
-    if rect.is_null() {
-        return None;
-    }
-    let r = unsafe { *rect };
-    let w = (r.right as i32 - r.left as i32).max(0);
-    let h = (r.bottom as i32 - r.top as i32).max(0);
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
-/// `edit_rect` under the loader lock (every GUI-thread AEffect call
-/// serializes with instantiation through it).
-fn edit_rect_locked(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let _loader = crate::vsthost::vst_loader_lock();
-    edit_rect(handle)
-}
-
 /// Shared state between an `EditorWindow` handle and its `Editor` running
 /// on the VST GUI thread.
 #[derive(Clone)]
@@ -1073,6 +1064,7 @@ struct Shared {
 }
 
 use super::SharedPatch;
+use super::{edit_rect_locked, id_cell_index, route_param_edits3};
 
 impl Shared {
     fn new() -> Self {
@@ -1628,6 +1620,8 @@ struct Editor3 {
     /// The shadow instance, owned by the GUI thread. `Option` so
     /// teardown can retire it under the loader lock exactly once.
     plugin: Option<vst3_host::Plugin>,
+    /// A refused seed permits parameter edits, but never a replacement chunk.
+    state_untrusted: bool,
     /// v36: `Some(size)` while the frame is pinned.
     fixed: Option<(i32, i32)>,
     /// VST3 parameter ids in `VstParams`-cell order.
@@ -1765,32 +1759,6 @@ pub fn mutate_shadow_model(hwnd: u64, cell: usize, v: f32) {
     })
 }
 
-/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
-/// consults. Build ONCE per editor; duplicate ids keep `Vec::position`
-/// semantics (FIRST occurrence wins). Identical to the X twin.
-pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
-    let mut m = std::collections::HashMap::with_capacity(ids.len());
-    for (cell, &id) in ids.iter().enumerate() {
-        m.entry(id).or_insert(cell);
-    }
-    m
-}
-
-/// The host half of VST3 editor→sound sync (identical to the X twin —
-/// this is plugin logic, not window logic). `id_cells` is the
-/// [`id_cell_index`] of the editor's `ids`.
-pub(crate) fn route_param_edits3(
-    changes: Vec<(u32, f64)>,
-    id_cells: &std::collections::HashMap<u32, usize>,
-    params: &crate::vsthost::VstParams,
-) {
-    for (id, value) in changes {
-        if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
-        }
-    }
-}
-
 /// Advance every open VST3 editor one step; called by `pump_editors` on
 /// the shared GUI-thread cadence.
 fn pump_vst3_editors() {
@@ -1807,6 +1775,30 @@ fn pump_vst3_editors() {
         }
         eds.retain(|e| !matches!(e.phase, Phase::Done));
     });
+}
+
+/// v710: offer `win`'s DPI as the VST3 content scale (`GetDpiForWindow` /
+/// 96 via [`super::dpi_scale_factor`]). Failure and decline are both
+/// silent-by-design (logged under `SLOOPER_VSTEDIT_DEBUG`).
+fn offer_content_scale(plugin: &mut vst3_host::Plugin, win: HWND, dbg: bool, title: &str) {
+    let dpi = unsafe { GetDpiForWindow(win) };
+    offer_content_scale_dpi(plugin, dpi, dbg, title);
+}
+
+fn offer_content_scale_dpi(plugin: &mut vst3_host::Plugin, dpi: u32, dbg: bool, title: &str) {
+    let factor = super::dpi_scale_factor(dpi);
+    match plugin.set_editor_scale_factor(factor) {
+        Ok(accepted) => {
+            if dbg {
+                eprintln!("[vstedit3] {title}: content scale {factor} ({dpi} dpi) accepted={accepted}");
+            }
+        }
+        Err(e) => {
+            if dbg {
+                eprintln!("[vstedit3] {title}: content scale {factor} refused: {e}");
+            }
+        }
+    }
 }
 
 /// Load the shadow instance, create the container, attach the editor view
@@ -1849,18 +1841,8 @@ unsafe fn make_editor3(
             }
         }
     };
-    // v20: restore the live instance's state chunk FIRST when it has one,
-    // then layer the cell mirror on top. A refused chunk degrades to
-    // cell-only priming.
-    if let Some(bytes) = &state {
-        if let Err(e) = plugin.load_state(bytes) {
-            if dbg {
-                eprintln!(
-                    "[vstedit3] {title}: shadow load_state refused ({e}) — cell priming only"
-                );
-            }
-        }
-    }
+    // Restore the sounding chunk first, then layer the live cells on top.
+    let state_untrusted = super::restore_shadow_state(&mut plugin, state.as_deref(), &title);
     // Prime from the sounding instance BEFORE the view exists, so the
     // editor paints its real current state, and adopt the preferred size.
     for (id, v) in &initial {
@@ -1885,6 +1867,12 @@ unsafe fn make_editor3(
     // container at (w0, h0) first; the Win32 window was created with outer
     // ~(w0, h0) — normalise the client now).
     set_client_size(win, w0, h0);
+    // v710: offer the container's DPI scale to the view. Set BEFORE the
+    // attach: vst3-host stores the factor and re-offers it to the freshly
+    // created view inside `open_editor` (before `attached`), so the first
+    // paint is already at the right scale. A declining view (`Ok(false)`)
+    // or a refused call is the normal answer, never a failed open.
+    offer_content_scale(&mut plugin, win, dbg, &title);
     {
         let _loader = crate::vsthost::vst_loader_lock();
         // SAFETY: `win` is a live HWND that outlives the attach —
@@ -1911,6 +1899,7 @@ unsafe fn make_editor3(
     let id_cells = id_cell_index(&ids);
     Some(Editor3 {
         plugin: Some(plugin),
+        state_untrusted,
         fixed: None,
         ids,
         id_cells,
@@ -2019,6 +2008,10 @@ impl Editor3 {
                         self.teardown(false);
                         return;
                     }
+                    // v710: a monitor/DPI change re-offers the content scale.
+                    if let Some(dpi) = take_dpi_change(self.win) {
+                        offer_content_scale_dpi(plugin, dpi, self.dbg, &self.title);
+                    }
                     plugin.service_run_loop();
                     {
                         let edits = plugin.get_parameter_changes();
@@ -2094,7 +2087,7 @@ impl Editor3 {
                         // beat (the sticky gate serialized MB-sized
                         // states forever after one touch; the X twin
                         // carries the full comment).
-                        if self.harvest.due() {
+                        if !self.state_untrusted && self.harvest.due() {
                             if let Ok(bytes) = plugin.save_state() {
                                 if let Ok(mut cell) = self.shared.state.lock() {
                                     *cell = Some(bytes);
@@ -2149,17 +2142,14 @@ impl Editor3 {
         let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     }
 
-    /// v20/v22: serialize a shadow's component state into `shared.state`
-    /// — silent-block flush first, then `save_state` (the full PROBE FACT
-    /// rationale lives on the X twin; identical reasoning, OS-independent).
-    fn harvest3(
+    /// Flush trusted state through silent audio before saving (v20): some
+    /// plugins do not include host-set parameter values until processing.
+    fn save_harvest_chunk(
         p: &mut vst3_host::Plugin,
         sr: u32,
         dbg: bool,
         title: &str,
-        shared: &Shared,
-        edited: &std::collections::HashSet<u32>,
-    ) {
+    ) -> Option<Vec<u8>> {
         if let Err(e) = p.start_processing() {
             if dbg {
                 eprintln!("[vstedit3] {title}: state-flush start failed: {e}");
@@ -2180,38 +2170,33 @@ impl Editor3 {
             let _ = p.stop_processing();
         }
         match p.save_state() {
-            Ok(bytes) => {
-                let all = p
-                    .get_parameters()
-                    .ok()
-                    .map(|v| v.into_iter().map(|x| (x.id, x.value)));
-                super::commit_harvest(&shared.state, &shared.params, bytes, all, edited);
-            }
+            Ok(bytes) => Some(bytes),
             Err(e) => {
                 if dbg {
                     eprintln!("[vstedit3] {title}: save_state failed: {e}");
                 }
+                None
             }
         }
     }
 
-    /// v20/v22: harvest the shadow's chunk (see [`Self::harvest3`]).
-    /// v221: the STICKY gate half (`is_changed`) — periodic saves commit
-    /// only the pending half (X twin: the flush + param snapshot here is
-    /// the only path that lands host-set values in the chunk, v20).
+    /// Harvest on close even if the live snapshot already ran (v221).
+    /// A refused shadow can hand off edited parameters, never its chunk.
     fn harvest(&mut self) {
         if !self.harvest.is_changed() {
             return;
         }
         if let Some(p) = self.plugin.as_mut() {
-            Self::harvest3(
-                p,
-                self.sr,
-                self.dbg,
-                &self.title,
-                &self.shared,
-                &self.edited,
-            );
+            let bytes = if self.state_untrusted {
+                None
+            } else {
+                Self::save_harvest_chunk(p, self.sr, self.dbg, &self.title)
+            };
+            if bytes.is_none() && !self.state_untrusted {
+                return; // preserve the last live snapshot if a trusted save fails
+            }
+            let all = p.get_parameters().ok().map(|v| v.into_iter().map(|x| (x.id, x.value)));
+            super::commit_harvest(&self.shared.state, &self.shared.params, bytes, all, &self.edited);
         }
     }
 
@@ -2318,10 +2303,10 @@ fn probe_exit(code: u32) -> ! {
 // Verbatim architecture twin of the X11 `EditorClap` (read that first —
 // the phases, the drain protocol, the PullBudget beat, the v36 blue-
 // sentinel pin and the closed(was_destroyed) double-destroy law are
-// identical; only the windowing verbs differ). MAIN-THREAD OWNERSHIP
-// likewise: the CLAP gui calls run on the thread that opened the editor
-// (the UI thread / probe-child top level) — the JUCE MessageManagerLock
-// deadlock class is OS-independent, and `clap_window_api = "win32"`
+// identical; only the windowing verbs differ). OWNER-THREAD OWNERSHIP
+// likewise (v266): the CLAP gui calls run on the clap-gui owner thread (a
+// probe child / headless pin runs them inline on its own thread) — the JUCE
+// MessageManagerLock deadlock class is OS-independent, and `clap_window_api = "win32"`
 // means the plugin creates its OWN child HWND inside our container
 // (plain Win32 reparenting semantics — no XEmbed step).
 
@@ -2647,7 +2632,8 @@ thread_local! {
 }
 
 /// Drive every live CLAP editor once (see the X twin for the full
-/// contract). MAIN THREAD ONLY — REG4 is main-thread owned there too.
+/// contract). OWNER THREAD ONLY (clap-gui, or the inline caller) — REG4 is
+/// owner-thread owned there too.
 pub(crate) fn pump_clap_editors() {
     // v287 (card t_ac31c384): the host event-loop services (timer-support /
     // posix-fd / request_callback) run on the SAME thread as the editor
@@ -2773,8 +2759,9 @@ pub fn probe_child(spec: &str) -> i32 {
         }
     };
     // Verify window is 3 s; allow slack for the toolkit's own bootstrap.
-    // v259: CLAP editors are MAIN-thread state machines — the probe
-    // child's sleep loop must pump them itself (no egui loop here).
+    // v259/v266: CLAP editors are single-owner state machines — in a probe
+    // child `clap_inline` makes THIS thread the owner, so its sleep loop must
+    // pump them itself (no clap-gui thread, no egui loop here).
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(50));
         pump_clap_editors();
@@ -3279,5 +3266,31 @@ mod embed_tests {
             (12345, 12300, 800, 500),
             "a resizable container follows the whole suggested rect"
         );
+    }
+
+    #[test]
+    fn v710_dpichanged_records_the_new_dpi_for_the_vst3_pump() {
+        set_embed_parent(0);
+        let win = unsafe { create_container("V710", (320, 200)) }.expect("top-level container");
+        let _c = Ctx(win);
+        assert_eq!(take_dpi_change(win), None, "nothing pending before a change");
+        let mut sugg = RECT {
+            left: 12345,
+            top: 12300,
+            right: 12345 + 480,
+            bottom: 12300 + 300,
+        };
+        let dpi = ((144i32) << 16 | 144i32) as usize;
+        unsafe {
+            SendMessageW(
+                win,
+                WM_DPICHANGED,
+                Some(WPARAM(dpi)),
+                Some(LPARAM(&mut sugg as *mut RECT as isize)),
+            );
+        }
+        assert_eq!(take_dpi_change(win), Some(144), "recorded for the pump");
+        assert_eq!(take_dpi_change(win), None, "consumed exactly once");
+        assert!(unsafe { GetDpiForWindow(win) } >= 96, "container reports a real DPI");
     }
 }

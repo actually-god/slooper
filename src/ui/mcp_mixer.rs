@@ -131,7 +131,9 @@ pub fn register(v: &mut Vec<ToolDef>) {
     v.push(ToolDef {
         name: "chain.list",
         description: "One track's live effect chain: every slot with kind, name, id, \
-                      status (loading | ready | failed | dead), bypass and editor_open. \
+                      status (loading | ready | failed | dead), bypass, latency_samples \
+                      (the plugin's reported latency; 0 for scripts and loading rows) \
+                      and editor_open. \
                       track:\"master\" addresses the MASTER OUT chain (script effects \
                       only). Read-only.",
         schema: json!({
@@ -247,7 +249,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
              becomes the bound script synth's asset (needs a script synth on the track). \
              target=\u{201c}keymap\u{201d}: adds a sampler key-map slot (C3, the \u{201c}no \
              samples mapped\u{201d} drop zone). target=\u{201c}pad\u{201d} (+ pad: N): the drum \
-             kit pad sound (the per-pad \u{201c}wav\u{201d} button seam). \
+             kit pad sound (the pad-row file-drop seam). \
              target=\u{201c}channel\u{201d} (+ optional lane, pos in samples): places the \
              asset as a clip on the arrange grid (the lane-strip drop contract). \
              Source = `asset` (table id) or `path` (imported first via the same seam). \
@@ -274,7 +276,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
 
 // ── shared arg helpers ────────────────────────────────────────────────────
 
-fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
+pub(super) fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
     let t = args
         .get("track")
         .and_then(|t| t.as_u64())
@@ -757,6 +759,12 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
     let bypass = match row {
         ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => *bypass,
     };
+    // v710 (card t_473f1089): the slot's REPORTED plugin latency in samples
+    // (0 for scripts and for a plugin still loading / reporting none).
+    let latency_samples = match row {
+        ChainRow::Vst { entry: Some(e), .. } => e.latency_samples(),
+        _ => 0,
+    };
     let editor_open = match row {
         ChainRow::Script { .. } => app
             .fx_editor
@@ -784,6 +792,7 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
         "id": id,
         "status": status,
         "bypass": bypass,
+        "latency_samples": latency_samples,
         "editor_open": editor_open,
     })
 }
@@ -1425,7 +1434,7 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
                 )));
             }
             let src = app.assets[a].path.clone();
-            // The per-pad \u{201c}wav\u{201d} button / OS-drop flow verbatim
+            // The pad-row OS-drop flow
             // (kit take-put, ensure_rows, persist, echo).
             let mut kit = std::mem::take(app.kit_mut(t));
             let ok = app.assign_pad_file(&mut kit, p, &src).is_some();

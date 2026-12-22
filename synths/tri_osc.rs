@@ -133,7 +133,7 @@ extern "C" fn create(sr: f64, host: *const SynthHostV1) -> *mut core::ffi::c_voi
         voices: [Voice::DEAD; VOICES],
         next: 0,
         bend_st: 0.0,
-        last_freq: 440.0,
+        last_freq: slooper_a4_hz(),
         pedal: false,
     });
     Box::into_raw(s) as *mut core::ffi::c_void
@@ -172,7 +172,7 @@ extern "C" fn note_on(s: *mut core::ffi::c_void, _ch: u8, note: u8, vel: u8) {
     let mut v = Voice::DEAD;
     v.alive = true;
     v.note = note;
-    v.target = 440.0 * (2.0f64).powf((slooper_vnote(note) - 69.0) / 12.0);
+    v.target = slooper_a4_hz() * (2.0f64).powf((slooper_vnote(note) - 69.0) / 12.0);
     // Glide starts from wherever the synth last was; hard-attack snaps.
     v.freq = p.last_freq;
     v.vel = (vel.max(1) as f64 / 127.0).powf(0.7);

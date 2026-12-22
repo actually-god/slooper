@@ -44,8 +44,8 @@
 //   scan    — playhead speed: 0 = frozen, 1 = real-time forward (0..2)
 //   shape   — grain window: 0 = square, 1 = Hann (0..1)
 //
-// 8 note-voices / 32 grains, allocation-free DSP (asset copy at block
-// boundary only), NaN-guarded.
+// 8 note-voices / 32 grains, allocation-free DSP (asset copy at span
+// boundary only; process() walks long blocks in 256-sample spans), NaN-guarded.
 // ---------------------------------------------------------------------------
 
 include!("synth_api.rs");
@@ -252,10 +252,34 @@ fn read(buf: &[f32], pos: f64) -> f64 {
     a + (b - a) * f
 }
 
+/// v551 (card t_3418e71d): longest span the spawn loop runs against the grain
+/// pool in one go. A grain slot frees only in the per-sample pass AFTER the
+/// spawn loop, so one pass over a block longer than GRAINS/density seconds
+/// used to starve the pool; `process` now walks any host block in spans of
+/// at most this many samples (5.3 ms at 48 kHz = at most one spawn per voice
+/// at the 120 Hz density cap, 2 with poly-AT), so the pool sees the same
+/// spawn -> render -> free cadence whatever the host block length.
+const MAX_SPAN: usize = 256;
+
 extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *const f32) {
     if s.is_null() {
         return;
     }
+    // n == 0 (the host's priming call) still runs one empty span: it carries
+    // the asset sync. Blocks <= MAX_SPAN take exactly one span = the
+    // pre-v551 single pass, bit-identical.
+    let mut done = 0usize;
+    loop {
+        let span = (n - done).min(MAX_SPAN);
+        process_span(s, unsafe { out.add(done) }, span, params);
+        done += span;
+        if done >= n {
+            break;
+        }
+    }
+}
+
+fn process_span(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params: *const f32) {
     let p = unsafe { &mut *(s as *mut Granular) };
     let sr = p.sr;
 
@@ -279,11 +303,22 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
     // unbent render is bit-identical to the pre-v134 arithmetic.
     let bend_ratio = (p.bend_st * (1.0 / 12.0)).exp2();
 
-    // One pass per block: schedule grains + advance playheads. Grain START
-    // timing is block-size invariant: `pre` (below) delays each grain to
-    // its exact sub-block spawn time — measured (one 1 s block vs 173 x
-    // 256-sample blocks, same note/params): correlation lag 0, RMS diff
-    // 0.5%, sub-sample rounding only.
+    // One pass per span (v551: `process` walks a host block in spans of at
+    // most MAX_SPAN samples): schedule grains + advance playheads. Grain
+    // START timing is block-size invariant: `pre` delays each grain to its
+    // exact sub-span spawn time, and (v490) the scan playhead is sampled at
+    // each grain's own offset instead of the span head. Measured (ctypes
+    // probe, fixed seed, isolated-grain cloud — density 12 / 30 ms grains,
+    // 2 s): one 1 s block vs 1024/512/256-sample blocks give identical onset
+    // counts, |delta| <= 1 sample (ceil quantization of `pre`), identical
+    // per-grain peaks and total energy; at scan 0.1 the 1 s vs 256-block
+    // renders also match at 0.0 relative energy (pin
+    // v490_granular_scheduling_block_size_invariance). v551: the 32-grain
+    // pool no longer caps spawns per host block — before the span walk a
+    // 1 s block at density 120 spawned 32 grains vs 120 in 256-sample
+    // blocks, and the skipped spawns also consumed no RNG draws, desyncing
+    // the len/amp jitter stream; now both renders spawn 120 and draw
+    // identically (pin v551_granular_long_block_pool_not_starved).
     let dt = n as f64 / sr;
     for v in &mut p.voices {
         if !v.held {
@@ -313,8 +348,17 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
                 // block-rate timing a 1.5 s preview bounce collapsed every
                 // grain into one burst at the block head (body of the note
                 // rendered silence). `pre` delays start to the exact time.
-                g.pre = (v.timer - every).max(0.0) * sr;
-                g.pos = (v.pos + spr).rem_euclid(blen.max(1.0));
+                // v490 (card t_22b41d99): `elapsed` = seconds from the block
+                // head to this grain's EXACT start, and the scan playhead is
+                // sampled THERE, not at the block head — the playhead advances
+                // once per block AFTER this loop, so block-head sampling made
+                // every grain of a long block read the same position (the same
+                // class as the block-head burst above: a 1 s bounce baked the
+                // whole cloud at one playhead spot). At scan=0 the extra term
+                // is exactly 0.0 -> bit-identical to pre-v490 renders.
+                let elapsed = (v.timer - every).max(0.0);
+                g.pre = elapsed * sr;
+                g.pos = (v.pos + scan * sr * elapsed + spr).rem_euclid(blen.max(1.0));
                 g.rate = base_rate * 2.0f64.powf(sc / 12.0);
                 g.age = 0.0;
                 g.len = size * (0.7 + 0.6 * lcg(&mut p.rng));

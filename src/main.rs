@@ -1,4 +1,5 @@
-//! slooper — a minimalist clip-based audio DAW for Linux (JACK / PipeWire).
+//! slooper — a minimalist clip-based audio DAW for Linux (JACK / PipeWire)
+//! and Windows (native WASAPI; see the README).
 //!
 //! Sixteen tracks on a global, draggable playhead with a global loop region
 //! (area / current longest / whole song). Asset-rack drag & drop onto a
@@ -16,7 +17,9 @@
 // no-op for non-Windows targets).
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-/// Bundled application icon (placeholder for now — see assets/icon.png).
+/// Bundled application icon. assets/icon.png is STILL a flat-colour
+/// rounded square (measured 2026-12-15: 5 distinct pixel values, no glyph) —
+/// the real artwork is card t_b7f1c68b; replace the file, not this seam.
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 fn main() -> eframe::Result {
     // v42: release now compiles panic = "unwind" because the plugin FFI
@@ -33,8 +36,9 @@ fn main() -> eframe::Result {
         #[cfg(windows)]
         slooper::crash::note_panic(info);
         eprintln!("[slooper] panic: {info}");
-        // v355 (row 22) + v379 (row 12): the ONE stand-down — the theme
-        // overlay pass and the theme resolver run under catch_unwind, and a
+        // v355 (row 22) + v379 (row 12) + v830: the ONE stand-down — the
+        // theme overlay pass, the theme resolver and the MCP tool firewall
+        // run under catch_unwind, and a
         // hook that aborts at panic START would pre-empt those guards. Only
         // while one is active; any other panic still aborts below.
         if slooper::theme::guarded() {
@@ -110,11 +114,14 @@ fn main() -> eframe::Result {
     // kernel rejected the command stream, and Mesa abort()s every DRI3
     // client it served — starting with the DAW. Running the main window
     // native-Wayland moves slooper's present path to EGL/Wayland, a
-    // different driver code path, so an editor-side driver fault can
-    // only take down that plugin's own X client, never slooper itself.
+    // different driver code path — which SHRINKS the blast radius of an
+    // editor-side driver fault but does not remove it: the in-process
+    // editors still reach the kernel, which is why v45 (below, and
+    // `gl_force_software`) later made software GL the default.
     // (Plugin editors remain plain X11 windows via vstedit's own X
-    // connection; KWin stacks them over Wayland windows fine — the
-    // v10.2 seam report predates KWin 6.) On a pure-X11 session nothing
+    // connection and are raised over the Wayland window by v85's
+    // `XRaiseWindow`; the v10.2 seam report predates KWin 6.) On a
+    // pure-X11 session nothing
     // changes; SLOOPER_FORCE_X11=1 opts back into the old whole-app-on-
     // X11 world (all plugin editors included). SLOOPER_FORCE_WAYLAND is
     // kept as the legacy override: it wins over FORCE_X11, as before.

@@ -9,8 +9,11 @@
 //! the *fractional 12-EDO key position relative to A4*, so every consumer
 //! keeps working in the units it already knows:
 //!
-//! * pitch(k) = 440 · 2^(tune_key/12) ≡ root_freq · 2^(k/N) — the card's
-//!   model, with root_freq = 440·2^((root−69)/12);
+//! * pitch(k) = a4_ref · 2^(tune_key/12) ≡ root_freq · 2^(k/N) — the
+//!   card's model, with root_freq = a4_ref·2^((root−69)/12). v1055
+//!   (card t_fbce4948) made the A4 reference `a4_ref` a field (default
+//!   440.0 Hz — at it every formula here is bit-identical to the old
+//!   440 literal);
 //! * scripted synths fetch it through the append-only
 //!   [`crate::synth_api::SynthHostV1::tune_key`] host callback and just add
 //!   69.0 to get a "virtual note number" (`note as f64` today);
@@ -34,6 +37,14 @@
 //! lock-free (`set` clamps N into [1, 128]; 1 = octave drone, 128 ≈ 9.4 ¢).
 //! Persistence lives in Config/Project (`edo_n`/`edo_root`); whoever loads
 //! state calls [`set`] — the atomics are the single runtime truth.
+//!
+//! v1055 (card t_fbce4948): the A4 REFERENCE (`a4_ref`, Hz) rides the
+//! same law — a second process-wide atomic ([`A4_REF`]), default 440.0,
+//! sanitized by [`sanitize_ref`], published by [`set_ref`], persisted in
+//! Config/Project (`a4_ref`). Every runtime note→frequency conversion
+//! derives from it: script synths through the `a4_hz` host callback,
+//! hosted plugins through [`ref_offset_st`] folded into the staged
+//! residual. At the default nothing changes bit-for-bit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,6 +79,64 @@ pub fn set(n: u32, root: u8) {
 pub fn get() -> (u32, u8) {
     let p = TUNE.load(Ordering::Relaxed);
     (p >> 8, (p & 0xFF) as u8)
+}
+
+// ---------------------------------------------------------------------------
+// v1055 (card t_fbce4948): the A4 REFERENCE — the ONE home of the note→
+// frequency standard. Every runtime conversion derives from it; nothing
+// else in the repo may hardcode the reference (the PR's grep audit).
+// ---------------------------------------------------------------------------
+
+/// The shipped default reference: the 440 Hz standard (the pre-v1055
+/// literal, one home). Also the Config/Project serde default.
+pub const A4_DEFAULT_HZ: f64 = 440.0;
+/// Sanity band for the reference: the full audible range — NOT a musical
+/// narrowing (every historical pitch standard, 415 Baroque up to 466+,
+/// sits inside it; the card's reading check demands a CONTINUOUS value,
+/// 440/432/415/442 or any custom Hz, never an enum).
+pub const A4_MIN_HZ: f64 = 16.0;
+pub const A4_MAX_HZ: f64 = 4096.0;
+
+/// The live A4 reference as f64 bits — one relaxed atomic read answers
+/// any pitch question, RT-safe on any thread (the [`TUNE`] packed
+/// atomic's pattern, widened to carry a float).
+static A4_REF: AtomicU64 = AtomicU64::new(A4_DEFAULT_HZ.to_bits());
+
+/// Sanitize a raw reference: non-finite folds to the default, everything
+/// else clamps into [A4_MIN_HZ, A4_MAX_HZ]. THE clamp authority — every
+/// publish seam (config load, project load, MCP apply, Settings widget)
+/// goes through here, so the atomic never holds a poison value.
+#[inline]
+pub fn sanitize_ref(hz: f64) -> f64 {
+    if !hz.is_finite() {
+        A4_DEFAULT_HZ
+    } else {
+        hz.clamp(A4_MIN_HZ, A4_MAX_HZ)
+    }
+}
+
+/// Publish the live A4 reference in Hz (sanitized — see [`sanitize_ref`]).
+#[inline]
+pub fn set_ref(hz: f64) {
+    A4_REF.store(sanitize_ref(hz).to_bits(), Ordering::Relaxed);
+}
+
+/// Read the live A4 reference in Hz.
+#[inline]
+pub fn get_ref() -> f64 {
+    f64::from_bits(A4_REF.load(Ordering::Relaxed))
+}
+
+/// The reference offset in SEMITONES from the 440 standard:
+/// `12·log2(ref/440)` — EXACTLY 0.0 at the default (`1.0.log2()` is
+/// bit-exact zero, so every identity path is untouched). The delivery
+/// seams add it to what they stage for a note: the plugin bend/carrier
+/// residual ([`crate::audio::stage_edo`]); the script synths take the
+/// reference itself through the `a4_hz` host callback (they multiply,
+/// they do not shift).
+#[inline]
+pub fn ref_offset_st() -> f64 {
+    12.0 * (get_ref() / A4_DEFAULT_HZ).log2()
 }
 
 /// Pure primitive (see the module doc). NOT clamped: `n` must already be
@@ -183,7 +252,7 @@ pub enum PackPart {
 /// 2), NOT every n — the naive `1200·s % n` test is wrong (n=16 would call
 /// every step an anchor).
 #[inline]
-pub fn is_anchor(n: u32, root: u8, k: u8) -> bool {
+pub(crate) fn is_anchor(n: u32, root: u8, k: u8) -> bool {
     ((k as i64 - root as i64) * 12) % n as i64 == 0
 }
 
@@ -254,10 +323,15 @@ fn label_direct(n: u32, root: u8, k: u8) -> NoteLabel {
 /// the plain anchor name. Shared by [`label`]'s intermediate path and the
 /// v168 continuous-pitch labelers — ONE tie law in the repo.
 fn nearest_row_label(n: u32, tk: f64) -> NoteLabel {
-    // f64 equality is safe here: a true tie is a binary-exact .5, and no
-    // true non-tie is within 1e-12 of one for n ≤ 128 (and mouse-derived
-    // curve cents are never expected to fabricate an exact .5).
-    let nearest = if tk - tk.floor() == 0.5 {
+    // A true tie is NOT binary-exact for every (n, root, k): at N=88 the
+    // product `(k − root)·(12.0/88)` carries rounding error, so `tk` lands a
+    // few ulp below the exact half (e.g. −7.499999999999999 for exact −7.5)
+    // and an `== 0.5` test round-tripped those ties to the UPPER row (16 of
+    // the 0..=127 keys at root 69..=84, 97 over the bent range; pin
+    // `v640_tune_tie_law_matches_exact_arithmetic`). Compare with a 1e-9
+    // tolerance instead: the nearest true non-tie sits ≥ 1/254 (~0.0039)
+    // from a half for every n ≤ 128, so the window cannot swallow a non-tie.
+    let nearest = if ((tk - tk.floor()) - 0.5).abs() < 1e-9 {
         tk.floor()
     } else {
         tk.round()
@@ -304,13 +378,13 @@ pub fn label_text_live(k: u8) -> String {
 /// by 0 cents is byte-identical to [`label`] (`v168_label_pitch_grid_
 /// matches_label`).
 #[inline]
-pub fn label_pitch(n: u32, root: u8, k: i32, cents_off: f32) -> NoteLabel {
+pub(crate) fn label_pitch(n: u32, root: u8, k: i32, cents_off: f32) -> NoteLabel {
     nearest_row_label(n, key(n, root, k) + f64::from(cents_off) / 100.0)
 }
 
 /// [`label_pitch`] at the live tuning (the packed atomic).
 #[inline]
-pub fn label_pitch_live(k: i32, cents_off: f32) -> NoteLabel {
+pub(crate) fn label_pitch_live(k: i32, cents_off: f32) -> NoteLabel {
     let (n, r) = get();
     label_pitch(n, r, k, cents_off)
 }
@@ -440,7 +514,9 @@ pub fn set_pack_bindings(map: BTreeMap<u32, String>) {
     PACKS_GEN.fetch_add(1, Ordering::Relaxed);
 }
 
-/// The live bindings (UI list, settings echo, pins).
+#[cfg(test)]
+/// The live bindings (test-only snapshot for the PackGuard + UI pins; no
+/// production reader — the scan/label paths read `PACK_BINDINGS` directly).
 pub fn pack_bindings() -> BTreeMap<u32, String> {
     rd(&PACK_BINDINGS).clone()
 }
@@ -513,7 +589,7 @@ pub fn scan_packs() -> PackScan {
 /// without touching env). A pack = `<root>/<name>/` with a font file +
 /// optional [`PACK_MANIFEST`], or a loose `<root>/<stem>.<ext>` font file
 /// (stem = name, whole-family mode). Hidden entries are ignored.
-pub fn scan_packs_at(root: &Path) -> PackScan {
+pub(crate) fn scan_packs_at(root: &Path) -> PackScan {
     let mut scan = PackScan::default();
     let mut map: BTreeMap<String, PackInfo> = BTreeMap::new();
     let entries = match std::fs::read_dir(root) {
@@ -778,7 +854,7 @@ pub fn seed_bundled_pack() {
 ///   difference ([`write_if_diff`] keeps steady boots write-free);
 /// * anything else — a manifest without the stamp, or a folder whose
 ///   manifest cannot be read — is the user's: NEVER write into it.
-pub fn seed_bundled_pack_at(root: &Path) {
+pub(crate) fn seed_bundled_pack_at(root: &Path) {
     let dir = root.join(BUNDLED_PACK_NAME);
     let mp = dir.join(PACK_MANIFEST);
     match std::fs::read_to_string(&mp) {
@@ -1693,6 +1769,40 @@ mod tests {
         }
     }
 
+    /// v640 (card t_d3bc59ad, comment sweep): the half-semitone TIE law holds
+    /// for EVERY (N, root, key), judged against EXACT integer arithmetic —
+    /// not against the f64 the labeler itself computes. The tie test used to
+    /// be `tk - tk.floor() == 0.5`, which missed the ties whose f64 product
+    /// lands a few ulp below the half (N=88, roots 69..=84: 16 keys read
+    /// `<upper>-50c` instead of `<lower>+50c`). RED on the pre-fix code.
+    #[test]
+    fn v640_tune_tie_law_matches_exact_arithmetic() {
+        let mut ties = 0usize;
+        for n in 1..=EDO_MAX {
+            for root in 0..=127u8 {
+                for k in 0..=127u8 {
+                    // tune_key = ((k-root)*12 + (root-69)*n) / n, exactly.
+                    let num = (k as i64 - root as i64) * 12 + (root as i64 - 69) * n as i64;
+                    let is_tie = (2 * num).rem_euclid(2 * n as i64) == n as i64;
+                    if !is_tie {
+                        continue;
+                    }
+                    ties += 1;
+                    let l = label(n, root, k);
+                    assert!(
+                        !l.anchor && l.text.ends_with("+50c"),
+                        "exact tie N={n} root={root} k={k} must read <lower>+50c, got {:?}",
+                        l.text
+                    );
+                    // The continuous-pitch labeler shares the one tie law.
+                    let p = label_pitch(n, root, k as i32, 0.0);
+                    assert_eq!(p.text, l.text, "label_pitch tie N={n} root={root} k={k}");
+                }
+            }
+        }
+        assert!(ties > 40_000, "the sweep must actually exercise ties, saw {ties}");
+    }
+
     /// v345 (card t_096e194e) dead-pub-surface pin: `cents_per_step` (the
     /// R1 1200/N identity) stays private — tested, not public API.
     /// Needles concat!-split (vacuity doctrine).
@@ -1704,5 +1814,64 @@ mod tests {
             "cents_per_step must stay private (v345)"
         );
         assert!(src.contains(concat!("fn ", "cents_per_step(n: u32)")));
+    }
+
+    /// v700: `pack_bindings()` has no production caller (only the PackGuard
+    /// snapshot + ui pins read it), so it stays cfg(test)-gated.
+    #[test]
+    fn v700_tune_pack_bindings_is_test_only() {
+        let src = include_str!("tune.rs");
+        let cut = src.find(concat!("\n#[cfg(", "test)]\nmod tests")).expect("tests mod");
+        let prod: Vec<&str> = src[..cut].lines().collect();
+        let i = prod
+            .iter()
+            .position(|l| l.contains(concat!("pub fn pack_", "bindings(")))
+            .expect("def present");
+        let mut j = i;
+        while prod[j - 1].trim_start().starts_with("///") {
+            j -= 1;
+        }
+        assert_eq!(prod[j - 1].trim(), concat!("#[cfg(", "test)]"));
+    }
+
+    // ---- v1055 (card t_fbce4948): the configurable A4 reference ----
+
+    #[test]
+    fn v1055_ref_model_law() {
+        let back = get_ref();
+        // The shipped default IS the 440 standard, and at it the offset
+        // is EXACTLY zero — the identity path every consumer relied on
+        // pre-v1055 (bit-exact, not approximately).
+        assert_eq!(A4_DEFAULT_HZ, 440.0);
+        set_ref(A4_DEFAULT_HZ);
+        assert_eq!(get_ref().to_bits(), 440.0f64.to_bits());
+        assert_eq!(ref_offset_st().to_bits(), 0.0f64.to_bits());
+        // Round-trip through the atomic (continuous values, not an enum).
+        for hz in [432.0, 415.0, 442.0, 466.163, 220.5] {
+            set_ref(hz);
+            assert_eq!(get_ref().to_bits(), hz.to_bits(), "round-trip {hz}");
+        }
+        // The offset law: 440 · 2^(off/12) == ref, and the closed form
+        // 12·log2(ref/440) agrees with it.
+        for hz in [432.0, 415.0, 442.0, 466.163] {
+            set_ref(hz);
+            let off = ref_offset_st();
+            assert!(
+                (440.0 * (2.0f64).powf(off / 12.0) - hz).abs() < 1e-9,
+                "offset law {hz}: {off}"
+            );
+            assert!((off - 12.0 * (hz / 440.0).log2()).abs() < 1e-12);
+        }
+        // Sanitize: non-finite folds to the default; out-of-band clamps.
+        set_ref(f64::NAN);
+        assert_eq!(get_ref().to_bits(), A4_DEFAULT_HZ.to_bits(), "NaN -> default");
+        set_ref(f64::INFINITY);
+        assert_eq!(get_ref().to_bits(), A4_DEFAULT_HZ.to_bits(), "inf -> default");
+        set_ref(-100.0);
+        assert_eq!(get_ref().to_bits(), A4_MIN_HZ.to_bits(), "low clamp");
+        set_ref(1e9);
+        assert_eq!(get_ref().to_bits(), A4_MAX_HZ.to_bits(), "high clamp");
+        set_ref(back);
+        assert_eq!(get_ref().to_bits(), back.to_bits());
     }
 }

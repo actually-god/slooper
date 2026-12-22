@@ -172,6 +172,7 @@ const ENTRY_V4: &[u8] = b"slooper_effect_info_v4\0";
 /// Optional symbol exporting the custom child-GUI vtable. Absent = the
 /// effect gets the auto slider window; the audio ABI does not care.
 const GUI_ENTRY: &[u8] = b"slooper_effect_gui\0";
+const VIZ_ENTRY: &[u8] = b"slooper_effect_viz\0";
 
 // ---------------------------------------------------------------------------
 // Directory handling
@@ -363,18 +364,27 @@ pub fn list_user_presets(fx_dir: &Path, stem: &str) -> Vec<String> {
 pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)>)> {
     // EQ band order: type 0 off, 1 low shelf, 2 high shelf, 3 peak,
     // 4 low pass, 5 high pass, 6 notch, 7 band pass.
+    // v550: the band labels are a static table. This function used to
+    // leak a fresh String per label per CALL, and the MCP
+    // `plugin.preset.list` tool calls it on every request (measured: 6000
+    // calls leaked 20.5 MB).
+    const EQ_LABELS: [[&str; 4]; 6] = [
+        ["B1 type", "B1 freq", "B1 gain", "B1 Q"],
+        ["B2 type", "B2 freq", "B2 gain", "B2 Q"],
+        ["B3 type", "B3 freq", "B3 gain", "B3 Q"],
+        ["B4 type", "B4 freq", "B4 gain", "B4 Q"],
+        ["B5 type", "B5 freq", "B5 gain", "B5 Q"],
+        ["B6 type", "B6 freq", "B6 gain", "B6 Q"],
+    ];
     fn eq(b: &[[f32; 4]], mix: f32, out: f32) -> Vec<(&'static str, f32)> {
         let mut v = Vec::with_capacity(26);
-        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-        for (i, band) in b.iter().enumerate() {
-            let n = (i + 1).to_string();
-            for (suf, val) in [("type", 0usize), ("freq", 1), ("gain", 2), ("Q", 3)] {
-                let s = leak(format!("B{n} {suf}"));
-                v.push((s, band[val]));
+        for (band, labels) in b.iter().zip(EQ_LABELS) {
+            for (label, val) in labels.into_iter().zip(*band) {
+                v.push((label, val));
             }
         }
-        v.push((leak("mix".into()), mix));
-        v.push((leak("out".into()), out));
+        v.push(("mix", mix));
+        v.push(("out", out));
         v
     }
     // space_echo params in PARAMS order; labels are the script's:
@@ -385,10 +395,7 @@ pub fn builtin_presets(stem: &str) -> Vec<(&'static str, Vec<(&'static str, f32)
             "time", "feedback", "tone", "wobble", "rate", "decay", "damp", "mix", "out", "echo",
             "verb", "width",
         ];
-        L.iter().zip(v).map(|(l, x)| (leak_str(l), x)).collect()
-    }
-    fn leak_str(s: &str) -> &'static str {
-        Box::leak(s.to_string().into_boxed_str())
+        L.into_iter().zip(v).collect()
     }
     match stem {
         // ---------------------------------------------------------------- EQ
@@ -1014,10 +1021,13 @@ pub struct EffectDesc {
     pub stereo: bool,
 }
 
-/// The three live callbacks, copied out of the library (plain fn pointers —
+/// The live callbacks, copied out of the library (plain fn pointers —
 /// Send + Sync by construction).
 #[derive(Clone, Copy)]
 struct EffectFns {
+    /// Whether the script owns its key behavior, distinct from the exact-v2
+    /// UI flag in `EffectDesc` (e.g. delay and vocoder read the stereo key).
+    has_native_key: bool,
     create: extern "C" fn(sample_rate: f64) -> *mut core::ffi::c_void,
     destroy: extern "C" fn(state: *mut core::ffi::c_void),
     process: extern "C" fn(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32,
@@ -1064,7 +1074,11 @@ pub struct ParamMetaView<'a> {
 
 /// Owning wrapper for a loaded library (raw handle inside ⇒ manual impls;
 /// only ever touched while building instances or dropping them).
-struct LibHandle(std::mem::ManuallyDrop<libloading::Library>);
+struct LibHandle {
+    _image: std::mem::ManuallyDrop<libloading::Library>,
+    desc: Arc<EffectDesc>,
+    gui: Option<GuiExport>,
+}
 // Intentional leak: dropping libloading::Library calls dlclose, and closing
 // a plugin that embeds its own Rust std runtime frees that runtime's TLS
 // entries and lazy pool bookkeeping while the process's own teardown
@@ -1078,11 +1092,63 @@ struct LibHandle(std::mem::ManuallyDrop<libloading::Library>);
 unsafe impl Send for LibHandle {}
 unsafe impl Sync for LibHandle {}
 
+/// The amount's shared wire/control range. Treat invalid values as off.
+pub(crate) fn normalize_sc_duck_amount(amount: f32) -> f32 {
+    if !amount.is_finite() || amount <= 0.0 { 0.0 } else { amount.min(1.0) }
+}
+
+/// Host-owned setting for keyless scripts (not a script parameter).
+/// The amount is shared with the UI, but only the audio owner advances
+/// the envelope, under the same safety contract as the script's state.
+struct KeyDuck {
+    amount: AtomicU32,
+    env: std::cell::UnsafeCell<f32>,
+    attack: f32,
+    release: f32,
+}
+
+impl KeyDuck {
+    fn new(sample_rate: f64) -> Self {
+        let coeff = |seconds: f64| -(-1.0 / (sample_rate.max(1.0) * seconds)).exp_m1() as f32;
+        Self {
+            amount: AtomicU32::new(0),
+            env: std::cell::UnsafeCell::new(0.0),
+            attack: coeff(0.005),
+            release: coeff(0.140),
+        }
+    }
+
+    /// SAFETY: only the thread that owns the effect's DSP calls this.
+    #[inline]
+    unsafe fn mix(&self, dry: (f32, f32), wet: (f32, f32), key: f32) -> (f32, f32) {
+        let amount = f32::from_bits(self.amount.load(Ordering::Relaxed));
+        // SAFETY: same single-owner DSP contract as `call_sample_st`.
+        let env = &mut *self.env.get();
+        if amount == 0.0 {
+            if *env != 0.0 {
+                *env = 0.0;
+            }
+            return wet; // No arithmetic on the default output.
+        }
+        let target = if key.is_finite() { key.abs().min(1.0) } else { 0.0 };
+        if target == 0.0 && *env < 1e-8 {
+            *env = 0.0; // Stop processing the inaudible tail before denormals.
+            return wet;
+        }
+        let k = if target > *env { self.attack } else { self.release };
+        *env += (target - *env) * k;
+        let mix = *env * amount;
+        let lerp = |d, w| w * (1.0 - mix) + d * mix;
+        (lerp(dry.0, wet.0), lerp(dry.1, wet.1))
+    }
+}
+
 /// One live effect instance: created per (loop, chain slot), destroyed when
 /// the last Arc drops. Slider values are atomics so the GUI can ride them
 /// while the audio thread reads generation-stamped snapshots of them.
 pub struct Instance {
     fns: EffectFns,
+    key_duck: Option<KeyDuck>,
     state: *mut core::ffi::c_void,
     sample_rate: f64,
     n_params: usize,
@@ -1153,6 +1219,7 @@ impl Instance {
         });
         Some(Arc::new(Self {
             fns,
+            key_duck: (!fns.has_native_key).then(|| KeyDuck::new(sample_rate)),
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
@@ -1166,6 +1233,24 @@ impl Instance {
 
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// Set the host wet-to-dry sidechain amount without replacing the
+    /// instance or touching its script parameter generation.
+    pub fn set_sc_duck_amount(&self, amount: f32) -> bool {
+        let Some(duck) = &self.key_duck else { return false };
+        duck.amount.store(normalize_sc_duck_amount(amount).to_bits(), Ordering::Relaxed);
+        true
+    }
+
+    pub(crate) fn editor_desc(&self) -> &EffectDesc {
+        &self._lib.desc
+    }
+
+    /// Use the image that created this instance, not the registry's latest
+    /// image for the same stem. After a rescan an instance can still be live.
+    pub(crate) fn editor_gui(&self) -> Option<EffectGuiRef> {
+        EffectGuiRef::from_image(&self._lib)
     }
 
     /// Raw pointer to the effect's per-instance state (what `create`
@@ -1250,6 +1335,7 @@ impl Instance {
     /// FFI into a loaded scripted-effect library: `self.state`/`self.fns`
     /// must come from a successfully opened effect whose owner lock is
     /// held by the caller, and `params` is the caller's frozen param set.
+    #[cfg(test)] // v550: test-only (the live + offline paths ride call_sample_st)
     #[inline]
     pub unsafe fn call_sample_sc(&self, input: f32, params: &[f32; MAX_PARAMS], sc: f32) -> f32 {
         match self.fns.process_sc {
@@ -1261,6 +1347,7 @@ impl Instance {
     /// Tier-3: true when this script exports the v3 stereo entry (the
     /// audio path may feed it a real L/R pair; every other slot is fed
     /// the mid sample and replaces both sides with its output).
+    #[cfg(test)] // v550: test-only (prod reads `EffectDesc::stereo`)
     #[inline]
     pub fn is_stereo(&self) -> bool {
         self.fns.process_st.is_some()
@@ -1317,6 +1404,7 @@ impl Instance {
     /// label; declared units -> engineering value; plain -> 3 decimals.
     /// Declared dB ranges are read as absolute dB (scripts map to gain
     /// internally), Hz/ms ranges as physical values.
+    #[cfg(test)] // v550: test-only; production formats through `fmt_param_value`
     pub fn fmt_param(&self, k: usize, norm: f32, lo: f32, hi: f32) -> String {
         let m = self.param_meta(k);
         if !m.labels.is_empty() {
@@ -1342,7 +1430,7 @@ impl Instance {
         params: &[f32; MAX_PARAMS],
         sc: f32,
     ) -> (f32, f32) {
-        match self.fns.process_st {
+        let wet = match self.fns.process_st {
             Some(f) => {
                 let mut or = 0.0f32;
                 let ol = f(self.state, l, r, params.as_ptr(), sc, &mut or);
@@ -1355,6 +1443,11 @@ impl Instance {
                 };
                 (y, y)
             }
+        };
+        if let Some(duck) = &self.key_duck {
+            duck.mix((l, r), wet, sc)
+        } else {
+            wet
         }
     }
 
@@ -1362,19 +1455,23 @@ impl Instance {
     /// this instance's current slider values. For offline renders, which
     /// must never share mutable state with the live audio thread.
     pub fn spawn_fresh(&self, desc: &EffectDesc) -> Option<Arc<Self>> {
-        Self::new(
+        let fresh = Self::new(
             self.fns,
             self._lib.clone(),
             desc,
             self.sample_rate,
             &self.snapshot_params(),
-        )
+        )?;
+        if let (Some(src), Some(dst)) = (&self.key_duck, &fresh.key_duck) {
+            dst.amount.store(src.amount.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        Some(fresh)
     }
 
     /// Process one sample with this instance's own current slider values.
     /// Call only from a single thread that owns the instance (offline
     /// renders); the live audio path uses the generation-stamped snapshot.
-    #[allow(dead_code)] // offline-DSP pin driver only (v345: was pub, zero production callers)
+    #[cfg(test)] // v550: offline-DSP pin driver only (was allow(dead_code))
     fn process_private(&self, input: f32) -> f32 {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1386,6 +1483,7 @@ impl Instance {
     /// v3 script is only a fallback). No production caller: the offline
     /// chain pass uses `process_private_st_sc_frozen`; only the MCP plugin
     /// pins drive this one.
+    #[cfg(test)] // v550: test-only (MCP plugin pins)
     pub fn process_private_st(&self, l: f32, r: f32) -> (f32, f32) {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1396,6 +1494,7 @@ impl Instance {
     /// Offline chain passes that carry a routed send use this so v2+ scripts
     /// duck in the export exactly like on the live bus; `sc = 0.0` is the
     /// documented "no send routed" rule (identical to `process_private_st`).
+    #[cfg(test)] // v550: test-only (the v239 bit-parity oracle)
     pub fn process_private_st_sc(&self, l: f32, r: f32, sc: f32) -> (f32, f32) {
         let mut p = [0.0f32; MAX_PARAMS];
         self.read_params(&mut p);
@@ -1443,7 +1542,7 @@ impl Instance {
     /// # Safety
     /// Same contract as [`Self::call_sample_st`]: a live instance whose
     /// owner lock is held, caller-frozen params.
-    #[allow(dead_code)] // raw-stereo pin driver only (v345: was pub)
+    #[cfg(test)] // v550: raw-stereo pin driver only (was allow(dead_code))
     #[inline]
     unsafe fn process_raw(&self, input: (f32, f32), sc: f32, params: &[f32; MAX_PARAMS]) -> (f32, f32) {
         self.call_sample_st(input.0, input.1, params, sc)
@@ -1464,11 +1563,17 @@ impl Drop for Instance {
 // Custom child GUI handles
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct GuiExport {
+    v: &'static EffectGuiV1,
+    visualizer: bool,
+}
+
 /// A validated child-GUI vtable from a loaded effect, plus the library ref
 /// that keeps its code mapped. Cheap to clone; the editor window owns one.
 #[derive(Clone)]
 pub struct EffectGuiRef {
-    v: &'static EffectGuiV1,
+    export: GuiExport,
     _lib: Arc<LibHandle>,
 }
 // Same reasoning as LibHandle: the Arc keeps the dlopen'd library mapped
@@ -1477,10 +1582,18 @@ unsafe impl Send for EffectGuiRef {}
 unsafe impl Sync for EffectGuiRef {}
 
 impl EffectGuiRef {
+    fn from_image(lib: &Arc<LibHandle>) -> Option<Self> {
+        Some(Self { export: lib.gui?, _lib: lib.clone() })
+    }
+
+    pub(crate) fn is_visualizer(&self) -> bool {
+        self.export.visualizer
+    }
+
     /// Preferred canvas size (0/NaN hints fall back to a sane default).
     pub fn size_hint(&self) -> (f32, f32) {
-        let w = self.v.want_width;
-        let h = self.v.want_height;
+        let w = self.export.v.want_width;
+        let h = self.export.v.want_height;
         let w = if w.is_finite() && w >= 120.0 {
             w
         } else {
@@ -1492,7 +1605,7 @@ impl EffectGuiRef {
 
     /// Open a per-window GUI state. Null = effect declined (auto window).
     pub fn create(&self, sample_rate: f64) -> *mut core::ffi::c_void {
-        (self.v.create)(sample_rate)
+        (self.export.v.create)(sample_rate)
     }
 
     /// Draw one frame. `state` is the audio instance state (valid while
@@ -1509,12 +1622,12 @@ impl EffectGuiRef {
         frame: &GuiFrameV1,
         api: &GuiApiV1,
     ) {
-        (self.v.draw)(gs, state, frame, api)
+        (self.export.v.draw)(gs, state, frame, api)
     }
 
     /// Close the window's GUI state. The instance must still be alive.
     pub fn destroy(&self, gs: *mut core::ffi::c_void) {
-        (self.v.destroy)(gs)
+        (self.export.v.destroy)(gs)
     }
 }
 
@@ -1528,10 +1641,8 @@ impl EffectGuiRef {
 pub struct EffectEntry {
     /// File stem (display id + persistence key).
     pub stem: String,
-    pub desc: Option<EffectDesc>,
+    pub desc: Option<Arc<EffectDesc>>,
     fns: Option<EffectFns>,
-    /// Custom child GUI exported by this effect (None = auto slider window).
-    gui: Option<&'static EffectGuiV1>,
     pub error: Option<String>,
     /// Keep the library mapped while instances may exist.
     _lib: Option<Arc<LibHandle>>,
@@ -1590,7 +1701,13 @@ impl Registry {
     }
 
     pub fn desc(&self, stem: &str) -> Option<&EffectDesc> {
-        self.find(stem).and_then(|e| e.desc.as_ref())
+        self.find(stem).and_then(|e| e.desc.as_deref())
+    }
+
+    /// True for a loaded script that owns its key path. Unlike the older
+    /// exact-v2 UI flag, this includes stereo key readers.
+    pub fn has_native_key(&self, stem: &str) -> bool {
+        self.find(stem).and_then(|e| e.fns).is_some_and(|f| f.has_native_key)
     }
 
     pub fn has_template(&self) -> bool {
@@ -1720,28 +1837,32 @@ impl Registry {
 
     /// Map/validate an already-built artifact into a registry entry.
     fn load_effect(&self, stem: &str, so: &Path) -> EffectEntry {
-        let mk = |error: String| EffectEntry {
-            stem: stem.to_string(),
-            desc: None,
-            fns: None,
-            gui: None,
-            error: Some(error),
-            _lib: None,
+        let reject = |error| rejected_effect(stem.to_string(), error);
+        let image = match unsafe { libloading::Library::new(so) } {
+            Ok(l) => std::mem::ManuallyDrop::new(l),
+            Err(e) => return reject(format!("could not load {}: {e}", so.display())),
         };
-        let lib = match unsafe { libloading::Library::new(so) } {
-            Ok(l) => Arc::new(LibHandle(std::mem::ManuallyDrop::new(l))),
-            Err(e) => return mk(format!("could not load {}: {e}", so.display())),
-        };
-        match unsafe { validate(&lib.0) } {
-            Ok((desc, fns, gui)) => EffectEntry {
-                stem: stem.to_string(),
-                desc: Some(desc),
-                fns: Some(fns),
-                gui,
-                error: None,
-                _lib: Some(lib),
-            },
-            Err(e) => mk(e),
+        match unsafe { validate(&image) } {
+            Ok((desc, mut fns, gui)) => {
+                // These bundled stereo effects export compatibility hooks
+                // but ignore the key in their DSP. The registry seeds these
+                // files by stem; a renamed/custom script uses the
+                // conservative ABI-based default from validate().
+                if matches!(stem, "autopan" | "chorus" | "enhancer" | "flanger" | "gater"
+                    | "overdrive" | "phaser" | "pitchshft" | "shifter" | "space_echo" | "spread")
+                {
+                    fns.has_native_key = false;
+                }
+                let desc = Arc::new(desc);
+                EffectEntry {
+                    stem: stem.to_string(),
+                    desc: Some(desc.clone()),
+                    fns: Some(fns),
+                    error: None,
+                    _lib: Some(Arc::new(LibHandle { _image: image, desc, gui })),
+                }
+            }
+            Err(e) => reject(e),
         }
     }
 
@@ -1798,20 +1919,15 @@ impl Registry {
     ) -> Option<Arc<Instance>> {
         let e = self.find(stem)?;
         let fns = e.fns?;
-        let desc = e.desc.as_ref()?;
+        let desc = e.desc.as_deref()?;
         let lib = e._lib.as_ref()?.clone();
         Instance::new(fns, lib, desc, sample_rate, values)
     }
 
-    /// The effect's custom child GUI, if it exported a valid one. The
-    /// handle keeps the library mapped independently of the registry.
+    /// Test probe for the legacy full-custom export (not an inline viz).
+    #[cfg(test)]
     pub fn gui(&self, stem: &str) -> Option<EffectGuiRef> {
-        let e = self.find(stem)?;
-        let v = e.gui?;
-        Some(EffectGuiRef {
-            v,
-            _lib: e._lib.as_ref()?.clone(),
-        })
+        EffectGuiRef::from_image(self.find(stem)?._lib.as_ref()?).filter(|g| !g.is_visualizer())
     }
 }
 
@@ -1882,7 +1998,6 @@ fn rejected_effect(stem: String, error: String) -> EffectEntry {
         stem,
         desc: None,
         fns: None,
-        gui: None,
         error: Some(error),
         _lib: None,
     }
@@ -1918,13 +2033,10 @@ fn sanitize_crate_name(stem: &str) -> String {
     s
 }
 
-/// Read + validate the exported description from a loaded library. Also
-/// picks up the optional custom child-GUI vtable (an effect that exports a
-/// broken one is rejected outright — silent auto-fallback would hide the
-/// very bug the author needs to see in the effects window).
+/// Read + validate the exported description and optional editor vtable.
 unsafe fn validate(
     lib: &libloading::Library,
-) -> Result<(EffectDesc, EffectFns, Option<&'static EffectGuiV1>), String> {
+) -> Result<(EffectDesc, EffectFns, Option<GuiExport>), String> {
     // v32 R5: v2 side symbol first (sidechain-capable scripts). A script
     // exporting both symbols lands here; v1-only scripts are unchanged.
     // The v2 struct's prefix is bit-identical to v1 (validated in the ABI
@@ -2092,28 +2204,30 @@ unsafe fn validate(
             }
         }
     }
-    let gui = match lib.get(GUI_ENTRY) {
-        Ok(gsym) => {
-            let gsym: libloading::Symbol<extern "C" fn() -> *const EffectGuiV1> = gsym;
-            let g = gsym();
-            if g.is_null() {
-                return Err("slooper_effect_gui returned null".into());
-            }
-            let g = &*g;
-            if g.abi != GUI_ABI_VERSION {
-                return Err(format!(
-                    "child GUI ABI version {} (this slooper speaks {GUI_ABI_VERSION})",
-                    g.abi
-                ));
-            }
-            // create/draw/destroy are non-nullable fn types in the shared
-            // ABI file — a script cannot put null in them and compile, so
-            // (like EffectInfoV1) there is nothing to null-check.
-            Some(g)
+    // Full custom takes precedence. A malformed selected export rejects
+    // the script instead of silently hiding the author's error.
+    let mut gui = None;
+    for (symbol, name, visualizer) in [
+        (GUI_ENTRY, "slooper_effect_gui", false),
+        (VIZ_ENTRY, "slooper_effect_viz", true),
+    ] {
+        let Ok(entry) = lib.get::<extern "C" fn() -> *const EffectGuiV1>(symbol) else {
+            continue;
+        };
+        let v = entry();
+        if v.is_null() {
+            return Err(format!("{name} returned null"));
         }
-        // No GUI symbol: the auto slider window handles this effect.
-        Err(_) => None,
-    };
+        // Read only the version prefix before accessing the V1 table.
+        let abi = v.cast::<u32>().read();
+        if abi != GUI_ABI_VERSION {
+            return Err(format!(
+                "{name}: child GUI ABI version {abi} (this slooper speaks {GUI_ABI_VERSION})"
+            ));
+        }
+        gui = Some(GuiExport { v: &*v, visualizer });
+        break;
+    }
     Ok((
         EffectDesc {
             name,
@@ -2131,6 +2245,7 @@ unsafe fn validate(
             stereo: stereo_decl.unwrap_or(process_st.is_some()),
         },
         EffectFns {
+            has_native_key: process_sc.is_some() || process_st.is_some(),
             create: d.create,
             destroy: d.destroy,
             process: d.process,
@@ -2177,84 +2292,9 @@ fn trim_head(s: &str, max: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// GUI-facing chain model (plain data; ordering lives here, audio is fed
-// Arc<Instance> snapshots from the UI layer)
+// GUI-facing chain model (v550: only `seed_values` is left - the UiEntry /
+// merge_entries list model had zero callers anywhere)
 // ---------------------------------------------------------------------------
-
-/// One row of the effects window: a script, whether this loop runs it, and
-/// the current slider values (empty = not yet seeded; the UI fills defaults
-/// from the descriptor).
-#[derive(Clone, Debug)]
-pub struct UiEntry {
-    pub stem: String,
-    pub enabled: bool,
-    pub params: Vec<f32>,
-}
-
-/// Merge the folder contents into a loop's window list:
-/// - enabled effects first, keeping their previous signal order (and dropping
-///   ones whose script disappeared or failed to compile),
-/// - then the disabled ones, alphabetically.
-///
-/// `saved` is the persisted chain for this loop (enabled order + values);
-/// pass an empty slice on rescan (the live list already carries state).
-pub fn merge_entries(
-    existing: &[UiEntry],
-    stems: &[String],
-    saved: &[(String, Vec<f32>)],
-) -> Vec<UiEntry> {
-    let mut out: Vec<UiEntry> = Vec::new();
-    // Enabled block, in chain order: previous GUI list first (rescan), else
-    // the saved config order (startup).
-    let order: Vec<String> = if existing.iter().any(|e| e.enabled) {
-        existing
-            .iter()
-            .filter(|e| e.enabled)
-            .map(|e| e.stem.clone())
-            .collect()
-    } else {
-        saved.iter().map(|(s, _)| s.clone()).collect()
-    };
-    for stem in order {
-        if !stems.iter().any(|s| s == &stem) {
-            continue; // script gone or now broken: silently dropped
-        }
-        let params = existing
-            .iter()
-            .find(|e| e.stem == stem)
-            .map(|e| e.params.clone())
-            .filter(|p| !p.is_empty())
-            .or_else(|| {
-                saved
-                    .iter()
-                    .find(|(s, _)| *s == stem)
-                    .map(|(_, p)| p.clone())
-            })
-            .unwrap_or_default();
-        out.push(UiEntry {
-            stem,
-            enabled: true,
-            params,
-        });
-    }
-    // Disabled block: everything valid that is not enabled, alphabetical
-    // (`stems` arrives alphabetical).
-    for s in stems {
-        if !out.iter().any(|e| e.stem == *s) {
-            let keep = existing
-                .iter()
-                .find(|e| &e.stem == s)
-                .map(|e| e.params.clone())
-                .unwrap_or_default();
-            out.push(UiEntry {
-                stem: s.clone(),
-                enabled: false,
-                params: keep,
-            });
-        }
-    }
-    out
-}
 
 /// Values a chain slot should use: stored ones, padded with the descriptor
 /// defaults.
@@ -3183,39 +3223,6 @@ mod tests {
         assert!(sanitize_crate_name("")
             .chars()
             .all(|c| c == '_' || c.is_alphanumeric()));
-    }
-
-    #[test]
-    fn merge_entry_order_rules() {
-        let stems: Vec<String> = ["clean", "fuzz", "trem"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        // Startup: saved order wins for the enabled block.
-        let saved = vec![
-            ("trem".to_string(), vec![0.5]),
-            ("fuzz".to_string(), vec![]),
-        ];
-        let mut v = merge_entries(&[], &stems, &saved);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("trem", true), ("fuzz", true), ("clean", false)]
-        );
-        // Rescan keeps the live order and drops dead scripts.
-        v.push(UiEntry {
-            stem: "gone".into(),
-            enabled: true,
-            params: vec![],
-        });
-        let v = merge_entries(&v, &stems, &[]);
-        assert_eq!(
-            v.iter()
-                .map(|e| (e.stem.as_str(), e.enabled))
-                .collect::<Vec<_>>(),
-            vec![("trem", true), ("fuzz", true), ("clean", false)]
-        );
     }
 
     #[test]
@@ -8621,8 +8628,8 @@ mod v248_pool_tests {
 
     /// v345 (card t_096e194e) dead-pub-surface pin: `process_private` /
     /// `process_raw` are the offline-DSP pin drivers and stay PRIVATE; the
-    /// vestigial UiEntry reorder helpers are GONE (no production surface
-    /// ever touched them). Needles concat!-split (vacuity doctrine) — this
+    /// vestigial UiEntry reorder helpers are GONE (v550 also retired
+    /// `UiEntry` + `merge_entries` themselves: zero callers). Needles concat!-split (vacuity doctrine) — this
     /// scan reads the whole file, pin literals included.
     #[test]
     fn v345_dead_surface_fx() {
@@ -8888,4 +8895,66 @@ mod v248_pool_tests {
             "template must show the helper call shape"
         );
     }
+}
+
+#[cfg(test)]
+mod v550_tests {
+    use super::*;
+
+    /// v550: `builtin_presets` hands out STATIC labels. The old EQ/space-echo
+    /// builders `Box::leak`ed a fresh String per label per call (the MCP
+    /// `plugin.preset.list` tool calls this on every request: 6000 calls
+    /// leaked 20.5 MB RSS). Pointer identity across two calls is the
+    /// leak-free signature: a leaking builder returns new addresses each time.
+    #[test]
+    fn v550_builtin_presets_labels_are_static_not_leaked() {
+        for stem in BUILTIN_PRESET_STEMS {
+            let a = builtin_presets(stem);
+            let b = builtin_presets(stem);
+            assert!(!a.is_empty(), "{stem}: no presets");
+            for ((na, pa), (nb, pb)) in a.iter().zip(&b) {
+                assert_eq!(na, nb);
+                assert_eq!(pa.len(), pb.len());
+                for ((la, va), (lb, vb)) in pa.iter().zip(pb) {
+                    assert_eq!(la, lb);
+                    assert_eq!(va, vb);
+                    assert_eq!(
+                        la.as_ptr(),
+                        lb.as_ptr(),
+                        "{stem}/{na}/{la}: label re-allocated per call (leak)"
+                    );
+                }
+            }
+        }
+        // Contract kept: EQ presets set 6 bands x {type,freq,gain,Q} then mix, out.
+        let eq = builtin_presets("parametric_eq");
+        let (_, first) = &eq[0];
+        assert_eq!(first.len(), 26);
+        assert_eq!(first[0].0, "B1 type");
+        assert_eq!(first[3].0, "B1 Q");
+        assert_eq!(first[22].0, "B6 gain");
+        assert_eq!(first[23].0, "B6 Q");
+        assert_eq!((first[24].0, first[25].0), ("mix", "out"));
+    }
+
+    /// v550: UiEntry / merge_entries had zero callers and are gone; the
+    /// leaking label builders stay gone. Needles concat!-split (vacuity).
+    #[test]
+    fn v550_dead_ui_entry_model_is_gone() {
+        let src = include_str!("fx.rs");
+        let cut = src.find("\n#[cfg(test)]\nmod tests {").expect("tests mod");
+        let prod = &src[..cut];
+        for needle in [
+            concat!("pub struct ", "UiEntry"),
+            concat!("pub fn ", "merge_entries"),
+            concat!("Box", "::leak"),
+        ] {
+            assert!(!prod.contains(needle), "{needle} must not return (v550)");
+        }
+    }
+}
+
+#[cfg(test)]
+mod v1215_level_history_tests {
+    include!("fx/v1215_level_history_tests.inc");
 }

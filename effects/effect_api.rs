@@ -413,8 +413,26 @@ pub struct EffectInfoV4 {
 //     pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 //
 // with a `GUI: EffectGuiV1` static (its own version field:
-// SLOOPER_EFFECT_GUI_ABI). Effects without this symbol keep the auto
-// slider window; everything else in this file is unchanged for them.
+// SLOOPER_EFFECT_GUI_ABI). A full custom editor replaces the auto controls.
+//
+// To keep the host's sliders, units, pickers and gestures, export an inline
+// VISUALIZER instead (same table and callbacks; no audio ABI change):
+//
+//     #[no_mangle]
+//     pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 { &VIZ }
+//
+// The host draws it between the preset strip and the auto controls, in one
+// scrollable body. `want_width` is an opening hint, not a minimum width;
+// the canvas follows the viewport. Height stays at the preferred size
+// (90–520 points; smaller or non-finite hints default to 320). Use the
+// actual `frame.width` / `frame.height` to lay out the drawing. Keep the
+// parameter controls in the host; the canvas can read `api.get_param`.
+//
+// If both symbols exist, only `slooper_effect_gui` is used. The selected
+// symbol must return a non-null static table with the matching GUI ABI;
+// an invalid export rejects the script. A null `create` return declines
+// the canvas and leaves the auto controls. With neither export (or on an
+// older host that does not know `slooper_effect_viz`), auto controls remain.
 //
 // The child GUI is IMMEDIATE MODE, like the primitives below suggest:
 // slooper calls your `draw` once per frame while the window is open.
@@ -471,7 +489,8 @@ pub struct GuiFrameV1 {
 /// Immediate-mode canvas + param access. Every function takes the `ctx`
 /// from [`GuiApiV1::ctx`] as its first argument — pass it through
 /// untouched. Coordinates are canvas points (origin top-left, y down).
-/// Colors are RGBA floats 0..1.
+/// Colors are RGBA floats 0..1. The canvas background is a fixed dark fill
+/// in both the light and dark app themes, so author colors for a dark ground.
 #[repr(C)]
 pub struct GuiApiV1 {
     /// Must be [`SLOOPER_EFFECT_GUI_ABI`] (checked for you).
@@ -770,6 +789,354 @@ pub mod dsp {
                 return 0.0;
             }
             y
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OPTIONAL LEVEL HISTORY — read-only effect visualizers (not a C ABI).
+// ---------------------------------------------------------------------------
+#[allow(dead_code)]
+pub mod level_history {
+    //! Keep a [`History`] in each effect instance and a matching [`PeakCapture`]
+    //! in its audio-thread-only state. In `process`, compute the audible output
+    //! as usual, then call `capture.record(&history, || Peaks { ... })` for
+    //! the already-computed levels. Never use metered data to drive DSP.
+    //! For stereo, use the larger magnitude of the two finite samples.
+    //!
+    //! On the GUI thread, arm with `set_open(true)` once the instance pointer
+    //! is available in `draw`, and disarm in `gui_destroy`. Borrow only the
+    //! `History` field through the raw instance pointer; on the audio side take
+    //! mutable references only to the separate DSP/producer fields, not to the
+    //! entire instance while the GUI may be reading the shared field.
+    //!
+    //! `snapshot` and drawing are GUI work. Neither holds up the sole audio
+    //! producer; history follows processed samples, not the paint rate. When
+    //! no audio frames run the plot stays still. No state crosses the C ABI.
+
+    use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+
+    /// 20 ms per bucket, 3 seconds of audio history at any sample rate.
+    pub const BUCKET_MS: u32 = 20;
+    pub const CAPACITY: usize = 150;
+
+    /// One frame of measurements on input; one bucket of maxima on output.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Peaks {
+        pub input: f32,
+        pub output: f32,
+        /// External key amplitude, or zero if the effect has no key.
+        pub key: f32,
+        /// Positive attenuation in dB from the gain computer, before makeup
+        /// and dry/wet mix. Pass zero if there is no gain reduction.
+        pub gain_reduction_db: f32,
+    }
+
+    #[inline]
+    fn finite_magnitude(sample: f32) -> f32 {
+        if sample.is_finite() { sample.abs() } else { 0.0 }
+    }
+
+    struct Bucket {
+        stamp: AtomicU64,
+        session: AtomicU64,
+        peaks: [AtomicU32; 4],
+        detector: AtomicU32,
+    }
+
+    impl Bucket {
+        const fn new() -> Self {
+            Self { stamp: AtomicU64::new(0), session: AtomicU64::new(0), peaks: [const { AtomicU32::new(0) }; 4], detector: AtomicU32::new(0) }
+        }
+
+        fn write(&self, stamp: u64, session: u64, peaks: Peaks, detector: f32) {
+            // A reader that sees *any* replacement data synchronizes with
+            // this fence and cannot see the old stamp on its second read.
+            self.stamp.store(0, Relaxed);
+            fence(Release);
+            self.session.store(session, Relaxed);
+            for (dst, value) in self.peaks.iter().zip([peaks.input, peaks.output, peaks.key, peaks.gain_reduction_db]) {
+                dst.store(value.to_bits(), Relaxed);
+            }
+            self.detector.store(detector.to_bits(), Relaxed);
+            self.stamp.store(stamp, Release);
+        }
+
+        fn read(&self, stamp: u64, session: u64) -> Option<(Peaks, f32)> {
+            if self.stamp.load(Acquire) != stamp || self.session.load(Relaxed) != session {
+                return None;
+            }
+            let [input, output, key, gain_reduction_db] = self.peaks.each_ref().map(|v| f32::from_bits(v.load(Relaxed)));
+            let detector = f32::from_bits(self.detector.load(Relaxed));
+            fence(Acquire);
+            (self.stamp.load(Relaxed) == stamp).then_some((Peaks { input, output, key, gain_reduction_db }, detector))
+        }
+    }
+
+    /// Fixed storage shared between a single GUI controller and the instance's
+    /// single audio producer. Starts closed. The consumer never owns a slot.
+    pub struct History {
+        // Odd = open. Count both transitions so close/reopen is observable
+        // even if there were no process calls while the window was closed.
+        session: AtomicU64,
+        head: AtomicU64,
+        buckets: [Bucket; CAPACITY],
+    }
+
+    impl Default for History {
+        fn default() -> Self { Self::new() }
+    }
+
+    impl History {
+        pub const fn new() -> Self {
+            Self {
+                session: AtomicU64::new(0),
+                head: AtomicU64::new(0),
+                buckets: [const { Bucket::new() }; CAPACITY],
+            }
+        }
+
+        /// GUI thread only. Repeating the current state does not reset it.
+        pub fn set_open(&self, open: bool) {
+            let session = self.session.load(Relaxed);
+            if (session & 1 != 0) != open {
+                self.session.store(session.wrapping_add(1), Relaxed);
+            }
+        }
+
+        fn slot(&self, stamp: u64) -> &Bucket {
+            &self.buckets[(stamp % CAPACITY as u64) as usize]
+        }
+
+        fn publish(&self, session: u64, peaks: Peaks, detector: f32) {
+            let stamp = self.head.load(Relaxed).wrapping_add(1);
+            self.slot(stamp).write(stamp, session, peaks, detector);
+            self.head.store(stamp, Release);
+        }
+
+        /// GUI thread only. Completed buckets, oldest first, no padding.
+        /// Concurrent overwrites can shorten the snapshot, but not mix
+        /// channels, reorder time or surface a bucket from an old session.
+        pub fn snapshot(&self) -> Vec<Peaks> {
+            self.snapshot_with_detector().0
+        }
+
+        /// Also returns the detector envelope at the end of the newest
+        /// completed bucket, if supplied. It is not a peak or an input/key
+        /// meter. A new editor session cannot see a previous session's dot.
+        pub fn snapshot_with_detector(&self) -> (Vec<Peaks>, Option<f32>) {
+            let session = self.session.load(Relaxed);
+            let mut frames = Vec::new();
+            let mut detector = None;
+            if session & 1 == 0 {
+                return (frames, detector);
+            }
+            let head = self.head.load(Acquire);
+            for stamp in ((head.saturating_sub(CAPACITY as u64 - 1)).max(1)..=head).rev() {
+                let Some((peaks, level)) = self.slot(stamp).read(stamp, session) else { break };
+                if frames.is_empty() && level.is_finite() {
+                    detector = Some(level);
+                }
+                frames.push(peaks);
+            }
+            frames.reverse();
+            (frames, detector)
+        }
+    }
+
+    /// Per-instance, audio-thread-only peak accumulator. Create once at the
+    /// same sample rate as the effect, and use with exactly one `History`.
+    pub struct PeakCapture {
+        session: u64,
+        bucket_samples: u32,
+        remaining: u32,
+        peaks: Peaks,
+    }
+
+    impl PeakCapture {
+        pub fn new(sample_rate: f64) -> Self {
+            let sr = if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 };
+            let bucket_samples = ((sr * (f64::from(BUCKET_MS) / 1000.0)).round() as u32).max(1);
+            Self { session: 0, bucket_samples, remaining: bucket_samples, peaks: Peaks::default() }
+        }
+
+        /// Call once per processed sample/frame, not once per stereo channel.
+        /// `sample` runs only while open, so closed editors do not even
+        /// compute meter-only values (e.g. stereo maxima or derived dB).
+        /// Use an inline closure that only reads already-computed DSP data.
+        #[inline]
+        pub fn record(&mut self, history: &History, sample: impl FnOnce() -> Peaks) {
+            self.record_with_detector(history, || (sample(), f32::NAN));
+        }
+
+        /// In addition to trace peaks, supply the current linear detector
+        /// envelope. Only its value on the bucket's final sample is published.
+        #[inline]
+        pub fn record_with_detector(&mut self, history: &History, sample: impl FnOnce() -> (Peaks, f32)) {
+            let session = history.session.load(Relaxed);
+            if session & 1 == 0 { return }
+            let (sample, detector) = sample();
+            if self.session != session {
+                self.session = session;
+                self.remaining = self.bucket_samples;
+                self.peaks = Peaks::default();
+            }
+            self.peaks.input = self.peaks.input.max(finite_magnitude(sample.input));
+            self.peaks.output = self.peaks.output.max(finite_magnitude(sample.output));
+            self.peaks.key = self.peaks.key.max(finite_magnitude(sample.key));
+            if sample.gain_reduction_db.is_finite() {
+                self.peaks.gain_reduction_db = self.peaks.gain_reduction_db.max(sample.gain_reduction_db);
+            }
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                // A close racing this call may finish an in-flight write;
+                // its session tag makes it invisible to the next editor.
+                if history.session.load(Relaxed) == session {
+                    history.publish(session, self.peaks, detector);
+                }
+                self.remaining = self.bucket_samples;
+                self.peaks = Peaks::default();
+            }
+        }
+    }
+
+    use super::{dsp, GuiApiV1};
+
+    /// Script-provided canvas color, in `GuiApiV1` RGBA order (0..=1).
+    pub type Rgba = [f32; 4];
+
+    /// Shared signal colors for the bundled history canvases. Contrast
+    /// against KIT_BG / stock dark panel / stock light panel (WCAG):
+    pub mod palette {
+        use super::Rgba;
+
+        pub const AXIS: Rgba = rgb(126, 133, 151);   // 4.86 / 4.67 / 3.48 : 1
+        pub const INPUT: Rgba = rgb(93, 142, 192);   // 5.20 / 5.00 / 3.24 : 1
+        pub const OUTPUT: Rgba = rgb(126, 149, 120); // 5.51 / 5.30 / 3.06 : 1
+        pub const GRID: Rgba = rgb(104, 112, 129);   // 3.61 / 3.46 / 4.68 : 1
+
+        pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+        }
+    }
+
+    /// Shared canvas-space mapping for history, grid and transfer curves.
+    /// Uses the caller's colors and the existing canvas background; it never
+    /// allocates UI space or draws chrome, labels or parameter controls.
+    pub struct DbPlot {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        min_db: f32,
+        span_db: f32,
+    }
+
+    impl DbPlot {
+        /// `[x, y, width, height]` in canvas points; `[min_db, max_db]`
+        /// ascending (e.g. `[-60.0, 0.0]`). `None` for a degenerate plot.
+        pub fn new([left, top, width, height]: [f32; 4], [min_db, max_db]: [f32; 2]) -> Option<Self> {
+            let span_db = max_db - min_db;
+            let right = left + width;
+            let bottom = top + height;
+            if !right.is_finite() || !bottom.is_finite() || !span_db.is_finite()
+                || right <= left || bottom <= top || span_db <= 0.0
+            {
+                return None;
+            }
+            Some(Self { left, top, width, height, min_db, span_db })
+        }
+
+        fn x(&self, frac: f32) -> f32 { self.left + self.width * frac }
+        fn y(&self, db: f32) -> f32 {
+            let frac = ((db - self.min_db) / self.span_db).clamp(0.0, 1.0);
+            self.top + self.height * (1.0 - frac)
+        }
+
+        /// Draw uniform grid subdivisions `[columns, rows]` and their
+        /// edges. Grid strokes use the supplied color; zero omits an axis.
+        pub fn draw_grid(&self, api: &GuiApiV1, [columns, rows]: [u32; 2], [r, g, b, a]: Rgba) {
+            if columns > 0 {
+                let columns = columns.min(32);
+                for i in 0..=columns {
+                    let x = self.x(i as f32 / columns as f32);
+                    (api.line)(api.ctx, x, self.top, x, self.top + self.height, 1.0, r, g, b, a);
+                }
+            }
+            if rows > 0 {
+                let rows = rows.min(32);
+                for i in 0..=rows {
+                    let y = self.top + self.height * (i as f32 / rows as f32);
+                    (api.line)(api.ctx, self.left, y, self.left + self.width, y, 1.0, r, g, b, a);
+                }
+            }
+        }
+
+        /// Plot completed buckets oldest-to-newest, with the latest at the
+        /// right edge. A partly filled history leaves the left side empty.
+        /// Trace colors are `[input, output, key, gain reduction]`; `None`
+        /// hides a trace. The first three are dBFS; reduction shows as dB
+        /// below unity (e.g. 6 dB reduction appears at -6 on the scale).
+        pub fn draw_history(&self, api: &GuiApiV1, frames: &[Peaks], colors: [Option<Rgba>; 4]) {
+            let frames = &frames[frames.len().saturating_sub(CAPACITY)..];
+            if frames.is_empty() { return; }
+            let mut xy = [0.0; CAPACITY * 2];
+            let pad = CAPACITY - frames.len();
+            for (channel, color) in colors.into_iter().enumerate() {
+                let Some(color) = color else { continue };
+                for (i, p) in frames.iter().enumerate() {
+                    let db = match channel {
+                        0 => dsp::db(finite_magnitude(p.input)),
+                        1 => dsp::db(finite_magnitude(p.output)),
+                        2 => dsp::db(finite_magnitude(p.key)),
+                        _ if p.gain_reduction_db.is_finite() => -p.gain_reduction_db.max(0.0),
+                        _ => 0.0,
+                    };
+                    xy[i * 2] = self.x((i + pad) as f32 / (CAPACITY - 1) as f32);
+                    xy[i * 2 + 1] = self.y(db);
+                }
+                if frames.len() == 1 {
+                    // The ABI only draws paths with >=2 points. Give the
+                    // first bucket one tick of width, without padding silence.
+                    xy[2] = xy[0];
+                    xy[3] = xy[1];
+                    xy[0] = self.x((CAPACITY - 2) as f32 / (CAPACITY - 1) as f32);
+                }
+                trace(api, &xy[..frames.len().max(2) * 2], color);
+            }
+        }
+
+        /// The point for a transfer marker on the same axes as `draw_transfer`.
+        pub fn transfer_point(&self, input_db: f32, output_db: f32) -> [f32; 2] {
+            [self.x(((input_db - self.min_db) / self.span_db).clamp(0.0, 1.0)), self.y(output_db)]
+        }
+
+        /// Draw input dB (x) -> output dB (y), both on the plot's range.
+        /// Pass the effect's own static transfer law (ratio, knee, etc.),
+        /// not a duplicate approximation. Non-finite outputs break the line.
+        pub fn draw_transfer(&self, api: &GuiApiV1, color: Rgba, mut output_db: impl FnMut(f32) -> f32) {
+            const SEGMENTS: usize = 64;
+            let mut xy = [0.0; (SEGMENTS + 1) * 2];
+            let mut len = 0;
+            for i in 0..=SEGMENTS {
+                let frac = i as f32 / SEGMENTS as f32;
+                let out = output_db(self.min_db + self.span_db * frac);
+                if !out.is_finite() {
+                    trace(api, &xy[..len], color);
+                    len = 0;
+                    continue;
+                }
+                xy[len] = self.x(frac);
+                xy[len + 1] = self.y(out);
+                len += 2;
+            }
+            trace(api, &xy[..len], color);
+        }
+    }
+
+    fn trace(api: &GuiApiV1, xy: &[f32], [r, g, b, a]: Rgba) {
+        if xy.len() >= 4 {
+            (api.polyline)(api.ctx, xy.as_ptr(), (xy.len() / 2) as u32, 0, 1.4, r, g, b, a);
         }
     }
 }

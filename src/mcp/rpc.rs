@@ -15,11 +15,11 @@ use crate::ui::App;
 use super::tools::{ToolDef, ToolError};
 
 /// Spec revisions accepted on one dispatcher (handshake era + 2026 stateless).
-pub const PROTOCOLS: [&str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
+const PROTOCOLS: [&str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"];
 /// Handshake-era "latest we speak" (2026-07-28 needs no initialize).
 pub const LATEST: &str = "2025-11-25";
 
-pub fn ok_resp(id: &Value, result: Value) -> Value {
+fn ok_resp(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
@@ -137,8 +137,17 @@ fn tools_call(app: &mut App, id: &Value, params: &Value) -> Value {
         Some(v @ Value::Object(_)) => v.clone(),
         Some(_) => return err_resp(id, -32602, "tools/call params.arguments must be an object"),
     };
-    // Panic firewall (v23 doctrine): an MCP bug must never take the DAW down.
+    // Panic firewall (v23 doctrine): an MCP bug must not take the DAW down.
+    // main.rs's process hook aborts at panic START unless
+    // `theme::guarded()` (v42/v355), so the catch below is only reachable
+    // while this guard depth is held (v830); it is dropped right after the
+    // catch, so the unwind path balances. Caveat (accepted v23 doctrine):
+    // the tool may have half-written App state before it panicked — the
+    // firewall keeps the process and the server alive, it does not roll
+    // state back.
+    let guard = crate::theme::GuardDepth::enter();
     let r = catch_unwind(AssertUnwindSafe(|| execute(app, &args)));
+    drop(guard);
     match r {
         Ok(Ok(structured)) => ok_resp(id, tool_ok(structured)),
         Ok(Err(te)) => ok_resp(id, tool_err(&te)),
@@ -146,7 +155,9 @@ fn tools_call(app: &mut App, id: &Value, params: &Value) -> Value {
     }
 }
 
-/// Kept so the taxonomy's error-kind set has one source of truth
-/// (pins + domain cards build ToolErrors through the constructors).
+/// The documented domain-error kinds (docs/MCP.md). Referenced only by pins:
+/// `v810_tool_error_constructors_match_error_kinds` keeps it equal to the
+/// `ToolError` constructors plus `read_only`, which the latch reports as
+/// JSON-RPC -32003 instead.
 pub const ERROR_KINDS: [&str; 6] =
     ["invalid_params", "not_found", "out_of_range", "wrong_kind", "read_only", "busy"];

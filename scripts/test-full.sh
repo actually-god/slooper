@@ -12,6 +12,11 @@
 #                                a mechanism instead of a filter string)
 #  3. e2e                       (live JACK/PipeWire in real time; the tests
 #                                self-skip when no server is up)
+#  3b. e2e SLOW tier            (the #[ignore = "slow-tier: …"] pins of
+#                                tests/e2e.rs — today e2e_v186_rt_fanout_live_mix
+#                                — which step 3 and the --lib-scoped step 2
+#                                both skip; own process, E2E_LOCK serialized;
+#                                self-skips like step 3 when no server is up)
 #  4. doctests
 #  5. clippy zero (native, --all-targets)
 #  6. gnullvm cross: cargo check --all-targets (Windows parity gate)
@@ -24,7 +29,7 @@
 # Read the VERDICT from the `test result:` lines in the summary table below
 # — the tail of a plugin-heavy log is sfizz leak-detector shutdown noise.
 #
-# Knobs: SLOOPER_TEST_PROFILE=citest (default)  SLOOPER_E2E=0 to skip step 3
+# Knobs: SLOOPER_TEST_PROFILE=citest (default)  SLOOPER_E2E=0 to skip steps 3 + 3b
 set -uo pipefail
 cd "$(dirname "$0")/.."
 PROFILE="${SLOOPER_TEST_PROFILE:-citest}"
@@ -36,7 +41,14 @@ t0=$(date +%s)
 run_step() { # name timeout cmd... (output -> $LOGDIR/<name>.log)
   local name=$1 tmo=$2; shift 2
   echo "== $name =="
-  timeout "$tmo" "$@" > "$LOGDIR/$name.log" 2>&1; local rc=$?
+  case "$1 $2" in
+    'cargo clippy'|'cargo check')
+      # Runtime timeout starts after admission; queue notices go to stderr.
+      scripts/with-test-slot.sh --log "$LOGDIR/$name.log" timeout "$tmo" "$@" ;;
+    *) # Cargo test already takes the slot inside its harness runner.
+      timeout "$tmo" "$@" > "$LOGDIR/$name.log" 2>&1 ;;
+  esac
+  local rc=$?
   local res; res=$(grep -E "^test result:" "$LOGDIR/$name.log" | tail -1)
   echo "   rc=$rc ${res:+| }$res"
   NAMES+=("$name"); STEPS+=("$*"); RCS+=("$rc"); LOGS+=("$LOGDIR/$name.log")
@@ -56,6 +68,29 @@ run_step lib-fast 900 cargo test --profile "$PROFILE" --lib --locked || fail=1
 run_step lib-slow 900 cargo test --profile "$PROFILE" --lib --locked -- --ignored || fail=1
 if [ "${SLOOPER_E2E:-1}" = 1 ]; then
   run_step e2e 900 cargo test --profile "$PROFILE" --test e2e --locked || fail=1
+  # Step 3b — e2e slow tier. `--ignored` (no name filter) runs EVERY
+  # `#[ignore = "slow-tier: …"]` pin in tests/e2e.rs, so a future slow e2e pin
+  # is covered the moment it lands. Without a live JACK/PipeWire server each
+  # pin returns early ("skipping: …") and the step is green; the verdict line
+  # below says which happened (--show-output keeps the `test <name> ... ok` line whole AND prints the skip line). CI DISPOSITION (decided, not an oversight):
+  # NOT mirrored in .github/workflows/ci.yml — hosted runners carry no audio
+  # server and these pins assert real-time routing TIMING (multi-second ramp /
+  # restore windows) that a dummy-driver JACK on a shared VM cannot make
+  # deterministic, so the quick gate stays hermetic and THIS local step is the
+  # authoritative runner (release gate, run on the live-JACK desktop).
+  run_step e2e-slow 900 cargo test --profile "$PROFILE" --test e2e --locked -- --ignored --show-output || fail=1
+  if grep -qE '^test result: ok\. [1-9][0-9]* passed' "$LOGDIR/e2e-slow.log"; then
+    if grep -q '^skipping: ' "$LOGDIR/e2e-slow.log"; then
+      echo "   e2e-slow: no audio server — slow-tier e2e pins SKIPPED (not exercised on this host)"
+    else
+      echo "   e2e-slow: slow-tier e2e pins RAN against the live server"
+    fi
+  else
+    # --ignored matched nothing ok: the pin was renamed/un-ignored away or the
+    # run died — never let the step pass vacuously.
+    echo "   e2e-slow: NO slow-tier e2e pin reported ok — failing (vacuous run)"
+    fail=1
+  fi
 fi
 run_step doctests 600 cargo test --profile "$PROFILE" --doc --locked || fail=1
 run_step clippy-native 900 cargo clippy --all-targets --locked || fail=1

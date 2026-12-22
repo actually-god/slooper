@@ -51,8 +51,13 @@ pub const MAX_PRIMS_PER_ELEMENT: usize = 64;
 pub const MAX_BIND_NODES: usize = 256;
 /// Total primitives in the overlay block (§ 11.5).
 pub const MAX_PRIMS_TOTAL: usize = 1024;
-/// View-model edge cap — truncation is a warning, never silent (§ 11.3).
+/// View-model edge cap (§ 11.3). [`build_edges`] FLAGS truncation, but the
+/// only production caller (`App::overlay_vm_at`) discards the flag, so a
+/// truncated frame loses its later cables without an echo.
 pub const MAX_EDGES: usize = 512;
+/// v711: [`VmParam::kind`] codes — the two row shapes `fxgui::param_row` paints.
+pub const PARAM_KIND_SLIDER: u8 = 0;
+pub const PARAM_KIND_PICKER: u8 = 1;
 /// v358 (ANALOG-2): cables drawn at full density. Above it `$dense` is
 /// true and the bundled analog theme falls back to hot-only cables. 32 =
 /// the legibility limit (a 64-track rack with every track keyed from two
@@ -63,20 +68,26 @@ pub const CABLE_DENSE_CAP: usize = 32;
 pub const MAX_IMAGE_BYTES: u64 = 512 * 1024;
 /// One image's pixel-dimension cap (§ 11.5).
 pub const MAX_IMAGE_PX: u32 = 2048;
-/// All image assets of one theme, combined cap (§ 11.5).
+/// All image assets of one theme, combined cap (§ 11.5) — counted in
+/// DECODED RGBA bytes (w*h*4 per image, v1019), never the compressed file
+/// length: a flat 2048x2048 PNG compresses ~1000:1, so file-byte accounting
+/// admitted ~768 MiB of RGBA under this cap.
 pub const MAX_THEME_IMAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// v392 (ANALOG-S3): the cap on `skins.<kind>.paint` primitives per skin
 /// kind — the skin's own budget (a skin paints once per control, so the
-/// worst frame is 64 strips x 6 controls x this cap; the v392 budget pin
-/// measures exactly that against [`FRAME_BUDGET_MS`]).
+/// worst frame is `MAX_LOOPS` strips x 6 controls x this cap, though only
+/// on-screen controls evaluate; the v392 budget pin measures that against
+/// [`FRAME_BUDGET_MS`]).
 pub const SKIN_PRIM_CAP: usize = 12;
-/// Per-frame cost budget at 64 tracks (§ 11.5; the frame-budget pin
-/// tripwires it — the spike measured ~75× headroom, § 11.9).
+/// Per-frame cost budget (§ 11.5): 2 ms at the track ceiling (`MAX_LOOPS`
+/// = 128; the v331/v338 pins run the full ceiling, the v358 cable pins run
+/// 64 tracks — also measured at 128 on 2026-12-15: 0.77 ms full-density /
+/// 1.69 ms dense-128). The spike measured ~75× headroom at 64 tracks, § 11.9.
 pub const FRAME_BUDGET_MS: f32 = 2.0;
 /// Bezier/arc tessellation steps per curve — the FLOOR of the polyline
 /// paint form (the spike's 24-step cable measured +0.027 ms/frame at 64
 /// tracks — 8 keeps the sampled curve sub-pixel at fader-scale geometry).
-/// v383: a bezier no longer uses this flat count — see [`cubic_steps`]
+/// v383: a bezier no longer uses this flat count — see `cubic_steps`
 /// (length/curvature-adaptive: a cable across 20+ tracks showed facets at
 /// a fixed 8). Arcs keep it.
 pub const CURVE_SUBDIV: usize = 8;
@@ -98,8 +109,8 @@ pub const EDGE_MASTER: u16 = u16::MAX;
 // follows the base layout in every `layout.scale_interactables` mode.
 // ---------------------------------------------------------------------------
 
-/// The v1 anchor surfaces. `param.row` resolves to the FIRST recorded param
-/// row of the track (v1: host rows carry no track index — see [`VmParam`]).
+/// The v1 anchor surfaces. `param.row` resolves to the first recorded row
+/// whose [`VmParam::track`] matches the element's track.
 pub const ANCHOR_SURFACES: &[&str] = &[
     "mixer.column",
     "mixer.head",
@@ -310,7 +321,7 @@ pub enum TextSource {
     Anchor,
     /// v383: the cable's own label, composed at paint time from the
     /// iteration's `(src, dst, kind)` + the paint-time slot-name copies
-    /// (`OverlayFrame::edge_names`) — `SC T3 -> T5`, `T2 -> T4`,
+    /// (`OverlayFrame::edge_slots`) — `SC T3 -> T5`, `T2 -> T4`,
     /// `SC <effect> T3 -> T5`. Names NEVER enter the VM (§ 11.3 label
     /// rule); only valid inside a `for: \"cables\"` / `\"edges\"` element
     /// (anywhere else the prim drops, the row-18 shape).
@@ -323,9 +334,8 @@ pub enum Layer {
     /// Painted after the surface's content, clipped to the anchor surface
     /// rect (rides the surface's own layer — see the § 11.2 amendment).
     Surface,
-    /// The Foreground-layer canvas (patch cables): clip = union of anchor
-    /// rects; an element whose union overlaps a protected rect is dropped
-    /// (the conservative v1 form of "minus every protected rect").
+    /// The Foreground canvas (patch cables), clipped to the anchor union
+    /// or the mixer viewport, excluding live protected base paint.
     Canvas,
 }
 
@@ -461,12 +471,6 @@ pub enum Chrome {
 pub struct Skin {
     pub chrome: Option<Chrome>,
     pub indicator: Option<Indicator>,
-    /// Suppresses the base fill/handle ONLY when an indicator is present
-    /// (§ 11.4) — achieved with the opaque chrome over the widget rect;
-    /// the base widget's SEPARATE readouts live outside every skin clip
-    /// and are never suppressible. A skin that hides without chrome is
-    /// rejected at resolve (nothing could do the hiding).
-    pub hide_base_indicator: bool,
     /// v392 (ANALOG-S3): the skin's primitive list — the SAME closed grammar
     /// as overlay elements, evaluated against the seam vars + `$rect.*`,
     /// painted after the chrome and before the indicator. Capped at
@@ -565,7 +569,7 @@ fn resolve_overlay_block(
     diags: &mut Vec<Diag>,
 ) -> Option<OverlayDoc> {
     let jsonc::Val::Obj(members) = &m.node.val else {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             m.node.pos,
             format!("overlay must be an object, got {} — ignored", m.node.kind()),
@@ -573,11 +577,11 @@ fn resolve_overlay_block(
         return None;
     };
     let Some(elements_node) = members.iter().find(|e| e.key == "elements") else {
-        diags.push(Diag::warn(file, m.node.pos, "overlay needs an \"elements\" array — ignored"));
+        diags.push(Diag::new(file, m.node.pos, "overlay needs an \"elements\" array — ignored"));
         return None;
     };
     let jsonc::Val::Arr(elements) = &elements_node.node.val else {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             elements_node.node.pos,
             format!(
@@ -588,7 +592,7 @@ fn resolve_overlay_block(
         return None;
     };
     if elements.len() > MAX_ELEMENTS {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             elements_node.node.pos,
             format!(
@@ -609,7 +613,7 @@ fn resolve_overlay_block(
         }
     }
     if total_prims > MAX_PRIMS_TOTAL {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             elements_node.node.pos,
             format!(
@@ -798,7 +802,7 @@ fn resolve_element(
     };
     if prims.len() > MAX_PRIMS_PER_ELEMENT {
         // Row 16: a per-element budget violation rejects the BLOCK.
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             prims_node.pos,
             format!(
@@ -850,7 +854,7 @@ fn resolve_anchor(file: &str, a: &jsonc::Node, id: &str, diags: &mut Vec<Diag>) 
     // The row's diag text carries NO element wrapper (the table is exact).
     if let Some(sur) = schema::surface(name) {
         if sur.protect {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 surface.pos,
                 format!("overlay anchored to protected surface \"{name}\""),
@@ -992,7 +996,7 @@ fn parse_binding(
                     // A BUDGET violation is row 16 (block-level); a plain
                     // parse error drops the element (row-17 shape).
                     if msg.contains("budget exceeded") {
-                        diags.push(Diag::warn(file, n.pos, msg));
+                        diags.push(Diag::new(file, n.pos, msg));
                         return Err(());
                     }
                     bind_diag(file, n.pos, id, what, diags, &msg);
@@ -1212,26 +1216,29 @@ fn resolve_prim(
                 }
             }
             let color = req_col!("color", [230, 230, 230, 255])?;
-            // Row 21: the law-8 floor for LITERAL text colors against the
-            // theme's FINAL resolved surfaces (the same machinery the token
-            // floor uses). Bound colors cannot be floored at resolve time —
-            // authors use `ensure_contrast` inside the binding (the token
-            // machinery's own answer); the "never the sole carrier of
-            // meaning" rule (§ 11.5) keeps the exempt decoration honest.
+            // Row 21: the law-8 floor for CONSTANT text colors (a literal or
+            // a constant-folded `=#hex`) against the theme's FINAL resolved
+            // surfaces (the same machinery the token floor uses). A binding
+            // that reads runtime state (`$hover`, `$vm.*`, a var) is not
+            // floored at resolve time — authors wrap it in `ensure_contrast`
+            // (the token machinery's own answer); the "never the sole carrier
+            // of meaning" rule (§ 11.5) keeps the exempt decoration honest.
+            // Pinned both ways by `v800_theme_text_floor_constant_vs_bound`.
             if let expr::Ex::Color(c) = &color {
                 if let Some(ratio) = floors
                     .iter()
                     .map(|bg| {
-                        crate::kit::contrast_ratio(
-                            Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]),
-                            *bg,
-                        )
+                        // v1018 (card t_4c2d282a): composite before judging —
+                        // an 8-digit `#rrggbbaa` literal text color carries
+                        // alpha and would otherwise slip the floor (sibling of
+                        // the resolver token-pairs fix).
+                        crate::kit::composited_contrast_ratio(expr::to_color32(*c), *bg)
                     })
                     .reduce(f32::min)
                 {
                     if ratio < super::FLOOR_RATIO {
                         // The row's diag text carries NO element wrapper.
-                        diags.push(Diag::warn(
+                        diags.push(Diag::new(
                             file,
                             p.pos,
                             format!(
@@ -1327,7 +1334,7 @@ fn valid_image_name(s: &str) -> bool {
 // block survives — rows 17/19/21 shape) --------------------------------------
 
 fn elem_diag(file: &str, pos: jsonc::Pos, diags: &mut Vec<Diag>, id: &str, msg: &str) {
-    diags.push(Diag::warn(file, pos, format!("overlay element \"{id}\": {msg}")));
+    diags.push(Diag::new(file, pos, format!("overlay element \"{id}\": {msg}")));
 }
 
 fn anchor_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg: &str) {
@@ -1335,7 +1342,7 @@ fn anchor_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg
 }
 
 fn bind_diag(file: &str, pos: jsonc::Pos, id: &str, what: &str, diags: &mut Vec<Diag>, msg: &str) {
-    diags.push(Diag::warn(file, pos, format!("overlay element \"{id}\": {what}: {msg}")));
+    diags.push(Diag::new(file, pos, format!("overlay element \"{id}\": {what}: {msg}")));
 }
 
 fn prim_diag(file: &str, pos: jsonc::Pos, id: &str, diags: &mut Vec<Diag>, msg: &str) {
@@ -1351,7 +1358,7 @@ fn resolve_skins_block(
     diags: &mut Vec<Diag>,
 ) -> Option<SkinsDoc> {
     let jsonc::Val::Obj(members) = &m.node.val else {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             m.node.pos,
             format!("skins must be an object, got {} — ignored", m.node.kind()),
@@ -1361,7 +1368,7 @@ fn resolve_skins_block(
     let mut doc = SkinsDoc::default();
     for km in members {
         if !SKIN_KINDS.contains(&km.key.as_str()) {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 km.key_pos,
                 format!("unknown skin \"{}\" — ignored", km.key),
@@ -1412,7 +1419,7 @@ fn resolve_skin(
     diags: &mut Vec<Diag>,
 ) -> Result<Option<Skin>, ()> {
     let jsonc::Val::Obj(members) = &km.node.val else {
-        diags.push(Diag::warn(
+        diags.push(Diag::new(
             file,
             km.node.pos,
             format!("skin \"{kind}\" must be an object, got {} — ignored", km.node.kind()),
@@ -1421,7 +1428,7 @@ fn resolve_skin(
     };
     let get = |k: &str| members.iter().find(|m| m.key == k).map(|m| &m.node);
     let warn = |diags: &mut Vec<Diag>, pos: jsonc::Pos, msg: String| {
-        diags.push(Diag::warn(file, pos, format!("skin \"{kind}\": {msg}")));
+        diags.push(Diag::new(file, pos, format!("skin \"{kind}\": {msg}")));
     };
     let mut chrome = None;
     if let Some(c) = get("chrome") {
@@ -1496,31 +1503,16 @@ fn resolve_skin(
             }
         },
     };
-    let hide = match get("hide_base_indicator") {
-        None => false,
-        Some(n) => match &n.val {
-            jsonc::Val::Bool(b) => *b,
-            _ => {
-                warn(diags, n.pos, "hide_base_indicator expects a boolean".into());
-                return Ok(None);
-            }
-        },
-    };
-    // § 11.4: hide_base_indicator only means something WITH an indicator —
-    // and with a chrome that can actually do the hiding (an opaque recipe
-    // over the widget rect). Anything else is a rejection, never a
-    // silent hole.
-    if hide && indicator.is_none() {
-        warn(diags, km.node.pos, "hide_base_indicator needs an indicator — ignored".into());
-        return Ok(None);
-    }
-    if hide && chrome.is_none() {
+    // v900: `hide_base_indicator` was retired by v392 `replace` — no painter
+    // ever read it (the opaque chrome covers the base incidentally). Old
+    // themes keep loading: the key is accepted for ANY value, ignored, and
+    // answered with one deprecation diag. The skin itself is never dropped.
+    if let Some(n) = get("hide_base_indicator") {
         warn(
             diags,
-            km.node.pos,
-            "hide_base_indicator needs a chrome (nothing could hide the base) — ignored".into(),
+            n.pos,
+            "hide_base_indicator is deprecated and ignored — use \"replace\": true to cover the base widget".into(),
         );
-        return Ok(None);
     }
     // v392 (ANALOG-S3): `paint` — the overlay primitive grammar, capped.
     // Over the cap the SKIN dies (stated), the block lives (the row-16
@@ -1560,14 +1552,14 @@ fn resolve_skin(
     };
     // v397 (ANALOG-S7): the data-surface kinds (spectrum / meter) take only
     // paint[] + the engine toggles. A chrome would cover the bars, an
-    // indicator / replace / hide has no base widget to act on — each is a
+    // indicator / replace has no base widget to act on — each is a
     // stated rejection of THAT skin (never a silent hole; the block lives).
     let is_data = DATA_SKIN_KINDS.contains(&kind);
-    if is_data && (chrome.is_some() || indicator.is_some() || hide || replace) {
+    if is_data && (chrome.is_some() || indicator.is_some() || replace) {
         warn(
             diags,
             km.node.pos,
-            "spectrum/meter skins take only paint, mask and trace (no chrome, indicator, hide_base_indicator or replace) — ignored"
+            "spectrum/meter skins take only paint, mask and trace (no chrome, indicator or replace) — ignored"
                 .into(),
         );
         return Ok(None);
@@ -1615,7 +1607,6 @@ fn resolve_skin(
     Ok(Some(Skin {
         chrome,
         indicator,
-        hide_base_indicator: hide,
         paint,
         replace,
         mask_ladder,
@@ -1782,9 +1773,10 @@ impl VmTrack {
     }
 }
 
-/// Edge kinds (§ 11.3): master-bound route, track-level sidechain, (slot
-/// edges are deferred — the per-track slot-count getter does not exist in
-/// v1; recorded as a § 11.3 amendment).
+/// Edge kinds (§ 11.3): master-bound route, track-level sidechain, per-effect
+/// (slot) sidechain listener (built from `VmInput::slot_sc`, v358; pinned by
+/// `v383_labels_name_every_cable_declutter_hot_first_and_never_overprint`),
+/// and track→track route (below).
 pub const EDGE_KIND_MASTER: u8 = 0;
 pub const EDGE_KIND_SC: u8 = 1;
 pub const EDGE_KIND_SLOT: u8 = 2;
@@ -1803,11 +1795,12 @@ pub struct VmEdge {
     pub kind: u8,
 }
 
-/// One recorded painted param row (§ 11.3). v1: host rows carry no track
-/// index (`track == u16::MAX`) — param_row's callers are FX editors, which
-/// are not track-scoped (master chains exist); kind: 0 = slider, 1 = picker
-/// (param_row draws those two; knob/toggle/meter row kinds do not exist in
-/// v1 param painting — recorded as a § 11.3 amendment).
+/// One recorded painted param row (§ 11.3), from the shared
+/// `fxgui::param_row` renderer. `track` is the owning track (hosted params
+/// windows are track-scoped; the script-only master chain has no hosted
+/// rows). `kind` is [`PARAM_KIND_SLIDER`] or [`PARAM_KIND_PICKER`]. `norm`
+/// is the post-edit value in 0..=1 (log-aware for sliders, choice position
+/// for pickers).
 #[derive(Clone, Copy, Debug)]
 pub struct VmParam {
     pub track: u16,
@@ -1837,8 +1830,6 @@ pub struct OverlayVm {
     pub dense: bool,
     pub params: Vec<VmParam>,
     pub master: VmMaster,
-    /// Bumped once per build — the "built once per frame" pin asserts it.
-    pub gen: u64,
 }
 
 /// One track's six recorded rects (the builder input, § 11.2).
@@ -1868,15 +1859,6 @@ impl Default for TrackRects {
 /// The VM builder input — plain data, no App/Engine references (theme/
 /// stays decoupled; ui.rs collects the inputs).
 pub struct VmInput<'a> {
-    pub n_tracks: usize,
-    /// Per-track color as already painted (unmultiplied RGBA).
-    pub colors: &'a [[u8; 4]],
-    /// Per-track flags (VmTrack::F_* bits).
-    pub flags: &'a [u8],
-    /// Per-track (fader, gain, pan) normalized 0..1.
-    pub norms: &'a [(f32, f32, f32)],
-    /// Per-track recorded rects.
-    pub rects: &'a [TrackRects],
     /// Per-track sidechain send masks (Engine::sc_send).
     pub sc: &'a [u128],
     /// Per-track route destination masks + master flags (Engine::
@@ -1886,13 +1868,12 @@ pub struct VmInput<'a> {
     /// v358: per-track OR of the per-effect SC pick masks (the slot-level
     /// sidechain listeners — what `sc_slot_listeners` reads).
     pub slot_sc: &'a [u128],
-    pub master: VmMaster,
 }
 
 /// Build the edge list from the REAL routing topology (§ 11.3): SC sends
 /// (src → dst, kind Sc) + master-bound routes (src → EDGE_MASTER, kind
-/// Master). Capped at [`MAX_EDGES`]; `truncated` reports the cap hit (the
-/// caller echoes a warning — never silent).
+/// Master). Capped at [`MAX_EDGES`]; `truncated` reports the cap hit (pin
+/// `v331_vm_edges_follow_engine`). The production caller does not echo it yet.
 pub fn build_edges(input: &VmInput, n: usize) -> (Vec<VmEdge>, bool) {
     let mut out: Vec<VmEdge> = Vec::new();
     let mut truncated = false;
@@ -2213,10 +2194,6 @@ fn eval_bool(ex: &expr::Ex, ctx: &BindCtx) -> Result<bool, String> {
     }
 }
 
-fn col32(c: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
-}
-
 // ---------------------------------------------------------------------------
 // The paint pass (§ 11.2 layers; § 11.5 clip contract).
 // ---------------------------------------------------------------------------
@@ -2250,8 +2227,8 @@ pub struct OverlayFrame<'a> {
     /// Paint-time label copies for `source: "anchor"` text (track surfaces
     /// only); None = those prims drop (row-18 shape).
     pub labels: Option<&'a [String]>,
-    /// Protected rects — an element whose L2 anchor union overlaps one is
-    /// dropped (the conservative v1 form of the clip contract).
+    /// Visible base text/control footprints to exclude from L2 paint.
+    /// The resolver's protected-name check (row 19) is independent.
     pub protected: &'a [Rect],
     /// v383: paint-time slot-name copies for per-effect SC cable labels:
     /// `(src track, dst track, effect name)` — one row per script slot of
@@ -2263,6 +2240,12 @@ pub struct OverlayFrame<'a> {
     /// while it is docked / hidden, every visible floating window) occlude
     /// the Foreground canvas layer — `covering_window_rects`.
     pub mixer_win: Option<Id>,
+    /// v820: the egui `Id` of the MASTER OUT window / the PARAMETERS window
+    /// (None = none exists). The L1 window-side surfaces paint INTO their
+    /// owner window's own layer while it is a visible float, so egui orders
+    /// them with the window (see `l1_layer`).
+    pub master_win: Option<Id>,
+    pub params_win: Option<Id>,
 }
 
 /// One edge label queued for the declutter pass (v383).
@@ -2297,6 +2280,8 @@ pub struct PaintStats {
     /// v383: edge labels queued by the cable elements; the declutter pass
     /// at the end of `paint` sorts them hot-first and paints the survivors.
     pending: Vec<PendingLabel>,
+    // Reused for shapes split by protected footprints; no per-shape allocation.
+    canvas_clips: Vec<Rect>,
     /// The first runtime failure message of the pass (once-per-activation
     /// status echo material; None = clean).
     pub first_diag: Option<String>,
@@ -2359,7 +2344,7 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
         }
         paint_element(frame, el, &mut stats);
     }
-    // --- L2: canvas elements (Foreground layer; clip = anchor union) -----
+    // --- L2: canvas elements (Foreground; effective clip minus base ink) ---
     // v358 (ANALOG-2): L2 YIELDS to an open popup/menu — the Foreground
     // canvas paints above popups (the same order), and the Route/SC
     // popups are the authoritative routing editor: a cable must never
@@ -2402,15 +2387,18 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
 /// Foreground layer — the theme's own L2 layer has no Area state and the
 /// tooltip order is separate, so neither lands here).
 fn open_popup_rects(ctx: &Context) -> Vec<Rect> {
-    if !egui::Popup::is_any_open(ctx) {
-        return Vec::new();
-    }
+    // v890: the drag-patch cable chooser is an `open_bool` Popup — NOT
+    // memory-tracked, so `is_any_open` stays false while it is up. It is a
+    // visible Foreground area like any menu: collect it regardless.
+    let any_open = egui::Popup::is_any_open(ctx);
     let l2 = Id::new("slooper-theme-l2");
+    let chooser = Id::new("cable_chooser");
     ctx.memory(|m| {
         m.areas()
             .visible_layer_ids()
             .into_iter()
             .filter(|l| l.order == Order::Foreground && l.id != l2)
+            .filter(|l| any_open || l.id == chooser)
             .filter_map(|l| m.area_rect(l.id))
             .filter(|r| r.is_finite() && r.width() > 1.0 && r.height() > 1.0)
             .collect()
@@ -2487,7 +2475,7 @@ fn iteration_hits_popup(el: &Element, ctx: &BindCtx, union: Rect, popups: &[Rect
 /// placed HOT-FIRST (a cable of the selected / hovered track claims its
 /// label before any other), then in element order; a label is dropped
 /// when its plate would overlap an already-placed label's plate, would
-/// touch an open popup, or does not fit wholly inside its clip (a
+/// touch an open popup or protected ink, or does not fit wholly inside its clip (a
 /// half-visible label reads as garbage). Never moved, never shrunk — a
 /// dropped label degrades to the bare (still readable) cable.
 fn flush_edge_labels(frame: &OverlayFrame, stats: &mut PaintStats) {
@@ -2532,6 +2520,7 @@ fn flush_edge_labels(frame: &OverlayFrame, stats: &mut PaintStats) {
         let fits = l.clip.contains_rect(plate);
         if !fits
             || hits_popup(&stats.popups, plate)
+            || frame.protected.iter().any(|r| r.intersects(plate))
             || placed.iter().any(|q| q.expand(LABEL_GAP).intersects(plate))
         {
             stats.labels_dropped += 1;
@@ -2614,24 +2603,34 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
     // v338: Per::Tracks joins the iteration families — one iteration per
     // VM track (the per-track decoration family; an anchor's `"=$track"`
     // track binding rides the same index).
-    let iterations: Vec<IterBind> = match el.per {
-        Per::Once => vec![(None, None)],
-        Per::Edges => frame
-            .vm
-            .edges
-            .iter()
-            .map(|e| (Some((e.src, e.dst, e.kind)), None))
-            .collect(),
-        Per::Cables => frame
-            .vm
-            .edges
-            .iter()
-            .filter(|e| e.kind != EDGE_KIND_MASTER || e.dst != EDGE_MASTER)
-            .map(|e| (Some((e.src, e.dst, e.kind)), None))
-            .collect(),
-        Per::Tracks => (0..frame.vm.tracks.len())
-            .map(|t| (None, Some(t as u16)))
-            .collect(),
+    // v910: `Per::Once` borrows a stack slot — no per-element Vec.
+    let once: [IterBind; 1] = [(None, None)];
+    let owned: Vec<IterBind>;
+    let iterations: &[IterBind] = match el.per {
+        Per::Once => &once,
+        Per::Edges => {
+            owned = frame
+                .vm
+                .edges
+                .iter()
+                .map(|e| (Some((e.src, e.dst, e.kind)), None))
+                .collect();
+            &owned
+        }
+        Per::Cables => {
+            owned = frame
+                .vm
+                .edges
+                .iter()
+                .filter(|e| e.kind != EDGE_KIND_MASTER || e.dst != EDGE_MASTER)
+                .map(|e| (Some((e.src, e.dst, e.kind)), None))
+                .collect();
+            &owned
+        }
+        Per::Tracks => {
+            owned = (0..frame.vm.tracks.len()).map(|t| (None, Some(t as u16))).collect();
+            &owned
+        }
     };
     // v358: `clip: "mixer.view"` swaps the clip for the recorded mixer
     // panel rect (a slack loop bulges outside its jack rects).
@@ -2650,7 +2649,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             }
         }
     };
-    for (iter, track_idx) in iterations {
+    for &(iter, track_idx) in iterations {
         let mut ctx = BindCtx {
             vm: frame.vm,
             iter,
@@ -2673,7 +2672,9 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             }
         }
         // anchors → points + the clip rect
-        let mut rects: Vec<Rect> = Vec::new();
+        // anchors are capped at 2 (see BindCtx.anchors): fixed array, no Vec.
+        let mut rects_a: [Rect; 2] = [Rect::NOTHING; 2];
+        let mut n_rects = 0usize;
         let mut failed = false;
         for (i, a) in el.anchors.iter().enumerate() {
             let track = match &a.track {
@@ -2728,70 +2729,35 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             if i == 0 {
                 ctx.anchor_track = track;
             }
-            rects.push(r);
+            if n_rects < 2 {
+                rects_a[n_rects] = r;
+                n_rects += 1;
+            }
         }
         if failed {
             continue;
         }
-        // Clip: L1 = the first anchor's surface rect; L2 = the union, and
-        // an element whose union overlaps a protected rect is DROPPED
-        // (conservative v1 form of "minus every protected rect").
-        let clip = if el.layer == Layer::Surface {
-            panel_clip.unwrap_or(rects[0])
-        } else {
-            let mut u = rects[0];
-            for r in &rects[1..] {
-                u = u.union(*r);
-            }
-            if frame.protected.iter().any(|p| p.intersects(u)) {
-                note_drop(
-                    stats,
-                    format!(
-                        "overlay element \"{}\": anchor union overlaps a protected surface",
-                        el.id
-                    ),
-                );
-                continue;
-            }
-            panel_clip.unwrap_or(u)
-        };
+        let rects = &rects_a[..n_rects];
+        let canvas = el.layer == Layer::Canvas;
+        let union = if canvas { rects.iter().fold(rects[0], |u, r| u.union(*r)) } else { rects[0] };
+        let clip = panel_clip.unwrap_or(union);
         // v383: the geometric popup yield — see `paint`.
-        if el.layer == Layer::Canvas && !stats.popups.is_empty() {
-            let mut u = rects[0];
-            for r in &rects[1..] {
-                u = u.union(*r);
-            }
-            if iteration_hits_popup(el, &ctx, u, &stats.popups) {
-                continue;
-            }
+        if canvas && !stats.popups.is_empty() && iteration_hits_popup(el, &ctx, union, &stats.popups) {
+            continue;
         }
         // The layer painter: L1 rides the surface's own layer (panel
         // surfaces on Background, window surfaces on Middle — the § 11.2
         // amendment), L2 on Foreground (the dock-ghost precedent).
         let lid = match el.layer {
-            Layer::Surface => {
-                let window_side = matches!(
-                    el.anchors[0].surface,
-                    "mixer.strip"
-                    | "mixer.strip_jack"
-                    | "mixer.column_jack"
-                    | "master.meter"
-                    | "master.fader"
-                    | "param.row"
-                );
-                if window_side {
-                    LayerId::new(Order::Middle, Id::new("slooper-theme-l1"))
-                } else {
-                    LayerId::new(Order::Background, Id::new("slooper-theme-l1"))
-                }
-            }
+            Layer::Surface => l1_layer(frame, el.anchors[0].surface),
             Layer::Canvas => LayerId::new(Order::Foreground, Id::new("slooper-theme-l2")),
         };
         let mut p = frame.ctx.layer_painter(lid);
         p.set_clip_rect(clip);
+        let protected = if canvas { frame.protected } else { &[] };
         let mut drew_any = false;
         for prim in &el.prims {
-            if paint_prim(frame, prim, &ctx, &mut p, stats) {
+            if paint_prim(frame, prim, &ctx, &p, stats, protected) {
                 drew_any = true;
             }
         }
@@ -2799,6 +2765,56 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             stats.drawn += 1;
         }
     }
+}
+
+/// v820: the layer an L1 surface element paints into.
+///
+/// Window-side surfaces (mixer strips/jack plates, master meter/fader,
+/// param rows) used to ride ONE area-less `Order::Middle` layer, which egui
+/// draws after EVERY window area — so a floating window stacked over the
+/// mixer showed the plates punched through it (v421 fixed only the L2
+/// canvas layer). Now such an element paints into its OWNER window's own
+/// layer while that window is a visible float: egui's layer stack then
+/// occludes it exactly like the window's own widgets (partial overlaps
+/// included), and the window's close/collapse/dock simply removes it.
+/// While the owner is docked/hidden the surface lives in a panel, so it
+/// goes to the `Background` l1 layer — below every floating window.
+///
+/// v1056 (card t_b0be63af): the mix-page surfaces join the same routing —
+/// `mixer.head` (the column-header identity tape) and `mixer.column` (the
+/// walnut end cheeks) are the SAME window's surfaces (the column view OF
+/// the mixer window). Without them the tape/cheeks rode `Background`
+/// under a floated mixer window and never showed (the docked strip tape
+/// always did — `mixer.strip` was window_side).
+fn l1_layer(frame: &OverlayFrame, surface: &str) -> LayerId {
+    let owner = match surface {
+        "mixer.strip" | "mixer.strip_jack" | "mixer.column_jack" | "mixer.head" | "mixer.column" => {
+            frame.mixer_win
+        }
+        "master.meter" | "master.fader" => frame.master_win,
+        "param.row" => frame.params_win,
+        _ => None,
+    };
+    let window_side = matches!(
+        surface,
+        "mixer.strip"
+            | "mixer.strip_jack"
+            | "mixer.column_jack"
+            | "mixer.head"
+            | "mixer.column"
+            | "master.meter"
+            | "master.fader"
+            | "param.row"
+    );
+    if window_side {
+        if let Some(id) = owner {
+            let lid = LayerId::new(Order::Middle, id);
+            if frame.ctx.memory(|m| m.areas().visible_layer_ids().contains(&lid)) {
+                return lid;
+            }
+        }
+    }
+    LayerId::new(Order::Background, Id::new("slooper-theme-l1"))
 }
 
 /// The recorded rect of one anchor (None = hidden/absent → row 18).
@@ -2826,17 +2842,64 @@ fn anchor_rect(g: &AnchorGeom, a: &Anchor, track: Option<u16>) -> Option<Rect> {
     }
 }
 
+/// Emit each shape once if its visible bounds miss protected paint. For
+/// overlaps, subtract from a single scissor, then reuse the same shape in
+/// the disjoint surviving scissors (no re-evaluation or altered geometry).
+fn paint_shape(p: &egui::Painter, shape: Shape, protected: &[Rect], clips: &mut Vec<Rect>) -> bool {
+    if !protected.is_empty() {
+        let visible = p.clip_rect().intersect(shape.visual_bounding_rect().expand(1.0 / p.pixels_per_point()));
+        if visible.is_positive() && protected.iter().any(|r| r.intersects(visible)) {
+            clips.clear();
+            clips.push(visible);
+            for protect in protected {
+                let len = clips.len();
+                for i in (0..len).rev() {
+                    let r = clips[i];
+                    let hole = r.intersect(*protect);
+                    if !hole.is_positive() {
+                        continue;
+                    }
+                    clips.swap_remove(i);
+                    clips.extend([
+                        r.with_max_y(hole.top()),
+                        r.with_min_y(hole.bottom()),
+                        r.with_min_y(hole.top()).with_max_y(hole.bottom()).with_max_x(hole.left()),
+                        r.with_min_y(hole.top()).with_max_y(hole.bottom()).with_min_x(hole.right()),
+                    ].into_iter().filter(Rect::is_positive));
+                }
+                // Cap draw amplification even for a viewport-sized shape
+                // crossing many controls. Drop this shape, never the mask.
+                if clips.len() > MAX_PRIMS_PER_ELEMENT || clips.is_empty() {
+                    return false;
+                }
+            }
+            if let Some((last, rest)) = clips.split_last() {
+                for r in rest {
+                    p.with_clip_rect(*r).add(shape.clone());
+                }
+                p.with_clip_rect(*last).add(shape);
+                return true;
+            }
+            return false;
+        }
+    }
+    p.add(shape);
+    true
+}
+
 /// Paint one primitive; true when a shape landed. Eval failures degrade
 /// the PRIM (skip + count the drop once per element via the caller).
 fn paint_prim(
     frame: &OverlayFrame,
     prim: &Prim,
     ctx: &BindCtx,
-    p: &mut egui::Painter,
+    p: &egui::Painter,
     stats: &mut PaintStats,
+    protected: &[Rect],
 ) -> bool {
     let n = |ex: &expr::Ex| eval_num(ex, ctx);
-    let c = |ex: &expr::Ex| eval_col(ex, ctx).map(col32);
+    let c = |ex: &expr::Ex| eval_col(ex, ctx).map(expr::to_color32);
+    let mut add = |shape| paint_shape(p, shape, protected, &mut stats.canvas_clips);
     match prim {
         Prim::Rect { x, y, w, h, radius, fill, stroke_w, stroke } => {
             // v419: size first (`sel($is_slot, 8*kc, 0.0)` zero-width plugs
@@ -2851,11 +2914,11 @@ fn paint_prim(
             }
             let Ok(fill) = c(fill) else { return false };
             let r = Rect::from_min_size(Pos2::new(x as f32, y as f32), Vec2::new(w as f32, h as f32));
-            p.add(Shape::rect_filled(r, CornerRadius::same(radius.clamp(0.0, 127.0) as u8), fill));
+            let mut drew = add(Shape::rect_filled(r, CornerRadius::same(radius.clamp(0.0, 127.0) as u8), fill));
             if let Some(s) = stroke {
                 if *stroke_w > 0.0 {
                     if let Ok(sc) = c(s) {
-                        p.add(Shape::rect_stroke(
+                        drew |= add(Shape::rect_stroke(
                             r,
                             CornerRadius::same(radius.clamp(0.0, 127.0) as u8),
                             Stroke::new(*stroke_w, sc),
@@ -2864,7 +2927,7 @@ fn paint_prim(
                     }
                 }
             }
-            true
+            drew
         }
         Prim::Line { x0, y0, x1, y1, width, color } => {
             let (Ok(a), Ok(b), Ok(cc), Ok(d), Ok(col)) =
@@ -2875,11 +2938,10 @@ fn paint_prim(
             if ![a, b, cc, d].iter().all(|v| v.is_finite()) {
                 return false;
             }
-            p.add(Shape::line_segment(
+            add(Shape::line_segment(
                 [Pos2::new(a as f32, b as f32), Pos2::new(cc as f32, d as f32)],
                 Stroke::new(*width, col),
-            ));
-            true
+            ))
         }
         Prim::Circle { cx, cy, r, fill, stroke_w, stroke } => {
             // v419: the radius is the cheap early-out — the cable theme's
@@ -2898,15 +2960,13 @@ fn paint_prim(
             let mut drew = false;
             if let Some(f) = fill {
                 if let Ok(fc) = c(f) {
-                    p.add(Shape::circle_filled(center, rr as f32, fc));
-                    drew = true;
+                    drew |= add(Shape::circle_filled(center, rr as f32, fc));
                 }
             }
             if let Some(s) = stroke {
                 if *stroke_w > 0.0 {
                     if let Ok(sc) = c(s) {
-                        p.add(Shape::circle_stroke(center, rr as f32, Stroke::new(*stroke_w, sc)));
-                        drew = true;
+                        drew |= add(Shape::circle_stroke(center, rr as f32, Stroke::new(*stroke_w, sc)));
                     }
                 }
             }
@@ -2921,8 +2981,7 @@ fn paint_prim(
             if pts.len() < 2 {
                 return false;
             }
-            p.add(Shape::line(pts, Stroke::new(*width, col)));
-            true
+            add(Shape::line(pts, Stroke::new(*width, col)))
         }
         Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, width, color } => {
             // v358: the width is a binding — a failed/non-finite eval
@@ -2953,8 +3012,7 @@ fn paint_prim(
                 Pos2::new(cx1v as f32, cy1v as f32),
                 Pos2::new(d as f32, e as f32),
             );
-            p.add(Shape::line(pts, Stroke::new(wv, col)));
-            true
+            add(Shape::line(pts, Stroke::new(wv, col)))
         }
         Prim::Polyline { pts, width, color, closed } => {
             let Ok(col) = c(color) else { return false };
@@ -2972,8 +3030,7 @@ fn paint_prim(
             if out.len() < 2 {
                 return false;
             }
-            p.add(Shape::line(out, Stroke::new(*width, col)));
-            true
+            add(Shape::line(out, Stroke::new(*width, col)))
         }
         Prim::Text { x, y, source, text, size, color, align, plate, plate_stroke } => {
             // v383: the dense-frame label gate runs BEFORE any expression is
@@ -3031,15 +3088,15 @@ fn paint_prim(
                 TextAlign::Center => origin - gs * 0.5,
                 TextAlign::MidLeft => Pos2::new(origin.x, origin.y - gs.y * 0.5),
             };
+            let mut drew = false;
             if let Some(fill) = plate.as_ref().and_then(|e| c(e).ok()) {
                 let pr = Rect::from_min_size(at - Vec2::new(LABEL_PAD_X, LABEL_PAD_Y), gs + Vec2::new(LABEL_PAD_X, LABEL_PAD_Y) * 2.0);
-                p.add(Shape::rect_filled(pr, CornerRadius::same(3), fill));
+                drew |= add(Shape::rect_filled(pr, CornerRadius::same(3), fill));
                 if let Some(sc) = plate_stroke.as_ref().and_then(|e| c(e).ok()) {
-                    p.add(Shape::rect_stroke(pr, CornerRadius::same(3), Stroke::new(1.0, sc), egui::StrokeKind::Inside));
+                    drew |= add(Shape::rect_stroke(pr, CornerRadius::same(3), Stroke::new(1.0, sc), egui::StrokeKind::Inside));
                 }
             }
-            p.galley(at, galley, col);
-            true
+            drew | (!galley.is_empty() && add(Shape::galley(at, galley, col)))
         }
         Prim::Image { x, y, w, h, src, fit } => {
             let (Ok(px), Ok(py), Ok(pw), Ok(ph)) = (n(x), n(y), n(w), n(h)) else { return false };
@@ -3050,9 +3107,10 @@ fn paint_prim(
             match load_asset(frame.ctx, src) {
                 Some(tex) => {
                     let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    let mut drew = false;
                     match fit {
                         Fit::Stretch => {
-                            p.image(tex, r, full_uv, Color32::WHITE);
+                            drew |= add(Shape::image(tex, r, full_uv, Color32::WHITE));
                         }
                         Fit::Fit => {
                             // Letterbox inside r (the image's own aspect is
@@ -3061,7 +3119,7 @@ fn paint_prim(
                                 let s = (r.width() / iw as f32).min(r.height() / ih as f32);
                                 let sz = Vec2::new(iw as f32 * s, ih as f32 * s);
                                 let rr = Rect::from_center_size(r.center(), sz);
-                                p.image(tex, rr, full_uv, Color32::WHITE);
+                                drew |= add(Shape::image(tex, rr, full_uv, Color32::WHITE));
                             }
                         }
                         Fit::Tile => {
@@ -3086,7 +3144,7 @@ fn paint_prim(
                                                     (cell.height() / ih as f32).min(1.0),
                                                 ),
                                             );
-                                            p.image(tex, cell, uv, Color32::WHITE);
+                                            drew |= add(Shape::image(tex, cell, uv, Color32::WHITE));
                                             drawn += 1;
                                         }
                                         xx += iw as f32;
@@ -3096,12 +3154,12 @@ fn paint_prim(
                             }
                         }
                     }
-                    true
+                    drew
                 }
                 None => {
                     // Row 20: decode failure / missing / oversize → flat
                     // fill + diagnostic (never a silent hole).
-                    p.add(Shape::rect_filled(r, CornerRadius::ZERO, Color32::DARK_GRAY));
+                    add(Shape::rect_filled(r, CornerRadius::ZERO, Color32::DARK_GRAY));
                     note_drop(stats, format!("overlay image \"{src}\": decode failed — flat fill"));
                     false
                 }
@@ -3163,51 +3221,121 @@ pub(crate) fn cubic_points(a: Pos2, c0: Pos2, c1: Pos2, b: Pos2) -> Vec<Pos2> {
 #[derive(Clone)]
 struct AssetEntry {
     tex: Option<egui::TextureId>,
+    /// The OWNING handle (v960): egui frees a texture when its last
+    /// `TextureHandle` drops, so the cache must hold one for as long as it
+    /// serves the bare `tex` id — a handle left local to `decode_asset`
+    /// freed the image the frame it was uploaded (painted once, then
+    /// "Failed to find texture" forever). Handles are Clone/retain-counted.
+    #[allow(dead_code)] // RAII only: dropping it frees the texture
+    keep: Option<egui::TextureHandle>,
     size: (u32, u32),
     bytes: u64,
+    /// v1014 (card t_6006be3b): the file's (mtime_ns, len) at the last
+    /// stat; `(0, 0)` = absent then. Hot reload edits PNGs on disk while
+    /// the 1 Hz poll only stats the `.theme.jsonc`, so an entry is only
+    /// valid while its stamp matches a fresh stat — otherwise the image
+    /// (and a cached MISS) would never refresh without a restart.
+    stamp: (u64, u64),
 }
 
 thread_local! {
     static ASSETS: RwLock<HashMap<(String, String), AssetEntry>> =
         RwLock::new(HashMap::new());
-    /// Per-theme decoded-byte budget (§ 11.5: ≤ 4 MiB TOTAL PER THEME).
+    /// Per-theme decoded-byte budget (§ 11.5: ≤ 4 MiB TOTAL PER THEME,
+    /// charged as w*h*4 RGBA bytes per image since v1019 — the compressed
+    /// file length never counts against it).
+    /// v1014: credit is RECLAIMED when a stamped entry re-decodes, so a
+    /// re-saved image cannot stack on the old texture's bytes.
     static ASSET_BUDGETS: RwLock<HashMap<String, u64>> = RwLock::new(HashMap::new());
 }
 
-/// The active theme's asset, decoded + uploaded once (None = missing /
-/// oversize / decode failure — the caller flat-fills, row 20).
-fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
+/// The file's (mtime_ns, len) identity, `(0, 0)` when absent/not a file.
+/// Nanos (not `stamp_of`'s whole seconds): a same-length save inside one
+/// second must still be seen.
+fn asset_stamp(path: &std::path::Path) -> (u64, u64) {
+    std::fs::metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            (mt, m.len())
+        })
+        .unwrap_or((0, 0))
+}
+
+/// v1014: reclaim a stale entry's budget credit BEFORE re-decode (the map
+/// never shrinks on its own otherwise — a repeatedly-edited theme would
+/// eventually hit the 4 MiB cap with live textures long gone).
+fn reclaim_asset_budget(theme: &str, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    ASSET_BUDGETS.with(|b| {
+        let mut b = b.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(used) = b.get_mut(theme) {
+            *used = used.saturating_sub(bytes);
+        }
+    });
+}
+
+/// Test-only view of a theme's decoded-byte budget (v1014 pin: the credit
+/// is reclaimed on re-decode, never stacked).
+#[cfg(test)]
+pub(super) fn asset_budget_for_test(theme: &str) -> u64 {
+    ASSET_BUDGETS
+        .with(|b| b.read().ok().and_then(|m| m.get(theme).copied()))
+        .unwrap_or(0)
+}
+
+/// The active theme's asset, decoded + uploaded once per file stamp
+/// (None = missing / oversize / decode failure — the caller flat-fills,
+/// row 20). v1014: every call re-stats the file; an unchanged stamp serves
+/// the cache, a changed one (edit / add / delete) re-decodes.
+pub(super) fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
     let theme = crate::theme::active_id()?;
     // Defense in depth: the resolver validated the name; re-check before
     // ANY path touches the fs (chained single-component joins — W14 law).
     if !valid_image_name(name) {
         return None;
     }
-    if let Some(e) = ASSETS
-        .with(|a| a.read().ok()?.get(&(theme.clone(), name.to_string())).cloned())
-    {
-        return e.tex;
-    }
     let dir = crate::theme::default_dir().join(&theme).join(name);
-    let entry = match std::fs::metadata(&dir) {
-        Ok(md) if md.is_file() && md.len() <= MAX_IMAGE_BYTES => {
-            match std::fs::File::open(&dir) {
-                Ok(mut f) => {
-                    use std::io::Read;
-                    let mut buf: Vec<u8> = Vec::new();
-                    if f.by_ref().take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf).is_ok()
-                        && buf.len() as u64 <= MAX_IMAGE_BYTES
-                    {
-                        decode_asset(ctx, &theme, name, &buf)
-                    } else {
-                        AssetEntry { tex: None, size: (0, 0), bytes: 0 }
-                    }
-                }
-                Err(_) => AssetEntry { tex: None, size: (0, 0), bytes: 0 },
-            }
+    let stamp = asset_stamp(&dir);
+    let cached = ASSETS
+        .with(|a| a.read().ok()?.get(&(theme.clone(), name.to_string())).cloned());
+    if let Some(e) = &cached {
+        if e.stamp == stamp {
+            return e.tex;
         }
-        _ => AssetEntry { tex: None, size: (0, 0), bytes: 0 },
+        // Stale (edited / deleted / replaced): the old entry's credit goes
+        // back before the re-decode below.
+        reclaim_asset_budget(&theme, e.bytes);
+    }
+    let mut entry = if stamp.1 > 0 && stamp.1 <= MAX_IMAGE_BYTES {
+        match std::fs::File::open(&dir) {
+            Ok(mut f) => {
+                use std::io::Read;
+                let mut buf: Vec<u8> = Vec::new();
+                if f.by_ref().take(MAX_IMAGE_BYTES + 1).read_to_end(&mut buf).is_ok()
+                    && buf.len() as u64 <= MAX_IMAGE_BYTES
+                {
+                    decode_asset(ctx, &theme, name, &buf)
+                } else {
+                    AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) }
+                }
+            }
+            Err(_) => AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) },
+        }
+    } else {
+        // Absent, or oversize (row 20): cached MISS — now stamp-keyed, so a
+        // later add/edit is seen again (v1014).
+        AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) }
     };
+    entry.stamp = stamp;
     if entry.tex.is_some() {
         ASSET_BUDGETS.with(|b| {
             let mut b = b.write().unwrap_or_else(|p| p.into_inner());
@@ -3224,27 +3352,34 @@ fn load_asset(ctx: &Context, name: &str) -> Option<egui::TextureId> {
 fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntry {
     let reader = image::ImageReader::new(std::io::Cursor::new(buf)).with_guessed_format();
     let Ok(reader) = reader else {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     // PNG only (§ 11.5); dimensions capped BEFORE the decode work.
     if !matches!(reader.format(), Some(image::ImageFormat::Png)) {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
     let Ok((w, h)) = reader.into_dimensions() else {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     if w == 0 || h == 0 || w > MAX_IMAGE_PX || h > MAX_IMAGE_PX {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
-    // The combined per-theme budget (row 20 shape on overflow).
+    // The combined per-theme budget (row 20 shape on overflow). v1019
+    // (card t_547c0839): the budget charges DECODED RGBA bytes (w*h*4 —
+    // known here, BEFORE the decode work), never the compressed FILE
+    // length: a flat 2048x2048 PNG compresses ~1000:1, so file-byte
+    // accounting admitted 48 of them under the documented 4 MiB cap =
+    // 768 MiB of RGBA + ~0.7 s of GUI-thread decode. Dims are capped at
+    // MAX_IMAGE_PX above, so the u64 product cannot overflow.
+    let decoded = w as u64 * h as u64 * 4;
     let used = ASSET_BUDGETS
         .with(|b| b.read().ok()?.get(theme).copied())
         .unwrap_or(0);
-    if used + buf.len() as u64 > MAX_THEME_IMAGE_BYTES {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+    if used + decoded > MAX_THEME_IMAGE_BYTES {
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     }
     let Ok(img) = image::load_from_memory_with_format(buf, image::ImageFormat::Png) else {
-        return AssetEntry { tex: None, size: (0, 0), bytes: 0 };
+        return AssetEntry { tex: None, keep: None, size: (0, 0), bytes: 0, stamp: (0, 0) };
     };
     let rgba = img.to_rgba8();
     let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
@@ -3257,8 +3392,13 @@ fn decode_asset(ctx: &Context, theme: &str, name: &str, buf: &[u8]) -> AssetEntr
     );
     AssetEntry {
         tex: Some(handle.id()),
+        keep: Some(handle),
         size: (w, h),
-        bytes: buf.len() as u64,
+        // v1019: the DECODED bytes charged above — the reclaim path
+        // subtracts this same unit, so charge and record must match.
+        bytes: decoded,
+        // v1014: the caller stamps this with the file's (mtime_ns, len).
+        stamp: (0, 0),
     }
 }
 
@@ -3335,7 +3475,7 @@ pub fn skin_paint(
                     p.add(Shape::rect_filled(
                         rect,
                         CornerRadius::same((*radius).clamp(0.0, 32.0) as u8),
-                        col32(fc),
+                        expr::to_color32(fc),
                     ));
                 }
                 if let (Some(s), true) = (stroke, *width > 0.0) {
@@ -3343,7 +3483,7 @@ pub fn skin_paint(
                         p.add(Shape::rect_stroke(
                             rect,
                             CornerRadius::same((*radius).clamp(0.0, 32.0) as u8),
-                            Stroke::new(*width, col32(sc)),
+                            Stroke::new(*width, expr::to_color32(sc)),
                             egui::StrokeKind::Inside,
                         ));
                     }
@@ -3420,11 +3560,11 @@ pub fn skin_paint(
             labels: None,
             protected: &[],
             edge_slots: &[],
-            mixer_win: None,
+            mixer_win: None, master_win: None, params_win: None,
         };
         let mut stats = PaintStats::default();
         for prim in &skin.paint {
-            paint_prim(&frame, prim, &ctxb, &mut p, &mut stats);
+            paint_prim(&frame, prim, &ctxb, &p, &mut stats, &[]);
         }
     }
     // indicator — from the SAME normalized value the base widget uses.

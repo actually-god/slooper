@@ -31,6 +31,9 @@
 // input into the +/-4 clamp and poisoning the loop (v125 pin found it).
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use level_history::{DbPlot, History, PeakCapture, Peaks, Rgba};
+
 const NPARAMS: usize = 11;
 const P_TIME: usize = 0; //   5..2000 ms
 const P_FB: usize = 1; //    0..0.95
@@ -70,28 +73,38 @@ struct St {
     c_hi: f64,
 }
 
+struct Delay {
+    dsp: St,
+    history: History,
+    capture: PeakCapture,
+}
+
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 44100.0 } else { sample_rate };
-    Box::into_raw(Box::new(St {
-        sr,
-        buf: vec![0.0f32; MAXD],
-        widx: 0,
-        lp: 0.0,
-        hp_x: 0.0,
-        hp_y: 0.0,
-        dry_env: 0.0,
-        dt: 0.32 * sr,
-        slew_k: 1.0 - (-core::f64::consts::TAU * 50.0 / sr).exp(),
-        k_tone: f64::NAN,
-        c_lo: 0.5,
-        k_hpcut: f64::NAN,
-        c_hi: 0.5,
-    })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Delay {
+        dsp: St {
+            sr,
+            buf: vec![0.0f32; MAXD],
+            widx: 0,
+            lp: 0.0,
+            hp_x: 0.0,
+            hp_y: 0.0,
+            dry_env: 0.0,
+            dt: 0.32 * sr,
+            slew_k: 1.0 - (-core::f64::consts::TAU * 50.0 / sr).exp(),
+            k_tone: f64::NAN,
+            c_lo: 0.5,
+            k_hpcut: f64::NAN,
+            c_hi: 0.5,
+        },
+        history: History::new(),
+        capture: PeakCapture::new(sr),
+    })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
     if !state.is_null() {
-        drop(unsafe { Box::from_raw(state as *mut St) });
+        drop(unsafe { Box::from_raw(state.cast::<Delay>()) });
     }
 }
 
@@ -159,7 +172,12 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let state = state.cast::<Delay>();
+    // Only the atomic history is shared with the GUI. Never borrow the
+    // entire instance mutably while the GUI can hold that field.
+    let s = unsafe { &mut (*state).dsp };
+    let history = unsafe { &(*state).history };
+    let capture = unsafe { &mut (*state).capture };
     let time = unsafe { *params.add(P_TIME) } as f64;
     let fb = unsafe { *params.add(P_FB) } as f64;
     let tone = unsafe { *params.add(P_TONE) } as f64;
@@ -181,6 +199,7 @@ extern "C" fn process_st(
         s.hp_x = 0.0;
         s.hp_y = 0.0;
         s.dry_env = 0.0;
+        capture.record(history, Peaks::default);
         unsafe { *out_r = 0.0 };
         return 0.0;
     }
@@ -255,14 +274,22 @@ extern "C" fn process_st(
     // the right channel at mix=0, and dry content still leaked into R
     // even at mix=1.0 (the opposite of the header's promise above).
     let dm = 1.0 - mix;
-    let ol = (mid + side) * dm + wet_l * mix * out;
-    let orv = (mid - side) * dm + wet_r * mix * out;
+    let wet_out_l = wet_l * mix * out;
+    let wet_out_r = wet_r * mix * out;
+    let ol = (mid + side) * dm + wet_out_l;
+    let orv = (mid - side) * dm + wet_out_r;
     if !(ol.is_finite() && orv.is_finite()) {
         s.lp = 0.0;
         s.hp_y = 0.0;
+        capture.record(history, Peaks::default);
         unsafe { *out_r = 0.0 };
         return 0.0;
     }
+    capture.record(history, || Peaks {
+        output: wet_out_l.abs().max(wet_out_r.abs()) as f32,
+        gain_reduction_db: if duckg < 1.0 { -dsp::db(duckg as f32) } else { 0.0 },
+        ..Peaks::default()
+    });
     unsafe { *out_r = orv.clamp(-4.0, 4.0) as f32 };
     ol.clamp(-4.0, 4.0) as f32
 }
@@ -338,4 +365,115 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+// Same opaque trace colors as the compressor canvas. WCAG contrast vs the
+// canvas bed, stock dark panel, and stock light panel, in that order.
+const AXIS: Rgba = rgb(126, 133, 151); // 4.86 / 4.67 / 3.48 : 1
+const LEFT: Rgba = rgb(93, 142, 192);  // 5.20 / 5.00 / 3.24 : 1
+const RIGHT: Rgba = rgb(157, 117, 190); // 4.89 / 4.69 / 3.46 : 1
+const WET: Rgba = rgb(126, 149, 120);  // 5.51 / 5.30 / 3.06 : 1
+const DUCK: Rgba = rgb(199, 117, 80);  // 5.20 / 4.99 / 3.25 : 1
+const GRID: Rgba = rgb(104, 112, 129); // 3.61 / 3.46 / 4.68 : 1
+
+const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<History>())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // The bridge keeps the instance alive through destroy.
+    let history = *unsafe { Box::from_raw(gui.cast::<*const History>()) };
+    if let Some(history) = unsafe { history.as_ref() } {
+        history.set_open(false);
+    }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+fn tap_preview(api: &GuiApiV1, frame: &GuiFrameV1, [left, right, top, bottom]: [f32; 4]) {
+    const TAPS: usize = 6;
+    let Some(plot) = DbPlot::new([left, top, right - left, bottom - top], [-60.0, 0.0]) else { return; };
+    let param = |i| (api.get_param)(api.ctx, i as u32);
+    let cap_ms = ((MAXD - 4) as f64 * 1000.0 / frame.sample_rate.max(1.0)) as f32;
+    let period = param(P_TIME).max(5.0).min(2000.0).min(cap_ms);
+    let right_delay = (period * (1.0 + param(P_PP).clamp(0.0, 1.0))).min(cap_ms);
+    let fb = param(P_FB).clamp(0.0, 0.95);
+
+    // The graph is the requested steady-state geometry, not a captured IR.
+    // The ring repeats every left-tap period; the right read is offset
+    // within that repeat. Tone, saturation and duck can change actual level.
+    let last = (TAPS - 1) as f32 * period + right_delay;
+    let rough_tick = (last / 4.0).max(5.0);
+    let decade = 10.0f32.powf(rough_tick.log10().floor());
+    let tick = [1.0, 2.0, 5.0, 10.0].into_iter().map(|v| v * decade)
+        .find(|&v| v >= rough_tick).unwrap_or(rough_tick);
+    let x_at = |ms: f32| left + (right - left) * ms / (4.0 * tick);
+    plot.draw_grid(api, [4, 2], GRID);
+    caption(api, 10.0, top - 16.0, 0, AXIS, c"Nominal echo taps");
+    caption(api, right - 58.0, top - 16.0, 2, LEFT, c"Left");
+    caption(api, right, top - 16.0, 2, RIGHT, c"Right");
+    caption(api, left - 6.0, top, 2, AXIS, c"dB rel");
+    caption(api, left - 6.0, bottom, 2, AXIS, c"-60");
+    for i in 0..=4 {
+        let ms = i as f32 * tick;
+        let (align, x) = if i == 0 { (0, left) } else if i == 4 { (2, right) } else { (1, x_at(ms)) };
+        if let Ok(text) = std::ffi::CString::new(format!("{ms:.0} ms")) {
+            caption(api, x, bottom + 11.0, align, AXIS, &text);
+        }
+    }
+    let decay = dsp::db(fb);
+    // Paint right wider first so coincident stereo taps are both visible.
+    for (first, width, [r, g, b, a]) in [(right_delay, 4.0, RIGHT), (period, 1.7, LEFT)] {
+        for i in 0..TAPS {
+            let db = i as f32 * decay;
+            if db <= -60.0 { break; }
+            let x = x_at(first + i as f32 * period);
+            let y = top + (bottom - top) * (-db / 60.0);
+            (api.line)(api.ctx, x, bottom, x, y, width, r, g, b, a);
+        }
+    }
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (history, frame, api) = unsafe { (&(*state.cast::<Delay>()).history, &*frame, &*api) };
+    unsafe { *gui.cast::<*const History>() = history; }
+    history.set_open(true);
+
+    let [left, right] = [51.0, frame.width - 12.0];
+    // Separate axes: the preview is elapsed time after an impulse, while
+    // the live trace is recorded time ending at the last processed bucket.
+    tap_preview(api, frame, [left, right, 33.0, 84.0]);
+    let [top, bottom] = [135.0, frame.height - 21.0];
+    let Some(plot) = DbPlot::new([left, top, right - left, bottom - top], [-60.0, 0.0]) else { return; };
+    caption(api, 10.0, top - 16.0, 0, AXIS, c"dBFS / dB");
+    caption(api, left + 28.0, top - 16.0, 0, WET, c"Wet level");
+    caption(api, right, top - 16.0, 2, DUCK, c"Duck");
+    for (frac, text) in [(0.0, c"0"), (0.5, c"-30"), (1.0, c"-60")] {
+        caption(api, left - 6.0, top + frac * (bottom - top), 2, AXIS, text);
+    }
+    caption(api, left, bottom + 11.0, 0, AXIS, c"3 s ago");
+    caption(api, right, bottom + 11.0, 2, AXIS, c"Now");
+    plot.draw_grid(api, [3, 2], GRID);
+    plot.draw_history(api, &history.snapshot(), [None, Some(WET), None, Some(DUCK)]);
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 226.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }

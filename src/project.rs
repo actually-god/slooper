@@ -193,6 +193,13 @@ pub struct ProjQuantize {
     pub auto: bool,
     /// Timeline loop toggle.
     pub loop_tl: bool,
+    /// v920: the custom `1/N` quantize pick riding the project (None =
+    /// the built-in `q_sub` row is the grid). Absent in every older file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q_custom: Option<u32>,
+    /// v920: the custom `1/N` snap pick riding the project (see `q_custom`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_custom: Option<u32>,
 }
 
 /// The full `.slooper` document.
@@ -242,10 +249,17 @@ pub struct Project {
     /// Per-project on top of the Settings default: loading a project
     /// re-publishes the tuning, saving writes what the app currently
     /// plays. See config.rs twin.
-    #[serde(default = "crate::config::default_edo_n_pub")]
+    #[serde(default = "crate::config::default_edo_n")]
     pub edo_n: u32,
-    #[serde(default = "crate::config::default_edo_root_pub")]
+    #[serde(default = "crate::config::default_edo_root")]
     pub edo_root: u8,
+    /// v1055 (card t_fbce4948): the program's A4 reference in Hz
+    /// (default 440.0 — the shipped standard). Per-project on top of the
+    /// Settings default, like the EDO pair: loading re-publishes the
+    /// reference, saving writes what the app currently plays. See the
+    /// config.rs twin.
+    #[serde(default = "crate::config::default_a4_ref")]
+    pub a4_ref: f64,
     /// v29 R7: MIDI bindings to values (mixer / plugin controls) —
     /// per-project, managed from the automation manager's bindings rack.
     #[serde(default)]
@@ -342,6 +356,8 @@ impl Project {
     }
 
     /// v422: set the project default tempo-follow mode, keeping the sections.
+    /// v730: test-only (zero production callers — the UI sets follow per clip).
+    #[cfg(test)]
     pub fn set_follow_default(&mut self, f: crate::tempo::Follow) {
         let secs = self.tempo.take().map(|t| t.sections).unwrap_or_default();
         self.tempo = Self::pack_tempo(secs, f);
@@ -431,7 +447,7 @@ pub fn save(path: &Path, pr: &Project) -> Result<(), String> {
         serde_json::to_string_pretty(&fixed)
     }
     .map_err(|e| e.to_string())?;
-    std::fs::write(path, s).map_err(|e| format!("{}: {e}", path.display()))
+    crate::paths::write_atomic(path, s.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 pub fn load(path: &Path) -> Result<Project, String> {
@@ -496,6 +512,34 @@ mod tests {
     use super::*;
     use crate::config::SamplerMapSave;
 
+    #[test]
+    fn v740_project_save_replaces_and_loads() {
+        let dir = std::env::temp_dir().join(format!("slooper-v740-roundtrip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.slooper");
+        std::fs::write(&path, b"old content").unwrap();
+        save(&path, &sample()).unwrap();
+        assert_eq!(load(&path).unwrap().name, "demo");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v740_project_save_injected_failure_preserves_previous_file() {
+        let dir = std::env::temp_dir().join(format!("slooper-v740-fail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("existing.slooper");
+        let original = b"previous project bytes";
+        std::fs::write(&path, original).unwrap();
+        let err = crate::paths::write_atomic_with(&path, b"new bytes", || {
+            Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "injected ENOSPC"))
+        });
+        assert!(err.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "tmp must be cleaned up");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn sample() -> Project {
         Project {
             n_tracks: Some(16),
@@ -514,6 +558,8 @@ mod tests {
                 snap_sub: 2,
                 auto: true,
                 loop_tl: false,
+                q_custom: None,
+                snap_custom: None,
             },
             playhead: 12_345,
             dirs: Vec::new(),
@@ -564,6 +610,7 @@ mod tests {
             track_bend_ranges: vec![],
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
 
             value_binds: Vec::new(),
             drum: None,
@@ -824,6 +871,8 @@ mod tests {
                 snap_sub: 4,
                 auto: false,
                 loop_tl: false,
+                q_custom: None,
+                snap_custom: None,
             },
             dirs: Vec::new(),
             playhead: 0,
@@ -856,6 +905,7 @@ mod tests {
             track_bend_ranges: Vec::new(),
             edo_n: crate::tune::EDO_DEFAULT_N,
             edo_root: crate::tune::EDO_DEFAULT_ROOT,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
             value_binds: Vec::new(),
             drum: None,
             drum_kits: Vec::new(),
@@ -911,6 +961,8 @@ mod tests {
                 snap_sub: 4,
                 auto: false,
                 loop_tl: false,
+                q_custom: None,
+                snap_custom: None,
             },
             dirs: Vec::new(),
             playhead: 0,
@@ -924,6 +976,7 @@ mod tests {
             track_bend_ranges: vec![0, 5],
             edo_n: 19,
             edo_root: 62,
+            a4_ref: crate::tune::A4_DEFAULT_HZ,
             value_binds: Vec::new(),
             drum: None,
             drum_kits: Vec::new(),
@@ -1067,6 +1120,67 @@ mod tests {
             "legacy project defaults to standard tuning"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v1055 (card t_fbce4948): the A4 reference rides the project file —
+    /// save/load round-trips it; a pre-v1055 project (key stripped)
+    /// defaults to the 440 standard.
+    #[test]
+    fn v1055_ref_persist_project_file() {
+        let dir = std::env::temp_dir().join(format!("v1055-a4proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a4.slooper");
+        let mut pr = sample();
+        pr.a4_ref = 415.0;
+        save(&p, &pr).expect("save");
+        let back = load(&p).expect("load");
+        assert_eq!(back.a4_ref.to_bits(), 415.0f64.to_bits(), "A4 round-trip");
+        let s = serde_json::to_string(&pr).unwrap();
+        let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
+        j.as_object_mut().unwrap().remove("a4_ref");
+        let older = dir.join("older.slooper");
+        std::fs::write(&older, j.to_string()).unwrap();
+        let legacy = load(&older).expect("pre-v1055 file loads");
+        assert_eq!(
+            legacy.a4_ref.to_bits(),
+            crate::tune::A4_DEFAULT_HZ.to_bits(),
+            "legacy project defaults to the 440 standard"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v985_edo_serde_defaults_only_the_missing_field() {
+        for (missing, expected) in [
+            ("edo_n", (crate::tune::EDO_DEFAULT_N, 69)),
+            ("edo_root", (19, crate::tune::EDO_DEFAULT_ROOT)),
+        ] {
+            // An explicit root round-trips: the same fixture minus a field
+            // cannot hide an unrelated field behind a skipped test.
+            for root in [0, 69, 60] {
+                let cfg = crate::config::Config { edo_n: 19, edo_root: root, ..Default::default() };
+                let mut pr = sample();
+                (pr.edo_n, pr.edo_root) = (19, root);
+                let cfg: crate::config::Config =
+                    serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+                let pr: Project =
+                    serde_json::from_value(serde_json::to_value(pr).unwrap()).unwrap();
+                assert_eq!((cfg.edo_n, cfg.edo_root), (19, root), "Config root {root}");
+                assert_eq!((pr.edo_n, pr.edo_root), (19, root), "Project root {root}");
+            }
+            let cfg = crate::config::Config { edo_n: 19, edo_root: 69, ..Default::default() };
+            let mut pr = sample();
+            (pr.edo_n, pr.edo_root) = (19, 69);
+            let mut cfg_json = serde_json::to_value(cfg).unwrap();
+            let mut pr_json = serde_json::to_value(pr).unwrap();
+            assert!(cfg_json.as_object_mut().unwrap().remove(missing).is_some());
+            assert!(pr_json.as_object_mut().unwrap().remove(missing).is_some());
+            let cfg: crate::config::Config = serde_json::from_value(cfg_json).unwrap();
+            let pr: Project = serde_json::from_value(pr_json).unwrap();
+            assert_eq!((cfg.edo_n, cfg.edo_root), expected, "Config without {missing}");
+            assert_eq!((pr.edo_n, pr.edo_root), expected, "Project without {missing}");
+        }
     }
 
     /// v219 (CLIP-XF, card t_9fa8e8ad AC2): a pre-v219 file (no fields)
@@ -1231,6 +1345,7 @@ mod tests {
             params: vec![0.0, -3.0],
             bypass: false,
             sc_srcs: Vec::new(),
+            sc_duck_amount: 0.0,
         }];
         let txt2 = serde_json::to_string(&pr2).unwrap();
         let back2: Project = serde_json::from_str(&txt2).unwrap();

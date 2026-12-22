@@ -31,6 +31,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use crate::hosttransport::HostTransport;
+use crate::hosttransport::{V2Time, V3Sent};
+
 /// Fixed processing granularity handed to plugins (samples).
 pub const VST_BLOCK: usize = 512;
 /// Upper bound on tracked parameters per plugin. Surge XT alone
@@ -233,6 +236,18 @@ pub trait StageEntry: Send + Sync {
     fn has_sc_bus(&self) -> bool {
         false
     }
+    /// v710 (card t_473f1089): the plugin's REPORTED processing latency in
+    /// samples at the open sample rate — VST2 `AEffect.initialDelay`, VST3
+    /// `IAudioProcessor::getLatencySamples`, CLAP `clap_plugin_latency.get`.
+    /// Read ONCE at open (control thread); the audio thread never calls
+    /// plugin code for it. Offline renders compensate it (feed `L` extra
+    /// zeros, discard the first `L` output samples) so a lookahead plugin
+    /// lands sample-aligned with the dry path; live clip playback reads the
+    /// track's clips `L` samples ahead (v790, `Proc::pdc_leads`), and only
+    /// the live monitor REPORTS it (docs/LATENCY.md). Default 0 = scripts.
+    fn latency_samples(&self) -> u32 {
+        0
+    }
     fn set_param(&self, index: usize, value: f32);
     fn set_param_rt(&self, index: usize, value: f32);
     /// v60: factory program ("patch") names in plugin order. Snapshot
@@ -322,6 +337,17 @@ pub trait StageEntry: Send + Sync {
     fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         let _ = sc;
         self.process(input, output);
+    }
+    /// v520 (card t_d2de8ad2): the host transport the NEXT `process*` call
+    /// runs under — playing flag, tempo, time signature and timeline
+    /// position at `input[0]` of that call. Hosted plugins render
+    /// tempo-synced LFOs / delays / arps from it (VST2 `getTime`, VST3
+    /// `ProcessContext` via the runner ring, CLAP `clap_event_transport`);
+    /// before v520 nothing pushed it and every plugin ran at a fixed
+    /// 120 BPM 4/4. Audio thread only, like `process`. Default no-op:
+    /// entries with no transport consumer (mocks, scripts) ignore it.
+    fn set_transport(&self, t: &HostTransport) {
+        let _ = t;
     }
     /// v401 (card t_8497ae2e): true when this hosted plugin tunes PER NOTE
     /// (a VST3 plugin advertising `kTuningTypeID` note expression). The EDO
@@ -442,7 +468,7 @@ pub fn bend_rescale(raw14: u16, range: u8) -> u16 {
 /// the v33 wire already forwards CCs; VST3 defines no universal native
 /// bend-range parameter, raw MIDI RPN is the portable path) and CLAP
 /// (raw MIDI events).
-pub(crate) fn rpn0_burst(ch: u8, range: u8) -> [[u8; 3]; 6] {
+fn rpn0_burst(ch: u8, range: u8) -> [[u8; 3]; 6] {
     let b = 0xB0 | (ch & 0x0F);
     [
         [b, 101, 0],
@@ -848,6 +874,9 @@ impl StageEntry for RtStageEntry {
     fn has_editor(&self) -> bool {
         RtStageEntry::has_editor(self)
     }
+    fn latency_samples(&self) -> u32 {
+        self.latency
+    }
     fn set_param(&self, index: usize, value: f32) {
         RtStageEntry::set_param(self, index, value)
     }
@@ -875,6 +904,14 @@ impl StageEntry for RtStageEntry {
     }
     fn process_with_sc(&self, input: &[f32], sc: &[f32], output: &mut [f32]) {
         RtStageEntry::process_sc(self, input, sc, output)
+    }
+    fn set_transport(&self, t: &HostTransport) {
+        if !t.valid() {
+            return;
+        }
+        // SAFETY: audio-thread-only access to `state` (see `flush`).
+        let s = unsafe { &mut *self.state.get() };
+        s.tp = Some(*t);
     }
     fn note_tuning(&self) -> bool {
         self.note_tuning
@@ -1120,7 +1157,7 @@ pub fn scan(dirs: &[PathBuf]) -> Vec<VstEntry> {
 /// `skip_bridged = true` for local scans — instantiating a Wine wrapper
 /// from a unit test risks aborting the process, see below — and `false`
 /// for fixtures that must prove sidecar discovery works).
-pub fn scan_with(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
+fn scan_with(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
     // v37: CRASH-ISOLATED SCAN. One hostile vendor module killed EVERY
     // user-facing scan of this machine (OB-Xf's probe SIGSEGVs the whole
     // process — and because ~/.clap sorts after ~/.vst3, one bad VST3
@@ -1137,7 +1174,7 @@ pub fn scan_with(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
 /// v310: the scan's identity key for a path — `canonicalize` (resolves
 /// symlinked scan roots), verbatim fallback when the path cannot resolve.
 /// Same recipe as the editor-probe `probe_key`.
-pub(crate) fn scan_canon_key(p: &Path) -> PathBuf {
+fn scan_canon_key(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
@@ -1598,7 +1635,7 @@ fn bridge_needs32(p: &Path) -> bool {
 
 /// True when probing/loading `p` would dlopen a yabridge chainloader —
 /// i.e. drag Wine into THIS process.
-pub fn is_wine_bridged(p: &Path) -> bool {
+fn is_wine_bridged(p: &Path) -> bool {
     // W6: yabridge is a Linux-only mechanism — on Windows nothing is ever
     // Wine-bridged, which keeps every bridge path in scan/open inert.
     if cfg!(windows) {
@@ -1988,7 +2025,7 @@ fn probe_vst3_inner(path: &Path) -> VstEntry {
 /// ALSO declares an audio input (Analog Lab V: external audio through
 /// its engine) is only caught by the flag — the old `inputs == 0` rule
 /// shelved it as an effect and hid it from the synth picker.
-pub fn vst2_is_instrument(flags: i32, inputs: i32) -> bool {
+fn vst2_is_instrument(flags: i32, inputs: i32) -> bool {
     (flags & (1 << 8)) != 0 || inputs == 0
 }
 
@@ -2005,7 +2042,12 @@ fn probe_vst2_inner(path: &Path) -> VstEntry {
     if let Some(cached) = cached_entry(path) {
         return cached;
     }
-    let probed = vst2::host::PluginLoader::load(path, Arc::new(Mutex::new(StubHost)))
+    let probed = vst2::host::PluginLoader::load(
+        path,
+        Arc::new(Mutex::new(StubHost {
+            time: Arc::new(V2Time::default()),
+        })),
+    )
         .map(|mut l| l.instance());
     match probed {
         Ok(Ok(inst)) => {
@@ -2655,7 +2697,7 @@ impl Default for VstParamDesc {
 /// v74: map a plugin-reported unit string to the kit's `SLOOPER_UNIT_*`
 /// code. Exact-ish text match (case-insensitive, trimmed); anything the
 /// kit cannot render stays 0 and rides through as raw `unit_text`.
-pub fn unit_code_from_text(text: &str) -> u32 {
+fn unit_code_from_text(text: &str) -> u32 {
     use crate::fx::{
         SLOOPER_UNIT_BEATS, SLOOPER_UNIT_DB, SLOOPER_UNIT_HZ, SLOOPER_UNIT_MS,
         SLOOPER_UNIT_PERCENT, SLOOPER_UNIT_SAMPLES, SLOOPER_UNIT_SEMITONES,
@@ -2680,7 +2722,7 @@ pub fn unit_code_from_text(text: &str) -> u32 {
 /// values (crate docs: 0 = continuous, 1 = toggle, n = n+1 values).
 /// Saturate at the picker cap so a runaway plugin cannot build a giant
 /// combo; above the cap the knob still snaps by `steps` minus sampling.
-pub(crate) fn vst3_steps_from_report(step_count: i32) -> u32 {
+fn vst3_steps_from_report(step_count: i32) -> u32 {
     if step_count < 1 {
         return 0;
     }
@@ -2717,7 +2759,7 @@ pub(crate) fn sample_step_labels(
 /// v74: normalized value at the CENTER of discrete position `i` of
 /// `steps` — matches the vst3-host crate's `step_index` bucketing
 /// (`norm*(n+1)` bucketed), whose bucket i spans [i/n, (i+1)/n).
-pub(crate) fn step_center_norm(i: usize, steps: u32) -> f64 {
+fn step_center_norm(i: usize, steps: u32) -> f64 {
     if steps <= 1 {
         return 0.0;
     }
@@ -2727,7 +2769,7 @@ pub(crate) fn step_center_norm(i: usize, steps: u32) -> f64 {
 /// v74: the pure VST3 descriptor mapping (label sampling happens at the
 /// call site — it is the only plugin round trip). `enum_labels` must come
 /// from `sample_step_labels` with the plugin's own `format_parameter`.
-pub(crate) fn desc_from_vst3_param(
+fn desc_from_vst3_param(
     p: &vst3_host::parameters::Parameter,
     enum_labels: Vec<String>,
 ) -> VstParamDesc {
@@ -2762,7 +2804,7 @@ pub(crate) const VST3_K_IS_PROGRAM_CHANGE: u32 = 1 << 15;
 /// in `refresh_program` could reach `NaN as i32` (saturating to 0 on x64
 /// today, unverified-by-construct on other codegen: the UB-cast class
 /// this doctrine closes).
-pub(crate) fn norm_to_program(v: f64, count: usize) -> i32 {
+fn norm_to_program(v: f64, count: usize) -> i32 {
     if count <= 1 || !v.is_finite() {
         return 0;
     }
@@ -2878,6 +2920,9 @@ pub(crate) struct QueuedMidi {
 /// per 512-sample block; this is ~800 blocks' worth) — reaching it means
 /// the plugin stopped consuming, and the overflow is COUNTED, never silent.
 pub(crate) const MIDI_QUEUE_CAP: usize = 8192;
+/// v595: due-event staging pre-sized at open (`deliver`, VST2 `ev_pool` /
+/// `ev_batch`) so the first MIDI block allocates nothing on the RT thread.
+const MIDI_PREALLOC: usize = 256;
 
 /// v227 (card t_4a538e7e): how many consecutive blocks `deliver_midi` may
 /// defer a due run while the VST3 command-ring producer end is contended
@@ -2937,6 +2982,13 @@ struct RtState {
     /// Input samples fed / plugin-rendered since load (the MIDI clock).
     abs_fed: i64,
     abs_processed: i64,
+    /// v520: engine transport pushed for the current call (None until the
+    /// engine first pushes one — then plugins see no time info, as before).
+    tp: Option<HostTransport>,
+    /// v520: VST2 `getTime` cell shared with the loader's StubHost.
+    v2_time: Option<Arc<V2Time>>,
+    /// v520: what the VST3 runner has already been told.
+    v3_sent: V3Sent,
     /// Messages discarded because the queue was full (never silent again:
     /// surfaced through `RtStageEntry::midi_drops`).
     midi_drops: Arc<AtomicU64>,
@@ -3036,6 +3088,8 @@ pub struct RtStageEntry {
     /// v401 (card t_8497ae2e): the plugin advertises VST3 `kTuningTypeID`
     /// note expression (detected once at open) — see [`StageEntry::note_tuning`].
     note_tuning: bool,
+    /// v710: reported processing latency (samples) — read once at open.
+    latency: u32,
 }
 
 /// Raw editor-dispatch handle for a loaded VST2 plugin: just the
@@ -3047,7 +3101,7 @@ unsafe impl Send for Vst2Handle {}
 unsafe impl Sync for Vst2Handle {}
 
 impl Vst2Handle {
-    pub(crate) fn from_instance(inst: &vst2::host::PluginInstance) -> Self {
+    fn from_instance(inst: &vst2::host::PluginInstance) -> Self {
         Self(inst.raw_effect())
     }
     /// v36: the `AEffect` address as a key for the vendored crate's
@@ -3057,7 +3111,7 @@ impl Vst2Handle {
     }
     /// v60: rebuild a handle from [`Self::as_usize`] so a program select
     /// can carry the address into an `on_gui_thread` job.
-    pub(crate) fn from_addr(addr: usize) -> Self {
+    fn from_addr(addr: usize) -> Self {
         Self(addr as *mut vst2::api::AEffect)
     }
     /// Raw `AEffect::dispatcher` call with a VST2 opcode number.
@@ -3177,7 +3231,7 @@ fn lib_cache() -> &'static Mutex<std::collections::BTreeMap<PathBuf, CachedLib>>
 static INSTANTIATIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Instantiations performed so far — observability + test hook.
-#[allow(dead_code)] // the v17 scan-cache pin reads it (v345: was pub)
+#[cfg(test)] // the v17 scan-cache pin reads it (v345: was pub; v595: test-only)
 fn instantiation_count() -> u64 {
     INSTANTIATIONS.load(Ordering::Relaxed)
 }
@@ -3295,7 +3349,7 @@ const IDLE_TICK_MS: u64 = 30;
 static GUI_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 
 /// GUI-thread iterations so far; increases once per pump tick.
-#[allow(dead_code)] // the v16 pump-rate pin reads it (v345: was pub)
+#[cfg(test)] // the v16 pump-rate pin reads it (v345: was pub; v595: test-only)
 fn gui_heartbeat() -> u64 {
     GUI_HEARTBEAT.load(Ordering::Relaxed)
 }
@@ -3528,7 +3582,7 @@ pub fn open_pid(
 /// the one making sound) reaches the live instance on rebuild.
 /// Chunks for VST2 are a no-op: its editor edits the live instance
 /// in place, so there is no second state to carry.
-pub fn open_with_state(
+fn open_with_state(
     path: &Path,
     kind: VstKind,
     sample_rate: u32,
@@ -3795,6 +3849,11 @@ struct RtParts {
     program_param: Option<usize>,
     /// v401: VST3 plugin advertises `kTuningTypeID` per-note tuning.
     note_tuning: bool,
+    /// v520: VST2 only — the cell the loader's StubHost answers `getTime` from.
+    v2_time: Option<Arc<V2Time>>,
+    /// v710: reported processing latency in samples (see
+    /// `StageEntry::latency_samples`).
+    latency: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3810,6 +3869,22 @@ fn assemble(
 ) -> RtStageEntry {
     let last: Vec<f32> = (0..descs.len()).map(|k| params.get(k)).collect();
     let seen_gen = params.generation();
+    // v595 (card t_43745ce4): size the RT MIDI staging HERE (control thread,
+    // open time) so the first event-carrying block never allocates on the
+    // audio thread. Measured before/after in the card comment: first-block
+    // RT allocs VST3 3 -> 0, VST2 18 -> 0 (steady state was already 0).
+    // Only VST2 uses the raw event pool/array; a block carrying more than
+    // MIDI_PREALLOC due events still grows once (documented watermark).
+    let (v2_ev_pool, v2_ev_batch) = if matches!(parts.backend, Backend::V2(_)) {
+        (
+            // SAFETY: a zeroed `api::Event` is the benign null record the
+            // lazy path already pushed.
+            (0..MIDI_PREALLOC).map(|_| Box::new(unsafe { std::mem::zeroed() })).collect(),
+            vec![std::ptr::null_mut(); 2 + MIDI_PREALLOC],
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let midi_drops = Arc::new(AtomicU64::new(0));
     let bend_range = Arc::new(AtomicU8::new(DEFAULT_BEND_RANGE));
     let state = RtState {
@@ -3830,17 +3905,21 @@ fn assemble(
         out_ring: FxRing::with_capacity(RING_CAP),
         echo: FxRing::with_capacity(RING_CAP),
         pending_midi: Vec::with_capacity(256),
-        deliver: Vec::new(),
+        deliver: Vec::with_capacity(MIDI_PREALLOC),
         midi_retries: 0,
         abs_fed: 0,
         abs_processed: 0,
+        tp: None,
+        v2_time: parts.v2_time,
+        v3_sent: V3Sent::default(),
         midi_drops: midi_drops.clone(),
-        ev_pool: Vec::new(),
-        ev_batch: Vec::new(),
+        ev_pool: v2_ev_pool,
+        ev_batch: v2_ev_batch,
         bend: BendMirror::new(bend_range.clone()),
         errors: 0,
     };
     let sc_bus = parts.sc_channels > 0;
+    let latency = parts.latency;
     RtStageEntry {
         state: UnsafeCell::new(state),
         control: Mutex::new(parts.control),
@@ -3859,6 +3938,7 @@ fn assemble(
         bend_range,
         bend_cell,
         note_tuning: parts.note_tuning,
+        latency,
         dead: AtomicBool::new(false),
     }
 }
@@ -4168,6 +4248,9 @@ fn open_v3(
         })
         .unwrap_or(false)
         && probe_note_tuning(&mut plugin, out_ch, sc_ch, sample_rate as f64);
+    // v710: IAudioProcessor::getLatencySamples, read ONCE on the control
+    // thread before the runner takes the plugin.
+    let latency = plugin.latency_samples();
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
@@ -4189,6 +4272,8 @@ fn open_v3(
             program_param: program_param_id
                 .and_then(|pid| descs.iter().position(|d| d.id == pid)),
             note_tuning,
+            v2_time: None,
+            latency,
         },
         params,
         descs,
@@ -4287,8 +4372,16 @@ fn open_v2(
         }
         *last = now;
     };
-    let mut loader = PluginLoader::load(path, Arc::new(Mutex::new(StubHost)))
-        .map_err(|e| format!("load: {e}"))?;
+    // v520: the loader's host answers getTime from this cell; the entry's
+    // RtState holds the other end (the engine pushes via set_transport).
+    let v2_time = Arc::new(V2Time::default());
+    let mut loader = PluginLoader::load(
+        path,
+        Arc::new(Mutex::new(StubHost {
+            time: v2_time.clone(),
+        })),
+    )
+    .map_err(|e| format!("load: {e}"))?;
     lap("dlopen", &mut last);
     let mut inst = loader.instance().map_err(|e| format!("instance: {e}"))?;
     lap("createInstance", &mut last);
@@ -4437,6 +4530,9 @@ fn open_v2(
             program0,
             program_param: None,
             note_tuning: false,
+            v2_time: Some(v2_time),
+            // v710: AEffect.initialDelay (the VST2 latency report).
+            latency: info.initial_delay.max(0) as u32,
         },
         params,
         descs,
@@ -4666,7 +4762,7 @@ impl RtStageEntry {
     /// the message lands at the CURRENT input edge: the exact sample the
     /// next fed audio reaches it (v33; used to be "start of the next
     /// internal block", which smeared fast retriggers).
-    pub fn feed_midi(&self, msg: [u8; 3]) {
+    fn feed_midi(&self, msg: [u8; 3]) {
         // v42: parked bridge — stop queueing messages into a dead library.
         if self.dead.load(Ordering::Relaxed) {
             return;
@@ -4891,6 +4987,10 @@ impl RtStageEntry {
             // v33: deliver this block's due events FIRST — with their true
             // offset inside this block (see `deliver_midi`) — then render.
             self.deliver_midi(s);
+            // v520: this internal block's host transport (the call's pushed
+            // snapshot advanced to the block start — same alignment law as
+            // the side-chain window above).
+            self.apply_transport(s, s.abs_processed - (s.abs_fed - n as i64));
             self.process_block(s);
             s.abs_processed += VST_BLOCK as i64;
             let got = s.stage_ol.len().min(VST_BLOCK);
@@ -5242,6 +5342,31 @@ impl RtStageEntry {
         }
     }
 
+    /// v520: hand the plugin this internal block's host transport. VST2:
+    /// publish to the `getTime` cell. VST3: diff-push through the runner's
+    /// command ring (`try_lock` ONLY — the v227 RT rule; a lost race just
+    /// retries next block). No pushed transport = untouched historic path.
+    fn apply_transport(&self, s: &mut RtState, rel: i64) {
+        let Some(base) = s.tp else {
+            return;
+        };
+        let t = base.at_rel(rel);
+        match &s.backend {
+            Backend::V2(_) => {
+                if let Some(cell) = &s.v2_time {
+                    cell.store(&t);
+                }
+            }
+            Backend::V3(_) => {
+                if let Ok(mut g) = self.control.try_lock() {
+                    if let Some(ctl) = g.as_mut() {
+                        s.v3_sent.push(ctl, &t);
+                    }
+                }
+            }
+        }
+    }
+
     /// One VST_BLOCK-sized plugin call; the mono result lands in
     /// `stage_ol` (downmixed from the plugin's output bus). On error the
     /// block passes silence (and `errors` accumulates for diagnostics).
@@ -5357,14 +5482,20 @@ impl RtStageEntry {
     }
 }
 
-/// Minimal VST2 host: answers identity only. `get_time_info` keeps the
-/// trait default (None), so a hosted VST2 sees NO host transport/tempo —
-/// a known gap, not a design choice (follow-up card t_d2de8ad2: the same
-/// gap exists for VST3 and CLAP). Plugin-initiated automation callbacks are
-/// not consumed; parameter edits reach the host through the cell mirror.
-struct StubHost;
+/// Minimal VST2 host: answers identity and (v520, card t_d2de8ad2) time
+/// info from the engine's pushed transport (`V2Time`) — before v520 the
+/// trait default (None) left every hosted VST2 at a fixed 120 BPM.
+/// Plugin-initiated automation callbacks are not consumed; parameter edits
+/// reach the host through the cell mirror.
+struct StubHost {
+    time: Arc<V2Time>,
+}
 
 impl vst2::host::Host for StubHost {
+    fn get_time_info(&self, _mask: i32) -> Option<vst2::api::TimeInfo> {
+        self.time.read()
+    }
+
     fn get_info(&self) -> (isize, String, String) {
         (
             1,
@@ -5615,14 +5746,18 @@ mod tests {
     }
 
     #[test]
-    fn scan_tolerates_junk_dirs() {
-        // A directory of only unrelated files yields no entries and no
-        // panics.
-        let tmp = std::env::temp_dir();
-        let entries = scan(std::slice::from_ref(&tmp));
-        for e in &entries {
-            assert!(e.path.extension().is_some());
-        }
+    fn v990_scan_tolerates_junk_dirs() {
+        // The scanner walks one level down. Give it only our own junk,
+        // not the test runner's temp root, which may contain real plugins.
+        let dir = w6_temp_dir("junk-scan");
+        let nested = dir.join("notes");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(dir.join("README.txt"), b"not a plugin").unwrap();
+        std::fs::write(nested.join("metadata.json"), b"{}").unwrap();
+
+        let entries = scan(std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(entries.is_empty(), "junk-only scan returned plugins: {entries:?}");
     }
 
     /// v17 pin (Vitalium crash, host side): a `scan()` must NEVER create a
@@ -6972,7 +7107,7 @@ mod tests {
         // the v60 ABI fold this assert is what goes red on the Windows
         // runner: x64 delivers the C 32-bit -1 zero-extended as
         // 4294967295; found by exactly this pin on 2026-11-15).
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         let h = rt.vst2_handle().expect("VST2 handle");
         let addr = h.as_usize();
         let raw = on_gui_thread(move || {
@@ -7047,10 +7182,7 @@ mod tests {
     /// is the contract that makes unique-temp-copy pins hermetic.
     #[test]
     fn v60_vst2_open_resets_program() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v60reset");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (_file, fixture) = w6_vst2_copy("v60reset");
         let a = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("first open: {e}"))
             .entry;
@@ -7090,6 +7222,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("w6-{tag}-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// The v66 VST3 fixture's library file name for this OS.
+    fn v66_lib() -> &'static str {
+        if cfg!(windows) {
+            "v66-vst3.dll"
+        } else {
+            "v66-vst3.so"
+        }
+    }
+
+    /// Hermetic temp copy of the w6 VST2 fixture (the library keeps
+    /// per-path statics, so each pin opens its OWN copy): `(file name,
+    /// copied path)`.
+    fn w6_vst2_copy(tag: &str) -> (&'static str, PathBuf) {
+        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
+        let fixture = w6_temp_dir(tag).join(file);
+        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        (file, fixture)
     }
 
     /// A successfully probed fixture is exactly ONE clean effect row whose
@@ -7751,10 +7902,7 @@ mod tests {
     /// is a per-file static (the v60 hermeticity contract).
     #[test]
     fn v62_program_open_restores_and_refresh() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v62restore");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v62restore");
         let load = open_with_state(
             &fixture,
             VstKind::V2,
@@ -7775,11 +7923,7 @@ mod tests {
         // Refresh adopts plugin truth: dispatch ChangePreset behind the
         // host's back (what the plugin's own editor does), stale cache,
         // then refresh_program() must follow the plugin.
-        let rt = load
-            .entry
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry");
+        let rt = rt(&load.entry);
         let addr = rt.vst2_handle().expect("VST2 handle").as_usize();
         on_gui_thread(move || {
             Vst2Handle::from_addr(addr).dispatch(2, 0, 1, std::ptr::null_mut(), 0.0)
@@ -7916,10 +8060,7 @@ mod tests {
             worst = worst.max((outp[i] - want).abs());
         }
         assert!(worst < 1e-5, "OUT != IN + 0.5*SC per-sample (worst {worst})");
-        let save = e
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry")
+        let save = rt(e)
             .save_state()
             .expect("fixture state save");
         let (in_sum, sc_sum, blocks, sc_blocks) = v261_state(&save).expect("observer payload");
@@ -7949,10 +8090,7 @@ mod tests {
             worst = worst.max((outp[i] - inp[i]).abs());
         }
         assert!(worst < 1e-5, "un-fed SC must leave a pure echo (worst {worst})");
-        let save = e
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry")
+        let save = rt(e)
             .save_state()
             .expect("fixture state save");
         let (in_sum, sc_sum, blocks, sc_blocks) = v261_state(&save).expect("observer payload");
@@ -7967,7 +8105,7 @@ mod tests {
     /// the sc_channels==0 path; the extra arguments are inert).
     #[test]
     fn v261_sc_entry_without_bus_is_unchanged() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let a = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
             .expect("v66 fixture A");
         let b = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
@@ -7992,7 +8130,7 @@ mod tests {
     #[test]
     fn v435_vst3_has_sc_bus_follows_the_activated_bus() {
         let sc = if cfg!(windows) { "v261-sc-vst3.dll" } else { "v261-sc-vst3.so" };
-        let plain = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let plain = v66_lib();
         let a = open(v261_fixture(sc).as_path(), VstKind::V3, 48_000, None).expect("sc fixture");
         let b = open(v66_fixture(plain).as_path(), VstKind::V3, 48_000, None).expect("plain fixture");
         assert!(StageEntry::has_sc_bus(&*a.entry), "SC bus plugin reports a bus");
@@ -8054,7 +8192,7 @@ mod tests {
     /// filter hidden params out of the mirror).
     #[test]
     fn v66_vst3_program_surface_enumerated() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
             .expect("v66 fixture opens");
         let e = &load.entry;
@@ -8083,7 +8221,7 @@ mod tests {
     /// program — the same evidence chain as the v62 VST2 dispatcher pin.
     #[test]
     fn v66_vst3_select_program_reaches_library() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
             .expect("v66 fixture opens");
         let e = &load.entry;
@@ -8098,10 +8236,7 @@ mod tests {
         for _ in 0..4 {
             e.process(&inp, &mut outp);
         }
-        let save = e
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry")
+        let save = rt(e)
             .save_state()
             .expect("fixture state save");
         assert_eq!(
@@ -8117,7 +8252,7 @@ mod tests {
     /// cannot disagree. Out-of-range values leave the plugin's own choice.
     #[test]
     fn v66_vst3_saved_program_restored_at_open() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let load = open_with_state(
             v66_fixture(file).as_path(),
             VstKind::V3,
@@ -8131,11 +8266,7 @@ mod tests {
         )
         .expect("restore open");
         assert_eq!(load.entry.current_program(), Some(2), "cache reflects restore");
-        let save = load
-            .entry
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry")
+        let save = rt(&load.entry)
             .save_state()
             .expect("state save");
         assert_eq!(
@@ -8165,7 +8296,7 @@ mod tests {
     /// the VST2 dispatch read adopts an editor-side ChangePreset.
     #[test]
     fn v66_vst3_editor_relay_adopts_mirror_cell() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
             .expect("v66 fixture opens");
         let e = &load.entry;
@@ -8265,7 +8396,7 @@ mod tests {
             !refresh.contains(concat!("(self.programs.len()", " - 1) as f32")),
             "no inline (len-1) mapping may return to refresh_program"
         );
-        let shared = body_of(src, "pub(crate) fn norm_to_program");
+        let shared = body_of(src, "fn norm_to_program");
         assert!(
             shared.contains(concat!("count <= 1 || ", "!v.is_finite()")),
             "norm_to_program must keep the count<2 + non-finite guard"
@@ -8279,7 +8410,7 @@ mod tests {
     /// every program — writer and reader agree.
     #[test]
     fn v119_refresh_program_vst3_mirror() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
             .expect("v66 fixture opens");
         let e = &load.entry;
@@ -8433,10 +8564,7 @@ mod tests {
         for _ in 0..4 {
             e.process(&inp, &mut outp);
         }
-        let save = e
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry")
+        let save = rt(e)
             .save_state()
             .expect("fixture state save");
         assert_eq!(
@@ -8455,11 +8583,7 @@ mod tests {
     fn v78_vst3_multi_unit_probe_restores_boot_program() {
         let load = open(v78_fixture().as_path(), VstKind::V3, 48_000, None)
             .expect("v78 fixture opens");
-        let save = load
-            .entry
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry")
+        let save = rt(&load.entry)
             .save_state()
             .expect("state save");
         assert_eq!(
@@ -8489,11 +8613,7 @@ mod tests {
         )
         .expect("restore open");
         assert_eq!(load.entry.current_program(), Some(1), "cache reflects restore");
-        let save = load
-            .entry
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry")
+        let save = rt(&load.entry)
             .save_state()
             .expect("state save");
         assert_eq!(
@@ -8661,15 +8781,12 @@ mod tests {
     /// A second bend on the SAME channel must add no burst.
     #[test]
     fn v103_vst2_rpn0_observed_at_plugin() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v103rpn");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v103rpn");
         let load = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("{file} opens: {e}"));
         let e = &load.entry;
         e.set_bend_range(7);
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         assert_eq!(rt.v2_probe(9000), 0, "fresh instance has seen no CC6 yet");
         let inp = vec![0.0f32; 1024]; // two VST_BLOCKs
         let mut outp = vec![0.0f32; 1024];
@@ -8697,19 +8814,142 @@ mod tests {
         assert_eq!(e.midi_drops(), 0, "the burst never overflows the queue");
     }
 
+    /// v520 (card t_d2de8ad2): the transport the engine pushes through
+    /// `StageEntry::set_transport` for a given tempo / signature.
+    fn v520_tp(playing: bool, bpm: f64, num: u32, den: u32) -> HostTransport {
+        HostTransport {
+            playing,
+            bpm,
+            num,
+            den,
+            sample_rate: 48_000.0,
+            pos_samples: 0,
+            pos_q: 0.0,
+            bar_start_q: 0.0,
+            bar_number: 0,
+        }
+    }
+
+    fn v520_open_vst2(tag: &str) -> VstLoad {
+        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
+        let dir = w6_temp_dir(tag);
+        let fixture = dir.join(file);
+        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        open(&fixture, VstKind::V2, 48_000, None).unwrap_or_else(|e| panic!("{file} opens: {e}"))
+    }
+
+    /// Parse the v520 transport fixture's state payload (envelope as v261:
+    /// component_len == 64, then 8 x i64 at offset 28): [tempo_milli,
+    /// sig_num, sig_den, playing, ppq_milli, blocks, null_ctx, state].
+    fn v520_state(save: &[u8]) -> Option<[i64; 8]> {
+        if save.len() < 92 || &save[0..16] != b"VST3HOST_STATE\0\0" {
+            return None;
+        }
+        if u32::from_le_bytes(save[20..24].try_into().ok()?) != 64 {
+            return None;
+        }
+        let mut o = [0i64; 8];
+        for (k, v) in o.iter_mut().enumerate() {
+            *v = i64::from_le_bytes(save[28 + 8 * k..36 + 8 * k].try_into().ok()?);
+        }
+        Some(o)
+    }
+
+    fn v520_vst3_obs(e: &Arc<dyn StageEntry>) -> [i64; 8] {
+        let save = rt(e)
+            .save_state()
+            .expect("fixture state save");
+        v520_state(&save).expect("v520 observer payload")
+    }
+
+    /// v520 VST3: the runner's `ProcessContext` kept AudioConfig's 120 BPM
+    /// 4/4 (RtControl::set_tempo / set_time_signature / set_playing had
+    /// ZERO callers). Pushed transport must land in the plugin's context:
+    /// tempo, signature, playing, and a ppq that advances per block.
+    /// Negative control first: before any push the plugin sees the vendor
+    /// default (120 BPM 4/4) — the exact bug.
+    #[test]
+    fn v520_vst3_host_tempo_reaches_plugin() {
+        let file = if cfg!(windows) { "v520-tp-vst3.dll" } else { "v520-tp-vst3.so" };
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v520").join(file);
+        assert!(p.is_file(), "v520 fixture missing: {} (run scripts/porting/v520_build_fixtures.sh)", p.display());
+        let load = open(p.as_path(), VstKind::V3, 48_000, None).expect("v520 fixture opens");
+        let e = &load.entry;
+        let inp = vec![0.0f32; 1024]; // two VST_BLOCKs
+        let mut outp = vec![0.0f32; 1024];
+        e.process(&inp, &mut outp);
+        let o = v520_vst3_obs(e);
+        assert!(o[5] >= 2, "fixture processed blocks (vacuity guard) {o:?}");
+        assert_eq!(o[0], 120_000, "no push = the vendor default 120 BPM (the bug)");
+        assert_eq!((o[1], o[2]), (4, 4), "no push = 4/4");
+        // Push 90 BPM 3/4 playing from timeline 0.
+        e.set_transport(&v520_tp(true, 90.0, 3, 4));
+        e.process(&inp, &mut outp);
+        let o = v520_vst3_obs(e);
+        assert_eq!(o[0], 90_000, "tempo 90 BPM reached the plugin (not 120) {o:?}");
+        assert_eq!((o[1], o[2]), (3, 4), "signature reached the plugin");
+        assert_eq!(o[3], 1, "playing flag");
+        assert_eq!(o[4], 16, "ppq at the 2nd internal block = 512 samples @ 90 BPM");
+        // A tempo + signature change + stop reaches the plugin next call.
+        e.set_transport(&v520_tp(false, 137.0, 7, 8));
+        e.process(&inp, &mut outp);
+        let o = v520_vst3_obs(e);
+        assert_eq!(o[0], 137_000, "tempo change reached the plugin {o:?}");
+        assert_eq!((o[1], o[2]), (7, 8));
+        assert_eq!(o[3], 0, "stopped transport reads not-playing");
+        // Idle placeholder is refused: tempo unchanged.
+        e.set_transport(&HostTransport::idle());
+        e.process(&inp, &mut outp);
+        assert_eq!(v520_vst3_obs(e)[0], 137_000, "idle never overwrites a real tempo");
+    }
+
+    /// v520 VST2: a hosted plugin asking `getTime` must read the PROJECT
+    /// tempo / signature / playing flag the engine pushed — not the
+    /// pre-v520 null (every plugin fell back to 120 BPM). Negative
+    /// control first: with NO push the fixture's getTime answers null.
+    #[test]
+    fn v520_vst2_host_tempo_reaches_plugin() {
+        let load = v520_open_vst2("v520v2");
+        let e = &load.entry;
+        let rt = rt(e);
+        let inp = vec![0.0f32; 1024]; // two VST_BLOCKs
+        let mut outp = vec![0.0f32; 1024];
+        e.process(&inp, &mut outp);
+        assert!(rt.v2_probe(9015) >= 2, "fixture processed blocks (vacuity guard)");
+        assert!(rt.v2_probe(9014) >= 2, "unpushed transport = getTime null (historic)");
+        assert_eq!(rt.v2_probe(9009), 0, "no tempo ever observed before a push");
+        // Push 90 BPM 3/4 playing: the plugin must see exactly that.
+        e.set_transport(&v520_tp(true, 90.0, 3, 4));
+        e.process(&inp, &mut outp);
+        assert_eq!(rt.v2_probe(9009), 90_000, "tempo 90 BPM reached the plugin (not 120)");
+        assert_eq!(rt.v2_probe(9010), 3, "signature numerator");
+        assert_eq!(rt.v2_probe(9011), 4, "signature denominator");
+        assert_eq!(rt.v2_probe(9012), 1, "playing flag");
+        // Second internal block starts 512 samples in: 512*90/(60*48000) q.
+        assert_eq!(rt.v2_probe(9013), 16, "ppq advanced to the internal block start");
+        // A tempo change reaches the plugin on the next call.
+        e.set_transport(&v520_tp(false, 137.0, 7, 8));
+        e.process(&inp, &mut outp);
+        assert_eq!(rt.v2_probe(9009), 137_000, "tempo change reached the plugin");
+        assert_eq!(rt.v2_probe(9010), 7);
+        assert_eq!(rt.v2_probe(9011), 8);
+        assert_eq!(rt.v2_probe(9012), 0, "stopped transport reads not-playing");
+        // The idle snapshot (bpm 0) is refused: tempo stays 137.
+        e.set_transport(&HostTransport::idle());
+        e.process(&inp, &mut outp);
+        assert_eq!(rt.v2_probe(9009), 137_000, "idle placeholder never overwrites a real tempo");
+    }
+
     /// Range changes must RE-ANNOUNCE: eager ch0 burst at the next block
     /// head, and the per-channel mask reset means every channel's NEXT
     /// bend carries the new value first (race-free for channels 1..15).
     #[test]
     fn v103_vst2_rpn_resent_after_range_change() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v103chg");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v103chg");
         let load = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("{file} opens: {e}"));
         let e = &load.entry;
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         let inp = vec![0.0f32; 1024];
         let mut outp = vec![0.0f32; 1024];
         // Block 1, untouched range: the default ±2 is announced on init.
@@ -8745,14 +8985,11 @@ mod tests {
     /// one-call-per-block event batch (process_inner's VST2 arm).
     #[test]
     fn v104_vst2_poly_at_observed_at_plugin() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v104poly");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v104poly");
         let load = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("{file} opens: {e}"));
         let e = &load.entry;
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         assert_eq!(rt.v2_probe(9004), 0, "fresh instance has seen no 0xA0");
         assert_eq!(rt.v2_probe(9005), -1, "no poly-AT note recorded yet");
         assert_eq!(rt.v2_probe(9006), -1, "no poly-AT pressure yet");
@@ -8783,14 +9020,11 @@ mod tests {
     /// plugins drop earlier batches).
     #[test]
     fn v115_vst2_burst_beyond_old_cap_delivers_every_event() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v115burst");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v115burst");
         let load = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("{file} opens: {e}"));
         let e = &load.entry;
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         let inp = vec![0.0f32; VST_BLOCK * 2];
         let mut outp = vec![0.0f32; VST_BLOCK * 2];
         // Fresh-instance reset (req 5): BOTH probes read 0 right after
@@ -8817,14 +9051,11 @@ mod tests {
     /// (batch 150 — not 64, not 300), the next block the remainder.
     #[test]
     fn v115_vst2_beyond_cap_partition_stays_time_ordered() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v115span");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v115span");
         let load = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("{file} opens: {e}"));
         let e = &load.entry;
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         let inp = vec![0.0f32; VST_BLOCK];
         let mut outp = vec![0.0f32; VST_BLOCK];
         e.process(&inp, &mut outp); // absorb the init RPN burst
@@ -8883,11 +9114,11 @@ mod tests {
     /// plumbing-control).
     #[test]
     fn v165_vst3_unmapped_bend_cc_at_arrive_as_raw_midi() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
             .expect("v66 fixture opens");
         let e = &load.entry;
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         let inp = vec![0.0f32; VST_BLOCK];
         let mut outp = vec![0.0f32; VST_BLOCK];
         // Block 0: bare process — the v103 wire's eager ch0 RPN0 burst
@@ -8941,11 +9172,11 @@ mod tests {
     /// delivery is same-value/idempotent.
     #[test]
     fn v165_vst3_program_change_keeps_the_parameter_route() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
             .expect("v66 fixture opens");
         let e = &load.entry;
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         let inp = vec![0.0f32; VST_BLOCK];
         let mut outp = vec![0.0f32; VST_BLOCK];
         e.process_with_midi(&inp, &mut outp, &[(4, [0xC3, 2, 0])]); // PC ch3 prog 2
@@ -8963,14 +9194,10 @@ mod tests {
     /// carries an all-zero observer block (per-instance counters).
     #[test]
     fn v165_vst3_state_stream_prefix_unchanged() {
-        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let file = v66_lib();
         let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
             .expect("v66 fixture opens");
-        let rt = load
-            .entry
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry");
+        let rt = rt(&load.entry);
         let save = rt.save_state().expect("fixture state save");
         assert_eq!(v66_state(&save), Some(0), "program/level prefix intact");
         let obs = v165_midi_state(&save).expect("observer block parses");
@@ -8986,15 +9213,12 @@ mod tests {
     /// and must never touch the curve), and re-burst only on change.
     #[test]
     fn v167_curve_hosted_full_range() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v167full");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v167full");
         let load = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("{file} opens: {e}"));
         let e = &load.entry;
         e.set_bend_range(2);
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         assert_eq!(rt.v2_probe(9000), 0, "fresh instance has seen no CC6 yet");
         let inp = vec![0.0f32; 1024]; // two VST_BLOCKs
         let mut outp = vec![0.0f32; 1024];
@@ -9022,15 +9246,12 @@ mod tests {
     /// bends keep the UI range (no spurious widen) and the rescale law.
     #[test]
     fn v167_curve_hosted_no_spurious_widen() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v167roll");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v167roll");
         let load = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("{file} opens: {e}"));
         let e = &load.entry;
         e.set_bend_range(5);
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         let inp = vec![0.0f32; 1024];
         let mut outp = vec![0.0f32; 1024];
         // +3 st roll-space bend, exactly as a staged kind-5 lane event.
@@ -9177,7 +9398,7 @@ mod tests {
 
     impl V227Rig {
         fn open() -> Self {
-            let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+            let file = v66_lib();
             let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
                 .expect("v66 fixture opens");
             Self {
@@ -9187,11 +9408,7 @@ mod tests {
             }
         }
         fn rt(&self) -> &RtStageEntry {
-            self.load
-                .entry
-                .as_any()
-                .downcast_ref::<RtStageEntry>()
-                .expect("RtStageEntry")
+            rt(&self.load.entry)
         }
         fn block(&mut self) {
             let (i, o) = (&self.inp, &mut self.outp);
@@ -9235,10 +9452,7 @@ mod tests {
         // rig stays drivable while the lock is held — that IS the contented
         // RT path completing instead of blocking.
         let hold_e = b.load.entry.clone();
-        let hold_rt = hold_e
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry");
+        let hold_rt = rt(&hold_e);
         let hold = hold_rt.control.lock().unwrap();
         b.eventful();
         b.block();
@@ -9277,10 +9491,7 @@ mod tests {
         );
         let pend_len_base = 5 + 6; // 5 fed msgs + ch1 RPN0 burst (v165 counts)
         let hold_e = r.load.entry.clone();
-        let hold_rt = hold_e
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry");
+        let hold_rt = rt(&hold_e);
         let hold = hold_rt.control.lock().unwrap();
         r.eventful();
         let pend = r.pending();
@@ -9331,10 +9542,7 @@ mod tests {
         r.block();
         let init = r.observe();
         let hold_e = r.load.entry.clone();
-        let hold_rt = hold_e
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry");
+        let hold_rt = rt(&hold_e);
         let hold = hold_rt.control.lock().unwrap();
         r.eventful();
         assert_eq!(r.rt().midi_drops(), 0, "first contention defers, never counts");
@@ -9407,10 +9615,7 @@ mod tests {
         // Episode 1: two contentions, then the holder clears and delivery
         // succeeds — the reset point.
         let hold_e = r.load.entry.clone();
-        let hold_rt = hold_e
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry");
+        let hold_rt = rt(&hold_e);
         let hold = hold_rt.control.lock().unwrap();
         r.eventful();
         r.block();
@@ -9421,10 +9626,7 @@ mod tests {
         // before exhaustion (MIDI_RETRY_MAX=4); an unreset counter from
         // episode 1 (total 2) would exhaust TWO blocks early.
         let hold_e2 = r.load.entry.clone();
-        let hold_rt2 = hold_e2
-            .as_any()
-            .downcast_ref::<RtStageEntry>()
-            .expect("RtStageEntry");
+        let hold_rt2 = rt(&hold_e2);
         let _hold2 = hold_rt2.control.lock().unwrap();
         r.eventful();
         let n = r.pending().len();
@@ -10012,15 +10214,12 @@ mod tests {
     /// 9001), nothing drops.
     #[test]
     fn v333_fresh_instance_curve_block_announces_once() {
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let dir = w6_temp_dir("v333burst");
-        let fixture = dir.join(file);
-        std::fs::copy(w6_fixture(file), &fixture).unwrap();
+        let (file, fixture) = w6_vst2_copy("v333burst");
         let load = open(&fixture, VstKind::V2, 48_000, None)
             .unwrap_or_else(|e| panic!("{file} opens: {e}"));
         let e = &load.entry;
         e.set_bend_range(2);
-        let rt = e.as_any().downcast_ref::<RtStageEntry>().expect("RtStageEntry");
+        let rt = rt(e);
         assert_eq!(rt.v2_probe(9000), 0, "fresh instance has seen no CC6 yet");
         let inp = vec![0.0f32; VST_BLOCK];
         let mut outp = vec![0.0f32; VST_BLOCK];
@@ -10205,6 +10404,30 @@ mod tests {
         partition_due(&mut pending, &mut deliver, 1);
         assert_eq!(pending.len(), 2);
         assert!(deliver.is_empty());
+    }
+
+    /// v595 (card t_43745ce4): the FIRST event-carrying block of a fresh
+    /// entry allocates nothing on the RT thread. Measured before the fix
+    /// (this same pin, asserting nothing): VST3 first block 3 allocs, VST2
+    /// first block 18 allocs, steady state 0 — `deliver` / `ev_pool` /
+    /// `ev_batch` were `Vec::new()` and grew lazily inside `process`.
+    #[test]
+    fn v595_first_event_block_is_alloc_free() {
+        let inp = vec![0.0f32; VST_BLOCK];
+        let mut outp = vec![0.0f32; VST_BLOCK];
+        let evs = [(8usize, [0x90u8, 60, 100]), (16, [0xB0, 7, 99]), (24, [0x80, 60, 0])];
+        let v3 = open(v66_fixture(v66_lib()).as_path(), VstKind::V3, 48_000, None).expect("v3");
+        let n3 = crate::testing_alloc::allocs_during(|| {
+            v3.entry.process_with_midi(&inp, &mut outp, &evs)
+        });
+        let (_f, fx) = w6_vst2_copy("v595first");
+        let v2 = open(&fx, VstKind::V2, 48_000, None).expect("v2");
+        let n2 = crate::testing_alloc::allocs_during(|| {
+            v2.entry.process_with_midi(&inp, &mut outp, &evs)
+        });
+        assert_eq!(n3, 0, "VST3 first event block allocated {n3} time(s) on the RT thread");
+        assert_eq!(n2, 0, "VST2 first event block allocated {n2} time(s) on the RT thread");
+        assert_eq!(rt(&v2.entry).midi_drops(), 0);
     }
 
     /// v259 (card t_de9809a4): the probe spawn must carry the CLAP kind

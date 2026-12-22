@@ -317,9 +317,16 @@ pub struct PresetBarSpec<'a> {
     pub reset_hover: &'a str,
     /// Compact = the small weak toolbar style (the v56 sampler bar).
     pub compact: bool,
-    /// v82: shared label-column width (`LABEL_COL`) so this bar aligns
-    /// with sibling rows in the same window; `0.0` = natural width.
-    pub label_width: f32,
+    /// Caption placement relative to sibling rows in this window.
+    pub label_layout: PresetLabelLayout,
+}
+
+pub enum PresetLabelLayout {
+    Natural,
+    /// The hosted parameters window's existing v82 column.
+    Centered(f32),
+    /// A left edge and control column shared by the native synth bars.
+    Left(f32),
 }
 
 /// What the user just did. Returned, never executed here.
@@ -333,19 +340,27 @@ pub enum PresetBarAction {
 
 /// Render one bar row: [label] [name box] [save] [load picker] [reset].
 /// `name` is bound directly to the caller's field (the box commits live);
-/// `presets` is the caller's cached list (it refreshes it after Save /
-/// Delete, exactly like the retired per-site copies did).
+/// `presets` is the caller's cached list (it refreshes after Save/Delete).
+/// `after_reset` adds surface-specific controls to the same flow row.
 pub fn render(
     ui: &mut egui::Ui,
     salt: egui::Id,
     spec: &PresetBarSpec<'_>,
     name: &mut String,
     presets: &[String],
+    after_reset: impl FnOnce(&mut egui::Ui),
 ) -> Option<PresetBarAction> {
     let mut act: Option<PresetBarAction> = None;
     ui.horizontal(|ui| {
         if let Some(l) = spec.label {
-            bar_label(ui, l, spec.label_width, spec.compact);
+            match spec.label_layout {
+                PresetLabelLayout::Natural => bar_label(ui, l, 0.0, spec.compact),
+                PresetLabelLayout::Centered(w) => bar_label(ui, l, w, spec.compact),
+                PresetLabelLayout::Left(w) => {
+                    let label = if spec.compact { crate::kit::dialog_note(l) } else { egui::RichText::new(l) };
+                    crate::kit::dialog_label(ui, label, w);
+                }
+            }
         }
         ui.add(
             egui::TextEdit::singleline(name)
@@ -419,6 +434,9 @@ pub fn render(
                 act = Some(PresetBarAction::Reset);
             }
         }
+        // v1086: the kit surface adds its own trailing control through the
+        // SAME row (shared renderer; the other four bars pass `|_| {}`).
+        after_reset(ui);
     });
     act
 }

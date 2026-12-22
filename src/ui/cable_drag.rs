@@ -70,10 +70,10 @@ fn socket_point(plate: egui::Rect, columns: bool, out: bool) -> egui::Pos2 {
 }
 
 /// Which OTHER track does the pointer sit on — its jack plate (a little
-/// generous) or its strip / column body (the coarse target). Only inside
-/// the mixer viewport.
-fn target_at(app: &App, p: egui::Pos2, from: usize, columns: bool) -> Option<usize> {
-    if !app.mix_geom.mixer_view.contains(p) {
+/// generous) or its strip / column body (the coarse target). The point
+/// must be in the mixer viewport and owned by the mixer's UI layer.
+fn target_at(ui: &egui::Ui, app: &App, p: egui::Pos2, from: usize, columns: bool) -> Option<usize> {
+    if !app.mix_geom.mixer_view.contains(p) || ui.ctx().layer_id_at(p) != Some(ui.layer_id()) {
         return None;
     }
     let (plates, bodies) = if columns {
@@ -90,7 +90,7 @@ fn target_at(app: &App, p: egui::Pos2, from: usize, columns: bool) -> Option<usi
 
 /// (sender, receiver) of a cable pressed on `from`'s OUT or IN half and
 /// dropped on `to`: the OUT side is always the sender.
-pub(super) fn roles(from: usize, from_out: bool, to: usize) -> (usize, usize) {
+fn roles(from: usize, from_out: bool, to: usize) -> (usize, usize) {
     if from_out {
         (from, to)
     } else {
@@ -191,7 +191,7 @@ pub(super) fn cable_drag_pass(ui: &mut egui::Ui, app: &mut App, columns: bool) {
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        let over = pos.and_then(|p| target_at(app, p, d.from, columns));
+        let over = pos.and_then(|p| target_at(ui, app, p, d.from, columns));
         if esc {
             app.cable_drag = None;
             app.status = "patch: cancelled \u{b7} nothing changed".to_string();

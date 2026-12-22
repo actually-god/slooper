@@ -218,6 +218,16 @@ pub struct SynthHostV1 {
     /// callback, like `load_asset`; poll it every sync (the envelope can
     /// change while the buffer bytes stay identical).
     pub load_env: extern "C" fn(id: u32, out: *mut SynthEnvV1) -> u8,
+    /// v1055 (card t_fbce4948): the live A4 REFERENCE in Hz — the
+    /// frequency the tuning model calls A4 (440.0 = the shipped standard
+    /// default; the user's choice persists in Config and is published at
+    /// boot). Oscillator scripts multiply it instead of the bare 440
+    /// literal: `slooper_a4_hz() * 2^((slooper_vnote(note) - 69) / 12)`.
+    /// Bit-for-bit 440.0 at the default reference. APPEND-ONLY: added
+    /// after `load_env` (v164 `tune_key` precedent); the ABI number
+    /// stays 1 — the `SynthInfoV1` descriptor is untouched. Valid
+    /// synchronously inside any callback, like `load_asset`.
+    pub a4_hz: extern "C" fn() -> f64,
 }
 
 /// v442: per-asset envelope record served by [`SynthHostV1::load_env`].
@@ -274,6 +284,22 @@ pub fn slooper_tune_key(note: u8) -> f64 {
 #[allow(dead_code)]
 pub fn slooper_vnote(note: u8) -> f64 {
     slooper_tune_key(note) + 69.0
+}
+
+/// v1055 (card t_fbce4948): the live A4 reference in Hz (the
+/// [`SynthHostV1::a4_hz`] feed) — substitute it for the bare `440.0` in
+/// pitch arithmetic. Bit-for-bit 440.0 at the default reference. Safe:
+/// same host-capture law as [`slooper_tune_key`].
+#[inline]
+#[allow(dead_code)]
+pub fn slooper_a4_hz() -> f64 {
+    let h = unsafe { SLOOPER_HOST };
+    if h.is_null() {
+        // No host captured (create never ran?): the 440 standard — the
+        // same identity class as [`slooper_tune_key`]'s fallback.
+        return 440.0;
+    }
+    unsafe { ((*h).a4_hz)() }
 }
 
 #[repr(C)]
