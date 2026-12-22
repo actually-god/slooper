@@ -159,7 +159,11 @@ pub(crate) fn serve_conn(
     wait: Duration,
     ctx: egui::Context,
 ) {
-    sock.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    // Winsock can inherit the listener's nonblocking mode. These reads
+    // must wait for split requests, but only with a read timeout in place.
+    if sock.set_nonblocking(false).is_err() || sock.set_read_timeout(Some(Duration::from_secs(10))).is_err() {
+        return;
+    }
     let mut br = BufReader::new(sock.try_clone().unwrap());
 
     let mut reqline = String::new();
