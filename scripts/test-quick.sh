@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tier-1 dev-loop gate — the few-minute check after EVERY change.
 #
-#   quick (this script) : fast lib pins + gnullvm compile check + clippy.
+#   quick (this script) : fast lib pins + native and gnullvm clippy.
 #   full (test-full.sh) : + the #[ignore]-marked slow set, live-JACK e2e,
 #                         doctests — run before a release tag. CI also runs
 #                         the FULL set on every push/PR (windows-native is
@@ -15,9 +15,13 @@
 # plugin binary, spawns probe/editor processes, or sleeps in real time
 # beyond ~2 s. Then full + CI cover it.
 #
+# v1155: the lib step skips the >=1 s pins in scripts/quick-skip.txt (SLOOPER_QUICK_ALL=1
+# runs them); the gnullvm leg is clippy-only (it already compiles everything).
+#
 # Knobs: SLOOPER_TEST_PROFILE=citest|debug|release  (default citest = CI parity)
 #        SLOOPER_SKIP_CLIPPY=1    drop the clippy step (tests only, fastest)
-#        SLOOPER_SKIP_WIN=1       drop the gnullvm compile check
+#        SLOOPER_SKIP_WIN=1       drop gnullvm clippy
+#        SLOOPER_TEST_SLOT_WAIT_S=10800  max wait for a compiler slot (seconds)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 PROFILE="${SLOOPER_TEST_PROFILE:-citest}"
@@ -28,36 +32,48 @@ t0=$(date +%s)
 
 step() { echo; echo "== $* =="; }
 
+run_clippy() {
+  local label=$1 log=$2 rc=0; shift 2
+  scripts/with-test-slot.sh --log "$log" "$@" || rc=$?
+  if [[ $rc != 0 ]] || grep -qE '^warning: |^error' "$log"; then
+    echo "$label NOT ZERO — rc=$rc; $log"
+    grep -E '^warning: |^error' "$log" | head -5
+    rc_all=1
+  fi
+}
+
 step "[1/3] lib suite — quick tier (profile=$PROFILE; slow tier skipped by #[ignore])"
 # Non-ignored set only. Single-threaded via .cargo/config.toml RUST_TEST_THREADS=1
 # (test_app set_vars global env — do not parallelize).
 # cargo's exit code is NOT trustworthy (v35 sfizz exit-hush): the LOG is the
 # verdict, judged by the ONE shared implementation CI uses (ci-suite-guard.sh:
 # every `test result:` line 0 failed, no `... FAILED` line, >=1 summary line).
-bash scripts/ci-suite-guard.sh quick-lib "$LOGDIR/quick-lib.log" cargo test --profile "$PROFILE" --lib --locked || rc_all=1
+# v1155: skip the ~124 pins that each take >= 1 s (scripts/quick-skip.txt = 46 % of
+# suite wall time; ~825 s -> ~445 s measured). CI, the merge train and test-full.sh
+# still run every one of them. SLOOPER_QUICK_ALL=1 includes them. Deliberately ONE
+# process: parallel shards blow the shared 16 GiB citest cgroup (OOM-kills OTHER
+# agents' suites) — do not add --test-threads or sharding here.
+skips=()
+if [ "${SLOOPER_QUICK_ALL:-0}" != 1 ]; then
+  while IFS= read -r n; do skips+=(--skip "$n"); done < <(grep -vE '^(#|$)' scripts/quick-skip.txt)
+  echo "quick tier: skipping $(( ${#skips[@]} / 2 )) tests from scripts/quick-skip.txt (SLOOPER_QUICK_ALL=1 runs them)"
+fi
+bash scripts/ci-suite-guard.sh quick-lib "$LOGDIR/quick-lib.log" cargo test --profile "$PROFILE" --lib --locked -- --exact "${skips[@]}" || rc_all=1
 
 if [ "${SLOOPER_SKIP_WIN:-0}" != 1 ]; then
-  step "[2/3] gnullvm compile check (Windows parity — compile only)"
-  cargo check --target x86_64-pc-windows-gnullvm --all-targets --locked || rc_all=1
+  step "[2/3] gnullvm clippy (Windows parity — compiles + lints cfg(windows))"
+  # v1155: no separate `cargo check` pass — the clippy run below type-checks the
+  # same units (a compile error lands as `^error` in its log); check was a
+  # redundant ~1 min pass.
   # v375: lint the cfg(windows) surface too (native clippy never compiles it)
-  cargo clippy --target x86_64-pc-windows-gnullvm --all-targets --locked > "$LOGDIR/quick-clippy-win.log" 2>&1 || true
-  if grep -qE '^warning: |^error' "$LOGDIR/quick-clippy-win.log"; then
-    echo "WIN CLIPPY NOT ZERO — $LOGDIR/quick-clippy-win.log"
-    grep -E '^warning: |^error' "$LOGDIR/quick-clippy-win.log" | head -5
-    rc_all=1
-  fi
+  run_clippy 'WIN CLIPPY' "$LOGDIR/quick-clippy-win.log" cargo clippy --target x86_64-pc-windows-gnullvm --all-targets --locked
 else
-  step "[2/3] gnullvm compile check — SKIPPED (SLOOPER_SKIP_WIN=1)"
+  step "[2/3] gnullvm clippy — SKIPPED (SLOOPER_SKIP_WIN=1)"
 fi
 
 if [ "${SLOOPER_SKIP_CLIPPY:-0}" != 1 ]; then
   step "[3/3] clippy zero (native, --all-targets)"
-  cargo clippy --all-targets --locked > "$LOGDIR/quick-clippy.log" 2>&1 || true
-  if grep -qE '^warning: |^error' "$LOGDIR/quick-clippy.log"; then
-    echo "CLIPPY NOT ZERO — warnings/errors in $LOGDIR/quick-clippy.log"
-    grep -E '^warning: |^error' "$LOGDIR/quick-clippy.log" | head -5
-    rc_all=1
-  fi
+  run_clippy CLIPPY "$LOGDIR/quick-clippy.log" cargo clippy --all-targets --locked
 else
   step "[3/3] clippy — SKIPPED (SLOOPER_SKIP_CLIPPY=1)"
 fi

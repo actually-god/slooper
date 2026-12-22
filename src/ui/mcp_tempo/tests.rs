@@ -187,3 +187,34 @@ fn v436_tempo_add_refuses_a_full_map() {
     let e = is_error(&mut app, "tempo.sections.add", json!({"bar": 200}));
     assert_eq!(e["error"], json!("out_of_range"), "{e}");
 }
+
+/// v830 (debt sweep): the MCP argument helpers have ONE home each. A second
+/// private copy of `opt_u64`/`ranged` (transport) or `want_track` (mixer) is
+/// the duplicate the v830 sweep folded away; needles are concat!-split so
+/// this file never matches itself, and the homes are asserted too so the
+/// pin cannot pass vacuously on a renamed helper.
+#[test]
+fn v830_mcp_arg_helpers_have_one_home() {
+    let tempo = include_str!("../mcp_tempo.rs");
+    let instr = include_str!("../mcp_instrument.rs");
+    let transport = include_str!("../mcp_transport.rs");
+    let mixer = include_str!("../mcp_mixer.rs");
+    let def = |s: &str, name: &str| {
+        let needle = format!("{}{}(", "fn ", name);
+        s.lines()
+            .filter(|l| !l.trim_start().starts_with("//") && l.contains(&needle))
+            .count()
+    };
+    assert_eq!(def(transport, "opt_u64"), 1, "home: mcp_transport");
+    assert_eq!(def(transport, "ranged"), 1, "home: mcp_transport");
+    assert_eq!(def(mixer, "want_track"), 1, "home: mcp_mixer");
+    for (nm, s) in [("opt_int", tempo), ("opt_u64", tempo), ("ranged", tempo)] {
+        assert_eq!(def(s, nm), 0, "mcp_tempo must reuse the transport helper, not redefine {nm}");
+    }
+    assert_eq!(def(instr, "want_track"), 0, "mcp_instrument reuses mcp_mixer::want_track");
+    // Behavior unchanged: the shared helper still names the project's track range.
+    let mut app = rig("v830track");
+    let e = is_error(&mut app, "instrument.unbind", json!({"track": 99}));
+    assert_eq!(e["error"], json!("out_of_range"), "{e}");
+    assert!(e.to_string().contains("does not exist"), "{e}");
+}

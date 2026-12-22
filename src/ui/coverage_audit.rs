@@ -963,13 +963,12 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "blk", site: "ui.rs\track_file_row\tapp.sample_edit_win = Some(fp_disp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.rack_rename =", n: 1, why: "skip:dialog-prompt — opens a confirm/rename editor that IS the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\track_project_row\tapp.sample_edit_win = Some(apdisp.clone());", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
-    Ex { kind: "blk", site: "ui.rs\troll_rmb_menu\troll.pat.notes.remove(ix);", n: 1, why: "skip:same-view — removal/clear repaints visibly; echo would repeat the widget (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\t{", n: 1, why: "skip:window-open — the Routing Graph button toggles a window through the ONE set_igraph_open seam (which status-echoes opened/closed, pinned by v301_igraph_open_close_seam_echoes); the window appearing is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.mcp_token_shown = !shown;", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.project_dir = p.to_string_lossy().into_owned();", n: 1, why: "skip:file-dialog — the picked path shows in the field/panel it follows" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sel_midi.insert(n.clone());", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter = q.to_string();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
-    Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 2, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
+    Ex { kind: "blk", site: "ui.rs\tsettings_panel\tapp.sett_filter.clear();", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tsmap_body\tself.smap_sel = Some(i);", n: 1, why: "skip:view-state — selection/filter/collapse/toggle state paints itself (v86 R3)" },
     Ex { kind: "blk", site: "ui.rs\tfile_buttons\tapp.show_load = true;", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
     Ex { kind: "blk", site: "ui.rs\tstrip_fx_row\tapp.fx_window = Some(t);", n: 1, why: "skip:window-open — opens/closes a window or picker; the surface change is the feedback (v72 open_*)" },
@@ -999,6 +998,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "fn", site: "ui.rs\tset_trk_pan\tset_trk_pan", n: 1, why: "skip:same-view — pan knob shows the value continuously (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_trk_vol\tset_trk_vol", n: 1, why: "skip:same-view — fader shows the value continuously; echo would flood (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_visible\tset_visible", n: 1, why: "skip:view-state — visibility toggle paints itself (v86 R3)" },
+    Ex { kind: "fn", site: "ui.rs\tstart_rack_asset_drag\tstart_rack_asset_drag", n: 1, why: "skip:internal-flag — tracks the active egui payload for asset-table edits; the grabbing cursor and drop target show the gesture before any project change" },
     Ex { kind: "fn", site: "ui.rs\tstart_transport_now\tstart_transport_now", n: 1, why: "skip:self-evident-toggle — PLAY indicator shows transport state" },
     Ex { kind: "fn", site: "ui.rs\tstop_previews\tstop_previews", n: 1, why: "skip:internal-cleanup — silent preview stop; no user action to echo" },
     Ex { kind: "fn", site: "ui.rs\tundock_to\tundock_to", n: 1, why: "skip:window-chrome — undock visibly floats the window (v76 R3)" },
@@ -1018,9 +1018,10 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "hov", site: "ui.rs\tload_opts_window\tui.checkbox(&mut sel.tempo, \"Tempo, meter and grid\");", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tport_list\tif ui.checkbox(&mut checked, short).clicked() {", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\track_body\tegui::Button::new(", n: 1, why: "skip:file-row-label — rack row label shows the file/folder name and count (v76 R2)" },
+    Ex { kind: "hov", site: "ui.rs\track_body\tlet hr = rack_aligned_button(", n: 1, why: "skip:overlay-owned-hover — folder group paint button shares its rect with hg, which owns the tooltip and click/drag actions (v1099)" },
+    Ex { kind: "hov", site: "ui.rs\track_body\tlet prow = rack_aligned_button(", n: 1, why: "skip:file-row-label — existing saved-project row label names the project and clicking opens the load confirmation (v1099 layout only)" },
     Ex { kind: "hov", site: "ui.rs\troll_body\tegui::ComboBox::from_id_salt(\"roll_track_pick\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsnap_selector_body\tif ui.selectable_label(on, s.1).clicked() {", n: 1, why: "skip:popup-item — the item label is the option; the owner combo shows the selection (v393, v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tsample_edit_window\tegui::ComboBox::from_id_salt(format!(\"se-curve-{label}\"))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_label(bound_now.as_deref() == Some(p.name.as_str()), txt)", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_label(bound_now.is_none(), \"(default) \\u{2014} text labels\")", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\t.selectable_value(&mut app.edo_root, k, crate::tune::std_name(k as i32))", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
@@ -1039,12 +1040,13 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tif ui.checkbox(&mut checked, n.as_str()).clicked() {", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tui.selectable_value(&mut app.bind_loop_sel, n, format!(\"{}\", n + 1));", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tui.selectable_value(&mut chosen, label.clone(), label);", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tsample_edit_window\taudition = sample_header_tools::audition_button(ui, self, ai, &key).clicked();", n: 1, why: "skip:helper-owned-hover — the shared sample_header_tools renderer owns the enabled tooltip and both disabled reasons; v1139 and v1168 drive both surfaces" },
     Ex { kind: "hov", site: "ui.rs\tsmap_body\tegui::ComboBox::from_id_salt((\"smapcombo\", t, i))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\trec_group_button\tlet g_btn = egui::Button::new(", n: 1, why: "skip:response-hover — hover + disabled-reason text chain on the .add(g_btn) response (v182_rec_group_empty_disabled pins the reason)" },
     Ex { kind: "hov", site: "ui.rs\tsynth_sliders_body\tegui::ComboBox::from_id_salt((\"sampler_asset_pick\", t))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\ttarget_search_inline\tif !q2.is_empty() && ui.small_button(\"×\").clicked() {", n: 1, why: "skip:self-explaining-glyph — standard clear glyph, shown only when non-empty (v76 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tvalue_binds_body\t.selectable_value(&mut target, id.clone(), label)", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
-    Ex { kind: "hov", site: "ui.rs\tvalue_binds_body\tegui::ComboBox::from_id_salt(\"vb_target\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tvalue_binds_inner\t.selectable_value(&mut target, id.clone(), label)", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tvalue_binds_inner\tegui::ComboBox::from_id_salt(\"vb_target\")", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
 ];
 
 /// Split gaps vs the table: unmatched gap sites (NEW) + stale rows +
@@ -1312,10 +1314,9 @@ fn v173_surface_roster_scan() {
 
 /// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
 /// `v173_hover_program_scan` skips them (module doc, known scope limits), so
-/// this sibling pin counts every production `Slider::new(` / `DragValue::new(`
-/// in ui.rs and requires an `on_hover_text`/`on_hover` within a 25-line window
-/// from the constructor. The exemption set is intentionally EMPTY: a new
-/// unhovered slider is a regression, not an accepted gap.
+/// this sibling pin scans production sliders and DragValues in ui.rs and both
+/// shared sample renderers. Each constructor or kit call site must attach
+/// hover within 25 lines. No exemptions.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
     let raw = include_str!("../ui.rs");
@@ -1323,25 +1324,30 @@ fn v581_slider_dragvalue_hover_scan() {
         Some(i) => &raw[..i],
         None => raw,
     };
-    let lines: Vec<&str> = prod.lines().collect();
-    let mut sites = 0usize;
     let mut gaps: Vec<String> = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
-        if l.trim_start().starts_with("//") {
-            continue;
+    for (file, src, floor) in [
+        // Shared pitch/bend, envelope, trim and stretch renderers now own these sites.
+        ("ui.rs", prod, 37 - 3 - 4 - 2 - 1),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 4),
+        ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
+    ] {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut sites = 0usize;
+        for (i, l) in lines.iter().enumerate() {
+            if l.trim_start().starts_with("//") {
+                continue;
+            }
+            if !(l.contains("Slider::new(") || l.contains("DragValue::new(") || l.contains("kit::filled_slider(")) {
+                continue;
+            }
+            sites += 1;
+            let win = lines[i..(i + 25).min(lines.len())].join("\n");
+            if !(win.contains("on_hover_text") || win.contains("on_hover(")) {
+                gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
+            }
         }
-        if !(l.contains("Slider::new(") || l.contains("DragValue::new(")) {
-            continue;
-        }
-        sites += 1;
-        let win = lines[i..(i + 25).min(lines.len())].join("\n");
-        if !(win.contains("on_hover_text") || win.contains("on_hover(")) {
-            gaps.push(format!("ui.rs:{} {}", i + 1, l.trim()));
-        }
+        assert!(sites >= floor, "{file}: slider scan found only {sites} sites — broken scan");
     }
-    // broken-scan guard: production ui.rs carries 37 Slider/DragValue sites
-    // (measured v581); a floor below that catches a scan that stopped matching.
-    assert!(sites >= 37, "slider scan found only {sites} sites — broken scan");
     assert!(
         gaps.is_empty(),
         "Slider/DragValue without hover text (v581: add on_hover_text naming what it does + range/gesture):\n{}",

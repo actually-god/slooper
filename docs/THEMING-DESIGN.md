@@ -623,8 +623,9 @@ catalogue strings match the engine's, README/AGENT-GUIDE rows exist.
 **THEME-2 — engine (`t_f90cff4d`, feature-creator):** headless, no `ui.rs`
 integration.
 1. `src/theme/{mod,jsonc,expr,schema,registry}.rs`: JSONC blanker + path index
-   (BOM/CRLF), expression evaluator with the § 4 budgets, `Diag{file,line,col,
-   severity,msg}`, `Resolved`.
+   (BOM/CRLF), expression evaluator with the § 4 budgets, `Diag{file,line,col,msg}`,
+   `Resolved`. The resolver returns errors in `Err` and warnings in
+   `Resolved::warnings`; the MCP reload response labels them by entry validity.
 2. `theme::TOKENS` / `theme::SURFACES` tables (§ 3.1/§ 3.2) as the single
    source; clamps and floor pairs as data.
 3. `kit::Palette` + `BUILTIN` + `kit::contrast_ratio`; `Kit::of` unchanged for
@@ -799,7 +800,7 @@ needed: every analog-theme requirement in § 11.7 is expressible in (a).
 | --- | --- | --- | --- |
 | **L0 `skin`** | INSIDE the base widget's own paint call (§ 11.4) | the widget rect | fader caps, knob faces, LED lamps — under the widget's own text, never over it |
 | **L1 `surface`** | after the panel's content, same painter | the anchor surface's rect; floating windows and popups paint ABOVE it | cheeks, scribble strips, panel textures, VU faces |
-| **L2 `canvas`** | `ctx.layer_painter(LayerId::new(Order::Foreground, …))` — the app's EXISTING foreground precedent (dock-ghost / carry-chip painting, `src/ui.rs:30686` region) | union of the element's anchor rects, MINUS every protected rect; windows and popups paint BELOW it within the clip | patch cables |
+| **L2 `canvas`** | `ctx.layer_painter(LayerId::new(Order::Foreground, …))` | bounding union of the anchor rects, or the mixer viewport with `clip: "mixer.view"`, minus visible protected footprints (see § 11.11 item 5); separate popup/window yield. | patch cables |
 
 **Anchors — a named-surface registry, single home = the `MixGeom` family.**
 `MixGeom` (`src/ui.rs:33635`) already records per-column `head` / `fader` /
@@ -872,8 +873,13 @@ layout and before the paint passes; every field POD (`Copy`), no
   `src/audio/mod.rs:2863`, published-table read once per frame) and fader
   norm.
 - `params[0..n_params]` (cap 512): the plugin-parameter rows RENDERED this
-  frame (track idx, kind slider/knob/toggle/meter, norm 0..1, rect) —
-  recorded by `fxgui::param_row` (engine card), so the VM only ever knows
+  frame (track idx, kind, norm 0..1, rect) — `fxgui::param_row` returns the
+  painted `kind` (0 = slider, 1 = enum picker; knob/toggle/meter row kinds
+  do not exist in v1 param painting) + the row's normalized value after the
+  frame's edit, and the hosted params window (`params_body`) records them
+  with the OWNING TRACK (synth or chain slot; the MASTER chain is
+  script-only and paints no hosted rows). v711: these were placeholders
+  (`track 0`, `kind = row index`, `norm 0`) before. The VM only ever knows
   about what is actually painted, never the whole project.
 
 **Label rule:** the expression language NEVER sees text. A `text` primitive
@@ -910,7 +916,8 @@ widget rect:
 - `indicator` — `cap` (fader: a cap rect at the value position) or `pointer`
   (knob: a line at `angle(value)`), computed by the engine from the SAME
   normalized value the base widget uses, clamped 0..1;
-- `hide_base_indicator: bool` — suppresses the base fill/handle ONLY when an
+- `hide_base_indicator: bool` — **RETIRED v900 (superseded by v392 `replace`;
+  parsed, ignored, one deprecation diag).** Original v331 intent: suppress the base fill/handle ONLY when an
   indicator is present. Numeric/dB readouts are NEVER suppressible: a skin
   may replace how a value LOOKS on the control, never that it is readable.
 
@@ -940,7 +947,9 @@ Caps are WORK limits, deterministic — the D5 philosophy:
 - **Images:** PNG only — the `image` crate with its `png` feature is ALREADY
   a runtime dependency (bundled-icon decode, `Cargo.toml`), so this adds
   ZERO new crates on both OS builds. ≤ 512 KiB per file, ≤ 2048×2048 px,
-  ≤ 4 MiB total per theme; read ONLY from `<themes dir>/<active-id>/`
+  ≤ 4 MiB total DECODED per theme (charged as w*h*4 RGBA bytes per image,
+  v1019 — the compressed file length never counts against the cap); read
+  ONLY from `<themes dir>/<active-id>/`
   (a theme-scoped subfolder: the scanner ignores subdirectories, the asset
   loader reads the ACTIVE theme's own folder only, file names
   `[a-z0-9_.-]{1,64}` with no `..`, size-capped reads; decode failure
@@ -961,12 +970,11 @@ Caps are WORK limits, deterministic — the D5 philosophy:
   an overlay may never be the SOLE carrier of routing/state information —
   the SC badge, route rows, meters and numeric readouts stay authoritative
   and are never suppressed by an overlay.
-- **Protected surfaces:** an element anchored to a protected surface is
-  rejected at resolve (`overlay anchored to protected surface "topbar.status"`);
-  the L2 clip is the union of anchor rects MINUS every protected rect
-  (belt-and-suspenders — the Foreground layer paints above windows). Overlays
-  never interact, so "obscuring" is visual-only, and the clip contract
-  guarantees protected rects are never painted over.
+- **Protected surfaces:** the shipped name check rejects an element at
+  resolve (`overlay anchored to protected surface "topbar.status"`). The
+  L2 visual rule is separate: foreground decoration excludes the live
+  footprints of protected base text and controls (see § 11.11 item 5).
+  Neither rule changes hit-testing.
 - **D5 failure-table extension (rows 16–22 of § 3.3):**
 
 | # | Failure | Detection | Response | Surfaced |
@@ -1136,7 +1144,7 @@ for the engine card's reference; not a PR, never merged.
 2. **Schema keys:** `overlay: { elements: [ { id, layer: "surface"|"canvas",
    anchors: [...], when (optional visibility expression), primitives: [...] }
    ] }` and `skins: { fader|knob|toggle|led: { chrome: {...}, indicator:
-   "cap"|"pointer"|null, hide_base_indicator: bool } }` — additive top-level
+   "cap"|"pointer"|null, hide_base_indicator: bool (retired v900) } }` — additive top-level
    keys, no ABI bump (§ 11.6); `theme_schema.jsonc` gains both blocks with
    `// example:` lines (the D8 single-source rule: every key appears in the
    schema AND `docs/THEMING.md` — a pin enforces it).
@@ -1151,7 +1159,7 @@ for the engine card's reference; not a PR, never merged.
    `mix_column` faders, strip fader, master fader); L1 after panel content,
    clipped to the surface rect; L2 via
    `layer_painter(LayerId::new(Order::Foreground, …))` (precedent
-   `src/ui.rs:30686`), clip = anchor union minus protected rects.
+   `src/ui.rs:30686`), excluding live protected footprints (§ 11.11 item 5).
 6. **Anchor registry:** extend `MixGeom` (`src/ui.rs:33635` —
    column/head/fader/gain/pan exist) with `strip[t]` (recorded in
    `mixer_strip`), `master.meter` face, `master.fader`; param-row recording
@@ -1203,12 +1211,16 @@ code):
    bools), so a `when` gate cannot be expressed yet — a non-bool gate
    skips the element with a diagnostic. Comparison functions are a
    follow-up to the shared language (additive; existing inputs unaffected).
-5. **Paint-time protected-overlap drop is deferred.** v1 ships the
-   resolve-time protected-anchor rejection (row 19) as THE contract; the
-   `protected` rect list in `OverlayFrame` is empty until the protected-
-   rect registry lands. The pass is paint-only by construction
-   (`OverlayFrame` carries `&Context`, never a `Ui` — it cannot allocate
-   widgets or register interaction), so clicks cannot be swallowed.
+5. **Canvas paint excludes protected base footprints (v1208).** Row 19
+   still rejects exact protected T2 names before T4 anchor lookup:
+   `topbar.xruns|status|transport|auto_miss` and `mixer.rows|master`.
+   The geometric rule also covers decoration using a legal anchor. The
+   top bar, mixer strips/columns and MASTER OUT record the clipped bounds
+   of their current base paint, not the panel or window rect. The canvas
+   subtracts those footprints from visible primitive paint under either
+   clip mode. An ordinary shape can continue on either side of a footprint;
+   a cable label that would overlap protected ink is omitted rather than
+   drawn in pieces. L0/L1, popup/window yield and pointer input are unchanged.
 6. **Skin seams wired in v1:** `fader` (mix-column vol + gain) and
    `knob` (fx-chain param rows). `toggle` / `led` schemas validate and
    resolve; their seams land with the analog-theme card.

@@ -768,11 +768,41 @@ impl Pattern {
             let nearest = |x: u32| -> u32 {
                 ((2 * x as u64 + step as u64) / (2 * step as u64) * step as u64) as u32
             };
-            for n in &mut self.notes {
-                n.start = nearest(n.start);
-                n.len = nearest(n.len).max(step);
-            }
+            self.snap_grid_notes(step, nearest);
         }
+        self.round_grid_length();
+    }
+
+    /// Snap to rounded fractional grid lines, rather than multiples of a
+    /// rounded step. Choose by distance to the stored ticks, ties later.
+    pub(crate) fn quantize_fractional_grid(&mut self, step: f64) {
+        use crate::quantize::grid_line;
+
+        debug_assert!(step.is_finite() && step >= 1.0);
+        if step.fract() == 0.0 {
+            self.quantize_grid(step as u32, true);
+            return;
+        }
+        let nearest = |x: u32| {
+            let k = (f64::from(x) / step).floor() as i64;
+            let x = i64::from(x);
+            let lo = grid_line(k, step);
+            let hi = grid_line(k + 1, step);
+            let line = if x - lo < hi - x { lo } else { hi };
+            line.min(i64::from(u32::MAX)) as u32
+        };
+        self.snap_grid_notes(grid_line(1, step) as u32, nearest);
+        self.round_grid_length();
+    }
+
+    fn snap_grid_notes(&mut self, min_len: u32, nearest: impl Fn(u32) -> u32) {
+        for n in &mut self.notes {
+            n.start = nearest(n.start);
+            n.len = nearest(n.len).max(min_len);
+        }
+    }
+
+    fn round_grid_length(&mut self) {
         let end = self
             .notes
             .iter()
@@ -1604,6 +1634,23 @@ mod tests {
         q.notes.push(Note { ch: 0, note: 60, vel: 90, press: 0, start: 110, len: 100, bend: None });
         q.quantize_grid(step, false);
         assert_eq!((q.notes[0].start, q.notes[0].len), (110, 100));
+    }
+
+    #[test]
+    fn v994_fractional_grid_preserves_pattern_bar_roundup() {
+        let mut pat = Pattern::new(120);
+        pat.notes.push(Note {
+            ch: 0, note: 60, vel: 100, press: 0, start: 1645, len: 275, bend: None,
+        });
+        // The snapped tail is exactly one bar; rounding uses the snapped notes.
+        pat.quantize_fractional_grid(crate::quantize::denom_step_f(PPQ.into(), 7));
+        assert_eq!((pat.notes[0].start, pat.notes[0].len), (1646, 274));
+        assert_eq!(pat.len_ticks, 1920);
+
+        pat.notes[0].len = 548;
+        pat.quantize_fractional_grid(crate::quantize::denom_step_f(PPQ.into(), 7));
+        assert_eq!(pat.notes[0].len, 549);
+        assert_eq!(pat.len_ticks, 3840);
     }
 
     #[test]
