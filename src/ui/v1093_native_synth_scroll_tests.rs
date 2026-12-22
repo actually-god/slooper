@@ -1,5 +1,5 @@
 //! v1093 (card t_4c63c928, UI sweep native-synth-scroll): the native synth /
-//! sampler body and the DRUM MACHINE body ride ONE shared `kit::solid_scroll`
+//! sampler body and the DRUM MACHINE body ride ONE shared `kit::floating_scroll`
 //! (law 6; the v1071 chain / v1073 rack / v1046 FX idiom). Pins drive the real
 //! floating windows through `ui_root`: at a roomy window nothing overflows (no
 //! bar); at the minimum float size the published (content, viewport) extent
@@ -87,7 +87,8 @@ pub(super) fn probe(ctx: &egui::Context, kind: Kind) -> (egui::Pos2, egui::Vec2)
         .expect("scroll viewport and offset published")
 }
 
-/// The solid bar paints two consecutive rectangles: track, then thumb.
+/// The floating bar paints track then thumb (2026-12-22 UX intake, item 6).
+/// Reveal it first by moving into the viewport or onto the bar gutter.
 /// Match the track against the OUTER viewport edge so nested grid/map/pad
 /// bars don't satisfy this probe. Check the clip as well as the raw paint.
 pub(super) fn painted_thumb(
@@ -96,7 +97,6 @@ pub(super) fn painted_thumb(
     axis: usize,
 ) -> Option<egui::Rect> {
     let cross = 1 - axis;
-    let solid = egui::style::ScrollStyle::solid();
     let near = |a: f32, b: f32| (a - b).abs() < 0.75;
     shapes.windows(2).find_map(|pair| {
         let (egui::Shape::Rect(track), egui::Shape::Rect(thumb)) = (&pair[0].shape, &pair[1].shape) else {
@@ -106,8 +106,8 @@ pub(super) fn painted_thumb(
         let h = thumb.rect;
         (near(t.min[axis], view.min[axis])
             && near(t.max[axis], view.max[axis])
-            && near(t.min[cross], view.max[cross] + solid.bar_inner_margin)
-            && near(t.size()[cross], solid.bar_width)
+            && near(t.max[cross], view.max[cross] + crate::kit::SCROLLBAR_W)
+            && (crate::kit::SCROLLBAR_IDLE_W - 0.5..=crate::kit::SCROLLBAR_W + 0.5).contains(&t.size()[cross])
             && near(h.min[cross], t.min[cross])
             && near(h.max[cross], t.max[cross])
             && h.size()[axis] < t.size()[axis]
@@ -146,8 +146,8 @@ fn v1093_native_instrument_bodies_scroll_when_they_cannot_fit() {
         let e = extent(&mut app, &ctx, idx, kind, roomy);
         eprintln!("v1093 {kind:?} roomy: content {:?} viewport {:?}", e.0, e.1);
         assert_eq!(overflows(e), (false, false), "{kind:?}: roomy window fits, no bar: {e:?}");
-        let shapes = run(&mut app, &ctx, vec![]);
         let view = egui::Rect::from_center_size(probe(&ctx, kind).0, e.1);
+        let shapes = run(&mut app, &ctx, vec![egui::Event::PointerMoved(view.center())]);
         for axis in 0..2 {
             assert!(painted_thumb(&shapes, view, axis).is_none(), "{kind:?}: roomy window painted axis {axis}");
         }
@@ -157,9 +157,9 @@ fn v1093_native_instrument_bodies_scroll_when_they_cannot_fit() {
         assert_eq!(overflows(e), (true, true), "{kind:?}: floor overflows on both axes: {e:?}");
         assert!(e.1.x < 120.0 && e.1.y < min_h, "{kind:?}: viewport lives inside the floor window: {e:?}");
         for axis in 0..2 {
-            let shapes = run(&mut app, &ctx, vec![]);
             let (center, before) = probe(&ctx, kind);
             let view = egui::Rect::from_center_size(center, e.1);
+            let shapes = run(&mut app, &ctx, vec![egui::Event::PointerMoved(center)]);
             let thumb = painted_thumb(&shapes, view, axis).unwrap_or_else(|| {
                 for s in &shapes {
                     if let egui::Shape::Rect(r) = &s.shape {
@@ -168,7 +168,7 @@ fn v1093_native_instrument_bodies_scroll_when_they_cannot_fit() {
                         }
                     }
                 }
-                panic!("{kind:?}: axis {axis} has no visible solid thumb at {view:?}");
+                panic!("{kind:?}: axis {axis} has no revealed floating thumb at {view:?}");
             });
             let mut to = thumb.center();
             to[axis] = view.max[axis] + 12.0;
@@ -195,8 +195,8 @@ fn v1093_native_instrument_default_windows_show_no_bar() {
         eprintln!("v1093 {kind:?} default: win {win:?} content {:?} viewport {:?}", e.0, e.1);
         let want = if kind == Kind::Synth { (false, true) } else { (false, false) };
         assert_eq!(overflows(e), want, "{kind:?}: default-open extents: {e:?}");
-        let shapes = run(&mut app, &ctx, vec![]);
         let view = egui::Rect::from_center_size(probe(&ctx, kind).0, e.1);
+        let shapes = run(&mut app, &ctx, vec![egui::Event::PointerMoved(view.center())]);
         assert_eq!(
             (painted_thumb(&shapes, view, 0).is_some(), painted_thumb(&shapes, view, 1).is_some()),
             want,
@@ -217,7 +217,7 @@ fn v1093_native_instrument_scroll_uses_the_shared_helper() {
         let b = a + prod[a..].find(end).unwrap_or_else(|| panic!("missing {end}"));
         &prod[a..b]
     };
-    let shared = concat!("crate::kit::solid_", "scroll(");
+    let shared = concat!("crate::kit::floating_", "scroll(");
     let raw = concat!("egui::Scroll", "Area::");
     let s = region(concat!("fn synth_sliders_", "scrolled("), concat!("/// v35: synth slider ", "body"));
     assert_eq!(s.matches(shared).count(), 1, "synth wrapper rides the shared helper once");

@@ -1,5 +1,5 @@
 //! v1074 (card t_2d212502, UI sweep panels-scroll-b): the SYNTHS picker body
-//! rides the ONE shared `kit::solid_scroll` (law 6, the v1071 chain idiom).
+//! rides the ONE shared `kit::floating_scroll` (law 6, the v1071 chain idiom).
 //! The folder section used to sit below the fixed 340 px list with no bar —
 //! unreachable at the 460 px default open AND at the 240x120 float floor (the
 //! `win_min_size` chain/synths floor). Pins drive the real float through
@@ -275,9 +275,9 @@ fn v1074_synth_pick_floor_reaches_every_control() {
 
 /// SOURCE pin (law 6, no twin): both entries (floating `synth_pick_window` +
 /// docked `dyn_body`) call the scroll wrapper, and the wrapper rides
-/// `kit::solid_scroll` (never a raw ScrollArea::both / second helper).
+/// `kit::floating_scroll` (never a raw ScrollArea::both / second helper).
 #[test]
-fn v1074_synth_pick_rides_shared_solid_scroll() {
+fn v1074_synth_pick_rides_shared_floating_scroll() {
     let src = include_str!("../ui.rs");
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     let s = prod.find(concat!("fn synth_pick_", "scrolled(")).expect("wrapper");
@@ -285,7 +285,7 @@ fn v1074_synth_pick_rides_shared_solid_scroll() {
     assert!(s < e);
     let wrap = &prod[s..e];
     let active = |t: &str, n: &str| t.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(n));
-    assert!(active(wrap, "crate::kit::solid_scroll("), "wrapper rides the shared helper");
+    assert!(active(wrap, "crate::kit::floating_scroll("), "wrapper rides the shared helper");
     assert!(!active(wrap, "egui::ScrollArea::"), "no twin ScrollArea in the wrapper");
     assert_eq!(
         prod.matches(concat!("synth_pick_", "scrolled(ui, app, ")).count(),
