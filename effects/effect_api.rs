@@ -782,8 +782,9 @@ pub mod dsp {
 pub mod level_history {
     //! Keep a [`History`] in each effect instance and a matching [`PeakCapture`]
     //! in its audio-thread-only state. In `process`, compute the audible output
-    //! as usual, then pass the already-computed levels to `record`. Never use
-    //! metered data to drive DSP. For stereo pass `max(abs(L), abs(R))`.
+    //! as usual, then call `capture.record(&history, || Peaks { ... })` for
+    //! the already-computed levels. Never use metered data to drive DSP.
+    //! For stereo, use the larger magnitude of the two finite samples.
     //!
     //! On the GUI thread, arm with `set_open(true)` once the instance pointer
     //! is available in `draw`, and disarm in `gui_destroy`. Borrow only the
@@ -928,12 +929,14 @@ pub mod level_history {
         }
 
         /// Call once per processed sample/frame, not once per stereo channel.
-        /// While closed this is one atomic load and branch; while open only
-        /// the producer's local peaks and fixed atomic storage are touched.
+        /// `sample` runs only while open, so closed editors do not even
+        /// compute meter-only values (e.g. stereo maxima or derived dB).
+        /// Use an inline closure that only reads already-computed DSP data.
         #[inline]
-        pub fn record(&mut self, history: &History, sample: Peaks) {
+        pub fn record(&mut self, history: &History, sample: impl FnOnce() -> Peaks) {
             let session = history.session.load(Relaxed);
             if session & 1 == 0 { return }
+            let sample = sample();
             if self.session != session {
                 self.session = session;
                 self.remaining = self.bucket_samples;
