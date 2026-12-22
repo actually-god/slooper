@@ -413,7 +413,7 @@ fn v1207_overlay_protected_rect_probe() {
     assert_eq!(doc.elements.len(), 1, "mixer.head is a legal anchor");
     let head = Rect::from_min_size(pos2(20.0, 30.0), vec2(40.0, 20.0));
     let heads = [head];
-    let overlap = [Rect::from_center_size(head.center(), vec2(4.0, 4.0))];
+    let overlap = [Rect::from_center_size(head.center(), vec2(16.0, 16.0))];
     let disjoint = [overlap[0].translate(vec2(80.0, 0.0))];
     let ctx = Context::default();
     let vm = OverlayVm::default();
@@ -436,8 +436,8 @@ fn v1207_overlay_protected_rect_probe() {
         empty.drawn, away.drawn, hit.drawn, hit.dropped);
     assert_eq!((empty.drawn, empty.dropped), (1, 0));
     assert_eq!((away.drawn, away.dropped), (1, 0));
-    assert_eq!((hit.drawn, hit.dropped), (0, 1));
-    assert!(hit.first_diag.as_deref().is_some_and(|d| d.contains("anchor union overlaps")));
+    assert_eq!((hit.drawn, hit.dropped), (0, 0), "fully masked decoration produces no paint or diagnostic");
+    assert!(hit.first_diag.is_none());
 }
 
 /// Row 19 (exact text): an anchor on a PROTECTED surface is rejected —

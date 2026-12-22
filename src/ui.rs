@@ -8873,6 +8873,11 @@ impl App {
             .clamp(0.25, 600.0)
     }
 
+    /// Frame cap shared by playback and the sample audition tooltip.
+    fn preview_frame_cap(&self) -> usize {
+        ((self.preview_secs_f() as f64 * self.sample_rate as f64) as usize).max(1)
+    }
+
     /// Audition asset `k` at the master output (asset-rack preview): an
     /// asset no longer than the preview length plays in full, a longer one
     /// plays its first `preview_secs` seconds — i.e. playback stops at the
@@ -8911,9 +8916,8 @@ impl App {
             self.status = "preview: wait for the audio engine".into();
             return;
         }
-        let cap = (self.preview_secs_f() as f64 * self.sample_rate as f64) as usize;
         let full = a.data.len();
-        let end = full.min(cap.max(1));
+        let end = full.min(self.preview_frame_cap());
         let samples: Arc<[f32]> = if end >= full {
             a.data.clone()
         } else {
@@ -11739,7 +11743,7 @@ impl App {
                 // and the audition button share ONE wrapped row (the v584
                 // family idiom: folds at narrow widths, never clips).
                 ui.horizontal_wrapped(|ui| {
-                    audition = sample_header_tools::audition_button(ui, self, &key).clicked();
+                    audition = sample_header_tools::audition_button(ui, self, ai, &key).clicked();
                     if self.sample_rate == 0 {
                         ui.label("waiting for the audio engine\u{2026}");
                     }
@@ -15285,6 +15289,7 @@ impl App {
     /// is neither; the compact LUFS column (`lufs_lean`) keeps momentary,
     /// integrated and reset. Every readout is the LIVE master output.
     fn master_out_body(&mut self, ui: &mut egui::Ui) {
+        let footprints = self.mix_geom.protected.begin(ui);
         // v249 (card t_0ebc1af5): this body is the ONE consumer of the
         // master meter's LUFS + spectrum output — painting it is the
         // signal that arms the `logic` pump's expensive pass.
@@ -15594,6 +15599,7 @@ impl App {
             self.skin_seam(ui, "spectrum", r2, false, Default::default()); // v397
             self.spec_overlay(ui, r2);
         }
+        self.mix_geom.protected.record(ui, footprints);
     }
 
     /// v276 (card t_b79d33a3): the spectrum INSPECT overlay — the
@@ -29276,6 +29282,7 @@ impl App {
         if self.theme_state.poll(std::time::Instant::now()) {
             self.status = crate::theme::echo(&crate::theme::registry());
         }
+        self.mix_geom.protected.enabled = crate::theme::overlay_has_canvas();
         // v23: the stand-in parameter window (plugins whose own window is
         // banned by the crash guard). Painted here, with every other
         // window, so it exists on the same frame the guard decides.
@@ -30425,10 +30432,7 @@ impl App {
                 mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
                 master_win: Some(egui::Id::new("master_out_window")),
                 params_win: Some(egui::Id::new("slooper_params_win")),
-                // Named protected anchors are rejected at resolve time
-                // (`v331_overlay_protected_anchor_rejected`). The app does
-                // not supply rectangles for paint-time overlap rejection.
-                protected: &[],
+                protected: &self.mix_geom.protected.rects,
             });
             let _ = stats;
         }
@@ -30461,6 +30465,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
     egui::Panel::top("topbar")
         .exact_size(TOPBAR_H)
         .show(ui, |ui| {
+            let footprints = app.mix_geom.protected.begin(ui);
             ui.horizontal(|ui| {
                 // Hamburger (settings) button: three horizontal bars.
                 let size = egui::vec2(26.0, 18.0);
@@ -31043,6 +31048,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     }
                 });
             });
+            app.mix_geom.protected.record(ui, footprints);
         });
 }
 
@@ -36916,19 +36922,19 @@ struct FolderDrag {
 fn rack_dir_tree(dirs: &[String]) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for d in dirs {
-        let top = d.split('/').next().unwrap_or(d.as_str()).to_string();
-        match out.iter_mut().find(|(t, _)| *t == top) {
+        let top = d.split('/').next().unwrap_or(d.as_str());
+        match out.iter_mut().find(|(t, _)| t.as_str() == top) {
             Some((_, kids)) => {
-                if d != &top && !kids.contains(d) {
+                if d != top && !kids.contains(d) {
                     kids.push(d.clone());
                 }
             }
             None => {
                 let mut kids = Vec::new();
-                if d.contains('/') {
+                if d != top {
                     kids.push(d.clone());
                 }
-                out.push((top, kids));
+                out.push((top.to_owned(), kids));
             }
         }
     }
@@ -39624,6 +39630,7 @@ struct MixGeom {
     /// neither anchor behind (v1176_master_anchors_follow_panel_visibility_across_float).
     master_meter: egui::Rect,
     master_fader: egui::Rect,
+    protected: canvas_footprints::CanvasFootprints,
 }
 
 impl Default for MixGeom {
@@ -39641,6 +39648,7 @@ impl Default for MixGeom {
             param_rows: Vec::new(),
             master_meter: egui::Rect::NOTHING,
             master_fader: egui::Rect::NOTHING,
+            protected: Default::default(),
         }
     }
 }
@@ -39857,6 +39865,7 @@ fn mix_strip_hit(app: &App, py: f32) -> Option<usize> {
 /// untouched (the strips/columns keep the SAME controls + setters).
 fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     let base = ui.max_rect();
+    let footprints = app.mix_geom.protected.begin(ui);
     // v331: the registry reset lives at the TOP of ui_root now — one
     // reset per frame covers every surface in any paint order.
     // v184 (MIX-SCR-1): the scroll-mode toggle. v455 (card t_aeba5266): a
@@ -39871,6 +39880,7 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
             mix_scroll_mode_toggle(ui, app);
         });
     }
+    app.mix_geom.protected.record(ui, footprints);
     let rows = ui.available_rect_before_wrap();
     let total = app.n_tracks as f32 * (MIX_COL_W + MIX_COL_GAP) - MIX_COL_GAP;
     let max_scroll = (total - rows.width()).max(0.0);
@@ -39972,6 +39982,7 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     let _ = ui.allocate_exact_size(base.size(), Sense::hover());
     // v387: the cable-drag zones allocate LAST (they win the hit-test).
     cable_drag::cable_drag_pass(ui, app, true);
+    let footprints = app.mix_geom.protected.begin(ui);
     // v541 (card t_1a87f830): the columns view's scrollbars — both axes were
     // wheel-only (shift+wheel / plain wheel) with nothing visible. The ONE
     // shared `mix_float_bar`, drawn LAST so a grab wins over the columns.
@@ -40034,6 +40045,7 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
         }
         app.mix_page_vsb_rect = hit;
     }
+    app.mix_geom.protected.record(ui, footprints);
 }
 
 /// Place a column caption or readout on the tray's x axis. This child is
@@ -40064,6 +40076,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     let sel = app.is_track_sel(t);
     let rec = app.backend.engine.rec_state_of(t) == TR_REC;
     let on = app.backend.engine.track_on(t);
+    let footprints = app.mix_geom.protected.begin(ui);
     // v94 (sc-1): same selection language as the dock strips; the ACTIVE
     // member's text rides the kit accent (shared seam = no drift).
     let mut txt = RichText::new(format!("Ch {}", t + 1)).strong();
@@ -40405,6 +40418,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         app.skin_seam(ui, "fader", rv.rect, true, app.seam_vars_for(t, vol_n, crate::theme::overlay::SEAM_KIND_VOL, &rv));
         app.skin_seam(ui, "fader", rg.rect, true, app.seam_vars_for(t, gn, crate::theme::overlay::SEAM_KIND_GAIN, &rg));
     }
+    app.mix_geom.protected.record(ui, footprints);
 }
 
 /// v279 (card t_b3777f34): the mixer's vertical scrollbar at FULL reveal
@@ -40732,6 +40746,7 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     cable_drag::cable_drag_pass(ui, app, false);
         },
     );
+    let footprints = app.mix_geom.protected.begin(ui);
     // v254 (card t_2408681d): the mixer's OWN vertical scrollbar, drawn
     // LAST (owns its pixels over the scrolling strips, the v253/v89 house
     // law). Until now the shared scroll position was reachable only by
@@ -40878,6 +40893,7 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
             app.mix_hsb_rect = hbar;
         }
     }
+    app.mix_geom.protected.record(ui, footprints);
 }
 
 /// v541 (card t_1a87f830): the mixer's ONE floating scroll-bar renderer +
@@ -41614,6 +41630,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         }
     }
 
+    let footprints = app.mix_geom.protected.begin(ui);
     // --- R1: identity + record + monitoring ---
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = MIX_STRIP_COL_GAP;
@@ -41945,6 +41962,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 );
         }
     });
+    app.mix_geom.protected.record(ui, footprints);
 }
 
 /// FX controls for the strip's chain row; slot chips fold into `+N`.
@@ -50108,6 +50126,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
 
 // MCP mixer, chain and asset handlers share the App setters with the UI.
 pub(crate) mod mcp_mixer;
+mod canvas_footprints;
 
 /// v314 (card t_b516be0d): unlit drum step-cell fill for LIGHT visuals —
 /// derived from the active window fill toward the widget text colour so the
@@ -55542,45 +55561,14 @@ mod tests {
     // ================= v0.7 acceptance-criteria pins ======================
     // (requirements list: scratch slooper-v07/REQUIREMENTS.md)
 
-    fn galley_at(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Rect> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let hit = out.shapes.iter().find_map(|cs| {
-            if let egui::epaint::Shape::Text(t) = &cs.shape {
-                if t.galley.text().contains(needle) {
-                    // `galley.rect` is LOCAL to the shape; the absolute
-                    // center is `t.pos + (local.center() - local.min)`.
-                    // Adding then subtracting `t.pos` (the old code)
-                    // collapsed to the raw local center and pointed every
-                    // click at the screen origin.
-                    let local = t.galley.rect;
-                    return Some(t.pos + (local.center() - local.min));
-                }
-            }
-            None
-        });
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        hit.map(|c| egui::Rect::from_center_size(c, egui::vec2(6.0, 10.0)))
-    }
-
-    /// Absolute Rect of the LAST painted `Shape::Text` whose galley text
-    /// contains `needle` (windows paint last), read from one extra
-    /// zero-input 853-viewport frame. `galley_at`'s rect is a synthetic
-    /// 6x10 center marker — this is the variant that measures real galley
-    /// extent (width checks for collapsed/justified text bugs).
-    fn painted_text_rect(
-        ctx: &egui::Context,
+    // One no-input frame at the normal click viewport. Use the last match
+    // for windows that paint over earlier labels with the same text.
+    fn probe_galley(
         app: &mut App,
+        ctx: &egui::Context,
         needle: &str,
+        last: bool,
+        rect_of: impl FnOnce(&egui::epaint::TextShape) -> egui::Rect,
     ) -> Option<egui::Rect> {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -55591,52 +55579,41 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let hit = out.shapes.iter().rev().find_map(|cs| {
-            if let egui::epaint::Shape::Text(t) = &cs.shape {
-                if t.galley.text().contains(needle) {
-                    let local = t.galley.rect;
-                    return Some(egui::Rect::from_min_size(
-                        t.pos + local.min.to_vec2(),
-                        local.size(),
-                    ));
-                }
-            }
-            None
+        let mut hits = out.shapes.iter().filter_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text().contains(needle) => Some(t),
+            _ => None,
         });
+        let hit = if last { hits.next_back() } else { hits.next() }.map(rect_of);
         let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         drop(prims);
         out.textures_delta.clear();
         hit
     }
 
-    fn galley_at_last(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Rect> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let hit = out.shapes.iter().rev().find_map(|cs| {
-            if let egui::epaint::Shape::Text(t) = &cs.shape {
-                if t.galley.text().contains(needle) {
-                    // `galley.rect` is LOCAL to the shape; the absolute
-                    // center is `t.pos + (local.center() - local.min)`.
-                    // Adding then subtracting `t.pos` (the old code)
-                    // collapsed to the raw local center and pointed every
-                    // click at the screen origin.
-                    let local = t.galley.rect;
-                    return Some(t.pos + (local.center() - local.min));
-                }
-            }
-            None
-        });
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        hit.map(|c| egui::Rect::from_center_size(c, egui::vec2(6.0, 10.0)))
+    fn galley_marker(t: &egui::epaint::TextShape) -> egui::Rect {
+        let local = t.galley.rect;
+        let center = t.pos + (local.center() - local.min);
+        egui::Rect::from_center_size(center, egui::vec2(6.0, 10.0))
+    }
+
+    pub(in crate::ui) fn galley_at(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Rect> {
+        probe_galley(app, ctx, needle, false, galley_marker)
+    }
+
+    /// Actual extent of the last substring match, rather than a 6x10 click marker.
+    pub(in crate::ui) fn painted_text_rect(
+        ctx: &egui::Context,
+        app: &mut App,
+        needle: &str,
+    ) -> Option<egui::Rect> {
+        probe_galley(app, ctx, needle, true, |t| {
+            let local = t.galley.rect;
+            egui::Rect::from_min_size(t.pos + local.min.to_vec2(), local.size())
+        })
+    }
+
+    pub(in crate::ui) fn galley_at_last(app: &mut App, ctx: &egui::Context, needle: &str) -> Option<egui::Rect> {
+        probe_galley(app, ctx, needle, true, galley_marker)
     }
 
     /// Biggest painted rect of an exact fill color.
@@ -62522,6 +62499,8 @@ mod tests {
         out.textures_delta.clear();
         out
     }
+
+    include!("ui/v1208_canvas_protection_tests.rs");
 
     /// Every rect painted in the overlay's exact red.
     fn v331_red_rects(out: &egui::FullOutput) -> Vec<egui::Rect> {
@@ -123575,7 +123554,10 @@ mod tests {
         for cs in &out.shapes {
             if let egui::epaint::Shape::Path(p) = &cs.shape {
                 if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
-                    if [V358_ROUTE, V358_SC, V358_SLOT].contains(&c) && !p.closed {
+                    if [V358_ROUTE, V358_SC, V358_SLOT].contains(&c) && !p.closed
+                        && !v.iter().any(|wire: &V358Cable| wire.color == c && wire.width == p.stroke.width && wire.pts == p.points)
+                    {
+                        // A single wire can be submitted under several disjoint scissors.
                         v.push(V358Cable {
                             pts: p.points.clone(),
                             color: c,
@@ -123825,22 +123807,22 @@ mod tests {
     #[test]
     fn v358_cable_kinds_read_by_plug_shape() {
         let (mut app, ctx) = v358_rig("v358kinds", true);
-        // Per-effect SC: track 4's chain slot is keyed by track 5.
-        app.fx_rows[4] = vec![ChainRow::Script {
+        // A per-effect SC edge between two in-view jack plates.
+        app.fx_rows[3] = vec![ChainRow::Script {
             stem: "compressor".to_string(),
             params: Vec::new(),
             bypass: false,
-            sc_srcs: 1u128 << 5,
+            sc_srcs: 1u128 << 4,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let out = v338_frame(&mut app, &ctx, vec![]);
         let cables = v358_cables(&out);
         assert_eq!(cables.len(), 3, "sc + route + slot: {:?}", cables.iter().map(|c| c.color).collect::<Vec<_>>());
         let slot = cables.iter().find(|c| c.color == V358_SLOT).expect("green slot cable");
-        assert!(v358_near(slot.pts[0], v358_end(&app, true, 5, true)), "slot cable: OUT = keying track 5");
+        assert!(v358_near(slot.pts[0], v358_end(&app, true, 4, true)), "slot cable: OUT = keying track 4");
         assert!(
-            v358_near(*slot.pts.last().unwrap(), v358_end(&app, true, 4, false)),
-            "slot cable: IN = the keyed track 4"
+            v358_near(*slot.pts.last().unwrap(), v358_end(&app, true, 3, false)),
+            "slot cable: IN = the keyed track 3"
         );
         let e = |t, o| v358_end(&app, true, t, o);
         // v383: the plug radii SCALE with the jack plate (k, capped 1.5);
@@ -123853,10 +123835,10 @@ mod tests {
         // sidechain: ring = big disc r 5.0k + dark center, no 4.5k disc
         let (d, sq, _) = v358_plug_census_k(&out, e(0, true), V358_SC, kp(0));
         assert!(near(&d, 5.0 * kp(0)) && !near(&d, 4.5 * kp(0)) && sq.is_empty(), "sc plug = ring: {d:?} {sq:?}");
-        // slot: square 8k x 8k, no disc
-        let (d, sq, _) = v358_plug_census_k(&out, e(5, true), V358_SLOT, kp(5));
-        let dbg: Vec<_> = out.shapes.iter().filter_map(|cs| match &cs.shape { egui::epaint::Shape::Rect(r) if r.fill == V358_SLOT => Some(r.rect), _ => None }).collect();
-        assert!(near(&sq, 8.0 * kp(5)) && d.is_empty(), "slot plug = square: {d:?} {sq:?} k={} at={:?} slotrects={dbg:?}", kp(5), e(5, true));
+        // slot: square 8k x 8k, no disc. The IN end is on the clear
+        // side of the jack plate; the OUT end crosses a base control.
+        let (d, sq, _) = v358_plug_census_k(&out, e(3, false), V358_SLOT, kp(3));
+        assert!(near(&sq, 8.0 * kp(3)) && d.is_empty(), "slot IN plug is a square: {d:?} {sq:?}");
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
     }
@@ -124054,11 +124036,11 @@ mod tests {
     #[test]
     fn v358_analog_cable_contrast() {
         let (mut app, ctx) = v358_rig("v358contrast", true);
-        app.fx_rows[4] = vec![ChainRow::Script {
+        app.fx_rows[3] = vec![ChainRow::Script {
             stem: "compressor".to_string(),
             params: Vec::new(),
             bypass: false,
-            sc_srcs: 1u128 << 5,
+            sc_srcs: 1u128 << 4,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let painted: Vec<egui::Color32> =

@@ -101,6 +101,7 @@
 #[path = "v1178_track_step_tests.rs"] mod v1178_track_step_pins;
 #[path = "v1179_click_timing_tests.rs"] mod v1179_click_timing_pins;
 #[path = "v1184_preview_pcm_tests.rs"] mod v1184_preview_pcm_pins;
+#[path = "v1186_rack_dir_tests.rs"] mod v1186_rack_dir_pins;
 #[path = "v1182_output_ports_tests.rs"] mod v1182_output_ports_pins;
 #[path = "v1185_midi_continuous_tests.rs"] mod v1185_midi_continuous_pins;
 #[path = "v1183_rack_refresh_tests.rs"] mod v1183_rack_refresh_pins;
@@ -120,3 +121,4 @@
 #[path = "v1197_hosted_preset_tests.rs"] mod v1197_hosted_preset_pins;
 #[path = "v1206_sample_ruler_tests.rs"] mod v1206_sample_ruler_pins;
 #[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
+#[path = "v1209_galley_probe_tests.rs"] mod v1209_galley_probe_pins;

@@ -96,6 +96,60 @@ fn v1139_sample_audition_shares_play_stop() {
 }
 
 #[test]
+fn v1168_sample_audition_limit_matches_on_both_surfaces() {
+    use egui::accesskit::Role::{Button, CheckBox};
+    let (mut app, ctx, asset, key) = v1105_selected_sample("v1168-audition-limit");
+    ctx.enable_accesskit();
+    app.sample_rate = 48_000;
+    app.preview_secs = "1.75".into();
+    app.assets[asset as usize].data = vec![0.25; 48_000].into();
+    let anchor = v1139_picker(&mut app, &ctx);
+    v1139_pick(&mut app, &ctx, "Audition");
+    click_pt(&mut app, &ctx, anchor);
+    v1139_open_editor(&mut app, &ctx, &key);
+
+    let assert_hover = |app: &mut App, label, expected, unexpected: &str| {
+        let state = (app.preview_playing.clone(), app.status.clone());
+        for (index, name) in ["header", "editor"].into_iter().enumerate() {
+            for _ in 0..8 { frame(app, &ctx, vec![moved(egui::Pos2::ZERO)]); }
+            let buttons = v1139_playback_widgets(app, &ctx, label, Button);
+            assert_eq!(buttons.len(), 2, "both surfaces paint {label}: {buttons:?}");
+            let tips = hover_until_tip(app, &ctx, buttons[index].0, &[expected]);
+            assert!(tips.iter().any(|s| s.contains(expected)), "{name} hover must show {expected:?}");
+            assert!(!tips.iter().any(|s| s.contains(unexpected)), "{name} hover must not show {unexpected:?}");
+            assert_eq!((app.preview_playing.clone(), app.status.clone()), state, "hover must not act");
+        }
+    };
+    let plain = "audition this sample at the master output (click again to stop)";
+    let capped = "Plays the first 1.75 seconds";
+    assert_hover(&mut app, "play", plain, "Plays the first");
+
+    // Ping-pong doubles the rendered buffer to 2 s, while the source
+    // remains 1 s. The tooltip must judge the buffer audition actually uses.
+    let checks = v1139_playback_widgets(&mut app, &ctx, "ping-pong", CheckBox);
+    assert_eq!(checks.len(), 1, "the editor's ping-pong checkbox is visible");
+    click_pt(&mut app, &ctx, checks[0].0);
+    assert_eq!(app.assets[asset as usize].data.len(), 96_000);
+    assert_hover(&mut app, "play", capped, "Stop auditioning");
+
+    // A cap exactly equal to the edited length still plays the full sample.
+    app.preview_secs = "2".into();
+    assert_hover(&mut app, "play", plain, "Plays the first");
+    app.preview_secs = "NaN".into();
+    assert_hover(&mut app, "play", "Plays only the first audio frame", "NaN seconds");
+    app.preview_secs = "1.75".into();
+    let plays = v1139_playback_widgets(&mut app, &ctx, "play", Button);
+    click_pt(&mut app, &ctx, plays[0].0);
+    assert_eq!(app.preview_playing.as_deref(), Some(key.as_str()));
+    assert_eq!(app.status, "previewing kick (1.8 s)", "the existing rounded echo reflects the cap");
+    assert_hover(&mut app, "stop", "Stop auditioning this sample", "Plays the first");
+    let stops = v1139_playback_widgets(&mut app, &ctx, "stop", Button);
+    click_pt(&mut app, &ctx, stops[1].0);
+    assert!(app.preview_playing.is_none());
+    assert_eq!(app.status, ECHO_PREVIEW_STOPPED);
+}
+
+#[test]
 fn v1139_sample_audition_disabled_reason_matches() {
     use egui::accesskit::Role::Button;
     let (mut app, ctx, _, key) = v1105_selected_sample("v1139-unavailable");

@@ -439,7 +439,7 @@ pub(super) fn pingpong_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
         .on_hover_text("play forward, then the mirror, back-to-back")
 }
 
-pub(super) fn audition_button(ui: &mut Ui, app: &App, key: &str) -> Response {
+pub(super) fn audition_button(ui: &mut Ui, app: &App, asset: usize, key: &str) -> Response {
     let playing = app.preview_playing.as_deref() == Some(key);
     let unavailable = if app.sample_rate == 0 {
         Some("Audio engine is not ready to audition this sample")
@@ -453,6 +453,17 @@ pub(super) fn audition_button(ui: &mut Ui, app: &App, key: &str) -> Response {
     ));
     if let Some(reason) = unavailable {
         r.on_disabled_hover_text(reason)
+    } else if playing {
+        r.on_hover_text("Stop auditioning this sample")
+    } else if app.assets[asset].data.len() > app.preview_frame_cap() {
+        let secs = app.preview_secs_f();
+        if secs.is_nan() {
+            // Preserve the playback cap's one-frame floor for this input.
+            r.on_hover_text("Plays only the first audio frame (invalid preview length in Settings)")
+        } else {
+            let unit = if secs == 1.0 { "second" } else { "seconds" };
+            r.on_hover_text(format!("Plays the first {secs} {unit} at the master output (click again to stop)"))
+        }
     } else {
         r.on_hover_text("audition this sample at the master output (click again to stop)")
     }
@@ -560,7 +571,7 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 (r, Some(ed))
             }
             ToolDraw::Audition => {
-                let r = audition_button(ui, app, key);
+                let r = audition_button(ui, app, asset, key);
                 if r.clicked() {
                     app.preview_asset(asset);
                 }
