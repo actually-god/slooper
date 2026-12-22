@@ -983,6 +983,9 @@ pub struct Config {
     /// Snap freshly recorded takes' placement to the quantize grid.
     #[serde(default = "default_true")]
     pub auto_quantize: bool,
+    /// Keep the playhead in view while the transport runs.
+    #[serde(default)]
+    pub follow_playhead: bool,
     /// Timeline loop toggle: wrap the playhead at the end of the loop
     /// region (see `loop_mode` below).
     #[serde(default = "default_true")]
@@ -1519,6 +1522,7 @@ impl Default for Config {
             auto_snap_custom: None,
             dir_memo: Default::default(),
             auto_quantize: default_true(),
+            follow_playhead: false,
             loop_tl: default_true(),
             loop_mode: default_loop_mode(),
             loop_area_start: 0,
@@ -2636,6 +2640,7 @@ mod tests {
             q_sub: 6,
             snap_sub: 2,
             auto_quantize: false,
+            follow_playhead: true,
             loop_tl: false,
             loop_mode: 1,
             loop_area_start: 24,
@@ -2768,6 +2773,7 @@ mod tests {
         assert_eq!(back.snap_sub, 2);
         assert!(!back.monitor_on, "monitoring toggle round-trips");
         assert!(!back.auto_quantize && !back.loop_tl);
+        assert!(back.follow_playhead);
         assert_eq!(back.project_dir, "/tmp/projects");
         assert_eq!(back.rack_folders, cfg.rack_folders);
         assert_eq!(back.ports_in, cfg.ports_in);
