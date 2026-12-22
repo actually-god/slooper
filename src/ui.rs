@@ -11748,7 +11748,6 @@ impl App {
             .map(|d| d.len())
             .unwrap_or_else(|| data.len());
         let out_len = data.len();
-        let playing = self.preview_playing.as_deref() == Some(key.as_str());
         // v1079 (card t_9a17215d): how many OTHER audio recordings an
         // "apply to all" would overwrite (the editor's own is the source).
         let n_env_targets = self
@@ -11780,16 +11779,7 @@ impl App {
                 // and the audition button share ONE wrapped row (the v584
                 // family idiom: folds at narrow widths, never clips).
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(self.sample_rate > 0, egui::Button::new(
-                            crate::kit::transport_label(if playing { "stop" } else { "play" }),
-                        ))
-                        .on_hover_text("audition this sample at the master output (click again to stop)")
-                        .on_disabled_hover_text("Audio engine is not ready to audition this sample")
-                        .clicked()
-                    {
-                        audition = true;
-                    }
+                    audition = sample_header_tools::audition_button(ui, self, &key).clicked();
                     if self.sample_rate == 0 {
                         ui.label("waiting for the audio engine\u{2026}");
                     }
@@ -12077,8 +12067,7 @@ impl App {
                 ui.horizontal(|ui| {
                     // v1105: the ONE reverse renderer (shared with the clip header).
                     sample_header_tools::reverse_toggle(ui, &mut ed);
-                    ui.checkbox(&mut ed.pingpong, "ping-pong")
-                        .on_hover_text("play forward, then the mirror, back-to-back");
+                    sample_header_tools::pingpong_toggle(ui, &mut ed);
                 });
                 ui.horizontal(|ui| {
                     sample_header_tools::pitch_control(ui, &mut ed);
@@ -12173,8 +12162,7 @@ impl App {
             self.se_save_draft(&key);
         }
         if audition {
-            let k = ai;
-            self.preview_asset(k);
+            self.preview_asset(ai);
         }
         if env_apply_all {
             // The values come from the COMMITTED record (this frame's edit
@@ -21908,17 +21896,20 @@ impl App {
                     let live = std::mem::take(&mut roll.nb_live);
                     if live.len() >= 2 && idx < roll.pat.notes.len() {
                         let srcrow = roll.pat.notes[idx].note as i32;
-                        // The first other-pitch note spanning the release time supplies the
-                        // endpoint; if none spans it, use the pointer’s cents.
-                        let sec = sec_at(pt.x);
-                        let land = roll.pat.notes.iter().find(|n| {
-                            let a = t_of(n.start);
-                            (n.note as i32) != srcrow
-                                && sec >= a - 1e-6
-                                && sec <= a + t_of(n.len.max(1)) + 1e-6
-                        });
+                        // Use the same topmost note hit test as hover,
+                        // selection and Z-press: time overlap alone does
+                        // not make a note a landing target. A hit on
+                        // another note snaps to its pitch; an empty row
+                        // (or a hit back on the source note) keeps the
+                        // pointer's cents.
+                        let land = if note_area.contains(pt) {
+                            note_hit(&roll.pat.notes, &roll.pat.note_bends, pt)
+                                .filter(|&(target, _, _)| target != idx)
+                        } else {
+                            None
+                        };
                         let end_c = land
-                            .map(|tn| (tn.note as i32 - srcrow) as f32 * 100.0)
+                            .map(|(target, _, _)| (roll.pat.notes[target].note as i32 - srcrow) as f32 * 100.0)
                             .unwrap_or_else(|| c_at_y(srcrow, pt.y));
                         let mut pts: Vec<(f32, f32)> =
                             live.into_iter().filter(|p| p.0 < 0.995).collect();
@@ -34141,6 +34132,13 @@ fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
         egui::Order::Foreground,
         egui::Id::new("dock-corner-map"),
     ));
+    // Docked panels share this layer. Use the rack slot to scope the
+    // check, then the galleys' clipped ink to distinguish text from its
+    // empty padding. No layout, row geometry, or hit targets change.
+    let [x, y, w, h] = app.dock_rects[0];
+    let rack = (app.show_rack && is_docked(app, 0)).then(|| {
+        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+    });
     for (c, tag) in CORNER_TAG.iter().enumerate() {
         let owner = corner_owner_at(app, c);
         let label = format!("{tag}·{}", CORNER_INITIAL[owner as usize]);
@@ -34158,6 +34156,21 @@ fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
         // `Order::Middle` layer) parked over the corner would show the
         // chip + tooltip THROUGH itself. Covered chip: no paint, no sense.
         if corner_chip_covered(ui.ctx(), chip) {
+            continue;
+        }
+        // v1191: yield to visible rack text too, including a partially
+        // scrolled file row at the bottom. An empty corner still tips.
+        if rack.is_some_and(|r| {
+            let overlap = r.intersect(chip);
+            overlap.is_positive() && ui.ctx().graphics(|g| {
+                g.get(ui.layer_id()).is_some_and(|paint| {
+                    paint.all_entries().any(|cs| {
+                        matches!(&cs.shape, egui::epaint::Shape::Text(t)
+                            if t.visual_bounding_rect().intersect(cs.clip_rect).intersect(overlap).is_positive())
+                    })
+                })
+            })
+        }) {
             continue;
         }
         p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
@@ -38801,21 +38814,26 @@ fn rack_project_row(
 }
 
 
-/// v39 input guard: the RIGHT button must never change a value.
-/// egui 0.36 sliders/drag-values sense a bare `Sense::drag()`, and a drag
-/// is ANY button — so a right press on a slider marks it dragged at once
-/// and `interact_pointer_pos()` jumps the value to the pointer (that is
-/// why right-clicking the volume slider used to change the value while
-/// ALSO opening the value menu). Revert a change caused by a non-primary
-/// button; primary drags and keyboard edits pass through untouched.
+/// A pointer edit must come from the primary button. egui sliders use
+/// `interact_pointer_pos()` even on the release frame, when `dragged()`
+/// is already false. Gate that position's edit, not the drag flag, so a
+/// secondary click can open the value menu without committing a jump.
+/// Keyboard-only edits have no interaction position and pass through.
 /// Take `before` before adding the widget; call INSTEAD of `resp.changed()`.
 #[must_use]
 pub(crate) fn p_changed<T: Copy>(resp: &egui::Response, before: T, value: &mut T) -> bool {
-    if resp.changed() && resp.dragged() && !resp.dragged_by(egui::PointerButton::Primary) {
+    if !resp.changed() {
+        return false;
+    }
+    if resp.interact_pointer_pos().is_some()
+        && !resp.ctx.input(|i| {
+            i.pointer.primary_down() || i.pointer.button_released(egui::PointerButton::Primary)
+        })
+    {
         *value = before;
         return false;
     }
-    resp.changed()
+    true
 }
 
 /// v39: amplitude → dBFS, floored for display math.
@@ -45032,7 +45050,7 @@ fn lane_row(
                         egui::pos2(rect.max.x, rect.max.y + ((lanes - 1 - k) as f32) * lh),
                     );
                     let target_t = app.track_at_y(t, &track_rect, pt.y);
-                    if target_t != tt {
+                    let moved = if target_t != tt {
                         // v34 R17: inside the TARGET track the pointer's Y
                         // picks the lane — drop onto the parent or any
                         // child, not the lane the old keep-the-slot rule
@@ -45042,24 +45060,8 @@ fn lane_row(
                             let (bt, top) = app.track_block_at(t, &track_rect, pt.y);
                             app.lane_at(bt, top, pt.y)
                         };
-                        if let Some((nl, ni)) =
-                            app.arr.move_clip_to(tt, cur, cc, target_t, Some(tgt_lane))
-                        {
-                            if let Some(dd) = app.drag_clip.as_mut() {
-                                dd.items[0] = (target_t, nl, ni, dd.items[0].3, dd.items[0].4);
-                            }
-                            let old = (tt, cur, cc);
-                            let fresh = app
-                                .sel_clips
-                                .iter()
-                                .map(|x| if *x == old { (target_t, nl, ni) } else { *x })
-                                .collect::<Vec<_>>();
-                            app.sel_clips = fresh;
-                            app.sel_clips.sort();
-                            if app.sel_anchor == Some(old) {
-                                app.sel_anchor = Some((target_t, nl, ni));
-                            }
-                        }
+                        app.arr.move_clip_to(tt, cur, cc, target_t, Some(tgt_lane))
+                            .map(|(lane, index)| (target_t, lane, index))
                     } else if tt == t {
                         // Lane slot only while the drag still lives on this
                         // block's track; once the clip lives elsewhere this
@@ -45068,23 +45070,29 @@ fn lane_row(
                         let nl = app.arr.tracks[tt].lanes.len() as i64;
                         let target = (l0 as i64 + dl).clamp(0, nl - 1) as usize;
                         if target != cur {
-                            if let Some(ni) = app.arr.move_clip_lane(tt, cur, target, cc) {
-                                if let Some(dd) = app.drag_clip.as_mut() {
-                                    dd.items[0].1 = target;
-                                    dd.items[0].2 = ni;
-                                }
-                                let old = (tt, cur, cc);
-                                let fresh = app
-                                    .sel_clips
-                                    .iter()
-                                    .map(|x| if *x == old { (tt, target, ni) } else { *x })
-                                    .collect::<Vec<_>>();
-                                app.sel_clips = fresh;
-                                app.sel_clips.sort();
-                                if app.sel_anchor == Some(old) {
-                                    app.sel_anchor = Some((tt, target, ni));
-                                }
+                            app.arr.move_clip_lane(tt, cur, target, cc)
+                                .map(|index| (tt, target, index))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some((track, lane, index)) = moved {
+                        if let Some(dd) = app.drag_clip.as_mut() {
+                            let item = &mut dd.items[0];
+                            (item.0, item.1, item.2) = (track, lane, index);
+                        }
+                        let old = (tt, cur, cc);
+                        let new = (track, lane, index);
+                        for id in &mut app.sel_clips {
+                            if *id == old {
+                                *id = new;
                             }
+                        }
+                        app.sel_clips.sort_unstable();
+                        if app.sel_anchor == Some(old) {
+                            app.sel_anchor = Some(new);
                         }
                     }
                 } else {
@@ -70964,6 +70972,107 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v1201_side_mixer_volume_right_click_preserves_level() {
+        let outcomes = [(1080.0, 640.0), (780.0, 480.0)].map(|(w, h)| {
+            let mut app = headless_app("v1201-mixer-rmb");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.show_mixer = true;
+            app.side_wins.dock[3] = [1, 1, 0]; // right dock
+            app.mixer_view.side = MixerView::Strip;
+            app.set_trk_vol(0, VOL_UNITY_MIDI);
+            let initial_amp = app.backend.engine.loop_vol(0);
+            let draw = |app: &mut App, events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(w, h),
+                        )),
+                        time: Some(test_time()),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.ui_root(ui),
+                );
+                out.textures_delta.clear();
+                out.shapes
+            };
+            for _ in 0..3 {
+                draw(&mut app, vec![]);
+            }
+            let mixer = app.mix_panel_rect;
+            assert!(mixer.is_positive(), "{w}×{h}: mixer did not paint");
+            draw(&mut app, vec![moved(mixer.center())]);
+            let shapes = draw(&mut app, vec![]);
+            let strip = app.mix_strip_rects.iter().find(|(t, _)| *t == 0)
+                .expect("track 1 strip is visible").1;
+            let y = shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "+0.0"
+                    && strip.contains(t.visual_bounding_rect().center()) => {
+                    Some(t.visual_bounding_rect().center().y)
+                }
+                _ => None,
+            }).expect("track 1 volume readout is visible");
+            let rail = shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == egui::Color32::from_gray(60)
+                        && (r.rect.center().y - y).abs() < 4.0
+                        && r.rect.width() > 30.0 => Some(r.rect),
+                _ => None,
+            }).expect("track 1 volume rail is on its readout row");
+            let p = egui::pos2(rail.left() + 4.0, rail.center().y);
+            assert!(mixer.contains(p), "{w}×{h}: rail is clipped: {rail:?}");
+            let secondary = egui::PointerButton::Secondary;
+            let primary = egui::PointerButton::Primary;
+            let key = |key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+
+            draw(&mut app, vec![moved(p), btn(p, secondary, true)]);
+            let pressed = app.trk_vol[0];
+            assert!(app.value_menu.is_none(), "menu opens on release");
+            draw(&mut app, vec![btn(p, secondary, false)]);
+            let released = app.trk_vol[0];
+            let engine = app.backend.engine.loop_vol(0);
+            let (track, target, current, _) = app.value_menu.as_ref()
+                .expect("stationary secondary release opens the value menu");
+            assert_eq!((*track, target.as_str()), (0, crate::automation::TARGET_TRACK_VOL));
+            assert!((current - vol_amp(VOL_UNITY_MIDI)).abs() <= 1e-5,
+                "menu displays unity (0 dB), got {current}");
+
+            let away = egui::pos2(10.0, h - 30.0);
+            draw(&mut app, vec![moved(away), btn(away, primary, true)]);
+            draw(&mut app, vec![btn(away, primary, false)]);
+            assert!(app.value_menu.is_none(), "click-away closes the value menu");
+            // Use a different point from the secondary click and the current
+            // value, so this is a real edit even on the pre-fix build.
+            let p = rail.center();
+            draw(&mut app, vec![moved(p)]);
+            draw(&mut app, vec![btn(p, primary, true)]);
+            let slider = ctx.dragged_id().expect("primary press hits the slider");
+            draw(&mut app, vec![btn(p, primary, false)]);
+            let clicked = app.trk_vol[0];
+            assert_ne!(clicked, released, "{w}×{h}: primary click still edits volume");
+            ctx.memory_mut(|m| m.request_focus(slider));
+            draw(&mut app, vec![]);
+            draw(&mut app, vec![key(egui::Key::ArrowRight)]);
+            assert!(app.trk_vol[0] > clicked, "{w}×{h}: focused Right still raises volume");
+
+            (w as u32, h as u32, pressed, released, engine == initial_amp)
+        });
+        assert_eq!(outcomes, [
+            (1080, 640, VOL_UNITY_MIDI, VOL_UNITY_MIDI, true),
+            (780, 480, VOL_UNITY_MIDI, VOL_UNITY_MIDI, true),
+        ], "secondary press/release must preserve the app and engine level");
+    }
+
     /// v39: the right-button guard on value widgets. Reported bug:
     /// right-clicking a volume slider opened the value menu AND moved
     /// the value (egui sliders map ANY button drag to the value). The
@@ -79904,33 +80013,8 @@ mod tests {
 
     /// v56 test helper: painted text (trimmed) + absolute galley centers,
     /// from one zero-input 853-viewport frame.
-    fn v56_texts(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Pos2)> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        ctx.global_style_mut(|s| s.animation_time = 0.0);
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let g = out
-            .shapes
-            .iter()
-            .filter_map(|cs| {
-                if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    let local = t.galley.rect;
-                    let c = t.pos + (local.center() - local.min);
-                    return Some((t.galley.text().trim().to_string(), c));
-                }
-                None
-            })
-            .collect();
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        g
+    pub(super) fn v56_texts(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Pos2)> {
+        v135_frame_texts(app, ctx, vec![])
     }
 
     /// v56 test helper: painted rects (fill, rect) from one frame.
@@ -82156,7 +82240,7 @@ mod tests {
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         assert_eq!(body.matches(concat!("Edits apply live, are saved", " with the project")).count(), 1, "info line once");
-        assert!(body.contains(concat!("ui.horizontal", "_wrapped(|ui| {\n                    if ui\n                        .add_enabled(self.sample_rate")), "audition + info share one wrapped row");
+        assert!(body.contains(concat!("ui.horizontal", "_wrapped(|ui| {\n                    audition = sample_header_tools::", "audition_button(")), "audition + info share one wrapped row");
     }
 
     /// v592 sweep: (texts, circles, clipped-out texts) painted by the
@@ -82628,7 +82712,9 @@ mod tests {
         let stretch = shared[3];
         assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 5, "mid-row captions stay natural width");
         assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption sites across the editor and shared renderers");
-        assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
+        assert_eq!(body.matches(concat!("sample_header_tools::", "audition_button(")).count(), 1);
+        let audition = tools.split_once("fn audition_button(").unwrap().1.split_once("\n\x7d").unwrap().0;
+        assert_eq!(audition.matches(concat!("kit::", "transport_label(")).count(), 1, "audition still uses the shared transport styling");
         assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
         assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
         app.preview_playing = app.sample_edit_win.clone();
@@ -101988,8 +102074,10 @@ mod tests {
         let body = &prod[e0..e1];
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
-            ("checkbox: ping-pong", "ui.checkbox(", 1usize),
-            ("shared reverse", "sample_header_tools::reverse_toggle(", 1),
+            ("checkboxes now use shared renderers", "ui.checkbox(", 0usize),
+            ("reverse checkbox (shared with the header)", "sample_header_tools::reverse_toggle(", 1),
+            ("ping-pong checkbox (shared with the header)", "sample_header_tools::pingpong_toggle(", 1),
+            ("play/stop button (shared with the header)", "sample_header_tools::audition_button(", 1),
             ("shared keep pitch", "sample_header_tools::keep_pitch_toggle(", 1),
             ("shared stretch slider", "sample_header_tools::stretch_ratio(", 1),
             ("drag-values now use shared renderers", "egui::DragValue::new(", 0),
@@ -102008,7 +102096,7 @@ mod tests {
             ("sampler attack trim (shared with the header)", "sample_header_tools::attack_skip(", 1),
             ("sampler tail trim (shared with the header)", "sample_header_tools::tail_cut(", 1),
             ("shared export name and button (v1149)", "sample_header_tools::export_controls(", 1),
-            ("buttons: play/stop, env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 2),
+            ("local button: env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 1),
             ("sample Reset button (shared with the header)", concat!("sample_reset_", "button("), 1),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {
@@ -105406,7 +105494,7 @@ mod tests {
     /// with 4 tracks — the window floats wide enough for all four
     /// columns (130+8 pitch) with MASTER OUT off, so the `Route`
     /// buttons exist exactly once per column, left to right.
-    fn v197_mix(tag: &str) -> (App, egui::Context) {
+    pub(in crate::ui) fn v197_mix(tag: &str) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
         clear_canvas(&mut app);
@@ -105420,11 +105508,9 @@ mod tests {
         (app, ctx)
     }
 
-    /// Centres of the per-column `Route` buttons (853 viewport — the
-    /// mix page's fader height is viewport-dependent, so the tall
-    /// 2600 probe would lie here), left-to-right = track order.
-    /// Re-probed immediately before every click (v82/v50 law).
-    fn v197_route_btns(app: &mut App, ctx: &egui::Context) -> Vec<egui::Pos2> {
+    /// Exact-label galley centers in the 853 viewport, sorted left-to-right.
+    /// Probe immediately before clicking: the mixer reflows in a taller viewport.
+    pub(in crate::ui) fn mixer_galley_centers(app: &mut App, ctx: &egui::Context, text: &str) -> Vec<egui::Pos2> {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -105439,7 +105525,7 @@ mod tests {
             .iter()
             .filter_map(|cs| {
                 if let egui::Shape::Text(t) = &cs.shape {
-                    if t.galley.text() == "Route" {
+                    if t.galley.text() == text {
                         let local = t.galley.rect;
                         return Some(t.pos + (local.center() - local.min));
                     }
@@ -105456,7 +105542,7 @@ mod tests {
 
     /// Open track `t`'s Route popup (fresh probe, press+release, settle).
     fn v197_open(app: &mut App, ctx: &egui::Context, t: usize) {
-        let pts = v197_route_btns(app, ctx);
+        let pts = mixer_galley_centers(app, ctx, "Route");
         assert!(pts.len() > t, "column {t} painted its Route button: {pts:?}");
         click_pt(app, ctx, pts[t]);
         for _ in 0..2 {
@@ -107098,38 +107184,9 @@ mod tests {
         (app, ctx)
     }
 
-    /// Centers of the exact-label SC galleys at the 853 viewport,
-    /// left-to-right = track order (v197_route_btns pattern). The button
-    /// label never changes ("SC"); badges are their own galleys, so this
-    /// probe always addresses BUTTONS.
+    /// The exact label "SC" addresses buttons, not their separate badge galleys.
     fn v204_sc_pts(app: &mut App, ctx: &egui::Context, text: &str) -> Vec<egui::Pos2> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let mut hits: Vec<egui::Pos2> = out
-            .shapes
-            .iter()
-            .filter_map(|cs| {
-                if let egui::Shape::Text(t) = &cs.shape {
-                    if t.galley.text() == text {
-                        let local = t.galley.rect;
-                        return Some(t.pos + (local.center() - local.min));
-                    }
-                }
-                None
-            })
-            .collect();
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        hits.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap());
-        hits
+        mixer_galley_centers(app, ctx, text)
     }
 
     /// Open column `t`'s SC popup (fresh probe immediately before the
@@ -119348,7 +119405,7 @@ mod tests {
 
     /// v344 half (b): the corner map — a chip at each corner of the dock
     /// band labelling the EFFECTIVE owner (painted galleys; the quadrant
-    /// assert IS the position pin). Stock config: sides win all four.
+    /// assert IS the position pin). Stock corners: sides win all four.
     /// Pinwheel config 0110: the BR chip shows who WINS (bottom), not
     /// what was picked (right) — the fallback is never silent. Hidden
     /// where corners mean nothing (nothing docked).
@@ -119357,6 +119414,8 @@ mod tests {
         let mut app = headless_app("v344map");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
+        // Leave all four badge anchors clear of rack text (v1191).
+        app.show_rack = false;
         let chips = |app: &mut App, ctx: &egui::Context| -> Vec<(String, egui::Pos2)> {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -119427,12 +119486,13 @@ mod tests {
         let mut app = headless_app("v344steal");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
+        // Use the bindings header so the chip is visible rather than
+        // yielding to the Asset Rack caption (v1191).
+        app.show_rack = false;
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        // Inside the TL chip (band.min + 4,4 .. +4,+19) AND on the left
-        // strip's header.
-        let p = egui::pos2(30.0, 60.0);
+        let p = galley_at(&mut app, &ctx, "TL·L").expect("visible TL chip over bindings").center();
         frame(
             &mut app,
             &ctx,
@@ -119459,6 +119519,8 @@ mod tests {
         let mut app = headless_app("v419cmap");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
+        // Isolate floating-window clearance from the rack text guard.
+        app.show_rack = false;
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -119627,6 +119689,73 @@ mod tests {
             "the Windows button hover names the corner control (aid #2)"
         );
     }
+    /// v1191 (t_0dda982a): scan the actual clipped paint in a settled stock
+    /// layout. Fill rectangles, not badge galleys, are what hide the text.
+    fn v1191_rack_badge_clearance(tag: &str, size: egui::Vec2) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        let folder = std::path::PathBuf::from(&app.rack[0].path);
+        for n in 1..=40 {
+            std::fs::copy(folder.join("kick.wav"), folder.join(format!("Audit fixture {n:02}.wav")))
+                .unwrap();
+        }
+        app.rack_rescan(0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(test_time()), ..Default::default() },
+                |ui| app.ui_root(ui),
+            );
+            shapes = std::mem::take(&mut out.shapes);
+            out.textures_delta.clear();
+        }
+        assert!(is_docked(&app, 0) && dock_edge(&app, 0) == 0, "stock left dock");
+        let mut caption = false;
+        let mut rows = 0;
+        let mut right_badges = 0;
+        let mut overlaps = Vec::new();
+        for (i, cs) in shapes.iter().enumerate() {
+            let egui::epaint::Shape::Text(t) = &cs.shape else { continue };
+            let text = t.galley.text();
+            if text.starts_with("TR·") || text.starts_with("BR·") {
+                right_badges += 1;
+            }
+            let visible = t.visual_bounding_rect().intersect(cs.clip_rect).intersect(screen);
+            if !visible.is_positive() { continue; }
+            if text == "ASSET RACK" {
+                caption = true;
+                assert!(!t.galley.elided, "rack caption does not truncate at {size:?}");
+            } else if text.starts_with("Audit fixture ") {
+                rows += 1;
+            } else {
+                continue;
+            }
+            for later in &shapes[i + 1..] {
+                let egui::epaint::Shape::Rect(r) = &later.shape else { continue };
+                if r.fill == COL_CARRY_CHIP
+                    && r.rect.center().x < screen.center().x
+                    && visible.intersect(r.rect).intersect(later.clip_rect).is_positive()
+                {
+                    overlaps.push((text.to_owned(), visible, r.rect));
+                }
+            }
+        }
+        assert!(caption && rows > 0, "rack caption and file rows must paint at {size:?}");
+        assert_eq!(right_badges, 2, "clear corners keep their badges at {size:?}");
+        assert!(overlaps.is_empty(), "badges cover rack text at {size:?}: {overlaps:?}");
+    }
+
+    #[test]
+    fn v1191_default_viewport_rack_text_is_uncovered() {
+        v1191_rack_badge_clearance("v1191default", egui::vec2(1080.0, 640.0));
+    }
+
+    #[test]
+    fn v1191_minimum_viewport_rack_text_is_uncovered() {
+        v1191_rack_badge_clearance("v1191minimum", egui::vec2(780.0, 480.0));
+    }
+
     // ───────────── v301 (IGRAPH-2, card t_96fc12ea) ─────────────
 
     /// One tall-viewport frame (AUDIO PORTS is below the 853-px fold —
@@ -120187,6 +120316,21 @@ mod tests {
         assert_eq!(win_min_size(&app, params), [80.0, 70.0]);
     }
 
+    /// Source window shared by the v305/v348 docking guards. Filter only
+    /// standalone `//` lines; keep indentation and inline/block comments.
+    pub(super) fn docking_pin_source(src: &str) -> String {
+        let prod = src.split_once("\nmod tests").map_or(src, |(prod, _)| prod);
+        let mut lines = prod.lines().filter(|line| !line.trim_start().starts_with("//"));
+        let Some(first) = lines.next() else { return String::new() };
+        let mut active = String::with_capacity(prod.len());
+        active.push_str(first);
+        for line in lines {
+            active.push('\n');
+            active.push_str(line);
+        }
+        active
+    }
+
     /// v305 source law (RETARGETED by v348): EVERY floating-window builder
     /// consumes the staged forced rect and reads the ONE floor home. The
     /// card's bug class was "builders apply default_* only, which egui
@@ -120204,18 +120348,7 @@ mod tests {
     /// column-0 `mod tests` keeps the pin out of its own scan.
     #[test]
     fn v305_float_rect_adoption_in_every_float_builder() {
-        let src = include_str!("ui.rs");
-        let prod: String = src
-            .split("\nmod tests")
-            .next()
-            .unwrap()
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with("//") && !t.starts_with("///")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let prod = docking_pin_source(include_str!("ui.rs"));
         let flat: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
         // Polarity floor: the truncation must not have emptied the window.
         assert!(
@@ -120278,18 +120411,7 @@ mod tests {
     /// body still carries each step (so a gutted scaffold goes red too).
     #[test]
     fn v348_dyn_window_scaffold_single_home() {
-        let src = include_str!("ui.rs");
-        let prod: String = src
-            .split("\nmod tests")
-            .next()
-            .unwrap()
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with("//") && !t.starts_with("///")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let prod = docking_pin_source(include_str!("ui.rs"));
         assert!(prod.len() > 100_000, "prod window vacated");
         // fn region: from `fn name(` to the next fn/attr boundary.
         let region = |name: &str| -> String {
@@ -120413,18 +120535,7 @@ mod tests {
     fn v305_resize_floor_single_source() {
         // ui/mcp_windows.rs — this pin lives in src/ui.rs, so the include
         // path is relative to src/.
-        let src = include_str!("ui/mcp_windows.rs");
-        let prod: String = src
-            .split("\nmod tests")
-            .next()
-            .unwrap()
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with("//") && !t.starts_with("///")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let prod = docking_pin_source(include_str!("ui/mcp_windows.rs"));
         let flat: String = prod.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(flat.len() > 10_000, "mcp prod window vacated");
         assert_eq!(
@@ -132114,6 +132225,9 @@ mod tests {
 
     // v1092: SYNTHS picker label/control alignment (card t_71d174b9).
     include!("ui/v1092_synth_pick_align_tests.rs");
+
+    // v1139: the sample playback controls shared by the strip and editor.
+    include!("ui/v1139_sample_playback_tests.rs");
 
     // v1102: Edit sample button in the selected-clip strip (card t_ff745013).
     include!("ui/v1102_edit_sample_header_tests.rs");
