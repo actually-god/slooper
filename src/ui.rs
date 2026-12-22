@@ -44512,40 +44512,31 @@ fn lane_row(
                     egui::Stroke::new(1.5, crate::kit::active_palette().rec_on),
                     egui::StrokeKind::Inside,
                 );
-                // Paint one column for each visible two-point budget,
-                // capped at 4096; sample each source window with that
-                // column's stride. Approximation is intentional (no pin
-                // asserts peak amplitude); v1180_live_take_peak_columns_follow_visible_width
-                // bounds the actual number of column strokes to that budget.
+                // Map the clipped screen span back to the take's source
+                // timeline: panning changes the first sample, and extending
+                // the take does not rescale columns already in view.
                 let n = live.frames.len();
                 let cols = ((gres.width() / 2.0).floor() as usize).clamp(1, 4096);
                 if n > 0 && gres.width() > 3.0 {
-                    let per = n.div_ceil(cols).max(1);
-                    let step = (per / 64).max(1);
                     let mid = gres.center().y;
                     let half = (gres.height() / 2.0 * 0.8).max(1.0);
-                    let mut col = 0usize;
-                    let mut a = 0usize;
-                    let colw = gres.width() / cols as f32;
-                    while col < cols && a < n {
-                        let b = (a + per).min(n);
-                        let mut p = 0.0f32;
-                        let mut j = a;
-                        while j < b {
-                            let v = live.frames[j].abs();
-                            if v > p {
-                                p = v;
-                            }
-                            j += step;
-                        }
-                        let gx = gres.min.x + (col as f32 + 0.5) * colw;
+                    let colw = f64::from(gres.width()) / cols as f64;
+                    let first = (f64::from(gres.min.x) - f64::from(x0)) / px * sr - live.at as f64;
+                    let samples_per_col = colw / px * sr;
+                    let source_edge = |col: usize| (first + col as f64 * samples_per_col) as usize;
+                    for col in 0..cols {
+                        let a = source_edge(col).min(n - 1);
+                        let b = source_edge(col + 1).clamp(a + 1, n);
+                        // Bound the peak scan within this column, even zoomed far out.
+                        let step = ((b - a) / 64).max(1);
+                        let p = live.frames[a..b].iter().step_by(step)
+                            .fold(0.0_f32, |peak, v| peak.max(v.abs()));
+                        let gx = gres.min.x + ((col as f64 + 0.5) * colw) as f32;
                         let hh = (p.min(2.0) / 2.0 * half).max(0.8);
                         ui.painter().line_segment(
                             [egui::pos2(gx, mid - hh), egui::pos2(gx, mid + hh)],
                             egui::Stroke::new(1.0, COL_LIVE_TAKE_PEAK),
                         );
-                        col += 1;
-                        a = b;
                     }
                     let secs = live.frames.len() as f64 / sr.max(1.0);
                     ui.painter().text(
