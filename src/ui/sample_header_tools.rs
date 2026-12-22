@@ -3,8 +3,8 @@
 //! controls with STABLE ids; the user right-clicks the group to show/hide
 //! each one. Membership is pure visibility (the checklist never edits a
 //! value); every tool draws through the SAME renderer the editor window
-//! uses. Edits commit through `App::se_commit`, and export uses the same
-//! per-asset name draft and save action as the editor.
+//! uses. Edits commit through `App::se_commit`; audition uses the existing
+//! preview action, and export shares the editor's per-asset draft and save action.
 
 use super::App;
 use crate::sample_edit::{Curve, SampleEdit};
@@ -22,8 +22,11 @@ pub(super) struct Tool {
 }
 
 enum ToolDraw {
+    /// Draw against the edit record; changes go through the shared commit path.
     Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
     EnvelopeAdsr,
+    /// Playback is an action, not a sample edit.
+    Audition,
     Export,
     Reset,
 }
@@ -109,6 +112,20 @@ pub(super) const TOOLS: &[Tool] = &[
         help: "Restore the recording's automatic envelope",
         width: None,
         draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::auto(ui, ed, "env auto")),
+    },
+    Tool {
+        id: "audition",
+        label: "Audition",
+        help: "Play or stop a preview of the sample",
+        width: None,
+        draw: ToolDraw::Audition,
+    },
+    Tool {
+        id: "ping-pong",
+        label: "Ping-pong",
+        help: "Play forward, then the mirror, back-to-back",
+        width: None,
+        draw: ToolDraw::Edit(pingpong_toggle),
     },
     Tool {
         id: "save-as-new-asset",
@@ -417,6 +434,30 @@ fn fade(ui: &mut Ui, label: &str, ms: &mut f32, curve: &mut Curve) -> Response {
     response
 }
 
+pub(super) fn pingpong_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    ui.checkbox(&mut ed.pingpong, "ping-pong")
+        .on_hover_text("play forward, then the mirror, back-to-back")
+}
+
+pub(super) fn audition_button(ui: &mut Ui, app: &App, key: &str) -> Response {
+    let playing = app.preview_playing.as_deref() == Some(key);
+    let unavailable = if app.sample_rate == 0 {
+        Some("Audio engine is not ready to audition this sample")
+    } else if !app.preview_enabled {
+        Some("Asset preview is disabled in Settings")
+    } else {
+        None
+    };
+    let r = ui.add_enabled(unavailable.is_none(), egui::Button::new(
+        crate::kit::transport_label(if playing { "stop" } else { "play" }),
+    ));
+    if let Some(reason) = unavailable {
+        r.on_disabled_hover_text(reason)
+    } else {
+        r.on_hover_text("audition this sample at the master output (click again to stop)")
+    }
+}
+
 /// The sampler-only controls are editable even with Loop off, just as in
 /// the editor: only the seam's playback effect depends on the loop switch.
 pub(super) fn loop_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
@@ -490,29 +531,41 @@ pub(super) fn is_enabled(app: &App, id: &str) -> bool {
     app.sample_header_tools.contains(id)
 }
 
-/// Draw the enabled tools for this asset. Values commit through `se_commit`;
-/// export uses its own action. A right-click opens the toolbar checklist.
+/// Draw the enabled tools for this asset. Edits commit through `se_commit`;
+/// audition and export use their own actions. A right-click opens the checklist.
 pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, asset_name: &str, fence: egui::Rect) -> bool {
     let mut right = false;
     for tool in tools(ui) {
         if !is_enabled(app, tool.id) {
             continue;
         }
-        let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
         let stretch = tool.id == STRETCH;
-        let r = match tool.draw {
+        let (r, edit) = match tool.draw {
             ToolDraw::Edit(draw) => {
+                let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
                 // Reserve a composite's cell so it wraps as a unit before drawing.
-                if let Some(width) = tool.width {
+                let r = if let Some(width) = tool.width {
                     let size = egui::vec2(width.min(fence.width()), crate::kit::CLIP_ROW_H);
                     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         draw(ui, &mut ed)
                     }).inner
                 } else {
                     draw(ui, &mut ed)
-                }
+                };
+                (r, Some(ed))
             }
-            ToolDraw::EnvelopeAdsr => adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key),
+            ToolDraw::EnvelopeAdsr => {
+                let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
+                let r = adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key);
+                (r, Some(ed))
+            }
+            ToolDraw::Audition => {
+                let r = audition_button(ui, app, key);
+                if r.clicked() {
+                    app.preview_asset(asset);
+                }
+                (r, None)
+            }
             ToolDraw::Export => {
                 right |= header_export(ui, app, key, asset_name, fence);
                 continue;
@@ -531,7 +584,7 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
         right |= r.secondary_clicked() || (stretch && secondary_on(ui, &r))
             || (!r.enabled() && r.contains_pointer()
                 && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
-        if r.changed() {
+        if let Some(ed) = edit.filter(|_| r.changed()) {
             app.se_commit(key, ed, false);
         }
         // Readouts flow as their own cells, rather than forcing the whole
