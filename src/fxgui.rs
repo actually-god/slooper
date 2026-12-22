@@ -1,16 +1,11 @@
 //! Child GUI windows for per-track effects.
 //!
 //! Every enabled effect gets a button on its loop row; the button opens
-//! this editor window. Two flavours, decided by the effect itself:
-//!
-//! * **Auto** (default, zero effect code): one labelled slider per param,
-//!   straight from the [`EffectDesc`] — the same widget style the loop rows
-//!   used before the editor existed.
-//! * **Custom**: the effect exported `slooper_effect_gui` ([`fx::
-//!   EffectGuiRef`]). We allocate a canvas, build a [`GuiFrameV1`] and a
-//!   [`GuiApiV1`] whose function pointers trampolines into egui draw calls
-//!   ([`Bridge`]), and call the effect's `draw`. No egui type ever crosses
-//!   the C boundary — only floats, pointers and u32s.
+//! this editor window. The default draws one control per [`EffectDesc`]
+//! parameter. `slooper_effect_gui` replaces these controls with a script
+//! canvas; `slooper_effect_viz` adds a canvas above the default controls.
+//! Both use [`GuiFrameV1`] and [`GuiApiV1`] to draw through [`Bridge`].
+//! No egui type crosses the C boundary.
 //!
 //! One editor window at a time (slooper's per-track effects window and
 //! the loop rows both route through it). The editor holds an `Arc<Instance>`
@@ -33,7 +28,7 @@ use crate::fx::{self, EffectDesc, GuiApiV1, GuiFrameV1, ParamDesc};
 // Editor state
 // ---------------------------------------------------------------------------
 
-/// Custom (effect-drawn) editor flavour.
+/// An effect-drawn canvas (full custom or inline visualizer).
 struct Custom {
     gui: fx::EffectGuiRef,
     /// The effect's per-window GUI state; freed when the editor drops.
@@ -51,7 +46,7 @@ pub struct FxEditor {
     pub stem: String,
     pub name: String,
     pub desc: EffectDesc,
-    /// The script's custom child window (None = auto sliders). DROP ORDER
+    /// The script's optional canvas (None = auto sliders only). DROP ORDER
     /// IS LOAD-BEARING: this field's Drop calls the script's
     /// `gui_destroy(gs)`, which may legitimately touch the EFFECT INSTANCE
     /// state (the GUI ABI documents "the instance must still be alive" —
@@ -91,8 +86,8 @@ pub struct FxEditor {
 }
 
 impl FxEditor {
-    /// `gui` = the effect's custom GUI handle (None = auto slider window).
-    /// A null `create` return falls back to the auto window as well.
+    /// `gui` = the effect's full custom or inline visualizer handle.
+    /// No handle or a null `create` return leaves just the auto controls.
     // Eight distinct construction inputs — bundling them would only
     // obscure the single call site in ui.rs.
     #[allow(clippy::too_many_arguments)]
@@ -135,20 +130,26 @@ impl FxEditor {
     }
 
     pub fn is_custom(&self) -> bool {
-        self.custom.is_some()
+        self.custom.as_ref().is_some_and(|c| !c.gui.is_visualizer())
     }
 
-    /// Canvas size the window opens at (custom GUI hints, or the auto UI).
+    /// Opening size: fit the auto body plus any inline canvas. A full
+    /// custom editor retains its own hints and sizing policy.
     pub fn size_hint(&self) -> (f32, f32) {
+        // v1046: the opening size must cover both preset strip and rows.
+        let auto_h = (28.0 * self.desc.params.len() as f32 + 112.0).clamp(80.0, 520.0);
         match &self.custom {
+            Some(c) if c.gui.is_visualizer() => {
+                let (w, _) = c.gui.size_hint();
+                (w.max(360.0), auto_h + Self::visualizer_height(c))
+            }
             Some(c) => c.gui.size_hint(),
-            // v1046: the strip now lives INSIDE the scroll body, so the
-            // opening size must cover strip + rows (no bar at the default).
-            None => (
-                360.0,
-                (28.0 * self.desc.params.len() as f32 + 112.0).clamp(80.0, 520.0),
-            ),
+            None => (360.0, auto_h),
         }
+    }
+
+    fn visualizer_height(canvas: &Custom) -> f32 {
+        canvas.gui.size_hint().1.min(520.0)
     }
 }
 
@@ -1091,13 +1092,9 @@ const API_FNS: GuiApiV1 = GuiApiV1 {
 /// changes accumulate in `ed.pending` (and ride the live instance
 /// immediately); the caller persists them.
 pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
-    // Only a custom GUI (spectrum meters, animated curves) animates on its
-    // own; it repaints at the app's active paint tier. The auto slider grid
-    // moves only on input (which wakes the loop itself), so it requests
-    // nothing. An unconditional `request_repaint()` here measured a ZERO
-    // repaint delay every frame for BOTH flavours (pin
-    // `v461_fx_editor_body_repaint_is_capped`).
-    if ed.is_custom() {
+    // A scripted canvas can animate; cap it at the app's active paint tier.
+    // Plain auto rows do not request repaints (v461).
+    if ed.custom.is_some() {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(
             crate::ui::PAINT_MS_ACTIVE,
         ));
@@ -1141,8 +1138,15 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
                 } else {
                     hh.clamp(80.0, 4000.0)
                 };
-                custom_ui(ui, ed, h);
+                let w = (ui.available_width() - 8.0).max(220.0);
+                canvas_ui(ui, ed, Vec2::new(w, h));
             } else {
+                if let Some(canvas) = &ed.custom {
+                    // Use the viewport budget, not the ScrollArea content
+                    // width: a wide preset row must not stretch the graph.
+                    let size = Vec2::new(body_w - 8.0, FxEditor::visualizer_height(canvas));
+                    canvas_ui(ui, ed, size);
+                }
                 auto_ui(ui, ed);
             }
         },
@@ -1335,11 +1339,10 @@ impl FxEditor {
     }
 }
 
-/// The effect-drawn canvas: one fixed-height area, frame info built fresh,
-/// `draw` invoked with the trampoline vtable.
-fn custom_ui(ui: &mut Ui, ed: &mut FxEditor, height: f32) {
-    let w = (ui.available_width() - 8.0).max(220.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
+/// Draw either script canvas through the same frame and ABI bridge.
+fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
+    let custom = ed.custom.as_ref().expect("canvas_ui requires a script canvas");
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, 3.0, KIT_BG);
     ui.painter().rect_stroke(
         rect,
@@ -1362,7 +1365,13 @@ fn custom_ui(ui: &mut Ui, ed: &mut FxEditor, height: f32) {
             i.pointer.button_released(egui::PointerButton::Primary),
         )
     });
-    let inside = ptr.0.is_some_and(|p| rect.contains(p));
+    let inside = if custom.gui.is_visualizer() {
+        // A scrolled-out or covered graph cannot see pointer gestures on
+        // the host rows or window behind it.
+        response.contains_pointer()
+    } else {
+        ptr.0.is_some_and(|p| rect.contains(p))
+    };
     let (mx, my) = ptr
         .0
         .map(|p| (p.x - rect.min.x, p.y - rect.min.y))
@@ -1382,8 +1391,6 @@ fn custom_ui(ui: &mut Ui, ed: &mut FxEditor, height: f32) {
         sample_rate: ed.inst.sample_rate(),
     };
 
-    // Split-borrow: every field touched here is distinct.
-    let custom = ed.custom.as_mut().expect("custom_ui only when custom");
     // v1046: the script draws into a CHILD ui fenced to the canvas rect —
     // `ui.put` widgets whose label text outgrows their slot (autopan's
     // "host 0 free / 1 song") would otherwise stretch the enclosing scroll
@@ -1821,4 +1828,9 @@ mod v550_tests {
         assert_eq!(label_param_index(&params, "time2 9"), Some(4));
         assert_eq!(label_param_index(&params, "timex"), None);
     }
+}
+
+#[cfg(test)]
+mod v1215_level_history_canvas_tests {
+    include!("fx/v1215_level_history_canvas_tests.inc");
 }
