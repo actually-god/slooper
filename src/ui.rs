@@ -3247,6 +3247,9 @@ pub struct App {
     /// binding tables; docs/UNDO-DESIGN.md).
     hist: crate::history::History<ProjSnap>,
     assets: Vec<Asset>,
+    // Only set by a rack drag. egui owns the payload and its lifetime;
+    // keep its context so asset-table edits can remap the in-flight index.
+    rack_asset_drag_ctx: Option<egui::Context>,
     /// v245: waveform thumbnails keyed by (asset, cols) in a bounded LRU
     /// (cleared on structural edits; a data edit drops that asset's variants).
     wave: WaveCache,
@@ -4521,6 +4524,7 @@ impl App {
             arr: Arrangement::new(),
             hist: Default::default(),
             assets: Vec::new(),
+            rack_asset_drag_ctx: None,
             wave: WaveCache::default(),
             px_per_sec: ZOOM_DEFAULT,
             drag_clip: None,
@@ -14180,8 +14184,8 @@ impl App {
     /// — every layer on that note adopts the asset, a key without layers
     /// gets one (vel 127); `Empty` (the "no samples mapped" area) creates
     /// the first layer at C3. MIDI/automation assets are refused with an
-    /// echo; a stale index is refused silently
-    /// (`v90_smap_drop_rejects_non_audio_payload`). Success pushes the map
+    /// echo. Table edits remap or cancel the drag at the source; this
+    /// handler also ignores an out-of-range index. Success pushes the map
     /// to the live synth (so the next — and this, automatic — audition
     /// plays the NEW sample), persists config, and echoes.
     fn sampler_map_drop_asset(&mut self, t: usize, target: SmapDrop, a: usize) {
@@ -26450,6 +26454,19 @@ impl App {
         }
     }
 
+    fn start_rack_asset_drag(&mut self, response: &egui::Response, index: usize) {
+        response.dnd_set_drag_payload(index);
+        self.rack_asset_drag_ctx = Some(response.ctx.clone());
+    }
+
+    fn cancel_rack_asset_drag(&mut self) {
+        if let Some(ctx) = self.rack_asset_drag_ctx.take() {
+            if egui::DragAndDrop::has_payload_of_type::<usize>(&ctx) {
+                egui::DragAndDrop::clear_payload(&ctx);
+            }
+        }
+    }
+
     /// Remove an asset from the project: its clips go with it, and the
     /// index-keyed clip ids shift down to follow the table.
     fn remove_asset_at(&mut self, k: usize) {
@@ -26471,6 +26488,14 @@ impl App {
             }
         }
         self.assets.remove(k);
+        // Remap the shared rack payload before any drop target can read it.
+        if let Some(ctx) = &self.rack_asset_drag_ctx {
+            match egui::DragAndDrop::payload::<usize>(ctx).as_deref() {
+                Some(&index) if index == k => self.cancel_rack_asset_drag(),
+                Some(&index) if index > k => egui::DragAndDrop::set_payload(ctx, index - 1),
+                _ => {}
+            }
+        }
         self.assets_gen = self.assets_gen.wrapping_add(1);
         // v51: asset ids ARE table indices — every live key map's packed
         // ids shift with this removal. Re-push all maps (paths are the
@@ -27123,6 +27148,7 @@ impl App {
             }
             self.rebuild_master_fx();
         }
+        self.cancel_rack_asset_drag(); // the replacement table has no index correspondence
         self.assets = assets;
         self.assets_gen = self.assets_gen.wrapping_add(1);
         // v50 R1: re-apply this project's per-sample edit settings.
@@ -29168,6 +29194,13 @@ impl App {
 
     /// Draw the main UI; headless tests can call this without an eframe Frame.
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
+        // Release and Escape are reaped by egui, even when no target takes
+        // the payload. Do not clear a live payload on its release frame.
+        if self.rack_asset_drag_ctx.as_ref().is_some_and(|ctx| {
+            !egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
+        }) {
+            self.rack_asset_drag_ctx = None;
+        }
         if self.drum_wheel_claimed {
             // egui's wheel accumulator is private and keeps emitting deltas
             // after the raw notch has been consumed. Drain those frames even
@@ -37291,7 +37324,7 @@ fn rack_file_row(
             app.sel_asset = Some(k);
             // egui-native drag: the payload travels with the gesture and
             // lane strips receive the release themselves.
-            dr.dnd_set_drag_payload(k);
+            app.start_rack_asset_drag(&dr, k);
         }
     }
     // v29: right-click asset management — rename, move between
@@ -38712,7 +38745,7 @@ fn rack_project_row(
             app.preview_asset(k);
         }
         if dr.drag_started_by(egui::PointerButton::Primary) {
-            dr.dnd_set_drag_payload(k);
+            app.start_rack_asset_drag(&dr, k);
         }
         // v29: same management menu as rack rows (the
         // file may live anywhere; move targets are the
@@ -89469,6 +89502,78 @@ mod tests {
         assert_eq!((added.root, added.vel), (14, 127), "new layer sits at the drop note, full vel");
         assert_eq!(added.asset, zp);
         assert!(app.status.contains("1 layer)"), "singular echo: {}", app.status);
+    }
+
+    fn v1198_setup(tag: &str) -> (App, egui::Context, PathBuf) {
+        let (mut app, ctx) = v90_setup(tag);
+        let samples = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("samples");
+        let snare = samples.join("snare.wav");
+        v28_wav(&samples, "v1198-layer.wav");
+        let zap = app.ensure_asset(&samples.join("zap.wav")).expect("zap");
+        let snare_id = app.ensure_asset(&snare).expect("snare");
+        let kick = app.ensure_asset(&samples.join("kick.wav")).expect("kick");
+        let layer = app.ensure_asset(&samples.join("v1198-layer.wav")).expect("layer fixture");
+        assert_eq!((zap, snare_id, kick, layer), (0, 1, 2, 3));
+        app.sample_rate = 44100;
+        v90_set_map(&mut app, &[(layer, 12, 127)]);
+        v90_open(&mut app, &ctx);
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
+        (app, ctx, snare)
+    }
+
+    fn v1198_arm_snare_drag(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+        let row = galley_at(app, ctx, "snare").expect("snare rack row").center();
+        let (_, _, lx, ly, _) = app.smap_probe.expect("layer geometry");
+        let to = egui::pos2(lx + 300.0, ly + 12.0);
+        frame(app, ctx, vec![moved(row)]);
+        frame(app, ctx, vec![btn(row, egui::PointerButton::Primary, true)]);
+        frame(app, ctx, vec![moved(row + egui::vec2(80.0, 0.0))]);
+        assert_eq!(egui::DragAndDrop::payload::<usize>(ctx).map(|a| *a), Some(1));
+        frame(app, ctx, vec![moved(to)]);
+        to
+    }
+
+    fn v1198_release(app: &mut App, ctx: &egui::Context, to: egui::Pos2) {
+        frame(app, ctx, vec![btn(to, egui::PointerButton::Primary, false)]);
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v1198_smap_drop_keeps_dragged_sample_after_compaction() {
+        let (mut app, ctx, snare) = v1198_setup("v1198keep");
+        let to = v1198_arm_snare_drag(&mut app, &ctx);
+        app.remove_asset_at(0);
+        assert_eq!(app.assets[0].path, snare, "snare moved to index 0");
+        assert!(app.assets[1].path.ends_with("kick.wav"), "kick occupies the old index");
+        v1198_release(&mut app, &ctx, to);
+        let slots = &app.sampler_maps[0].as_ref().expect("map").slots;
+        assert_eq!(slots.len(), 1, "drop replaces the layer in place");
+        assert_eq!(slots[0].asset, snare.to_string_lossy(), "must map snare, not kick");
+        assert_eq!(v90_live_map(&app), vec![(0, 12, 127)], "live map plays snare");
+    }
+
+    #[test]
+    fn v1198_smap_drop_ignores_removed_drag_source() {
+        let (mut app, ctx, _) = v1198_setup("v1198gone");
+        let to = v1198_arm_snare_drag(&mut app, &ctx);
+        let before = app.sampler_maps[0].as_ref().unwrap().slots.clone();
+        app.remove_asset_at(1);
+        assert!(app.assets[1].path.ends_with("kick.wav"), "kick occupies the old index");
+        let live_before = v90_live_map(&app);
+        v1198_release(&mut app, &ctx, to);
+        assert_eq!(app.sampler_maps[0].as_ref().unwrap().slots, before, "removed source maps nothing");
+        assert_eq!(v90_live_map(&app), live_before, "live map unchanged after release");
+    }
+
+    #[test]
+    fn v1198_smap_drop_maps_dragged_sample_without_removal() {
+        let (mut app, ctx, snare) = v1198_setup("v1198ctrl");
+        let to = v1198_arm_snare_drag(&mut app, &ctx);
+        v1198_release(&mut app, &ctx, to);
+        let slots = &app.sampler_maps[0].as_ref().expect("map").slots;
+        assert_eq!(slots.len(), 1, "drop replaces the layer in place");
+        assert_eq!(slots[0].asset, snare.to_string_lossy(), "ordinary drag maps snare");
+        assert_eq!(v90_live_map(&app), vec![(1, 12, 127)], "live map plays snare");
     }
 
     /// AC3: a real MIDI rack drag reports why it was rejected. An injected
