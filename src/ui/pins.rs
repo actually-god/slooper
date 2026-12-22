@@ -125,3 +125,4 @@
 #[path = "v1211_header_envelope_copy_tests.rs"] mod v1211_header_envelope_copy_pins;
 #[path = "v1212_native_fx_visualizer_tests.rs"] mod v1212_native_fx_visualizer_pins;
 #[path = "v1216_follow_playhead_tests.rs"] mod v1216_follow_playhead_pins;
+#[path = "v1218_compressor_history_tests.rs"] mod v1218_compressor_history_pins;
