@@ -88,6 +88,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Escape dismisses right-click menus and dialogs without moving the pointer.**
+  One press dismisses one surface. The reserved F9 shortcut and an alternate
+  mixer-layout binding also work while the piano roll has focus.
+
 - **The velocity-curve status line now says when a selection limited the stroke.** With notes selected, a curve stroke sets only those notes; the line reads "velocity curve: 3 of 7 bar(s) under the stroke set · selected notes only — Ctrl+A or deselect for all" instead of a bare count.
 
 - **Volume settings no longer shift down on the first launch of a
