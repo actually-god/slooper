@@ -658,6 +658,14 @@ fn v1101_toolbar_action_ids_are_unique() {
     }
 }
 
+#[cfg(test)]
+pub(super) fn show_all_for_layout_test(app: &mut App) -> Vec<&'static str> {
+    ACTIONS.iter().map(|action| {
+        app.main_toolbar_visibility.insert(action.id.to_owned(), true);
+        action.label
+    }).collect()
+}
+
 /// Draw into a wrapping row, after the grid controls when there is room.
 /// The one popup always anchors to Tools, even when its opener hides itself.
 pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
@@ -680,6 +688,11 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                 .unwrap_or(action.help);
             ui.label(format!("{}{shortcut}\n{help}\nRight-click to choose visible tools.", action.label));
         };
+        // The enabled-state scope cannot wrap as a single widget after its
+        // contents are laid out. Reserve the next row before opening it.
+        if ui.available_size_before_wrap().x < ui.spacing().interact_size.y {
+            ui.end_row();
+        }
         let response = ui.add_enabled_ui(disabled_reason.is_none(), |ui| {
             crate::kit::square_icon_toggle(ui, action.label, selected, hover, action.paint)
         }).inner;

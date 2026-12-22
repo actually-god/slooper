@@ -986,3 +986,27 @@ fn v427_scripting_doc_is_linked_from_readme_and_agent_guide() {
     assert!(readme.contains("docs/SCRIPTING.md"), "README docs list links SCRIPTING.md");
     assert!(guide.contains("SCRIPTING.md"), "AGENT-GUIDE docs map links SCRIPTING.md");
 }
+
+/// t_9ccb5ab4: the agent section of docs/SCRIPTING.md and the AGENT-GUIDE
+/// docs map point to ONE skeleton file; the skeleton is the one the guide
+/// embeds, and it plans offline through the real planner.
+#[test]
+fn v427_scripting_agent_section_pins_the_skeleton_file() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skel = std::fs::read_to_string(root.join("docs/scripting/skeleton.slscript"))
+        .expect("docs/scripting/skeleton.slscript exists");
+    let guide = std::fs::read_to_string(root.join("docs/SCRIPTING.md")).expect("docs/SCRIPTING.md");
+    let agent = std::fs::read_to_string(root.join("docs/AGENT-GUIDE.md")).expect("docs/AGENT-GUIDE.md");
+    assert!(guide.contains("docs/scripting/skeleton.slscript"), "agent section must name the skeleton file");
+    assert!(agent.contains("SCRIPTING.md"), "AGENT-GUIDE docs map must list SCRIPTING.md");
+    assert!(agent.contains("## Writing slooper scripts (for agents)"), "AGENT-GUIDE lost its agent scripting section");
+    assert!(agent.contains("docs/scripting/skeleton.slscript"), "AGENT-GUIDE section must name the same skeleton file");
+    assert!(agent.contains("mcp_tool_dump") && agent.contains("--dry-run"), "AGENT-GUIDE section must cover discovery + dry-run");
+    for line in skel.lines().filter(|l| l.starts_with('{')) {
+        assert!(guide.contains(line), "SCRIPTING.md lost skeleton line: {line}");
+    }
+    let script = parse(&skel).expect("skeleton parses");
+    let tools = crate::mcp::tools::table();
+    let plan = plan(&script, &tools, &BTreeMap::new(), Mode::Write).expect("skeleton validates offline");
+    assert_eq!(plan.steps.len(), 2, "plan lists calls only: mixer.set + mixer.get");
+}
