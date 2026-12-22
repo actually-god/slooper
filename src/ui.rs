@@ -2458,6 +2458,8 @@ pub enum ChainRow {
         /// non-zero = EXCLUSIVE list, docs/SIDECHAIN.md § per-consumer).
         /// Rides the row so rebuild, save, and templates carry it alike.
         sc_srcs: u128,
+        /// Host duck amount (0–1), separate from native script parameters.
+        sc_duck_amount: f32,
     },
     /// Hosted plugin. `entry` is None until it is opened at the engine
     /// sample rate (startup/Ready) or until an async load started by
@@ -2506,11 +2508,13 @@ impl Clone for ChainRow {
                 params,
                 bypass,
                 sc_srcs,
+                sc_duck_amount,
             } => ChainRow::Script {
                 stem: stem.clone(),
                 params: params.clone(),
                 bypass: *bypass,
                 sc_srcs: *sc_srcs,
+                sc_duck_amount: *sc_duck_amount,
             },
             ChainRow::Vst {
                 path,
@@ -2622,11 +2626,13 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
             params,
             bypass,
             sc_srcs,
+            sc_duck_amount,
         } => ChainSave::Fx {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
             sc_srcs: crate::config::sc_srcs_from_mask(*sc_srcs),
+            sc_duck_amount: *sc_duck_amount,
         },
         ChainRow::Vst {
             path,
@@ -2672,11 +2678,13 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
             params,
             bypass,
             sc_srcs,
+            sc_duck_amount,
         } => Some(ChainRow::Script {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
             sc_srcs: crate::config::sc_srcs_to_mask(sc_srcs),
+            sc_duck_amount: fx::normalize_sc_duck_amount(*sc_duck_amount),
         }),
         ChainSave::Vst {
             path,
@@ -6765,6 +6773,7 @@ impl App {
                     params,
                     bypass,
                     sc_srcs,
+                    sc_duck_amount,
                 } => {
                     if slots.len() >= fx::MAX_FX_PER_TRACK {
                         continue; // scripted slots share the historic cap; plugins are uncapped
@@ -6782,6 +6791,7 @@ impl App {
                         // the RT/offline passes read it per block.
                         // v189: the row's per-consumer SC mask rides too
                         // (republish = the only publication path).
+                        inst.set_sc_duck_amount(*sc_duck_amount);
                         slots.push(
                             FxSlot::scripted(inst.clone(), desc)
                                 .with_bypass(*bypass)
@@ -6902,6 +6912,7 @@ impl App {
                     params,
                     bypass,
                     sc_srcs,
+                    ..
                 } => {
                     if slots.len() >= fx::MAX_FX_PER_TRACK {
                         continue;
@@ -6956,6 +6967,7 @@ impl App {
                 params: Vec::new(),
                 bypass: false,
                 sc_srcs: 0,
+                sc_duck_amount: 0.0,
             });
             self.rebuild_master_fx();
             self.fx_save_pending = true;
@@ -6973,6 +6985,7 @@ impl App {
             params: Vec::new(),
             bypass: false,
             sc_srcs: 0,
+            sc_duck_amount: 0.0,
         });
         self.rebuild_fx(i);
         self.fx_save_pending = true;
@@ -6984,6 +6997,30 @@ impl App {
             .map(|d| d.name.clone())
             .unwrap_or_else(|| stem.to_string());
         self.status = format!("added \u{201c}{name}\u{201d} to track {} chain", i + 1);
+    }
+
+    /// Set the host key amount on a track's keyless script slot. The row
+    /// owns persistence; the live instance owns DSP and updates in place.
+    /// Returns false for the master, hosted/unloaded slots and native keys.
+    pub fn set_slot_sc_duck_amount(&mut self, t: usize, k: usize, amount: f32) -> bool {
+        let Some(ChainRow::Script { sc_duck_amount, .. }) =
+            self.fx_rows.get_mut(t).and_then(|rows| rows.get_mut(k))
+        else {
+            return false;
+        };
+        let Some(Some(inst)) = self.fx_live.get(t).and_then(|slots| slots.get(k)) else {
+            return false;
+        };
+        let amount = fx::normalize_sc_duck_amount(amount);
+        if !inst.set_sc_duck_amount(amount) {
+            return false;
+        }
+        if *sc_duck_amount != amount {
+            *sc_duck_amount = amount;
+            self.fx_save_pending = true;
+            self.status = format!("track {} effect {}: sidechain duck {:.0}%", t + 1, k + 1, amount * 100.0);
+        }
+        true
     }
 
     /// Set the sidechain source mask for one FX slot. Zero inherits the
@@ -27122,51 +27159,11 @@ impl App {
                         params: s.params.clone(),
                         bypass: false, // legacy fx list predates per-slot mute
                         sc_srcs: Vec::new(), // ... and per-slot SC feeds (v189)
+                        sc_duck_amount: 0.0,
                     })
                     .collect()
             };
-            self.fx_rows[t] = chain_src
-                .into_iter()
-                .filter_map(|s| match s {
-                    ChainSave::Fx {
-                        stem,
-                        params,
-                        bypass,
-                        sc_srcs,
-                    } => Some(ChainRow::Script {
-                        stem,
-                        params,
-                        bypass,
-                        sc_srcs: crate::config::sc_srcs_to_mask(&sc_srcs),
-                    }),
-                    ChainSave::Vst {
-                        path,
-                        kind,
-                        plugin_id,
-                        name,
-                        params,
-                        state,
-                        program,
-                        bypass,
-                        sc_srcs,
-                    } => {
-                        let kind = crate::vsthost::VstKind::parse(&kind)?;
-                        Some(ChainRow::Vst {
-                            path,
-                            kind,
-                            plugin_id,
-                            name,
-                            params,
-                            entry: None,
-                            open_rx: None,
-                            program,
-                            bypass,
-                            sc_srcs: crate::config::sc_srcs_to_mask(&sc_srcs),
-                            state: state.as_deref().and_then(crate::config::b64_decode),
-                        })
-                    }
-                })
-                .collect();
+            self.fx_rows[t] = chain_src.iter().filter_map(chain_row_from_save).collect();
             self.rebuild_fx(t);
         }
         // When importing FX, restore script rows only. The project schema
@@ -54272,6 +54269,7 @@ mod tests {
             params: Vec::new(),
             bypass: false,
             sc_srcs: 0,
+            sc_duck_amount: 0.0,
         });
         app.fx_window = Some(FX_MASTER);
         frame(&mut app, &ctx, vec![]);
@@ -68356,6 +68354,7 @@ mod tests {
         app.fx_rows[0] = vec![ChainRow::Script {
             bypass: false,
             sc_srcs: 0,
+            sc_duck_amount: 0.0,
             stem: "LowPass".into(),
             params: vec![0.5, 0.5],
         }];
@@ -86995,6 +86994,7 @@ mod tests {
                 params: Vec::new(),
                 bypass: false,
                 sc_srcs: 0,
+                sc_duck_amount: 0.0,
             });
         }
         app.rebuild_fx(0);
@@ -88389,7 +88389,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true; // never spawn a live rescan thread in pins
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0 }];
+            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 }];
         frame(&mut app, &ctx, vec![]);
         let r = painted_text_rect(&ctx, &mut app, "TS013CHAIN")
             .expect("the clipped name paints its prefix");
@@ -88424,7 +88424,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true;
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0 }];
+            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 }];
         frame(&mut app, &ctx, vec![]);
         // headless_app's registry HAS space_echo: the row paints its DESC
         // name (loaded, live family) — ~90 px, never clipped.
@@ -93443,6 +93443,7 @@ mod tests {
             params: Vec::new(),
             bypass: false,
             sc_srcs: 0,
+            sc_duck_amount: 0.0,
         });
         app.add_fx_script(0, "chorus");
         let id = v115_curve(&mut app, "v115prune", "fx:1:0", 0, 0);
@@ -106703,6 +106704,48 @@ mod tests {
         assert_eq!(app.fx_live[0].len(), 2, "chain republished");
     }
 
+    #[test]
+    fn v1214_project_ui_preserves_host_key_duck_amount() {
+        let mut app = headless_app("v1214-key-project");
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        let dir = v181_temp_projects(&mut app, "v1214-key-project");
+        // Start from the wire image (the editor controls land separately).
+        let mut image = serde_json::to_value(app.build_project("keyed".into())).unwrap();
+        image["tracks"][0]["chain"] = serde_json::json!([
+            {"type":"fx", "stem":"overdrive", "sc_srcs":[1], "sc_duck_amount":0.625},
+            {"type":"fx", "stem":"overdrive"},
+            {"type":"fx", "stem":"vocoder"}
+        ]);
+        app.pending_proj = Some(serde_json::from_value(image).unwrap());
+        app.pending_proj_dir = Some(dir.clone());
+        app.load_sel = LoadSel::all();
+        app.show_load_opts = true;
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Import");
+        assert!(!app.show_load_opts && app.fx_rows[0].len() == 3);
+        assert!(matches!(app.fx_rows[0][0], ChainRow::Script { sc_duck_amount: 0.625, .. }), "import restored the amount before edits");
+        let live = app.fx_live[0][0].as_ref().unwrap().clone();
+        assert!(!app.set_slot_sc_duck_amount(FX_MASTER, 0, 0.5));
+        assert!(!app.set_slot_sc_duck_amount(0, 2, 0.5), "vocoder owns its key");
+        assert!(app.set_slot_sc_duck_amount(0, 0, 2.0), "overdrive accepts a host key");
+        assert!(matches!(app.fx_rows[0][0], ChainRow::Script { sc_duck_amount: 1.0, .. }));
+        assert_eq!(app.status, "track 1 effect 1: sidechain duck 100%");
+        assert!(app.set_slot_sc_duck_amount(0, 0, 0.625));
+        assert!(Arc::ptr_eq(&live, app.fx_live[0][0].as_ref().unwrap()), "a live amount change does not rebuild the slot");
+
+        app.save_draft = "keyed-roundtrip".into();
+        app.show_save_prompt = true;
+        frame(&mut app, &ctx, vec![]);
+        click_last_exact(&mut app, &ctx, "Save");
+        let saved = project::load(&project::project_path(&dir, "keyed-roundtrip")).unwrap();
+        let first = serde_json::to_value(&saved.tracks[0].chain[0]).unwrap();
+        assert_eq!(first["sc_duck_amount"], 0.625, "Import then Save preserves this slot's amount");
+        assert_eq!(first["sc_srcs"], serde_json::json!([1]));
+        let second = serde_json::to_value(&saved.tracks[0].chain[1]).unwrap();
+        assert!(second.get("sc_duck_amount").is_none(), "legacy neighbouring slot stays off");
+    }
+
     /// v189 (MIX-SC-1): project round-trip of a per-slot pick —
     /// seam -> save_config -> `Config::track_chain` (sorted u8 wire list
     /// on the Fx row) -> the boot loader's `chain_row_from_save`
@@ -111312,6 +111355,7 @@ mod tests {
                     params: Vec::new(),
                     bypass: false,
                     sc_srcs: 0,
+                    sc_duck_amount: 0.0,
                 });
             }
             let ctx = egui::Context::default();
@@ -111889,6 +111933,7 @@ mod tests {
                 params: Vec::new(),
                 bypass: false,
                 sc_srcs: 0,
+                sc_duck_amount: 0.0,
             });
         }
         for _ in 0..3 {
@@ -123999,6 +124044,7 @@ mod tests {
             params: Vec::new(),
             bypass: false,
             sc_srcs: 1u128 << 4,
+            sc_duck_amount: 0.0,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let out = v338_frame(&mut app, &ctx, vec![]);
@@ -124227,6 +124273,7 @@ mod tests {
             params: Vec::new(),
             bypass: false,
             sc_srcs: 1u128 << 4,
+            sc_duck_amount: 0.0,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let painted: Vec<egui::Color32> =
@@ -124354,6 +124401,7 @@ mod tests {
                 params: Vec::new(),
                 bypass: false,
                 sc_srcs: 1u128 << 3,
+                sc_duck_amount: 0.0,
             }];
             let _ = v338_frame(&mut app, &ctx, vec![]);
             let out = v338_frame(&mut app, &ctx, vec![]);
@@ -124514,6 +124562,7 @@ mod tests {
             params: Vec::new(),
             bypass: false,
             sc_srcs: 0,
+            sc_duck_amount: 0.0,
         });
         app.rebuild_fx(0);
         app.fx_window = Some(0);
@@ -127362,6 +127411,7 @@ mod tests {
                 params: Vec::new(),
                 bypass: false,
                 sc_srcs: 0,
+                sc_duck_amount: 0.0,
             });
         }
         app.rebuild_fx(b);
@@ -131058,6 +131108,7 @@ mod tests {
                 params: Vec::new(),
                 bypass: false,
                 sc_srcs: 0,
+                sc_duck_amount: 0.0,
             });
         }
         app.side_wins.dock[3] = [1, edge, 0];
