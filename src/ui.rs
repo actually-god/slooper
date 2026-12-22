@@ -21896,17 +21896,20 @@ impl App {
                     let live = std::mem::take(&mut roll.nb_live);
                     if live.len() >= 2 && idx < roll.pat.notes.len() {
                         let srcrow = roll.pat.notes[idx].note as i32;
-                        // The first other-pitch note spanning the release time supplies the
-                        // endpoint; if none spans it, use the pointer’s cents.
-                        let sec = sec_at(pt.x);
-                        let land = roll.pat.notes.iter().find(|n| {
-                            let a = t_of(n.start);
-                            (n.note as i32) != srcrow
-                                && sec >= a - 1e-6
-                                && sec <= a + t_of(n.len.max(1)) + 1e-6
-                        });
+                        // Use the same topmost note hit test as hover,
+                        // selection and Z-press: time overlap alone does
+                        // not make a note a landing target. A hit on
+                        // another note snaps to its pitch; an empty row
+                        // (or a hit back on the source note) keeps the
+                        // pointer's cents.
+                        let land = if note_area.contains(pt) {
+                            note_hit(&roll.pat.notes, &roll.pat.note_bends, pt)
+                                .filter(|&(target, _, _)| target != idx)
+                        } else {
+                            None
+                        };
                         let end_c = land
-                            .map(|tn| (tn.note as i32 - srcrow) as f32 * 100.0)
+                            .map(|(target, _, _)| (roll.pat.notes[target].note as i32 - srcrow) as f32 * 100.0)
                             .unwrap_or_else(|| c_at_y(srcrow, pt.y));
                         let mut pts: Vec<(f32, f32)> =
                             live.into_iter().filter(|p| p.0 < 0.995).collect();
