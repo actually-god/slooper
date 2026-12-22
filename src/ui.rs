@@ -36916,19 +36916,19 @@ struct FolderDrag {
 fn rack_dir_tree(dirs: &[String]) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for d in dirs {
-        let top = d.split('/').next().unwrap_or(d.as_str()).to_string();
-        match out.iter_mut().find(|(t, _)| *t == top) {
+        let top = d.split('/').next().unwrap_or(d.as_str());
+        match out.iter_mut().find(|(t, _)| t.as_str() == top) {
             Some((_, kids)) => {
-                if d != &top && !kids.contains(d) {
+                if d != top && !kids.contains(d) {
                     kids.push(d.clone());
                 }
             }
             None => {
                 let mut kids = Vec::new();
-                if d.contains('/') {
+                if d != top {
                     kids.push(d.clone());
                 }
-                out.push((top, kids));
+                out.push((top.to_owned(), kids));
             }
         }
     }
