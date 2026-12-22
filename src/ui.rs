@@ -18278,13 +18278,14 @@ impl App {
         let lead = pat.ticks_to_samples(from_tick, sr);
         let secs = ((pat.len_samples(sr).saturating_sub(lead)) as f32 / sr as f32 + 1.0)
             .clamp(0.5, 60.0);
-        let buf = self.audition_render(&self.pattern_events_from(pat, from_tick), secs)?;
-        // Layer the transport’s three click tones at the pattern beat phase,
-        // including when the preview starts after tick zero.
+        let mut buf = self.audition_render(&self.pattern_events_from(pat, from_tick), secs)?;
+        // Layer the linked metronome at the pattern beat phase, including
+        // when the preview starts after tick zero.
         if self.metro_on {
-            let mut b = buf.to_vec();
-            Self::overlay_metro_clicks(&mut b, sr, 60.0 / pat.bpm.max(20) as f32, lead as usize);
-            return Some(Arc::from(b));
+            // The renderer just made this Arc; no other owner sees it yet.
+            Self::overlay_metro_clicks(
+                Arc::make_mut(&mut buf), sr, 60.0 / pat.bpm.max(20) as f32, lead as usize,
+            );
         }
         Some(buf)
     }
