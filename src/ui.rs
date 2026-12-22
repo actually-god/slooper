@@ -12171,7 +12171,7 @@ impl App {
                     crate::kit::caption_cell(ui, "save as", crate::kit::SE_CAPTION_COL_W);
                     let name = self.se_export_name(&key, &aname);
                     save_as = sample_header_tools::export_controls(ui, &key, name).1.clicked();
-                    if sample_reset_button(ui, "reset").clicked() {
+                    if sample_reset_button(ui, "reset", Some(&cur)).clicked() {
                         reset = true;
                     }
                 });
@@ -31693,8 +31693,11 @@ fn env_apply_all_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
 
 /// Both surfaces use the same sample Reset affordance; their labels differ
 /// because the header also has a separate clip-properties Reset.
-fn sample_reset_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.button(label).on_hover_text(sample_header_tools::RESET_HELP)
+fn sample_reset_button(ui: &mut egui::Ui, label: &str, edit: Option<&SampleEdit>) -> egui::Response {
+    // Use the full edit record, including settings that don't change the rendered audio.
+    ui.add_enabled(edit.is_some_and(|edit| !edit.is_identity()), egui::Button::new(label))
+        .on_hover_text(sample_header_tools::RESET_HELP)
+        .on_disabled_hover_text("Already at defaults.")
 }
 
 /// Flat is a fade-only curve. Legacy stored Flat bends render as Linear;
@@ -132445,6 +132448,7 @@ mod tests {
     include!("ui/v1169_sample_reset_tests.rs");
     include!("ui/v1146_sample_stretch_tests.rs");
     include!("ui/v1148_sample_header_reset_tests.rs");
+    include!("ui/v1217_sample_reset_availability_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
     include!("ui/v1147_sample_header_loop_tests.rs");

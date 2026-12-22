@@ -598,12 +598,11 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 continue;
             }
             ToolDraw::Reset => {
-                let r = super::sample_reset_button(ui, tool.label);
+                let r = super::sample_reset_button(ui, tool.label, app.sample_edits.get(key));
                 if r.clicked() {
                     app.se_commit(key, SampleEdit::default(), true);
                 }
-                right |= r.secondary_clicked();
-                continue;
+                (r, None)
             }
         };
         // Stretch's rail and captions, and disabled buttons such as Auto,
