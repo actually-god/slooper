@@ -957,4 +957,124 @@ pub mod level_history {
             }
         }
     }
+
+    use super::{dsp, GuiApiV1};
+
+    /// Script-provided canvas color, in `GuiApiV1` RGBA order (0..=1).
+    pub type Rgba = [f32; 4];
+
+    /// Shared canvas-space mapping for history, grid and transfer curves.
+    /// Uses the caller's colors and the existing canvas background; it never
+    /// allocates UI space or draws chrome, labels or parameter controls.
+    pub struct DbPlot {
+        left: f32,
+        top: f32,
+        width: f32,
+        height: f32,
+        min_db: f32,
+        span_db: f32,
+    }
+
+    impl DbPlot {
+        /// `[x, y, width, height]` in canvas points; `[min_db, max_db]`
+        /// ascending (e.g. `[-60.0, 0.0]`). `None` for a degenerate plot.
+        pub fn new([left, top, width, height]: [f32; 4], [min_db, max_db]: [f32; 2]) -> Option<Self> {
+            let span_db = max_db - min_db;
+            let right = left + width;
+            let bottom = top + height;
+            if !right.is_finite() || !bottom.is_finite() || !span_db.is_finite()
+                || right <= left || bottom <= top || span_db <= 0.0
+            {
+                return None;
+            }
+            Some(Self { left, top, width, height, min_db, span_db })
+        }
+
+        fn x(&self, frac: f32) -> f32 { self.left + self.width * frac }
+        fn y(&self, db: f32) -> f32 {
+            let frac = ((db - self.min_db) / self.span_db).clamp(0.0, 1.0);
+            self.top + self.height * (1.0 - frac)
+        }
+
+        /// Draw uniform grid subdivisions `[columns, rows]` and their
+        /// edges. Grid strokes use the supplied color; zero omits an axis.
+        pub fn draw_grid(&self, api: &GuiApiV1, [columns, rows]: [u32; 2], [r, g, b, a]: Rgba) {
+            if columns > 0 {
+                let columns = columns.min(32);
+                for i in 0..=columns {
+                    let x = self.x(i as f32 / columns as f32);
+                    (api.line)(api.ctx, x, self.top, x, self.top + self.height, 1.0, r, g, b, a);
+                }
+            }
+            if rows > 0 {
+                let rows = rows.min(32);
+                for i in 0..=rows {
+                    let y = self.top + self.height * (i as f32 / rows as f32);
+                    (api.line)(api.ctx, self.left, y, self.left + self.width, y, 1.0, r, g, b, a);
+                }
+            }
+        }
+
+        /// Plot completed buckets oldest-to-newest, with the latest at the
+        /// right edge. A partly filled history leaves the left side empty.
+        /// Trace colors are `[input, output, key, gain reduction]`; `None`
+        /// hides a trace. The first three are dBFS; reduction shows as dB
+        /// below unity (e.g. 6 dB reduction appears at -6 on the scale).
+        pub fn draw_history(&self, api: &GuiApiV1, frames: &[Peaks], colors: [Option<Rgba>; 4]) {
+            let frames = &frames[frames.len().saturating_sub(CAPACITY)..];
+            if frames.is_empty() { return; }
+            let mut xy = [0.0; CAPACITY * 2];
+            let pad = CAPACITY - frames.len();
+            for (channel, color) in colors.into_iter().enumerate() {
+                let Some(color) = color else { continue };
+                for (i, p) in frames.iter().enumerate() {
+                    let db = match channel {
+                        0 => dsp::db(finite_magnitude(p.input)),
+                        1 => dsp::db(finite_magnitude(p.output)),
+                        2 => dsp::db(finite_magnitude(p.key)),
+                        _ if p.gain_reduction_db.is_finite() => -p.gain_reduction_db.max(0.0),
+                        _ => 0.0,
+                    };
+                    xy[i * 2] = self.x((i + pad) as f32 / (CAPACITY - 1) as f32);
+                    xy[i * 2 + 1] = self.y(db);
+                }
+                if frames.len() == 1 {
+                    // The ABI only draws paths with >=2 points. Give the
+                    // first bucket one tick of width, without padding silence.
+                    xy[2] = xy[0];
+                    xy[3] = xy[1];
+                    xy[0] = self.x((CAPACITY - 2) as f32 / (CAPACITY - 1) as f32);
+                }
+                trace(api, &xy[..frames.len().max(2) * 2], color);
+            }
+        }
+
+        /// Draw input dB (x) -> output dB (y), both on the plot's range.
+        /// Pass the effect's own static transfer law (ratio, knee, etc.),
+        /// not a duplicate approximation. Non-finite outputs break the line.
+        pub fn draw_transfer(&self, api: &GuiApiV1, color: Rgba, mut output_db: impl FnMut(f32) -> f32) {
+            const SEGMENTS: usize = 64;
+            let mut xy = [0.0; (SEGMENTS + 1) * 2];
+            let mut len = 0;
+            for i in 0..=SEGMENTS {
+                let frac = i as f32 / SEGMENTS as f32;
+                let out = output_db(self.min_db + self.span_db * frac);
+                if !out.is_finite() {
+                    trace(api, &xy[..len], color);
+                    len = 0;
+                    continue;
+                }
+                xy[len] = self.x(frac);
+                xy[len + 1] = self.y(out);
+                len += 2;
+            }
+            trace(api, &xy[..len], color);
+        }
+    }
+
+    fn trace(api: &GuiApiV1, xy: &[f32], [r, g, b, a]: Rgba) {
+        if xy.len() >= 4 {
+            (api.polyline)(api.ctx, xy.as_ptr(), (xy.len() / 2) as u32, 0, 1.4, r, g, b, a);
+        }
+    }
 }
