@@ -8,7 +8,7 @@ fn v1115_app(tag: &str) -> (App, egui::Context) {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     // Opt-in icon (default hidden keeps the minimal-theme census ledger
-    // unchanged): the user turns it on in the Tools checklist.
+    // unchanged): the user turns it on in the toolbar checklist.
     app.main_toolbar_visibility.insert("undo".to_owned(), true);
     clear_canvas(&mut app);
     // frame_keys runs handle_shortcuts: it seeds the history base BEFORE the edit.
@@ -156,9 +156,7 @@ fn v1115_undo_icon_is_opt_in_and_the_picker_enables_it() {
     frame_keys(&mut app, &ctx, vec![]);
     frame_keys(&mut app, &ctx, vec![]);
     assert!(v1115_undo_icon(&mut app, &ctx).is_none(), "hidden until enabled");
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools opener");
-    v1115_click(&mut app, &ctx, tools.center(), Primary);
-    frame(&mut app, &ctx, vec![]);
+    open_arranger_tool_picker(&mut app, &ctx);
     let row = painted_text_rect(&ctx, &mut app, "Undo").expect("Undo checklist row");
     v1115_click(&mut app, &ctx, row.center(), Primary);
     assert!(v1115_undo_icon(&mut app, &ctx).is_some(), "checkbox shows Undo: {}", app.status);
