@@ -25,6 +25,11 @@
 // inputs. Params 0..6 are sticky (tier 1/4); `spread` (7) was APPENDED.
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use level_history::{DbPlot, Rgba};
+use level_history::palette::{AXIS, GRID, INPUT as LEFT, OUTPUT as RIGHT};
+
 const NPARAMS: usize = 8;
 const P_RATE: usize = 0; //   0.02..8 Hz
 const P_DEPTH: usize = 1; //  0..1 (of 8 ms swing)
@@ -38,6 +43,11 @@ const P_SPREAD: usize = 7; // 0..1 LFO phase offset of the R taps (tier 5)
 const MAXD: usize = 65536; // power-of-two ring mask (>= 500 ms at 48k+)
 
 struct St {
+    audio: Audio,
+    comb: CombSnapshot,
+}
+
+struct Audio {
     sr: f64,
     buf: Vec<f32>,
     widx: usize,
@@ -61,16 +71,19 @@ struct St {
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     Box::into_raw(Box::new(St {
-        sr,
-        buf: vec![0.0f32; MAXD],
-        widx: 0,
-        phase: 0.0,
-        bt: 1.8,
-        slew_c: 1.0 - (-core::f64::consts::TAU * 35.0 / sr).exp(),
-        k_rate: f64::NAN,
-        rate_inc: 0.0,
-        k_voices: f32::NAN,
-        voice_tab: [(0.0, 1.0); 4],
+        audio: Audio {
+            sr,
+            buf: vec![0.0f32; MAXD],
+            widx: 0,
+            phase: 0.0,
+            bt: 1.8,
+            slew_c: 1.0 - (-core::f64::consts::TAU * 35.0 / sr).exp(),
+            k_rate: f64::NAN,
+            rate_inc: 0.0,
+            k_voices: f32::NAN,
+            voice_tab: [(0.0, 1.0); 4],
+        },
+        comb: CombSnapshot(AtomicU64::new(0)),
     })) as *mut core::ffi::c_void
 }
 
@@ -120,7 +133,9 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    // Borrow only the audio fields mutably; draw may hold &comb.
+    let state = state.cast::<St>();
+    let s = unsafe { &mut (*state).audio };
     let rate = unsafe { *params.add(P_RATE) } as f64;
     let depth = unsafe { *params.add(P_DEPTH) } as f64;
     let base = unsafe { *params.add(P_BASE) } as f64;
@@ -193,6 +208,10 @@ extern "C" fn process_st(
             *wett += read_lin(&s.buf, s.widx, dms.max(0.15) * 0.001 * s.sr) as f64;
         }
         *wett /= voices as f64;
+    }
+
+    if s.widx & 255 == 0 {
+        unsafe { &(*state).comb }.publish(s.phase, bt);
     }
 
     let ol = (xl * (1.0 - mix) + wet[0] * mix) * out;
@@ -296,4 +315,184 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+// One atomic word gives the editor a coherent phase/base pair. The upper
+// 16 bits identify the editor session (odd = open), the low two 24-bit
+// fields hold phase and base delay. A zero base field means no sample yet.
+// Compare/exchange prevents a pending audio write from reviving a closed
+// editor or painting a sample from a previous editor session.
+struct CombSnapshot(AtomicU64);
+
+impl CombSnapshot {
+    const SESSION_STEP: u64 = 1 << 48;
+    const SESSION_MASK: u64 = u64::MAX << 48;
+    const FIELD_MASK: u64 = (1 << 24) - 1;
+    const PHASE_SCALE: f64 = (1 << 23) as f64;
+    const BASE_SCALE: f64 = (1 << 19) as f64;
+
+    // Only the UI thread changes the session. Clear the payload on both edges.
+    fn next_session(&self) {
+        let session = self.0.load(Relaxed) & Self::SESSION_MASK;
+        self.0.store(session.wrapping_add(Self::SESSION_STEP), Relaxed);
+    }
+
+    fn publish(&self, phase: f64, base_ms: f64) {
+        let prev = self.0.load(Relaxed);
+        if prev & Self::SESSION_STEP == 0 { return; }
+        let phase = (phase * Self::PHASE_SCALE) as u64 & Self::FIELD_MASK;
+        let base = (base_ms * Self::BASE_SCALE) as u64 & Self::FIELD_MASK;
+        let next = (prev & Self::SESSION_MASK) | (phase << 24) | base;
+        let _ = self.0.compare_exchange(prev, next, Relaxed, Relaxed);
+    }
+
+    fn latest(&self) -> Option<(f64, f64)> {
+        let word = self.0.load(Relaxed);
+        let base = word & Self::FIELD_MASK;
+        (base != 0).then(|| (
+            ((word >> 24) & Self::FIELD_MASK) as f64 / Self::PHASE_SCALE,
+            base as f64 / Self::BASE_SCALE,
+        ))
+    }
+}
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<CombSnapshot>())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // The bridge keeps the audio instance alive through this callback.
+    let comb = *unsafe { Box::from_raw(gui.cast::<*const CombSnapshot>()) };
+    if let Some(comb) = unsafe { comb.as_ref() } { comb.next_session(); }
+}
+
+// D(d,w) = (1-frac(d))*z^-floor(d) + frac(d)*z^-(floor(d)+1).
+// Model the *linear interpolation*, not an ideal fractional delay;
+// the difference is visible near Nyquist.
+fn delay_response(samples: f64, w: f64) -> [f64; 2] {
+    let n = samples.floor();
+    let f = samples - n;
+    let (s0, c0) = (-w * n).sin_cos();
+    let (s1, c1) = (-w * (n + 1.0)).sin_cos();
+    [c0 + (c1 - c0) * f, s0 + (s1 - s0) * f]
+}
+
+fn response_db(w: f64, base: f64, taps: &[f64], fb: f64, mix: f64, out: f64) -> f32 {
+    let [fr, fi] = delay_response(base, w);
+    let (dr, di) = (1.0 - fb * fr, -fb * fi);
+    let (mut wr, mut wi) = (0.0, 0.0);
+    for &tap in taps {
+        let [r, i] = delay_response(tap, w);
+        wr += r;
+        wi += i;
+    }
+    let wet = mix / taps.len() as f64;
+    // Center input: H = out * ((1-mix) + mix * wet_bank / (1-fb * D(base))).
+    let mag = ((1.0 - mix) * dr + wet * wr).hypot((1.0 - mix) * di + wet * wi)
+        / dr.hypot(di) * out;
+    dsp::db(mag as f32)
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (comb, frame, api) = unsafe { (&(*state.cast::<St>()).comb, &*frame, &*api) };
+    let attached = unsafe { &mut *gui.cast::<*const CombSnapshot>() };
+    if attached.is_null() {
+        *attached = comb;
+        comb.next_session();
+    }
+    let sr = frame.sample_rate;
+    let low_hz = 20.0;
+    let high_hz = (sr * 0.5).min(20_000.0);
+    if !sr.is_finite() || high_hz <= low_hz { return; }
+
+    let [left, right, top, bottom] = [43.0, frame.width - 24.0, 46.0, frame.height - 24.0];
+    let width = right - left;
+    let height = bottom - top;
+    // The feedback and output knobs together can reach almost +26 dB.
+    let Some(plot) = DbPlot::new([left, top, width, height], [-36.0, 36.0]) else { return; };
+    let y_at = |db: f32| top + height * ((36.0 - db) / 72.0).clamp(0.0, 1.0);
+    let log_span = (high_hz / low_hz).ln();
+    let x_at = |hz: f64| left + width * ((hz / low_hz).ln() / log_span) as f32;
+    let param = |k| f64::from((api.get_param)(api.ctx, k as u32));
+    let snapshot = comb.latest();
+    let (phase, base_ms) = snapshot.unwrap_or_else(|| (0.0, param(P_BASE).max(0.2)));
+
+    caption(api, 10.0, 14.0, 0, AXIS, c"Comb response");
+    if snapshot.is_none() { caption(api, right, 14.0, 2, AXIS, c"Preview"); }
+    caption(api, 10.0, 32.0, 0, AXIS, c"dB");
+    caption(api, left, 32.0, 0, LEFT, c"Left");
+    caption(api, left + 42.0, 32.0, 0, RIGHT, c"Right");
+    caption(api, right, 32.0, 2, AXIS, c"Centered input");
+    plot.draw_grid(api, [0, 6], GRID);
+    for (db, text) in [(36.0, c"+36"), (24.0, c"+24"), (12.0, c"+12"), (0.0, c"0"), (-12.0, c"-12"), (-24.0, c"-24"), (-36.0, c"-36")] {
+        caption(api, left - 7.0, y_at(db), 2, AXIS, text);
+    }
+    let [r, g, b, a] = GRID;
+    for (hz, text) in [(20.0, c"20 Hz"), (200.0, c"200"), (2_000.0, c"2 kHz"), (20_000.0, c"20 kHz")] {
+        if hz > high_hz { break; }
+        let x = x_at(hz);
+        (api.line)(api.ctx, x, top, x, bottom, 1.0, r, g, b, a);
+        caption(api, x, bottom + 12.0, 1, AXIS, text);
+    }
+    if high_hz < 20_000.0 {
+        (api.line)(api.ctx, right, top, right, bottom, 1.0, r, g, b, a);
+        if let Ok(text) = std::ffi::CString::new(format!("{high_hz:.0} Hz")) {
+            caption(api, right, bottom + 12.0, 2, AXIS, &text);
+        }
+    }
+
+    let voices = (param(P_VOICES) as i32).clamp(1, 4) as usize;
+    let swing = param(P_DEPTH) * 8.0;
+    let spread = param(P_SPREAD).clamp(0.0, 1.0);
+    let fb = param(P_FB);
+    let mix = param(P_MIX);
+    let out = param(P_OUT);
+    let base = (base_ms * 0.001 * sr).max(1.0);
+    let tau = core::f64::consts::TAU;
+    for (offset, [r, g, b, a]) in [(0.0, LEFT), (spread, RIGHT)] {
+        let mut taps = [0.0; 4];
+        for (i, tap) in taps[..voices].iter_mut().enumerate() {
+            let turn = phase + offset + i as f64 / voices as f64;
+            let dms = base_ms + (0.5 + 0.5 * (turn * tau).sin()) * swing;
+            // The wet read happens *after* the head increment: the sample
+            // just written is z^0 and a tap of one reads that same sample.
+            *tap = (dms.max(0.15) * 0.001 * sr).max(1.0) - 1.0;
+        }
+        // Dense enough to resolve the upper notches at maximum delay, while
+        // preserving log-spaced detail at the low end. GUI thread only.
+        const STEPS: usize = 320;
+        let mut xy = Vec::with_capacity(2 * (STEPS + 1601));
+        xy.extend_from_slice(&[left, y_at(response_db(tau * low_hz / sr, base, &taps[..voices], fb, mix, out))]);
+        let mut from = low_hz;
+        for i in 1..=STEPS {
+            let to = if i == STEPS { high_hz } else { low_hz * (log_span * i as f64 / STEPS as f64).exp() };
+            let n = ((to - from) / 12.5).ceil() as usize;
+            for j in 1..=n {
+                let hz = from + (to - from) * j as f64 / n as f64;
+                let db = response_db(tau * hz / sr, base, &taps[..voices], fb, mix, out);
+                xy.extend_from_slice(&[x_at(hz), y_at(db)]);
+            }
+            from = to;
+        }
+        (api.polyline)(api.ctx, xy.as_ptr(), (xy.len() / 2) as u32, 0, 1.4, r, g, b, a);
+    }
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 170.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }
