@@ -89,7 +89,11 @@ mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
 
-/// Keys a user may plausibly bind to a shortcut.
+/// Fixed mixer-layout alias. Decode old saved assignments to this key so
+/// they can be discarded after slot migration; never learn it as a shortcut.
+const MIXER_LAYOUT_KEY: egui::Key = egui::Key::F9;
+
+/// Key names recognized in a saved shortcut table.
 /// v108: Home/End joined this list — SHORTCUT_DEFAULTS has bound them since
 /// v35 (the go-to pair, documented as rebindable), but their absence here
 /// meant `key_from_name` dropped them on EVERY load: a config carried
@@ -147,7 +151,7 @@ const KEY_CANDIDATES: [egui::Key; 57] = [
     egui::Key::F6,
     egui::Key::F7,
     egui::Key::F8,
-    egui::Key::F9,
+    MIXER_LAYOUT_KEY, // legacy input only; see load_short_keys
     egui::Key::F10,
     egui::Key::F11,
     egui::Key::F12,
@@ -1101,8 +1105,9 @@ pub(crate) const SHORTCUT_UNBOUND: &str = "!";
 /// * null (or an unparseable name — nothing usable was recorded) fills
 ///   the [`SHORTCUT_DEFAULTS`] entry: poisoned tables self-heal on
 ///   first load, trusted width or not;
-/// * only the [`SHORTCUT_UNBOUND`] marker means "user cleared this
-///   cell": it reloads as None and never re-defaults.
+/// * the [`SHORTCUT_UNBOUND`] marker means "user cleared this cell";
+/// * a saved F9 is also unbound, after remapping its legacy slot. The
+///   fixed mixer shortcut owns that key, so do not fill the slot with a default.
 fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<egui::Key>; N_ACTIONS] {
     let migrated = crate::midi::migrate_shortcuts(
         &cfg_shortcuts
@@ -1116,13 +1121,12 @@ fn load_short_keys(cfg_shortcuts: &[Option<String>]) -> [Option<egui::Key>; N_AC
     );
     core::array::from_fn(|i| {
         if matches!(cfg_shortcuts.get(i), Some(Some(s)) if s == SHORTCUT_UNBOUND) {
-            return None; // deliberate unbind — the ONE way to stay keyless
+            return None;
         }
-        migrated
-            .get(i)
-            .copied()
-            .flatten()
-            .or(SHORTCUT_DEFAULTS[i])
+        match migrated[i] {
+            Some(MIXER_LAYOUT_KEY) => None,
+            key => key.or(SHORTCUT_DEFAULTS[i]),
+        }
     })
 }
 
@@ -4245,9 +4249,8 @@ impl App {
                     .unwrap_or_default()
             })
             .collect();
-        // Keyboard table (v206): ONE loader for the live app and MCP —
-        // nulls self-heal to the defaults, only "!" marks a deliberate
-        // unbind (see `load_short_keys` for the poisoned-table history).
+        // Same loader as live MCP settings: default missing keys, keep
+        // explicit unbinds, and clear legacy assignments of the fixed mixer key.
         let short_keys = load_short_keys(&cfg.shortcuts);
         let midi_binds = load_midi_binds(&cfg);
         let knob_cal = load_knob_cal(&cfg);
@@ -5457,6 +5460,8 @@ impl App {
                     self.learning_slot = None;
                     self.save_config();
                     self.status = format!("cleared binding: {}", MidiAction::ALL[slot].label());
+                } else if k == MIXER_LAYOUT_KEY {
+                    self.status = format!("{} is reserved for mixer layout — try another key", key_display(k));
                 } else {
                     match self.short_keys.iter().position(|s| *s == Some(k)) {
                         Some(s) if s != slot => {
@@ -5606,9 +5611,8 @@ impl App {
             return; // swallow the key
         }
 
-        // Bare F9 toggles the mixer layout before the configurable slots
-        // are dispatched. ToggleMixPage provides a separate binding.
-        if pressed_keys.contains(&egui::Key::F9) {
+        // The fixed mixer key is reserved; ToggleMixPage can use another key.
+        if pressed_keys.contains(&MIXER_LAYOUT_KEY) {
             self.toggle_mixer_view();
             return; // swallow the key
         }
@@ -10911,11 +10915,9 @@ impl App {
             shortcuts: (0..N_ACTIONS)
                 .map(|i| match self.short_keys[i] {
                     Some(k) => Some(key_debug(k)),
-                    // v206: an empty cell on a default-keyed slot can
-                    // only be a deliberate Delete-unbind — persist the
-                    // marker so the loader's null-repair cannot
-                    // resurrect the key. Slots without a default stay
-                    // plain null (no marker noise).
+                    // Preserve an empty default-keyed slot (e.g. cleared
+                    // by Delete or a legacy F9 migration) on the next load.
+                    // Slots without a default can stay null.
                     None if SHORTCUT_DEFAULTS[i].is_some() => Some(SHORTCUT_UNBOUND.into()),
                     None => None,
                 })
@@ -48760,14 +48762,12 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     });
                 }
             });
-            // F9 flips layouts inside the mixer. The rebindable row below
-            // offers an additional trigger for the same command.
             ui.label(
                 crate::kit::dialog_note(
-                    "F9 still flips the grid \u{b7} full-page MIX PAGE, and the \
-                     flip now has a rebindable row below \u{b7} the Ctrl +/- / \
-                     Ctrl+0 zoom keys stay fixed, like the Ctrl+S save and the \
-                     Ctrl+C/V clipboard convention keys.",
+                    "F9 is reserved for flipping the mixer between strips and columns. \
+                     Use the mixer layout row below to bind another key. \
+                     The Ctrl +/- / Ctrl+0 zoom keys stay fixed, like Ctrl+S save \
+                     and Ctrl+C/V clipboard shortcuts.",
                 ),
             );
 
@@ -51207,7 +51207,7 @@ mod tests {
 
     /// One frame driving the REAL shortcut pipeline (logic's
     /// handle_shortcuts before ui_root), then run the widget tree.
-    fn frame_keys(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+    pub(in crate::ui) fn frame_keys(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
