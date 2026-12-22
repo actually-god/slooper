@@ -12787,6 +12787,14 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         out
     }
 
+    /// Feed real RT blocks to the UI tap without opening an audio device.
+    #[allow(clippy::type_complexity)] // same timestamped MIDI queue as process_block
+    pub(crate) fn test_synth_pump(e: &Arc<Engine>, block_frames: usize) -> impl FnMut(&mut Vec<(u32, Vec<u8>)>) {
+        let mut proc = v117_proc(e);
+        let io = V117Io { out: vec![0.0; block_frames] };
+        move |events| proc.process_block(block_frames, events, &io)
+    }
+
     fn v1213_fm_registry() -> crate::synth::Registry {
         let dir = std::env::temp_dir().join(format!("sp-v1213-fm-{}", std::process::id()));
         crate::synth::Registry::open(dir)
@@ -14186,6 +14194,87 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             deaf[4000]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1214_host_key_duck_follows_live_and_export_slot_rows() {
+        // Use the actual script loader and both live chain entry points.
+        // The simple v1 doubler is memoryless, so every sample (not just a
+        // steady-state window) can be compared across the SC block delay.
+        let (v1, _) = V253_X2_SRC.rsplit_once("#[no_mangle]\npub extern \"C\" fn slooper_effect_info_v2").unwrap();
+        let (reg, dir) = v48_reg("v1214key", "v1214x2", v1);
+        const BLOCK: usize = 128;
+        const START: usize = BLOCK * 4;
+        const END: usize = BLOCK * 24;
+        const LEN: usize = BLOCK * 300;
+        let render = |amount: f32, own: u128, shared: u128, mixed: bool, stem: &str| {
+            let e = Arc::new(Engine::new());
+            e.set_sample_rate(48000);
+            let mut a = Arrangement::new();
+            a.insert(0, 0, Clip::new(0, 0));
+            a.insert(1, 0, Clip::new(1, START as u64));
+            // Source 2 has no clip. An exclusive pick must NEVER fall back
+            // to the track row even when that row carries a full key.
+            e.set_project(Arc::new(vec![v189_const(0.125, LEN), v189_const(-1.0, END - START)]), Arc::new(a), LEN as u64);
+            e.set_track_on(1, false);
+            e.set_sc_send(0, shared);
+            let vals: Vec<f32> = reg.desc(stem).unwrap().params.iter().map(|p| match p.label.as_str() {
+                "ext sc" | "duck" => 1.0,
+                _ => p.default,
+            }).collect();
+            let inst = reg.create_instance(stem, 48000.0, &vals).unwrap();
+            let _ = inst.set_sc_duck_amount(amount);
+            let s = FxSlot::scripted(inst, reg.desc(stem).unwrap().clone()).with_sc_srcs(own);
+            let mut slots = vec![s];
+            if mixed {
+                // Identity probe selects the plugin-bearing block path.
+                slots.push(FxSlot::vst(Arc::new(super::w12g_tests::V261Probe::default())));
+            }
+            e.set_track_fx(0, TrackFx { slots: Arc::new(slots) });
+            let bounce = e.render_project().unwrap();
+            e.set_transport(true);
+            let play = v117_run_blocks(&mut v117_proc(&e), LEN, BLOCK);
+            (play, bounce)
+        };
+        let (play, bounce) = render(1.0, 0, 1 << 1, false, "v1214x2");
+        assert_eq!(play.len(), LEN);
+        assert_eq!(bounce.len(), LEN);
+        assert!((bounce[START - 1] - 0.25).abs() < 1e-6, "unkeyed wet output");
+        assert!((bounce[START + 239] - (0.125 + 0.125 / std::f32::consts::E)).abs() < 1e-5, "5 ms attack");
+        assert!((bounce[END + 6719] - (0.25 - 0.125 / std::f32::consts::E)).abs() < 1e-5, "140 ms release");
+        assert!((bounce[END - 1] - 0.125).abs() < 1e-5, "full key reaches dry");
+        assert!((bounce[LEN - 1] - 0.25).abs() < 0.001, "recovers when key stops");
+        for (i, (&live, &offline)) in play[BLOCK..].iter().zip(&bounce).enumerate() {
+            assert!((live - offline).abs() < 1e-6, "live/export differ at sample {i}: {live} vs {offline}");
+        }
+        let (mixed_play, mixed_bounce) = render(1.0, 1 << 1, 1 << 2, true, "v1214x2");
+        assert_eq!(mixed_play, play, "mixed chain uses its own (not the track) row");
+        assert_eq!(mixed_bounce, bounce, "export also uses the slot's own row");
+        let (_, half) = render(0.5, 0, 1 << 1, false, "v1214x2");
+        assert!((half[END - 1] - 0.1875).abs() < 1e-5, "half amount blends halfway to dry");
+        let (off_play, off_bounce) = render(0.0, 0, 1 << 1, false, "v1214x2");
+        let (unrouted_play, unrouted_bounce) = render(0.0, 0, 0, false, "v1214x2");
+        let (silent_play, silent_bounce) = render(1.0, 1 << 2, 1 << 1, false, "v1214x2");
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&off_play), bits(&unrouted_play));
+        assert_eq!(bits(&off_bounce), bits(&unrouted_bounce));
+        assert_eq!(bits(&silent_play), bits(&off_play), "exclusive silent key never falls back");
+        assert_eq!(bits(&silent_bounce), bits(&off_bounce));
+
+        // Delay and vocoder have stereo key paths, but not the exact-v2
+        // flag. An injected host amount must be inaudible for both.
+        assert!(!reg.has_native_key("overdrive"), "stock stereo compatibility hook ignores key");
+        for stem in ["compressor", "limiter", "multiband", "vfilter", "delay", "vocoder", "sidechain_comp"] {
+            assert!(reg.has_native_key(stem), "{stem} must keep its native key");
+        }
+        for stem in ["compressor", "delay", "vocoder"] {
+            let (on, on_bounce) = render(1.0, 0, 1 << 1, false, stem);
+            let (off, off_bounce) = render(0.0, 0, 1 << 1, false, stem);
+            assert!(off[START..END].iter().any(|x| (x - 0.125).abs() > 1e-4), "{stem}: audible non-dry control");
+            assert_eq!(bits(&on), bits(&off), "{stem}: no host duck in live");
+            assert_eq!(bits(&on_bounce), bits(&off_bounce), "{stem}: no host duck in export");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -15608,6 +15697,9 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert_eq!(calls, 2, "RT-harness proc construction sites");
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::test_synth_pump;
 
 #[cfg(test)]
 // Drive exactly one queued project publish without opening an audio device.
@@ -17260,7 +17352,7 @@ mod w12g_tests {
     /// empty one). Both trait methods are implemented explicitly so the
     /// default mutual-delegation can never recurse here.
     #[derive(Default)]
-    struct V261Probe {
+    pub(super) struct V261Probe {
         got: std::sync::Mutex<Vec<Vec<f32>>>,
     }
     impl crate::vsthost::StageEntry for V261Probe {

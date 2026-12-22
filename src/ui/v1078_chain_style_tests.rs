@@ -102,6 +102,7 @@ fn v1078_rows() -> Vec<ChainRow> {
         params: Vec::new(),
         bypass: *bypass,
         sc_srcs: 0,
+        sc_duck_amount: 0.0,
     })
     .collect()
 }

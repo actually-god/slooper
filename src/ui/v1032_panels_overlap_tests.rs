@@ -127,7 +127,7 @@ const SIZES: [(&str, f32, f32); 3] =
 fn chain_rows() -> Vec<ChainRow> {
     let mut rows = Vec::new();
     for stem in ["reverb", "delay", "compressor", "eq", "chorus", "a-very-long-user-effect-script-name-that-overflows", "tremolo", "limiter"] {
-        rows.push(ChainRow::Script { stem: stem.into(), params: Vec::new(), bypass: stem == "delay", sc_srcs: 0 });
+        rows.push(ChainRow::Script { stem: stem.into(), params: Vec::new(), bypass: stem == "delay", sc_srcs: 0, sc_duck_amount: 0.0 });
     }
     rows
 }

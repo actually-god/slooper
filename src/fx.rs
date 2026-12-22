@@ -1021,10 +1021,13 @@ pub struct EffectDesc {
     pub stereo: bool,
 }
 
-/// The three live callbacks, copied out of the library (plain fn pointers —
+/// The live callbacks, copied out of the library (plain fn pointers —
 /// Send + Sync by construction).
 #[derive(Clone, Copy)]
 struct EffectFns {
+    /// Whether the script owns its key behavior, distinct from the exact-v2
+    /// UI flag in `EffectDesc` (e.g. delay and vocoder read the stereo key).
+    has_native_key: bool,
     create: extern "C" fn(sample_rate: f64) -> *mut core::ffi::c_void,
     destroy: extern "C" fn(state: *mut core::ffi::c_void),
     process: extern "C" fn(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32,
@@ -1089,11 +1092,63 @@ struct LibHandle {
 unsafe impl Send for LibHandle {}
 unsafe impl Sync for LibHandle {}
 
+/// The amount's shared wire/control range. Treat invalid values as off.
+pub(crate) fn normalize_sc_duck_amount(amount: f32) -> f32 {
+    if !amount.is_finite() || amount <= 0.0 { 0.0 } else { amount.min(1.0) }
+}
+
+/// Host-owned setting for keyless scripts (not a script parameter).
+/// The amount is shared with the UI, but only the audio owner advances
+/// the envelope, under the same safety contract as the script's state.
+struct KeyDuck {
+    amount: AtomicU32,
+    env: std::cell::UnsafeCell<f32>,
+    attack: f32,
+    release: f32,
+}
+
+impl KeyDuck {
+    fn new(sample_rate: f64) -> Self {
+        let coeff = |seconds: f64| -(-1.0 / (sample_rate.max(1.0) * seconds)).exp_m1() as f32;
+        Self {
+            amount: AtomicU32::new(0),
+            env: std::cell::UnsafeCell::new(0.0),
+            attack: coeff(0.005),
+            release: coeff(0.140),
+        }
+    }
+
+    /// SAFETY: only the thread that owns the effect's DSP calls this.
+    #[inline]
+    unsafe fn mix(&self, dry: (f32, f32), wet: (f32, f32), key: f32) -> (f32, f32) {
+        let amount = f32::from_bits(self.amount.load(Ordering::Relaxed));
+        // SAFETY: same single-owner DSP contract as `call_sample_st`.
+        let env = &mut *self.env.get();
+        if amount == 0.0 {
+            if *env != 0.0 {
+                *env = 0.0;
+            }
+            return wet; // No arithmetic on the default output.
+        }
+        let target = if key.is_finite() { key.abs().min(1.0) } else { 0.0 };
+        if target == 0.0 && *env < 1e-8 {
+            *env = 0.0; // Stop processing the inaudible tail before denormals.
+            return wet;
+        }
+        let k = if target > *env { self.attack } else { self.release };
+        *env += (target - *env) * k;
+        let mix = *env * amount;
+        let lerp = |d, w| w * (1.0 - mix) + d * mix;
+        (lerp(dry.0, wet.0), lerp(dry.1, wet.1))
+    }
+}
+
 /// One live effect instance: created per (loop, chain slot), destroyed when
 /// the last Arc drops. Slider values are atomics so the GUI can ride them
 /// while the audio thread reads generation-stamped snapshots of them.
 pub struct Instance {
     fns: EffectFns,
+    key_duck: Option<KeyDuck>,
     state: *mut core::ffi::c_void,
     sample_rate: f64,
     n_params: usize,
@@ -1164,6 +1219,7 @@ impl Instance {
         });
         Some(Arc::new(Self {
             fns,
+            key_duck: (!fns.has_native_key).then(|| KeyDuck::new(sample_rate)),
             state,
             sample_rate,
             n_params: desc.params.len().min(MAX_PARAMS),
@@ -1177,6 +1233,14 @@ impl Instance {
 
     pub fn sample_rate(&self) -> f64 {
         self.sample_rate
+    }
+
+    /// Set the host wet-to-dry sidechain amount without replacing the
+    /// instance or touching its script parameter generation.
+    pub fn set_sc_duck_amount(&self, amount: f32) -> bool {
+        let Some(duck) = &self.key_duck else { return false };
+        duck.amount.store(normalize_sc_duck_amount(amount).to_bits(), Ordering::Relaxed);
+        true
     }
 
     pub(crate) fn editor_desc(&self) -> &EffectDesc {
@@ -1366,7 +1430,7 @@ impl Instance {
         params: &[f32; MAX_PARAMS],
         sc: f32,
     ) -> (f32, f32) {
-        match self.fns.process_st {
+        let wet = match self.fns.process_st {
             Some(f) => {
                 let mut or = 0.0f32;
                 let ol = f(self.state, l, r, params.as_ptr(), sc, &mut or);
@@ -1379,6 +1443,11 @@ impl Instance {
                 };
                 (y, y)
             }
+        };
+        if let Some(duck) = &self.key_duck {
+            duck.mix((l, r), wet, sc)
+        } else {
+            wet
         }
     }
 
@@ -1386,13 +1455,17 @@ impl Instance {
     /// this instance's current slider values. For offline renders, which
     /// must never share mutable state with the live audio thread.
     pub fn spawn_fresh(&self, desc: &EffectDesc) -> Option<Arc<Self>> {
-        Self::new(
+        let fresh = Self::new(
             self.fns,
             self._lib.clone(),
             desc,
             self.sample_rate,
             &self.snapshot_params(),
-        )
+        )?;
+        if let (Some(src), Some(dst)) = (&self.key_duck, &fresh.key_duck) {
+            dst.amount.store(src.amount.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        Some(fresh)
     }
 
     /// Process one sample with this instance's own current slider values.
@@ -1631,6 +1704,12 @@ impl Registry {
         self.find(stem).and_then(|e| e.desc.as_deref())
     }
 
+    /// True for a loaded script that owns its key path. Unlike the older
+    /// exact-v2 UI flag, this includes stereo key readers.
+    pub fn has_native_key(&self, stem: &str) -> bool {
+        self.find(stem).and_then(|e| e.fns).is_some_and(|f| f.has_native_key)
+    }
+
     pub fn has_template(&self) -> bool {
         self.dir.join(TEMPLATE_FILE).is_file()
     }
@@ -1764,7 +1843,16 @@ impl Registry {
             Err(e) => return reject(format!("could not load {}: {e}", so.display())),
         };
         match unsafe { validate(&image) } {
-            Ok((desc, fns, gui)) => {
+            Ok((desc, mut fns, gui)) => {
+                // These bundled stereo effects export compatibility hooks
+                // but ignore the key in their DSP. The registry seeds these
+                // files by stem; a renamed/custom script uses the
+                // conservative ABI-based default from validate().
+                if matches!(stem, "autopan" | "chorus" | "enhancer" | "flanger" | "gater"
+                    | "overdrive" | "phaser" | "pitchshft" | "shifter" | "space_echo" | "spread")
+                {
+                    fns.has_native_key = false;
+                }
                 let desc = Arc::new(desc);
                 EffectEntry {
                     stem: stem.to_string(),
@@ -2157,6 +2245,7 @@ unsafe fn validate(
             stereo: stereo_decl.unwrap_or(process_st.is_some()),
         },
         EffectFns {
+            has_native_key: process_sc.is_some() || process_st.is_some(),
             create: d.create,
             destroy: d.destroy,
             process: d.process,
