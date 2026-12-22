@@ -16,6 +16,11 @@
 // slots pad appended params with the descriptor default.
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use core::sync::atomic::{fence, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use level_history::{DbPlot, Rgba, BUCKET_MS};
+use level_history::palette::{AXIS, GRID, INPUT as LEFT, rgb};
+
 const NSTAGES: usize = 12;
 
 const NPARAMS: usize = 8;
@@ -50,13 +55,20 @@ struct St {
     sp_s: f64,
 }
 
+// Audio and GUI borrow disjoint fields for the instance's entire lifetime.
+struct Instance {
+    dsp: St,
+    capture: Capture,
+    response: Response,
+}
+
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     let mut mults = [1.0; NSTAGES];
     for k in 0..NSTAGES {
         mults[k] = (1.9f64).powi(k as i32);
     }
-    Box::into_raw(Box::new(St {
+    let dsp = St {
         sr,
         phase: 0.0,
         x1: [[0.0; NSTAGES]; 2],
@@ -68,13 +80,21 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         k_spread: f64::NAN,
         sp_c: 1.0,
         sp_s: 0.0,
-    })) as *mut core::ffi::c_void
+    };
+    Box::into_raw(Box::new(Instance { dsp, capture: Capture::new(sr), response: Response::new() })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
     if !state.is_null() {
-        drop(unsafe { Box::from_raw(state as *mut St) });
+        drop(unsafe { Box::from_raw(state.cast::<Instance>()) });
     }
+}
+
+#[inline]
+fn stage_coeff(sr: f64, base: f64, mult: f64, lfo: f64) -> f64 {
+    let fc = (base * mult * lfo).min(0.45 * sr);
+    let t = (core::f64::consts::PI * fc / sr).tan();
+    (t - 1.0) / (t + 1.0)
 }
 
 /// One all-pass cascade + bipolar feedback, `side`-indexed state. `lfo`
@@ -85,10 +105,7 @@ fn path(s: &mut St, side: usize, x: f64, lfo: f64, base: f64, fb: f64, stages: u
     for k in 0..stages {
         // corner for this stage: base * 1.9^k * (1 + depth*lfo*2.5)
         // (v230: the 1.9^k is the create-time table, same powi value)
-        let mult = s.mults[k];
-        let fc = (base * mult * lfo).min(0.45 * s.sr);
-        let t = (core::f64::consts::PI * fc / s.sr).tan();
-        let a = (t - 1.0) / (t + 1.0);
+        let a = stage_coeff(s.sr, base, s.mults[k], lfo);
         // y = a*x + x1 - a*y1  (first-order allpass)
         // v352: dsp::DspAllpass1 (effect_api.rs) is the shared first-order
         // allpass, but it runs the a*(x-y1)+x1 association — this inline
@@ -124,7 +141,8 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let instance = state.cast::<Instance>();
+    let s = unsafe { &mut (*instance).dsp };
     let rate = unsafe { *params.add(P_RATE) } as f64;
     let depth = unsafe { *params.add(P_DEPTH) } as f64;
     let base = unsafe { *params.add(P_BASE) } as f64;
@@ -175,6 +193,13 @@ extern "C" fn process_st(
 
     let ol = (xl * (1.0 - mix) + yl * mix) * out;
     let or = (xr * (1.0 - mix) + yr * mix) * out;
+    let response = unsafe { &(*instance).response };
+    let session = response.session.load(Relaxed);
+    if session & 1 != 0 {
+        unsafe { &mut (*instance).capture }.record(response, session, || Sweep {
+            left: lfo_l, right: lfo_r, base, feedback: fb, stages, mix, gain: out,
+        });
+    }
     if !ol.is_finite() {
         unsafe { *out_r = 0.0 };
         return 0.0;
@@ -273,4 +298,224 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+// One latest-value snapshot, not an audio history. Only the GUI writes
+// session (odd = open); only the audio thread writes the stamped payload.
+struct Response {
+    session: AtomicU64,
+    stamp: AtomicU64,
+    source_session: AtomicU64,
+    words: [AtomicU64; 7],
+}
+
+impl Response {
+    fn new() -> Self {
+        Self {
+            session: AtomicU64::new(0), stamp: AtomicU64::new(0), source_session: AtomicU64::new(0),
+            words: [const { AtomicU64::new(0) }; 7],
+        }
+    }
+
+    fn set_open(&self, open: bool) {
+        let old = self.session.load(Relaxed);
+        if (old & 1 != 0) != open {
+            self.session.store(old.wrapping_add(1), Relaxed);
+        }
+    }
+
+    fn publish(&self, session: u64, s: Sweep) {
+        // Same stamp protocol as level_history::History: a reader that
+        // sees any replacement word must also see the invalidation on recheck.
+        let next = self.stamp.load(Relaxed).wrapping_add(1).max(1);
+        self.stamp.store(0, Relaxed);
+        fence(Release);
+        self.source_session.store(session, Relaxed);
+        let values = [s.left.to_bits(), s.right.to_bits(), s.base.to_bits(), s.feedback.to_bits(),
+            s.stages as u64, s.mix.to_bits(), s.gain.to_bits()];
+        for (word, value) in self.words.iter().zip(values) { word.store(value, Relaxed); }
+        self.stamp.store(next, Release);
+    }
+
+    fn snapshot(&self) -> Option<Sweep> {
+        let stamp = self.stamp.load(Acquire);
+        if stamp == 0 || self.source_session.load(Relaxed) != self.session.load(Relaxed) { return None; }
+        let [left, right, base, feedback, stages, mix, gain] = self.words.each_ref().map(|w| w.load(Relaxed));
+        fence(Acquire);
+        if self.stamp.load(Relaxed) != stamp { return None; }
+        Some(Sweep {
+            left: f64::from_bits(left), right: f64::from_bits(right), base: f64::from_bits(base),
+            feedback: f64::from_bits(feedback), stages: stages as usize,
+            mix: f64::from_bits(mix), gain: f64::from_bits(gain),
+        })
+    }
+}
+
+struct Capture {
+    session: u64,
+    interval: u32,
+    remaining: u32,
+}
+
+impl Capture {
+    fn new(sr: f64) -> Self {
+        let interval = ((sr * (f64::from(BUCKET_MS) / 1000.0)).round() as u32).max(1);
+        Self { session: 0, interval, remaining: 0 }
+    }
+
+    #[inline]
+    fn record(&mut self, response: &Response, session: u64, sweep: impl FnOnce() -> Sweep) {
+        if self.session != session {
+            self.session = session;
+            self.remaining = 0;
+        }
+        // Publish on the first processed frame after opening, then every
+        // 20 ms of audio. The GUI never advances or restarts the DSP clock.
+        if self.remaining == 0 {
+            response.publish(session, sweep());
+            self.remaining = self.interval;
+        }
+        self.remaining -= 1;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Sweep {
+    left: f64,
+    right: f64,
+    base: f64,
+    feedback: f64,
+    stages: usize,
+    mix: f64,
+    gain: f64,
+}
+
+impl Sweep {
+    fn coincident(self) -> bool { self.left == self.right || self.mix == 0.0 || self.gain == 0.0 }
+
+    fn coefficients(self, sr: f64, lfo: f64, mults: &[f64; NSTAGES]) -> [f64; NSTAGES] {
+        mults.map(|m| stage_coeff(sr, self.base, m, lfo))
+    }
+
+    fn response_db(self, sr: f64, hz: f64, coefficients: &[f64; NSTAGES]) -> f32 {
+        let (sin, cos) = (core::f64::consts::TAU * hz / sr).sin_cos();
+        let mut cascade = (1.0, 0.0);
+        // z^-1 = cos - i*sin; each stage is (a + z^-1)/(1 + a*z^-1).
+        for &a in &coefficients[..self.stages] {
+            let (re, im) = quotient((a + cos, -sin), (1.0 + a * cos, -a * sin));
+            cascade = (cascade.0 * re - cascade.1 * im, cascade.0 * im + cascade.1 * re);
+        }
+        // Feedback is from the PREVIOUS sample of the all-pass output:
+        // A/(1 - feedback*z^-1*A), before the mix and output controls.
+        let (re, im) = cascade;
+        let (wet_re, wet_im) = quotient(cascade, (
+            1.0 - self.feedback * (cos * re + sin * im),
+            -self.feedback * (cos * im - sin * re),
+        ));
+        let magnitude = ((1.0 - self.mix + self.mix * wet_re).hypot(self.mix * wet_im) * self.gain).abs();
+        dsp::db(magnitude as f32)
+    }
+}
+
+fn quotient((re, im): (f64, f64), (den_re, den_im): (f64, f64)) -> (f64, f64) {
+    let power = den_re * den_re + den_im * den_im;
+    ((re * den_re + im * den_im) / power, (im * den_re - re * den_im) / power)
+}
+
+// The existing compressor reduction tone also separates the right rail
+// from the shared blue trace on dark and light panels.
+const RIGHT: Rgba = rgb(199, 117, 80);  // 5.20 / 4.99 / 3.25 : 1
+const LOW_HZ: f64 = 20.0;
+const RANGE_DB: [f32; 2] = [-36.0, 12.0];
+
+struct Viz {
+    response: *const Response,
+    mults: [f64; NSTAGES],
+    last: Option<Sweep>,
+}
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    let mults = core::array::from_fn(|k| (1.9f64).powi(k as i32));
+    Box::into_raw(Box::new(Viz { response: core::ptr::null(), mults, last: None })).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    let viz = unsafe { Box::from_raw(gui.cast::<Viz>()) };
+    // The bridge retains the audio instance through GUI destroy.
+    if let Some(response) = unsafe { viz.response.as_ref() } { response.set_open(false); }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (viz, response, frame, api) = unsafe { (&mut *gui.cast::<Viz>(), &(*state.cast::<Instance>()).response, &*frame, &*api) };
+    if viz.response.is_null() {
+        viz.response = response;
+        response.set_open(true);
+    }
+    // A paint racing a publish may keep the last complete snapshot. A new
+    // GUI owns no cached response, and its new session excludes old data.
+    if let Some(sweep) = response.snapshot() { viz.last = Some(sweep); }
+
+    let [left, right, top, bottom] = [44.0, frame.width - 12.0, 48.0, frame.height - 23.0];
+    let Some(plot) = DbPlot::new([left, top, right - left, bottom - top], RANGE_DB) else { return; };
+    // The frame reports the instance rate; the editor's create-time rate
+    // can be zero or differ from the already-instantiated effect.
+    let sr = if frame.sample_rate.is_finite() && frame.sample_rate > 0.0 { frame.sample_rate } else { 48_000.0 };
+    let high_hz = (sr * 0.5).min(20_000.0);
+    if high_hz <= LOW_HZ { return; }
+    let log_span = (high_hz / LOW_HZ).ln();
+    let coincident = viz.last.is_some_and(Sweep::coincident);
+    caption(api, 10.0, 14.0, 0, LEFT, if coincident { c"L + R" } else { c"Left" });
+    if !coincident {
+        let right_label_x = 22.0 + (api.text_width)(api.ctx, 12.0, c"Left".as_ptr());
+        caption(api, right_label_x, 14.0, 0, RIGHT, c"Right");
+    }
+    caption(api, 10.0, 32.0, 0, AXIS, c"Gain (dB)");
+    plot.draw_grid(api, [0, 4], GRID);
+    for (i, text) in [c"+12", c"0", c"-12", c"-24", c"-36"].into_iter().enumerate() {
+        let y = top + (bottom - top) * i as f32 / 4.0;
+        caption(api, left - 7.0, y, 2, AXIS, text);
+    }
+    let [r, g, b, a] = GRID;
+    for (hz, label) in [(20.0, c"20"), (200.0, c"200"), (2000.0, c"2k")] {
+        let frac = ((hz / LOW_HZ).ln() / log_span) as f32;
+        if frac > 0.85 { continue; } // leave room for the upper-bound label
+        let x = left + (right - left) * frac;
+        (api.line)(api.ctx, x, top, x, bottom, 1.0, r, g, b, a);
+        caption(api, x, bottom + 12.0, 1, AXIS, label);
+    }
+    (api.line)(api.ctx, right, top, right, bottom, 1.0, r, g, b, a);
+    if high_hz >= 20_000.0 {
+        caption(api, right, bottom + 12.0, 2, AXIS, c"20k Hz");
+    } else if let Ok(text) = std::ffi::CString::new(format!("{high_hz:.0} Hz")) {
+        caption(api, right, bottom + 12.0, 2, AXIS, &text);
+    }
+
+    if let Some(sweep) = viz.last {
+        for (lfo, color) in [(sweep.left, LEFT), (sweep.right, RIGHT)].into_iter().take(if coincident { 1 } else { 2 }) {
+            let coeffs = sweep.coefficients(sr, lfo, &viz.mults);
+            plot.draw_curve::<321>(api, color, |x| {
+                let hz = LOW_HZ * (f64::from(x) * log_span).exp();
+                sweep.response_db(sr, hz, &coeffs)
+            });
+        }
+    }
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 170.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }
