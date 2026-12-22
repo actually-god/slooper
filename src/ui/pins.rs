@@ -113,3 +113,4 @@
 #[path = "v1188_tempo_hover_tests.rs"] mod v1188_tempo_hover_pins;
 #[path = "v1193_clip_drag_tests.rs"] mod v1193_clip_drag_pins;
 #[path = "v1202_mixer_galley_tests.rs"] mod v1202_mixer_galley_pins;
+#[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
