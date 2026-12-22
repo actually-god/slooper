@@ -8538,16 +8538,11 @@ impl App {
         )));
     }
 
-    /// Draw the editor window and flush its param rides into the persisted
-    /// chain rows (config save goes through `fx_save_pending`).
-    /// v36: the script-FX editor IS a dock-system window. The owner draws
-    /// the floating chrome (params_window pattern); the dock pass draws
-    /// the docked panel; BOTH paint the one `fx_editor_body`, so the
-    /// editor's param rides, RMB menus and presets behave identically.
-    /// The window is RESIZABLE for auto and custom GUIs alike (v36: a
-    /// custom script GUI receives the real canvas size through
-    /// `GuiFrameV1` — freezing the window at the hint size was the
-    /// "native rust plugins don't allow resizing" report).
+    /// Draw the scripted FX editor. Floating and docked hosts share
+    /// `fx_editor_body`; parameter rides flush to the config via
+    /// `fx_save_pending` once the pointer is up. The window is
+    /// RESIZABLE for auto and custom GUIs alike (a custom script GUI
+    /// receives the real canvas size through `GuiFrameV1`).
     fn fx_editor_window(&mut self, ui: &mut egui::Ui) {
         let Some(ed) = self.fx_editor.as_ref() else {
             return;
@@ -8561,9 +8556,8 @@ impl App {
         };
         let (hw, hh) = ed.size_hint();
         let idx = self.dyn_reg(DynKind::Fx(t, r), title.clone());
-        // v44: deliberately NOT body_clipped (clip=false) — the plugin
-        // editor is a native window with its own WM-pinned size (v36);
-        // its content floor is the editor's real minimum.
+        // The scripted editor supplies its own content minimum; use that
+        // rather than the generic clipped-body floor.
         let (open, _) = self.dyn_window(
             ui.ctx(),
             idx,
@@ -8886,8 +8880,8 @@ impl App {
     /// asset that is auditioning stops it. A new preview REPLACES whatever
     /// was playing (v0.10 stacked up to 12 overlapping voices — rack
     /// browsing became a wall of sound that seemed to "run forever").
-    /// When the buffer runs out the RT thread retires the pool, so
-    /// `preview_playing` is only ever a hair stale.
+    /// The engine retires the preview pool when the buffer runs out
+    /// (`v40_preview_drain_retires_pool_and_label`).
     fn preview_asset(&mut self, k: usize) {
         // MIDI patterns audition through the default synth instead.
         if self.assets.get(k).is_some_and(|a| a.is_midi()) {
@@ -8908,8 +8902,7 @@ impl App {
         // Toggle: clicking the entry that is auditioning stops the click.
         if self.preview_playing.as_deref() == Some(key.as_str()) {
             self.preview_playing = None;
-            // v0.10 parallel preview: stop ONLY this asset's voices;
-            // previews of other assets keep playing.
+            // Stop the active rack preview by asset id.
             self.backend.cmd(Cmd::PreviewStop { id: Some(k as u32) });
             self.status = ECHO_PREVIEW_STOPPED.into();
             return;
@@ -8946,10 +8939,8 @@ impl App {
         self.arr.total_len(&|id| self.asset_len(id), bar)
     }
 
-    /// Hand the current project (asset table + arrangement + length) to the
-    /// engine as one immutable snapshot.
-    /// End of the last clip on any track/lane (0 when the grid is empty) —
-    /// the "current longest" loop region end.
+    /// The end of the last clip on any track or lane; zero when the
+    /// arrangement has no clips.
     fn last_clip_end(&self) -> u64 {
         let mut e = 0u64;
         for tr in self.arr.tracks.iter() {
@@ -8962,11 +8953,7 @@ impl App {
         e
     }
 
-    /// The loop region the engine should use right now (samples):
-    /// *area* = the dragged ruler handles (unset end = 2 bars from 0),
-    /// *current longest* = 0 → last clip end, *whole song* = 0 → project
-    /// end. Degenerate areas collapse back to the 2-bar default.
-    /// v35 R3: jump the playhead to an edge — the selected clips' span,
+    /// Jump the playhead to an edge (v35 R3): the selected clips' span,
     /// else (loop on) the loop region, else the whole project. Records the
     /// target in `goto_pos` (test hook: the NULL_AUDIO engine never drains
     /// the Seek, but it carries this exact value).
@@ -9314,10 +9301,10 @@ impl App {
             Arc::new(self.assets.iter().map(|a| a.data.clone()).collect());
         // v187 (card t_d1583352): loop regions ride the same push —
         // sample edits are path-keyed, the sampler host table is
-        // id-indexed (ids ARE table indices). Publishing before the
-        // engine cmd means a script can briefly see new regions over the
-        // old buffers (all clamped, benign) but never new buffers under
-        // stale regions.
+        // id-indexed (ids ARE table indices). Loop settings publish
+        // BEFORE the asset snapshot, so a script may briefly read new
+        // regions over old buffers — the host clamps every region to
+        // the loaded buffer (`v187_sampler_loop_wrap_math_is_sample_exact`).
         {
             let loops: Arc<Vec<crate::synth::HostLoop>> = Arc::new(
                 self.assets
@@ -9337,9 +9324,9 @@ impl App {
             );
             crate::synth::set_host_loops(loops);
             // v190 (card t_22ddd221): attack/tail trims ride the same
-            // push (same id-indexing rule; host_load_loop folds the loop
-            // region into the trim window, so the two tables must move
-            // together — never a new window under a stale region).
+            // push (same id-indexing rule; host_load_loop folds the trim
+            // window into the loop region, so the two tables move
+            // together — `v190_sampler_loop_wraps_inside_trim_window`).
             let trims: Arc<Vec<crate::synth::HostTrim>> = Arc::new(
                 self.assets
                     .iter()
@@ -10784,12 +10771,10 @@ impl App {
         };
     }
 
-    /// Rescan the system folders plus the user's extra folders. Loads every
-    /// plugin once (metadata), so it runs on explicit click / first window
-    /// open, never per frame. v16: the loading itself runs on the plugin
-    /// GUI thread (it dlopens and instantiates EVERY plugin — seconds on
-    /// the old UI-thread path, and it also bound plugin toolkit globals to
-    /// the wrong thread); completion lands in `poll_vst_opens`.
+    /// Request a metadata scan of the system folders plus the user's
+    /// extra folders (explicit click / first window open — never per
+    /// frame). Any yabridge sync runs before dispatch; `poll_vst_opens`
+    /// applies the asynchronous scan result.
     fn vst_rescan(&mut self) {
         let mut dirs = crate::vsthost::default_vst_dirs();
         for d in &self.vst_dirs {
@@ -11128,13 +11113,12 @@ impl App {
             }
             Err(e) => {
                 eprintln!("[slooper] could not save config: {e}");
-                // v1006 (card t_2fc37f4b): a GUI-launched app has no visible
-                // stderr — stash the error for the per-frame status drain in
-                // `logic()` (once per distinct error), so a read-only config
-                // dir / full disk / AV lock no longer silently stops every
-                // later setting from persisting. There is no dirty flag to
-                // preserve: every setting change calls save_config eagerly,
-                // so the save keeps retrying on the next change.
+                // v1006 (card t_2fc37f4b): a GUI-launched app has no
+                // visible stderr — stash the error for the per-frame
+                // status drain in `logic()` (shown once per distinct
+                // error: `v1006_config_save_failure_dedupes_per_distinct_error`).
+                // No background retry: the next setting change calls
+                // save_config, which retries the write.
                 *self.cfg_save_err.borrow_mut() = Some(e);
             }
         }
@@ -11346,12 +11330,8 @@ impl App {
             "show_mixer" => self.show_mixer = cfg.show_mixer,
             "mixer_follow_tracks" => self.mixer_follow_tracks = cfg.mixer_follow_tracks,
             "spectrum_line" => self.spectrum_line = cfg.spectrum_line,
-            // v276 (card t_b79d33a3): pure UI scoping — the peak-hold
-            // overlay reads the field every frame, live is correct. The
-            // held table self-heals: the live pump clears it every frame
-            // while the mode is off (update_pk_hold(false)), so a stale
-            // table can never paint (the panel only paints when the mode
-            // is on, and reopening re-arms the pump).
+            // The overlay checks this flag at paint. Meter refreshes
+            // clear the held table while hold is off.
             "spec_peak_hold" => self.spec_peak_hold = cfg.spec_peak_hold,
             // v184 (MIX-SCR-1): pure UI scoping — the wheel law reads the
             // field every frame, live is correct (MCP LIVE roster).
@@ -12488,14 +12468,15 @@ impl App {
         );
     }
 
-    /// v122: every piece of App state keyed by an asset's PATH string must
-    /// follow the file when the rack seams move it: the stored
-    /// `sample_edits`, the pristine `se_source`, an open editor window,
-    /// and a pending deferred commit. `remap` is consulted for every
-    /// existing key; `Some(new)` moves the entry. (The `wave` min/max
-    /// cache is keyed by TABLE INDEX and caches `a.data` — none of these
-    /// seams touch either, so it can never go stale here; contrast
-    /// `transform_asset`, which drops it because it MUTATES data.)
+    /// v122: every piece of App state keyed by an asset's PATH string
+    /// must follow the file when the rack seams move it: the stored
+    /// `sample_edits`, the pristine `se_source`, the `se_names` display
+    /// names, an open editor window, and a pending deferred commit.
+    /// `remap` is consulted for every existing key; `Some(new)` moves
+    /// the entry. (The `wave` min/max cache is keyed by TABLE INDEX and
+    /// caches `a.data` — none of these seams touch either, so it cannot
+    /// go stale here; contrast `transform_asset`, which drops it because
+    /// it MUTATES data.)
     fn rekey_path_state(&mut self, remap: impl Fn(&str) -> Option<String>) {
         let keys: std::collections::BTreeSet<String> = self
             .sample_edits
@@ -12772,21 +12753,18 @@ impl App {
     /// v288 (card t_907605f6): re-index after an IN-APP file write (bounce,
     /// MIDI take, piano-roll save, merge, rename, move, delete, sub-folder
     /// add/remove, sample-edit save, folder move). The v286 lane for the
-    /// single-file-write class: the write itself already happened (it is
-    /// the user's gesture, instant), the WALK that makes the rack show it
-    /// rides the worker and lands in [`Self::poll_rack_index`] — a 16k-file
-    /// rack can never freeze the frame loop on a rename. `only` = one rack
-    /// folder (the recording folder, index 0) or `None` = every folder (a
-    /// rename/move can cross roots).
+    /// single-file-write class: the WALK that makes the rack show the
+    /// write rides the worker and lands in [`Self::poll_rack_index`].
+    /// `only` = one rack folder (the recording folder, index 0) or
+    /// `None` = every folder (a rename/move can cross roots).
     ///
-    /// A write SUPERSEDES an in-flight scan of the same folder: that walk
-    /// may already have passed the directory the write touched, so letting
-    /// it land would show a pre-write listing as authoritative. Dropping the
-    /// job drops its receiver; the fresh job (started after the write) walks
-    /// the post-write tree. The write's own status line is set by the
-    /// SITE, right after the write (the write is complete and truthful the
-    /// moment it returns); the landing is silent (`RackIndexEcho::None`) so
-    /// it never pre-empts or clobbers whatever the user did meanwhile.
+    /// The fresh scan SUPERSEDES an in-flight scan of the same folder: the
+    /// old walk may have passed the directory the write touched, and
+    /// dropping its receiver stops that pre-write listing from landing
+    /// afterwards. Any explicit landing echo is inherited by the
+    /// replacement job (`v288_write_supersedes_inflight_scan`); without
+    /// one, the write's own status line (set by the SITE, right after the
+    /// write) stands and the re-index lands silently.
     fn rack_reindex_after_write(&mut self, only: Option<usize>) {
         let range = match only {
             Some(fi) => fi..(fi + 1).min(self.rack.len()),
@@ -12860,14 +12838,11 @@ impl App {
     /// thread; results land in [`Self::poll_rack_index`], never here. This
     /// is the folder-level sibling of the sync [`Self::rack_rescan`] home:
     /// every action that indexes a WHOLE folder (import, OS drop, add,
-    /// refresh, swap, live tick) rides this lane, so a 16k-file rack can
-    /// never freeze the frame loop (or the MCP reads riding it).
+    /// refresh, swap, live tick) rides this lane.
     ///
-    /// Returns true when a job started; false when one is already in
-    /// flight for this exact path (the request is queued — dedup), the
-    /// path is empty, or the folder vanished. Degraded path: if the worker
-    /// cannot spawn, the sync home runs inline — the request still lands,
-    /// just on this thread.
+    /// True means a worker was started. A duplicate request or a
+    /// missing/empty folder slot returns false. Thread creation failure
+    /// also returns false, after running `rack_rescan` on the caller.
     fn rack_index_start(
         &mut self,
         fi: usize,
@@ -12881,15 +12856,11 @@ impl App {
             return false;
         }
         // v286-W1 (Windows parity, card t_8fc836c2): dedup is per-KIND.
-        // An explicit Scan must never be starved by an in-flight
-        // Fingerprint probe for the same path — the live tick's fp jobs
-        // race EVERY user refresh (the Windows CI run caught
-        // v76_rack_ops_echo + v13 starving on exactly this: the fp
-        // verdict landed "unchanged", the refresh's scan was dedup-
-        // rejected, and the "scanning …" start status orphaned with no
-        // echo ever coming). A Scan SUPERSEDES the probe (dropping the
-        // job drops the rx; the worker's send fails into the void and
-        // the walk ends harmlessly; the next tick re-arms the probe).
+        // A Scan SUPERSEDES an in-flight Fingerprint probe for the same
+        // path: dropping the job drops its receiver, so the stale verdict
+        // can never land. The background walk itself still runs to
+        // completion — its sends fail into the void
+        // (`v1183_explicit_scan_retires_inflight_fingerprint`).
         // An Fp during an in-flight Scan stays deduped — the scan lands
         // the listing and the probe's verdict is moot.
         if kind == crate::assets::IndexKind::Scan {
@@ -12961,16 +12932,17 @@ impl App {
     }
 
     /// v286: the ONE landing home for rack index workers — the only place
-    /// worker results touch App state. Bounded per job per frame (a batch
-    /// flood can never eat the frame budget) and deferred while a rack
-    /// gesture is in flight (v211 law: rows never reflow mid-rename /
-    /// mid-drag). Returns true when anything landed (forces a repaint).
+    /// worker results touch App state. Bounded per job per frame
+    /// (`MSG_BUDGET` messages — a count budget, not a time limit)
+    /// and deferred while a rack gesture is in flight (v211 law: rows
+    /// never reflow mid-rename / mid-drag). Returns true when anything
+    /// landed (forces a repaint).
     fn poll_rack_index(&mut self) -> bool {
         if self.rack_index_jobs.is_empty() || self.rack_gesture_busy {
             return false;
         }
-        /// Messages drained per job per frame — 16 × 256-file batches is
-        /// far below one frame's merge cost on any real tree.
+        /// The per-job message cap does not bound elapsed merge time;
+        /// a batch or final listing may touch existing paths too.
         const MSG_BUDGET: usize = 16;
         let mut changed = false;
         let mut finished: Vec<usize> = Vec::new();
@@ -13095,11 +13067,10 @@ impl App {
                                 echoed = true;
                             }
                             RackIndexEcho::Live => {
-                                // Diff against the pre-scan listing — the
-                                // seed sweep over an unchanged folder stays
-                                // silent (v211 law). HashSet, not the old
-                                // Vec::contains: a 16k diff must not freeze
-                                // the landing frame either.
+                                // Diff against the pre-scan listing by
+                                // set difference (HashSet — no
+                                // Vec::contains). An unchanged folder
+                                // stays silent (v211 law).
                                 let now_paths: std::collections::HashSet<&std::path::PathBuf> =
                                     self
                                         .rack
@@ -13239,10 +13210,9 @@ impl App {
         }
         self.rack_poll_at = now;
         // v286: the tick only ENQUEUES fingerprint jobs now (deduped
-        // against in-flight work) — the walk itself rides a worker
-        // thread. The u64::MAX "folder unreadable" sentinel rides
-        // IndexMsg::Fp(None); the verdict comparison lives in the landing
-        // home so a 16k-file stat walk never blocks a painted frame.
+        // against in-flight work). The u64::MAX "folder unreadable"
+        // sentinel rides IndexMsg::Fp(None); poll_rack_index compares
+        // verdicts.
         for fi in 0..self.rack.len() {
             self.rack_index_start(
                 fi,
@@ -13260,10 +13230,8 @@ impl App {
         &mut self,
         t: usize,
     ) -> (Option<Vec<f32>>, Option<crate::vsthost::VstPatch>) {
-        // v20: re-apply a preset the user picked in this synth's own GUI
-        // (harvested when that editor last closed). v22: with NO chunk
-        // (always true for VST2 — no state ABI on this host) the saved
-        // cell snapshot is the only patch information that exists.
+        // Without a saved opaque state chunk, restore any saved
+        // parameter values directly.
         let saved = if self.track_synth_state[t].is_none() && !self.track_synth_params[t].is_empty()
         {
             Some(self.track_synth_params[t].clone())
@@ -13272,9 +13240,8 @@ impl App {
         };
         // v23: chunk + the parameter list harvested with it. Chunks may
         // omit normalized values — the list keeps knob moves.
-        // v62: the selected factory program rides the SAME patch — a
-        // VST2 synth has no chunk, so the program may be the only
-        // payload; -1 in the table = no program.
+        // A selected factory program is patch payload even without a
+        // chunk. A negative program index means no saved program.
         let program = (self.track_synth_program[t] >= 0).then_some(self.track_synth_program[t]);
         let patch = match self.track_synth_state[t].clone() {
             Some(chunk) => Some(crate::vsthost::VstPatch {
@@ -13292,14 +13259,12 @@ impl App {
         (saved, patch)
     }
 
-    /// Bind and (re)build the track's synth. (Re)creates the instance from
-    /// its binding and pushes it into the engine; empty binding = "no
-    /// synth" (engine plays through the default piano fallback). v33: VST
-    /// bindings open ASYNCHRONOUSLY — a cold bridged instrument takes
-    /// seconds, and the old synchronous open froze the entire app while
-    /// selecting Analog Lab or restoring a project. The loader lands in
-    /// [`Self::poll_vst_opens`]; script/default synths (microseconds)
-    /// stay synchronous. Returns true when a bind started (or landed).
+    /// Rebuild the track's synth without auto-opening an editor.
+    /// (Re)creates the instance from its binding and pushes it into the
+    /// engine; empty binding = "no synth" (the engine plays through the
+    /// default piano fallback). Hosted loads land asynchronously in
+    /// [`Self::poll_vst_opens`]; script/default synths rebuild here.
+    /// Returns true when a bind started (hosted) or landed (sync).
     fn rebuild_track_synth(&mut self, t: usize) -> bool {
         self.rebuild_track_synth_bind(t, false)
     }
@@ -13447,8 +13412,7 @@ impl App {
         self.refresh_poly_voices(t);
     }
 
-    /// The fully synchronous rebuild — required by callers whose result
-    /// must be audible on the NEXT sample (preset harvest) and by tests.
+    /// Rebuild the synth synchronously, then queue the new audio handle.
     fn rebuild_track_synth_sync(&mut self, t: usize) -> bool {
         // v315: a synchronous (re)bind supersedes any in-flight async
         // plugin load for this track — left armed, a slow VSTi landing
@@ -13556,9 +13520,7 @@ impl App {
         };
         self.track_synth_params[t].clear();
         self.track_synth_state[t] = None;
-        // v33: the v0.10 STANDARD (a plugin instrument opens its own GUI
-        // the moment it is bound) now fires when the async load LANDS
-        // (`poll_vst_opens`); VST binds never block the UI to open it.
+        // The hosted editor opens on load only when the picker requested it.
         let is_vst = !stem.is_empty() && vst_synth_decode(stem).is_some();
         self.rebuild_track_synth_bind(t, is_vst && open_gui_on_land);
         self.save_config();
@@ -13714,9 +13676,8 @@ impl App {
         }
     }
 
-    /// Turn armed takes into saved `.slauto` assets + clips — v29: one pair
-    /// per control that moved (write automation is no longer one-take-one-
-    /// target; each moved control bounces to its own clip).
+    /// Turn armed takes into saved `.slauto` assets + clips — v29: one
+    /// pair per control that moved.
     fn commit_auto_rec(&mut self, i: usize) {
         let st = std::mem::take(&mut self.auto_rec[i]);
         // v37 R5: the recorded window (stop − start) is the asset length,
@@ -14043,14 +14004,11 @@ impl App {
         (healed, missing)
     }
 
-    /// v51: publish track `t`'s sampler key map onto its live script
-    /// v219 (CLIP-XF): publish track `t`'s overlap-crossfade setting to
-    /// the engine. `custom` (255) resolves its name against the track's
-    /// ONE crossfade preset store (`SamplerMapSave.xf_curves` — the same
-    /// store the sampler-map picker manages, SAMPLER-XFADE § 4); a store
-    /// or name that is missing publishes an empty table, and `weights`
-    /// degrades to linear (never a panic, never silence — § 4). Built-ins
-    /// always publish an empty table.
+    /// Publish the track's clip-join crossfade to the engine (v219).
+    /// Custom curves resolve in `SamplerMapSave.xf_curves`; built-in
+    /// modes and unresolved names publish an empty node table.
+    /// `xfcurve::weights` uses linear weights for an underspecified
+    /// custom curve (SAMPLER-XFADE § 4).
     fn publish_clip_xf(&mut self, t: usize) {
         let (id, name) = self
             .track_xf
@@ -14232,13 +14190,14 @@ impl App {
     /// `Key(note)` replaces the WHOLE mapping of the key under the cursor
     /// — every layer on that note adopts the asset, a key without layers
     /// gets one (vel 127); `Empty` (the "no samples mapped" area) creates
-    /// the first layer at C3. MIDI/automation assets or a stale index are
-    /// refused with an echo and ZERO state change. Success pushes the map
+    /// the first layer at C3. MIDI/automation assets are refused with an
+    /// echo; a stale index is refused silently
+    /// (`v90_smap_drop_rejects_non_audio_payload`). Success pushes the map
     /// to the live synth (so the next — and this, automatic — audition
     /// plays the NEW sample), persists config, and echoes.
     fn sampler_map_drop_asset(&mut self, t: usize, target: SmapDrop, a: usize) {
         let Some(asset) = self.assets.get(a) else {
-            return; // asset table changed mid-drag: silently stale
+            return; // the payload index is no longer in the asset table
         };
         let name = asset.name.clone();
         let sp = asset.path.to_string_lossy().into_owned();
@@ -14741,21 +14700,15 @@ impl App {
         }));
     }
 
-    /// v0.11 R5: the automation manager — the curve editor for automation
-    /// assets (opened from the rack, a clip, or the toolbar button). Nodes
-    /// are created by clicking, moved by dragging, deleted by right-click;
-    /// the node editor shows ABSOLUTE values (seconds + the target's own
-    /// units), never percentages, and every axis has numeric entry.
-    /// v27: the "select value" window reworked per user request: instead of
-    /// one long filtered list it RENDERS the gear — a mini mixer with a
-    /// clickable strip per track (vol / trim / pan / mute) plus the master
-    /// section, and one panel per plugin (instrument + FX inserts) that
-    /// mirrors each parameter as its own little control at its current
-    /// value (a static mirror: values track the app, the panels never move
-    /// the controls). Every control carries the translucent bind overlay;
+    /// v0.11 R5 / v27: the "Select value to automate" picker — a mini
+    /// mixer with a clickable strip per track (vol / trim / pan / mute)
+    /// plus the master section, and one panel per plugin (instrument +
+    /// FX inserts) that mirrors each parameter at its current value (a
+    /// static mirror: values track the app, the panels never move the
+    /// controls). Every control carries the translucent bind overlay;
     /// clicking binds this curve to that value (and rescales the curve to
-    /// the new target's range). The filter box narrows the PARAMETER cells
-    /// — the answer to 2.9k-param synths making the old list endless.
+    /// the new target's range). The filter box narrows the PARAMETER
+    /// cells — the answer to 2.9k-param synths making the old list endless.
     fn auto_pick_window(&mut self, ui: &mut egui::Ui) {
         if !self.auto_pick_open || self.auto_edit.is_none() {
             return;
@@ -15368,15 +15321,14 @@ impl App {
                               \u{b7} dim = quiet \u{b7} bright = loud \
                               \u{b7} hold left click: freq + level at the cursor \
                               \u{b7} keep peaks: permanent max-hold \u{b7} clear: wipe held peaks";
-    /// v39/v44 R4: MASTER OUT — THE master section (the mixer no longer
-    /// duplicates any of it). ONE body shared by the floating window and
-    /// the docked panel. Order of importance left to right:
-    /// `[volume / FX / peak] | [L/R meters] | [LUFS / reset] [| spectrum]`, with
-    /// explicit fold rules so it degrades cleanly instead of sprawling:
-    /// the spectrum rides inline when there is width, drops below the
-    /// controls when there is height, and is simply hidden when there is
-    /// neither; a very narrow LUFS column keeps momentary, integrated and reset.
-    /// Every readout is the LIVE master output.
+    /// v39/v44 R4: MASTER OUT — THE master section (the mixer does not
+    /// duplicate it). ONE body shared by the floating window and the
+    /// docked panel. Order of importance left to right:
+    /// `[volume / FX / peak] | [L/R meters] | [LUFS / reset] [| spectrum]`.
+    /// Fold rules: the spectrum rides inline when there is width, drops
+    /// below the controls when there is height, and is omitted when there
+    /// is neither; the compact LUFS column (`lufs_lean`) keeps momentary,
+    /// integrated and reset. Every readout is the LIVE master output.
     fn master_out_body(&mut self, ui: &mut egui::Ui) {
         // v249 (card t_0ebc1af5): this body is the ONE consumer of the
         // master meter's LUFS + spectrum output — painting it is the
@@ -15389,11 +15341,9 @@ impl App {
         // Room for a second (spectrum) row under the controls: control band
         // ~140 px + spectrum row ~90 px.
         let tall = ui.available_height() >= 250.0;
-        // v49 R2: the meter column GROWS WITH the room it got — the old
-        // 130 px cap left a huge dead band in tall docks and made the
-        // whole panel look frozen while resizing.
-        // v49 R2: measure the PANEL's room before the row — inside the
-        // row, available_height collapses to the tallest control column.
+        // Read panel height before the horizontal row constrains it to
+        // its control columns. Wide/tall layouts clamp the meter to
+        // 56–240 points; the compact layout uses 56 points.
         let body_h = ui.available_height();
         let meter_h = if wide || tall {
             (body_h - 26.0).clamp(56.0, 240.0)
@@ -15618,20 +15568,14 @@ impl App {
                     let y0 = ui.cursor().min.y;
                     self.spec_trace_row(ui);
                     let row_h = ui.cursor().min.y - y0;
-                    // v49 R2 trap (kept from main): INSIDE the horizontal
-                    // row available_height() COLLAPSES to the tallest
-                    // control column — the panel height comes from body_h,
-                    // measured BEFORE the row. Subtract only the row's
-                    // consumed height so the panel still GROWS with the
-                    // dock 1:1 (v49 pin) without overflowing the floor.
-                    // v328 (card t_9e97f5cb): the config row now WRAPS
-                    // (flow layout law 3) — row_h can exceed the old 26 px
-                    // assumption, so the meter_h floor (body_h - 26) no
-                    // longer FITS after the row and pushed the spectrum
-                    // rect past the panel clip (v49 pin: "spectrum
-                    // present: 0"). The spectrum takes the room that is
-                    // actually left, 60 px floor; meter_h still floors it
-                    // whenever that floor fits.
+                    // v49 R2 trap: INSIDE the horizontal row
+                    // available_height() COLLAPSES to the tallest
+                    // control column — measure the panel's room
+                    // (body_h) BEFORE the row. v328 (card
+                    // t_9e97f5cb): the config row now WRAPS (flow
+                    // layout law 3), so subtract the row's measured
+                    // height (row_h) rather than assuming 26 px;
+                    // the spectrum takes what is left, 60 px floor.
                     let room = body_h - row_h;
                     let h = if meter_h <= room {
                         room.max(meter_h).max(60.0)

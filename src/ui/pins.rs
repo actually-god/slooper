@@ -103,3 +103,4 @@
 #[path = "v1184_preview_pcm_tests.rs"] mod v1184_preview_pcm_pins;
 #[path = "v1182_output_ports_tests.rs"] mod v1182_output_ports_pins;
 #[path = "v1185_midi_continuous_tests.rs"] mod v1185_midi_continuous_pins;
+#[path = "v1183_rack_refresh_tests.rs"] mod v1183_rack_refresh_pins;
