@@ -42886,34 +42886,37 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // layout is stable from frame 1 - a measured-last-frame switch
         // shifted every row below mid-gesture. When the value row fits,
         // the action strip can use the remaining space in the same flow.
-        let tb_wrap = rect.width() < TOOLBAR_NATURAL_W;
-        let ext = if tb_wrap {
-            // Constant height from frame 1: one row + the SOLID bar band,
-            // allocated exactly (an unfenced horizontal-only area claims
-            // the whole canvas height; a content-sized one resizes when
-            // the bar appears and shifts every row below).
-            let band = egui::style::ScrollStyle::solid().allocated_width();
-            let h = (TOOLBAR_ROW_H + band).min(rect.height());
-            let (slot, _) = ui.allocate_exact_size(egui::vec2(rect.width(), h), egui::Sense::hover());
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
-            let o = crate::kit::solid_scroll(
-                &mut child,
-                |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
-                |ui| grid_toolbar(ui, app),
-            );
-            // Keep Tools reachable without scrolling the value controls.
-            ui.horizontal_wrapped(|ui| main_toolbar::action_strip(ui, app));
-            (o.content_size, o.inner_rect.size())
-        } else {
-            let o = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                ui.horizontal_wrapped(|ui| {
+        let ext = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            // Keep the wrapping strip inside the original docked column.
+            // The scope reserves the height of every wrapped row before the
+            // clip properties and ruler get their own layout below it.
+            ui.shrink_clip_rect(rect);
+            if rect.width() < TOOLBAR_NATURAL_W {
+                // Constant height from frame 1: one row + the SOLID bar band,
+                // allocated exactly (an unfenced horizontal-only area claims
+                // the whole canvas height; a content-sized one resizes when
+                // the bar appears and shifts every row below).
+                let band = egui::style::ScrollStyle::solid().allocated_width();
+                let h = (TOOLBAR_ROW_H + band).min(rect.height());
+                let (slot, _) = ui.allocate_exact_size(egui::vec2(rect.width(), h), egui::Sense::hover());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
+                let o = crate::kit::solid_scroll(
+                    &mut child,
+                    |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
+                    |ui| grid_toolbar(ui, app),
+                );
+                // Keep Tools reachable without scrolling the value controls.
+                ui.horizontal_wrapped(|ui| main_toolbar::action_strip(ui, app));
+                (o.content_size, o.inner_rect.size())
+            } else {
+                let grid_size = ui.horizontal_wrapped(|ui| {
                     let grid = ui.scope(|ui| grid_toolbar(ui, app));
                     main_toolbar::action_strip(ui, app);
                     grid.response.rect.size()
-                }).inner
-            });
-            (o.inner, rect.size())
-        };
+                }).inner;
+                (grid_size, rect.size())
+            }
+        }).inner;
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), ext));
         let start2 = ui.cursor().min;
@@ -131543,6 +131546,8 @@ mod tests {
         assert!(cp.contains(concat!("kit::solid_", "scroll(")), "toolbar uses the shared helper");
     }
 
+
+    include!("ui/v1109_toolbar_wrap_tests.rs");
 
     // v580 wheel matrix helpers: send modifiers through RawInput, then settle.
     fn v580_frame(app: &mut App, ctx: &egui::Context, m: egui::Modifiers, events: Vec<egui::Event>) {
