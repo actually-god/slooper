@@ -205,14 +205,15 @@ impl McpServer {
             let id = cmd.req.get("id").cloned().unwrap_or(Value::Null);
             // Outer firewall: dispatch already firewalls tool bodies; this
             // net catches a bug in the dispatcher itself so a panic can
-            // never ride into the frame loop (v23 guard doctrine). CAVEAT
-            // (card t_8e8e689e): main.rs's panic hook aborts at panic START
-            // unless a theme guard is active, so in the shipped binary this
-            // catch is only reached under a test harness.
+            // never ride into the frame loop (v23 guard doctrine). Holds
+            // the shared guard depth (v830) so main.rs's abort-at-panic-
+            // start hook stands down for it, exactly like the inner site.
+            let guard = crate::theme::GuardDepth::enter();
             let resp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 rpc::dispatch(&cmd.req, app)
             }))
             .unwrap_or_else(|_| Some(rpc::err_resp(&id, -32000, "internal error (caught panic); server still alive")));
+            drop(guard);
             // A timed-out worker has dropped its oneshot — send fails, the
             // late result is simply discarded (and logged nowhere, cheap).
             let _ = cmd.tx.send(resp);
