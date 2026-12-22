@@ -413,8 +413,26 @@ pub struct EffectInfoV4 {
 //     pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
 //
 // with a `GUI: EffectGuiV1` static (its own version field:
-// SLOOPER_EFFECT_GUI_ABI). Effects without this symbol keep the auto
-// slider window; everything else in this file is unchanged for them.
+// SLOOPER_EFFECT_GUI_ABI). A full custom editor replaces the auto controls.
+//
+// To keep the host's sliders, units, pickers and gestures, export an inline
+// VISUALIZER instead (same table and callbacks; no audio ABI change):
+//
+//     #[no_mangle]
+//     pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 { &VIZ }
+//
+// The host draws it between the preset strip and the auto controls, in one
+// scrollable body. `want_width` is an opening hint, not a minimum width;
+// the canvas follows the viewport. Height stays at the preferred size
+// (90–520 points; smaller or non-finite hints default to 320). Use the
+// actual `frame.width` / `frame.height` to lay out the drawing. Keep the
+// parameter controls in the host; the canvas can read `api.get_param`.
+//
+// If both symbols exist, only `slooper_effect_gui` is used. The selected
+// symbol must return a non-null static table with the matching GUI ABI;
+// an invalid export rejects the script. A null `create` return declines
+// the canvas and leaves the auto controls. With neither export (or on an
+// older host that does not know `slooper_effect_viz`), auto controls remain.
 //
 // The child GUI is IMMEDIATE MODE, like the primitives below suggest:
 // slooper calls your `draw` once per frame while the window is open.
