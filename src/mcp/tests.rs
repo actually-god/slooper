@@ -1342,3 +1342,46 @@ fn v860_mcp_scope_private_items_stay_private() {
         }
     }
 }
+
+#[test]
+fn v1210_mcp_accepted_socket_is_forced_blocking() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    // Model Winsock accept() inheriting nonblocking mode, even on Linux.
+    accepted.set_nonblocking(true).unwrap();
+    let request = json!({"jsonrpc":"2.0","id":7,"method":"tools/list"});
+    let wire = testkit::post_request(addr.port(), "test-token", &request.to_string());
+    let (prefix, last) = wire.as_bytes().split_at(wire.len() - 1);
+    client.write_all(prefix).unwrap();
+    client.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+    let (tx, rx) = sync_channel(1);
+    std::thread::scope(move |scope| {
+        // Drop the client before joining the worker, including on panic.
+        let mut client = client;
+        scope.spawn(move || {
+            http::serve_conn(accepted, "test-token", &tx, Duration::from_secs(3), egui::Context::default());
+        });
+        let waiting = client.peek(&mut [0; 1]);
+        assert!(matches!(&waiting, Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+                "an incomplete request must keep the connection open: {waiting:?}");
+
+        client.write_all(last).unwrap();
+        let cmd = rx.recv_timeout(Duration::from_secs(2)).expect("complete request reaches the UI queue");
+        assert_eq!(cmd.req, request);
+        let reply = json!({"jsonrpc":"2.0","id":7,"result":{}});
+        cmd.tx.send(Some(reply.clone())).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        let (status, body) = parse_http(&raw);
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body.expect("JSON body")).unwrap(), reply);
+    });
+}
