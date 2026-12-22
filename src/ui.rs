@@ -8518,12 +8518,11 @@ impl App {
         let Some(stem) = stem else {
             return;
         };
-        let inst = self.fx_live[i].get(row).cloned().flatten();
-        let desc = self.fx_registry.desc(&stem).cloned();
-        let (Some(inst), Some(desc)) = (inst, desc) else {
+        let Some(inst) = self.fx_live[i].get(row).cloned().flatten() else {
             return;
         };
-        let gui = self.fx_registry.gui(&stem);
+        let desc = inst.editor_desc().clone();
+        let gui = inst.editor_gui();
         self.fx_editor = Some(Box::new(crate::fxgui::FxEditor::new(
             i,
             row,
@@ -29876,6 +29875,15 @@ impl App {
         // v334 (card t_d06cda58): the modifier-cursor hint — ONE arbiter,
         // after every window has painted; existing owners keep their claim.
         Self::modifier_cursor_pass(self, ui.ctx());
+        // The native instrument owner is now settled for both docked and
+        // floating windows, including any close action in this frame.
+        let synth_output_track = self.synth_win.filter(|&t| {
+            matches!(
+                self.track_synth_inst.get(t).and_then(|h| h.as_deref()),
+                Some(SynthHandle::Script(_))
+            )
+        });
+        self.backend.engine.set_synth_output_track(synth_output_track);
         // v64: the roll keep-focus flag lives exactly one frame — whatever
         // pass order a click took this frame, no stale suppression may
         // reach the user's NEXT click.
@@ -58151,6 +58159,46 @@ mod tests {
         drop(prims);
         out.textures_delta.clear();
         hits
+    }
+
+    #[test]
+    fn v1213_instrument_window_gates_output_tap() {
+        let mut app = headless_app("v1213tap");
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        clear_canvas(&mut app);
+        app.show_master = false;
+        app.set_track_synth_stem(0, "fm");
+        assert!(app.track_synth_inst[0].is_some(), "track 1 has a native instrument");
+        app.show_mixer = true;
+        app.side_wins.dock[3] = [0, 1, 0];
+        app.side_wins.mixer = [240.0, 90.0, 520.0, 690.0];
+        app.mixer_view.float = MixerView::Strip;
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.backend.engine.synth_output_track(), None);
+        let gui = *galleys_all(&mut app, &ctx, "GUI").first().expect("mixer instrument GUI button");
+        click_pt(&mut app, &ctx, gui);
+        assert_eq!(app.synth_win, Some(0), "real mixer button opened the native window");
+        assert_eq!(app.backend.engine.synth_output_track(), Some(0));
+
+        // Close via the docked header to exercise the second window path;
+        // docking itself must neither change the owner nor stop capture.
+        let idx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Synth(0)).expect("synth slot");
+        dock_at(&mut app, idx, 1, egui::pos2(1380.0, 300.0));
+        app.show_mixer = false;
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.backend.engine.synth_output_track(), Some(0));
+        let [x, y, w, _] = app.dock_rects[idx];
+        let close = galleys_all(&mut app, &ctx, "x").into_iter()
+            .find(|p| p.x > x + w - 90.0 && p.x < x + w && p.y >= y && p.y < y + 40.0)
+            .expect("docked instrument close button");
+        click_pt(&mut app, &ctx, close);
+        assert_eq!(app.synth_win, None, "real dock close cleared the instrument window");
+        assert_eq!(app.backend.engine.synth_output_track(), None);
     }
 
     // ---- R1: OS file drag & drop into the MAIN window ---------------------
