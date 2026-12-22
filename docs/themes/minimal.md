@@ -80,7 +80,7 @@ numbers drift).
 
 | surface | built-in (controls / separators) | minimal (controls / separators) |
 |---|---|---|
-| arrangement + topbar | 25 / 7 | 15 / 5 |
+| arrangement + topbar | 26 / 7 | 15 / 5 |
 | mixer | 98 / 18 | 89 / 18 |
 | plugin editor | 28 / 3 | 24 / 3 |
 | piano roll (config rows) | 32 / 58 | 30 / 56 |
