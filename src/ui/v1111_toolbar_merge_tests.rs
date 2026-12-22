@@ -32,15 +32,8 @@ fn v1111_merge_icon(
 }
 
 fn v1111_toggle_merge(app: &mut App, ctx: &egui::Context) {
-    let row = painted_text_rect(ctx, app, "Merge").expect("Tools has a Merge checklist item");
+    let row = painted_text_rect(ctx, app, "Merge").expect("Picker has a Merge checklist item");
     click_pt(app, ctx, row.center());
-}
-
-fn v1111_open_tools(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
-    let p = painted_text_rect(ctx, app, "Tools").expect("Tools trigger").center();
-    click_pt(app, ctx, p);
-    frame(app, ctx, vec![]);
-    p
 }
 
 fn v1111_add_audio_clip(app: &mut App) {
@@ -60,9 +53,9 @@ fn v1111_toolbar_merge_matches_the_clip_context_action() {
         v1111_add_audio_clip(&mut app);
         let before = app.assets.len();
         if use_toolbar {
-            let tools = v1111_open_tools(&mut app, &ctx);
+            open_arranger_tool_picker(&mut app, &ctx);
             v1111_toggle_merge(&mut app, &ctx);
-            click_pt(&mut app, &ctx, tools);
+            dismiss_arranger_tool_picker(&mut app, &ctx);
             let (rect, disabled) = v1111_merge_icon(&mut app, &ctx, 1440.0).expect("Merge icon shown");
             assert!(!disabled, "two audio clips can merge");
             click_pt(&mut app, &ctx, rect.center());
@@ -94,9 +87,9 @@ fn v1111_toolbar_merge_matches_the_clip_context_action() {
 #[test]
 fn v1111_toolbar_merge_explains_invalid_selections() {
     let (mut app, ctx) = v1101_toolbar_app("v1111-merge-disabled");
-    let tools = v1111_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1111_toggle_merge(&mut app, &ctx);
-    click_pt(&mut app, &ctx, tools);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let a = app.arr.tracks[0].lanes[0].clips[0].asset;
     let midi = app.assets.len() as u32;
     app.assets.push(crate::assets::Asset::midi(
@@ -147,8 +140,8 @@ fn v1111_toolbar_merge_explains_invalid_selections() {
     }
     let (disabled, _) = v1111_merge_icon(&mut app, &ctx, 1440.0).unwrap();
     v1101_toolbar_click(&mut app, &ctx, disabled.center(), egui::PointerButton::Secondary);
-    assert!(painted_text_rect(&ctx, &mut app, "Merge").is_some(), "disabled icon can still open Tools");
-    click_pt(&mut app, &ctx, tools);
+    assert!(painted_text_rect(&ctx, &mut app, "Merge").is_some(), "disabled icon can still open the picker");
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     app.arr.tracks[0].lanes[0].clips[1].play_len = None;
     assert!(!v1111_merge_icon(&mut app, &ctx, 1440.0).unwrap().1, "eligibility follows the live selection");
 }
@@ -160,7 +153,7 @@ fn v1111_toolbar_merge_picker_only_changes_visibility() {
     let before = app.assets.len();
     let selection = app.sel_clips.clone();
     assert!(v1111_merge_icon(&mut app, &ctx, 1440.0).is_none(), "Merge starts hidden");
-    let tools = v1111_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1111_toggle_merge(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Merge shown");
     assert!(v1111_merge_icon(&mut app, &ctx, 1440.0).is_some());
@@ -172,7 +165,7 @@ fn v1111_toolbar_merge_picker_only_changes_visibility() {
     assert_eq!(app.assets.len(), before);
     assert_eq!(app.sel_clips, selection);
     assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 2);
-    click_pt(&mut app, &ctx, tools);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let mods = egui::Modifiers::COMMAND;
     frame_keys(&mut app, &ctx, vec![
         egui::Event::ModifiersChanged(mods), key_ev(egui::Key::M, mods), key_up(egui::Key::M, mods),
@@ -184,9 +177,9 @@ fn v1111_toolbar_merge_picker_only_changes_visibility() {
 #[test]
 fn v1111_toolbar_merge_stays_reachable_at_narrow_width() {
     let (mut app, ctx) = v1101_toolbar_app("v1111-merge-narrow");
-    let tools = v1111_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1111_toggle_merge(&mut app, &ctx);
-    click_pt(&mut app, &ctx, tools);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     for width in [1440.0, 1310.0, 1280.0, 780.0] {
         let (rect, _) = v1111_merge_icon(&mut app, &ctx, width).expect("Merge stays visible");
         let (split, _, _) = v1101_split_icon(&mut app, &ctx, width).expect("Split stays visible");

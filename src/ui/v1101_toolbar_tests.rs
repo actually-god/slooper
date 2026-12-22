@@ -86,6 +86,70 @@ fn v1101_toolbar_split_icon_runs_the_live_command() {
     assert_eq!(app.status, "split 1 clip(s) at the playhead");
 }
 
+fn open_arranger_tool_picker(app: &mut App, ctx: &egui::Context) {
+    let p = label_center(app, ctx, "Automation").expect("arranger toolbar");
+    rmb(app, ctx, p);
+    frame(app, ctx, vec![]);
+    assert!(egui::Popup::is_id_open(ctx, egui::Id::new("main_toolbar_tool_picker")));
+}
+
+fn dismiss_arranger_tool_picker(app: &mut App, ctx: &egui::Context) {
+    // An outside click doesn't clear selection like Escape does.
+    click_pt(app, ctx, egui::pos2(1.0, 1.0));
+    frame(app, ctx, vec![]);
+    assert!(!egui::Popup::is_id_open(ctx, egui::Id::new("main_toolbar_tool_picker")));
+}
+
+#[test]
+fn v1235_toolbar_blank_space_opens_picker_without_a_button() {
+    let (mut app, ctx) = v1101_toolbar_app("v1235-blank-toolbar");
+    let labels = main_toolbar::show_all_for_layout_test(&mut app);
+    app.main_toolbar_visibility.values_mut().for_each(|visible| *visible = false);
+    for label in labels {
+        assert!(toolbar_icon_probe(&mut app, &ctx, 1440.0, label).is_none(), "{label} is hidden");
+    }
+    let grid = label_center(&mut app, &ctx, "Automation").expect("arranger toolbar");
+    let p = egui::pos2(app.ruler_rect.unwrap().right() - 20.0, grid.y);
+    let tips = hover_until_tip(&mut app, &ctx, p, &["Right-click the toolbar to choose visible tools."]);
+    assert!(tips.iter().any(|s| s.contains("Right-click the toolbar to choose visible tools.")), "blank-space hint: {tips:?}");
+    click_pt(&mut app, &ctx, p);
+    assert!(painted_text_rect(&ctx, &mut app, "Split").is_none(), "primary click on blank space does not open the picker");
+    rmb(&mut app, &ctx, p);
+    let split = painted_text_rect(&ctx, &mut app, "Split").expect("right-click on the trailing blank space opens the checklist");
+    assert!(painted_text_rect(&ctx, &mut app, "Tools").is_none(), "the old Tools button is gone");
+    click_pt(&mut app, &ctx, split.center());
+    assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "the empty toolbar can restore a tool");
+    assert_eq!(app.status, "Toolbar: Split shown");
+}
+
+#[test]
+fn v1235_toolbar_preserves_control_menus() {
+    let (mut app, ctx) = v1101_toolbar_app("v1235-menu-priority");
+    let color = toolbar_icon_probe(&mut app, &ctx, 1440.0, "Clip color").expect("clip palette icon");
+    click_pt(&mut app, &ctx, color.rect.center());
+    let swatch = painted_text_rect(&ctx, &mut app, "■ amber").expect("the icon's own palette");
+    rmb(&mut app, &ctx, swatch.center());
+    assert!(!egui::Popup::is_id_open(&ctx, egui::Id::new("main_toolbar_tool_picker")));
+    assert_eq!(app.arr.tracks[0].lanes[0].clips[0].color, None, "secondary click is not a swatch pick");
+    click_pt(&mut app, &ctx, egui::pos2(1.0, 1.0));
+    let sample = v1105_sample_anchor(&mut app, &ctx);
+    rmb(&mut app, &ctx, sample);
+    assert!(painted_text_rect(&ctx, &mut app, "sample tools").is_some(), "the nearby sample control keeps its own right-click menu");
+    assert!(!egui::Popup::is_id_open(&ctx, egui::Id::new("main_toolbar_tool_picker")));
+}
+
+#[test]
+fn v1235_toolbar_hover_explains_the_new_gesture() {
+    let (mut app, ctx) = v1101_toolbar_app("v1235-toolbar-hover");
+    app.arr.tracks[0].lanes[0].clips.clear();
+    app.sel_clips.clear();
+    app.main_toolbar_visibility.insert("select_all_clips".to_owned(), true);
+    let icon = toolbar_icon_probe(&mut app, &ctx, 1440.0, "Select all clips").expect("opt-in icon");
+    assert!(icon.disabled);
+    let tips = hover_until_tip(&mut app, &ctx, icon.rect.center(), &["No clips to select on the arranger."]);
+    assert!(tips.iter().any(|s| s.contains("Right-click to choose visible tools.") && !s.contains("Use Tools")), "tooltip: {tips:?}");
+}
+
 #[test]
 fn v1101_toolbar_picker_toggles_visibility_only() {
     use egui::PointerButton::{Primary, Secondary};
@@ -102,10 +166,8 @@ fn v1101_toolbar_picker_toggles_visibility_only() {
 
     frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE)]);
     frame_keys(&mut app, &ctx, vec![key_up(egui::Key::Escape, egui::Modifiers::NONE)]);
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools remains with zero icons");
-    v1101_toolbar_click(&mut app, &ctx, tools.center(), Primary);
-    frame(&mut app, &ctx, vec![]);
-    let row = painted_text_rect(&ctx, &mut app, "Split").expect("Tools reopens the checklist");
+    open_arranger_tool_picker(&mut app, &ctx);
+    let row = painted_text_rect(&ctx, &mut app, "Split").expect("reopened checklist");
     v1101_toolbar_click(&mut app, &ctx, row.center(), Primary);
     assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 1, "showing the icon is not Split either");
     assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "checkbox shows Split again");
@@ -142,7 +204,7 @@ fn v1112_toolbar_cut_preserves_sources_and_undoes() {
     frame_keys(&mut app, &ctx, vec![]);
 
     v1112_show_cut(&mut app, &ctx);
-    let icon = toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").expect("Cut enabled via Tools");
+    let icon = toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").expect("Cut enabled via the picker");
     assert!(!icon.disabled && icon.vector && (icon.rect.width() - icon.rect.height()).abs() < 0.1);
     assert_eq!(icon.key.as_deref(), Some("Ctrl+X"));
     click_pt(&mut app, &ctx, icon.rect.center());
@@ -163,28 +225,22 @@ fn v1112_toolbar_cut_preserves_sources_and_undoes() {
     assert_eq!(app.arr.tracks[2].lanes[0].clips, vec![untouched]);
 }
 
-fn v1112_tools(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools is reachable");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-}
-
 fn v1112_toggle_cut(app: &mut App, ctx: &egui::Context) {
     let row = painted_text_rect(ctx, app, "Cut").expect("Cut checklist row");
     click_pt(app, ctx, row.center());
 }
 
 fn v1112_show_cut(app: &mut App, ctx: &egui::Context) {
-    v1112_tools(app, ctx);
+    open_arranger_tool_picker(app, ctx);
     v1112_toggle_cut(app, ctx);
-    v1112_tools(app, ctx);
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 #[test]
 fn v1112_toolbar_cut_visibility_is_independent_of_commands() {
     let (mut app, ctx) = v1101_toolbar_app("v1112-cut-picker");
     assert!(toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").is_none(), "Cut is opt-in");
-    v1112_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1112_toggle_cut(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Cut shown");
     assert!(toolbar_icon_probe(&mut app, &ctx, 1440.0, "Cut").is_some());
@@ -195,7 +251,7 @@ fn v1112_toolbar_cut_visibility_is_independent_of_commands() {
     assert_eq!(app.sel_clips, vec![(0, 0, 0)]);
     assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 1);
     assert!(app.clipboard.is_none(), "picker is visibility only");
-    v1112_tools(&mut app, &ctx);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
 
     // The event egui-winit emits for the original Ctrl+X shortcut.
     frame_keys(&mut app, &ctx, vec![egui::Event::Cut]);

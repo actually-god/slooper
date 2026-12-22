@@ -34,14 +34,11 @@ fn v1123_palette_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect,
 }
 
 fn v1123_pick_palette(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-    let row = painted_text_rect(ctx, app, "Command palette").expect("Tools has a Command palette row");
+    open_arranger_tool_picker(app, ctx);
+    let row = painted_text_rect(ctx, app, "Command palette").expect("Picker has a Command palette row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 #[test]
