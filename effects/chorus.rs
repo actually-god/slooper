@@ -50,8 +50,21 @@ const P_VOICES: usize = 7; //  1..4 modulated taps PER SIDE (tier-4)
 const P_SPREAD: usize = 8; //  0..1 L/R bank phase offset (tier-4)
 
 use core::f64::consts::{PI, TAU};
+use core::ffi::{c_void, CStr};
+use level_history::{LinearPlot, PointCapture, Rgba, SampleHistory};
+use level_history::palette::{rgb, AXIS, GRID, INPUT, OUTPUT};
+
+const MAX_VOICES: usize = 4;
+type TapHistory = SampleHistory<{ 2 * MAX_VOICES }>;
 
 struct Chorus {
+    dsp: ChorusDsp,
+    capture: PointCapture,
+    history: TapHistory,
+}
+
+// Audio-owned. The visualizer only borrows the separate atomic history.
+struct ChorusDsp {
     sr: f64,
     buf: [f32; RING],
     wptr: usize,
@@ -97,23 +110,27 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         }
     }
     Box::into_raw(Box::new(Chorus {
-        sr,
-        buf: [0.0; RING],
-        wptr: 0,
-        phase: 0.0,
-        lp: 0.0,
-        pwet: 0.0,
-        dt: 12.0,
-        slew_c: 1.0 - (-TAU * 35.0 / sr).exp(),
-        k_rate: f64::NAN,
-        rate_inc: 0.0,
-        k_tone: f64::NAN,
-        tone_c: 0.0,
-        k_spread: f64::NAN,
-        sp_c: 0.0,
-        sp_s: 1.0,
-        step_tab,
-    })) as *mut core::ffi::c_void
+        dsp: ChorusDsp {
+            sr,
+            buf: [0.0; RING],
+            wptr: 0,
+            phase: 0.0,
+            lp: 0.0,
+            pwet: 0.0,
+            dt: 12.0,
+            slew_c: 1.0 - (-TAU * 35.0 / sr).exp(),
+            k_rate: f64::NAN,
+            rate_inc: 0.0,
+            k_tone: f64::NAN,
+            tone_c: 0.0,
+            k_spread: f64::NAN,
+            sp_c: 0.0,
+            sp_s: 1.0,
+            step_tab,
+        },
+        capture: PointCapture::new(sr),
+        history: TapHistory::new(),
+    })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
@@ -157,6 +174,12 @@ extern "C" fn process_sc(
     process(state, input, params)
 }
 
+#[inline]
+fn tap_ms(dt: f64, depth: f64, sin: f64, cos: f64, (ss, sc): (f64, f64)) -> f64 {
+    let lfo = 0.5 - 0.5 * (cos * sc - sin * ss);
+    dt + depth * lfo
+}
+
 /// The v3 stereo step: real pair in, real pair out.
 extern "C" fn process_st(
     state: *mut core::ffi::c_void,
@@ -170,7 +193,9 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let st = unsafe { &mut *(state as *mut Chorus) };
+    let state = state.cast::<Chorus>();
+    // Never take &mut Chorus while the GUI can be reading history.
+    let (st, capture, history) = unsafe { (&mut (*state).dsp, &mut (*state).capture, &(*state).history) };
 
     let rate = unsafe { *params.add(P_RATE) }.clamp(0.05, 8.0) as f64;
     let depth = unsafe { *params.add(P_DEPTH) }.clamp(0.0, 15.0) as f64;
@@ -179,7 +204,7 @@ extern "C" fn process_st(
     let tone = unsafe { *params.add(P_TONE) }.clamp(400.0, 12000.0) as f64;
     let mix = unsafe { *params.add(P_MIX) }.clamp(0.0, 1.0) as f64;
     let out = unsafe { *params.add(P_OUT) }.clamp(0.0, 2.0) as f64;
-    let voices = (unsafe { *params.add(P_VOICES) } as i32).clamp(1, 4) as usize;
+    let voices = (unsafe { *params.add(P_VOICES) } as i32).clamp(1, MAX_VOICES as i32) as usize;
     let spread = unsafe { *params.add(P_SPREAD) }.clamp(0.0, 1.0) as f64;
 
     let li = if l.is_finite() { l as f64 } else { 0.0 };
@@ -221,15 +246,26 @@ extern "C" fn process_st(
     let n = voices;
     let mut wetl = 0.0f64;
     let mut wetr = 0.0f64;
-    for vi in 0..n {
-        let (ss, sc) = st.step_tab[n - 1][vi];
-        let lfo_l = 0.5 - 0.5 * (cl * sc - sl * ss);
-        let lfo_r = 0.5 - 0.5 * (clr * sc - slr * ss);
-        wetl += read_head(&st.buf, st.wptr, (st.dt + depth * lfo_l) * 0.001 * sr) as f64;
-        wetr += read_head(&st.buf, st.wptr, (st.dt + depth * lfo_r) * 0.001 * sr) as f64;
+    let steps = &st.step_tab[n - 1][..n];
+    for &step in steps {
+        wetl += read_head(&st.buf, st.wptr, tap_ms(st.dt, depth, sl, cl, step) * 0.001 * sr) as f64;
+        wetr += read_head(&st.buf, st.wptr, tap_ms(st.dt, depth, slr, clr, step) * 0.001 * sr) as f64;
     }
     wetl /= n as f64;
     wetr /= n as f64;
+
+    // Sample the same tap law and live phase once per publication tick,
+    // including the ring cap at unusually high sample rates. No scratch
+    // writes or duplicate tap calculations on the closed-editor path.
+    capture.record(history, || {
+        let max_ms = ((RING - 2) as f64 * 1000.0 / sr).max(0.0);
+        let mut taps = [f32::NAN; 2 * MAX_VOICES];
+        for (i, &step) in steps.iter().enumerate() {
+            taps[i] = tap_ms(st.dt, depth, sl, cl, step).clamp(0.0, max_ms) as f32;
+            taps[i + MAX_VOICES] = tap_ms(st.dt, depth, slr, clr, step).clamp(0.0, max_ms) as f32;
+        }
+        taps
+    });
 
     // Write the dry mid summed with the tone-filtered feedback. Tier-4:
     // the loop is DELAYED feedback (the tap average recirculates with
@@ -328,4 +364,78 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+// Reuse the shared history palette; the two extra voice tones also clear
+// 3:1 across KIT_BG and the stock light/dark panels.
+const VOICE_COLORS: [Rgba; MAX_VOICES] = [
+    INPUT,
+    OUTPUT,
+    rgb(157, 117, 190), // 3.46:1
+    rgb(199, 117, 80),  // 3.25:1
+];
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<TapHistory>())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // FxEditor keeps the instance alive until this callback has returned.
+    let history = *unsafe { Box::from_raw(gui.cast::<*const TapHistory>()) };
+    if let Some(history) = unsafe { history.as_ref() } {
+        history.set_open(false);
+    }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (history, frame, api) = unsafe { (&(*state.cast::<Chorus>()).history, &*frame, &*api) };
+    unsafe { *gui.cast::<*const TapHistory>() = history; }
+    history.set_open(true);
+
+    let [left, right, top, bottom] = [40.0, frame.width - 12.0, 55.0, frame.height - 24.0];
+    let gap = 14.0;
+    let width = (right - left - gap) * 0.5;
+    let height = bottom - top;
+    if width < 70.0 || height < 30.0 { return; }
+
+    let frames = history.snapshot_points();
+    caption(api, 10.0, 16.0, 0, AXIS, c"Delay (ms)");
+    let mut x = 10.0 + (api.text_width)(api.ctx, 12.0, c"Delay (ms)".as_ptr()) + 18.0;
+    for (text, color) in [c"Voice 1", c"Voice 2", c"Voice 3", c"Voice 4"].into_iter().zip(VOICE_COLORS) {
+        caption(api, x, 16.0, 0, color, text);
+        x += (api.text_width)(api.ctx, 12.0, text.as_ptr()) + 12.0;
+    }
+    for (row, text) in [c"45", c"30", c"15", c"0"].into_iter().enumerate() {
+        caption(api, left - 7.0, top + height * (row as f32 / 3.0), 2, AXIS, text);
+    }
+    for (bank, title) in [c"Left", c"Right"].into_iter().enumerate() {
+        let x = left + bank as f32 * (width + gap);
+        let Some(plot) = LinearPlot::new([x, top, width, height], [0.0, 45.0]) else { return; };
+        caption(api, x + width * 0.5, 36.0, 1, AXIS, title);
+        caption(api, x, bottom + 12.0, 0, AXIS, c"3 s ago");
+        caption(api, x + width, bottom + 12.0, 2, AXIS, c"Now");
+        plot.draw_grid(api, [3, 3], GRID);
+        for (voice, color) in VOICE_COLORS.into_iter().enumerate() {
+            plot.draw_samples(api, &frames, bank * MAX_VOICES + voice, color);
+        }
+    }
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 200.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }
