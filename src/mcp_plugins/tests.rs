@@ -812,8 +812,8 @@ fn v128_midi_note_set_commit_and_errors() {
 #[test]
 #[ignore = "slow-tier: real socket + worker thread + frame pump"]
 fn v128_mcp_socket_plugins_surface_e2e() {
-    // v107 pumping model: the worker parses + queues + parks on the oneshot;
-    // we sleep briefly, drain on THIS thread (= frame-loop role), read.
+    // The socket harness drains on THIS thread (= frame-loop role) while
+    // the worker accepts, queues, and replies.
     let _dir = isolated_data_dir("sock");
     let mut app = headless_app("mcp05sock");
     app.mcp05_test_set_sr(48000);
