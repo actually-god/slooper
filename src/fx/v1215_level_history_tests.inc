@@ -63,7 +63,9 @@ fn v1215_history_reader_never_returns_torn_buckets() {
     let mut capture = PeakCapture::new(50.0); // one sample per bucket
     let publish = |capture: &mut PeakCapture, i: u32| {
         let n = i as f32;
-        capture.record(&history, || Peaks { input: n, output: n + 1.0, key: n + 2.0, gain_reduction_db: n + 3.0 });
+        capture.record_with_detector(&history, || (
+            Peaks { input: n, output: n + 1.0, key: n + 2.0, gain_reduction_db: n + 3.0 }, n + 4.0,
+        ));
     };
     publish(&mut capture, 0);
     std::thread::scope(|s| {
@@ -73,7 +75,8 @@ fn v1215_history_reader_never_returns_torn_buckets() {
             }
         });
         for _ in 0..250 {
-            let frames = history.snapshot();
+            let (frames, detector) = history.snapshot_with_detector();
+            assert_eq!(detector, frames.last().map(|p| p.input + 4.0));
             for p in &frames {
                 assert_eq!(p.output, p.input + 1.0);
                 assert_eq!(p.key, p.input + 2.0);

@@ -841,14 +841,15 @@ pub mod level_history {
         stamp: AtomicU64,
         session: AtomicU64,
         peaks: [AtomicU32; 4],
+        detector: AtomicU32,
     }
 
     impl Bucket {
         const fn new() -> Self {
-            Self { stamp: AtomicU64::new(0), session: AtomicU64::new(0), peaks: [const { AtomicU32::new(0) }; 4] }
+            Self { stamp: AtomicU64::new(0), session: AtomicU64::new(0), peaks: [const { AtomicU32::new(0) }; 4], detector: AtomicU32::new(0) }
         }
 
-        fn write(&self, stamp: u64, session: u64, peaks: Peaks) {
+        fn write(&self, stamp: u64, session: u64, peaks: Peaks, detector: f32) {
             // A reader that sees *any* replacement data synchronizes with
             // this fence and cannot see the old stamp on its second read.
             self.stamp.store(0, Relaxed);
@@ -857,16 +858,18 @@ pub mod level_history {
             for (dst, value) in self.peaks.iter().zip([peaks.input, peaks.output, peaks.key, peaks.gain_reduction_db]) {
                 dst.store(value.to_bits(), Relaxed);
             }
+            self.detector.store(detector.to_bits(), Relaxed);
             self.stamp.store(stamp, Release);
         }
 
-        fn read(&self, stamp: u64, session: u64) -> Option<Peaks> {
+        fn read(&self, stamp: u64, session: u64) -> Option<(Peaks, f32)> {
             if self.stamp.load(Acquire) != stamp || self.session.load(Relaxed) != session {
                 return None;
             }
             let [input, output, key, gain_reduction_db] = self.peaks.each_ref().map(|v| f32::from_bits(v.load(Relaxed)));
+            let detector = f32::from_bits(self.detector.load(Relaxed));
             fence(Acquire);
-            (self.stamp.load(Relaxed) == stamp).then_some(Peaks { input, output, key, gain_reduction_db })
+            (self.stamp.load(Relaxed) == stamp).then_some((Peaks { input, output, key, gain_reduction_db }, detector))
         }
     }
 
@@ -905,9 +908,9 @@ pub mod level_history {
             &self.buckets[(stamp % CAPACITY as u64) as usize]
         }
 
-        fn publish(&self, session: u64, peaks: Peaks) {
+        fn publish(&self, session: u64, peaks: Peaks, detector: f32) {
             let stamp = self.head.load(Relaxed).wrapping_add(1);
-            self.slot(stamp).write(stamp, session, peaks);
+            self.slot(stamp).write(stamp, session, peaks, detector);
             self.head.store(stamp, Release);
         }
 
@@ -915,18 +918,29 @@ pub mod level_history {
         /// Concurrent overwrites can shorten the snapshot, but not mix
         /// channels, reorder time or surface a bucket from an old session.
         pub fn snapshot(&self) -> Vec<Peaks> {
+            self.snapshot_with_detector().0
+        }
+
+        /// Also returns the detector envelope at the end of the newest
+        /// completed bucket, if supplied. It is not a peak or an input/key
+        /// meter. A new editor session cannot see a previous session's dot.
+        pub fn snapshot_with_detector(&self) -> (Vec<Peaks>, Option<f32>) {
             let session = self.session.load(Relaxed);
             let mut frames = Vec::new();
+            let mut detector = None;
             if session & 1 == 0 {
-                return frames;
+                return (frames, detector);
             }
             let head = self.head.load(Acquire);
             for stamp in ((head.saturating_sub(CAPACITY as u64 - 1)).max(1)..=head).rev() {
-                let Some(peaks) = self.slot(stamp).read(stamp, session) else { break };
+                let Some((peaks, level)) = self.slot(stamp).read(stamp, session) else { break };
+                if frames.is_empty() && level.is_finite() {
+                    detector = Some(level);
+                }
                 frames.push(peaks);
             }
             frames.reverse();
-            frames
+            (frames, detector)
         }
     }
 
@@ -952,9 +966,16 @@ pub mod level_history {
         /// Use an inline closure that only reads already-computed DSP data.
         #[inline]
         pub fn record(&mut self, history: &History, sample: impl FnOnce() -> Peaks) {
+            self.record_with_detector(history, || (sample(), f32::NAN));
+        }
+
+        /// In addition to trace peaks, supply the current linear detector
+        /// envelope. Only its value on the bucket's final sample is published.
+        #[inline]
+        pub fn record_with_detector(&mut self, history: &History, sample: impl FnOnce() -> (Peaks, f32)) {
             let session = history.session.load(Relaxed);
             if session & 1 == 0 { return }
-            let sample = sample();
+            let (sample, detector) = sample();
             if self.session != session {
                 self.session = session;
                 self.remaining = self.bucket_samples;
@@ -971,7 +992,7 @@ pub mod level_history {
                 // A close racing this call may finish an in-flight write;
                 // its session tag makes it invisible to the next editor.
                 if history.session.load(Relaxed) == session {
-                    history.publish(session, self.peaks);
+                    history.publish(session, self.peaks, detector);
                 }
                 self.remaining = self.bucket_samples;
                 self.peaks = Peaks::default();
@@ -1083,6 +1104,11 @@ pub mod level_history {
                 }
                 trace(api, &xy[..frames.len().max(2) * 2], color);
             }
+        }
+
+        /// The point for a transfer marker on the same axes as `draw_transfer`.
+        pub fn transfer_point(&self, input_db: f32, output_db: f32) -> [f32; 2] {
+            [self.x(((input_db - self.min_db) / self.span_db).clamp(0.0, 1.0)), self.y(output_db)]
         }
 
         /// Draw input dB (x) -> output dB (y), both on the plot's range.
