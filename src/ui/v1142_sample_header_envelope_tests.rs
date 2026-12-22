@@ -131,14 +131,16 @@ fn v1142_header_envelope_inventory_fits_minimum_with_a_dock() {
         }
     }
     assert!(win_visible(&app, 3) && is_docked(&app, 3) && dock_edge(&app, 3) == 1);
-    app.sample_header_tools.extend(["envelope_adsr", "envelope_curve", "envelope_auto"].map(str::to_owned));
+    app.sample_header_tools.extend([
+        "envelope_adsr", "envelope_curve", "envelope_auto", "envelope_apply_all",
+    ].map(str::to_owned));
     let size = egui::vec2(780.0, 480.0);
     v1142_text(&mut app, &ctx, size);
     let text = v1142_text(&mut app, &ctx, size);
     let ruler = app.ruler_rect.expect("ruler painted");
     let dock = app.dock_rects[3][0];
     assert!(dock > ruler.min.x && dock < size.x);
-    for label in ["ADSR", "curve: linear (auto)", "env auto", "Edit sample"] {
+    for label in ["ADSR", "curve: linear (auto)", "env auto", "apply to all", "Edit sample"] {
         let matching: Vec<_> = text.iter().filter(|(s, r, _)| {
             s == label && r.min.x >= ruler.min.x - 0.5 && r.max.y <= ruler.min.y
         }).collect();
@@ -146,5 +148,4 @@ fn v1142_header_envelope_inventory_fits_minimum_with_a_dock() {
         let (_, r, clip) = matching[0];
         assert!(r.max.x <= dock + 0.5 && clip.expand(0.5).contains_rect(*r), "{label}: {r:?} clipped at {clip:?}, dock x={dock}");
     }
-    assert!(!text.iter().any(|(s, _, _)| s == "apply to all"), "copy action remains editor-only");
 }
