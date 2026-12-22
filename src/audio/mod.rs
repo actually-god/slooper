@@ -4036,6 +4036,19 @@ fn pump_live_takes(engine: &Engine, tx: &EvtTx, sent: &mut [(u64, u64); MAX_LOOP
 /// `Cmd::Quit`/channel loss (`ManagerExit::Quit`) or `Cmd::SwitchBackend`
 /// (`ManagerExit::Switch`, W12g); the caller then runs backend teardown
 /// and, on Windows only, acts on the verdict.
+// Drive exactly one queued project publish without opening an audio device.
+#[cfg(test)]
+pub(crate) fn drain_project_cmd_for_test(engine: &Arc<Engine>, cmd: Cmd) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (evt_tx, _evt_rx) = mpsc::sync_channel(8);
+    cmd_tx.send(cmd).unwrap();
+    cmd_tx.send(Cmd::Quit).unwrap();
+    assert_eq!(
+        manager_loop(&cmd_rx, &EvtTx(evt_tx), engine, engine.sample_rate(), &mut NullSession),
+        ManagerExit::Quit,
+    );
+}
+
 fn manager_loop(
     cmd_rx: &Receiver<Cmd>,
     evt_tx: &EvtTx,
