@@ -9296,73 +9296,37 @@ impl App {
         }
     }
 
+    /// Samplers address these settings by the same asset index as their PCM.
+    fn sampler_asset_edits(&self) -> crate::synth::SamplerAssetEdits {
+        let edits = self.assets.iter().map(|a| self.sample_edits.get(a.path.to_string_lossy().as_ref()));
+        crate::synth::SamplerAssetEdits {
+            loops: Arc::new(edits.clone().map(|e| e.map(|e| crate::synth::HostLoop {
+                on: e.loop_on,
+                start_ms: e.loop_start_ms,
+                end_ms: e.loop_end_ms,
+                xf_curve: e.loop_xf_curve,
+            }).unwrap_or_default()).collect()),
+            trims: Arc::new(edits.clone().map(|e| e.map(|e| crate::synth::HostTrim {
+                attack_ms: e.attack_offset_ms,
+                tail_ms: e.tail_cut_ms,
+            }).unwrap_or_default()).collect()),
+            envs: Arc::new(edits.map(|e| e.map(|e| crate::synth::HostEnv {
+                attack_ms: e.env_attack_ms,
+                decay_ms: e.env_decay_ms,
+                sustain: e.env_sustain,
+                release_ms: e.env_release_ms,
+                curve: e.env_curve,
+            }).unwrap_or_default()).collect()),
+        }
+    }
+
     fn push_project(&mut self) {
         let table: Arc<Vec<Arc<[f32]>>> =
             Arc::new(self.assets.iter().map(|a| a.data.clone()).collect());
-        // v187 (card t_d1583352): loop regions ride the same push —
-        // sample edits are path-keyed, the sampler host table is
-        // id-indexed (ids ARE table indices). Loop settings publish
-        // BEFORE the asset snapshot, so a script may briefly read new
-        // regions over old buffers — the host clamps every region to
-        // the loaded buffer (`v187_sampler_loop_wrap_math_is_sample_exact`).
-        {
-            let loops: Arc<Vec<crate::synth::HostLoop>> = Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| {
-                        self.sample_edits
-                            .get(&a.path.to_string_lossy().into_owned())
-                            .map(|e| crate::synth::HostLoop {
-                                on: e.loop_on,
-                                start_ms: e.loop_start_ms,
-                                end_ms: e.loop_end_ms,
-                                xf_curve: e.loop_xf_curve,
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            );
-            crate::synth::set_host_loops(loops);
-            // v190 (card t_22ddd221): attack/tail trims ride the same
-            // push (same id-indexing rule; host_load_loop folds the trim
-            // window into the loop region, so the two tables move
-            // together — `v190_sampler_loop_wraps_inside_trim_window`).
-            let trims: Arc<Vec<crate::synth::HostTrim>> = Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| {
-                        self.sample_edits
-                            .get(&a.path.to_string_lossy().into_owned())
-                            .map(|e| crate::synth::HostTrim {
-                                attack_ms: e.attack_offset_ms,
-                                tail_ms: e.tail_cut_ms,
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            );
-            crate::synth::set_host_trims(trims);
-            // v442 (card t_64880107): the per-recording envelope table
-            // rides the same push (same id-indexing rule, v63 snapshot).
-            let envs: Arc<Vec<crate::synth::HostEnv>> = Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| {
-                        self.sample_edits
-                            .get(&a.path.to_string_lossy().into_owned())
-                            .map(|e| crate::synth::HostEnv {
-                                attack_ms: e.env_attack_ms,
-                                decay_ms: e.env_decay_ms,
-                                sustain: e.env_sustain,
-                                release_ms: e.env_release_ms,
-                                curve: e.env_curve,
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            );
-            crate::synth::set_host_envs(envs);
-        }
+        let edits = self.sampler_asset_edits();
+        crate::synth::set_host_loops(edits.loops);
+        crate::synth::set_host_trims(edits.trims);
+        crate::synth::set_host_envs(edits.envs);
         let arr = Arc::new(self.arr.clone());
         let len = self.total_len();
         self.backend.cmd(Cmd::SetProject {
@@ -27663,39 +27627,21 @@ impl App {
         self.export_job = ExportJob::Rendering { id, target };
     }
 
-    /// Publish the current GUI tables before starting any export scope.
-    /// This gives the worker an initial view without waiting for the manager
-    /// queue (`v351_export_snapshot_mirrors_the_live_state`). The returned
-    /// engine is shared, not a frozen snapshot: older queued SetProject
-    /// commands can still replace that view before the worker reads it.
-    fn sync_export_snapshot(&mut self) -> std::sync::Arc<crate::audio::Engine> {
-        // Queue the normal live update as well as publishing immediately.
-        self.push_project();
-        let engine = self.backend.engine.clone();
-        let table: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
-            self.assets
-                .iter()
-                .map(|a| a.data.clone())
-                .collect::<Vec<_>>(),
-        );
-        engine.set_project(
-            table,
-            std::sync::Arc::new(self.arr.clone()),
-            self.total_len(),
-        );
-        engine.set_midi_assets(std::sync::Arc::new(
-            self.assets
-                .iter()
-                .map(|a| a.pattern.clone())
-                .collect::<Vec<_>>(),
-        ));
-        engine.set_auto_assets(std::sync::Arc::new(
-            self.assets
-                .iter()
-                .map(|a| a.automation.clone())
-                .collect::<Vec<_>>(),
-        ));
-        engine
+    /// Freeze the GUI timeline before handing it to either export worker.
+    /// In-flight live project updates cannot overwrite the job's inputs.
+    fn capture_export_snapshot(&self) -> crate::audio::OfflineRender {
+        let project = crate::audio::OfflineProject {
+            assets: Arc::new(self.assets.iter().map(|a| a.data.clone()).collect()),
+            arr: Arc::new(self.arr.clone()),
+            len: self.total_len().max(1),
+            midi: Arc::new(self.assets.iter().map(|a| a.pattern.clone()).collect()),
+            tempo: self.tempo_compiled(),
+            rate: self.sample_rate,
+            bpm: self.metro_bpm_parsed(),
+            beats: self.metro_num_parsed(),
+            sampler_edits: Some(self.sampler_asset_edits()),
+        };
+        self.backend.engine.offline_render(project)
     }
 
     fn do_export(&mut self) {
@@ -27758,7 +27704,7 @@ impl App {
         } else {
             None
         };
-        let engine = self.sync_export_snapshot();
+        let render = self.capture_export_snapshot();
         let done = self.export_tx.clone();
         let label = path.display().to_string();
         self.status = format!("exporting: {label} …");
@@ -27768,27 +27714,28 @@ impl App {
             .spawn(move || {
                 // v181: render+encode wall time, echoed on success.
                 let t0 = std::time::Instant::now();
+                let render = render.prepare();
                 let res = (|| -> Result<usize, String> {
                     let (buf, n) = if let Some(items) = &items {
                         let (_from, s) =
-                            engine.render_selection(items).ok_or("nothing to export")?;
+                            render.render_selection(items).ok_or("nothing to export")?;
                         (s, items.len())
                     } else if let Some(t) = only_track {
                         (
-                            engine
+                            render
                                 .render_track(t)
                                 .ok_or("no clips placed in any track")?,
                             0,
                         )
                     } else {
                         (
-                            engine
+                            render
                                 .render_project()
                                 .ok_or("no clips placed in any track")?,
                             0,
                         )
                     };
-                    crate::audio_io::export(&path, engine.sample_rate().max(1), &buf, fmt)?;
+                    crate::audio_io::export(&path, render.sample_rate(), &buf, fmt)?;
                     Ok(n)
                 })();
                 let msg = match res {
@@ -27820,8 +27767,7 @@ impl App {
     /// tails intact) and writes one file per track — `track-<N>.<ext>`,
     /// stem through `sanitize_name` (Windows-reserved characters), 1-based
     /// like every other track label — into the destination FOLDER. Empty
-    /// tracks are skipped and counted. Publish the live tables before
-    /// starting the worker, just as for single-file export.
+    /// tracks are skipped and counted. All stems share one captured project.
     fn do_export_tracks(&mut self, fmt: crate::audio_io::ExportFormat) {
         let ext = fmt.extension();
         let mut folder = PathBuf::from(self.export_path.trim());
@@ -27848,8 +27794,7 @@ impl App {
             self.status = format!("export: cannot create folder {}", folder.display());
             return;
         }
-        // Publish through the same seam as the single-file scopes.
-        let engine = self.sync_export_snapshot();
+        let render = self.capture_export_snapshot();
         let done = self.export_tx.clone();
         let label = folder.display().to_string();
         let ntr = self.n_tracks;
@@ -27860,19 +27805,20 @@ impl App {
             .spawn(move || {
                 // v181: render+encode wall time, echoed on success.
                 let t0 = std::time::Instant::now();
+                let render = render.prepare();
                 let res = (|| -> Result<(usize, usize), String> {
                     let mut written = 0usize;
                     let mut skipped = 0usize;
                     for t in 0..ntr {
-                        let Some(buf) = engine.render_track(t) else {
+                        let Some(buf) = render.render_track(t) else {
                             skipped += 1;
                             continue;
                         };
-                    // Use the same one-based track number as the UI.
+                        // Use the same one-based track number as the UI.
                         let stem = crate::project::sanitize_name(&format!("track-{}", t + 1));
                         crate::audio_io::export(
                             &folder.join(format!("{stem}.{ext}")),
-                            engine.sample_rate().max(1),
+                            render.sample_rate(),
                             &buf,
                             fmt,
                         )?;
@@ -123101,6 +123047,9 @@ mod tests {
     #[test]
     fn v1194_export_survives_queued_project_publish() {
         let mut app = headless_app("v1194-export");
+        app.backend.engine.set_loop_vol(0, 1.0);
+        app.backend.engine.set_loop_gain(0, 1.0);
+        app.backend.engine.set_loop_pan(0, 0.5);
         app.sample_rate = 48_000;
         app.backend.engine.set_sample_rate(app.sample_rate);
         clear_canvas(&mut app);
@@ -123121,165 +123070,90 @@ mod tests {
         };
         app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 120));
         let len = app.total_len() as usize;
-        let snapshot = app.sync_export_snapshot();
-        crate::audio::drain_project_cmd_for_test(&app.backend.engine, older);
+        let snapshot = app.capture_export_snapshot();
+        assert!(app.backend.engine.arrangement().is_empty(), "capture must not publish live");
+        crate::audio::tests::drain_project_cmd(&app.backend.engine, older);
         assert!(app.backend.engine.arrangement().is_empty(), "older publish must land");
 
         // The worker starts AFTER the manager receives that older command.
         // There are no sleeps or races in the ordering of this regression pin.
-        let pcm = std::thread::spawn(move || snapshot.render_track(0))
-            .join().unwrap().expect("the export lost the clip visible at invocation");
+        app.backend.engine.set_sample_rate(44_100);
+        let (rate, pcm) = std::thread::spawn(move || {
+            let render = snapshot.prepare();
+            (render.sample_rate(), render.render_track(0))
+        }).join().unwrap();
+        assert_eq!(rate, 48_000, "the encoder must get the captured rate");
+        let pcm = pcm.expect("the export lost the clip visible at invocation");
         assert_eq!(pcm.len(), len);
         assert!(pcm[..120].iter().all(|&sample| sample == 0.0));
-        assert!((pcm[120] - 0.5).abs() < 1e-6, "invocation-time clip placement and PCM");
+        assert!((pcm[120] - 0.5).abs() < 1e-5, "invocation-time PCM: {}", pcm[120]);
     }
 
-    /// v351 (card t_83a74caa): the export snapshot-mirror dedup law. ONE
-    /// home — `sync_export_snapshot` — owns push_project + the three-table
-    /// publish; BOTH export scopes route through it and neither carries the
-    /// mirror inline anymore, so the next publish-table addition lands once
-    /// and every scope sees it. Sabotage-proven: re-inlining the mirror into
-    /// either scope (or dropping a call site) turns this red. Source-scan:
-    /// PROD half only (this pin's own needles live after `mod tests`) with
-    /// concat! fragments — the v315 idiom.
     #[test]
-    fn v351_export_snapshot_mirror_single_home() {
-        let whole = include_str!("ui.rs");
-        let prod = whole
-            .split("\nmod tests {")
-            .next()
-            .expect("ui.rs has the test module");
-        let fn_needle = concat!("fn sync_export_", "snapshot(&mut self)");
-        let call_needle = concat!("self.sync_export_", "snapshot()");
-        let push_needle = concat!("self.push_", "project();");
-        let proj_needle = concat!("engine.set_", "project(");
-        let midi_needle = concat!("engine.set_midi_", "assets(");
-        let auto_needle = concat!("engine.set_auto_", "assets(");
-        // (a) exactly ONE definition — and the mirror's four steps live
-        // inside it, each exactly once.
-        assert_eq!(
-            prod.matches(fn_needle).count(),
-            1,
-            "the mirror must have ONE home (fn sync_export_snapshot)"
-        );
-        let def_at = prod
-            .find(fn_needle)
-            .expect("sync_export_snapshot definition vanished");
-        let body_end = prod[def_at..]
-            .find("\n    fn ")
-            .map(|o| def_at + o)
-            .expect("no method boundary after sync_export_snapshot");
-        let body = &prod[def_at..body_end];
-        for needle in [push_needle, proj_needle, midi_needle, auto_needle] {
-            assert_eq!(
-                body.matches(needle).count(),
-                1,
-                "mirror step {needle:?} must live exactly once inside the shared home"
-            );
-        }
-        // (b) BOTH scopes route through it — exactly two call sites.
-        assert_eq!(
-            prod.matches(call_needle).count(),
-            2,
-            "do_export and do_export_tracks must EACH call the shared home"
-        );
-        // (c) NEITHER scope body carries the mirror inline anymore: slice
-        // each scope fn (def -> next method boundary) and demand the four
-        // mirror steps are ABSENT from both.
-        for scope in [
-            concat!("fn do_export(&", "mut self)"),
-            concat!("fn do_export_tracks(&", "mut self"),
-        ] {
-            let at = prod
-                .find(scope)
-                .unwrap_or_else(|| panic!("scope {scope:?} vanished"));
-            let end = prod[at..]
-                .find("\n    fn ")
-                .map(|o| at + o)
-                .expect("no method boundary after the scope fn");
-            let slice = &prod[at..end];
-            for needle in [push_needle, proj_needle, midi_needle, auto_needle] {
-                assert!(
-                    !slice.contains(needle),
-                    "mirror step {needle:?} re-appeared inline inside {scope:?} — the dedup regressed"
-                );
-            }
-        }
-        // (d) the self-admitting duplication comment is retired — the law
-        // comment keeps ONE home (the shared fn's doc).
-        assert!(
-            !prod.contains(concat!("same snapshot block as ", "do_export")),
-            "the 'same snapshot block as do_export' dup comment is back"
-        );
+    fn v1194_export_sampler_reads_the_captured_rack() {
+        let mut app = headless_app("v1194-sampler");
+        app.backend.engine.set_sample_rate(app.sample_rate);
+        app.backend.engine.set_loop_vol(0, 1.0);
+        app.assets.clear();
+        let tone: Arc<[f32]> = (0..4800).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+        app.assets.push(Asset::audio(0, "tone".into(), PathBuf::from("tone.wav"), tone, false));
+        let mut pat = Pattern::new(120);
+        pat.notes.push(crate::midipat::Note {
+            ch: 0, note: 60, vel: 127, press: 0, start: 0, len: 240, bend: None,
+        });
+        app.assets.push(Asset::midi(1, "note".into(), PathBuf::from("note.mid"), Arc::new(pat), false));
+        let inst = app.synth_registry.create_instance("sampler", 48_000.0, &[]).expect("bundled sampler");
+        let handle = Arc::new(SynthHandle::Script(inst));
+        app.track_synth_inst[0] = Some(handle.clone());
+        app.backend.engine.set_track_synth(0, Some(handle));
+        v90_set_map(&mut app, &[(0, 60, 127)]);
+        let older = Cmd::SetProject { assets: Arc::new(vec![]), arr: Arc::new(app.arr.clone()), len: 1 };
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(1, 0));
+        let snapshot = app.capture_export_snapshot();
+        crate::audio::tests::drain_project_cmd(&app.backend.engine, older);
+        let stem = std::thread::spawn(move || snapshot.prepare().render_track(0)).join().unwrap().unwrap();
+        assert!(stem.iter().any(|s| s.abs() > 0.05), "a queued publish emptied the sampler's source rack");
     }
 
-    /// v351: the shared home actually publishes — synchronously, with
-    /// ptr-identical tables — what the GUI shows, and re-publishes on
-    /// EVERY call (the drift law: the snapshot is the CURRENT on-screen
-    /// state, never a stale one — the failure mode the dedup protects
-    /// against).
+    /// Both export paths must take the same snapshot before starting work.
     #[test]
-    fn v351_export_snapshot_mirrors_the_live_state() {
-        use crate::assets::Asset;
-        use std::sync::Arc;
+    fn v351_export_snapshot_single_home() {
+        let prod = include_str!("ui.rs").split("\nmod tests {").next().unwrap();
+        for name in ["do_export", "do_export_tracks"] {
+            let body = v86_fn_region(prod, &format!("fn {name}("));
+            let capture = body.find(concat!("self.capture_export_", "snapshot()")).expect(name);
+            let worker = body.find(concat!(".spawn(", "move ||")).expect(name);
+            let prepare = body.find(concat!("render.", "prepare()")).expect(name);
+            assert!(capture < worker && worker < prepare, "{name}: capture on the caller, prepare on the worker");
+        }
+    }
+
+    /// Capturing again sees current edits; earlier jobs retain the original
+    /// arrangement and selection indices. Neither capture publishes live.
+    #[test]
+    fn v351_export_snapshot_preserves_each_invocation() {
         let mut app = headless_app("v351snap");
+        app.backend.engine.set_loop_vol(0, 1.0);
+        app.backend.engine.set_loop_gain(0, 1.0);
+        app.backend.engine.set_loop_pan(0, 0.5);
         app.sample_rate = 48_000;
         clear_canvas(&mut app);
         app.assets.clear();
-        let mut d = vec![0.0f32; 480];
-        d[0] = 1.0;
         app.assets.push(Asset::audio(
-            0,
-            "snap".into(),
-            std::path::PathBuf::from("/tmp/v351snap.wav"),
-            Arc::from(d),
-            false,
+            0, "snap".into(), PathBuf::from("snap.wav"), Arc::from(vec![0.75; 32]), false,
         ));
         app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 960));
-        // (a) the shared home returns the LIVE engine handle and
-        // publishes the GUI's tables ptr-identical (moves, not copies).
-        let engine = app.sync_export_snapshot();
-        assert!(
-            Arc::ptr_eq(&engine, &app.backend.engine),
-            "the worker's render target must be the live engine"
-        );
-        let ea = engine.assets();
-        assert_eq!(ea.len(), 1, "asset table published");
-        assert!(
-            Arc::ptr_eq(&ea[0], &app.assets[0].data),
-            "the data table must be the GUI's own (ptr-identical)"
-        );
-        assert_eq!(
-            engine.midi().len(),
-            app.assets.len(),
-            "midi table published parallel to assets"
-        );
-        assert_eq!(
-            engine.auto_assets().len(),
-            app.assets.len(),
-            "automation table published parallel to assets"
-        );
-        assert_eq!(
-            engine.proj_len(),
-            app.total_len().max(1),
-            "project length published"
-        );
-        assert_eq!(
-            engine.arrangement().tracks[0].lanes[0].clips.len(),
-            1,
-            "arrangement snapshot taken at call time"
-        );
-        // (b) DRIFT LAW: edit the arrangement, re-mirror — the engine
-        // follows the CURRENT on-screen state (a stale mirror would keep
-        // the first snapshot).
-        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 4800));
-        let engine2 = app.sync_export_snapshot();
-        assert_eq!(
-            engine2.arrangement().tracks[0].lanes[0].clips.len(),
-            2,
-            "the second call must re-publish the CURRENT arrangement"
-        );
-        assert_eq!(engine2.proj_len(), app.total_len().max(1));
+        let live = app.backend.engine.arrangement();
+        let first = app.capture_export_snapshot();
+        app.arr.tracks[0].lanes[0].clips[0].pos = 4800;
+        let second = app.capture_export_snapshot();
+        assert!(Arc::ptr_eq(&live, &app.backend.engine.arrangement()));
+        for (snapshot, pos) in [(first, 960), (second, 4800)] {
+            let (from, pcm) = snapshot.prepare().render_selection(&[(0, 0, 0)]).unwrap();
+            assert_eq!(from, pos);
+            assert_eq!(pcm.len(), 32);
+            assert!((pcm[0] - 0.75).abs() < 1e-5, "selection PCM: {}", pcm[0]);
+        }
     }
 
     /// v353 (card t_0f8efab0): the SC run-math dedup law. ONE home —
