@@ -14358,41 +14358,39 @@ impl App {
         let t = self.drum.track.min(self.n_tracks.saturating_sub(1));
         let step = self.drum.step_samples(self.bar_samples(), self.beats());
         let base = self.snap_to(self.backend.engine.pos());
-        self.drum.ensure_rows(self.kit(t).len());
-        let grid = self.drum.grid.clone();
-        let pads: Vec<(Option<usize>, bool)> =
-            self.kit(t).iter().map(|p| (p.asset, p.muted)).collect();
+        let n_pads = self.kit(t).len();
+        self.drum.ensure_rows(n_pads);
         let mut n = 0usize;
         // v52 R3: hits that could NOT stamp (pad silent/muted) must be
         // counted and explained, not dropped in silence.
         let mut silent_hits = 0usize;
         let mut new_ids: Vec<(usize, usize, usize)> = Vec::new();
-        for (pi, (aid, muted)) in pads.iter().enumerate() {
-            let hits = grid.get(pi).map(|r| r.iter().filter(|&&v| v > 0).count()).unwrap_or(0);
-            if *muted || aid.is_none() {
-                silent_hits += hits;
+        for pi in 0..n_pads {
+            let pad = &self.kit(t)[pi];
+            let row = &self.drum.grid[pi];
+            let Some(id) = pad.asset.filter(|_| !pad.muted) else {
+                silent_hits += row.iter().filter(|&&v| v > 0).count();
                 continue;
-            }
-            let Some(id) = aid else { continue };
-            let Ok(id32) = u32::try_from(*id) else {
+            };
+            let Ok(id32) = u32::try_from(id) else {
                 continue;
             };
             while self.arr.tracks[t].lanes.len() <= pi {
                 self.arr.tracks[t].add_lane();
             }
-            for (si, v) in grid.get(pi).cloned().unwrap_or_default().iter().enumerate() {
-                if *v == 0 {
+            for (si, &v) in row.iter().enumerate() {
+                if v == 0 {
                     continue;
                 }
                 let mut cl = self.new_clip(id32, base + si as u64 * step);
-                cl.gain = (*v as f32 / 127.0).powi(2).max(0.01);
+                cl.gain = (v as f32 / 127.0).powi(2).max(0.01);
                 self.arr.insert(t, pi, cl);
                 new_ids.push((t, pi, self.arr.tracks[t].lanes[pi].clips.len() - 1));
                 n += 1;
             }
         }
         if n == 0 {
-            let painted: usize = grid.iter().flatten().filter(|&&v| v > 0).count();
+            let painted = self.drum.grid.iter().flatten().filter(|&&v| v > 0).count();
             self.status = "drums: nothing to commit".into();
             self.drum_commit_note = Some(if painted == 0 {
                 "Nothing to commit — the pattern is empty.\n\
