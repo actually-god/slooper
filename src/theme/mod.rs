@@ -547,8 +547,8 @@ impl Drop for GuardDepth {
     }
 }
 
-/// True while THIS thread is inside a guarded theme pass (resolver or
-/// overlay paint). The process panic hook (main.rs) stands down — prints,
+/// True while THIS thread is inside a guarded pass (theme resolver, overlay
+/// paint, or the MCP tool firewall — v830). The process panic hook (main.rs) stands down — prints,
 /// but does not abort — exactly then, so the unwind reaches the
 /// `catch_unwind`; every other panic keeps the v42 print-and-abort contract.
 pub fn guarded() -> bool {

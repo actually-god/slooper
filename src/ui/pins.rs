@@ -123,3 +123,5 @@
 #[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
 #[path = "v1209_galley_probe_tests.rs"] mod v1209_galley_probe_pins;
 #[path = "v1211_header_envelope_copy_tests.rs"] mod v1211_header_envelope_copy_pins;
+#[path = "v1212_native_fx_visualizer_tests.rs"] mod v1212_native_fx_visualizer_pins;
+#[path = "v1216_follow_playhead_tests.rs"] mod v1216_follow_playhead_pins;
