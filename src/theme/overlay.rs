@@ -334,9 +334,8 @@ pub enum Layer {
     /// Painted after the surface's content, clipped to the anchor surface
     /// rect (rides the surface's own layer — see the § 11.2 amendment).
     Surface,
-    /// The Foreground-layer canvas (patch cables): clip = union of anchor
-    /// rects; an element whose union overlaps a protected rect is dropped
-    /// (see [`OverlayFrame::protected`] — empty in the app today).
+    /// The Foreground canvas (patch cables), clipped to the anchor union
+    /// or the mixer viewport, excluding live protected base paint.
     Canvas,
 }
 
@@ -2228,10 +2227,8 @@ pub struct OverlayFrame<'a> {
     /// Paint-time label copies for `source: "anchor"` text (track surfaces
     /// only); None = those prims drop (row-18 shape).
     pub labels: Option<&'a [String]>,
-    /// Protected rects — an element whose L2 anchor union overlaps one is
-    /// dropped. The app passes `&[]` (no registry records them yet): the
-    /// resolve-time protected-anchor rejection (row 19, pin
-    /// `v331_overlay_protected_anchor_rejected`) is the live contract.
+    /// Visible base text/control footprints to exclude from L2 paint.
+    /// The resolver's protected-name check (row 19) is independent.
     pub protected: &'a [Rect],
     /// v383: paint-time slot-name copies for per-effect SC cable labels:
     /// `(src track, dst track, effect name)` — one row per script slot of
@@ -2283,6 +2280,8 @@ pub struct PaintStats {
     /// v383: edge labels queued by the cable elements; the declutter pass
     /// at the end of `paint` sorts them hot-first and paints the survivors.
     pending: Vec<PendingLabel>,
+    // Reused for shapes split by protected footprints; no per-shape allocation.
+    canvas_clips: Vec<Rect>,
     /// The first runtime failure message of the pass (once-per-activation
     /// status echo material; None = clean).
     pub first_diag: Option<String>,
@@ -2345,7 +2344,7 @@ pub fn paint(frame: &OverlayFrame) -> PaintStats {
         }
         paint_element(frame, el, &mut stats);
     }
-    // --- L2: canvas elements (Foreground layer; clip = anchor union) -----
+    // --- L2: canvas elements (Foreground; effective clip minus base ink) ---
     // v358 (ANALOG-2): L2 YIELDS to an open popup/menu — the Foreground
     // canvas paints above popups (the same order), and the Route/SC
     // popups are the authoritative routing editor: a cable must never
@@ -2476,7 +2475,7 @@ fn iteration_hits_popup(el: &Element, ctx: &BindCtx, union: Rect, popups: &[Rect
 /// placed HOT-FIRST (a cable of the selected / hovered track claims its
 /// label before any other), then in element order; a label is dropped
 /// when its plate would overlap an already-placed label's plate, would
-/// touch an open popup, or does not fit wholly inside its clip (a
+/// touch an open popup or protected ink, or does not fit wholly inside its clip (a
 /// half-visible label reads as garbage). Never moved, never shrunk — a
 /// dropped label degrades to the bare (still readable) cable.
 fn flush_edge_labels(frame: &OverlayFrame, stats: &mut PaintStats) {
@@ -2521,6 +2520,7 @@ fn flush_edge_labels(frame: &OverlayFrame, stats: &mut PaintStats) {
         let fits = l.clip.contains_rect(plate);
         if !fits
             || hits_popup(&stats.popups, plate)
+            || frame.protected.iter().any(|r| r.intersects(plate))
             || placed.iter().any(|q| q.expand(LABEL_GAP).intersects(plate))
         {
             stats.labels_dropped += 1;
@@ -2738,37 +2738,12 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             continue;
         }
         let rects = &rects_a[..n_rects];
-        // Clip: L1 = the first anchor's surface rect; L2 = the union, and
-        // an element whose union overlaps a protected rect is DROPPED
-        // (reserved: `frame.protected` is empty in the app today).
-        let clip = if el.layer == Layer::Surface {
-            panel_clip.unwrap_or(rects[0])
-        } else {
-            let mut u = rects[0];
-            for r in &rects[1..] {
-                u = u.union(*r);
-            }
-            if frame.protected.iter().any(|p| p.intersects(u)) {
-                note_drop(
-                    stats,
-                    format!(
-                        "overlay element \"{}\": anchor union overlaps a protected surface",
-                        el.id
-                    ),
-                );
-                continue;
-            }
-            panel_clip.unwrap_or(u)
-        };
+        let canvas = el.layer == Layer::Canvas;
+        let union = if canvas { rects.iter().fold(rects[0], |u, r| u.union(*r)) } else { rects[0] };
+        let clip = panel_clip.unwrap_or(union);
         // v383: the geometric popup yield — see `paint`.
-        if el.layer == Layer::Canvas && !stats.popups.is_empty() {
-            let mut u = rects[0];
-            for r in &rects[1..] {
-                u = u.union(*r);
-            }
-            if iteration_hits_popup(el, &ctx, u, &stats.popups) {
-                continue;
-            }
+        if canvas && !stats.popups.is_empty() && iteration_hits_popup(el, &ctx, union, &stats.popups) {
+            continue;
         }
         // The layer painter: L1 rides the surface's own layer (panel
         // surfaces on Background, window surfaces on Middle — the § 11.2
@@ -2779,9 +2754,10 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
         };
         let mut p = frame.ctx.layer_painter(lid);
         p.set_clip_rect(clip);
+        let protected = if canvas { frame.protected } else { &[] };
         let mut drew_any = false;
         for prim in &el.prims {
-            if paint_prim(frame, prim, &ctx, &mut p, stats) {
+            if paint_prim(frame, prim, &ctx, &p, stats, protected) {
                 drew_any = true;
             }
         }
@@ -2866,17 +2842,64 @@ fn anchor_rect(g: &AnchorGeom, a: &Anchor, track: Option<u16>) -> Option<Rect> {
     }
 }
 
+/// Emit each shape once if its visible bounds miss protected paint. For
+/// overlaps, subtract from a single scissor, then reuse the same shape in
+/// the disjoint surviving scissors (no re-evaluation or altered geometry).
+fn paint_shape(p: &egui::Painter, shape: Shape, protected: &[Rect], clips: &mut Vec<Rect>) -> bool {
+    if !protected.is_empty() {
+        let visible = p.clip_rect().intersect(shape.visual_bounding_rect().expand(1.0 / p.pixels_per_point()));
+        if visible.is_positive() && protected.iter().any(|r| r.intersects(visible)) {
+            clips.clear();
+            clips.push(visible);
+            for protect in protected {
+                let len = clips.len();
+                for i in (0..len).rev() {
+                    let r = clips[i];
+                    let hole = r.intersect(*protect);
+                    if !hole.is_positive() {
+                        continue;
+                    }
+                    clips.swap_remove(i);
+                    clips.extend([
+                        r.with_max_y(hole.top()),
+                        r.with_min_y(hole.bottom()),
+                        r.with_min_y(hole.top()).with_max_y(hole.bottom()).with_max_x(hole.left()),
+                        r.with_min_y(hole.top()).with_max_y(hole.bottom()).with_min_x(hole.right()),
+                    ].into_iter().filter(Rect::is_positive));
+                }
+                // Cap draw amplification even for a viewport-sized shape
+                // crossing many controls. Drop this shape, never the mask.
+                if clips.len() > MAX_PRIMS_PER_ELEMENT || clips.is_empty() {
+                    return false;
+                }
+            }
+            if let Some((last, rest)) = clips.split_last() {
+                for r in rest {
+                    p.with_clip_rect(*r).add(shape.clone());
+                }
+                p.with_clip_rect(*last).add(shape);
+                return true;
+            }
+            return false;
+        }
+    }
+    p.add(shape);
+    true
+}
+
 /// Paint one primitive; true when a shape landed. Eval failures degrade
 /// the PRIM (skip + count the drop once per element via the caller).
 fn paint_prim(
     frame: &OverlayFrame,
     prim: &Prim,
     ctx: &BindCtx,
-    p: &mut egui::Painter,
+    p: &egui::Painter,
     stats: &mut PaintStats,
+    protected: &[Rect],
 ) -> bool {
     let n = |ex: &expr::Ex| eval_num(ex, ctx);
     let c = |ex: &expr::Ex| eval_col(ex, ctx).map(expr::to_color32);
+    let mut add = |shape| paint_shape(p, shape, protected, &mut stats.canvas_clips);
     match prim {
         Prim::Rect { x, y, w, h, radius, fill, stroke_w, stroke } => {
             // v419: size first (`sel($is_slot, 8*kc, 0.0)` zero-width plugs
@@ -2891,11 +2914,11 @@ fn paint_prim(
             }
             let Ok(fill) = c(fill) else { return false };
             let r = Rect::from_min_size(Pos2::new(x as f32, y as f32), Vec2::new(w as f32, h as f32));
-            p.add(Shape::rect_filled(r, CornerRadius::same(radius.clamp(0.0, 127.0) as u8), fill));
+            let mut drew = add(Shape::rect_filled(r, CornerRadius::same(radius.clamp(0.0, 127.0) as u8), fill));
             if let Some(s) = stroke {
                 if *stroke_w > 0.0 {
                     if let Ok(sc) = c(s) {
-                        p.add(Shape::rect_stroke(
+                        drew |= add(Shape::rect_stroke(
                             r,
                             CornerRadius::same(radius.clamp(0.0, 127.0) as u8),
                             Stroke::new(*stroke_w, sc),
@@ -2904,7 +2927,7 @@ fn paint_prim(
                     }
                 }
             }
-            true
+            drew
         }
         Prim::Line { x0, y0, x1, y1, width, color } => {
             let (Ok(a), Ok(b), Ok(cc), Ok(d), Ok(col)) =
@@ -2915,11 +2938,10 @@ fn paint_prim(
             if ![a, b, cc, d].iter().all(|v| v.is_finite()) {
                 return false;
             }
-            p.add(Shape::line_segment(
+            add(Shape::line_segment(
                 [Pos2::new(a as f32, b as f32), Pos2::new(cc as f32, d as f32)],
                 Stroke::new(*width, col),
-            ));
-            true
+            ))
         }
         Prim::Circle { cx, cy, r, fill, stroke_w, stroke } => {
             // v419: the radius is the cheap early-out — the cable theme's
@@ -2938,15 +2960,13 @@ fn paint_prim(
             let mut drew = false;
             if let Some(f) = fill {
                 if let Ok(fc) = c(f) {
-                    p.add(Shape::circle_filled(center, rr as f32, fc));
-                    drew = true;
+                    drew |= add(Shape::circle_filled(center, rr as f32, fc));
                 }
             }
             if let Some(s) = stroke {
                 if *stroke_w > 0.0 {
                     if let Ok(sc) = c(s) {
-                        p.add(Shape::circle_stroke(center, rr as f32, Stroke::new(*stroke_w, sc)));
-                        drew = true;
+                        drew |= add(Shape::circle_stroke(center, rr as f32, Stroke::new(*stroke_w, sc)));
                     }
                 }
             }
@@ -2961,8 +2981,7 @@ fn paint_prim(
             if pts.len() < 2 {
                 return false;
             }
-            p.add(Shape::line(pts, Stroke::new(*width, col)));
-            true
+            add(Shape::line(pts, Stroke::new(*width, col)))
         }
         Prim::Bezier { x0, y0, cx0, cy0, cx1, cy1, x1, y1, width, color } => {
             // v358: the width is a binding — a failed/non-finite eval
@@ -2993,8 +3012,7 @@ fn paint_prim(
                 Pos2::new(cx1v as f32, cy1v as f32),
                 Pos2::new(d as f32, e as f32),
             );
-            p.add(Shape::line(pts, Stroke::new(wv, col)));
-            true
+            add(Shape::line(pts, Stroke::new(wv, col)))
         }
         Prim::Polyline { pts, width, color, closed } => {
             let Ok(col) = c(color) else { return false };
@@ -3012,8 +3030,7 @@ fn paint_prim(
             if out.len() < 2 {
                 return false;
             }
-            p.add(Shape::line(out, Stroke::new(*width, col)));
-            true
+            add(Shape::line(out, Stroke::new(*width, col)))
         }
         Prim::Text { x, y, source, text, size, color, align, plate, plate_stroke } => {
             // v383: the dense-frame label gate runs BEFORE any expression is
@@ -3071,15 +3088,15 @@ fn paint_prim(
                 TextAlign::Center => origin - gs * 0.5,
                 TextAlign::MidLeft => Pos2::new(origin.x, origin.y - gs.y * 0.5),
             };
+            let mut drew = false;
             if let Some(fill) = plate.as_ref().and_then(|e| c(e).ok()) {
                 let pr = Rect::from_min_size(at - Vec2::new(LABEL_PAD_X, LABEL_PAD_Y), gs + Vec2::new(LABEL_PAD_X, LABEL_PAD_Y) * 2.0);
-                p.add(Shape::rect_filled(pr, CornerRadius::same(3), fill));
+                drew |= add(Shape::rect_filled(pr, CornerRadius::same(3), fill));
                 if let Some(sc) = plate_stroke.as_ref().and_then(|e| c(e).ok()) {
-                    p.add(Shape::rect_stroke(pr, CornerRadius::same(3), Stroke::new(1.0, sc), egui::StrokeKind::Inside));
+                    drew |= add(Shape::rect_stroke(pr, CornerRadius::same(3), Stroke::new(1.0, sc), egui::StrokeKind::Inside));
                 }
             }
-            p.galley(at, galley, col);
-            true
+            drew | (!galley.is_empty() && add(Shape::galley(at, galley, col)))
         }
         Prim::Image { x, y, w, h, src, fit } => {
             let (Ok(px), Ok(py), Ok(pw), Ok(ph)) = (n(x), n(y), n(w), n(h)) else { return false };
@@ -3090,9 +3107,10 @@ fn paint_prim(
             match load_asset(frame.ctx, src) {
                 Some(tex) => {
                     let full_uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                    let mut drew = false;
                     match fit {
                         Fit::Stretch => {
-                            p.image(tex, r, full_uv, Color32::WHITE);
+                            drew |= add(Shape::image(tex, r, full_uv, Color32::WHITE));
                         }
                         Fit::Fit => {
                             // Letterbox inside r (the image's own aspect is
@@ -3101,7 +3119,7 @@ fn paint_prim(
                                 let s = (r.width() / iw as f32).min(r.height() / ih as f32);
                                 let sz = Vec2::new(iw as f32 * s, ih as f32 * s);
                                 let rr = Rect::from_center_size(r.center(), sz);
-                                p.image(tex, rr, full_uv, Color32::WHITE);
+                                drew |= add(Shape::image(tex, rr, full_uv, Color32::WHITE));
                             }
                         }
                         Fit::Tile => {
@@ -3126,7 +3144,7 @@ fn paint_prim(
                                                     (cell.height() / ih as f32).min(1.0),
                                                 ),
                                             );
-                                            p.image(tex, cell, uv, Color32::WHITE);
+                                            drew |= add(Shape::image(tex, cell, uv, Color32::WHITE));
                                             drawn += 1;
                                         }
                                         xx += iw as f32;
@@ -3136,12 +3154,12 @@ fn paint_prim(
                             }
                         }
                     }
-                    true
+                    drew
                 }
                 None => {
                     // Row 20: decode failure / missing / oversize → flat
                     // fill + diagnostic (never a silent hole).
-                    p.add(Shape::rect_filled(r, CornerRadius::ZERO, Color32::DARK_GRAY));
+                    add(Shape::rect_filled(r, CornerRadius::ZERO, Color32::DARK_GRAY));
                     note_drop(stats, format!("overlay image \"{src}\": decode failed — flat fill"));
                     false
                 }
@@ -3546,7 +3564,7 @@ pub fn skin_paint(
         };
         let mut stats = PaintStats::default();
         for prim in &skin.paint {
-            paint_prim(&frame, prim, &ctxb, &mut p, &mut stats);
+            paint_prim(&frame, prim, &ctxb, &p, &mut stats, &[]);
         }
     }
     // indicator — from the SAME normalized value the base widget uses.
