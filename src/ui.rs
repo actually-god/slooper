@@ -34771,7 +34771,7 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 ///      never-moved first seed — a boot or fair-share LAYOUT COMPROMISE is
 ///      never persisted back as user intent (the old 2 px along-axis latch
 ///     also flattened every stacked 700/300 split to fair share on frame 1).
-fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rect, latch_along: bool) {
+fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rect, latch_along: bool, squeezed: bool) {
     if outer.width() < 8.0 || outer.height() < 8.0 {
         return; // tabbed co-members paint zeroed rects: nothing was laid out
     }
@@ -34815,11 +34815,13 @@ fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rec
         let (pi, pa) = if cross_h { (3usize, 2usize) } else { (2usize, 3usize) };
         let moved_c = dragging && (size_c - prev[pi]).abs() > 2.0;
         let moved_a = dragging && (size_a - prev[pa]).abs() > 2.0;
-        if moved_c {
-            wr[ci] = size_c;
-            dirty = true;
-        } else if wr[ci] < 40.0 && size_c > 40.0 {
-            wr[ci] = size_c; // first record (never-moved window)
+        if !squeezed {
+            if moved_c {
+                wr[ci] = size_c;
+                dirty = true;
+            } else if wr[ci] < 40.0 && size_c > 40.0 {
+                wr[ci] = size_c; // first record (never-moved window)
+            }
         }
         // v98 review: a LONE dock's along dimension is the WHOLE edge
         // (809px for a side dock), not a share — persisting it and feeding
@@ -35534,7 +35536,35 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize) {
+/// Apply the center budget to the existing resizable panel. egui caches
+/// the painted outer size every idle frame, so keep its unclamped state
+/// when a viewport squeeze (not a divider drag) makes the panel smaller.
+fn show_dock_panel<R>(
+    ui: &mut egui::Ui, panel: egui::Panel, id: egui::Id, edge: i16,
+    wanted: f32, max_cross: f32, body: impl FnOnce(&mut egui::Ui, bool) -> R,
+) -> (egui::InnerResponse<R>, bool) {
+    let axis = usize::from(edge >= 2);
+    let saved = egui::containers::panel::PanelState::load(ui.ctx(), id);
+    let preferred = saved.map_or(wanted, |s| s.size()[axis]);
+    let resize_id = id.with("__resize"); // egui Panel's divider response
+    let resizing = ui.ctx().dragged_id() == Some(resize_id)
+        || ui.ctx().drag_stopped_id() == Some(resize_id);
+    let squeezed = preferred > max_cross && !resizing;
+    let out = panel.max_size(max_cross).show(ui, |ui| body(ui, squeezed));
+    if squeezed {
+        let mut outer_rect = out.response.rect;
+        // Keep the natural thickness, anchored to the same edge egui uses.
+        if edge == 1 || edge == 2 {
+            outer_rect.min[axis] = outer_rect.max[axis] - preferred;
+        } else {
+            outer_rect.max[axis] = outer_rect.min[axis] + preferred;
+        }
+        ui.ctx().data_mut(|d| d.insert_persisted(id, egui::containers::panel::PanelState { outer_rect }));
+    }
+    (out, squeezed)
+}
+
+fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize, max_cross: f32) {
     let edge = dock_edge(app, idx);
     let known = win_rect(app, idx);
     // v35 R6: minimums down to an interactable border + header only, so
@@ -35553,29 +35583,16 @@ fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // a RIGHT record of 420 landed as the left-era 340-class size with
     // the ghost honestly predicting 420 (v337_ghost_equals_landed
     // phase 1). The salt makes every re-dock apply its default afresh.
-    let ir = match edge {
-        0 => egui::Panel::left(egui::Id::new(("dockw", idx, edge)))
-            .resizable(true)
-            .default_size(w)
-            .min_size(20.0)
-            .show(ui, |ui| docked_window(ui, app, idx)),
-        1 => egui::Panel::right(egui::Id::new(("dockw", idx, edge)))
-            .resizable(true)
-            .default_size(w)
-            .min_size(20.0)
-            .show(ui, |ui| docked_window(ui, app, idx)),
-        3 => egui::Panel::top(egui::Id::new(("dockw", idx, edge)))
-            .resizable(true)
-            .default_size(h)
-            .min_size(20.0)
-            .show(ui, |ui| docked_window(ui, app, idx)),
-        _ => egui::Panel::bottom(egui::Id::new(("dockw", idx, edge)))
-            .resizable(true)
-            .default_size(h)
-            .min_size(20.0)
-            .show(ui, |ui| docked_window(ui, app, idx)),
+    let id = egui::Id::new(("dockw", idx, edge));
+    let (panel, wanted) = match edge {
+        0 => (egui::Panel::left(id), w),
+        1 => (egui::Panel::right(id), w),
+        3 => (egui::Panel::top(id), h),
+        _ => (egui::Panel::bottom(id), h),
     };
-    remember_dock_size(ui, app, idx, ir.response.rect, false);
+    let panel = panel.resizable(true).default_size(wanted).min_size(20.0);
+    let (ir, squeezed) = show_dock_panel(ui, panel, id, edge, wanted, max_cross, |ui, _| docked_window(ui, app, idx));
+    remember_dock_size(ui, app, idx, ir.response.rect, false, squeezed);
 }
 
 /// v182 (TS-026): ONE declaration (ts-028 audit: this was declared twice,
@@ -35591,9 +35608,9 @@ const MIN_SHARE: f32 = 56.0;
 /// eat the canvas. So: one wrapper panel across the edge (uniform
 /// thickness) whose interior is split by nested opposite-orientation
 /// panels, each resizable along the edge and each owning one window.
-fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) {
+fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], max_cross: f32) {
     if ids.len() == 1 {
-        draw_docked(ui, app, ids[0]);
+        draw_docked(ui, app, ids[0], max_cross);
         return;
     }
     match edge {
@@ -35608,20 +35625,16 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                 .map(|i| win_rect(app, *i)[3])
                 .fold(0.0f32, f32::max);
             let h = if saved > 8.0 { saved } else { def_h(ids[0]) };
+            let wrap_id = egui::Id::new(("dockedge", edge));
             let wrap = if edge == 3 {
-                egui::Panel::top(egui::Id::new(("dockedge", edge)))
+                egui::Panel::top(wrap_id)
             } else {
-                egui::Panel::bottom(egui::Id::new(("dockedge", edge)))
+                egui::Panel::bottom(wrap_id)
             };
-            wrap
-                // v32 R8: the strip's THICKNESS (its height) must be
-                // resizable too, or windows sharing the bottom edge have
-                // no way to grow taller — nested panels only resize ALONG
-                // the edge. Resizable like a lone bottom dock.
-                .resizable(true)
-                .default_size(h)
-                .min_size(20.0)
-                .show(ui, |ui| {
+            // Like a lone dock, the wrapper divider resizes thickness;
+            // the nested dividers below still resize along the edge.
+            let wrap = wrap.resizable(true).default_size(h).min_size(20.0);
+            show_dock_panel(ui, wrap, wrap_id, edge, h, max_cross, |ui, squeezed| {
                     // v35 R6 fair-share + v49 R4 live max_size (dragging one
                     // divider can NEVER starve a neighbour out of existence)
                     // stay; v98 RE-SCOPES the cap: the old rule capped each
@@ -35662,7 +35675,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                                 .resizable(false)
                                 .exact_size(b.height())
                                 .show(ui, |ui| docked_window(ui, app, *i));
-                            remember_dock_size(ui, app, *i, ir.response.rect, true);
+                            remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
                         } else {
                             let sized = (wants[n] * scale).max(48.0);
                             // Live remaining along the strip this frame.
@@ -35681,7 +35694,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                                 .min_size(20.0)
                                 .max_size(max_w)
                                 .show(ui, |ui| docked_window(ui, app, *i));
-                            remember_dock_size(ui, app, *i, ir.response.rect, true);
+                            remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
                         }
                     }
                 });
@@ -35694,14 +35707,15 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                 .map(|i| win_rect(app, *i)[2])
                 .fold(0.0f32, f32::max);
             let w = if saved > 8.0 { saved } else { def_w(ids[0]) };
-            let mut wpanel = match edge {
-                0 => egui::Panel::left(egui::Id::new(("dockedge", edge))),
-                _ => egui::Panel::right(egui::Id::new(("dockedge", edge))),
+            let wrap_id = egui::Id::new(("dockedge", edge));
+            let panel = match edge {
+                0 => egui::Panel::left(wrap_id),
+                _ => egui::Panel::right(wrap_id),
             };
             // v32 R8: resizable thickness (see bottom-edge note above).
             // v35 R6: thinner floors — docked stacks squeeze to a border.
-            wpanel = wpanel.resizable(true).default_size(w).min_size(56.0);
-            wpanel.show(ui, |ui| {
+            let panel = panel.resizable(true).default_size(w).min_size(56.0);
+            show_dock_panel(ui, panel, wrap_id, edge, w, max_cross, |ui, squeezed| {
                 // v35 R6 fair-share + v49 R4 live max_size + the v98
                 // proportional along-scale — see the bottom-edge branch above.
                 let strip = ui.max_rect().height();
@@ -35733,7 +35747,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                             .resizable(false)
                             .exact_size(b.width())
                             .show(ui, |ui| docked_window(ui, app, *i));
-                        remember_dock_size(ui, app, *i, ir.response.rect, true);
+                        remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
                     } else {
                         let sized = (wants[n] * scale).max(48.0);
                         // Leave the divider hit target to Panel::top.
@@ -35749,7 +35763,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                             .min_size(20.0)
                             .max_size(max_h)
                             .show(ui, |ui| docked_window(ui, app, *i));
-                        remember_dock_size(ui, app, *i, ir.response.rect, true);
+                        remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
                     }
                 }
             });
@@ -36011,6 +36025,14 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     // corners resolve to 0,1,2,3 = the pre-v299 fixed order (byte-identical
     // layout for an untouched config); `dock_slot_rect` mirrors the SAME
     // order through `corner_owner_at`.
+    // Reserve for an occupied opposite edge that has yet to draw. A tab
+    // group needs only one strip, so occupancy is independent of its rep.
+    let mut waiting = [false; 4];
+    for i in (0..n).filter(|&i| win_visible(app, i) && is_docked(app, i)) {
+        if let Some(occupied) = waiting.get_mut(dock_edge(app, i) as usize) {
+            *occupied = true;
+        }
+    }
     for &edge in &dock_reserve_order(app) {
         let mut ids: Vec<usize> = (0..n)
             .filter(|i| {
@@ -36042,9 +36064,17 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             }
             reps.push(rep);
         }
-        if !reps.is_empty() {
-            draw_docked_edge(ui, app, edge, &reps);
+        if reps.is_empty() {
+            continue;
         }
+        let i = edge as usize;
+        waiting[i] = false;
+        let axis = i / 2;
+        let span = ui.available_rect_before_wrap().size()[axis];
+        let reserve = crate::kit::ARRANGE_DOCK_RESERVE[axis];
+        let opposite = if waiting[i ^ 1] { MIN_SHARE } else { 0.0 };
+        let max_cross = (span - reserve - opposite).max(0.0);
+        draw_docked_edge(ui, app, edge, &reps, max_cross);
     }
     for i in 0..n {
         // v35: DYNAMIC windows own their floating chrome (each owner
