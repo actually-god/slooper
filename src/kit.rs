@@ -68,6 +68,10 @@ pub(crate) fn caption(ui: &mut Ui, text: impl Into<String>, truncate: bool) -> R
 pub(crate) fn caption_col(ui: &mut Ui, text: impl Into<String>) -> Response {
     caption_w(ui, text, false, CAPTION_COL_W)
 }
+/// Outer arrangement space left between dock reservations. It includes
+/// panel margins and room for the scrolling toolbar, ruler and first lane.
+pub(crate) const ARRANGE_DOCK_RESERVE: egui::Vec2 = egui::vec2(176.0, 176.0);
+
 /// v597: width of the leading-caption column (widest manager caption "presets:"
 /// = 31.9 px at the small style; "node 123" = 39 px).
 pub(crate) const CAPTION_COL_W: f32 = 40.0;
