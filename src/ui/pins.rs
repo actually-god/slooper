@@ -111,3 +111,4 @@
 #[path = "v1189_route_hover_tests.rs"] mod v1189_route_hover_pins;
 #[path = "v1192_reserved_f9_tests.rs"] mod v1192_reserved_f9_pins;
 #[path = "v1188_tempo_hover_tests.rs"] mod v1188_tempo_hover_pins;
+#[path = "v1193_clip_drag_tests.rs"] mod v1193_clip_drag_pins;
