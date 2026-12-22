@@ -693,6 +693,23 @@ so concurrent additions survive. Do not add new registrations or pin
 - Import formats: `IMPORT_EXTENSIONS` (`src/audio_io.rs`)
 - Export formats: `ExportFormat` (`src/audio_io.rs`)
 
+## Writing slooper scripts (for agents)
+
+A `.slscript` is a deterministic list of MCP calls run by
+`slooper --run-script` (same tools as [MCP.md](MCP.md); not the rust-script
+effect/synth system). Full how-to, exit codes and a copy-paste prompt:
+[SCRIPTING.md](SCRIPTING.md#writing-scripts-with-an-agent).
+
+1. Discover tools: `cargo run --example mcp_tool_dump` (exact names, args, modes).
+2. Start from [docs/scripting/skeleton.slscript](scripting/skeleton.slscript),
+   the same file SCRIPTING.md embeds and the pin
+   `v427_scripting_agent_section_pins_the_skeleton_file` checks.
+3. Validate: `slooper --run-script <file> --dry-run` (offline), then `--live`.
+4. Do not break: validate before the first call; stop at first failure; never
+   retry `-32002`; same script + vars + project = same request bytes; scripts
+   cannot touch `mcp_enabled`/`mcp_port`/`mcp_read_only`. Works the same on
+   Linux and Windows (`slooper.exe`).
+
 ## Docs map
 
 | Audience | Read |
