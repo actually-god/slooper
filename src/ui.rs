@@ -5196,6 +5196,23 @@ impl App {
                     || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
             )
         });
+        // v760: dismiss one surface before the text/modal guard or the
+        // v670 selection fallback. Leave Escape to any active learner
+        // or egui popup instead. Consume it after closing so a later UI
+        // pass can't also dismiss a second surface on the same press.
+        let escape_press = |event: &egui::Event| matches!(event,
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. });
+        if self.learning_slot.is_none()
+            && self.midi_learning_slot.is_none()
+            && self.knob_learn.is_none()
+            && self.value_learning.is_none()
+            && !ctx.any_popup_open()
+            && ctx.input(|i| i.events.iter().any(escape_press))
+            && self.escape_close_topmost()
+        {
+            ctx.input_mut(|i| i.events.retain(|e| !escape_press(e)));
+            return;
+        }
         if ctx.text_edit_focused() {
             // The focused text edit consumes Copy/Cut/Paste itself; the
             // clip clipboard must not clobber while the user is typing.
@@ -5297,6 +5314,22 @@ impl App {
                 });
                 if let Some(to_start) = hit {
                     self.goto_edge(to_start);
+                }
+
+                // v760: allow the mixer layout command through the roll's
+                // early return. Reuse the reserved alias from #980 and the
+                // same action as the configurable keyboard/MIDI slot.
+                // Space remains the roll's preview key even if rebound.
+                let mix = self.short_keys[MidiAction::idx(MidiAction::ToggleMixPage)];
+                let widget_focus = ctx.memory(|m| m.focused().is_some());
+                let flip = ctx.input(|i| i.events.iter().any(|e| matches!(e,
+                    egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                        if !modifiers.command && !modifiers.ctrl && !modifiers.alt
+                            && (*key == MIXER_LAYOUT_KEY
+                                || (Some(*key) == mix && *key != egui::Key::Space
+                                    && !(*key == egui::Key::Enter && widget_focus))))));
+                if flip {
+                    self.fire_midi_action(MidiAction::ToggleMixPage);
                 }
             }
 
@@ -5691,6 +5724,61 @@ impl App {
         for (dx, dy, coarse) in self.nudge_presses(ctx) {
             self.nudge_selection(dx, dy, coarse, hover);
         }
+    }
+
+    /// Close one v760 surface, giving context menus priority over dialogs.
+    /// Confirm dialogs and egui popups are gated by the shortcut router.
+    fn escape_close_topmost(&mut self) -> bool {
+        if self.value_menu.is_some() {
+            self.value_menu = None;
+            self.value_menu_armed = false;
+            return true;
+        }
+        if self.win_menu.is_some() {
+            self.win_menu = None;
+            self.win_menu_armed = false;
+            return true;
+        }
+        if self.palette.is_some()
+            || self.rack_rename.is_some()
+            || self.rack_newsub.is_some()
+            || self.value_dialog.is_some()
+        {
+            return false;
+        }
+        if self.drum_commit_note.is_some() {
+            self.drum_commit_note = None;
+            return true;
+        }
+        if self.show_load_opts {
+            self.show_load_opts = false;
+            self.pending_proj = None;
+            self.status = "load cancelled".into();
+            return true;
+        }
+        if self.show_export {
+            self.show_export = false;
+            self.status = "export window closed \u{2014} nothing rendered".into();
+            return true;
+        }
+        if self.show_tpl {
+            self.show_tpl = false;
+            return true;
+        }
+        if self.show_save_prompt {
+            self.show_save_prompt = false;
+            self.status = "save prompt closed \u{2014} nothing was written".into();
+            return true;
+        }
+        if self.show_load {
+            self.show_load = false;
+            return true;
+        }
+        if self.auto_pick_open {
+            self.auto_pick_open = false;
+            return true;
+        }
+        false
     }
 
     /// v680 (card t_a8643b2c): is a keyboard-modal DIALOG open (everything
@@ -30210,9 +30298,9 @@ impl App {
             if let Some(r) = resp {
                 let rect = r.response.rect;
                 // v18 click-away law, v152 single seam (kit::armed_outside_click):
-                // a fresh press of either button (or Escape) OUTSIDE dismisses;
-                // the right-click that OPENED the menu releases inside it.
-                let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 4.0, true);
+                // A fresh click outside dismisses; the opening right-click
+                // releases inside. Escape is owned by the shortcut router.
+                let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 4.0, false);
                 if done || click_elsewhere || !open {
                     self.value_menu = None;
                     self.value_menu_armed = false;
@@ -35478,9 +35566,8 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
 /// v43 R2: draw the floating-title slot menu at the press point. Follows
 /// the `value_popups` family rules exactly: the App flag is the authority,
 /// `.open(&mut true)` keeps the egui Window re-openable (the v18
-/// closed-forever trap), armed click-away, and a press of EITHER button or
-/// Escape OUTSIDE dismisses it — the right-click that opened it releases
-/// on top of it and never dismisses itself.
+/// closed-forever trap), and armed click-away for either button. The
+/// opening right-click releases inside; Escape is routed centrally.
 fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     let Some((idx, pos)) = app.win_menu else {
         app.win_menu_armed = false;
@@ -35521,8 +35608,8 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     if let Some(r) = resp {
         let rect = r.response.rect;
         // v152 single seam (kit::armed_outside_click): same click-away law
-        // as the value menu — press of either button or Escape outside dismisses.
-        let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 4.0, true);
+        // as the value menu — press either button outside to dismiss.
+        let click_elsewhere = crate::kit::armed_outside_click(ui, armed, rect, 4.0, false);
         if done || click_elsewhere || !open {
             app.win_menu = None;
             app.win_menu_armed = false;
@@ -132470,6 +132557,7 @@ mod tests {
     }
     // v680: transport keys (Space / Home / End) vs dialogs, roll focus, widget focus.
     include!("ui/v680_transport_keys_tests.rs");
+    include!("ui/v760_window_keys_tests.rs");
 
     // ================= v1015 (card t_5ffccd31): 'Add template' joins the add row
     //
