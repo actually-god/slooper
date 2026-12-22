@@ -16,6 +16,7 @@ struct Action {
     run: fn(&mut App),
 }
 
+const CLIP_COLOR: &str = "clip_color";
 const PAINT_NOTES: &str = "paint_notes";
 
 const ACTIONS: &[Action] = &[
@@ -28,6 +29,16 @@ const ACTIONS: &[Action] = &[
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::SplitSelection)].map(key_display),
         disabled_reason: |_| None,
         run: App::split_selection,
+    },
+    Action {
+        id: CLIP_COLOR,
+        label: "Clip color",
+        help: "Paint the selected clip(s) a palette color, or pick Track / default to clear it. Same palette as right-click > Color.",
+        default_visible: true,
+        paint: paint_clip_color,
+        shortcut: |_| None,
+        disabled_reason: |app| app.sel_clips.is_empty().then_some("Select one or more clips first."),
+        run: |_| {}, // No command on click: only a palette pick edits the selection.
     },
     Action {
         id: "copy",
@@ -137,6 +148,30 @@ const ACTIONS: &[Action] = &[
         run: App::delete_selection,
     },
     Action {
+        id: "undo",
+        label: "Undo",
+        help: "Undo the latest project edit (clips, tempo, bindings). The piano roll and curve editors keep their own undo.",
+        default_visible: false,
+        paint: paint_undo,
+        // The history pair is a Ctrl/Cmd combo on the rebindable Undo key.
+        shortcut: |app| {
+            app.short_keys[MidiAction::idx(MidiAction::Undo)].map(|k| format!("Ctrl+{}", key_display(k)))
+        },
+        disabled_reason: |app| app.undo_unavailable().then_some("Nothing to undo."),
+        run: App::undo_project,
+    },
+    Action {
+        id: "palette",
+        label: "Command palette",
+        help: "Search windows, layouts and settings categories.",
+        default_visible: false,
+        paint: paint_palette,
+        shortcut: |app| Some(app.short_keys[MidiAction::idx(MidiAction::CommandPalette)]
+            .map_or_else(|| "Ctrl+K".into(), |key| format!("Ctrl+K / {}", key_display(key)))),
+        disabled_reason: |_| None,
+        run: App::toggle_palette,
+    },
+    Action {
         id: "add_lane",
         label: "Add child lane",
         help: "Add a child lane to the selected track. Stacked lanes play additively through the same instrument and effect chain.",
@@ -163,11 +198,54 @@ const ACTIONS: &[Action] = &[
         },
     },
     Action {
+        id: "unsolo_all",
+        label: "Unsolo all",
+        help: "Clear every track's solo so the audition filter turns off. Mutes, levels and routing are untouched.",
+        default_visible: false,
+        paint: paint_unsolo_all,
+        shortcut: |_| None,
+        disabled_reason: |app| (!app.backend.engine.solo_active()).then_some("No track is soloed."),
+        run: App::unsolo_all,
+    },
+    Action {
+        id: "select_all_tracks",
+        label: "Select all tracks",
+        help: "Select every arranger track (Ctrl+A over the mixer does the same). Clip selection is unchanged.",
+        default_visible: false,
+        paint: paint_select_all_tracks,
+        shortcut: |_| Some("Ctrl+A".into()),
+        disabled_reason: |app| if app.n_tracks == 0 {
+            Some("No tracks to select.")
+        } else {
+            (0..app.n_tracks).all(|t| app.track_sel.contains(&t)).then_some("All tracks already selected.")
+        },
+        run: App::select_all_tracks,
+    },
+    Action {
+        id: "nudge_earlier",
+        label: "Nudge earlier",
+        help: "Move the selected clips one snap step earlier (1 sample with snap off). Shift+key moves one bar.",
+        default_visible: false,
+        paint: |p, r, stroke| paint_nudge(p, r, stroke, -1.0),
+        shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)].map(key_display),
+        disabled_reason: |app| {
+            if app.sel_clips.is_empty() {
+                Some("Select clips first.")
+            } else if app.drag_clip.is_some() || app.clip_resize.is_some() {
+                Some("Finish the current drag first.")
+            } else {
+                None
+            }
+        },
+        // Arranger-scoped seam, NOT nudge_selection: that retargets a focused roll.
+        run: |app| app.nudge_clips(-1, false),
+    },
+    Action {
         id: "nudge_later",
         label: "Nudge later",
         help: "Move the selected clip(s) one snap step later (snap off = 1 sample). Clips only; piano-roll notes are untouched.",
         default_visible: false,
-        paint: paint_nudge_later,
+        paint: |p, r, stroke| paint_nudge(p, r, stroke, 1.0),
         shortcut: |app| app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(key_display),
         disabled_reason: |app| if app.sel_clips.is_empty() {
             Some("Select clips first.")
@@ -178,6 +256,16 @@ const ACTIONS: &[Action] = &[
         },
         // Arranger seam, not nudge_selection: that one retargets a focused roll.
         run: |app| app.nudge_clips(1, false),
+    },
+    Action {
+        id: "place_asset",
+        label: "Place asset",
+        help: "Place the asset selected in the rack at the playhead on the target track.",
+        default_visible: false,
+        paint: paint_place_asset,
+        shortcut: |_| None,
+        disabled_reason: App::place_asset_blocker,
+        run: App::place_selected_asset,
     },
     Action {
         id: "rack",
@@ -209,7 +297,50 @@ const ACTIONS: &[Action] = &[
         disabled_reason: |app| roll_paint_state(app).is_none().then_some("Open or expand the piano roll to paint notes."),
         run: toggle_paint_notes,
     },
+    Action {
+        id: "audition_asset",
+        label: "Audition asset",
+        help: "Preview the asset selected in the rack. Click again to stop.",
+        default_visible: false,
+        paint: paint_audition,
+        shortcut: |_| None,
+        disabled_reason: |app| {
+            if audition_target(app).is_none() {
+                Some("Select an audio or MIDI asset in the rack.")
+            } else {
+                (app.sample_rate == 0).then_some("Wait for the audio engine.")
+            }
+        },
+        run: audition_selected,
+    },
 ];
+
+fn audition_target(app: &App) -> Option<(usize, &super::Asset)> {
+    let k = app.sel_asset?;
+    let asset = app.assets.get(k)?;
+    (!asset.is_auto() && (asset.is_midi() || !asset.data.is_empty())).then_some((k, asset))
+}
+
+/// Same seam as a rack row click; resolve the target at click time.
+fn audition_selected(app: &mut App) {
+    let Some((k, asset)) = audition_target(app) else { return };
+    let audio_preview_off = !app.preview_enabled && !asset.is_midi();
+    app.preview_asset(k);
+    if audio_preview_off {
+        app.status = "audition: click-audition is off in Settings".into();
+    }
+}
+
+fn paint_audition(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Speaker: box, cone, and one sound-wave bar.
+    let body = [at(-6.0, -2.0), at(-3.0, -2.0), at(1.0, -5.0), at(1.0, 5.0), at(-3.0, 2.0), at(-6.0, 2.0), at(-6.0, -2.0)];
+    for edge in body.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([at(4.0, -3.0), at(4.0, 3.0)], stroke);
+}
 
 /// Selected state for toggle actions, keyed by stable id so adding a toggle
 /// never touches the other actions' literals. Absent id = a plain command.
@@ -221,6 +352,11 @@ struct Toggle {
 }
 
 const TOGGLES: &[Toggle] = &[
+    Toggle {
+        id: "palette",
+        active: |app| app.palette.is_some(),
+        active_help: "Close the command palette.",
+    },
     Toggle {
         id: PAINT_NOTES,
         active: |app| roll_paint_state(app) == Some(true),
@@ -271,11 +407,55 @@ fn paint_rack(p: &Painter, r: Rect, stroke: Stroke) {
     }
 }
 
-fn paint_nudge_later(p: &Painter, r: Rect, stroke: Stroke) {
+fn paint_palette(p: &Painter, r: Rect, stroke: Stroke) {
+    // Magnifier: lens up-left, handle running to the lower right.
     let c = r.center();
-    p.line_segment([pos2(c.x - 6.0, c.y), pos2(c.x + 6.0, c.y)], stroke);
-    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y - 4.0)], stroke);
-    p.line_segment([pos2(c.x + 6.0, c.y), pos2(c.x + 2.0, c.y + 4.0)], stroke);
+    let lens = pos2(c.x - 1.5, c.y - 1.5);
+    p.circle_stroke(lens, 4.0, stroke);
+    p.line_segment([pos2(lens.x + 2.9, lens.y + 2.9), pos2(c.x + 5.5, c.y + 5.5)], stroke);
+}
+
+/// Vector arrow, mirrored by direction without changing the toolbar chrome.
+fn paint_nudge(p: &Painter, r: Rect, stroke: Stroke, dir: f32) {
+    let c = r.center();
+    let at = |x: f32, y| pos2(c.x + dir * x, c.y + y);
+    p.line_segment([at(-6.0, 0.0), at(6.0, 0.0)], stroke);
+    p.line_segment([at(6.0, 0.0), at(2.0, -4.0)], stroke);
+    p.line_segment([at(6.0, 0.0), at(2.0, 4.0)], stroke);
+}
+
+fn paint_select_all_tracks(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    // Three stacked track rows, outlined in the kit tone.
+    for y in [-5.5, -1.5, 2.5] {
+        let (a, b) = (c + egui::vec2(-6.0, y), c + egui::vec2(6.0, y + 3.0));
+        p.rect_stroke(Rect::from_min_max(a, b), 0.0, stroke, egui::StrokeKind::Inside);
+    }
+}
+
+fn paint_unsolo_all(p: &Painter, r: Rect, stroke: Stroke) {
+    // Struck-through S, matching the per-track Solo label without using a font.
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    let s = [at(4.0, -4.0), at(-3.0, -4.0), at(-3.0, 0.0), at(3.0, 0.0), at(3.0, 4.0), at(-4.0, 4.0)];
+    for edge in s.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    p.line_segment([at(-6.0, 6.0), at(6.0, -6.0)], stroke);
+}
+
+fn paint_place_asset(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Playhead line at the left, a down arrow dropping a clip block beside it.
+    p.line_segment([at(-6.0, -6.0), at(-6.0, 6.0)], stroke);
+    p.line_segment([at(1.0, -6.0), at(1.0, -1.0)], stroke);
+    p.line_segment([at(-1.5, -3.5), at(1.0, -1.0)], stroke);
+    p.line_segment([at(3.5, -3.5), at(1.0, -1.0)], stroke);
+    let block = [at(-4.0, 1.5), at(6.0, 1.5), at(6.0, 6.0), at(-4.0, 6.0), at(-4.0, 1.5)];
+    for edge in block.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
 }
 
 fn paint_duplicate(p: &Painter, r: Rect, stroke: Stroke) {
@@ -342,6 +522,14 @@ impl Action {
     }
 }
 
+fn paint_clip_color(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    for (dx, dy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let m = pos2(c.x + dx * 3.0, c.y + dy * 3.0);
+        p.rect_stroke(Rect::from_center_size(m, egui::vec2(4.0, 4.0)), 0.0, stroke, egui::StrokeKind::Inside);
+    }
+}
+
 fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     for dx in [-1.0, 1.0] {
@@ -353,6 +541,18 @@ fn paint_split(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([pos2(outer, c.y - 3.5), pos2(outer, c.y + 3.5)], stroke);
     }
     p.line_segment([pos2(c.x, c.y - 5.5), pos2(c.x, c.y + 5.5)], stroke);
+}
+
+/// Curved arrow pointing back (left), vector strokes only.
+fn paint_undo(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let v = |x: f32, y: f32| c + egui::vec2(x, y);
+    let path = [(-6.0, -2.0), (3.0, -2.0), (6.0, 0.0), (6.0, 3.0), (3.0, 5.0), (-2.0, 5.0)];
+    for w in path.windows(2) {
+        p.line_segment([v(w[0].0, w[0].1), v(w[1].0, w[1].1)], stroke);
+    }
+    p.line_segment([v(-6.0, -2.0), v(-3.0, -5.0)], stroke);
+    p.line_segment([v(-6.0, -2.0), v(-3.0, 1.0)], stroke);
 }
 
 /// Two overlapping outlined squares (the front one offset down-right).
@@ -495,7 +695,16 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         right_clicked |= response.secondary_clicked() || (!response.enabled()
             && response.contains_pointer()
             && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
-        if response.clicked() {
+        // Popup tools are keyed separately so command rows keep Action::run.
+        if action.id == CLIP_COLOR {
+            let pick = Popup::menu(&response)
+                .id(egui::Id::new(("main_toolbar_palette", action.id)))
+                .show(super::clip_color_items)
+                .and_then(|popup| popup.inner);
+            if let Some(col) = pick {
+                app.color_selection(col);
+            }
+        } else if response.clicked() {
             (action.run)(app);
         }
     }

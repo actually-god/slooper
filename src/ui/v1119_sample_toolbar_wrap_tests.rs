@@ -25,7 +25,8 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
         text
     }
 
-    let (mut app, ctx, _, key) = v1105_selected_sample("v1119-sample-wrap");
+    let (mut app, ctx, asset, key) = v1105_selected_sample("v1119-sample-wrap");
+    let export_name = format!("{} (edit)", app.assets[asset as usize].name);
     // Keep the right-docked mixer, hide unrelated windows. Its reserved space
     // is large enough that a viewport-width calculation would visibly fail.
     for i in 0..win_count(&app) {
@@ -38,6 +39,7 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
     // Enable in reverse insertion order; layout order belongs to the registry.
     app.sample_header_tools.extend(fixture.iter().rev().map(|t| t.id.to_owned()));
     app.sample_header_tools.insert("reverse".to_owned());
+    app.sample_header_tools.insert("save-as-new-asset".to_owned());
 
     let mut wide: Vec<egui::Rect> = Vec::new();
     for size in [egui::vec2(1440.0, 853.0), egui::vec2(780.0, 480.0), egui::vec2(1440.0, 853.0)] {
@@ -50,9 +52,14 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             text.iter().filter(|(s, r, _)| {
                 s == label && r.min.x >= ruler.min.x - 0.5 && r.min.x < dock_left && r.max.y <= ruler.min.y
             }).map(|(_, rect, clip)| (*rect, *clip)).next()
-                .unwrap_or_else(|| panic!("{size:?}: missing header {label:?}; ruler {ruler:?}, dock x={dock_left}"))
+                .unwrap_or_else(|| {
+                    let row: Vec<_> = text.iter().filter(|(_, rect, _)| {
+                        rect.min.x < dock_left && rect.min.y >= ruler.min.y - 85.0 && rect.min.y < ruler.max.y
+                    }).collect();
+                    panic!("{size:?}: missing header {label:?}; ruler {ruler:?}, dock x={dock_left}; nearby galleys: {row:?}")
+                })
         };
-        let labels: Vec<&str> = ["sample", "reverse"].into_iter()
+        let labels: Vec<&str> = ["sample", "reverse", export_name.as_str(), "save as new asset"].into_iter()
             .chain(fixture.iter().flat_map(|t| [t.label, t.help]))
             .chain(["Edit sample"]).collect();
         let rects: Vec<_> = labels.iter().map(|label| {
@@ -69,6 +76,8 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             assert!(a.max.y <= b.min.y || a.max.x <= b.min.x,
                 "{size:?}: {} {a:?} / {} {b:?} out of order or overlapping", labels[i], labels[i + 1]);
         }
+        assert!(rects[2].y_range().intersects(rects[3].y_range()),
+            "{size:?}: the export name and button must wrap together");
         let last = *rects.last().unwrap();
         assert!(last.min.y > rects[0].max.y, "{size:?}: fixture must force an overflow row");
         if size.x == 780.0 {
@@ -76,6 +85,7 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
                 "dock-constrained narrow window must produce more sample rows");
             // RMB the last tool, not the fixed caption: it must still be
             // reachable on its overflow row and leave the audio edit alone.
+            let picked_tools = app.sample_header_tools.clone();
             let target = rects[rects.len() - 2].center();
             frame_at(&mut app, &ctx, size, vec![moved(target)]);
             frame_at(&mut app, &ctx, size, vec![btn(target, egui::PointerButton::Secondary, true)]);
@@ -83,10 +93,15 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             let opened = frame_at(&mut app, &ctx, size, vec![]);
             assert!(opened.iter().any(|(s, _, _)| s == "sample tools"), "wrapped tool opens the picker");
             assert!(!app.sample_edits.contains_key(&key), "right-click is not a sample edit");
-            let caption = rects[0].center();
-            frame_at(&mut app, &ctx, size, vec![moved(caption)]);
-            frame_at(&mut app, &ctx, size, vec![btn(caption, egui::PointerButton::Primary, true)]);
-            frame_at(&mut app, &ctx, size, vec![btn(caption, egui::PointerButton::Primary, false)]);
+            // Popup placement can cover the caption when the checklist grows.
+            // Dismiss without clicking any checklist row before remeasuring.
+            frame_at(&mut app, &ctx, size, vec![
+                key_ev(egui::Key::Escape, egui::Modifiers::NONE),
+                key_up(egui::Key::Escape, egui::Modifiers::NONE),
+            ]);
+            let closed = frame_at(&mut app, &ctx, size, vec![]);
+            assert!(!closed.iter().any(|(s, _, _)| s == "sample tools"), "Escape dismisses the picker");
+            assert_eq!(app.sample_header_tools, picked_tools, "dismissal must not toggle tools");
         } else if wide.is_empty() {
             wide = rects;
         } else {

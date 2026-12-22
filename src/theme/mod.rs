@@ -547,8 +547,8 @@ impl Drop for GuardDepth {
     }
 }
 
-/// True while THIS thread is inside a guarded theme pass (resolver or
-/// overlay paint). The process panic hook (main.rs) stands down — prints,
+/// True while THIS thread is inside a guarded pass (theme resolver, overlay
+/// paint, or the MCP tool firewall — v830). The process panic hook (main.rs) stands down — prints,
 /// but does not abort — exactly then, so the unwind reaches the
 /// `catch_unwind`; every other panic keeps the v42 print-and-abort contract.
 pub fn guarded() -> bool {
@@ -1424,6 +1424,15 @@ thread_local! {
 /// the apply seam ([`ThemeState::sync`]) only.
 pub(crate) fn set_active_theme(t: Option<ActiveTheme>) {
     ACTIVE_THEME.with(|a| *a.borrow_mut() = t);
+}
+
+/// Does this frame need to collect the base paint footprints for L2?
+pub(crate) fn overlay_has_canvas() -> bool {
+    ACTIVE_THEME.with(|a| {
+        a.borrow().as_ref().and_then(|t| t.overlay.as_ref()).is_some_and(|doc| {
+            doc.elements.iter().any(|el| el.layer == overlay::Layer::Canvas)
+        })
+    })
 }
 
 /// The installed theme's id (None = built-in / `SLOOPER_NO_THEME`).

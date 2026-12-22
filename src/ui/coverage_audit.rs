@@ -998,6 +998,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "fn", site: "ui.rs\tset_trk_pan\tset_trk_pan", n: 1, why: "skip:same-view — pan knob shows the value continuously (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_trk_vol\tset_trk_vol", n: 1, why: "skip:same-view — fader shows the value continuously; echo would flood (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_visible\tset_visible", n: 1, why: "skip:view-state — visibility toggle paints itself (v86 R3)" },
+    Ex { kind: "fn", site: "ui.rs\tstart_rack_asset_drag\tstart_rack_asset_drag", n: 1, why: "skip:internal-flag — tracks the active egui payload for asset-table edits; the grabbing cursor and drop target show the gesture before any project change" },
     Ex { kind: "fn", site: "ui.rs\tstart_transport_now\tstart_transport_now", n: 1, why: "skip:self-evident-toggle — PLAY indicator shows transport state" },
     Ex { kind: "fn", site: "ui.rs\tstop_previews\tstop_previews", n: 1, why: "skip:internal-cleanup — silent preview stop; no user action to echo" },
     Ex { kind: "fn", site: "ui.rs\tundock_to\tundock_to", n: 1, why: "skip:window-chrome — undock visibly floats the window (v76 R3)" },
@@ -1039,6 +1040,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tif ui.checkbox(&mut checked, n.as_str()).clicked() {", n: 1, why: "skip:self-explaining-label — the checkbox/label text IS the explanation (v76 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tui.selectable_value(&mut app.bind_loop_sel, n, format!(\"{}\", n + 1));", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\tsettings_panel\tui.selectable_value(&mut chosen, label.clone(), label);", n: 1, why: "skip:popup-item — the item label is the option; the owner shows the selection (v86 R2)" },
+    Ex { kind: "hov", site: "ui.rs\tsample_edit_window\taudition = sample_header_tools::audition_button(ui, self, ai, &key).clicked();", n: 1, why: "skip:helper-owned-hover — the shared sample_header_tools renderer owns the enabled tooltip and both disabled reasons; v1139 and v1168 drive both surfaces" },
     Ex { kind: "hov", site: "ui.rs\tsmap_body\tegui::ComboBox::from_id_salt((\"smapcombo\", t, i))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
     Ex { kind: "hov", site: "ui.rs\trec_group_button\tlet g_btn = egui::Button::new(", n: 1, why: "skip:response-hover — hover + disabled-reason text chain on the .add(g_btn) response (v182_rec_group_empty_disabled pins the reason)" },
     Ex { kind: "hov", site: "ui.rs\tsynth_sliders_body\tegui::ComboBox::from_id_salt((\"sampler_asset_pick\", t))", n: 1, why: "skip:combo-label — the combo shows the current selection; popup items explain themselves (v86 R2)" },
@@ -1312,10 +1314,9 @@ fn v173_surface_roster_scan() {
 
 /// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
 /// `v173_hover_program_scan` skips them (module doc, known scope limits), so
-/// this sibling pin counts production `Slider::new(` / `DragValue::new(`
-/// in ui.rs and the extracted envelope renderer, and requires an
-/// `on_hover_text`/`on_hover` within a 25-line window from the constructor.
-/// The exemption set is intentionally EMPTY: an unhovered slider is a regression.
+/// this sibling pin scans production sliders and DragValues in ui.rs and both
+/// shared sample renderers. Each constructor or kit call site must attach
+/// hover within 25 lines. No exemptions.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
     let raw = include_str!("../ui.rs");
@@ -1323,20 +1324,20 @@ fn v581_slider_dragvalue_hover_scan() {
         Some(i) => &raw[..i],
         None => raw,
     };
-    let mut sites = 0usize;
     let mut gaps: Vec<String> = Vec::new();
     for (file, src, floor) in [
-        // v1142 merged four inline envelope constructors into one shared site.
-        ("ui.rs", prod, 37 - 4),
+        // Shared pitch/bend, envelope, trim and stretch renderers now own these sites.
+        ("ui.rs", prod, 37 - 3 - 4 - 2 - 1),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 4),
         ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
     ] {
         let lines: Vec<&str> = src.lines().collect();
-        let before = sites;
+        let mut sites = 0usize;
         for (i, l) in lines.iter().enumerate() {
             if l.trim_start().starts_with("//") {
                 continue;
             }
-            if !(l.contains("Slider::new(") || l.contains("DragValue::new(")) {
+            if !(l.contains("Slider::new(") || l.contains("DragValue::new(") || l.contains("kit::filled_slider(")) {
                 continue;
             }
             sites += 1;
@@ -1345,7 +1346,7 @@ fn v581_slider_dragvalue_hover_scan() {
                 gaps.push(format!("{file}:{} {}", i + 1, l.trim()));
             }
         }
-        assert!(sites - before >= floor, "{file}: slider scan found only {} sites — broken scan", sites - before);
+        assert!(sites >= floor, "{file}: slider scan found only {sites} sites — broken scan");
     }
     assert!(
         gaps.is_empty(),

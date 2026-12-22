@@ -19,6 +19,9 @@
 #[path = "v1066_plugin_folders_tests.rs"] mod v1066_plugin_folders_pins;
 // v1032: chain / synth picker / rack overlap sweep pins.
 #[path = "v1032_panels_overlap_tests.rs"] mod v1032_panels_overlap_pins;
+
+// v1039: SYNTHS picker caption and scan status share one row.
+#[path = "v1039_synth_pick_header_tests.rs"] mod v1039_synth_pick_header_pins;
 // v1071: chain window shared-scroll pins.
 #[path = "v1071_chain_scroll_tests.rs"] mod v1071_chain_scroll_pins;
 // v1073: asset rack shared-scroll pins.
@@ -83,3 +86,40 @@
 #[path = "v1098_native_synth_style_tests.rs"] mod v1098_native_synth_style_pins;
 
 #[path = "v1135_native_synth_align_tests.rs"] mod v1135_native_synth_align_pins;
+#[path = "v1163_sample_stretch_range_tests.rs"] mod v1163_sample_stretch_range_pins;
+
+// v1160: zero-length sample fades stay reachable on the waveform.
+#[path = "v1160_zero_fade_tests.rs"] mod v1160_zero_fade_pins;
+#[path = "v1161_sample_grip_hover_tests.rs"] mod v1161_sample_grip_hover_pins;
+#[path = "v1164_sample_duration_tests.rs"] mod v1164_sample_duration_pins;
+#[path = "v1162_stretch_pending_tests.rs"] mod v1162_stretch_pending_pins;
+#[path = "v1165_clip_property_units_tests.rs"] mod v1165_clip_property_units_pins;
+#[path = "v1166_envelope_curve_tests.rs"] mod v1166_envelope_curve_pins;
+#[path = "v1176_master_anchor_tests.rs"] mod v1176_master_anchor_pins;
+#[path = "v1175_ui1_comment_tests.rs"] mod v1175_ui1_comment_pins;
+#[path = "v1177_ui3_comments_tests.rs"] mod v1177_ui3_comments_pins;
+#[path = "v1178_track_step_tests.rs"] mod v1178_track_step_pins;
+#[path = "v1179_click_timing_tests.rs"] mod v1179_click_timing_pins;
+#[path = "v1184_preview_pcm_tests.rs"] mod v1184_preview_pcm_pins;
+#[path = "v1186_rack_dir_tests.rs"] mod v1186_rack_dir_pins;
+#[path = "v1182_output_ports_tests.rs"] mod v1182_output_ports_pins;
+#[path = "v1185_midi_continuous_tests.rs"] mod v1185_midi_continuous_pins;
+#[path = "v1183_rack_refresh_tests.rs"] mod v1183_rack_refresh_pins;
+#[path = "v1181_arrangement_dock_budget_tests.rs"] mod v1181_arrangement_dock_budget_pins;
+#[path = "v1180_live_take_tests.rs"] mod v1180_live_take_pins;
+#[path = "v1187_drum_commit_tests.rs"] mod v1187_drum_commit_pins;
+#[path = "v1190_grid_wheel_tests.rs"] mod v1190_grid_wheel_pins;
+#[path = "v1189_route_hover_tests.rs"] mod v1189_route_hover_pins;
+#[path = "v1192_reserved_f9_tests.rs"] mod v1192_reserved_f9_pins;
+#[path = "v1188_tempo_hover_tests.rs"] mod v1188_tempo_hover_pins;
+#[path = "v1193_clip_drag_tests.rs"] mod v1193_clip_drag_pins;
+#[path = "v1202_mixer_galley_tests.rs"] mod v1202_mixer_galley_pins;
+#[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
+#[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
+#[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
+#[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
+#[path = "v1197_hosted_preset_tests.rs"] mod v1197_hosted_preset_pins;
+#[path = "v1206_sample_ruler_tests.rs"] mod v1206_sample_ruler_pins;
+#[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
+#[path = "v1209_galley_probe_tests.rs"] mod v1209_galley_probe_pins;
+#[path = "v1211_header_envelope_copy_tests.rs"] mod v1211_header_envelope_copy_pins;

@@ -277,6 +277,74 @@ fn v107_mcp_rpc_panic_firewall() {
     assert_eq!(ok["result"]["structuredContent"]["got"], "still here");
 }
 
+/// v830 (card t_8e8e689e): the firewall above was UNREACHABLE in the shipped
+/// app — main.rs's panic hook aborts at panic START (v42) unless
+/// `theme::guarded()`, and the MCP dispatch never held the guard, so any
+/// tool-body panic killed the process before `catch_unwind` could return.
+/// libtest installs no such hook, which is why the pin above stayed green.
+/// Behavior leg: a recording hook with main.rs's EXACT policy (abort unless
+/// `guarded()`, recorded instead of executed) must see guarded=true for a
+/// tool panic, still get -32000, keep serving, and leave the depth balanced.
+/// Source legs: both firewall sites (rpc.rs inner, mod.rs drain outer) enter
+/// the depth BEFORE their catch.
+#[test]
+fn v830_mcp_tool_panic_hook_stands_down_inside_the_firewall() {
+    use std::sync::atomic::AtomicU32;
+    static WOULD_ABORT: AtomicU32 = AtomicU32::new(0);
+    static STOOD_DOWN: AtomicU32 = AtomicU32::new(0);
+    WOULD_ABORT.store(0, Ordering::SeqCst);
+    STOOD_DOWN.store(0, Ordering::SeqCst);
+
+    let mut app = headless_app("v830fire");
+    register_probes(&mut app);
+    assert!(!crate::theme::guarded(), "outside dispatch: not guarded");
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {
+        // main.rs policy: `if guarded() { return } abort()` — abort recorded.
+        if crate::theme::guarded() {
+            STOOD_DOWN.fetch_add(1, Ordering::SeqCst);
+        } else {
+            WOULD_ABORT.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let r = call(&mut app, "probe.panic", json!({}));
+    std::panic::set_hook(prev);
+    let r = r.unwrap();
+
+    assert_eq!(
+        WOULD_ABORT.load(Ordering::SeqCst),
+        0,
+        "the production hook would have ABORTED the process on a tool panic"
+    );
+    assert_eq!(STOOD_DOWN.load(Ordering::SeqCst), 1, "hook stood down inside the firewall");
+    assert_eq!(r["error"]["code"], -32000, "caught panic -> -32000");
+    assert!(!crate::theme::guarded(), "depth balanced after the unwind");
+    let ok = call(&mut app, "probe.echo", json!({"text": "still here"})).unwrap();
+    assert_eq!(ok["result"]["structuredContent"]["got"], "still here", "next call works");
+
+    // Source legs: the depth is entered before each catch (active lines only).
+    let first_active = |src: &'static str, needle: &str| -> usize {
+        let mut off = 0usize;
+        for line in src.lines() {
+            if line.contains(needle) && !line.trim_start().starts_with("//") {
+                return off;
+            }
+            off += line.len() + 1;
+        }
+        panic!("no active line containing {needle:?}");
+    };
+    let rpc_src: &'static str = include_str!("rpc.rs");
+    let mod_src: &'static str = include_str!("mod.rs");
+    for (name, src, catch) in [
+        ("rpc.rs", rpc_src, concat!("let r = catch_", "unwind(")),
+        ("mod.rs", mod_src, concat!("let resp = std::panic::catch_", "unwind(")),
+    ] {
+        let d = first_active(src, concat!("GuardDepth::", "enter()"));
+        let c = first_active(src, catch);
+        assert!(d < c, "{name}: GuardDepth entered before the catch");
+    }
+}
+
 #[test]
 fn v107_mcp_rpc_domain_error() {
     let mut app = headless_app("v107dom");
@@ -716,10 +784,8 @@ fn v107_mcp_socket_roundtrip_e2e() {
     // live lazily-started server — port 0 + discovery file, full protocol
     // shape + gate refusals on the wire (design §7 slow tier).
     //
-    // Pumping model: serve_conn parses, queues, and THEN parks on the
-    // oneshot — so after writing a request we sleep, execute one real
-    // `McpServer::drain` on this thread (= the frame-loop role), and only
-    // then read the response. Deterministic, single-threaded, bounded.
+    // The socket harness pumps the real UI-thread queue until the reply.
+    // The frozen-frame-loop probe below bypasses it to exercise the timeout.
     let dir = isolated_data_dir("v107sock");
     let mut app = headless_app("v107sock");
     let ctx = egui::Context::default();
@@ -1343,4 +1409,47 @@ fn v860_mcp_scope_private_items_stay_private() {
             assert!(!widened, "{file}: `{d}` was re-widened to pub - it has no external caller (v860)");
         }
     }
+}
+
+#[test]
+fn v1210_mcp_accepted_socket_is_forced_blocking() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    let (accepted, _) = listener.accept().unwrap();
+    // Model Winsock accept() inheriting nonblocking mode, even on Linux.
+    accepted.set_nonblocking(true).unwrap();
+    let request = json!({"jsonrpc":"2.0","id":7,"method":"tools/list"});
+    let wire = testkit::post_request(addr.port(), "test-token", &request.to_string());
+    let (prefix, last) = wire.as_bytes().split_at(wire.len() - 1);
+    client.write_all(prefix).unwrap();
+    client.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+    let (tx, rx) = sync_channel(1);
+    std::thread::scope(move |scope| {
+        // Drop the client before joining the worker, including on panic.
+        let mut client = client;
+        scope.spawn(move || {
+            http::serve_conn(accepted, "test-token", &tx, Duration::from_secs(3), egui::Context::default());
+        });
+        let waiting = client.peek(&mut [0; 1]);
+        assert!(matches!(&waiting, Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+                "an incomplete request must keep the connection open: {waiting:?}");
+
+        client.write_all(last).unwrap();
+        let cmd = rx.recv_timeout(Duration::from_secs(2)).expect("complete request reaches the UI queue");
+        assert_eq!(cmd.req, request);
+        let reply = json!({"jsonrpc":"2.0","id":7,"result":{}});
+        cmd.tx.send(Some(reply.clone())).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        let (status, body) = parse_http(&raw);
+        assert_eq!(status, 200);
+        assert_eq!(serde_json::from_str::<Value>(&body.expect("JSON body")).unwrap(), reply);
+    });
 }

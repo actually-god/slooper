@@ -199,32 +199,17 @@ fn parse_clips(app: &App, args: &Value) -> Result<Vec<(usize, usize, usize)>, To
     Ok(out)
 }
 
-/// The destination the window's own default would pick for an empty field
-/// (do_export / do_export_tracks, v34 R9) — only needed for the overwrite
-/// pre-check, the real resolution still happens in the seam.
+/// Candidate output paths for the overwrite precheck. Batch export uses
+/// the same folder resolver as the writer; single-file scopes mirror do_export.
 fn resolved_dest(app: &App, scope: Scope, path: &str, ext: &str) -> Vec<PathBuf> {
-    let raw = PathBuf::from(path.trim());
-    let empty = raw.as_os_str().is_empty() || raw.to_string_lossy() == ".";
     if scope == Scope::Tracks {
-        let mut folder = if empty {
-            app.projects_dir().join(&app.proj_name)
-        } else {
-            raw
-        };
-        // do_export_tracks: a typed FILE path exports into its folder.
-        if folder
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains('.'))
-        {
-            if let Some(par) = folder.parent().filter(|p| !p.as_os_str().is_empty()) {
-                folder = par.to_path_buf();
-            }
-        }
+        let folder = app.export_tracks_folder(path);
         return (1..=app.n_tracks)
             .map(|t| folder.join(format!("{}.{ext}", crate::project::sanitize_name(&format!("track-{t}")))))
             .collect();
     }
+    let raw = PathBuf::from(path.trim());
+    let empty = raw.as_os_str().is_empty() || raw.to_string_lossy() == ".";
     let mut p = if empty {
         let stem = match scope {
             Scope::Selection => "selection".to_string(),
