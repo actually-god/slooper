@@ -822,12 +822,24 @@ impl Spectrum {
     /// circular buffer simply holds the deepest band's window.
     pub fn push(&mut self, data: &[f32]) {
         for pair in data.as_chunks::<2>().0 {
-            let m = (pair[0] + pair[1]) * 0.5;
-            self.circ[self.wpos] = m;
-            self.wpos = (self.wpos + 1) % self.n;
-            self.filled = (self.filled + 1).min(self.n);
-            self.since_refresh = self.since_refresh.saturating_add(1);
+            self.push_sample((pair[0] + pair[1]) * 0.5);
         }
+    }
+
+    /// Native instruments already provide mono; share the same window
+    /// without expanding the tap to an interleaved stereo scratch buffer.
+    pub(crate) fn push_mono(&mut self, data: &[f32]) {
+        for &sample in data {
+            self.push_sample(sample);
+        }
+    }
+
+    #[inline]
+    fn push_sample(&mut self, sample: f32) {
+        self.circ[self.wpos] = sample;
+        self.wpos = (self.wpos + 1) % self.n;
+        self.filled = (self.filled + 1).min(self.n);
+        self.since_refresh = self.since_refresh.saturating_add(1);
     }
 
     /// Refresh every band's dB / peak-hold tables from the shared

@@ -88,6 +88,7 @@ mod cable_drag;
 mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
+mod instrument_output;
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
 /// they can be discarded after slot migration; never learn it as a shortcut.
@@ -3584,6 +3585,7 @@ pub struct App {
     track_poly: Vec<bool>,
     /// Track whose synth sliders window is open.
     synth_win: Option<usize>,
+    synth_output: instrument_output::InstrumentOutput,
     /// v18: files dropped from the OS file manager into the window,
     /// drained from raw input at the top of every frame (routing lives in
     /// `ui_root`): sampler window (while open it owns drops, as ever) →
@@ -4072,12 +4074,12 @@ const SMAP_HDR_W: f32 = 190.0;
 /// otherwise sit 0.8 pt under the bar band. Values frozen + seam scan:
 /// v180_synth_win_default_home.
 const SYNTH_WIN_DEF_W: f32 = 500.0;
-/// Synth window default height (v180 home; unchanged from the old pair).
-const SYNTH_WIN_DEF_H: f32 = 430.0;
+/// Preserve the old control viewport plus the new output plot stack.
+const SYNTH_WIN_DEF_H: f32 = 430.0 + crate::kit::OUTPUT_PLOTS_H;
 /// Sampler window default width (v52 R2: inline key map C2..C6 roll).
 const SAMPLER_WIN_DEF_W: f32 = 1150.0;
-/// Sampler window default height (v52 R2 pair; v180 home).
-const SAMPLER_WIN_DEF_H: f32 = 520.0;
+/// The sampler keeps its v52 R2 control viewport as well.
+const SAMPLER_WIN_DEF_H: f32 = 520.0 + crate::kit::OUTPUT_PLOTS_H;
 
 /// Left edge + width of the painted key / lane block for `note`
 /// (x0 = roll origin). Black notes straddle the boundary they paint.
@@ -4650,6 +4652,7 @@ impl App {
             track_synth_inst,
             track_poly: vec![false; MAX_LOOPS],
             synth_win: None,
+            synth_output: Default::default(),
             os_drops: Vec::new(),
             synth_pick: None,
             vst_editors: std::collections::HashMap::new(),
@@ -24827,6 +24830,7 @@ impl App {
             // `sampler_map_files_dropped`; this panel only paints the target.
             ui.separator();
         }
+        self.synth_output.show(ui, &self.backend.engine, t, &inst);
         for (k, pd) in desc.params.iter().enumerate() {
             if sampler && k == 0 {
                 continue; // the picker replaces the raw id slider
@@ -29966,13 +29970,13 @@ impl App {
         Self::modifier_cursor_pass(self, ui.ctx());
         // The native instrument owner is now settled for both docked and
         // floating windows, including any close action in this frame.
-        let synth_output_track = self.synth_win.filter(|&t| {
-            matches!(
-                self.track_synth_inst.get(t).and_then(|h| h.as_deref()),
-                Some(SynthHandle::Script(_))
-            )
+        let synth_output_owner = self.synth_win.and_then(|t| {
+            match self.track_synth_inst.get(t).and_then(|h| h.as_deref()) {
+                Some(SynthHandle::Script(inst)) => Some((t, inst)),
+                _ => None,
+            }
         });
-        self.backend.engine.set_synth_output_track(synth_output_track);
+        self.synth_output.select(&self.backend.engine, synth_output_owner);
         // v64: the roll keep-focus flag lives exactly one frame — whatever
         // pass order a click took this frame, no stale suppression may
         // reach the user's NEXT click.
@@ -102580,9 +102584,9 @@ mod tests {
             "synth default width {SYNTH_WIN_DEF_W} dropped under the measured kit-row budget"
         );
         assert_eq!(SYNTH_WIN_DEF_W, 500.0);
-        assert_eq!(SYNTH_WIN_DEF_H, 430.0);
+        assert_eq!(SYNTH_WIN_DEF_H - crate::kit::OUTPUT_PLOTS_H, 430.0);
         assert_eq!(SAMPLER_WIN_DEF_W, 1150.0);
-        assert_eq!(SAMPLER_WIN_DEF_H, 520.0);
+        assert_eq!(SAMPLER_WIN_DEF_H - crate::kit::OUTPUT_PLOTS_H, 520.0);
         let prod = v178_prod();
         let seam = prod
             .find(".default_size(if is_sampler {")
