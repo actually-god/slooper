@@ -11712,13 +11712,7 @@ impl App {
             .map(|d| d.len())
             .unwrap_or_else(|| data.len());
         let out_len = data.len();
-        // v1079 (card t_9a17215d): how many OTHER audio recordings an
-        // "apply to all" would overwrite (the editor's own is the source).
-        let n_env_targets = self
-            .assets
-            .iter()
-            .filter(|a| a.path != p && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty())
-            .count();
+        let n_env_targets = self.env_apply_targets(&p).count();
         let mut env_apply_all = false;
 
         egui::Window::new(format!("Edit sample \u{2014} {aname}"))
@@ -12075,17 +12069,7 @@ impl App {
                     sample_envelope_controls::release(ui, &mut ed, auto_r);
                     sample_envelope_controls::curve(ui, &mut ed);
                     sample_envelope_controls::auto(ui, &mut ed, "auto");
-                    // v1079 (card t_9a17215d): copy THIS envelope (shape +
-                    // amounts) onto every other recording, behind the
-                    // standard confirmation (kit::confirm, the v170 seam).
-                    if ui
-                        .add_enabled(n_env_targets > 0, egui::Button::new("apply to all").small())
-                        .on_hover_text("copy this recording's envelope (attack, decay, sustain, release, curve) to every other recording \u{b7} asks first \u{b7} overwrites their own envelope settings")
-                        .on_disabled_hover_text("this is the only recording \u{2014} there is nothing else to apply the envelope to")
-                        .clicked()
-                    {
-                        env_apply_all = true;
-                    }
+                    env_apply_all = env_apply_all_button(ui, n_env_targets > 0).clicked();
                 });
                 // ---- End sample envelope.
                 ui.separator();
@@ -12136,10 +12120,7 @@ impl App {
             self.preview_asset(ai);
         }
         if env_apply_all {
-            // The values come from the COMMITTED record (this frame's edit
-            // already landed above), so the popup names what will be copied.
-            let src = self.sample_edits.get(&key).cloned().unwrap_or_default();
-            self.request_env_apply_all(&key, &aname, &src, n_env_targets);
+            self.request_env_apply_all(&key, &aname, n_env_targets);
         }
     }
 
@@ -12336,15 +12317,22 @@ impl App {
         }
     }
 
-    /// v1079 (card t_9a17215d): the ONE route from the sample editor's
-    /// "apply to all" button into `do_env_apply_all`. Standard
-    /// confirmation (v170 seam): names the count, the values and what is
-    /// overwritten; no never-warn latch (it overwrites user settings, and
-    /// sample edits are outside the project undo history).
-    pub(crate) fn request_env_apply_all(&mut self, key: &str, name: &str, src: &SampleEdit, n: usize) {
+    /// The header, editor and confirmation use the same eligibility rule.
+    fn env_apply_targets<'a>(&'a self, src: &'a Path) -> impl Iterator<Item = (usize, &'a Asset)> {
+        self.assets.iter().enumerate().filter(move |(_, a)| {
+            a.path != src && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty()
+        })
+    }
+
+    /// v1079: the shared confirmation (v170 seam) names the count, the
+    /// values and what is overwritten. No never-warn latch: sample edits
+    /// are outside the project undo history.
+    pub(crate) fn request_env_apply_all(&mut self, key: &str, name: &str, n: usize) {
         if self.pending_confirm.is_some() {
             return;
         }
+        // Capture the committed record after any edits from this frame.
+        let src = self.sample_edits.get(key).cloned().unwrap_or_default();
         let f = |o: Option<f32>, unit: &str, dec: usize| match o {
             Some(x) => format!("{x:.dec$}{unit}"),
             None => "auto".to_string(),
@@ -12394,13 +12382,7 @@ impl App {
     /// never reads them), so no buffer is re-rendered; a target left with
     /// no edit at all (identity) drops its record like `se_apply` does.
     pub(crate) fn do_env_apply_all(&mut self, src: &std::path::Path, env: &EnvCopy) {
-        let targets: Vec<(usize, String)> = self
-            .assets
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| {
-                a.path != src && a.pattern.is_none() && a.automation.is_none() && !a.data.is_empty()
-            })
+        let targets: Vec<(usize, String)> = self.env_apply_targets(src)
             .map(|(i, a)| (i, a.path.to_string_lossy().into_owned()))
             .collect();
         let n = targets.len();
@@ -31575,6 +31557,15 @@ fn se_paint_fade(
         );
     }
     egui::pos2(x0 + span * 0.5, gain_y(curve.gain(0.5)))
+}
+
+const ENV_APPLY_ALL_HELP: &str = "copy this recording's envelope (attack, decay, sustain, release, curve) to every other recording \u{b7} asks first \u{b7} overwrites their own envelope settings";
+
+/// Both surfaces use the same bulk envelope action and disabled reason.
+fn env_apply_all_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    ui.add_enabled(enabled, egui::Button::new("apply to all").small())
+        .on_hover_text(ENV_APPLY_ALL_HELP)
+        .on_disabled_hover_text("this is the only recording \u{2014} there is nothing else to apply the envelope to")
 }
 
 /// Both surfaces use the same sample Reset affordance; their labels differ
@@ -102146,7 +102137,8 @@ mod tests {
             ("sampler attack trim (shared with the header)", "sample_header_tools::attack_skip(", 1),
             ("sampler tail trim (shared with the header)", "sample_header_tools::tail_cut(", 1),
             ("shared export name and button (v1149)", "sample_header_tools::export_controls(", 1),
-            ("local button: env apply-to-all (v1079)", concat!("egui::Bu", "tton::new("), 1),
+            ("buttons now use shared renderers", concat!("egui::Bu", "tton::new("), 0),
+            ("envelope: apply to all (shared with the header)", concat!("env_apply_all_", "button("), 1),
             ("sample Reset button (shared with the header)", concat!("sample_reset_", "button("), 1),
             ("canvas gesture surface (ONE allocated response)", "egui::Sense::click_and_drag()", 1),
         ] {

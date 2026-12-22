@@ -25,6 +25,7 @@ enum ToolDraw {
     /// Draw against the edit record; changes go through the shared commit path.
     Edit(fn(&mut Ui, &mut SampleEdit) -> Response),
     EnvelopeAdsr,
+    EnvelopeApplyAll,
     /// Playback is an action, not a sample edit.
     Audition,
     Export,
@@ -112,6 +113,13 @@ pub(super) const TOOLS: &[Tool] = &[
         help: "Restore the recording's automatic envelope",
         width: None,
         draw: ToolDraw::Edit(|ui, ed| super::sample_envelope_controls::auto(ui, ed, "env auto")),
+    },
+    Tool {
+        id: "envelope_apply_all",
+        label: "Apply to all",
+        help: super::ENV_APPLY_ALL_HELP,
+        width: None,
+        draw: ToolDraw::EnvelopeApplyAll,
     },
     Tool {
         id: "audition",
@@ -569,6 +577,14 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
                 let r = adsr_popup(ui, &mut ed, &app.assets[asset].data, app.sample_rate, key);
                 (r, Some(ed))
+            }
+            ToolDraw::EnvelopeApplyAll => {
+                let targets = app.env_apply_targets(&app.assets[asset].path).count();
+                let r = super::env_apply_all_button(ui, targets > 0);
+                if r.clicked() {
+                    app.request_env_apply_all(key, asset_name, targets);
+                }
+                (r, None)
             }
             ToolDraw::Audition => {
                 let r = audition_button(ui, app, asset, key);
