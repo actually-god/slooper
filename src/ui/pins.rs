@@ -122,3 +122,4 @@
 #[path = "v1206_sample_ruler_tests.rs"] mod v1206_sample_ruler_pins;
 #[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
 #[path = "v1209_galley_probe_tests.rs"] mod v1209_galley_probe_pins;
+#[path = "v1211_header_envelope_copy_tests.rs"] mod v1211_header_envelope_copy_pins;
