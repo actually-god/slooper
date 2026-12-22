@@ -126,6 +126,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Setting the quantize or snap grid from MCP (or opening a project) now takes effect even when a custom 1/N fraction is picked.** `settings.set q_sub / snap_sub / auto_snap_sub` and project load used to be swallowed by the custom pick. A project now also remembers its custom quantize/snap fraction and brings it back on any machine.
 - **Theme overlays now see the real parameter rows.** A theme reading the plugin-parameter rows got the wrong track, a row number instead of the row type, and a value of 0 every time. Each row now reports its owning track, whether it is a slider or a picker, and its current value.
 - **Theme PNG images no longer vanish after one frame.** An `image` primitive or `chrome.src` picture in a user theme painted for a single frame and then disappeared (and the flat-fill fallback never kicked in). The theme now keeps each uploaded texture alive for as long as the theme is active.
 - **The Analog theme's jack plates no longer show through windows dragged over the mixer.** With the Analog theme, a window floated over the mixer (or the master section or a parameters window) used to have the mixer's jack-plate sockets, meters and fader dressing painted on top of it. That dressing now sits in its own window's layer, so windows above it cover it and windows below it do not hide it.
