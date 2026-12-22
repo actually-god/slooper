@@ -236,6 +236,29 @@ deprecated as a user-facing effect: the stock Compressor's `ext sc` +
 so saved chains load. Its detector takes `max(|input|, depth × |sc|)`,
 i.e. key-only ducking at `depth = 1`.
 
+## Host key duck for keyless scripts (v1214)
+
+A scripted insert without its own key path can let a sidechain source
+push the insert toward dry. The setting belongs to the slot: `0` is off
+(the original wet output is bit-exact), and `1` allows the full dry
+signal through under a full-strength key. The same blend is applied to
+each channel using that slot's input, not the track's untouched input.
+The effect still runs, so its tails keep advancing while ducked.
+
+The detector follows the absolute mono key (clamped at unity) with a
+5 ms attack and 140 ms release. It uses the slot's own mixer picks if
+present, otherwise the track's SC row. Silent keys release the duck;
+muted source tracks still key under the existing tap law. Project and
+stem exports use the same detector with the sample-aligned offline key
+(the live bus still delivers the key one callback later).
+
+The optional `sc_duck_amount` lives on the saved scripted chain slot;
+old projects load with it off. Compressor, limiter, multiband, vfilter,
+delay, vocoder, and the legacy Sidechain Compressor keep their native
+key behavior. Unknown scripts with a key-capable callback are also left
+in charge of their key; no script ABI changes. Hosted plugins and the
+master chain are unchanged.
+
 ## Offline mirror
 
 `render_tracks` exports with the same tap law: source rows are held

@@ -372,6 +372,9 @@ pub enum ChainSave {
         /// feed). Additive key — old files load empty.
         #[serde(default)]
         sc_srcs: Vec<u8>,
+        /// Host wet-to-dry key amount (0–1). Old projects stay off.
+        #[serde(default, skip_serializing_if = "sc_duck_off")]
+        sc_duck_amount: f32,
     },
     /// In-process hosted plugin (VST2/VST3/CLAP).
     Vst {
@@ -405,6 +408,10 @@ pub enum ChainSave {
         #[serde(default)]
         sc_srcs: Vec<u8>,
     },
+}
+
+fn sc_duck_off(amount: &f32) -> bool {
+    *amount == 0.0
 }
 
 /// v189 (MIX-SC-1): slot source mask → persisted sorted index list.
@@ -1819,6 +1826,7 @@ impl Config {
                                 // v189: legacy rows never carried a
                                 // per-slot feed (track-level only).
                                 sc_srcs: Vec::new(),
+                                sc_duck_amount: 0.0,
                                 stem: f.stem.clone(),
                                 params: f.params.clone(),
                             })
@@ -3122,11 +3130,27 @@ mod tests {
             params: vec![],
             bypass: true,
             sc_srcs: Vec::new(),
+            sc_duck_amount: 0.0,
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { bypass, .. } => assert!(bypass, "fx variant round-trips too"),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn v1214_host_key_duck_additive_chain_save() {
+        let old = serde_json::json!({"type":"fx", "stem":"overdrive", "sc_srcs":[7]});
+        let saved: ChainSave = serde_json::from_value(old.clone()).unwrap();
+        let off = serde_json::to_value(saved).unwrap();
+        assert!(off.get("sc_duck_amount").is_none(), "legacy off stays sparse");
+
+        let mut on = old;
+        on["sc_duck_amount"] = 0.625.into();
+        let saved: ChainSave = serde_json::from_value(on).unwrap();
+        let serialized = serde_json::to_value(saved).unwrap();
+        assert_eq!(serialized["sc_duck_amount"], 0.625, "preserve the slot amount");
+        assert_eq!(serialized["sc_srcs"], serde_json::json!([7]));
     }
 
     /// v189 (MIX-SC-1): the per-consumer sidechain source list persists
@@ -3165,6 +3189,7 @@ mod tests {
             params: vec![],
             bypass: false,
             sc_srcs: vec![0, 40],
+            sc_duck_amount: 0.0,
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { sc_srcs, .. } => assert_eq!(sc_srcs, vec![0, 40], "fx variant too"),
