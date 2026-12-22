@@ -1,5 +1,6 @@
 //! The kit add action must stay in the preset row, outside the list's clip.
 use super::tests::{headless_app, test_time};
+use super::v1093_native_synth_scroll_pins::{painted_thumb, probe, Kind};
 use super::*;
 
 fn frame(
@@ -81,14 +82,32 @@ fn v1086_add_pad_fits_and_works_in_kit_toolbar() {
             app.request_float_rect(idx, r);
             screen
         } else {
-            egui::vec2(500.0, 430.0)
+            egui::vec2(SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H)
         };
         for _ in 0..3 { frame(&mut app, &ctx, screen, vec![]); }
         let [x, y, w, h] = win_rect(&app, idx);
         let outer = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
         assert!((outer.size() - expected).length() < 2.0,
             "{case}: fixture must actually exercise {expected:?}: {outer:?}");
-        let shapes = frame(&mut app, &ctx, screen, vec![]);
+        let mut shapes = frame(&mut app, &ctx, screen, vec![]);
+        if case == "min" {
+            // The new plots take vertical space, not room out of the kit
+            // toolbar itself. At this height reach it through the real bar.
+            let (center, _) = probe(&ctx, Kind::Synth);
+            let (_, size) = ctx.data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(egui::Id::new(SYNTH_SCROLL_EXTENT)))
+                .expect("minimum window scroll extent");
+            let view = egui::Rect::from_center_size(center, size);
+            let start = painted_thumb(&shapes, view, 1).expect("overflow has a vertical thumb").center();
+            let end = egui::pos2(start.x, view.bottom() + 10.0);
+            let primary = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            frame(&mut app, &ctx, screen, vec![egui::Event::PointerMoved(start)]);
+            frame(&mut app, &ctx, screen, vec![primary(start, true)]);
+            frame(&mut app, &ctx, screen, vec![egui::Event::PointerMoved(end)]);
+            shapes = frame(&mut app, &ctx, screen, vec![primary(end, false)]);
+            assert!(probe(&ctx, Kind::Synth).1.y > 0.0, "scroll reached the kit row");
+        }
         let point = toolbar_target(&shapes, outer, case);
         let before = app.kit(0).len();
         frame(&mut app, &ctx, screen, vec![egui::Event::PointerMoved(point)]);

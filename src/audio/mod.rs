@@ -12787,6 +12787,14 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         out
     }
 
+    /// Feed real RT blocks to the UI tap without opening an audio device.
+    #[allow(clippy::type_complexity)] // same timestamped MIDI queue as process_block
+    pub(crate) fn test_synth_pump(e: &Arc<Engine>, block_frames: usize) -> impl FnMut(&mut Vec<(u32, Vec<u8>)>) {
+        let mut proc = v117_proc(e);
+        let io = V117Io { out: vec![0.0; block_frames] };
+        move |events| proc.process_block(block_frames, events, &io)
+    }
+
     fn v1213_fm_registry() -> crate::synth::Registry {
         let dir = std::env::temp_dir().join(format!("sp-v1213-fm-{}", std::process::id()));
         crate::synth::Registry::open(dir)
@@ -15608,6 +15616,9 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         assert_eq!(calls, 2, "RT-harness proc construction sites");
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::test_synth_pump;
 
 #[cfg(test)]
 // Drive exactly one queued project publish without opening an audio device.
