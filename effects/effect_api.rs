@@ -774,3 +774,187 @@ pub mod dsp {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// OPTIONAL LEVEL HISTORY — read-only effect visualizers (not a C ABI).
+// ---------------------------------------------------------------------------
+#[allow(dead_code)]
+pub mod level_history {
+    //! Keep a [`History`] in each effect instance and a matching [`PeakCapture`]
+    //! in its audio-thread-only state. In `process`, compute the audible output
+    //! as usual, then pass the already-computed levels to `record`. Never use
+    //! metered data to drive DSP. For stereo pass `max(abs(L), abs(R))`.
+    //!
+    //! On the GUI thread, arm with `set_open(true)` once the instance pointer
+    //! is available in `draw`, and disarm in `gui_destroy`. Borrow only the
+    //! `History` field through the raw instance pointer; on the audio side take
+    //! mutable references only to the separate DSP/producer fields, not to the
+    //! entire instance while the GUI may be reading the shared field.
+    //!
+    //! `snapshot` and drawing are GUI work. Neither holds up the sole audio
+    //! producer; history follows processed samples, not the paint rate. When
+    //! no audio frames run the plot stays still. No state crosses the C ABI.
+
+    use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+
+    /// 20 ms per bucket, 3 seconds of audio history at any sample rate.
+    pub const BUCKET_MS: u32 = 20;
+    pub const CAPACITY: usize = 150;
+
+    /// One frame of measurements on input; one bucket of maxima on output.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    pub struct Peaks {
+        pub input: f32,
+        pub output: f32,
+        /// External key amplitude, or zero if the effect has no key.
+        pub key: f32,
+        /// Positive attenuation in dB from the gain computer, before makeup
+        /// and dry/wet mix. Pass zero if there is no gain reduction.
+        pub gain_reduction_db: f32,
+    }
+
+    #[inline]
+    fn finite_magnitude(sample: f32) -> f32 {
+        if sample.is_finite() { sample.abs() } else { 0.0 }
+    }
+
+    struct Bucket {
+        stamp: AtomicU64,
+        session: AtomicU64,
+        peaks: [AtomicU32; 4],
+    }
+
+    impl Bucket {
+        const fn new() -> Self {
+            Self { stamp: AtomicU64::new(0), session: AtomicU64::new(0), peaks: [const { AtomicU32::new(0) }; 4] }
+        }
+
+        fn write(&self, stamp: u64, session: u64, peaks: Peaks) {
+            // A reader that sees *any* replacement data synchronizes with
+            // this fence and cannot see the old stamp on its second read.
+            self.stamp.store(0, Relaxed);
+            fence(Release);
+            self.session.store(session, Relaxed);
+            for (dst, value) in self.peaks.iter().zip([peaks.input, peaks.output, peaks.key, peaks.gain_reduction_db]) {
+                dst.store(value.to_bits(), Relaxed);
+            }
+            self.stamp.store(stamp, Release);
+        }
+
+        fn read(&self, stamp: u64, session: u64) -> Option<Peaks> {
+            if self.stamp.load(Acquire) != stamp || self.session.load(Relaxed) != session {
+                return None;
+            }
+            let [input, output, key, gain_reduction_db] = self.peaks.each_ref().map(|v| f32::from_bits(v.load(Relaxed)));
+            fence(Acquire);
+            (self.stamp.load(Relaxed) == stamp).then_some(Peaks { input, output, key, gain_reduction_db })
+        }
+    }
+
+    /// Fixed storage shared between a single GUI controller and the instance's
+    /// single audio producer. Starts closed. The consumer never owns a slot.
+    pub struct History {
+        // Odd = open. Count both transitions so close/reopen is observable
+        // even if there were no process calls while the window was closed.
+        session: AtomicU64,
+        head: AtomicU64,
+        buckets: [Bucket; CAPACITY],
+    }
+
+    impl Default for History {
+        fn default() -> Self { Self::new() }
+    }
+
+    impl History {
+        pub const fn new() -> Self {
+            Self {
+                session: AtomicU64::new(0),
+                head: AtomicU64::new(0),
+                buckets: [const { Bucket::new() }; CAPACITY],
+            }
+        }
+
+        /// GUI thread only. Repeating the current state does not reset it.
+        pub fn set_open(&self, open: bool) {
+            let session = self.session.load(Relaxed);
+            if (session & 1 != 0) != open {
+                self.session.store(session.wrapping_add(1), Relaxed);
+            }
+        }
+
+        fn slot(&self, stamp: u64) -> &Bucket {
+            &self.buckets[(stamp % CAPACITY as u64) as usize]
+        }
+
+        fn publish(&self, session: u64, peaks: Peaks) {
+            let stamp = self.head.load(Relaxed).wrapping_add(1);
+            self.slot(stamp).write(stamp, session, peaks);
+            self.head.store(stamp, Release);
+        }
+
+        /// GUI thread only. Completed buckets, oldest first, no padding.
+        /// Concurrent overwrites can shorten the snapshot, but not mix
+        /// channels, reorder time or surface a bucket from an old session.
+        pub fn snapshot(&self) -> Vec<Peaks> {
+            let session = self.session.load(Relaxed);
+            let mut frames = Vec::new();
+            if session & 1 == 0 {
+                return frames;
+            }
+            let head = self.head.load(Acquire);
+            for stamp in ((head.saturating_sub(CAPACITY as u64 - 1)).max(1)..=head).rev() {
+                let Some(peaks) = self.slot(stamp).read(stamp, session) else { break };
+                frames.push(peaks);
+            }
+            frames.reverse();
+            frames
+        }
+    }
+
+    /// Per-instance, audio-thread-only peak accumulator. Create once at the
+    /// same sample rate as the effect, and use with exactly one `History`.
+    pub struct PeakCapture {
+        session: u64,
+        bucket_samples: u32,
+        remaining: u32,
+        peaks: Peaks,
+    }
+
+    impl PeakCapture {
+        pub fn new(sample_rate: f64) -> Self {
+            let sr = if sample_rate.is_finite() && sample_rate > 0.0 { sample_rate } else { 48_000.0 };
+            let bucket_samples = ((sr * (f64::from(BUCKET_MS) / 1000.0)).round() as u32).max(1);
+            Self { session: 0, bucket_samples, remaining: bucket_samples, peaks: Peaks::default() }
+        }
+
+        /// Call once per processed sample/frame, not once per stereo channel.
+        /// While closed this is one atomic load and branch; while open only
+        /// the producer's local peaks and fixed atomic storage are touched.
+        #[inline]
+        pub fn record(&mut self, history: &History, sample: Peaks) {
+            let session = history.session.load(Relaxed);
+            if session & 1 == 0 { return }
+            if self.session != session {
+                self.session = session;
+                self.remaining = self.bucket_samples;
+                self.peaks = Peaks::default();
+            }
+            self.peaks.input = self.peaks.input.max(finite_magnitude(sample.input));
+            self.peaks.output = self.peaks.output.max(finite_magnitude(sample.output));
+            self.peaks.key = self.peaks.key.max(finite_magnitude(sample.key));
+            if sample.gain_reduction_db.is_finite() {
+                self.peaks.gain_reduction_db = self.peaks.gain_reduction_db.max(sample.gain_reduction_db);
+            }
+            self.remaining -= 1;
+            if self.remaining == 0 {
+                // A close racing this call may finish an in-flight write;
+                // its session tag makes it invisible to the next editor.
+                if history.session.load(Relaxed) == session {
+                    history.publish(session, self.peaks);
+                }
+                self.remaining = self.bucket_samples;
+                self.peaks = Peaks::default();
+            }
+        }
+    }
+}

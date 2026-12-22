@@ -40,6 +40,10 @@ pub use api::{
     SLOOPER_UNIT_TIMES,
 };
 
+#[cfg(test)]
+#[path = "fx/v1215_level_history_tests.rs"]
+mod v1215_level_history_tests;
+
 /// Param count cap mirrors the ABI (RT param snapshots are fixed-size).
 pub const MAX_PARAMS: usize = SLOOPER_MAX_PARAMS;
 /// Effects per loop chain (bounds the RT snapshot arrays).
