@@ -8518,12 +8518,11 @@ impl App {
         let Some(stem) = stem else {
             return;
         };
-        let inst = self.fx_live[i].get(row).cloned().flatten();
-        let desc = self.fx_registry.desc(&stem).cloned();
-        let (Some(inst), Some(desc)) = (inst, desc) else {
+        let Some(inst) = self.fx_live[i].get(row).cloned().flatten() else {
             return;
         };
-        let gui = self.fx_registry.gui(&stem);
+        let desc = inst.editor_desc().clone();
+        let gui = inst.editor_gui();
         self.fx_editor = Some(Box::new(crate::fxgui::FxEditor::new(
             i,
             row,
