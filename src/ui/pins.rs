@@ -111,3 +111,8 @@
 #[path = "v1189_route_hover_tests.rs"] mod v1189_route_hover_pins;
 #[path = "v1192_reserved_f9_tests.rs"] mod v1192_reserved_f9_pins;
 #[path = "v1188_tempo_hover_tests.rs"] mod v1188_tempo_hover_pins;
+#[path = "v1193_clip_drag_tests.rs"] mod v1193_clip_drag_pins;
+#[path = "v1202_mixer_galley_tests.rs"] mod v1202_mixer_galley_pins;
+#[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
+#[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
+#[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
