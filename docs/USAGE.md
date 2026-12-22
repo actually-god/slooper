@@ -264,17 +264,16 @@ either **docked** into a screen edge or a **free-floating** window:
   ghost still predicts the exact slot you land in, the setting survives
   restarts, and it rides window-layout templates.
 - **Corner map (on the dock).** While windows are docked on two or more
-  edges, a small chip sits in each corner of the dock area. It reads the
-  corner and the winning strip: `TL·L` = top-left, left strip (L / R / B /
-  T = left / right / bottom / top). With the defaults you see `TL·L`,
-  `TR·R`, `BL·L`, `BR·R`. Hover a chip and it names where to change it:
-  "Set it in the Windows menu, "dock corners"." Chips are paint and hover
-  only — clicks pass through to the window header under them — and they
-  vanish when fewer than two edges hold a docked window. One limit: the
-  two "pinwheel" setups (all four corners owned by the next strip around)
-  cannot be built from nested panels, so one corner falls back to the
-  default owner. That chip's hover adds "Your pick (…) is overridden
-  here", and the toggle's hover mentions the fallback too.
+  edges, small chips label the corners of the dock area. `TL·L` means
+  top-left, left strip (L / R / B / T = left / right / bottom / top).
+  Chips yield to floating windows and Asset Rack text. Hover a visible
+  chip to find the **dock corners** control in the **Windows** menu.
+  Chips are paint and hover only; clicks pass through to the window
+  header underneath. They vanish when fewer than two edges hold a docked
+  window. One limit: the two "pinwheel" setups (all four corners owned by
+  the next strip around) cannot be built from nested panels, so one corner
+  falls back to the default owner. That chip's hover adds "Your pick (…)
+  is overridden here", and the toggle's hover mentions the fallback too.
   (Code: `src/ui.rs` `corner_toggle`, `corner_map_pass`; pins
   `v344_sixteen_corner_configs_realize_their_owner`,
   `v344_corner_map_labels_the_effective_owner`,
