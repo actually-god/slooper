@@ -116,3 +116,7 @@
 #[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
 #[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
+#[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
+#[path = "v1197_hosted_preset_tests.rs"] mod v1197_hosted_preset_pins;
+#[path = "v1206_sample_ruler_tests.rs"] mod v1206_sample_ruler_pins;
+#[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;

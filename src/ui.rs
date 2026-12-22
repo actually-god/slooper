@@ -3247,6 +3247,9 @@ pub struct App {
     /// binding tables; docs/UNDO-DESIGN.md).
     hist: crate::history::History<ProjSnap>,
     assets: Vec<Asset>,
+    // Only set by a rack drag. egui owns the payload and its lifetime;
+    // keep its context so asset-table edits can remap the in-flight index.
+    rack_asset_drag_ctx: Option<egui::Context>,
     /// v245: waveform thumbnails keyed by (asset, cols) in a bounded LRU
     /// (cleared on structural edits; a data edit drops that asset's variants).
     wave: WaveCache,
@@ -3855,22 +3858,19 @@ pub struct App {
     kit_presets: Vec<String>,
     kit_presets_ready: bool,
     synth_presets_for: String,
-    /// v60: factory program list shown by the parameter bar + the plugin
-    /// name it was cached from (same refresh pattern as `params_presets`).
-    /// Empty when the backend/plugin reports no programs — then the row
-    /// is not painted at all (no dead chrome).
+    /// The live entry that supplied both factory preset snapshots. A weak
+    /// reference distinguishes replacements without keeping the plugin alive.
+    params_factory_for: Option<std::sync::Weak<dyn crate::vsthost::StageEntry>>,
+    /// Factory programs; empty when there is no choice to show.
     params_programs: Vec<String>,
-    params_programs_for: String,
     /// v62: ctx time the parameters window may next re-read the plugin's
     /// LIVE factory program (editor-side-change sync, ~1 s throttle).
     params_prog_sync_at: f64,
     /// v67: throttle for the plugin-side preset-load report pump.
     params_preset_sync_at: f64,
-    /// v79: discovered host-loadable presets for the entry the PARAMETERS
-    /// window shows (cached per entry name — plugin code runs once, like
-    /// the v60 program snapshot).
+    /// Discovered CLAP presets for the live entry. The backend memoizes
+    /// discovery, so revisiting an entry does not run plugin discovery again.
     params_preset_locs: Vec<crate::vsthost::PresetLocation>,
-    params_preset_locs_for: String,
     /// v62: per-track selected VST2 factory program (-1 = none). Seeded
     /// from config, pushed by the PARAMETERS combo, captured on save.
     track_synth_program: Vec<i32>,
@@ -4524,6 +4524,7 @@ impl App {
             arr: Arrangement::new(),
             hist: Default::default(),
             assets: Vec::new(),
+            rack_asset_drag_ctx: None,
             wave: WaveCache::default(),
             px_per_sec: ZOOM_DEFAULT,
             drag_clip: None,
@@ -4802,12 +4803,11 @@ impl App {
             kit_presets: Vec::new(),
             kit_presets_ready: false,
             synth_presets_for: String::new(),
+            params_factory_for: None,
             params_programs: Vec::new(),
-            params_programs_for: String::new(),
             params_prog_sync_at: 0.0,
             params_preset_sync_at: 0.0,
             params_preset_locs: Vec::new(),
-            params_preset_locs_for: String::new(),
             track_synth_program: (0..MAX_LOOPS)
                 .map(|t| cfg.track_synth_programs.get(t).copied().unwrap_or(-1))
                 .collect(),
@@ -7707,14 +7707,17 @@ impl App {
                     crate::presetbar::PresetBarAction::Reset => {}
                 }
             }
-            // Factory programs are separate from the CLAP preset-load
-            // extension below. The selector is shown for instruments and
-            // chain FX only when the backend reports more than one program.
-            if self.params_programs_for != entry.name() {
-                let nm = entry.name().to_string();
-                self.params_programs_for = nm.clone();
+            // Factory metadata belongs to the live entry, unlike the named
+            // user preset store above. Compare allocation addresses without
+            // upgrading the old entry or allocating a key on every paint.
+            let can_pl = entry.supports_preset_load();
+            if !self.params_factory_for.as_ref().is_some_and(|cached| {
+                std::ptr::addr_eq(cached.as_ptr(), Arc::as_ptr(entry))
+            }) {
                 let ps = entry.programs();
                 self.params_programs = if ps.len() > 1 { ps } else { Vec::new() };
+                self.params_preset_locs = if can_pl { entry.preset_locations() } else { Vec::new() };
+                self.params_factory_for = Some(Arc::downgrade(entry));
             }
             if !self.params_programs.is_empty() {
                 // v62: the plugin may change its program INSIDE its own
@@ -7848,13 +7851,6 @@ impl App {
             }
             // CLAP preset-load support exposes discovered presets and a
             // file picker. Both use the entry's loader and echo the verdict.
-            // The window refreshes its list when the display name changes;
-            // the CLAP entry itself memoizes discovery under the loader lock.
-            let can_pl = entry.supports_preset_load();
-            if can_pl && self.params_preset_locs_for != entry.name() {
-                self.params_preset_locs_for = entry.name().to_string();
-                self.params_preset_locs = entry.preset_locations();
-            }
             if can_pl {
                 let locs = self.params_preset_locs.clone();
                 let mut pick_loc: Option<usize> = None;
@@ -9300,73 +9296,37 @@ impl App {
         }
     }
 
+    /// Samplers address these settings by the same asset index as their PCM.
+    fn sampler_asset_edits(&self) -> crate::synth::SamplerAssetEdits {
+        let edits = self.assets.iter().map(|a| self.sample_edits.get(a.path.to_string_lossy().as_ref()));
+        crate::synth::SamplerAssetEdits {
+            loops: Arc::new(edits.clone().map(|e| e.map(|e| crate::synth::HostLoop {
+                on: e.loop_on,
+                start_ms: e.loop_start_ms,
+                end_ms: e.loop_end_ms,
+                xf_curve: e.loop_xf_curve,
+            }).unwrap_or_default()).collect()),
+            trims: Arc::new(edits.clone().map(|e| e.map(|e| crate::synth::HostTrim {
+                attack_ms: e.attack_offset_ms,
+                tail_ms: e.tail_cut_ms,
+            }).unwrap_or_default()).collect()),
+            envs: Arc::new(edits.map(|e| e.map(|e| crate::synth::HostEnv {
+                attack_ms: e.env_attack_ms,
+                decay_ms: e.env_decay_ms,
+                sustain: e.env_sustain,
+                release_ms: e.env_release_ms,
+                curve: e.env_curve,
+            }).unwrap_or_default()).collect()),
+        }
+    }
+
     fn push_project(&mut self) {
         let table: Arc<Vec<Arc<[f32]>>> =
             Arc::new(self.assets.iter().map(|a| a.data.clone()).collect());
-        // v187 (card t_d1583352): loop regions ride the same push —
-        // sample edits are path-keyed, the sampler host table is
-        // id-indexed (ids ARE table indices). Loop settings publish
-        // BEFORE the asset snapshot, so a script may briefly read new
-        // regions over old buffers — the host clamps every region to
-        // the loaded buffer (`v187_sampler_loop_wrap_math_is_sample_exact`).
-        {
-            let loops: Arc<Vec<crate::synth::HostLoop>> = Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| {
-                        self.sample_edits
-                            .get(&a.path.to_string_lossy().into_owned())
-                            .map(|e| crate::synth::HostLoop {
-                                on: e.loop_on,
-                                start_ms: e.loop_start_ms,
-                                end_ms: e.loop_end_ms,
-                                xf_curve: e.loop_xf_curve,
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            );
-            crate::synth::set_host_loops(loops);
-            // v190 (card t_22ddd221): attack/tail trims ride the same
-            // push (same id-indexing rule; host_load_loop folds the trim
-            // window into the loop region, so the two tables move
-            // together — `v190_sampler_loop_wraps_inside_trim_window`).
-            let trims: Arc<Vec<crate::synth::HostTrim>> = Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| {
-                        self.sample_edits
-                            .get(&a.path.to_string_lossy().into_owned())
-                            .map(|e| crate::synth::HostTrim {
-                                attack_ms: e.attack_offset_ms,
-                                tail_ms: e.tail_cut_ms,
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            );
-            crate::synth::set_host_trims(trims);
-            // v442 (card t_64880107): the per-recording envelope table
-            // rides the same push (same id-indexing rule, v63 snapshot).
-            let envs: Arc<Vec<crate::synth::HostEnv>> = Arc::new(
-                self.assets
-                    .iter()
-                    .map(|a| {
-                        self.sample_edits
-                            .get(&a.path.to_string_lossy().into_owned())
-                            .map(|e| crate::synth::HostEnv {
-                                attack_ms: e.env_attack_ms,
-                                decay_ms: e.env_decay_ms,
-                                sustain: e.env_sustain,
-                                release_ms: e.env_release_ms,
-                                curve: e.env_curve,
-                            })
-                            .unwrap_or_default()
-                    })
-                    .collect(),
-            );
-            crate::synth::set_host_envs(envs);
-        }
+        let edits = self.sampler_asset_edits();
+        crate::synth::set_host_loops(edits.loops);
+        crate::synth::set_host_trims(edits.trims);
+        crate::synth::set_host_envs(edits.envs);
         let arr = Arc::new(self.arr.clone());
         let len = self.total_len();
         self.backend.cmd(Cmd::SetProject {
@@ -11812,19 +11772,14 @@ impl App {
                 let t_of = |x: f32| ((x - rect.min.x) as f64 / rect.width() as f64) * domain;
                 let mid = (rect.min.y + rect.max.y) * 0.5;
                 let half = (rect.height() * 0.5 - 2.0).max(3.0);
-                // seconds grid
+                // seconds grid: the faint time marks stay under the waveform,
+                // but their seconds captions carry a canvas-coloured patch so
+                // loud full-scale columns cannot paint through the glyphs.
                 for gi in 1..8 {
                     let gx = rect.min.x + rect.width() * gi as f32 / 8.0;
                     p.line_segment(
                         [egui::pos2(gx, rect.min.y), egui::pos2(gx, rect.max.y)],
                         egui::Stroke::new(1.0, COL_SE_GRID_LINE),
-                    );
-                    p.text(
-                        egui::pos2(gx + 2.0, rect.max.y - 8.0),
-                        egui::Align2::LEFT_CENTER,
-                        se_seconds(domain * gi as f64 / 8.0 / sr),
-                        egui::FontId::proportional(crate::kit::RULER_NUM_PX),
-                        crate::kit::legible(ui.visuals(), crate::kit::RULER_NUM),
                     );
                 }
                 // waveform: min/max column per pixel, peak-normalized like the
@@ -11886,6 +11841,18 @@ impl App {
                 } else {
                     rect.right_top()
                 };
+                // Keep bright waveform ink out from under the ruler glyphs.
+                let ruler_tone = crate::kit::legible(ui.visuals(), crate::kit::RULER_NUM);
+                let ruler_font = egui::FontId::proportional(crate::kit::RULER_NUM_PX);
+                for gi in 1..8 {
+                    let gx = rect.min.x + rect.width() * gi as f32 / 8.0;
+                    let galley = p.layout_no_wrap(se_seconds(domain * gi as f64 / 8.0 / sr), ruler_font.clone(), ruler_tone);
+                    let label = egui::Align2::LEFT_CENTER.anchor_size(
+                        egui::pos2(gx + 2.0, rect.max.y - 8.0), galley.size(),
+                    );
+                    p.rect_filled(label, 0.0, COL_SE_CANVAS);
+                    p.galley(label.min, galley, ruler_tone);
+                }
                 // ---- stretch strip ----------------------------------------
                 p.rect_filled(strip, 0.0, COL_SE_STRIP_BG);
                 p.rect_stroke(strip, 0.0, egui::Stroke::new(1.0, crate::kit::active_palette().sep_soft), egui::StrokeKind::Inside);
@@ -14181,8 +14148,8 @@ impl App {
     /// — every layer on that note adopts the asset, a key without layers
     /// gets one (vel 127); `Empty` (the "no samples mapped" area) creates
     /// the first layer at C3. MIDI/automation assets are refused with an
-    /// echo; a stale index is refused silently
-    /// (`v90_smap_drop_rejects_non_audio_payload`). Success pushes the map
+    /// echo. Table edits remap or cancel the drag at the source; this
+    /// handler also ignores an out-of-range index. Success pushes the map
     /// to the live synth (so the next — and this, automatic — audition
     /// plays the NEW sample), persists config, and echoes.
     fn sampler_map_drop_asset(&mut self, t: usize, target: SmapDrop, a: usize) {
@@ -18320,7 +18287,7 @@ impl App {
     /// preview from `from_tick` — the one body behind the preview button,
     /// SPACE, and the start-marker re-seek (v38 R1/v96/v46 semantics
     /// unchanged; only the origin moved off tick 0).
-    fn roll_start_preview(&mut self, pat: &Pattern, from_tick: u32) {
+    fn roll_start_preview(&mut self, pat: &Pattern, from_tick: u32, meter: RollMeter) {
         // v38 R6: an empty pattern previews to silence — say so
         // instead of pretending a transport started.
         if pat.notes.is_empty() && pat.ccs.is_empty() && pat.press.is_empty() {
@@ -18376,18 +18343,9 @@ impl App {
             }
         }
         if from_tick > 0 && self.preview_playing.is_some() {
-            let at = Self::roll_pos_label(from_tick);
+            let at = meter.pos_label(from_tick);
             self.status = format!("{} \u{b7} from {at}", self.status);
         }
-    }
-
-    /// Format a roll tick using fixed 4/4 numbering. The painted ruler can
-    /// use a different meter from the clip’s start section.
-    fn roll_pos_label(tick: u32) -> String {
-        let beat_t = PPQ as u32;
-        let bar = tick / (beat_t * 4) + 1;
-        let beat = (tick % (beat_t * 4)) / beat_t + 1;
-        format!("bar {bar} beat {beat}")
     }
 
     /// v1005 (card t_0d07f605): the button-up watchdog kills gestures that
@@ -18480,9 +18438,10 @@ impl App {
             Some(r) => r,
             None => return,
         };
-        // Take the tempo from the same start-section axis as the roll ruler;
-        // fall back to the project tempo when no section was resolved.
+        // Resolve one axis for the whole roll, including the ruler's marker
+        // labels and the preview echo. Unplaced/legacy rolls keep the fallback.
         let roll_axis = self.roll_start_section(roll.edit_asset);
+        let roll_meter = roll_axis.map(|(_, meter)| meter);
         roll.pat.bpm = match roll_axis {
             Some((bpm, _)) => bpm.clamp(20, 999) as u16,
             None => self.bpm().clamp(20, 999) as u16,
@@ -18945,6 +18904,7 @@ impl App {
             self.roll_inner(
                 ui,
                 &mut roll,
+                roll_meter,
                 sec_per_beat,
                 step_sec,
                 min_len_ticks,
@@ -18979,6 +18939,7 @@ impl App {
                     app.roll_inner(
                         ui,
                         &mut roll,
+                        roll_meter,
                         sec_per_beat,
                         step_sec,
                         min_len_ticks,
@@ -19094,7 +19055,7 @@ impl App {
             // v296: the preview starts at the roll's START MARKER.
             let pat = roll.pat.clone();
             let from = roll.start_tick.min(pat.len_ticks);
-            self.roll_start_preview(&pat, from);
+            self.roll_start_preview(&pat, from, roll_meter.unwrap_or(RollMeter::FOUR_FOUR));
         }
         // v105 (pb-3): the curve-edit echo survives the audition echo —
         // "what you did · what you're hearing" in one line (placed pattern).
@@ -19164,6 +19125,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         roll: &mut PianoRoll,
+        roll_meter: Option<RollMeter>,
         sec_per_beat: f64,
         step_sec: f64,
         min_len_ticks: u32,
@@ -19189,8 +19151,8 @@ impl App {
         // paints straight through (the `body_clipped` rule).
         if !ui.available_size().is_finite() {
             return self.roll_body(
-                ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
-                preview, stop_preview, audition, placed, curve_echo,
+                ui, roll, roll_meter, sec_per_beat, step_sec, min_len_ticks, playhead, sr,
+                save, clear, preview, stop_preview, audition, placed, curve_echo,
             );
         }
         let out = crate::kit::solid_scroll(
@@ -19198,8 +19160,8 @@ impl App {
             |a| a.id_salt("roll_body_scroll").auto_shrink([false, false]),
             |ui| {
                 self.roll_body(
-                    ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
-                    preview, stop_preview, audition, placed, curve_echo,
+                    ui, roll, roll_meter, sec_per_beat, step_sec, min_len_ticks, playhead, sr,
+                    save, clear, preview, stop_preview, audition, placed, curve_echo,
                 )
             },
         );
@@ -19217,6 +19179,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         roll: &mut PianoRoll,
+        roll_meter: Option<RollMeter>,
         sec_per_beat: f64,
         step_sec: f64,
         min_len_ticks: u32,
@@ -19230,8 +19193,7 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
-        // Use the clip’s start-section meter for the ruler’s bar spacing.
-        let roll_axis = self.roll_start_section(roll.edit_asset);
+        let marker_meter = roll_meter.unwrap_or(RollMeter::FOUR_FOUR);
         // ---- toolbar ----
         // v52 R6: numeric start/end/curve edits for the selected glide
         // ("easy start and end point edits and curvature amounts").
@@ -19826,7 +19788,7 @@ impl App {
             if x > grid_x0 {
                 let beats = tt / sec_per_beat;
                 let is_beat = (beats - beats.round()).abs() < 0.01;
-                let (is_bar, bar_no) = roll_bar_at(beats, is_beat, roll_axis);
+                let (is_bar, bar_no) = roll_bar_at(beats, is_beat, roll_meter);
                 let col = if is_bar {
                     COL_ROLL_BAR_LINE
                 } else if is_beat {
@@ -20378,7 +20340,7 @@ impl App {
                     if x > grid_x0 && x < vel_lane.max.x {
                         let beats = tt / sec_per_beat;
                         let is_beat = (beats - beats.round()).abs() < 0.01;
-                        let is_bar = roll_bar_at(beats, is_beat, roll_axis).0;
+                        let is_bar = roll_bar_at(beats, is_beat, roll_meter).0;
                         painter.line_segment(
                             [
                                 egui::pos2(x, vel_lane.min.y + 1.0),
@@ -20953,7 +20915,7 @@ impl App {
                 egui::Align2::LEFT_TOP,
                 format!(
                     "start marker \u{b7} {} \u{b7} click or drag = preview plays from here",
-                    Self::roll_pos_label(roll.start_tick)
+                    marker_meter.pos_label(roll.start_tick)
                 ),
                 egui::FontId::proportional(9.0),
                 COL_VEL_HOVER_TXT,
@@ -21093,7 +21055,7 @@ impl App {
                     roll.start_tick = tk;
                     self.status = format!(
                         "start marker \u{b7} {} \u{b7} preview + SPACE play from here",
-                        Self::roll_pos_label(tk)
+                        marker_meter.pos_label(tk)
                     );
                     // Mid-play: re-seek the live preview voice to the marker.
                     if self.preview_running() && self.roll_hold.is_none() {
@@ -21782,7 +21744,7 @@ impl App {
                             roll.start_tick = tk;
                             self.status = format!(
                                 "start marker \u{b7} {} \u{b7} release, then preview or SPACE",
-                                Self::roll_pos_label(tk)
+                                marker_meter.pos_label(tk)
                             );
                         }
                     }
@@ -22440,7 +22402,7 @@ impl App {
     /// single-section map or no matching clip (project BPM and 4/4 fallback).
     /// Use that one meter across the roll, including for a straddling clip
     /// (`v1177_roll_uses_start_meter_past_the_next_section_boundary`).
-    fn roll_start_section(&self, asset: Option<u32>) -> Option<(u32, f64)> {
+    fn roll_start_section(&self, asset: Option<u32>) -> Option<(u32, RollMeter)> {
         let asset = asset?;
         let cm = self.tempo_compiled()?;
         let sel = (self.sel_clips.len() == 1).then(|| self.sel_clips[0]);
@@ -22459,7 +22421,7 @@ impl App {
         })?;
         let k = cm.section_at_sample(pos);
         let (num, den, _) = cm.meter_of(k);
-        Some((cm.bpm_at(pos), num as f64 * 4.0 / den.max(1) as f64))
+        Some((cm.bpm_at(pos), RollMeter::new(num, den)))
     }
 
     /// v64 (S10): open the piano roll, or — when it is already open —
@@ -26456,6 +26418,19 @@ impl App {
         }
     }
 
+    fn start_rack_asset_drag(&mut self, response: &egui::Response, index: usize) {
+        response.dnd_set_drag_payload(index);
+        self.rack_asset_drag_ctx = Some(response.ctx.clone());
+    }
+
+    fn cancel_rack_asset_drag(&mut self) {
+        if let Some(ctx) = self.rack_asset_drag_ctx.take() {
+            if egui::DragAndDrop::has_payload_of_type::<usize>(&ctx) {
+                egui::DragAndDrop::clear_payload(&ctx);
+            }
+        }
+    }
+
     /// Remove an asset from the project: its clips go with it, and the
     /// index-keyed clip ids shift down to follow the table.
     fn remove_asset_at(&mut self, k: usize) {
@@ -26477,6 +26452,14 @@ impl App {
             }
         }
         self.assets.remove(k);
+        // Remap the shared rack payload before any drop target can read it.
+        if let Some(ctx) = &self.rack_asset_drag_ctx {
+            match egui::DragAndDrop::payload::<usize>(ctx).as_deref() {
+                Some(&index) if index == k => self.cancel_rack_asset_drag(),
+                Some(&index) if index > k => egui::DragAndDrop::set_payload(ctx, index - 1),
+                _ => {}
+            }
+        }
         self.assets_gen = self.assets_gen.wrapping_add(1);
         // v51: asset ids ARE table indices — every live key map's packed
         // ids shift with this removal. Re-push all maps (paths are the
@@ -27129,6 +27112,7 @@ impl App {
             }
             self.rebuild_master_fx();
         }
+        self.cancel_rack_asset_drag(); // the replacement table has no index correspondence
         self.assets = assets;
         self.assets_gen = self.assets_gen.wrapping_add(1);
         // v50 R1: re-apply this project's per-sample edit settings.
@@ -27656,39 +27640,21 @@ impl App {
         self.export_job = ExportJob::Rendering { id, target };
     }
 
-    /// Publish the current GUI tables before starting any export scope.
-    /// This gives the worker an initial view without waiting for the manager
-    /// queue (`v351_export_snapshot_mirrors_the_live_state`). The returned
-    /// engine is shared, not a frozen snapshot: older queued SetProject
-    /// commands can still replace that view before the worker reads it.
-    fn sync_export_snapshot(&mut self) -> std::sync::Arc<crate::audio::Engine> {
-        // Queue the normal live update as well as publishing immediately.
-        self.push_project();
-        let engine = self.backend.engine.clone();
-        let table: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
-            self.assets
-                .iter()
-                .map(|a| a.data.clone())
-                .collect::<Vec<_>>(),
-        );
-        engine.set_project(
-            table,
-            std::sync::Arc::new(self.arr.clone()),
-            self.total_len(),
-        );
-        engine.set_midi_assets(std::sync::Arc::new(
-            self.assets
-                .iter()
-                .map(|a| a.pattern.clone())
-                .collect::<Vec<_>>(),
-        ));
-        engine.set_auto_assets(std::sync::Arc::new(
-            self.assets
-                .iter()
-                .map(|a| a.automation.clone())
-                .collect::<Vec<_>>(),
-        ));
-        engine
+    /// Freeze the GUI timeline before handing it to either export worker.
+    /// In-flight live project updates cannot overwrite the job's inputs.
+    fn capture_export_snapshot(&self) -> crate::audio::OfflineRender {
+        let project = crate::audio::OfflineProject {
+            assets: Arc::new(self.assets.iter().map(|a| a.data.clone()).collect()),
+            arr: Arc::new(self.arr.clone()),
+            len: self.total_len().max(1),
+            midi: Arc::new(self.assets.iter().map(|a| a.pattern.clone()).collect()),
+            tempo: self.tempo_compiled(),
+            rate: self.sample_rate,
+            bpm: self.metro_bpm_parsed(),
+            beats: self.metro_num_parsed(),
+            sampler_edits: Some(self.sampler_asset_edits()),
+        };
+        self.backend.engine.offline_render(project)
     }
 
     fn do_export(&mut self) {
@@ -27751,7 +27717,7 @@ impl App {
         } else {
             None
         };
-        let engine = self.sync_export_snapshot();
+        let render = self.capture_export_snapshot();
         let done = self.export_tx.clone();
         let label = path.display().to_string();
         self.status = format!("exporting: {label} …");
@@ -27761,27 +27727,28 @@ impl App {
             .spawn(move || {
                 // v181: render+encode wall time, echoed on success.
                 let t0 = std::time::Instant::now();
+                let render = render.prepare();
                 let res = (|| -> Result<usize, String> {
                     let (buf, n) = if let Some(items) = &items {
                         let (_from, s) =
-                            engine.render_selection(items).ok_or("nothing to export")?;
+                            render.render_selection(items).ok_or("nothing to export")?;
                         (s, items.len())
                     } else if let Some(t) = only_track {
                         (
-                            engine
+                            render
                                 .render_track(t)
                                 .ok_or("no clips placed in any track")?,
                             0,
                         )
                     } else {
                         (
-                            engine
+                            render
                                 .render_project()
                                 .ok_or("no clips placed in any track")?,
                             0,
                         )
                     };
-                    crate::audio_io::export(&path, engine.sample_rate().max(1), &buf, fmt)?;
+                    crate::audio_io::export(&path, render.sample_rate(), &buf, fmt)?;
                     Ok(n)
                 })();
                 let msg = match res {
@@ -27807,32 +27774,38 @@ impl App {
         self.show_export = false;
     }
 
+    /// Batch destination shared by the writer and the MCP overwrite precheck.
+    fn export_tracks_folder(&self, path: &str) -> PathBuf {
+        let mut folder = PathBuf::from(path.trim());
+        if folder.as_os_str().is_empty() || folder.as_os_str() == "." {
+            // v34 R9 default, folder form: the project folder.
+            folder = self.projects_dir().join(&self.proj_name);
+        }
+        // Existing directories win over the dotted filename hint, which
+        // still makes a typed file path select its parent for batch export.
+        if folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains('.'))
+            && !folder.is_dir()
+        {
+            if let Some(parent) = folder.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return parent.to_path_buf();
+            }
+        }
+        folder
+    }
+
     /// v212: the "Every track" batch scope. Renders every track that has
     /// placed clips through the SAME single-track path the "Track N"
     /// scope uses (`render_track`: all lanes, play-flag ignored, chain
     /// tails intact) and writes one file per track — `track-<N>.<ext>`,
     /// stem through `sanitize_name` (Windows-reserved characters), 1-based
     /// like every other track label — into the destination FOLDER. Empty
-    /// tracks are skipped and counted. Publish the live tables before
-    /// starting the worker, just as for single-file export.
+    /// tracks are skipped and counted. All stems share one captured project.
     fn do_export_tracks(&mut self, fmt: crate::audio_io::ExportFormat) {
         let ext = fmt.extension();
-        let mut folder = PathBuf::from(self.export_path.trim());
-        if folder.as_os_str().is_empty() || folder.to_string_lossy() == "." {
-            // v34 R9 default, folder form: the project folder.
-            folder = self.projects_dir().join(&self.proj_name);
-        }
-        // A dot in the final component is treated as a filename hint and
-        // selects the parent; this does not distinguish dotted folders.
-        if folder
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains('.'))
-        {
-            if let Some(par) = folder.parent().filter(|p| !p.as_os_str().is_empty()) {
-                folder = par.to_path_buf();
-            }
-        }
+        let folder = self.export_tracks_folder(&self.export_path);
         // An export remembers where it went (same memo key as the
         // single-file scopes — one shared "last export place").
         self.dir_memo
@@ -27841,8 +27814,7 @@ impl App {
             self.status = format!("export: cannot create folder {}", folder.display());
             return;
         }
-        // Publish through the same seam as the single-file scopes.
-        let engine = self.sync_export_snapshot();
+        let render = self.capture_export_snapshot();
         let done = self.export_tx.clone();
         let label = folder.display().to_string();
         let ntr = self.n_tracks;
@@ -27853,19 +27825,20 @@ impl App {
             .spawn(move || {
                 // v181: render+encode wall time, echoed on success.
                 let t0 = std::time::Instant::now();
+                let render = render.prepare();
                 let res = (|| -> Result<(usize, usize), String> {
                     let mut written = 0usize;
                     let mut skipped = 0usize;
                     for t in 0..ntr {
-                        let Some(buf) = engine.render_track(t) else {
+                        let Some(buf) = render.render_track(t) else {
                             skipped += 1;
                             continue;
                         };
-                    // Use the same one-based track number as the UI.
+                        // Use the same one-based track number as the UI.
                         let stem = crate::project::sanitize_name(&format!("track-{}", t + 1));
                         crate::audio_io::export(
                             &folder.join(format!("{stem}.{ext}")),
-                            engine.sample_rate().max(1),
+                            render.sample_rate(),
                             &buf,
                             fmt,
                         )?;
@@ -29167,6 +29140,13 @@ impl App {
 
     /// Draw the main UI; headless tests can call this without an eframe Frame.
     pub fn ui_root(&mut self, ui: &mut egui::Ui) {
+        // Release and Escape are reaped by egui, even when no target takes
+        // the payload. Do not clear a live payload on its release frame.
+        if self.rack_asset_drag_ctx.as_ref().is_some_and(|ctx| {
+            !egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
+        }) {
+            self.rack_asset_drag_ctx = None;
+        }
         if self.drum_wheel_claimed {
             // egui's wheel accumulator is private and keeps emitting deltas
             // after the raw notch has been consumed. Drain those frames even
@@ -37290,7 +37270,7 @@ fn rack_file_row(
             app.sel_asset = Some(k);
             // egui-native drag: the payload travels with the gesture and
             // lane strips receive the release themselves.
-            dr.dnd_set_drag_payload(k);
+            app.start_rack_asset_drag(&dr, k);
         }
     }
     // v29: right-click asset management — rename, move between
@@ -38711,7 +38691,7 @@ fn rack_project_row(
             app.preview_asset(k);
         }
         if dr.drag_started_by(egui::PointerButton::Primary) {
-            dr.dnd_set_drag_payload(k);
+            app.start_rack_asset_drag(&dr, k);
         }
         // v29: same management menu as rack rows (the
         // file may live anywhere; move targets are the
@@ -43530,19 +43510,47 @@ fn roll_grid_step_sec(step_sec: f64, sec_per_beat: f64, px_per_sec: f64) -> f64 
     u
 }
 
-/// Return whether `beats` lands on a bar and the bar index. With no
-/// tempo axis use four quarter-beats per bar; otherwise use the start
-/// section's bar length in quarter-beats (e.g. 7/8 is 3.5).
-fn roll_bar_at(beats: f64, is_beat: bool, axis: Option<(u32, f64)>) -> (bool, i64) {
-    match axis {
+/// Pattern-local ruler meter: beat length comes from the start section's
+/// denominator, while the bar length is shared by painting and marker text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RollMeter {
+    beat_ticks: u32,
+    beats_per_bar: u32,
+}
+
+impl RollMeter {
+    const FOUR_FOUR: Self = Self::new(4, 4);
+
+    const fn new(num: u32, den: u32) -> Self {
+        // The compiled tempo map validates den (1, 2, 4, 8 or 16).
+        Self { beat_ticks: PPQ as u32 * 4 / den, beats_per_bar: num }
+    }
+
+    fn bar_ticks(self) -> u32 {
+        // Preserve the ruler's minimum of half a quarter note per bar.
+        (self.beat_ticks * self.beats_per_bar).max(PPQ as u32 / 2)
+    }
+
+    fn pos_label(self, tick: u32) -> String {
+        let bar_ticks = self.bar_ticks();
+        let bar = tick / bar_ticks + 1;
+        let beat = (tick % bar_ticks) / self.beat_ticks + 1;
+        format!("bar {bar} beat {beat}")
+    }
+}
+
+/// Return whether `beats` (quarter notes) lands on a bar and the bar index.
+/// Preserve the legacy 4/4 paint behavior when there is no section axis.
+fn roll_bar_at(beats: f64, is_beat: bool, meter: Option<RollMeter>) -> (bool, i64) {
+    match meter {
         None => (
             is_beat && ((beats.round() as i64) % 4 == 0),
             (beats.round() as i64) / 4 + 1,
         ),
-        Some((_, bar_q)) => {
-            let bq = bar_q.max(0.5);
-            let bars = beats / bq;
-            let is_bar = (bars - bars.round()).abs() < 0.01 / bq;
+        Some(meter) => {
+            let bar_q = meter.bar_ticks() as f64 / PPQ as f64;
+            let bars = beats / bar_q;
+            let is_bar = (bars - bars.round()).abs() < 0.01 / bar_q;
             (is_bar, bars.round() as i64 + 1)
         }
     }
@@ -44532,40 +44540,31 @@ fn lane_row(
                     egui::Stroke::new(1.5, crate::kit::active_palette().rec_on),
                     egui::StrokeKind::Inside,
                 );
-                // Paint one column for each visible two-point budget,
-                // capped at 4096; sample each source window with that
-                // column's stride. Approximation is intentional (no pin
-                // asserts peak amplitude); v1180_live_take_peak_columns_follow_visible_width
-                // bounds the actual number of column strokes to that budget.
+                // Map the clipped screen span back to the take's source
+                // timeline: panning changes the first sample, and extending
+                // the take does not rescale columns already in view.
                 let n = live.frames.len();
                 let cols = ((gres.width() / 2.0).floor() as usize).clamp(1, 4096);
                 if n > 0 && gres.width() > 3.0 {
-                    let per = n.div_ceil(cols).max(1);
-                    let step = (per / 64).max(1);
                     let mid = gres.center().y;
                     let half = (gres.height() / 2.0 * 0.8).max(1.0);
-                    let mut col = 0usize;
-                    let mut a = 0usize;
-                    let colw = gres.width() / cols as f32;
-                    while col < cols && a < n {
-                        let b = (a + per).min(n);
-                        let mut p = 0.0f32;
-                        let mut j = a;
-                        while j < b {
-                            let v = live.frames[j].abs();
-                            if v > p {
-                                p = v;
-                            }
-                            j += step;
-                        }
-                        let gx = gres.min.x + (col as f32 + 0.5) * colw;
+                    let colw = f64::from(gres.width()) / cols as f64;
+                    let first = (f64::from(gres.min.x) - f64::from(x0)) / px * sr - live.at as f64;
+                    let samples_per_col = colw / px * sr;
+                    let source_edge = |col: usize| (first + col as f64 * samples_per_col) as usize;
+                    for col in 0..cols {
+                        let a = source_edge(col).min(n - 1);
+                        let b = source_edge(col + 1).clamp(a + 1, n);
+                        // Bound the peak scan within this column, even zoomed far out.
+                        let step = ((b - a) / 64).max(1);
+                        let p = live.frames[a..b].iter().step_by(step)
+                            .fold(0.0_f32, |peak, v| peak.max(v.abs()));
+                        let gx = gres.min.x + ((col as f64 + 0.5) * colw) as f32;
                         let hh = (p.min(2.0) / 2.0 * half).max(0.8);
                         ui.painter().line_segment(
                             [egui::pos2(gx, mid - hh), egui::pos2(gx, mid + hh)],
                             egui::Stroke::new(1.0, COL_LIVE_TAKE_PEAK),
                         );
-                        col += 1;
-                        a = b;
                     }
                     let secs = live.frames.len() as f64 / sr.max(1.0);
                     ui.painter().text(
@@ -89451,6 +89450,78 @@ mod tests {
         assert!(app.status.contains("1 layer)"), "singular echo: {}", app.status);
     }
 
+    fn v1198_setup(tag: &str) -> (App, egui::Context, PathBuf) {
+        let (mut app, ctx) = v90_setup(tag);
+        let samples = std::env::temp_dir().join(format!("sp-uity-{tag}")).join("samples");
+        let snare = samples.join("snare.wav");
+        v28_wav(&samples, "v1198-layer.wav");
+        let zap = app.ensure_asset(&samples.join("zap.wav")).expect("zap");
+        let snare_id = app.ensure_asset(&snare).expect("snare");
+        let kick = app.ensure_asset(&samples.join("kick.wav")).expect("kick");
+        let layer = app.ensure_asset(&samples.join("v1198-layer.wav")).expect("layer fixture");
+        assert_eq!((zap, snare_id, kick, layer), (0, 1, 2, 3));
+        app.sample_rate = 44100;
+        v90_set_map(&mut app, &[(layer, 12, 127)]);
+        v90_open(&mut app, &ctx);
+        park_window(&mut app, &ctx, "\u{266a} sampler \u{b7} track 1", egui::vec2(350.0, 180.0));
+        (app, ctx, snare)
+    }
+
+    fn v1198_arm_snare_drag(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+        let row = galley_at(app, ctx, "snare").expect("snare rack row").center();
+        let (_, _, lx, ly, _) = app.smap_probe.expect("layer geometry");
+        let to = egui::pos2(lx + 300.0, ly + 12.0);
+        frame(app, ctx, vec![moved(row)]);
+        frame(app, ctx, vec![btn(row, egui::PointerButton::Primary, true)]);
+        frame(app, ctx, vec![moved(row + egui::vec2(80.0, 0.0))]);
+        assert_eq!(egui::DragAndDrop::payload::<usize>(ctx).map(|a| *a), Some(1));
+        frame(app, ctx, vec![moved(to)]);
+        to
+    }
+
+    fn v1198_release(app: &mut App, ctx: &egui::Context, to: egui::Pos2) {
+        frame(app, ctx, vec![btn(to, egui::PointerButton::Primary, false)]);
+        frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn v1198_smap_drop_keeps_dragged_sample_after_compaction() {
+        let (mut app, ctx, snare) = v1198_setup("v1198keep");
+        let to = v1198_arm_snare_drag(&mut app, &ctx);
+        app.remove_asset_at(0);
+        assert_eq!(app.assets[0].path, snare, "snare moved to index 0");
+        assert!(app.assets[1].path.ends_with("kick.wav"), "kick occupies the old index");
+        v1198_release(&mut app, &ctx, to);
+        let slots = &app.sampler_maps[0].as_ref().expect("map").slots;
+        assert_eq!(slots.len(), 1, "drop replaces the layer in place");
+        assert_eq!(slots[0].asset, snare.to_string_lossy(), "must map snare, not kick");
+        assert_eq!(v90_live_map(&app), vec![(0, 12, 127)], "live map plays snare");
+    }
+
+    #[test]
+    fn v1198_smap_drop_ignores_removed_drag_source() {
+        let (mut app, ctx, _) = v1198_setup("v1198gone");
+        let to = v1198_arm_snare_drag(&mut app, &ctx);
+        let before = app.sampler_maps[0].as_ref().unwrap().slots.clone();
+        app.remove_asset_at(1);
+        assert!(app.assets[1].path.ends_with("kick.wav"), "kick occupies the old index");
+        let live_before = v90_live_map(&app);
+        v1198_release(&mut app, &ctx, to);
+        assert_eq!(app.sampler_maps[0].as_ref().unwrap().slots, before, "removed source maps nothing");
+        assert_eq!(v90_live_map(&app), live_before, "live map unchanged after release");
+    }
+
+    #[test]
+    fn v1198_smap_drop_maps_dragged_sample_without_removal() {
+        let (mut app, ctx, snare) = v1198_setup("v1198ctrl");
+        let to = v1198_arm_snare_drag(&mut app, &ctx);
+        v1198_release(&mut app, &ctx, to);
+        let slots = &app.sampler_maps[0].as_ref().expect("map").slots;
+        assert_eq!(slots.len(), 1, "drop replaces the layer in place");
+        assert_eq!(slots[0].asset, snare.to_string_lossy(), "ordinary drag maps snare");
+        assert_eq!(v90_live_map(&app), vec![(1, 12, 127)], "live map plays snare");
+    }
+
     /// AC3: a real MIDI rack drag reports why it was rejected. An injected
     /// out-of-range asset index must also leave the map unchanged.
     #[test]
@@ -123120,152 +123191,116 @@ mod tests {
         assert!(app.fx_registry.stems().contains(&"sidechain_comp".to_string()), "still loadable");
     }
 
-    /// v351 (card t_83a74caa): the export snapshot-mirror dedup law. ONE
-    /// home — `sync_export_snapshot` — owns push_project + the three-table
-    /// publish; BOTH export scopes route through it and neither carries the
-    /// mirror inline anymore, so the next publish-table addition lands once
-    /// and every scope sees it. Sabotage-proven: re-inlining the mirror into
-    /// either scope (or dropping a call site) turns this red. Source-scan:
-    /// PROD half only (this pin's own needles live after `mod tests`) with
-    /// concat! fragments — the v315 idiom.
     #[test]
-    fn v351_export_snapshot_mirror_single_home() {
-        let whole = include_str!("ui.rs");
-        let prod = whole
-            .split("\nmod tests {")
-            .next()
-            .expect("ui.rs has the test module");
-        let fn_needle = concat!("fn sync_export_", "snapshot(&mut self)");
-        let call_needle = concat!("self.sync_export_", "snapshot()");
-        let push_needle = concat!("self.push_", "project();");
-        let proj_needle = concat!("engine.set_", "project(");
-        let midi_needle = concat!("engine.set_midi_", "assets(");
-        let auto_needle = concat!("engine.set_auto_", "assets(");
-        // (a) exactly ONE definition — and the mirror's four steps live
-        // inside it, each exactly once.
-        assert_eq!(
-            prod.matches(fn_needle).count(),
-            1,
-            "the mirror must have ONE home (fn sync_export_snapshot)"
-        );
-        let def_at = prod
-            .find(fn_needle)
-            .expect("sync_export_snapshot definition vanished");
-        let body_end = prod[def_at..]
-            .find("\n    fn ")
-            .map(|o| def_at + o)
-            .expect("no method boundary after sync_export_snapshot");
-        let body = &prod[def_at..body_end];
-        for needle in [push_needle, proj_needle, midi_needle, auto_needle] {
-            assert_eq!(
-                body.matches(needle).count(),
-                1,
-                "mirror step {needle:?} must live exactly once inside the shared home"
-            );
-        }
-        // (b) BOTH scopes route through it — exactly two call sites.
-        assert_eq!(
-            prod.matches(call_needle).count(),
-            2,
-            "do_export and do_export_tracks must EACH call the shared home"
-        );
-        // (c) NEITHER scope body carries the mirror inline anymore: slice
-        // each scope fn (def -> next method boundary) and demand the four
-        // mirror steps are ABSENT from both.
-        for scope in [
-            concat!("fn do_export(&", "mut self)"),
-            concat!("fn do_export_tracks(&", "mut self"),
-        ] {
-            let at = prod
-                .find(scope)
-                .unwrap_or_else(|| panic!("scope {scope:?} vanished"));
-            let end = prod[at..]
-                .find("\n    fn ")
-                .map(|o| at + o)
-                .expect("no method boundary after the scope fn");
-            let slice = &prod[at..end];
-            for needle in [push_needle, proj_needle, midi_needle, auto_needle] {
-                assert!(
-                    !slice.contains(needle),
-                    "mirror step {needle:?} re-appeared inline inside {scope:?} — the dedup regressed"
-                );
-            }
-        }
-        // (d) the self-admitting duplication comment is retired — the law
-        // comment keeps ONE home (the shared fn's doc).
-        assert!(
-            !prod.contains(concat!("same snapshot block as ", "do_export")),
-            "the 'same snapshot block as do_export' dup comment is back"
-        );
+    fn v1194_export_survives_queued_project_publish() {
+        let mut app = headless_app("v1194-export");
+        app.backend.engine.set_loop_vol(0, 1.0);
+        app.backend.engine.set_loop_gain(0, 1.0);
+        app.backend.engine.set_loop_pan(0, 0.5);
+        app.sample_rate = 48_000;
+        app.backend.engine.set_sample_rate(app.sample_rate);
+        clear_canvas(&mut app);
+        app.assets.clear();
+        app.assets.push(Asset::audio(
+            0,
+            "pulse".into(),
+            PathBuf::from("pulse.wav"),
+            Arc::from(vec![0.5; 96]),
+            false,
+        ));
+        // Hold an older empty project in the command queue while the UI
+        // places a clip and starts an export of the visible arrangement.
+        let older = Cmd::SetProject {
+            assets: Arc::new(vec![]),
+            arr: Arc::new(app.arr.clone()),
+            len: 1,
+        };
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 120));
+        let len = app.total_len() as usize;
+        let snapshot = app.capture_export_snapshot();
+        assert!(app.backend.engine.arrangement().is_empty(), "capture must not publish live");
+        crate::audio::drain_project_cmd(&app.backend.engine, older);
+        assert!(app.backend.engine.arrangement().is_empty(), "older publish must land");
+
+        // The worker starts AFTER the manager receives that older command.
+        // There are no sleeps or races in the ordering of this regression pin.
+        app.backend.engine.set_sample_rate(44_100);
+        let (rate, pcm) = std::thread::spawn(move || {
+            let render = snapshot.prepare();
+            (render.sample_rate(), render.render_track(0))
+        }).join().unwrap();
+        assert_eq!(rate, 48_000, "the encoder must get the captured rate");
+        let pcm = pcm.expect("the export lost the clip visible at invocation");
+        assert_eq!(pcm.len(), len);
+        assert!(pcm[..120].iter().all(|&sample| sample == 0.0));
+        assert!((pcm[120] - 0.5).abs() < 1e-5, "invocation-time PCM: {}", pcm[120]);
     }
 
-    /// v351: the shared home actually publishes — synchronously, with
-    /// ptr-identical tables — what the GUI shows, and re-publishes on
-    /// EVERY call (the drift law: the snapshot is the CURRENT on-screen
-    /// state, never a stale one — the failure mode the dedup protects
-    /// against).
     #[test]
-    fn v351_export_snapshot_mirrors_the_live_state() {
-        use crate::assets::Asset;
-        use std::sync::Arc;
+    fn v1194_export_sampler_reads_the_captured_rack() {
+        let mut app = headless_app("v1194-sampler");
+        app.backend.engine.set_sample_rate(app.sample_rate);
+        app.backend.engine.set_loop_vol(0, 1.0);
+        app.assets.clear();
+        let tone: Arc<[f32]> = (0..4800).map(|i| (i as f32 * 0.1).sin() * 0.5).collect();
+        app.assets.push(Asset::audio(0, "tone".into(), PathBuf::from("tone.wav"), tone, false));
+        let mut pat = Pattern::new(120);
+        pat.notes.push(crate::midipat::Note {
+            ch: 0, note: 60, vel: 127, press: 0, start: 0, len: 240, bend: None,
+        });
+        app.assets.push(Asset::midi(1, "note".into(), PathBuf::from("note.mid"), Arc::new(pat), false));
+        let inst = app.synth_registry.create_instance("sampler", 48_000.0, &[]).expect("bundled sampler");
+        let handle = Arc::new(SynthHandle::Script(inst));
+        app.track_synth_inst[0] = Some(handle.clone());
+        app.backend.engine.set_track_synth(0, Some(handle));
+        v90_set_map(&mut app, &[(0, 60, 127)]);
+        let older = Cmd::SetProject { assets: Arc::new(vec![]), arr: Arc::new(app.arr.clone()), len: 1 };
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(1, 0));
+        let snapshot = app.capture_export_snapshot();
+        crate::audio::drain_project_cmd(&app.backend.engine, older);
+        let stem = std::thread::spawn(move || snapshot.prepare().render_track(0)).join().unwrap().unwrap();
+        assert!(stem.iter().any(|s| s.abs() > 0.05), "a queued publish emptied the sampler's source rack");
+    }
+
+    /// Both export paths must take the same snapshot before starting work.
+    #[test]
+    fn v351_export_snapshot_single_home() {
+        let prod = include_str!("ui.rs").split("\nmod tests {").next().unwrap();
+        for name in ["do_export", "do_export_tracks"] {
+            let body = v86_fn_region(prod, &format!("fn {name}("));
+            let capture = body.find(concat!("self.capture_export_", "snapshot()")).expect(name);
+            let worker = body.find(concat!(".spawn(", "move ||")).expect(name);
+            let prepare = body.find(concat!("render.", "prepare()")).expect(name);
+            assert!(capture < worker && worker < prepare, "{name}: capture on the caller, prepare on the worker");
+        }
+    }
+
+    /// Capturing again sees current edits; earlier jobs retain the original
+    /// arrangement and selection indices. Neither capture publishes live.
+    #[test]
+    fn v351_export_snapshot_preserves_each_invocation() {
         let mut app = headless_app("v351snap");
+        app.backend.engine.set_loop_vol(0, 1.0);
+        app.backend.engine.set_loop_gain(0, 1.0);
+        app.backend.engine.set_loop_pan(0, 0.5);
         app.sample_rate = 48_000;
         clear_canvas(&mut app);
         app.assets.clear();
-        let mut d = vec![0.0f32; 480];
-        d[0] = 1.0;
         app.assets.push(Asset::audio(
-            0,
-            "snap".into(),
-            std::path::PathBuf::from("/tmp/v351snap.wav"),
-            Arc::from(d),
-            false,
+            0, "snap".into(), PathBuf::from("snap.wav"), Arc::from(vec![0.75; 32]), false,
         ));
         app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 960));
-        // (a) the shared home returns the LIVE engine handle and
-        // publishes the GUI's tables ptr-identical (moves, not copies).
-        let engine = app.sync_export_snapshot();
-        assert!(
-            Arc::ptr_eq(&engine, &app.backend.engine),
-            "the worker's render target must be the live engine"
-        );
-        let ea = engine.assets();
-        assert_eq!(ea.len(), 1, "asset table published");
-        assert!(
-            Arc::ptr_eq(&ea[0], &app.assets[0].data),
-            "the data table must be the GUI's own (ptr-identical)"
-        );
-        assert_eq!(
-            engine.midi().len(),
-            app.assets.len(),
-            "midi table published parallel to assets"
-        );
-        assert_eq!(
-            engine.auto_assets().len(),
-            app.assets.len(),
-            "automation table published parallel to assets"
-        );
-        assert_eq!(
-            engine.proj_len(),
-            app.total_len().max(1),
-            "project length published"
-        );
-        assert_eq!(
-            engine.arrangement().tracks[0].lanes[0].clips.len(),
-            1,
-            "arrangement snapshot taken at call time"
-        );
-        // (b) DRIFT LAW: edit the arrangement, re-mirror — the engine
-        // follows the CURRENT on-screen state (a stale mirror would keep
-        // the first snapshot).
-        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 4800));
-        let engine2 = app.sync_export_snapshot();
-        assert_eq!(
-            engine2.arrangement().tracks[0].lanes[0].clips.len(),
-            2,
-            "the second call must re-publish the CURRENT arrangement"
-        );
-        assert_eq!(engine2.proj_len(), app.total_len().max(1));
+        let live = app.backend.engine.arrangement();
+        let first = app.capture_export_snapshot();
+        app.arr.tracks[0].lanes[0].clips[0].pos = 4800;
+        let second = app.capture_export_snapshot();
+        assert!(Arc::ptr_eq(&live, &app.backend.engine.arrangement()));
+        for (snapshot, pos) in [(first, 960), (second, 4800)] {
+            let (from, pcm) = snapshot.prepare().render_selection(&[(0, 0, 0)]).unwrap();
+            assert_eq!(from, pos);
+            assert_eq!(pcm.len(), 32);
+            assert!((pcm[0] - 0.75).abs() < 1e-5, "selection PCM: {}", pcm[0]);
+        }
     }
 
     /// v353 (card t_0f8efab0): the SC run-math dedup law. ONE home —
@@ -130145,10 +130180,11 @@ mod tests {
         let (_a1, _a2) = v64_two_midi(&mut app);
         assert_eq!(app.roll_start_section(Some(_a1)), None, "one section: legacy axis");
         // 3/4 and 7/8 bar lengths for the multi-section branch.
-        assert!(roll_bar_at(3.0, true, Some((90, 3.0))).0);
-        assert!(!roll_bar_at(4.0, true, Some((90, 3.0))).0);
-        assert_eq!(roll_bar_at(6.0, true, Some((90, 3.0))).1, 3);
-        assert!(roll_bar_at(3.5, false, Some((90, 3.5))).0, "7/8 bar = 3.5 quarters");
+        let three_four = Some(RollMeter::new(3, 4));
+        assert!(roll_bar_at(3.0, true, three_four).0);
+        assert!(!roll_bar_at(4.0, true, three_four).0);
+        assert_eq!(roll_bar_at(6.0, true, three_four).1, 3);
+        assert!(roll_bar_at(3.5, false, Some(RollMeter::new(7, 8))).0, "7/8 bar = 3.5 quarters");
     }
 
     // ---- v422 (card t_76274f58, tm-grid-ui): the main grid follows the tempo map ----

@@ -551,7 +551,7 @@ src/project.rs @@ if self.version == 0 || self.version > VERSION { @@ E3 newer-f
 src/ui.rs @@ bpm: self.bpm(), @@ E4 project save builds ProjMetro from the boxes (≈L9866)
 src/ui.rs @@ fn send_metro(&mut self) { @@ E5 UI -> engine metro push (≈L9598)
 src/ui.rs @@ fn commit_grid_tempo(&mut self) { @@ E6 single commit home of the tempo boxes (≈L9615)
-src/ui.rs @@ engine.set_midi_assets(std::sync::Arc::new( @@ E7 table publish seam the map joins (≈L25774)
+src/ui.rs @@ fn capture_export_snapshot(&self) @@ E7 offline export captures the UI tempo map alongside arrangement and asset tables
 src/audio/mod.rs @@ pub fn set_midi_assets(&self, midi: Arc<Vec<Option<Arc<crate::midipat::Pattern>>>>) { @@ E8 publish-with-generation precedent (≈L2440)
 src/ui.rs @@ struct ProjSnap { @@ E9 undo snapshot the map must join (≈L867)
 src/config.rs @@ metro_bpm @@ E10 Config mirror of the boxes (≈L958)
