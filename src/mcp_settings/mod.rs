@@ -76,6 +76,7 @@ pub const LIVE: &[&str] = &[
     "q_sub",
     "snap_sub",
     "auto_quantize",
+    "follow_playhead",
     "loop_tl",
     "loop_mode",
     "loop_area_start",
