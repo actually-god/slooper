@@ -4284,23 +4284,19 @@ impl App {
             }
         }
         let sel_in: HashSet<String> = cfg.ports_in.iter().cloned().collect();
-        let sel_out: HashMap<String, u8> = cfg
+        let saved_outs: Vec<OutSel> = cfg
             .ports_out
             .iter()
             .enumerate()
             .map(|(i, n)| (n.clone(), cfg_lr(&cfg.ports_out_lr, i)))
             .collect();
-        let applied_ports = if cfg.ports_in.is_empty() && cfg.ports_out.is_empty() {
+        // Keep the saved order for reconnect; the Settings map uses the
+        // last mask if a name occurs more than once.
+        let sel_out = saved_outs.iter().cloned().collect();
+        let applied_ports = if cfg.ports_in.is_empty() && saved_outs.is_empty() {
             None
         } else {
-            Some((
-                cfg.ports_in.clone(),
-                cfg.ports_out
-                    .iter()
-                    .enumerate()
-                    .map(|(i, n)| (n.clone(), cfg_lr(&cfg.ports_out_lr, i)))
-                    .collect(),
-            ))
+            Some((cfg.ports_in.clone(), saved_outs))
         };
         // Bundled 808 pack: seed it into the app data dir. v28: the default
         // rack folder is the SAMPLES ROOT (the pack's parent), so every pack
@@ -8542,16 +8538,11 @@ impl App {
         )));
     }
 
-    /// Draw the editor window and flush its param rides into the persisted
-    /// chain rows (config save goes through `fx_save_pending`).
-    /// v36: the script-FX editor IS a dock-system window. The owner draws
-    /// the floating chrome (params_window pattern); the dock pass draws
-    /// the docked panel; BOTH paint the one `fx_editor_body`, so the
-    /// editor's param rides, RMB menus and presets behave identically.
-    /// The window is RESIZABLE for auto and custom GUIs alike (v36: a
-    /// custom script GUI receives the real canvas size through
-    /// `GuiFrameV1` — freezing the window at the hint size was the
-    /// "native rust plugins don't allow resizing" report).
+    /// Draw the scripted FX editor. Floating and docked hosts share
+    /// `fx_editor_body`; parameter rides flush to the config via
+    /// `fx_save_pending` once the pointer is up. The window is
+    /// RESIZABLE for auto and custom GUIs alike (a custom script GUI
+    /// receives the real canvas size through `GuiFrameV1`).
     fn fx_editor_window(&mut self, ui: &mut egui::Ui) {
         let Some(ed) = self.fx_editor.as_ref() else {
             return;
@@ -8565,9 +8556,8 @@ impl App {
         };
         let (hw, hh) = ed.size_hint();
         let idx = self.dyn_reg(DynKind::Fx(t, r), title.clone());
-        // v44: deliberately NOT body_clipped (clip=false) — the plugin
-        // editor is a native window with its own WM-pinned size (v36);
-        // its content floor is the editor's real minimum.
+        // The scripted editor supplies its own content minimum; use that
+        // rather than the generic clipped-body floor.
         let (open, _) = self.dyn_window(
             ui.ctx(),
             idx,
@@ -8890,8 +8880,8 @@ impl App {
     /// asset that is auditioning stops it. A new preview REPLACES whatever
     /// was playing (v0.10 stacked up to 12 overlapping voices — rack
     /// browsing became a wall of sound that seemed to "run forever").
-    /// When the buffer runs out the RT thread retires the pool, so
-    /// `preview_playing` is only ever a hair stale.
+    /// The engine retires the preview pool when the buffer runs out
+    /// (`v40_preview_drain_retires_pool_and_label`).
     fn preview_asset(&mut self, k: usize) {
         // MIDI patterns audition through the default synth instead.
         if self.assets.get(k).is_some_and(|a| a.is_midi()) {
@@ -8912,8 +8902,7 @@ impl App {
         // Toggle: clicking the entry that is auditioning stops the click.
         if self.preview_playing.as_deref() == Some(key.as_str()) {
             self.preview_playing = None;
-            // v0.10 parallel preview: stop ONLY this asset's voices;
-            // previews of other assets keep playing.
+            // Stop the active rack preview by asset id.
             self.backend.cmd(Cmd::PreviewStop { id: Some(k as u32) });
             self.status = ECHO_PREVIEW_STOPPED.into();
             return;
@@ -8950,10 +8939,8 @@ impl App {
         self.arr.total_len(&|id| self.asset_len(id), bar)
     }
 
-    /// Hand the current project (asset table + arrangement + length) to the
-    /// engine as one immutable snapshot.
-    /// End of the last clip on any track/lane (0 when the grid is empty) —
-    /// the "current longest" loop region end.
+    /// The end of the last clip on any track or lane; zero when the
+    /// arrangement has no clips.
     fn last_clip_end(&self) -> u64 {
         let mut e = 0u64;
         for tr in self.arr.tracks.iter() {
@@ -8966,11 +8953,7 @@ impl App {
         e
     }
 
-    /// The loop region the engine should use right now (samples):
-    /// *area* = the dragged ruler handles (unset end = 2 bars from 0),
-    /// *current longest* = 0 → last clip end, *whole song* = 0 → project
-    /// end. Degenerate areas collapse back to the 2-bar default.
-    /// v35 R3: jump the playhead to an edge — the selected clips' span,
+    /// Jump the playhead to an edge (v35 R3): the selected clips' span,
     /// else (loop on) the loop region, else the whole project. Records the
     /// target in `goto_pos` (test hook: the NULL_AUDIO engine never drains
     /// the Seek, but it carries this exact value).
@@ -9318,10 +9301,10 @@ impl App {
             Arc::new(self.assets.iter().map(|a| a.data.clone()).collect());
         // v187 (card t_d1583352): loop regions ride the same push —
         // sample edits are path-keyed, the sampler host table is
-        // id-indexed (ids ARE table indices). Publishing before the
-        // engine cmd means a script can briefly see new regions over the
-        // old buffers (all clamped, benign) but never new buffers under
-        // stale regions.
+        // id-indexed (ids ARE table indices). Loop settings publish
+        // BEFORE the asset snapshot, so a script may briefly read new
+        // regions over old buffers — the host clamps every region to
+        // the loaded buffer (`v187_sampler_loop_wrap_math_is_sample_exact`).
         {
             let loops: Arc<Vec<crate::synth::HostLoop>> = Arc::new(
                 self.assets
@@ -9341,9 +9324,9 @@ impl App {
             );
             crate::synth::set_host_loops(loops);
             // v190 (card t_22ddd221): attack/tail trims ride the same
-            // push (same id-indexing rule; host_load_loop folds the loop
-            // region into the trim window, so the two tables must move
-            // together — never a new window under a stale region).
+            // push (same id-indexing rule; host_load_loop folds the trim
+            // window into the loop region, so the two tables move
+            // together — `v190_sampler_loop_wraps_inside_trim_window`).
             let trims: Arc<Vec<crate::synth::HostTrim>> = Arc::new(
                 self.assets
                     .iter()
@@ -10788,12 +10771,10 @@ impl App {
         };
     }
 
-    /// Rescan the system folders plus the user's extra folders. Loads every
-    /// plugin once (metadata), so it runs on explicit click / first window
-    /// open, never per frame. v16: the loading itself runs on the plugin
-    /// GUI thread (it dlopens and instantiates EVERY plugin — seconds on
-    /// the old UI-thread path, and it also bound plugin toolkit globals to
-    /// the wrong thread); completion lands in `poll_vst_opens`.
+    /// Request a metadata scan of the system folders plus the user's
+    /// extra folders (explicit click / first window open — never per
+    /// frame). Any yabridge sync runs before dispatch; `poll_vst_opens`
+    /// applies the asynchronous scan result.
     fn vst_rescan(&mut self) {
         let mut dirs = crate::vsthost::default_vst_dirs();
         for d in &self.vst_dirs {
@@ -11132,13 +11113,12 @@ impl App {
             }
             Err(e) => {
                 eprintln!("[slooper] could not save config: {e}");
-                // v1006 (card t_2fc37f4b): a GUI-launched app has no visible
-                // stderr — stash the error for the per-frame status drain in
-                // `logic()` (once per distinct error), so a read-only config
-                // dir / full disk / AV lock no longer silently stops every
-                // later setting from persisting. There is no dirty flag to
-                // preserve: every setting change calls save_config eagerly,
-                // so the save keeps retrying on the next change.
+                // v1006 (card t_2fc37f4b): a GUI-launched app has no
+                // visible stderr — stash the error for the per-frame
+                // status drain in `logic()` (shown once per distinct
+                // error: `v1006_config_save_failure_dedupes_per_distinct_error`).
+                // No background retry: the next setting change calls
+                // save_config, which retries the write.
                 *self.cfg_save_err.borrow_mut() = Some(e);
             }
         }
@@ -11350,12 +11330,8 @@ impl App {
             "show_mixer" => self.show_mixer = cfg.show_mixer,
             "mixer_follow_tracks" => self.mixer_follow_tracks = cfg.mixer_follow_tracks,
             "spectrum_line" => self.spectrum_line = cfg.spectrum_line,
-            // v276 (card t_b79d33a3): pure UI scoping — the peak-hold
-            // overlay reads the field every frame, live is correct. The
-            // held table self-heals: the live pump clears it every frame
-            // while the mode is off (update_pk_hold(false)), so a stale
-            // table can never paint (the panel only paints when the mode
-            // is on, and reopening re-arms the pump).
+            // The overlay checks this flag at paint. Meter refreshes
+            // clear the held table while hold is off.
             "spec_peak_hold" => self.spec_peak_hold = cfg.spec_peak_hold,
             // v184 (MIX-SCR-1): pure UI scoping — the wheel law reads the
             // field every frame, live is correct (MCP LIVE roster).
@@ -11732,6 +11708,15 @@ impl App {
         }
     }
 
+    /// Both stretch surfaces describe the pristine and actually rendered
+    /// buffers, not a ratio estimate or the selected clip's trim length.
+    fn se_duration_captions(&self, key: &str, out_len: usize) -> (String, String) {
+        let sr = self.sample_rate.max(48_000) as f64;
+        let source_len = self.se_source.get(key).map_or(out_len, |data| data.len());
+        let ratio = self.sample_edits.get(key).map_or(1.0, |ed| ed.stretch);
+        se_strip_captions(source_len as f64 / sr, out_len as f64 / sr, ratio)
+    }
+
     fn sample_edit_window(&mut self, ui: &mut egui::Ui) {
         let Some(key) = self.sample_edit_win.clone() else {
             return;
@@ -12000,7 +11985,7 @@ impl App {
                         p.circle_filled(center, crate::kit::SAMPLE_FADE_DOT_R, color.linear_multiply(0.9));
                     }
                 }
-                let stretch_range = 0.25_f32..=4.0;
+                let stretch_range = sample_header_tools::STRETCH_RANGE;
                 // ---- gestures -------------------------------------------------
                 let primary = egui::PointerButton::Primary;
                 let release = ui.input(|i| {
@@ -12095,20 +12080,8 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     sample_header_tools::pitch_control(ui, &mut ed);
-                    crate::kit::caption(ui, "stretch", false);
-                    ui.add_sized(
-                        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
-                        egui::Slider::new(&mut ed.stretch, stretch_range)
-                            .logarithmic(true)
-                            .text("\u{d7}")
-                            .custom_formatter(|v, _| format!("{v:.2}"))
-                            .trailing_fill(true),
-                    )
-                        // v178 (TS-023): the strip marker mirrors this
-                        // slider — the hover ties them together.
-                        .on_hover_text("duration ratio, edited \u{f7} source: below \u{d7}1.00 shortens, above lengthens, \u{d7}1.00 = as-is; drag the strip's blue edited-end marker for the same edit");
-                    ui.checkbox(&mut ed.preserve_pitch, "keep pitch")
-                        .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
+                    sample_header_tools::stretch_ratio(ui, &mut ed);
+                    sample_header_tools::keep_pitch_toggle(ui, &mut ed);
                 });
                 ui.label(crate::kit::section_title("Pitch bend"));
                 ui.horizontal_wrapped(|ui| sample_header_tools::bend_controls(ui, &mut ed));
@@ -12495,14 +12468,15 @@ impl App {
         );
     }
 
-    /// v122: every piece of App state keyed by an asset's PATH string must
-    /// follow the file when the rack seams move it: the stored
-    /// `sample_edits`, the pristine `se_source`, an open editor window,
-    /// and a pending deferred commit. `remap` is consulted for every
-    /// existing key; `Some(new)` moves the entry. (The `wave` min/max
-    /// cache is keyed by TABLE INDEX and caches `a.data` — none of these
-    /// seams touch either, so it can never go stale here; contrast
-    /// `transform_asset`, which drops it because it MUTATES data.)
+    /// v122: every piece of App state keyed by an asset's PATH string
+    /// must follow the file when the rack seams move it: the stored
+    /// `sample_edits`, the pristine `se_source`, the `se_names` display
+    /// names, an open editor window, and a pending deferred commit.
+    /// `remap` is consulted for every existing key; `Some(new)` moves
+    /// the entry. (The `wave` min/max cache is keyed by TABLE INDEX and
+    /// caches `a.data` — none of these seams touch either, so it cannot
+    /// go stale here; contrast `transform_asset`, which drops it because
+    /// it MUTATES data.)
     fn rekey_path_state(&mut self, remap: impl Fn(&str) -> Option<String>) {
         let keys: std::collections::BTreeSet<String> = self
             .sample_edits
@@ -12779,21 +12753,18 @@ impl App {
     /// v288 (card t_907605f6): re-index after an IN-APP file write (bounce,
     /// MIDI take, piano-roll save, merge, rename, move, delete, sub-folder
     /// add/remove, sample-edit save, folder move). The v286 lane for the
-    /// single-file-write class: the write itself already happened (it is
-    /// the user's gesture, instant), the WALK that makes the rack show it
-    /// rides the worker and lands in [`Self::poll_rack_index`] — a 16k-file
-    /// rack can never freeze the frame loop on a rename. `only` = one rack
-    /// folder (the recording folder, index 0) or `None` = every folder (a
-    /// rename/move can cross roots).
+    /// single-file-write class: the WALK that makes the rack show the
+    /// write rides the worker and lands in [`Self::poll_rack_index`].
+    /// `only` = one rack folder (the recording folder, index 0) or
+    /// `None` = every folder (a rename/move can cross roots).
     ///
-    /// A write SUPERSEDES an in-flight scan of the same folder: that walk
-    /// may already have passed the directory the write touched, so letting
-    /// it land would show a pre-write listing as authoritative. Dropping the
-    /// job drops its receiver; the fresh job (started after the write) walks
-    /// the post-write tree. The write's own status line is set by the
-    /// SITE, right after the write (the write is complete and truthful the
-    /// moment it returns); the landing is silent (`RackIndexEcho::None`) so
-    /// it never pre-empts or clobbers whatever the user did meanwhile.
+    /// The fresh scan SUPERSEDES an in-flight scan of the same folder: the
+    /// old walk may have passed the directory the write touched, and
+    /// dropping its receiver stops that pre-write listing from landing
+    /// afterwards. Any explicit landing echo is inherited by the
+    /// replacement job (`v288_write_supersedes_inflight_scan`); without
+    /// one, the write's own status line (set by the SITE, right after the
+    /// write) stands and the re-index lands silently.
     fn rack_reindex_after_write(&mut self, only: Option<usize>) {
         let range = match only {
             Some(fi) => fi..(fi + 1).min(self.rack.len()),
@@ -12867,14 +12838,11 @@ impl App {
     /// thread; results land in [`Self::poll_rack_index`], never here. This
     /// is the folder-level sibling of the sync [`Self::rack_rescan`] home:
     /// every action that indexes a WHOLE folder (import, OS drop, add,
-    /// refresh, swap, live tick) rides this lane, so a 16k-file rack can
-    /// never freeze the frame loop (or the MCP reads riding it).
+    /// refresh, swap, live tick) rides this lane.
     ///
-    /// Returns true when a job started; false when one is already in
-    /// flight for this exact path (the request is queued — dedup), the
-    /// path is empty, or the folder vanished. Degraded path: if the worker
-    /// cannot spawn, the sync home runs inline — the request still lands,
-    /// just on this thread.
+    /// True means a worker was started. A duplicate request or a
+    /// missing/empty folder slot returns false. Thread creation failure
+    /// also returns false, after running `rack_rescan` on the caller.
     fn rack_index_start(
         &mut self,
         fi: usize,
@@ -12888,15 +12856,11 @@ impl App {
             return false;
         }
         // v286-W1 (Windows parity, card t_8fc836c2): dedup is per-KIND.
-        // An explicit Scan must never be starved by an in-flight
-        // Fingerprint probe for the same path — the live tick's fp jobs
-        // race EVERY user refresh (the Windows CI run caught
-        // v76_rack_ops_echo + v13 starving on exactly this: the fp
-        // verdict landed "unchanged", the refresh's scan was dedup-
-        // rejected, and the "scanning …" start status orphaned with no
-        // echo ever coming). A Scan SUPERSEDES the probe (dropping the
-        // job drops the rx; the worker's send fails into the void and
-        // the walk ends harmlessly; the next tick re-arms the probe).
+        // A Scan SUPERSEDES an in-flight Fingerprint probe for the same
+        // path: dropping the job drops its receiver, so the stale verdict
+        // can never land. The background walk itself still runs to
+        // completion — its sends fail into the void
+        // (`v1183_explicit_scan_retires_inflight_fingerprint`).
         // An Fp during an in-flight Scan stays deduped — the scan lands
         // the listing and the probe's verdict is moot.
         if kind == crate::assets::IndexKind::Scan {
@@ -12968,16 +12932,17 @@ impl App {
     }
 
     /// v286: the ONE landing home for rack index workers — the only place
-    /// worker results touch App state. Bounded per job per frame (a batch
-    /// flood can never eat the frame budget) and deferred while a rack
-    /// gesture is in flight (v211 law: rows never reflow mid-rename /
-    /// mid-drag). Returns true when anything landed (forces a repaint).
+    /// worker results touch App state. Bounded per job per frame
+    /// (`MSG_BUDGET` messages — a count budget, not a time limit)
+    /// and deferred while a rack gesture is in flight (v211 law: rows
+    /// never reflow mid-rename / mid-drag). Returns true when anything
+    /// landed (forces a repaint).
     fn poll_rack_index(&mut self) -> bool {
         if self.rack_index_jobs.is_empty() || self.rack_gesture_busy {
             return false;
         }
-        /// Messages drained per job per frame — 16 × 256-file batches is
-        /// far below one frame's merge cost on any real tree.
+        /// The per-job message cap does not bound elapsed merge time;
+        /// a batch or final listing may touch existing paths too.
         const MSG_BUDGET: usize = 16;
         let mut changed = false;
         let mut finished: Vec<usize> = Vec::new();
@@ -13102,11 +13067,10 @@ impl App {
                                 echoed = true;
                             }
                             RackIndexEcho::Live => {
-                                // Diff against the pre-scan listing — the
-                                // seed sweep over an unchanged folder stays
-                                // silent (v211 law). HashSet, not the old
-                                // Vec::contains: a 16k diff must not freeze
-                                // the landing frame either.
+                                // Diff against the pre-scan listing by
+                                // set difference (HashSet — no
+                                // Vec::contains). An unchanged folder
+                                // stays silent (v211 law).
                                 let now_paths: std::collections::HashSet<&std::path::PathBuf> =
                                     self
                                         .rack
@@ -13246,10 +13210,9 @@ impl App {
         }
         self.rack_poll_at = now;
         // v286: the tick only ENQUEUES fingerprint jobs now (deduped
-        // against in-flight work) — the walk itself rides a worker
-        // thread. The u64::MAX "folder unreadable" sentinel rides
-        // IndexMsg::Fp(None); the verdict comparison lives in the landing
-        // home so a 16k-file stat walk never blocks a painted frame.
+        // against in-flight work). The u64::MAX "folder unreadable"
+        // sentinel rides IndexMsg::Fp(None); poll_rack_index compares
+        // verdicts.
         for fi in 0..self.rack.len() {
             self.rack_index_start(
                 fi,
@@ -13267,10 +13230,8 @@ impl App {
         &mut self,
         t: usize,
     ) -> (Option<Vec<f32>>, Option<crate::vsthost::VstPatch>) {
-        // v20: re-apply a preset the user picked in this synth's own GUI
-        // (harvested when that editor last closed). v22: with NO chunk
-        // (always true for VST2 — no state ABI on this host) the saved
-        // cell snapshot is the only patch information that exists.
+        // Without a saved opaque state chunk, restore any saved
+        // parameter values directly.
         let saved = if self.track_synth_state[t].is_none() && !self.track_synth_params[t].is_empty()
         {
             Some(self.track_synth_params[t].clone())
@@ -13279,9 +13240,8 @@ impl App {
         };
         // v23: chunk + the parameter list harvested with it. Chunks may
         // omit normalized values — the list keeps knob moves.
-        // v62: the selected factory program rides the SAME patch — a
-        // VST2 synth has no chunk, so the program may be the only
-        // payload; -1 in the table = no program.
+        // A selected factory program is patch payload even without a
+        // chunk. A negative program index means no saved program.
         let program = (self.track_synth_program[t] >= 0).then_some(self.track_synth_program[t]);
         let patch = match self.track_synth_state[t].clone() {
             Some(chunk) => Some(crate::vsthost::VstPatch {
@@ -13299,14 +13259,12 @@ impl App {
         (saved, patch)
     }
 
-    /// Bind and (re)build the track's synth. (Re)creates the instance from
-    /// its binding and pushes it into the engine; empty binding = "no
-    /// synth" (engine plays through the default piano fallback). v33: VST
-    /// bindings open ASYNCHRONOUSLY — a cold bridged instrument takes
-    /// seconds, and the old synchronous open froze the entire app while
-    /// selecting Analog Lab or restoring a project. The loader lands in
-    /// [`Self::poll_vst_opens`]; script/default synths (microseconds)
-    /// stay synchronous. Returns true when a bind started (or landed).
+    /// Rebuild the track's synth without auto-opening an editor.
+    /// (Re)creates the instance from its binding and pushes it into the
+    /// engine; empty binding = "no synth" (the engine plays through the
+    /// default piano fallback). Hosted loads land asynchronously in
+    /// [`Self::poll_vst_opens`]; script/default synths rebuild here.
+    /// Returns true when a bind started (hosted) or landed (sync).
     fn rebuild_track_synth(&mut self, t: usize) -> bool {
         self.rebuild_track_synth_bind(t, false)
     }
@@ -13454,8 +13412,7 @@ impl App {
         self.refresh_poly_voices(t);
     }
 
-    /// The fully synchronous rebuild — required by callers whose result
-    /// must be audible on the NEXT sample (preset harvest) and by tests.
+    /// Rebuild the synth synchronously, then queue the new audio handle.
     fn rebuild_track_synth_sync(&mut self, t: usize) -> bool {
         // v315: a synchronous (re)bind supersedes any in-flight async
         // plugin load for this track — left armed, a slow VSTi landing
@@ -13563,9 +13520,7 @@ impl App {
         };
         self.track_synth_params[t].clear();
         self.track_synth_state[t] = None;
-        // v33: the v0.10 STANDARD (a plugin instrument opens its own GUI
-        // the moment it is bound) now fires when the async load LANDS
-        // (`poll_vst_opens`); VST binds never block the UI to open it.
+        // The hosted editor opens on load only when the picker requested it.
         let is_vst = !stem.is_empty() && vst_synth_decode(stem).is_some();
         self.rebuild_track_synth_bind(t, is_vst && open_gui_on_land);
         self.save_config();
@@ -13721,9 +13676,8 @@ impl App {
         }
     }
 
-    /// Turn armed takes into saved `.slauto` assets + clips — v29: one pair
-    /// per control that moved (write automation is no longer one-take-one-
-    /// target; each moved control bounces to its own clip).
+    /// Turn armed takes into saved `.slauto` assets + clips — v29: one
+    /// pair per control that moved.
     fn commit_auto_rec(&mut self, i: usize) {
         let st = std::mem::take(&mut self.auto_rec[i]);
         // v37 R5: the recorded window (stop − start) is the asset length,
@@ -14050,14 +14004,11 @@ impl App {
         (healed, missing)
     }
 
-    /// v51: publish track `t`'s sampler key map onto its live script
-    /// v219 (CLIP-XF): publish track `t`'s overlap-crossfade setting to
-    /// the engine. `custom` (255) resolves its name against the track's
-    /// ONE crossfade preset store (`SamplerMapSave.xf_curves` — the same
-    /// store the sampler-map picker manages, SAMPLER-XFADE § 4); a store
-    /// or name that is missing publishes an empty table, and `weights`
-    /// degrades to linear (never a panic, never silence — § 4). Built-ins
-    /// always publish an empty table.
+    /// Publish the track's clip-join crossfade to the engine (v219).
+    /// Custom curves resolve in `SamplerMapSave.xf_curves`; built-in
+    /// modes and unresolved names publish an empty node table.
+    /// `xfcurve::weights` uses linear weights for an underspecified
+    /// custom curve (SAMPLER-XFADE § 4).
     fn publish_clip_xf(&mut self, t: usize) {
         let (id, name) = self
             .track_xf
@@ -14239,13 +14190,14 @@ impl App {
     /// `Key(note)` replaces the WHOLE mapping of the key under the cursor
     /// — every layer on that note adopts the asset, a key without layers
     /// gets one (vel 127); `Empty` (the "no samples mapped" area) creates
-    /// the first layer at C3. MIDI/automation assets or a stale index are
-    /// refused with an echo and ZERO state change. Success pushes the map
+    /// the first layer at C3. MIDI/automation assets are refused with an
+    /// echo; a stale index is refused silently
+    /// (`v90_smap_drop_rejects_non_audio_payload`). Success pushes the map
     /// to the live synth (so the next — and this, automatic — audition
     /// plays the NEW sample), persists config, and echoes.
     fn sampler_map_drop_asset(&mut self, t: usize, target: SmapDrop, a: usize) {
         let Some(asset) = self.assets.get(a) else {
-            return; // asset table changed mid-drag: silently stale
+            return; // the payload index is no longer in the asset table
         };
         let name = asset.name.clone();
         let sp = asset.path.to_string_lossy().into_owned();
@@ -14358,41 +14310,39 @@ impl App {
         let t = self.drum.track.min(self.n_tracks.saturating_sub(1));
         let step = self.drum.step_samples(self.bar_samples(), self.beats());
         let base = self.snap_to(self.backend.engine.pos());
-        self.drum.ensure_rows(self.kit(t).len());
-        let grid = self.drum.grid.clone();
-        let pads: Vec<(Option<usize>, bool)> =
-            self.kit(t).iter().map(|p| (p.asset, p.muted)).collect();
+        let n_pads = self.kit(t).len();
+        self.drum.ensure_rows(n_pads);
         let mut n = 0usize;
         // v52 R3: hits that could NOT stamp (pad silent/muted) must be
         // counted and explained, not dropped in silence.
         let mut silent_hits = 0usize;
         let mut new_ids: Vec<(usize, usize, usize)> = Vec::new();
-        for (pi, (aid, muted)) in pads.iter().enumerate() {
-            let hits = grid.get(pi).map(|r| r.iter().filter(|&&v| v > 0).count()).unwrap_or(0);
-            if *muted || aid.is_none() {
-                silent_hits += hits;
+        for pi in 0..n_pads {
+            let pad = &self.kit(t)[pi];
+            let row = &self.drum.grid[pi];
+            let Some(id) = pad.asset.filter(|_| !pad.muted) else {
+                silent_hits += row.iter().filter(|&&v| v > 0).count();
                 continue;
-            }
-            let Some(id) = aid else { continue };
-            let Ok(id32) = u32::try_from(*id) else {
+            };
+            let Ok(id32) = u32::try_from(id) else {
                 continue;
             };
             while self.arr.tracks[t].lanes.len() <= pi {
                 self.arr.tracks[t].add_lane();
             }
-            for (si, v) in grid.get(pi).cloned().unwrap_or_default().iter().enumerate() {
-                if *v == 0 {
+            for (si, &v) in row.iter().enumerate() {
+                if v == 0 {
                     continue;
                 }
                 let mut cl = self.new_clip(id32, base + si as u64 * step);
-                cl.gain = (*v as f32 / 127.0).powi(2).max(0.01);
+                cl.gain = (v as f32 / 127.0).powi(2).max(0.01);
                 self.arr.insert(t, pi, cl);
                 new_ids.push((t, pi, self.arr.tracks[t].lanes[pi].clips.len() - 1));
                 n += 1;
             }
         }
         if n == 0 {
-            let painted: usize = grid.iter().flatten().filter(|&&v| v > 0).count();
+            let painted = self.drum.grid.iter().flatten().filter(|&&v| v > 0).count();
             self.status = "drums: nothing to commit".into();
             self.drum_commit_note = Some(if painted == 0 {
                 "Nothing to commit — the pattern is empty.\n\
@@ -14748,21 +14698,15 @@ impl App {
         }));
     }
 
-    /// v0.11 R5: the automation manager — the curve editor for automation
-    /// assets (opened from the rack, a clip, or the toolbar button). Nodes
-    /// are created by clicking, moved by dragging, deleted by right-click;
-    /// the node editor shows ABSOLUTE values (seconds + the target's own
-    /// units), never percentages, and every axis has numeric entry.
-    /// v27: the "select value" window reworked per user request: instead of
-    /// one long filtered list it RENDERS the gear — a mini mixer with a
-    /// clickable strip per track (vol / trim / pan / mute) plus the master
-    /// section, and one panel per plugin (instrument + FX inserts) that
-    /// mirrors each parameter as its own little control at its current
-    /// value (a static mirror: values track the app, the panels never move
-    /// the controls). Every control carries the translucent bind overlay;
+    /// v0.11 R5 / v27: the "Select value to automate" picker — a mini
+    /// mixer with a clickable strip per track (vol / trim / pan / mute)
+    /// plus the master section, and one panel per plugin (instrument +
+    /// FX inserts) that mirrors each parameter at its current value (a
+    /// static mirror: values track the app, the panels never move the
+    /// controls). Every control carries the translucent bind overlay;
     /// clicking binds this curve to that value (and rescales the curve to
-    /// the new target's range). The filter box narrows the PARAMETER cells
-    /// — the answer to 2.9k-param synths making the old list endless.
+    /// the new target's range). The filter box narrows the PARAMETER
+    /// cells — the answer to 2.9k-param synths making the old list endless.
     fn auto_pick_window(&mut self, ui: &mut egui::Ui) {
         if !self.auto_pick_open || self.auto_edit.is_none() {
             return;
@@ -15375,15 +15319,14 @@ impl App {
                               \u{b7} dim = quiet \u{b7} bright = loud \
                               \u{b7} hold left click: freq + level at the cursor \
                               \u{b7} keep peaks: permanent max-hold \u{b7} clear: wipe held peaks";
-    /// v39/v44 R4: MASTER OUT — THE master section (the mixer no longer
-    /// duplicates any of it). ONE body shared by the floating window and
-    /// the docked panel. Order of importance left to right:
-    /// `[volume / FX / peak] | [L/R meters] | [LUFS / reset] [| spectrum]`, with
-    /// explicit fold rules so it degrades cleanly instead of sprawling:
-    /// the spectrum rides inline when there is width, drops below the
-    /// controls when there is height, and is simply hidden when there is
-    /// neither; a very narrow LUFS column keeps momentary, integrated and reset.
-    /// Every readout is the LIVE master output.
+    /// v39/v44 R4: MASTER OUT — THE master section (the mixer does not
+    /// duplicate it). ONE body shared by the floating window and the
+    /// docked panel. Order of importance left to right:
+    /// `[volume / FX / peak] | [L/R meters] | [LUFS / reset] [| spectrum]`.
+    /// Fold rules: the spectrum rides inline when there is width, drops
+    /// below the controls when there is height, and is omitted when there
+    /// is neither; the compact LUFS column (`lufs_lean`) keeps momentary,
+    /// integrated and reset. Every readout is the LIVE master output.
     fn master_out_body(&mut self, ui: &mut egui::Ui) {
         // v249 (card t_0ebc1af5): this body is the ONE consumer of the
         // master meter's LUFS + spectrum output — painting it is the
@@ -15396,11 +15339,9 @@ impl App {
         // Room for a second (spectrum) row under the controls: control band
         // ~140 px + spectrum row ~90 px.
         let tall = ui.available_height() >= 250.0;
-        // v49 R2: the meter column GROWS WITH the room it got — the old
-        // 130 px cap left a huge dead band in tall docks and made the
-        // whole panel look frozen while resizing.
-        // v49 R2: measure the PANEL's room before the row — inside the
-        // row, available_height collapses to the tallest control column.
+        // Read panel height before the horizontal row constrains it to
+        // its control columns. Wide/tall layouts clamp the meter to
+        // 56–240 points; the compact layout uses 56 points.
         let body_h = ui.available_height();
         let meter_h = if wide || tall {
             (body_h - 26.0).clamp(56.0, 240.0)
@@ -15625,20 +15566,14 @@ impl App {
                     let y0 = ui.cursor().min.y;
                     self.spec_trace_row(ui);
                     let row_h = ui.cursor().min.y - y0;
-                    // v49 R2 trap (kept from main): INSIDE the horizontal
-                    // row available_height() COLLAPSES to the tallest
-                    // control column — the panel height comes from body_h,
-                    // measured BEFORE the row. Subtract only the row's
-                    // consumed height so the panel still GROWS with the
-                    // dock 1:1 (v49 pin) without overflowing the floor.
-                    // v328 (card t_9e97f5cb): the config row now WRAPS
-                    // (flow layout law 3) — row_h can exceed the old 26 px
-                    // assumption, so the meter_h floor (body_h - 26) no
-                    // longer FITS after the row and pushed the spectrum
-                    // rect past the panel clip (v49 pin: "spectrum
-                    // present: 0"). The spectrum takes the room that is
-                    // actually left, 60 px floor; meter_h still floors it
-                    // whenever that floor fits.
+                    // v49 R2 trap: INSIDE the horizontal row
+                    // available_height() COLLAPSES to the tallest
+                    // control column — measure the panel's room
+                    // (body_h) BEFORE the row. v328 (card
+                    // t_9e97f5cb): the config row now WRAPS (flow
+                    // layout law 3), so subtract the row's measured
+                    // height (row_h) rather than assuming 26 px;
+                    // the spectrum takes what is left, 60 px floor.
                     let room = body_h - row_h;
                     let h = if meter_h <= room {
                         room.max(meter_h).max(60.0)
@@ -28190,8 +28125,16 @@ impl App {
             Evt::Midi(raw) => {
                 if let Some(msg) = MidiMsg::parse(&raw.bytes) {
                     // Match bindable messages by identity (or axis for
-                    // continuous actions); value controls also read the data below.
+                    // continuous actions); value controls read the data instead.
                     if let Some(bind) = MidiBind::from_msg(&msg) {
+                        // Learn and playback use the same raw value. The axis
+                        // is only type + channel, not the data being measured.
+                        let cval = match &msg {
+                            MidiMsg::ControlChange { value, .. } => Some(*value),
+                            MidiMsg::NoteOn { velocity, .. } if *velocity > 0 => Some(*velocity),
+                            MidiMsg::ProgramChange { program, .. } => Some(*program),
+                            _ => None,
+                        };
                         // v29 R7: a value-bind SWITCH listener claims the
                         // first bindable message too.
                         if let Some((idx, target, track)) = self.value_learning.take() {
@@ -28220,23 +28163,6 @@ impl App {
                             }
                             self.midi_learning_slot = None;
                         } else if let Some(kl) = self.knob_learn.as_mut() {
-                            // Three-step knob learn in flight (axis → min → max).
-                            // The AXIS is the message TYPE + CHANNEL only — the
-                            // data byte (CC value / note velocity / program
-                            // number) is the VALUE steps 2 and 3 read, and must
-                            // NEVER be part of the axis identity. Binding the
-                            // data byte in step 1 is what locked min and max to
-                            // the same value; matching d1 later rejected every
-                            // sweep message from controllers that re-use
-                            // numbers mid-sweep.
-                            let cval = match &msg {
-                                MidiMsg::ControlChange { value, .. } => Some(*value),
-                                MidiMsg::NoteOn { velocity, .. } if *velocity > 0 => {
-                                    Some(*velocity)
-                                }
-                                MidiMsg::ProgramChange { program, .. } => Some(*program),
-                                _ => None,
-                            };
                             if !kl.axis_locked {
                                 // Step 1 — pick the axis. Until it is locked,
                                 // the most recent message wins, so moving a
@@ -28269,13 +28195,6 @@ impl App {
                                 }
                             }
                         } else {
-                            // Value for continuous (knob) bindings: the CC
-                            // byte, note velocity, or program number. The
-                            // knob wizard may have captured a raw min/max
-                            // other than 0..=127 — rescale through the slot's
-                            // calibration so the control's full physical
-                            // travel maps onto the full program range (and
-                            // inverted wiring is corrected).
                             let mut mgr_muted = false;
                             // v0.15 automation manager: a picked record
                             // source is MUTED in the main window while the
@@ -28331,14 +28250,6 @@ impl App {
                                 }
                                 mgr_muted = true;
                             }
-                            let cval = match &msg {
-                                MidiMsg::ControlChange { value, .. } => Some(*value),
-                                MidiMsg::NoteOn { velocity, .. } if *velocity > 0 => {
-                                    Some(*velocity)
-                                }
-                                MidiMsg::ProgramChange { program, .. } => Some(*program),
-                                _ => None,
-                            };
                             // v29 R7: project value bindings drive their
                             // controls directly (also when action slots use
                             // the same source — bindings are additive).
@@ -34858,7 +34769,7 @@ fn dyn_body(ui: &mut egui::Ui, app: &mut App, idx: usize) {
 ///      never-moved first seed — a boot or fair-share LAYOUT COMPROMISE is
 ///      never persisted back as user intent (the old 2 px along-axis latch
 ///     also flattened every stacked 700/300 split to fair share on frame 1).
-fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rect, latch_along: bool) {
+fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rect, latch_along: bool, squeezed: bool) {
     if outer.width() < 8.0 || outer.height() < 8.0 {
         return; // tabbed co-members paint zeroed rects: nothing was laid out
     }
@@ -34902,11 +34813,13 @@ fn remember_dock_size(ui: &egui::Ui, app: &mut App, idx: usize, outer: egui::Rec
         let (pi, pa) = if cross_h { (3usize, 2usize) } else { (2usize, 3usize) };
         let moved_c = dragging && (size_c - prev[pi]).abs() > 2.0;
         let moved_a = dragging && (size_a - prev[pa]).abs() > 2.0;
-        if moved_c {
-            wr[ci] = size_c;
-            dirty = true;
-        } else if wr[ci] < 40.0 && size_c > 40.0 {
-            wr[ci] = size_c; // first record (never-moved window)
+        if !squeezed {
+            if moved_c {
+                wr[ci] = size_c;
+                dirty = true;
+            } else if wr[ci] < 40.0 && size_c > 40.0 {
+                wr[ci] = size_c; // first record (never-moved window)
+            }
         }
         // v98 review: a LONE dock's along dimension is the WHOLE edge
         // (809px for a side dock), not a share — persisting it and feeding
@@ -35621,7 +35534,35 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize) {
+/// Apply the center budget to the existing resizable panel. egui caches
+/// the painted outer size every idle frame, so keep its unclamped state
+/// when a viewport squeeze (not a divider drag) makes the panel smaller.
+fn show_dock_panel<R>(
+    ui: &mut egui::Ui, panel: egui::Panel, id: egui::Id, edge: i16,
+    wanted: f32, max_cross: f32, body: impl FnOnce(&mut egui::Ui, bool) -> R,
+) -> (egui::InnerResponse<R>, bool) {
+    let axis = usize::from(edge >= 2);
+    let saved = egui::containers::panel::PanelState::load(ui.ctx(), id);
+    let preferred = saved.map_or(wanted, |s| s.size()[axis]);
+    let resize_id = id.with("__resize"); // egui Panel's divider response
+    let resizing = ui.ctx().dragged_id() == Some(resize_id)
+        || ui.ctx().drag_stopped_id() == Some(resize_id);
+    let squeezed = preferred > max_cross && !resizing;
+    let out = panel.max_size(max_cross).show(ui, |ui| body(ui, squeezed));
+    if squeezed {
+        let mut outer_rect = out.response.rect;
+        // Keep the natural thickness, anchored to the same edge egui uses.
+        if edge == 1 || edge == 2 {
+            outer_rect.min[axis] = outer_rect.max[axis] - preferred;
+        } else {
+            outer_rect.max[axis] = outer_rect.min[axis] + preferred;
+        }
+        ui.ctx().data_mut(|d| d.insert_persisted(id, egui::containers::panel::PanelState { outer_rect }));
+    }
+    (out, squeezed)
+}
+
+fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize, max_cross: f32) {
     let edge = dock_edge(app, idx);
     let known = win_rect(app, idx);
     // v35 R6: minimums down to an interactable border + header only, so
@@ -35640,29 +35581,16 @@ fn draw_docked(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // a RIGHT record of 420 landed as the left-era 340-class size with
     // the ghost honestly predicting 420 (v337_ghost_equals_landed
     // phase 1). The salt makes every re-dock apply its default afresh.
-    let ir = match edge {
-        0 => egui::Panel::left(egui::Id::new(("dockw", idx, edge)))
-            .resizable(true)
-            .default_size(w)
-            .min_size(20.0)
-            .show(ui, |ui| docked_window(ui, app, idx)),
-        1 => egui::Panel::right(egui::Id::new(("dockw", idx, edge)))
-            .resizable(true)
-            .default_size(w)
-            .min_size(20.0)
-            .show(ui, |ui| docked_window(ui, app, idx)),
-        3 => egui::Panel::top(egui::Id::new(("dockw", idx, edge)))
-            .resizable(true)
-            .default_size(h)
-            .min_size(20.0)
-            .show(ui, |ui| docked_window(ui, app, idx)),
-        _ => egui::Panel::bottom(egui::Id::new(("dockw", idx, edge)))
-            .resizable(true)
-            .default_size(h)
-            .min_size(20.0)
-            .show(ui, |ui| docked_window(ui, app, idx)),
+    let id = egui::Id::new(("dockw", idx, edge));
+    let (panel, wanted) = match edge {
+        0 => (egui::Panel::left(id), w),
+        1 => (egui::Panel::right(id), w),
+        3 => (egui::Panel::top(id), h),
+        _ => (egui::Panel::bottom(id), h),
     };
-    remember_dock_size(ui, app, idx, ir.response.rect, false);
+    let panel = panel.resizable(true).default_size(wanted).min_size(20.0);
+    let (ir, squeezed) = show_dock_panel(ui, panel, id, edge, wanted, max_cross, |ui, _| docked_window(ui, app, idx));
+    remember_dock_size(ui, app, idx, ir.response.rect, false, squeezed);
 }
 
 /// v182 (TS-026): ONE declaration (ts-028 audit: this was declared twice,
@@ -35678,9 +35606,9 @@ const MIN_SHARE: f32 = 56.0;
 /// eat the canvas. So: one wrapper panel across the edge (uniform
 /// thickness) whose interior is split by nested opposite-orientation
 /// panels, each resizable along the edge and each owning one window.
-fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) {
+fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize], max_cross: f32) {
     if ids.len() == 1 {
-        draw_docked(ui, app, ids[0]);
+        draw_docked(ui, app, ids[0], max_cross);
         return;
     }
     match edge {
@@ -35695,20 +35623,16 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                 .map(|i| win_rect(app, *i)[3])
                 .fold(0.0f32, f32::max);
             let h = if saved > 8.0 { saved } else { def_h(ids[0]) };
+            let wrap_id = egui::Id::new(("dockedge", edge));
             let wrap = if edge == 3 {
-                egui::Panel::top(egui::Id::new(("dockedge", edge)))
+                egui::Panel::top(wrap_id)
             } else {
-                egui::Panel::bottom(egui::Id::new(("dockedge", edge)))
+                egui::Panel::bottom(wrap_id)
             };
-            wrap
-                // v32 R8: the strip's THICKNESS (its height) must be
-                // resizable too, or windows sharing the bottom edge have
-                // no way to grow taller — nested panels only resize ALONG
-                // the edge. Resizable like a lone bottom dock.
-                .resizable(true)
-                .default_size(h)
-                .min_size(20.0)
-                .show(ui, |ui| {
+            // Like a lone dock, the wrapper divider resizes thickness;
+            // the nested dividers below still resize along the edge.
+            let wrap = wrap.resizable(true).default_size(h).min_size(20.0);
+            show_dock_panel(ui, wrap, wrap_id, edge, h, max_cross, |ui, squeezed| {
                     // v35 R6 fair-share + v49 R4 live max_size (dragging one
                     // divider can NEVER starve a neighbour out of existence)
                     // stay; v98 RE-SCOPES the cap: the old rule capped each
@@ -35749,7 +35673,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                                 .resizable(false)
                                 .exact_size(b.height())
                                 .show(ui, |ui| docked_window(ui, app, *i));
-                            remember_dock_size(ui, app, *i, ir.response.rect, true);
+                            remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
                         } else {
                             let sized = (wants[n] * scale).max(48.0);
                             // Live remaining along the strip this frame.
@@ -35768,7 +35692,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                                 .min_size(20.0)
                                 .max_size(max_w)
                                 .show(ui, |ui| docked_window(ui, app, *i));
-                            remember_dock_size(ui, app, *i, ir.response.rect, true);
+                            remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
                         }
                     }
                 });
@@ -35781,14 +35705,15 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                 .map(|i| win_rect(app, *i)[2])
                 .fold(0.0f32, f32::max);
             let w = if saved > 8.0 { saved } else { def_w(ids[0]) };
-            let mut wpanel = match edge {
-                0 => egui::Panel::left(egui::Id::new(("dockedge", edge))),
-                _ => egui::Panel::right(egui::Id::new(("dockedge", edge))),
+            let wrap_id = egui::Id::new(("dockedge", edge));
+            let panel = match edge {
+                0 => egui::Panel::left(wrap_id),
+                _ => egui::Panel::right(wrap_id),
             };
             // v32 R8: resizable thickness (see bottom-edge note above).
             // v35 R6: thinner floors — docked stacks squeeze to a border.
-            wpanel = wpanel.resizable(true).default_size(w).min_size(56.0);
-            wpanel.show(ui, |ui| {
+            let panel = panel.resizable(true).default_size(w).min_size(56.0);
+            show_dock_panel(ui, panel, wrap_id, edge, w, max_cross, |ui, squeezed| {
                 // v35 R6 fair-share + v49 R4 live max_size + the v98
                 // proportional along-scale — see the bottom-edge branch above.
                 let strip = ui.max_rect().height();
@@ -35820,7 +35745,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                             .resizable(false)
                             .exact_size(b.width())
                             .show(ui, |ui| docked_window(ui, app, *i));
-                        remember_dock_size(ui, app, *i, ir.response.rect, true);
+                        remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
                     } else {
                         let sized = (wants[n] * scale).max(48.0);
                         // Leave the divider hit target to Panel::top.
@@ -35836,7 +35761,7 @@ fn draw_docked_edge(ui: &mut egui::Ui, app: &mut App, edge: i16, ids: &[usize]) 
                             .min_size(20.0)
                             .max_size(max_h)
                             .show(ui, |ui| docked_window(ui, app, *i));
-                        remember_dock_size(ui, app, *i, ir.response.rect, true);
+                        remember_dock_size(ui, app, *i, ir.response.rect, true, squeezed);
                     }
                 }
             });
@@ -36098,6 +36023,14 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     // corners resolve to 0,1,2,3 = the pre-v299 fixed order (byte-identical
     // layout for an untouched config); `dock_slot_rect` mirrors the SAME
     // order through `corner_owner_at`.
+    // Reserve for an occupied opposite edge that has yet to draw. A tab
+    // group needs only one strip, so occupancy is independent of its rep.
+    let mut waiting = [false; 4];
+    for i in (0..n).filter(|&i| win_visible(app, i) && is_docked(app, i)) {
+        if let Some(occupied) = waiting.get_mut(dock_edge(app, i) as usize) {
+            *occupied = true;
+        }
+    }
     for &edge in &dock_reserve_order(app) {
         let mut ids: Vec<usize> = (0..n)
             .filter(|i| {
@@ -36129,9 +36062,17 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             }
             reps.push(rep);
         }
-        if !reps.is_empty() {
-            draw_docked_edge(ui, app, edge, &reps);
+        if reps.is_empty() {
+            continue;
         }
+        let i = edge as usize;
+        waiting[i] = false;
+        let axis = i / 2;
+        let span = ui.available_rect_before_wrap().size()[axis];
+        let reserve = crate::kit::ARRANGE_DOCK_RESERVE[axis];
+        let opposite = if waiting[i ^ 1] { MIN_SHARE } else { 0.0 };
+        let max_cross = (span - reserve - opposite).max(0.0);
+        draw_docked_edge(ui, app, edge, &reps, max_cross);
     }
     for i in 0..n {
         // v35: DYNAMIC windows own their floating chrome (each owner
@@ -41716,8 +41657,8 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // v68: the menu body moved into the shared track_head_menu —
         // the mix-page columns show the IDENTICAL menu.
         head.context_menu(|ui| track_head_menu(ui, app, t));
-        // v29: ONE record button + source checkboxes. REC arms every
-        // ticked source on this track at once; STOP bounces them all.
+        // REC arms the selected recording sources on this track; STOP
+        // bounces those takes together.
         let any_rec = rec || app.midi_rec[t].armed || app.auto_rec[t].armed;
         let rec_lbl = if any_rec { "STOP" } else { "REC" };
         // v32: label-swapping buttons hold a RESERVED slot (the wider of
@@ -41808,9 +41749,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             src.auto = sf[3];
             app.rec_src[t] = src;
             app.save_config();
-            // v174 (TS-020): the tick set IS a state change — echo the
-            // resulting sources (v72 contract: name what changed AND to
-            // what). v423: the "l" chip + its group linkage are retired.
+            // Echo which recording sources are now enabled.
             let mut names: Vec<&str> = Vec::new();
             if src.audio {
                 names.push("audio");
@@ -42009,8 +41948,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     });
 }
 
-/// FX-chain row of a mixer strip (v218: the conditional chain row; its
-/// slot chips carry the "+N" overflow cap — see `fx_buttons`).
+/// FX controls for the strip's chain row; slot chips fold into `+N`.
 fn strip_fx_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     // v711: the chip's hover also carries the chain's total plugin latency
     // (absent at 0 — no extra row, no extra height).
@@ -42212,13 +42150,9 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     }
 }
 
-/// v17: the SYNTHS window — a simpler sibling of the mixer-chain window
-/// that replaces the old per-track synth ComboBox. It shows WHERE
-/// synthesizers live (the compiled-Rust-script folder and the plugin scan
-/// folders), lists every choice with a kind tag (`[rust]` for native synth
-/// scripts, `[vst2]`/`[vst3]` for plugin instruments), draws a BORDER
-/// around the one bound to this track, and binds on click (a plugin
-/// selection keeps the v0.10 standard: its own window opens with it).
+/// Track synth picker: script and plugin folders, kind-tagged choices
+/// and a border around the current instrument. Selecting a hosted
+/// instrument also opens its editor.
 fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // v35: the SYNTHS picker joins the dock system — registry slot, one
     // shared body, floating chrome (with carry tracking) owned here.
@@ -42563,14 +42497,9 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
                 });
             app.open_auto_editor(edit);
         }
-        // v68 (S4): the view switch, EARLY in the row on purpose — the
-        // toolbar is unwrapped and clips its tail in wide dock states
-        // (v30 trap), so a view-level control must not live at the end.
-        // v335 (card t_a4c0609e): the toggle FLIPS THE MIXER
-        // SUBWINDOW's layout (strip ⇄ columns) through the ONE flip
-        // seam — F9 is the key equivalent, the grid is never touched. A
-        // TOGGLE so the ON state reads in the toolbar itself (accent
-        // fill): checked = the column view is the effective view.
+        // Keep the mixer layout toggle near the leading edge of the
+        // scrollable value row. Checked means columns in the mixer window;
+        // F9 uses the same flip seam and leaves the grid visible.
         let cols = matches!(
             effective_view(mixer_edge_class(app), &app.mixer_view),
             MixerView::Columns
@@ -42627,16 +42556,11 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
             app.roll_open_or_retarget(edit);
         }
         ui.label(RichText::new("grid:").strong());
-        // v1022 (card t_2550d2f3): the auto-quantize group (checkbox +
-        // "quantize" label + q_sub_cb combo) moved to the TAIL of the row —
-        // rare record-time config must not push snap/loop/skip/split/zoom
-        // out of the docked canvas (the v68 S4 rule: the unwrapped row
-        // clips its tail, so the MOST-used controls sit first; the v512
-        // scroll hides the tail — the quantize group is what scrolls away).
-        // `fit` + `del` stay HERE: BOTH selector bodies share them, and the
-        // `del` consumption rides at the tail with the q combo so a delete
-        // fired from EITHER popup lands in the SAME frame (`del` is a
-        // per-frame local — a writer after the consumption is dropped).
+        // Put record quantize after snap, loop and zoom in the value row;
+        // v1022_grid_toolbar_quantize_group_tails checks that order. The
+        // overflow path is scrollable (v512_main_toolbar_scrolls_when_it_cannot_fit).
+        // Both subdivision pickers share `fit` and `del`; consume `del`
+        // after both, so a request from either is handled in the same frame.
         let fit = (app.sample_rate, app.bpm());
         let mut del: Option<u32> = None;
         ui.label("snap");
@@ -42867,15 +42791,13 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
             clip_props_strip(ui, app);
         });
-        // v335 (card t_a4c0609e): the v68 center-area mix-page takeover
-        // is RETIRED — the grid is never replaced; both mixer layouts
-        // live inside the mixer subwindow (`mixer_window_body`).
+        // Mixer layouts live in the mixer window; neither replaces the grid.
         let sr = app.sample_rate.max(1) as f64;
         let total = app.total_len().max(1);
         let px = app.px_per_sec as f64;
-        // v35 R2: the grid runs GRID_TAIL_BARS measures PAST the project
-        // end so the playhead can be placed beyond the last measure (the
-        // engine seek carries the same slack).
+        // Start with a padded project extent; `grid_extent_px` also covers
+        // the playhead and the panned viewport. Engine seek is not bounded
+        // by this drawing extent.
         let tail = app.bar_samples() * GRID_TAIL_BARS;
         let avail_w = ui.available_width().max(200.0);
         let w = grid_extent_px(total + tail, app.backend.engine.pos(), 0.0, avail_w, sr, px);
@@ -43044,15 +42966,9 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         app.grid_hsb_rect = egui::Rect::NOTHING;
         let h_max = (w - avail).max(0.0);
         if h_max > 0.01 {
-            // The band spans the grid's bottom edge INSIDE the visible
-            // panel: the toolbar's known used-width leak (v30-batch-2 —
-            // the fence stops the sibling starvation, the panel max_rect
-            // still inflates) can lay the grid out WIDER than the panel
-            // clip, and egui gates hover/hit by `clip_rect().intersect`
-            // — a band running past the clip would own dead, ungrabbable
-            // pixels. Clamping to the clip keeps every painted pixel
-            // live; in the normal (unleaked) layout the clip contains
-            // the grid and this is a no-op.
+            // Keep both paint and drag hit-testing inside the visible
+            // grid, even if the layout rect extends past the panel clip.
+            // v340_hscrollbar_drag_pans_timeline exercises band ownership.
             let right = grid_area
                 .max
                 .x
@@ -43444,10 +43360,8 @@ fn paint_grid(
             tint.unwrap_or(crate::kit::SPEC_BG)
         },
     );
-    // v422 (tm-grid-ui): a multi-section tempo map paints every section's
-    // OWN lines (its bpm, its numerator, its downbeat anchor) through the
-    // same three brightness tiers. A one-section map takes the legacy body
-    // below untouched (pixel-identical, pinned by the v340 line-set pins).
+    // A compiled multi-section map owns line positions and bar numbers.
+    // Without a compiled map, use the constant-tempo painter below.
     if let Some(map) = app.tempo_compiled() {
         paint_grid_sections(p, app, &map, rect, px, sr, ruler, x0);
         paint_grid_playhead(ui, app, rect, px, sr, ruler, x0);
@@ -43487,8 +43401,8 @@ fn paint_grid(
         }
     }
     if beat_px > 3.0 {
-        // Only the beats inside this strip's visible window (cheap at any
-        // project length, correct under panning).
+        // Derive the beat range from the visible strip, not the project
+        // length; cap the loop at 4096 candidate beats.
         let b_lo = (((rect.min.x - x0).max(0.0) as f64 / beat_px) as u64).saturating_sub(1);
         let b_hi = (((rect.max.x - x0).max(0.0) as f64 / beat_px) as u64) + 2;
         for b in b_lo..b_hi.min(b_lo + 4096) {
@@ -43532,8 +43446,7 @@ fn paint_grid(
     paint_grid_playhead(ui, app, rect, px, sr, ruler, x0);
 }
 
-/// v422: the playhead half of [`paint_grid`] (shared by the legacy and the
-/// multi-section body — one painter, one stroke).
+/// Shared playhead painter for the constant- and multi-tempo grids.
 fn paint_grid_playhead(
     ui: &mut egui::Ui,
     app: &App,
@@ -43559,9 +43472,8 @@ fn paint_grid_playhead(
     }
 }
 
-/// v422: the whole-note denominator of the sub-beat snap tier the grid
-/// paints (custom `1/N` wins, else the built-in steps/beat row; `None` =
-/// no sub-beat tier) — the legacy painter's `steps` / `snap_custom` rule.
+/// Whole-note denominator of the grid's sub-beat tier: custom `1/N`
+/// first, then the built-in steps/beat row. `None` means no sub-beat tier.
 fn grid_snap_tier_denom(app: &App) -> Option<u32> {
     match app.snap_custom {
         Some(n) => Some(n),
@@ -43599,10 +43511,9 @@ fn roll_grid_step_sec(step_sec: f64, sec_per_beat: f64, px_per_sec: f64) -> f64 
     u
 }
 
-/// v443 (tm-roll-axis): is the roll line at `beats` (quarter beats from the
-/// pattern start) a BAR line, and which bar number labels it? `axis` None =
-/// the legacy 4-beat bar (identical to the pre-v443 inline test); Some =
-/// the start section's bar length in quarters (3/4 -> 3.0, 7/8 -> 3.5).
+/// Return whether `beats` lands on a bar and the bar index. With no
+/// tempo axis use four quarter-beats per bar; otherwise use the start
+/// section's bar length in quarter-beats (e.g. 7/8 is 3.5).
 fn roll_bar_at(beats: f64, is_beat: bool, axis: Option<(u32, f64)>) -> (bool, i64) {
     match axis {
         None => (
@@ -43639,9 +43550,8 @@ fn section_grid_xs(
         .collect()
 }
 
-/// v422: the multi-section body of [`paint_grid`] — same strokes, tones and
-/// bar numbers as the legacy body (laws 6/7: shared tiers, no new colors),
-/// lines positioned per section.
+/// Paint section-local grid lines with the same snap/beat/bar tiers as
+/// the constant-tempo grid.
 #[allow(clippy::too_many_arguments)]
 fn paint_grid_sections(
     p: &egui::Painter,
@@ -43685,12 +43595,8 @@ fn paint_grid_sections(
 /// dragged THROUGH the endpoints.
 const RULER_HANDLE_HIT: f32 = 8.0;
 
-/// Timeline ruler: measure grid, bar numbers, and the scrub handle — press
-/// or drag anywhere here to move the global playhead. Pinned above the track
-/// scroll so it is always visible; shares its x window with the lane strips.
-/// v35 R3: skip-to-start / skip-to-end button with a vector glyph (a bar
-/// plus a filled triangle). No font-glyph dependency — the skip
-/// characters tofu in the default font.
+/// Skip-to-start / skip-to-end button. Draw the bar and triangle as
+/// vectors so the icon does not depend on font glyph coverage.
 fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
     // v514: ONE row height with its neighbours — a 19 px cell grew the toolbar row
     // past the 18 px interact height, so every widget after it centred 0.5 px low.
@@ -44194,15 +44100,10 @@ fn lane_row(
     // v161: publish this strip's rect for the grid-end multitrack
     // marquee hit-test (the table is cleared at the top of each pass).
     app.lane_rects.push(((t, k), rect));
-    // v240 (OPT-R2 sweep #4): vertical lane culling. A lane fully outside
-    // `vis` builds its (Clip, String) Vec, samples curves and paints —
-    // all clipped away by egui and invisible. Allocation and the push
-    // above are UNTOUCHED, so layout, the mixer's shared pitch and the
-    // v161 marquee hit-table are frame-for-frame what they were; only the
-    // body is skipped. `cull_ok` (gesture gate, computed once per pass at
-    // the grid top) keeps every live gesture's handlers running while it
-    // is up. The rect comparison is conservative: a lane is culled only
-    // when zero pixels of it can land inside `vis`.
+    // Publish layout and hit-test geometry even when skipping an offscreen
+    // lane body. Cull only vertically disjoint lanes, and only when the
+    // gesture gate is clear (v240_culled_lanes_still_publish_rects and
+    // v240_gesture_blocks_culling).
     if cull_ok && (rect.max.y <= vis.min.y || rect.min.y >= vis.max.y) {
         return;
     }
@@ -44589,12 +44490,9 @@ fn lane_row(
             egui::StrokeKind::Inside,
         );
     }
-    // v169: live take ghost — a rolling audio/preview/loop take paints on
-    // the track's LAST lane: a red grow-rect whose extent grows with every
-    // Evt::TakeProgress batch, a peak-column waveform, and a "REC s" read.
-    // The final Evt::Take clears the ghost in handle_evt BEFORE take_pipeline
-    // places the real clip, so ghost and result never coexist (and a
-    // discarded take clears it too).
+    // Paint the rolling audio/preview take on the track's last lane.
+    // Progress events grow it; the final take clears it before placing the
+    // real clip (v169_ghost_grows_take_replaces).
     if k + 1 == app.arr.tracks[t].lanes.len().max(1) {
         if let Some(live) = app.live_takes.get(t).and_then(|o| o.as_ref()) {
             let lx0 = x_of(x0, live.at, sr, px);
@@ -44615,9 +44513,11 @@ fn lane_row(
                     egui::Stroke::new(1.5, crate::kit::active_palette().rec_on),
                     egui::StrokeKind::Inside,
                 );
-                // Peak columns: a bounded scan (>=1 sample per column,
-                // striding up to ~64 samples/column) keeps the per-frame
-                // cost trivial even near the ~60 s buffer cap.
+                // Paint one column for each visible two-point budget,
+                // capped at 4096; sample each source window with that
+                // column's stride. Approximation is intentional (no pin
+                // asserts peak amplitude); v1180_live_take_peak_columns_follow_visible_width
+                // bounds the actual number of column strokes to that budget.
                 let n = live.frames.len();
                 let cols = ((gres.width() / 2.0).floor() as usize).clamp(1, 4096);
                 if n > 0 && gres.width() > 3.0 {
@@ -45048,8 +44948,8 @@ fn lane_row(
                 } else if rect.contains(pt) {
                     let unit = (snapu as u64).max(1);
                     let raw = s_at(x0, pt.x, sr, px);
-                    // v422: the legacy truncated-unit snap stays for ONE
-                    // section (byte-identical); a map snaps per section.
+                    // A tempo map snaps by section; a constant tempo
+                    // uses the integer sample unit for this edge drag.
                     let cand = if app.tempo_compiled().is_some() {
                         app.snap_to(raw)
                     } else {
@@ -45338,7 +45238,6 @@ fn lane_row(
     });
 }
 
-/// v55 (S2): what a plain right-click on the piano-roll canvas targets.
 /// v105 (pb-3, spec docs/SAMPLER-PITCH.md § 4): Ramer–Douglas–Peucker
 /// simplification of a drawn curve stroke. Distance is VERTICAL (cents) —
 /// strokes are strictly time-increasing, so vertical deviation is the
@@ -45448,15 +45347,10 @@ fn fit_node(p: (f32, f32), c: f32) -> crate::midipat::NBPt {
     }
 }
 
-/// v268: recursive segmentation — the FEWEST nodes such that the curve
-/// reconstructed WITH per-node curvature stays within `eps` of the drawn
-/// stroke. Returns the nodes for range i..=j; node i's c is a
-/// PLACEHOLDER (the left sibling's recursion owns it), node j's c = the
-/// best curvature of the segment arriving there. `budget` = the max
-/// nodes this range may use; a split gives the left child up to
-/// budget-1 (node m is shared) and the right child EXACTLY the
-/// remainder — total <= budget, strictly, so the engine's sanitize
-/// decimation can never fire on a fitted curve.
+/// Fit range i..=j by splitting at the worst sample when needed. The
+/// first node has zero incoming curvature; at a join, keep the shared
+/// node from the left segment. The right segment gets the unused node
+/// budget plus that shared node (see v268_fit_node_cap_on_noise).
 fn fit_rec(
     pts: &[(f32, f32)],
     i: usize,
@@ -45478,14 +45372,11 @@ fn fit_rec(
     out
 }
 
-/// v268 (card t_91a42416): the deterministic SMART FIT that replaces
-/// plain RDP at the stroke commit. Fewest nodes such that the curve
-/// reconstructed WITH per-node curvature stays within `eps` of the drawn
-/// stroke, each node carrying its best curvature — the error metric IS
-/// the engine's shaped `cents_at` law, not a straight-line proxy, so the
-/// fit optimizes the curve the synth actually plays. Deterministic end
-/// to end (fixed ladder order, first-argmax split) so pins assert exact
-/// node counts. Returns (nodes, honest max deviation through cents_at).
+/// Greedy curvature fit used at stroke commit. Stop splitting when the
+/// sampled error fits `eps` or the node budget is exhausted. Return the
+/// actual maximum sampled deviation through `NoteBend::cents_at`, which
+/// may exceed `eps` at the cap. Ties are stable (ladder order, first worst
+/// sample; see v268_fit_deterministic_same_input_same_output).
 fn fit_pitch_stroke(pts: &[(f32, f32)], eps: f32) -> (Vec<crate::midipat::NBPt>, f32) {
     if pts.len() < 2 {
         return (
@@ -45667,8 +45558,8 @@ fn roll_rmb_menu(
             };
             ui.label(RichText::new(head).strong());
             let mut pick: Option<(&'static str, u32)> = None;
-            // Two hand-laid columns (base | dotted+triplet). egui 0.36's
-            // columns() gives no per-column handle usable here.
+            // Put the base lengths and dotted/triplet lengths in separate
+            // columns so each group keeps its own order.
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     for (lab, t) in ROLL_LEN_BASE {
@@ -45845,11 +45736,6 @@ fn roll_rmb_menu(
     }
 }
 
-/// v0.15: the grid right-click menu. On a clip: Copy / Cut / Duplicate /
-/// Delete (operating on the selection — the clip is selected first if it
-/// is not part of it), plus a v58 Color submenu. On empty grid: Paste
-/// here + the v58 Track color submenu. Both: Select all and an explicit
-/// (safe) "Clear this track".
 /// Bare dB number for the level readouts ("-inf", "+0.0", "-12.3").
 fn db_num(amp: f32) -> String {
     if amp <= 0.0 {
@@ -46298,11 +46184,9 @@ fn draw_asset_clip(
     p.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
 }
 
-/// Cached min/max columns for one asset at the requested width.
-/// v245: hands out a BORROW from the bounded (asset, cols) LRU — the old
-/// code cloned up to 4096 columns (32 KB) per clip per frame on every
-/// hit, and a full clip vs a trimmed clip of one asset (different
-/// `cols_req`, 34937-34940) evicted each other every frame.
+/// Borrow min/max waveform columns from the bounded `(asset, cols)` LRU.
+/// Width is part of the key so full and trimmed views of one asset can
+/// reuse separate entries without cloning the columns.
 fn asset_wave(app: &mut App, asset: u32, cols: usize) -> Option<&Vec<[f32; 2]>> {
     let cols = cols.clamp(1, 4096);
     // Probe WITHOUT holding the borrow (elided lifetimes would extend the
@@ -46329,15 +46213,8 @@ const KIND_VOL: u8 = 0;
 const KIND_GAIN: u8 = 1;
 const KIND_PAN: u8 = 2;
 
-/// One stacked level row: `label | editable value box (centred) | slider |
-/// raw MIDI readout`. The slider always runs the raw MIDI range 0..=127
-/// (what a bound knob sends); the text box shows the human value — dB for
-/// volume and gain, -100..=100 for pan (0 = centre) — and is typed into
-/// directly, committed with Enter. Text hugs its slider with no filler
-/// padding; every row's slider starts at the same x, so the three line up.
-/// Invert the piecewise-linear gain-trim curve for DISPLAY (the mirror
-/// only ever reads it, so a 7-step binary search over the 0..=127 MIDI
-/// space is plenty).
+/// Invert the gain-trim curve for display with at most seven bisections
+/// over the 128 MIDI steps.
 fn gain_midi_from_amp(a: f32) -> u8 {
     if !(a.is_finite()) || a <= 0.0 {
         return 0;
@@ -46533,9 +46410,8 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             };
             app.skin_seam(ui, "fader", r.rect, false, app.seam_vars_for(i, norm, skind, &r));
         }
-        // v20 R3: right-click the slider OR its readout and the automation
-        // asset appears directly (vol/pan; double-click sets an exact
-        // value). Gain stays a manual trim — its menu is just Set value.
+        // On each slider and its readout: right-click creates automation;
+        // double-click opens Set value.
         match kind {
             KIND_VOL => {
                 bind_value_controls(
@@ -46554,10 +46430,6 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
                 );
             }
             KIND_GAIN => {
-                // v22: gain is a real automation target now — right-click
-                // creates the asset directly, exactly like vol/pan (the
-                // Set-value-only menu stayed because the engine could not
-                // evaluate the target; double-click still opens Set value).
                 bind_value_controls(&mut r, app, Some(i), TARGET_PSEUDO_GAIN, gain_amp(midi));
                 bind_value_controls(&mut vr, app, Some(i), TARGET_PSEUDO_GAIN, gain_amp(midi));
             }
@@ -46609,15 +46481,8 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
     });
 }
 
-/// the exact "-inf"); pan maps -100..=100 -> 0..=127.
-/// One small chip per mixer-chain slot on the track header; clicking opens
-/// that slot's controls (script editor window; plugins open their own).
-/// Chain-slot chips of the strip chain row. v218 (MIX-DENSE): the slots
-/// are a LIST, and lists may never hit the v30 silent-drop — each chip is
-/// measured against the room that is left; the first one that would not
-/// fit (together with everything after it) collapses into ONE "+N" chip
-/// whose hover names every hidden slot and whose click opens the chain
-/// window. Reachability never depends on strip width.
+/// Chain-slot chips: measured width, full hover identity and a `+N` fold
+/// for overflow. Clicking a live slot opens its controls.
 fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
     let mut open_slot: Option<usize> = None;
     let mut hidden: Vec<String> = Vec::new();
@@ -46678,11 +46543,8 @@ fn fx_buttons(ui: &mut egui::Ui, app: &mut App, i: usize, h: f32) {
             hidden.push(label.clone());
             continue;
         }
-        // v25: dead rows are visibly disabled (their click used to paint
-        // nothing — the classic "button that does nothing").
-        // v218: exact cell (add_sized) — an unsized small chip would
-        // inflate the 15pt strip row by 3pt and push the tail row out
-        // of the 96pt floor. push_enabled keeps the v25 disabled look.
+        // Live slots get fixed-size cells. Dead slots use the disabled
+        // widget path below and explain why they can't open.
         let chip_btn = egui::Button::new(RichText::new(label).small().color(color));
         let chip_resp = if ok {
             ui.add_sized([chip_w, h], chip_btn)
@@ -46751,11 +46613,6 @@ fn wave_cols(buf: &[f32], cols: usize) -> Vec<[f32; 2]> {
     out
 }
 
-/// Min/max per column for the dependent-mode tiled view: each column covers a
-/// window of the ensemble period, sampled modulo the recording length — every
-/// pixel column maps to a sample of the (repeating) loop, never to silence.
-/// Same bounded stride sampling as [`wave_cols`], so the whole tiled view is
-/// computed once per cache rebuild instead of once per frame.
 /// Three-step knob-learn sub-window (opened by the knob buttons in
 /// `bind_row`).
 ///
@@ -46926,9 +46783,8 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
 /// click the cell to arm it, then send the trigger — the next matching input
 /// becomes the binding (click again or Esc cancels).
 ///
-/// Continuous (knob) actions bind differently: they need the axis minimum
-/// and maximum, so their button opens the two-step learn window instead of
-/// grabbing the first message that arrives.
+/// Continuous actions open the axis/minimum/maximum calibration wizard
+/// instead of grabbing the first message.
 fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
     let idx = MidiAction::idx(a);
     ui.horizontal(|ui| {
@@ -46937,8 +46793,8 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
         // MIDI cell starts on one x (was: natural label width, 24 rows ragged).
         crate::kit::dialog_label(ui, RichText::new(a.label()).weak(), lab_w);
 
-        // MIDI binding: live capture (no dropdown — the controller is the
-        // menu). Knobs get the calibrated two-step flow.
+        // Discrete MIDI bindings capture the next matching message;
+        // continuous ones open the calibration wizard.
         let knob = a.is_continuous();
         let learning_knob = app.knob_learn.as_ref().is_some_and(|k| k.slot == idx);
         let listening = app.midi_learning_slot == Some(idx) && !learning_knob;
@@ -47030,10 +46886,9 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
     });
 }
 
-/// Central dashboard: mode checkbox + the loop track rows.
-/// Export prompt (Export button / bound key): pick one loop or the whole
-/// project, plus destination file and format. Whole-project export forces
-/// dependent mode on before running — it only exists there.
+/// Export the selection, the selected track, the full mix, or one file
+/// per sounding track. The scope determines whether Destination is a
+/// file name or a folder.
 fn export_window(ui: &mut egui::Ui, app: &mut App) {
     // Local copy so the closure can borrow `app` while `.open()` holds the
     // window's open-state; written back after show.
@@ -47059,17 +46914,8 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             // v1031: the "What to export:" caption row restated the EXPORT
             // title above the radios; the title + the radios say it.
             let n_sel = app.sel_clips.len();
-            // v122: three radios, two bools — checked flags computed
-            // explicitly per row (track mode = NEITHER bool) and EVERY
-            // clicked arm sets BOTH bools. The old code shared
-            // `export_whole` with the Track row inverted, so Track lit up
-            // double-checked next to "Current selection" and clicking it
-            // in that state was a no-op — single-track export was only
-            // reachable by detouring through "Whole project".
-            // v212: a fourth row (per-track batch) joins the family; the
-            // law survives with THREE bools — checked flags computed per
-            // row (track mode = NONE of them) and every clicked arm sets
-            // ALL three.
+            // The Track radio is selected when all three flags are false.
+            // Every radio click writes all three, keeping scopes exclusive.
             let (mode_sel, mode_whole, mode_tracks) =
                 (app.export_sel, app.export_whole, app.export_tracks);
             if ui
@@ -47286,8 +47132,6 @@ fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
     }
 }
 
-/// v35 R5: MIXER CHAIN body — ONE body shared by the floating window and
-/// the docked panel, so the two can never drift apart.
 /// v711 (card t_882954a5): total reported plugin latency of a chain's rows
 /// in samples — the row-table twin of `TrackFx::latency_samples` (every
 /// non-bypassed, non-dead hosted plugin summed; scripts and still-loading
@@ -47479,9 +47323,6 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                     if mb.clicked() {
                         act = Some((4, k));
                     }
-                    // v441: the per-effect SC button is RETIRED (docs/SIDECHAIN.md
-                    // Ruling 2026-12-14) — the mixer strip's SC popup is the one
-                    // surface (per-effect scope, v436); data/persistence unchanged.
                     if matches!(
                         row,
                         ChainRow::Vst {
@@ -47583,8 +47424,6 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     }
     ui.separator();
 
-    // v437: the read-only "Sidechain in" readout is gone (SIDECHAIN.md ruling
-    // 2026-12-14) — the mixer strip's SC badge/hover/popup is the one surface.
     // --- add ------------------------------------------------------
     ui.horizontal(|ui| {
         // v349: deprecated stock scripts stay loadable but are not offered.
@@ -48111,10 +47950,8 @@ fn midi_msg_row(
         })
         .response
     } else {
-        // Rung 2 — stacked: line 1 keeps the sacred prefix (the event name
-        // takes its full width whenever it fits beside a >=2-glyph ts
-        // stub), line 2 the describe. The hex never rides a stacked row:
-        // stacking implies a width below the v44 `wide` gate anyway.
+        // Stacked: timestamp and event name first, description second.
+        // Raw hex is only shown on the wide, single-line path.
         let (ts_w, name_w) = if name_px + s + 2.0 * cw <= avail {
             ((avail - s - name_px).max(2.0 * cw), name_px)
         } else {
@@ -48168,26 +48005,8 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
 }
 
 fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
-    // v25: ONE honest state line instead of a static paragraph.
-    // It says what the monitor sees RIGHT NOW; the pw-link
-    // instructions moved to its tooltip so the dock stops reading
-    // like a wall of documentation.
-    //
-    // v44 R1 (fold first, clip later): the monitor is the window users
-    // park in the bottom bar, so every row degrades by WIDTH instead of
-    // forcing the window wide — status text wraps, the hex tail and the
-    // source list give way when narrow, and log lines truncate with the
-    // timestamp + event name (the part you read) always intact.
-    //
-    // v339 (card t_b548bab9): "fold first, clip later" now holds at EVERY
-    // width. The old single-row layout clipped the ts + event name out of
-    // existence once the window got narrower than the fixed prefix (the
-    // user's "shows empty" report at the stock ~96.5 px dock): the rows
-    // ride midi_msg_row — the describe truncates on the measured
-    // remainder, and a row that cannot carry its prefix stacks in two
-    // lines. The fold ORDER above is untouched.
-    // ORDER above is untouched. (`wide` now arrives as a parameter —
-    // v1028: the fold threshold keys off the pre-scroll viewport width.)
+    // Report the current monitor state; connection instructions ride its hover.
+    // Fold or truncate content by width; preserve the timestamp and event name.
     ui.horizontal_wrapped(|ui| {
         let (state, warn) = match (&app.last_midi, app.midi_sources.is_empty()) {
             (Some(_), false) => (
@@ -48336,18 +48155,9 @@ fn monitor_inner(ui: &mut egui::Ui, app: &mut App, wide: bool) {
 
 fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
     egui::Panel::left("settings").resizable(true).default_size(410.0).min_size(330.0).show(ui, |ui| {
-        // v1028 (card t_940aba7f, UI sweep settings-scroll): the settings
-        // panel KEEPS its pre-existing vertical ScrollArea. The shared
-        // kit::solid_scroll wrapper was tried here and REVERTED: the
-        // helper's both() area clamps to the panel band (footer clip
-        // right 392.5 px measured), while this vertical-only area runs
-        // to the content's desired width (~508 px, past the band edge) —
-        // the v302 slack law measures against that width and the
-        // keybinding rows' click contract (v210/v307) depends on its
-        // geometry. Settings content was never unreachable (v598: all
-        // clipped findings were scroll-fold artifacts), so this surface's
-        // ask is the reachability contract — pinned by
-        // v1028_settings_footer_reaches_wheel.
+        // Keep horizontal layout while scrolling Settings vertically:
+        // the binding rows use their natural width. See
+        // v1028_settings_footer_reaches_wheel for footer reachability.
         egui::ScrollArea::vertical().show(ui, |ui| {
 
             // ---- v43 R5: navigation -----------------------------------------
@@ -48556,18 +48366,10 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     float_all_windows(app);
                 }
             });
-            // THEME-2 (card t_f90cff4d): the custom-theme picker + reload
-            // share THIS row so Settings gains ZERO height. (First cut gave
-            // the picker its own rows: Linux stayed green but the Windows
-            // CI lane failed v25_reset_clears_axis_calibration /
-            // v181_reset_bindings_confirm / v184_scroll_toggle_header — their
-            // targets fell below the 853-px fold. Cause on Windows not
-            // reproduced locally; the OS-independent fix is no added height,
-            // pinned by v302_theme_picker_adds_no_settings_height.) The row is
-            // kept short ("reload", not "reload themes") so it cannot wrap;
-            // horizontal_wrapped is the safety net, not the plan. Choices come
-            // from the published registry snapshot; a rejected theme stays
-            // listed so its error remains visible.
+            // Keep the theme picker and reload together to preserve the
+            // Settings height budget (v302_theme_picker_adds_no_settings_height).
+            // Wrap the row when it won't fit. Rejected themes stay listed so
+            // their errors remain visible.
             ui.horizontal_wrapped(|ui| {
                 crate::kit::dialog_label(ui, "theme:", gui_lab_w);
                 // THEME-3 (v304, design D4): while a valid theme is active the
@@ -48575,8 +48377,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 // DISABLED (greyed, popup closed) with the hover naming the
                 // fixing theme; the user's `theme` config value is never
                 // overwritten, so deselecting the theme restores full control.
-                // The enabled path below is the legacy combo's exact shape
-                // (the v25 pin + its coverage skip rows key on it).
+                // Without an active theme, use the interactive variant combo.
                 let themed_id = crate::theme::active_id();
                 let variant_text = match crate::theme::active_base() {
                     Some(crate::theme::Base::Light) => "light",
@@ -48959,10 +48760,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     });
                 }
             });
-            // v68 kept F9 a fixed key; v210 (card t_7f56fc97) added a
-            // rebindable MIX PAGE row below, so the note now tells the
-            // truth about which keys remain fixed (only the zoom trio and
-            // the convention Ctrl keys).
+            // F9 flips layouts inside the mixer. The rebindable row below
+            // offers an additional trigger for the same command.
             ui.label(
                 crate::kit::dialog_note(
                     "F9 still flips the grid \u{b7} full-page MIX PAGE, and the \
@@ -49040,13 +48839,9 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             for a in SETTINGS_EDITING_ROWS.iter().copied() {
                 bind_row(ui, app, a, bind_lab_w);
             }
-            // v32: the per-track volume/gain/pan KNOB rows are gone from
-            // this menu — they were always deprecated by the project MIDI
-            // BINDINGS window (v29 R7), which binds any target (track
-            // vol/gain/pan, mute, synth + plugin params) per project with
-            // a calibrated min..max sweep. Old saved knob bindings stay
-            // fully live: this removed the menu rows, not the action
-            // slots, so existing configs keep driving the same values.
+            // Track-value knobs bind per project. Retired app-global track
+            // knob actions are discarded on config load, not remapped
+            // (v255_legacy_knob_binding_drops_not_hijacks).
             ui.label(
                 crate::kit::dialog_note(
                     "track values (vol / gain / pan / mute / synth & plugin knobs) \
@@ -49583,17 +49378,8 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                     .weak(),
                 );
             }
-            // Footer law (v91 card t_05002c1e, amended v262 card
-            // t_4680e9bf, FINAL v325 card t_3b671b9d): the footer is the
-            // LAST block of the panel, after every section (and even when a
-            // filter hides them all — it is a footer stamp, not a setting),
-            // and it shows exactly ONE version row: the public release
-            // version from the single source `env!("CARGO_PKG_VERSION")`
-            // (same as the top bar) plus the build provenance stamp. The
-            // SECONDARY `dev chain: v130` row is RETIRED — the frozen chain
-            // stamp under a label promising the current chain read as "the
-            // app is old" (three reports); v325_settings_footer_single_
-            // version_row holds the end state.
+            // Footer: the public package version and build provenance stamp.
+            // It stays last, even when a filter hides every section.
             ui.separator();
             ui.label(
                 RichText::new(format!(
@@ -49643,15 +49429,10 @@ const SETTINGS_CHIPS: [(&str, &str); 9] = [
     ("tuning", "tuning"),
 ];
 
-/// v210 (card t_7f56fc97): the ONE source of truth for the SETTINGS
-/// "MIDI + KEYBOARD BINDINGS" section rows. The menu loops these lists,
-/// and pin `v210_every_action_has_one_binding_home` certifies the LAW:
-/// every non-continuous action of `MidiAction::ALL` has exactly ONE
-/// binding home (global row, per-track combobox family — see
-/// `per_track_binding_home` — or, for the knob family, the project MIDI
-/// BINDINGS window only); nothing appears in two menus. Continuous
-/// (value-driven) actions are excluded from keys BY NATURE; the single
-/// sanctioned continuous row is VolMaster (v32's global standard knob).
+/// App-global binding rows; the remaining discrete actions live in the
+/// per-track and editing families below. Track values bind in the project
+/// window; master volume remains app-global. See
+/// `v210_every_action_has_one_binding_home`.
 const SETTINGS_GLOBAL_ROWS: [MidiAction; 12] = [
     MidiAction::RecSelected,
     MidiAction::ClearSelected,
@@ -49877,19 +49658,9 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
             if list.is_empty() {
                 ui.label("No projects here yet — Ctrl+S saves the first one.");
             }
-            // v1038 (card t_5ee11138, law 6): the list rides the shared
-            // `kit::solid_scroll` (visible solid bars, only while it overflows);
-            // it is BOTH-axis now - LOAD PROJECT is resizable and its 390 px
-            // rows clip sideways when the window is dragged narrower.
-                // v1033 (card t_fefd1954): the fixed 340px cap made
-                // title + list + footnote exceed the 560x380 minimum
-                // viewport — the folder footnote clipped at the screen
-                // edge. Size the area to the window's offered remaining
-                // height (footnote reserve 40 included) so the whole
-                // window fits; where the window fits, the cap still binds
-                // (min(340, offered) — the offered-height feedback settles
-                // the default-size list at 332px, 8px under the old cap;
-                // disclosed in the card, all pins green on this form).
+            // Scroll long lists and wide rows. Leave 40 points for the
+            // footer and cap the list viewport at 340 points (120 minimum).
+            // See v1038_load_scroll_extent_covers_content.
             let list_max_h = 340.0_f32.min((ui.available_height() - 40.0).max(120.0));
             let sc = crate::kit::solid_scroll(
                 ui,
@@ -49928,13 +49699,9 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
 // ---------------------------------------------------------------------------
 // v170 (card t_3d0dfae8): the STANDARD confirmation seam — App side.
 //
-// `kit::confirm` renders the dialog (the ONE copy of the modal chrome);
-// this block owns the pending request across frames and dispatches the
-// Yes verdict to the queued effect. New "are you sure?" popups: add a
-// `ConfirmEffect` variant, build a `ConfirmAsk` (never-warn checkbox
-// bound to a named persisted Config key) at the trigger site, and
-// dispatch in `standard_confirm_window` below — the render call, the
-// Esc-as-Cancel wiring, and the pinning all come for free.
+// `kit::confirm` renders the dialog and handles cancel.
+// The app holds the request across frames and dispatches the accepted effect.
+// Add dispatch and acceptance coverage for each new effect.
 // ---------------------------------------------------------------------------
 
 /// What the standard confirmation runs when accepted. Variants carry
@@ -49995,12 +49762,9 @@ pub(crate) struct PendingConfirm {
 }
 
 impl App {
-    /// v170 (card t_3d0dfae8): the lane-removal gate — the ONLY entry to
-    /// removing a child lane (mixer-strip "−"). The base lane (index 0)
-    /// can never be removed. An EMPTY child lane, or a user who chose
-    /// "Never warn again", removes directly; a non-empty child lane
-    /// raises the standard data-loss confirmation first (the clips on
-    /// that lane are lost; the assets stay in the rack).
+    /// Remove the last child lane, from the mixer or main toolbar.
+    /// The base lane is protected. A nonempty child requires confirmation
+    /// unless the user disabled the warning; removing it leaves assets intact.
     pub(crate) fn request_lane_removal(&mut self, t: usize) {
         let k = self.arr.tracks[t].lanes.len().saturating_sub(1);
         if k == 0 {
@@ -50129,11 +49893,9 @@ impl App {
         });
     }
 
-    /// v181 (TS-025 R2): the project-load gate — the rack project row's
-    /// ONLY route into loading. Replaces the retired hand-rolled
-    /// `proj_confirm_window` (pre-v170 chrome, no Esc wiring) with the
-    /// standard seam: Load = Yes, "Save current & load" = the Alt
-    /// hatch, Cancel/Esc = safe no-op that echoes what survived.
+    /// Ask before replacing the project: Load opens the slice chooser,
+    /// Save current & load saves a named project first, and Cancel/Esc
+    /// keeps the current project.
     pub(crate) fn request_proj_load(&mut self, name: &str, path: PathBuf) {
         if self.pending_confirm.is_some() {
             return; // one modal at a time
@@ -50237,10 +49999,8 @@ impl App {
     }
 }
 
-/// v170: render the pending STANDARD confirmation (the ONE render call
-/// of `kit::confirm` in the app — pin-enforced) and dispatch its
-/// verdict. Cancel/Esc keeps everything exactly as it was (safe
-/// default) and only echoes into the status line.
+/// Render the pending standard confirmation and dispatch its verdict.
+/// Cancel/Esc leaves the current state unchanged and echoes the result.
 fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
     let Some(mut p) = app.pending_confirm.take() else {
         return;
@@ -50340,14 +50100,7 @@ fn standard_confirm_window(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
-// v181 (TS-025 R2): the hand-rolled `proj_confirm_window` (v50 R6) is
-// RETIRED — the rack project row now arms the standard seam via
-// `App::request_proj_load`; see the v170 block above for the contract.
-
-// v110/MCP-04: `mixer.*`/`chain.*`/`assets.*` — a ui CHILD module (MCP-03
-// precedent): handlers ride the App's private setter seams directly, so the
-// tool surface cannot drift from the mouse path and ui.rs stays untouched
-// beyond the two shared homes (set_master_midi / set_sc_send_mask).
+// MCP mixer, chain and asset handlers share the App setters with the UI.
 pub(crate) mod mcp_mixer;
 
 /// v314 (card t_b516be0d): unlit drum step-cell fill for LIGHT visuals —
@@ -50364,8 +50117,8 @@ pub(crate) fn drum_step_light_fill(v: &egui::Visuals, downbeat: bool) -> egui::C
     v.window_fill.lerp_to_gamma(v.noninteractive().fg_stroke.color, if downbeat { 0.40 } else { 0.24 })
 }
 
-// v107: headless_app re-export — mcp pins need it, but the ui tests module
-// MUST stay column-0 `mod tests` (a dozen source-scan pins anchor on it).
+// Keep the column-zero `mod tests` boundary: source-audit pins split here.
+// Re-export the shared headless harness for sibling test modules.
 #[cfg(test)]
 pub(crate) use self::tests::headless_app;
 #[cfg(test)]
@@ -82947,15 +82700,16 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         let tools = include_str!("ui/sample_header_tools.rs");
         let shared = [
-            "fn pitch_control(", "fn bend_controls(", "fn fade(",
+            "fn pitch_control(", "fn bend_controls(", "fn fade(", "fn stretch_ratio(",
             "fn loop_seam_curve(", "fn attack_skip(", "fn tail_cut(",
         ].map(|anchor| tools.split_once(anchor).unwrap().1.split_once("\n\x7d").unwrap().0);
         // Leading captions use the shared cell; mid-row captions stay natural width.
+        let stretch = shared[3];
         assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 5, "mid-row captions stay natural width");
         assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption sites across the editor and shared renderers");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
-        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
-        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
+        assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
+        assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
         app.preview_playing = app.sample_edit_win.clone();
         assert!(galley_at_last(&mut app, &ctx, "stop").is_some(), "the styled audition button still paints Stop when playing");
 
@@ -102327,11 +102081,12 @@ mod tests {
             .expect("sample editor");
         let e1 = e0 + prod[e0..].find("fn rekey_path_state").expect("editor end");
         let body = &prod[e0..e1];
-        let shared = include_str!("ui/sample_header_tools.rs");
+        let tools = include_str!("ui/sample_header_tools.rs");
+        let stretch = v86_fn_region(tools, "fn stretch_ratio(");
+        assert!(stretch.contains(".on_hover_text(STRETCH_HELP)"), "shared stretch control explains its ratio");
         for (site, src, needle) in [
-            ("stretch slider", body, "Slider::new(&mut ed.stretch"),
-            ("shared pitch and bend cents", shared, "DragValue::new(value)"),
-            ("shared fade ms pair", shared, "DragValue::new(ms)"),
+            ("shared pitch and bend cents", v86_fn_region(tools, "fn cents("), "DragValue::new(value)"),
+            ("shared fade ms pair", v86_fn_region(tools, "fn fade("), "DragValue::new(ms)"),
         ] {
             let i = src
                 .find(needle)
@@ -102369,9 +102124,12 @@ mod tests {
         let body = &prod[e0..e1];
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
-            ("checkboxes: ping-pong, keep pitch", "ui.checkbox(", 2usize),
+            ("checkbox: ping-pong", "ui.checkbox(", 1usize),
+            ("shared reverse", "sample_header_tools::reverse_toggle(", 1),
+            ("shared keep pitch", "sample_header_tools::keep_pitch_toggle(", 1),
+            ("shared stretch slider", "sample_header_tools::stretch_ratio(", 1),
             ("drag-values now use shared renderers", "egui::DragValue::new(", 0),
-            ("slider: stretch", "egui::Slider::new(", 1),
+            ("sliders now use shared renderers", "egui::Slider::new(", 0),
             ("bend and seam combos now use shared renderers", "egui::ComboBox::from_id_salt(", 0),
             ("shared pitch offset (v1141)", "sample_header_tools::pitch_control(", 1),
             ("shared bend endpoints, curve and preview (v1141)", "sample_header_tools::bend_controls(", 1),
@@ -112304,16 +112062,10 @@ mod tests {
         assert!(bump < filt, "set rebuild must precede the pinned-assets filter");
     }
 
-    /// AC6 completeness audit (operating rule 4): the rescan has ONE home;
-    /// every production rack rescan and table edit rides the gen bumpers;
-    /// mcp_mixer carries zero direct rescans; the counter stays test-only.
-    ///
-    /// v286 (card t_8fc836c2) extends the one-home law: the SYNC rescan
-    /// home stays for the in-app file-write sites + boot, and every
-    /// FOLDER-LEVEL index action (import, OS drop, add, refresh, swap,
-    /// live tick, MCP list) rides the async lane instead —
-    /// `rack_index_start` is its one spawn home, `poll_rack_index` its
-    /// one landing home.
+    /// Rack scanning has one inline fallback (`rack_index_start`) and one
+    /// worker result drain (`poll_rack_index`). Boot scans its local rack;
+    /// folder operations and file writes use the worker lane. This pin also
+    /// checks the generation bump sites and that MCP never rescans directly.
     #[test]
     fn v225_rack_rescan_one_home() {
         let srcs = include_str!("ui.rs");
@@ -112891,14 +112643,9 @@ mod tests {
     /// the sweep's "GUI drops to ~19 fps for minutes" report). Row
     /// virtualization now culls rows outside the scroll viewport.
     ///
-    /// Assertions (deterministic, no wall-clock race):
-    /// - rows REALLY built per painted frame stay a small constant (the
-    ///   painted-row counter), not O(files): this is the shape that fails
-    ///   the moment anyone reintroduces full-list row building;
-    /// - the per-frame work stays inside the frame budget on every profile
-    ///   (debug and release both, with a generous bound for CI boxes);
-    /// - the rack fills PROGRESSIVELY and lands complete (AC2), so the
-    ///   culling cannot quietly drop or duplicate rows.
+    /// The batch gate makes progressive fill observable before the full
+    /// 12,000-file listing lands. The structural limit is 512 rows built in
+    /// any sampled frame; the separate wall-clock smoke guard is 250 ms.
     #[test]
     fn v316_rack_import_keeps_the_frame_budget_bounded() {
         use crate::mcp::testkit::structured;
@@ -113021,34 +112768,17 @@ mod tests {
             painted_max <= 512,
             "per-frame row building must be bounded (worst frame built {painted_max} rows)"
         );
-        // AC1 budget: worst frame stays inside a 20 ms-class budget with a
-        // CI-safety margin (release profile measures ~3 ms here; the pre-fix
-        // code measured ~70-110 ms on the same rig).
+        // Wall-clock smoke guard after four warm-up frames; row count above
+        // is the structural check against full-list painting.
         assert!(
             worst_frame <= 250.0,
             "worst painted frame {worst_frame:.1} ms exceeds the frame budget"
         );
     }
 
-    /// v316 AC1 companion: row virtualization must be GEOMETRY-EXACT. A
-    /// culled row that reserves a different height than the row it replaces
-    /// shifts every row below it (and the scroll extent) silently. The rack
-    /// paint pass records folder 0's content extent with culling on; the
-    /// recorded extent must match the pre-v316 full-list paint, which this
-    /// pin pins by an independent construction: N rows of measured row
-    /// height + the layout's item spacing, exactly as egui lays them out.
-    ///
-    /// RED on a cull that reserves the wrong height (sabotage: allocate a
-    /// fixed 20.0 instead of the measured row height).
-    /// v316 AC1 companion: row virtualization must be GEOMETRY-EXACT. A
-    /// culled row that reserves a different height than the row it replaces
-    /// shifts every row below it and silently changes the scroll extent —
-    /// the pin measures folder 0's content extent with culling ON and with
-    /// culling OFF (the test-only suppression seam below) and demands the
-    /// two be byte-identical.
-    ///
-    /// RED on a cull that reserves the wrong height (sabotage: reserve a
-    /// fixed 20.0 instead of the measured row height, or drop the reserve).
+    /// v316 AC1: compare the folder's measured content extent with row
+    /// culling enabled and suppressed. Both endpoints must match exactly:
+    /// even a small per-row height error would shift the lower rows.
     #[test]
     fn v316_rack_row_culling_preserves_the_scroll_extent() {
         use crate::mcp::testkit::structured;
@@ -113875,15 +113605,10 @@ mod tests {
         LANE_BODIES.lock().unwrap().clear();
     }
 
-    /// v240 helper: scroll the grid's ScrollArea to the BOTTOM through
-    /// egui's own state seam (`scroll_area::State.offset` under the
-    /// published id — the very field egui's wheel handler writes). The
-    /// headless harness cannot land a wheel event on the area:
-    /// `rect_contains_pointer` demands an `interact_pos` the harness
-    /// only ever reports as a plain hover (measured v240: the smoothed
-    /// delta arrives and decays unconsumed), so a wheel-event pin would
-    /// pin egui internals rather than slooper. Driving the real state
-    /// still exercises the real clamp + the real `vscroll` mirror.
+    /// Set the grid ScrollArea's published offset to a bottom-scroll
+    /// request, then let real frames clamp and mirror it to `app.vscroll`.
+    /// This sets up a deterministic layout state, not a wheel gesture;
+    /// `v1190_plain_wheel_scrolls_overflowing_timeline` covers wheel input.
     fn v240_scroll_bottom(app: &mut App, ctx: &egui::Context) {
         let id = app
             .grid_scroll_id
@@ -114205,13 +113930,9 @@ mod tests {
         assert_eq!(app.wave.len(), 0, "clear empties every variant");
     }
 
-    /// R2 end-to-end: a REAL grid paint of TWO clips of the SAME asset
-    /// (the pair whose cols_req is structurally identical — see the
-    /// 34934-34940 design note) shares ONE cached table, and BOTH clips
-    /// still paint full waveforms from it. The old cache cloned a fresh
-    /// 32 KB copy per clip per frame to achieve the same pixels; the
-    /// thrash case (cols differing ±1 px between clip geometries) is
-    /// pinned at the API level in v245_wave_cache_variants_coexist_no_thrash.
+    /// Two equal-width clips of the same asset borrow one cached column
+    /// table and both paint waveforms. `v245_wave_cache_variants_coexist_no_thrash`
+    /// covers the separate case where `cols_req` differs between clips.
     #[test]
     fn v245_grid_shared_table_serves_every_clip() {
         let mut app = headless_app("v245grid");
@@ -114680,11 +114401,10 @@ mod tests {
         );
     }
 
-    /// Source law: the heartbeat is exactly one unconditional
-    /// request_repaint_after of self.paint_tick_ms; the tiers are 20/1000;
-    /// the audition arm is present; the old 100 ms tier is GONE from
-    /// `fn logic`. Windowed to the logic body so this test's own literals
-    /// can never satisfy a needle.
+    /// `logic` schedules one heartbeat using `self.paint_tick_ms` and
+    /// includes audition in the active predicate. It must not restore the
+    /// fixed 100 ms timer. `v257_paint_tier_table` pins the tier values.
+    /// Only the production `logic` body is scanned.
     #[test]
     fn v251_heartbeat_shape_source_pin() {
         let src = include_str!("ui.rs");
@@ -114834,21 +114554,10 @@ mod tests {
             .iter()
             .find(|(_, r)| r.width() <= 84.0 + 0.5 && (14.0..=16.0).contains(&r.height()))
             .unwrap_or_else(|| panic!("combo label must paint truncated into the 84-px slot; galleys: {galleys:?}"));
-        // The full stem identity must REMAIN VISIBLE (the v178 law). The
-        // deterministic carrier is the selected-asset readout ("asset:
-        // <stem>"), which WRAPS but never truncates, so its galley text is
-        // always the whole stem. The counter-entry this pin used before
-        // (v252) was the project-assets row painting the stem at full
-        // natural width (> 300 px) — but that row is SCAN-TIMING DEPENDENT:
-        // the async rack scan (v286) indexes the freshly imported file and
-        // moves it out of "project assets" into the folder tree, where the
-        // v76 row honestly truncates it. The Windows runner's faster scan
-        // lands inside this pin's 3-frame read window (the stem is already a
-        // folder row, so no > 300 px galley exists); the slower Linux scan
-        // does not (the stem is still a full-width project row). A
-        // natural-width rack row is therefore NOT a stable anchor across
-        // OS/speed — the readout plus the hover below are. (v336, card
-        // t_76bb6854, law 10.)
+        // Keep a positive control for the complete identity: the selected
+        // asset readout carries the full stem regardless of whether the
+        // worker has already moved the imported file into a truncated rack
+        // row. The hover below checks the full name on the combo itself.
         assert!(
             galleys
                 .iter()
@@ -115387,7 +115096,7 @@ mod tests {
         );
     }
 
-    /// AC-2+AC-3 (the :2013 tap-vs-drag law): a TAP on the docked toggle
+    /// AC-2+AC-3: a TAP on the docked toggle
     /// flips the bit — `mixer_independent()` reflects it while docked —
     /// but never docks/floats/moves the window; a DRAG starting on the
     /// toggle never carries the window (the header-strip exclusion owns
@@ -115727,10 +115436,9 @@ mod tests {
         assert!(cal[73].is_some() && cal[45].is_some(), "current-era live slots kept in place");
     }
 
-    /// AC3 (negative pin, :53595 style): the retired knob actions never
-    /// appear as rows in the SETTINGS bindings section NOR in the project
-    /// MIDI BINDINGS window — while their LIVE neighbours paint (the read
-    /// is only meaningful with those present).
+    /// Retired knob actions must not paint in either the SETTINGS bindings
+    /// section or the project MIDI BINDINGS window. Live neighboring rows
+    /// are the positive control for both surfaces.
     #[test]
     fn v255_retired_knob_rows_never_paint() {
         let mut app = headless_app("v255knobrows");
@@ -115785,10 +115493,8 @@ mod tests {
         );
     }
 
-    /// AC4: the keyboard defaults law after the shrink — every shipped
-    /// default lands on its ACTION via idx() (numbers are never hardcoded
-    /// in a pin again), Home/End/S occupy their relocated slots, and the
-    /// empty-table load self-heals to exactly these defaults.
+    /// Check relocated keyboard defaults by action, not numeric slot.
+    /// An empty table must load those same defaults.
     #[test]
     fn v255_key_defaults_relocated() {
         let want: [(MidiAction, egui::Key); 11] = [
@@ -116057,9 +115763,9 @@ mod tests {
         );
     }
 
-    /// v254 AC2b (coherence): the bar MIRRORS a grid-side scroll too —
-    // a direct state write (the v240 wheel stand-in; headless cannot
-    // pass egui's wheel hover gate) moves the thumb down proportionally.
+    /// v254 AC2b: the linked thumb follows the grid's published vertical
+    /// offset. Set the offset directly here to isolate the thumb mirror;
+    /// `v1190_plain_wheel_scrolls_overflowing_timeline` covers grid input.
     #[test]
     fn v254_mix_sb_linked_knob_follows_grid() {
         let mut app = headless_app("v254knob");
@@ -116080,7 +115786,7 @@ mod tests {
             .find(|t| bar.contains(t.center()))
             .map(|t| t.min.y)
             .expect("thumb at the top while unscrolled");
-        // The v240 wheel stand-in: drive the grid's own state seam.
+        // Request the grid's bottom offset without moving the mixer thumb.
         v240_scroll_bottom(&mut app, &ctx);
         let after = v254_bar_shapes(&mut app, &ctx, crate::kit::SB_THUMB_HI, x0, x1);
         let top1 = after
@@ -116330,18 +116036,10 @@ mod tests {
         v
     }
 
-    /// v279 AC1 (card t_b3777f34): the tied wheel — the dead gesture
-    /// (the free-scroll path only ran when !tied, and the grid's
-    /// ScrollArea only reacts inside its OWN rect) — now drives the SAME
-    /// linked scroll the bar drag drives. REAL frame() + REAL wheel
-    /// injection (the v184_wheel idiom: v254_mix_sb_unlinked_island
-    /// proves it reaches mixer_body's wheel read; the v240 "headless
-    /// cannot wheel" limitation was the grid ScrollArea's internal hover
-    /// gate, not this panel-level path). The v240-precedent contract:
-    /// the published state seam moves, `vscroll` mirrors it, the strips
-    /// follow (v34 R6 alignment), and the grid viewport really moves.
-    /// Negative control (AC2): Ctrl+wheel over the panel stays the
-    /// router's timeline zoom — the new path never steals it.
+    /// A plain wheel notch over the linked mixer changes the grid's
+    /// ScrollArea state, its `vscroll` mirror, and the strip positions.
+    /// Ctrl+wheel over the docked mixer changes neither the linked scroll
+    /// nor the timeline zoom (v580 surface-ownership contract).
     #[test]
     fn v279_mixer_tied_wheel_drives_linked_scroll() {
         let mut app = headless_app("v279wheel");
@@ -116366,11 +116064,8 @@ mod tests {
             &ctx,
             v184_wheel(panel.center().x, panel.center().y, 0.0, -180.0, false),
         );
-        // egui's WheelState SMOOTHS the delta across frames (the
-        // `unprocessed_wheel_delta` tail), so the scroll is still moving
-        // right after the gesture — settle until `vscroll` stops changing
-        // before reading the alignment law (what the user sees once the
-        // gesture ends; the grid's own wheel scroll smooths identically).
+        // egui smooths wheel input across frames. Check strip alignment
+        // after the mirrored offset stabilizes for three frames.
         let mut prev = app.vscroll;
         let mut stable = 0;
         for _ in 0..120 {
@@ -117429,11 +117124,9 @@ mod tests {
         );
     }
 
-    /// The producer side: the RT tick must bump `audio_activity` behind
-    /// the audible-floor guard (behavioral pins bump via the seam, so
-    /// only a source pin catches a missing/buried live bump — v251
-    /// worker-ping doctrine, incl. the active-line scan: a commented
-    /// bump must not count).
+    /// Producer-side smoke check: the audio source contains an active
+    /// `audio_activity` bump on the engine (not just the test helper).
+    /// This counts call sites; it does not measure the RT signal floor.
     #[test]
     fn v258_rt_bump_source_pin() {
         let src = include_str!("audio/mod.rs");
@@ -117888,10 +117581,9 @@ mod tests {
     #[test]
     #[ignore = "slow-tier: real bridge/CLAP loads (v266 repro)"]
     fn v266_repro_remove_mid_open() {
-        // Fixture convention (v259 evidence-pin doctrine): explicit
-        // V266_PLUGIN, else the CI-installed real CLAP, else SKIP loudly
-        // — the CI evidence steps grep for a run marker so a silent skip
-        // there is impossible; locally this is the slow-tier manual lane.
+        // Manual fixture: use V266_PLUGIN, falling back to SLOOPER_CLAP_REAL_TEST.
+        // A fixture-less skip is not evidence of a successful repro; look
+        // for V266REPRO ALIVE. The CI marker gate runs a separate v259 test.
         let Some(dirs) = std::env::var("V266_PLUGIN")
             .or_else(|_| std::env::var("SLOOPER_CLAP_REAL_TEST"))
             .ok()
@@ -120200,7 +119892,7 @@ mod tests {
         assert!(v301_galleys(&sh, "midi_in").is_empty(), "no MIDI rows by default");
         assert!(!v301_galleys(&sh, "capture pool").is_empty(), "pool-semantics legend (Law 6.4)");
         assert!(v301_galleys(&sh, "No other slooper").is_empty(), "not the empty state");
-        // wires: 2 curves + 1 stub segment = bezier shapes for the 2 slooper<->slooper edges
+        // Count only instance-to-instance cubic curves; the external stub is a line.
         let curves = sh.iter().filter(|c| matches!(c.shape, egui::epaint::Shape::CubicBezier(_))).count();
         assert_eq!(curves, 2, "one cubic per instance-to-instance connection");
         // MIDI toggle through the window's checkbox: wires + rows appear, echo says so.
@@ -121495,12 +121187,8 @@ mod tests {
     fn v307_ledger_matches_theme_surfaces() {
         let theme = crate::theme::bundled_entries().remove(0).theme.expect("minimal resolves");
         let rows = v307_ledger_surfaces();
-        // v325 (card t_3b671b9d): the floor was 8 while `settings.
-        // dev_chain_row` was a foldable surface; v325 retired it with the
-        // footer row it folded — the minimal theme now folds 7 surfaces and
-        // the ledger carries 7 rows (the bijection pins below hold both).
-        // v447 (card t_1b6068af): `roll.zoom_buttons` retired with the roll's
-        // `-`/`+` pair -> 6 surfaces.
+        // At least six foldable surfaces; the two membership checks below
+        // require the ledger and the bundled minimal theme to agree exactly.
         assert!(rows.len() >= 6, "ledger lists every surface (got {})", rows.len());
         let mut seen = std::collections::BTreeSet::new();
         for (key, hidden, alt) in &rows {
@@ -121599,9 +121287,9 @@ mod tests {
             let off = galley_at(&mut a, &c, "(off: 1 sample)").is_some();
             let drag = galley_at(&mut a, &c, "(drag the ruler handles)").is_some();
             if theme.is_empty() {
-                // The loop-handles hint sits past the toolbar's clip at 1440 px;
-                // its read site is pinned by v307_no_private_back_door_and_
-                // hooks_read_once (3 reads of hints.inline).
+                // This probe samples the initial toolbar position only.
+                // `v512_main_toolbar_scrolls_when_it_cannot_fit` checks
+                // overflow reachability; the source pin counts the theme gates.
                 assert!(off, "built-in paints the snap hint (drag={drag})");
             } else {
                 assert!(!off && !drag, "minimal folds both hints (off={off} drag={drag})");
@@ -122421,10 +122109,9 @@ mod tests {
         app.piano_roll.as_mut().unwrap().sel_notes = (0..10_000usize).collect();
         let sel = v319_ms_per_frame(&mut app, &ctx, 10, None);
         eprintln!("V319 plain={plain:.1} hover={hover:.1} select-all={sel:.1} ms/frame");
-        // Absolute CI-safe wall-clock guard (release-class measure ~15-20 ms here,
-        // pre-v319 ~37 ms; debug ~340 ms never runs this tier). The STRUCTURAL pin
-        // for the cap is v319_roll_selection_caps_* (timing alone cannot be tight
-        // on a shared CI box).
+        // Smoke guard on the mean of ten select-all frames, not a
+        // per-frame latency ceiling. The structural cap is checked by
+        // `v319_roll_selection_caps_capped_on_dense_select_all_kept_for_few`.
         assert!(sel <= 250.0, "select-all 10k frame {sel:.1} ms (plain {plain:.1}) exceeds the budget");
     }
 
@@ -122538,8 +122225,8 @@ mod tests {
         let spb = 0.5;
         // readable: untouched
         assert_eq!(roll_grid_step_sec(spb / 4.0, spb, 60.0), spb / 4.0);
-        // snap OFF (1 sample @ 48k), ppb 30 => pps 60: coarsens to 1/8 beat
-        // (7.5 px), never below 4 px, always a beat-power-of-two.
+        // Snap off (one sample at 48 kHz), 60 px/s: coarsen this to a
+        // readable step (at least 4 px) that still divides the beat by powers of two.
         let g = roll_grid_step_sec(1.0 / 48000.0, spb, 60.0);
         assert!(g * 60.0 >= 4.0 && g * 60.0 < 16.0, "drawn step {} px", g * 60.0);
         assert!(((spb / g).log2() - (spb / g).log2().round()).abs() < 1e-9, "beat-anchored: {g}");
@@ -122653,12 +122340,10 @@ mod tests {
     /// state: for EVERY scheme x surface x swatch, every text tone that
     /// paints directly on the tinted surface and was already >= 3:1 on the
     /// UNTINTED base keeps >= 3:1 on the tinted surface (the KEEP contract —
-    /// the const comments state the worst measured ratio per row); the
-    /// pre-existing sub-3 classes (built-in dark weak text, the known law-9
-    /// exception) degrade no further than the stated bound. Tone lists are
-    /// the REAL painted classes (verified against the painters): lane = the
-    /// muted tag; strip = weak readout + the FIXED gray(140) level caption +
-    /// the auto caption + the label/button-text fallbacks (the value label
+    /// the const comments state the worst measured ratio per row). Baseline
+    /// tones below 3:1 may lose at most 0.5 ratio points. The lane uses the
+    /// muted tag; the strip uses weak readout, the auto caption, a historical
+    /// dark caption comparison tone, and label/button fallbacks (the value label
     /// rides the inactive fg; the head label too); head = the inactive fg
     /// ONLY — the plate is visible exactly while the head is UNSELECTED
     /// (selectable => frame_when_inactive(false)); the selected head shows
@@ -122686,8 +122371,8 @@ mod tests {
             let style = ctx.global_style();
             let v = style.visuals.clone();
             let pal = crate::kit::active_palette();
-            // The level caption's fixed gray(140) is scheme-invariant —
-            // level_row hardcodes Visuals::dark().
+            // The matrix retains the historical dark caption as a comparison
+            // tone; `v555_mixer_style_completeness_audit` pins live caption sourcing.
             let caption_fixed = egui::Visuals::dark().widgets.noninteractive.fg_stroke.color;
             let head_tones = [v.widgets.inactive.fg_stroke.color];
             let strip_tones = [
@@ -123128,13 +122813,9 @@ mod tests {
         );
     }
 
-    /// v334: the roll's ONE unclaimed canvas region — the bottom band under
-    /// the piano strip (hover_icon returns None there, and hbar/vbar stop
-    /// short of it) — wears the zoom hints. ctrl = time zoom, alt = row
-    /// zoom; egui ships ONE zoom glyph (the ZoomIn/ZoomOut pair encodes
-    /// wheel DIRECTION, unknowable at hover time — the documented gap), so
-    /// both wheel-zoom modifiers read ZoomIn. Shift has no roll entry (the
-    /// pan is the timeline's). Release restores Default.
+    /// The unclaimed bottom band uses `ZoomIn` for both Ctrl (time zoom)
+    /// and Alt (row zoom) before any wheel direction is known. Without a
+    /// zoom modifier, including Shift alone, it uses `Default`.
     #[test]
     fn v334_roll_unclaimed_band_cursors() {
         let mut app = headless_app("v334roll");
@@ -123142,9 +122823,8 @@ mod tests {
         clear_canvas(&mut app);
         let canvas = open_roll_headless(&mut app, &ctx);
         let grid_x0 = canvas.min.x + 58.0; // v38's piano-strip width law
-        // Bottom band UNDER the strip: y in (max.y - 10, max.y], x left of
-        // hbar (which starts at grid_x0) — unclaimed by hover_icon AND by
-        // the scrollbar hovers (verified against the 18953 geometry).
+        // Sample left of the horizontal scrollbar and inside the strip's
+        // bottom band, outside the roll's edit-hit region.
         let p = egui::pos2(canvas.min.x + 20.0, canvas.max.y - 5.0);
         assert!(p.x < grid_x0 && p.y > canvas.max.y - 10.0);
         assert_eq!(
@@ -124714,8 +124394,9 @@ mod tests {
             v383_labels(&out).iter().any(|(t, _)| t.ends_with("T2 -> T1")),
             "and carries its label"
         );
-        // (v441: the strip popup covers the receiver plate, so the "never on
-        // the open menu" half is pinned by v383_unrelated_popup_* siblings.)
+        // This is the new cable's appearance check. The unrelated-popup
+        // control is `v383_unrelated_popup_does_not_hide_cables`; chooser
+        // occlusion is checked by `v890_open_cable_chooser_yields_cables_and_labels`.
         egui::Popup::close_all(&ctx);
         crate::kit::set_active_palette(None);
         crate::theme::set_active_theme(None);
@@ -126265,9 +125946,8 @@ mod tests {
         assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap, "nothing moved");
         assert_eq!(SHORTCUT_DEFAULTS[108], Some(egui::Key::Z));
         assert_eq!(SHORTCUT_DEFAULTS[109], Some(egui::Key::Y));
-        // persisted tables of EVERY earlier width (104 = v255..v362, 108 = v363)
-        // migrate 1:1 and the new pair fills from the defaults on load —
-        // NON-default keys so a defaults-fill cannot fake the carry-over
+        // Cover the 104- and 108-slot layouts with non-default rebinds.
+        // Carried slots retain their keys; Undo and Redo take defaults.
         for width in [104usize, 108] {
             let mut old: Vec<Option<egui::Key>> = vec![None; width];
             old[0] = Some(egui::Key::Q);
@@ -126602,8 +126282,8 @@ mod tests {
         );
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
         if app.auto_edit.as_ref().unwrap().nodes.len() != n0 {
-            // Windows-only red (CI 49072458009): split dispatch from body —
-            // call the body directly and report whether IT removes the node.
+            // Failure-only diagnostic: probe the body directly to separate
+            // dispatch from hit-testing. The pin still fails on either result.
             let direct = app.delete_key_auto_node(p);
             panic!(
                 "Delete removed the node under the pointer: DIAG {pre} p={p:?} rect={:?} pts={:?} \
@@ -128641,10 +128321,10 @@ mod tests {
         }
     }
 
-    /// v392 (ANALOG-S3): `paint[]` is capped at `SKIN_PRIM_CAP` per kind
-    /// (12 resolves, 13 drops that skin with a stated warning, the block
-    /// lives) - and the worst real frame (64 tracks x vol+gain+pan+mute+
-    /// solo+rec, every skin at the cap) stays inside `FRAME_BUDGET_MS`.
+    /// At `SKIN_PRIM_CAP` the fader skin resolves; one over drops only
+    /// that skin and reports why. The timing check measures skin painting
+    /// (best of five) for `MAX_LOOPS` strips in a clipped 1440×853 host;
+    /// it does not time the full mixer frame or assert the all-visible case.
     #[test]
     fn v392_skin_prim_cap_and_budget() {
         use crate::theme::overlay::{skin_paint, SeamVars, SkinHost, FRAME_BUDGET_MS, SKIN_PRIM_CAP};
@@ -128679,11 +128359,9 @@ mod tests {
             "stated: {:?}",
             over.warnings.iter().map(|d| d.msg.clone()).collect::<Vec<_>>()
         );
-        // (b) budget: 64 strips x 6 controls, every skin at the cap, laid
-        // out like the REAL mixer (130 px columns, controls stacked) inside
-        // a real 1440x853 host clip. Strips scrolled out of the clip cost
-        // nothing (skin_paint culls them) - which is exactly the real
-        // frame; the all-visible synthetic is DIAG-logged, not asserted.
+        // Six controls per strip, laid out in 130 px columns inside a
+        // 1440×853 host clip. Only the mixer-like layout is budget-checked;
+        // the all-visible synthetic stress case is logged for comparison.
         let all = format!(
             r#"{{ "fader": {{ "paint": [ {p} ], "replace": true }}, "toggle": {{ "paint": [ {p} ], "replace": true }},
                  "led": {{ "paint": [ {p} ], "replace": true }} }}"#,
@@ -128694,8 +128372,7 @@ mod tests {
             assert!(crate::theme::active_skins().is_some(), "the skin theme is active");
             let n = crate::audio::MAX_LOOPS;
             let kinds = ["fader", "fader", "fader", "toggle", "toggle", "led"];
-            // (pitch, hosts-clip): real = 130 px columns in the viewport;
-            // synthetic = 3 px pitch, all 64 columns on screen.
+            // 130 px pitch clips most columns; 3 px pitch fits them all.
             let measure = |pitch: f32| -> f32 {
                 let mut best = f32::MAX;
                 for _ in 0..5 {
@@ -128728,7 +128405,7 @@ mod tests {
             let synthetic = measure(3.0);
             let best = measure(130.0);
             eprintln!("DIAG v392 all-visible synthetic: {synthetic:.3} ms/frame (informational)");
-            eprintln!("DIAG v392 budget: {best:.3} ms/frame (64 tracks x 6 skins x {SKIN_PRIM_CAP} prims) vs {FRAME_BUDGET_MS} ms");
+            eprintln!("DIAG v392 budget: {best:.3} ms/frame ({n} tracks x 6 skins x {SKIN_PRIM_CAP} prims) vs {FRAME_BUDGET_MS} ms");
             assert!(best < FRAME_BUDGET_MS, "skin paint {best:.3} ms/frame exceeds the {FRAME_BUDGET_MS} ms budget");
         });
     }
@@ -131709,7 +131386,7 @@ mod tests {
     }
 
 
-    // ---- v580 PROBE (temporary) ----
+    // v580 wheel matrix helpers: send modifiers through RawInput, then settle.
     fn v580_frame(app: &mut App, ctx: &egui::Context, m: egui::Modifiers, events: Vec<egui::Event>) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
@@ -132600,6 +132277,7 @@ mod tests {
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");
     include!("ui/v1169_sample_reset_tests.rs");
+    include!("ui/v1146_sample_stretch_tests.rs");
     include!("ui/v1148_sample_header_reset_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
