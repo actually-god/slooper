@@ -123098,6 +123098,42 @@ mod tests {
         assert!(app.fx_registry.stems().contains(&"sidechain_comp".to_string()), "still loadable");
     }
 
+    #[test]
+    fn v1194_export_survives_queued_project_publish() {
+        let mut app = headless_app("v1194-export");
+        app.sample_rate = 48_000;
+        app.backend.engine.set_sample_rate(app.sample_rate);
+        clear_canvas(&mut app);
+        app.assets.clear();
+        app.assets.push(Asset::audio(
+            0,
+            "pulse".into(),
+            PathBuf::from("pulse.wav"),
+            Arc::from(vec![0.5; 96]),
+            false,
+        ));
+        // Hold an older empty project in the command queue while the UI
+        // places a clip and starts an export of the visible arrangement.
+        let older = Cmd::SetProject {
+            assets: Arc::new(vec![]),
+            arr: Arc::new(app.arr.clone()),
+            len: 1,
+        };
+        app.arr.tracks[0].lanes[0].clips.push(Clip::new(0, 120));
+        let len = app.total_len() as usize;
+        let snapshot = app.sync_export_snapshot();
+        crate::audio::drain_project_cmd_for_test(&app.backend.engine, older);
+        assert!(app.backend.engine.arrangement().is_empty(), "older publish must land");
+
+        // The worker starts AFTER the manager receives that older command.
+        // There are no sleeps or races in the ordering of this regression pin.
+        let pcm = std::thread::spawn(move || snapshot.render_track(0))
+            .join().unwrap().expect("the export lost the clip visible at invocation");
+        assert_eq!(pcm.len(), len);
+        assert!(pcm[..120].iter().all(|&sample| sample == 0.0));
+        assert!((pcm[120] - 0.5).abs() < 1e-6, "invocation-time clip placement and PCM");
+    }
+
     /// v351 (card t_83a74caa): the export snapshot-mirror dedup law. ONE
     /// home — `sync_export_snapshot` — owns push_project + the three-table
     /// publish; BOTH export scopes route through it and neither carries the
