@@ -106,3 +106,4 @@
 #[path = "v1183_rack_refresh_tests.rs"] mod v1183_rack_refresh_pins;
 #[path = "v1181_arrangement_dock_budget_tests.rs"] mod v1181_arrangement_dock_budget_pins;
 #[path = "v1180_live_take_tests.rs"] mod v1180_live_take_pins;
+#[path = "v1187_drum_commit_tests.rs"] mod v1187_drum_commit_pins;
