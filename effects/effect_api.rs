@@ -984,6 +984,21 @@ pub mod level_history {
     /// Script-provided canvas color, in `GuiApiV1` RGBA order (0..=1).
     pub type Rgba = [f32; 4];
 
+    /// Shared signal colors for the bundled history canvases. Contrast
+    /// against KIT_BG / stock dark panel / stock light panel (WCAG):
+    pub mod palette {
+        use super::Rgba;
+
+        pub const AXIS: Rgba = rgb(126, 133, 151);   // 4.86 / 4.67 / 3.48 : 1
+        pub const INPUT: Rgba = rgb(93, 142, 192);   // 5.20 / 5.00 / 3.24 : 1
+        pub const OUTPUT: Rgba = rgb(126, 149, 120); // 5.51 / 5.30 / 3.06 : 1
+        pub const GRID: Rgba = rgb(104, 112, 129);   // 3.61 / 3.46 / 4.68 : 1
+
+        pub const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+        }
+    }
+
     /// Shared canvas-space mapping for history, grid and transfer curves.
     /// Uses the caller's colors and the existing canvas background; it never
     /// allocates UI space or draws chrome, labels or parameter controls.
