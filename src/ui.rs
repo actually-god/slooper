@@ -41157,9 +41157,8 @@ fn route_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, d: usize, label: 
         )
     };
     let inner = ui.add_enabled_ui(!cyc, |ui| {
-        ui.selectable_label(on, label.to_string())
-            .on_hover_text(hover)
-            .clicked()
+        let row = ui.selectable_label(on, label.to_string());
+        if cyc { row.on_disabled_hover_text(hover) } else { row.on_hover_text(hover) }.clicked()
     });
     if inner.inner {
         let sh = ui.input(|i| i.modifiers.shift);
@@ -89293,16 +89292,6 @@ mod tests {
     /// One frame showing 100 AND 127 for a table that is [127,64,100]
     /// is the pre-fix signature; post-fix paints 127/64/100 and the
     /// survivors keep order [kick, snare].
-    ///
-    /// Why NOT a same-frame write race (the audit's second half): with
-    /// egui 0.36 the DragValue has NO wheel path at all (no scroll
-    /// handling in the widget), and one pointer cannot press/release
-    /// the '×' while dragging a DragValue — no single-pointer event
-    /// schedule fires a `new_asset`/`new_vel` write in the SAME frame
-    /// as a '×' click, so the shifted post-closure write is
-    /// architecturally unreachable; the deferral removes the observable
-    /// half (shifted paint) and the flag pattern removes the rest by
-    /// construction. (Documented here so nobody re-rolls the fiction.)
     #[test]
     fn v135_smap_delete_middle_row_snapshot() {
         let (mut app, ctx, xs) = v135_three_row_map("v135mid");
@@ -89465,8 +89454,8 @@ mod tests {
         assert!(app.status.contains("1 layer)"), "singular echo: {}", app.status);
     }
 
-    /// AC3: MIDI payload (its own real rack drag) and a stale index are
-    /// refused with an echo / silence and ZERO state change.
+    /// AC3: a real MIDI rack drag reports why it was rejected. An injected
+    /// out-of-range asset index must also leave the map unchanged.
     #[test]
     fn v90_smap_drop_rejects_non_audio_payload() {
         let (mut app, ctx) = v90_setup("v90rej");
@@ -89501,7 +89490,8 @@ mod tests {
             "refusal echoes the reason: {}",
             app.status
         );
-        // A stale index (asset table shrank mid-drag) is ignored silently.
+        // Exercise the bounds check; an in-range index that changes identity
+        // during a drag is a separate case.
         egui::DragAndDrop::set_payload(&ctx, app.assets.len() + 42);
         frame(&mut app, &ctx, vec![moved(to)]);
         frame(&mut app, &ctx, vec![btn(to, egui::PointerButton::Primary, false)]);
@@ -91109,11 +91099,9 @@ mod tests {
         );
     }
 
-    /// AC6: can't-drift source scan — the two surfaces share the ONE click
-    /// seam, menu + checkbox share the ONE join seam, production raw
-    /// `.selected =` writes are confined to the seams (exact count; a new
-    /// bypassing write trips the pin for audit), and the settings clamp is
-    /// wired. Comment-safe (active-call style, the w12e trap).
+    /// AC6: both mixer headers share the click seam and the track-head menu
+    /// is the sole join caller. Pin the selected-track write count and the
+    /// Settings/MCP clamp calls; ignore comment lines in the scan.
     #[test]
     fn v94_selection_seams_shared() {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"))
@@ -91296,9 +91284,8 @@ mod tests {
         );
     }
 
-    /// v97 (sc-4) source-scan (v72 doctrine): the hover copy the runtime
-    /// pin cannot observe must exist EXACTLY once in prod ui.rs (cut at the
-    /// column-0 `mod tests`, per the v72 trap record).
+    /// The receive-level hover string occurs exactly once in production
+    /// ui.rs. This source scan checks copy and count, not rendered hover.
     #[test]
     fn v97_ui_send_level_hover_copy_present() {
         let src = include_str!("ui.rs").replace("\r\n", "\n");
@@ -92468,12 +92455,9 @@ mod tests {
         let list = app.dock_hist.0.get("rack").unwrap();
         assert_eq!(list.len(), n0, "re-commit refreshes in place");
         assert_eq!(list[0].ctx.rank, 7, "refresh moves the context to the front");
-        // Global hard cap (config-bloat guard): hand-craft 24 windows x
-        // 24 records = 576 (each list already inside the per-window and
-        // per-edge caps) — the trim must bring the total back under the
-        // global cap, oldest stamps first. (Through the real API the
-        // per-window cap binds first; the global cap guards hand-edited
-        // or legacy configs.)
+        // 24 windows × 24 records = 576. Each window stays under the 32-entry
+        // cap and each dock edge has exactly six records, so only the 512-entry
+        // global limit can evict these oldest stamps.
         let base = 5_000u64;
         let mut h = crate::config::DockHist::default();
         for n in 0..24u32 {
@@ -95294,12 +95278,10 @@ mod tests {
         );
     }
 
-    /// AC4 (cadence bound, SOAK): with every tool engaged at once the
-    /// display cadence stays inside the sibling card's bound (v324
-    /// PR #322: zero ring drops, max update gap <= 50 ms, zero frames
-    /// over 100 ms, median in the quantum/tier band). Same producer/
-    /// consumer protocol as v324_spectrum_cadence_steady (real 1024-frame
-    /// RT cadence @ 48 kHz, ACTIVE-tier pacer, production pump + paint).
+    /// AC4: run the real meter pump and paint with all tools engaged at a
+    /// 1024-frame RT quantum (48 kHz). Require zero ring drops, zero frames
+    /// over 100 ms, max update gap ≤50 ms and median gap ≤45 ms. The
+    /// no-tools cadence band is pinned by `v324_spectrum_cadence_steady`.
     #[test]
     #[ignore = "slow-tier: real-time cadence soak with every tool engaged"]
     fn v328_tools_engaged_cadence_within_sibling_bound() {
@@ -95474,19 +95456,6 @@ mod tests {
                 fl[fl.len() - 1],
             );
         }
-        // The sibling card's cadence bound AS SHIPPED by its pin
-        // (v324_spectrum_cadence_steady): zero ring drops (the freeze
-        // class), zero frames > 100 ms attributable to spectrum work, and
-        // the max-update-gap freeze guard <= 50 ms — v324's rationale
-        // applies verbatim with tools engaged: the strict <= 2x-tier (40 ms)
-        // is unreachable at the 1024-frame quantum floor (~41.3 ms), the
-        // measured all-tools max (38.8-39.1 local) sits under both. The
-        // median band is NOT asserted here: it is v324 pin's no-tools CI
-        // safety assertion, and engaging every tool adds per-frame paint
-        // work (measured: all-tools median 36.4 vs 24.0 no-tools on this
-        // host; the line-mode share is the v163 per-segment bezier
-        // renderer — filed as a follow-up card with these numbers). The
-        // median is PRINTED so a regression that doubles it stays visible.
         assert_eq!(drop_count, 0, "the ring must never overflow (RT drops = freeze)");
         assert!(
             sorted.last().copied().unwrap_or(0.0) <= 50.0,
@@ -97090,20 +97059,10 @@ mod tests {
         );
     }
 
-    /// v160 (card t_001be4d3): the MPE settings hover copy used to close
-    /// by telling users the built-in scripted instruments got neither
-    /// pitch bend nor per-note pressure. That went stale with script ABI
-    /// v2 (v100 delivers bend) and ABI v3 (v106 delivers poly_at): all
-    /// nine bundled scripts export the v3 table today, so the string
-    /// said the opposite of shipped behavior. A user-facing string is a
-    /// contract — pinned BOTH ways. The scan flattens whitespace out of
-    /// haystack and needles alike, so a re-wrapped string continuation
-    /// can neither dodge a check nor fake one, and every literal is
-    /// concat!-split so this pin's own bytes never contiguous-match what
-    /// it scans (source-pin self-match doctrine). The flat strips the
-    /// backslashes together with the whitespace: a `\` string-wrap
-    /// continuation would otherwise silently split any needle spanning
-    /// a line break (this pin's first run caught exactly that).
+    /// The settings hover names bend and per-note aftertouch support in
+    /// script ABI v2 and v3. Check the live copy and reject the old claim
+    /// after stripping whitespace and line-continuation escapes. The
+    /// split needles keep the test literals out of the full-file scan.
     #[test]
     fn v160_mpe_tooltip_states_scripts_receive_expression() {
         let norm = |s: &str| -> String {
@@ -98674,11 +98633,9 @@ mod tests {
 
     #[test]
     fn v172_settings_rescan_then_bind_via_combo() {
-        // THE acceptance gesture, through real widgets: drop the pack on
-        // disk -> rescan click -> ComboBox pick -> registry + Config +
-        // status echo. (Unbinding's paint effect is pinned by
-        // v172_roll_pack_glyph_paints; the mcp arm by
-        // v172_mcp_apply_and_clear_edo_packs.)
+        // Drive the rescan and picker, then check the registry, config and
+        // status. `v172_roll_pack_glyph_paints_and_unbind_restores` checks
+        // roll paint; `v172_mcp_apply_and_clear_edo_packs` checks MCP.
         let mut app = headless_app("v172cmb");
         v172_registry_reset();
         v172_write_half_pack();
@@ -99981,12 +99938,9 @@ mod tests {
         );
     }
 
-    /// v1022 (card t_2550d2f3): the auto-quantize group rides the row
-    /// TAIL — the snap and zoom galleys paint BEFORE it (the v68 S4 clip
-    /// rule: rare record-time config is what a narrow dock state scrolls
-    /// away first), and the tail q_sub_cb combo still opens its popup.
-    /// (v175_toolbar_combo_echoes keeps the pick/echo leg; this pin owns
-    /// the ORDER + the open.)
+    /// v1022: snap and zoom paint before the auto-quantize group, and the
+    /// tail subdivision combo opens. `v175_toolbar_combo_echoes` checks
+    /// what happens when a subdivision is selected.
     #[test]
     fn v1022_grid_toolbar_quantize_group_tails() {
         let mut app = headless_app("v1022qt");
@@ -101139,9 +101093,9 @@ mod tests {
 
     #[test]
     fn v463_roll_curve_type_strip_rides_toolbar_not_lane() {
-        // The selected curve point's type strip is a TOOLBAR item (flow layout,
-        // law 3), disjoint from the velocity lane at every size, and still
-        // writes + echoes.
+        // At default width the selected curve point’s type controls paint
+        // above the canvas. At every tested width, no painted control or
+        // old floating band may overlap the velocity lane.
         for (label, sz) in [
             ("default", egui::vec2(1440.0, 853.0)),
             ("fold853", egui::vec2(853.0, 600.0)),
@@ -101170,10 +101124,9 @@ mod tests {
                 egui::pos2(cv.min.x, cv.max.y - 10.0 - VEL_LANE_H),
                 egui::pos2(cv.max.x, cv.max.y - 10.0),
             );
-            // The toolbar's trailing slot is past the window edge at the fold
-            // and minimum sizes (clip = no galley; reaching it is the scroll
-            // card's ask), so the strip's presence is asserted at the default
-            // size only; the DISJOINT-from-lane claim holds at all three.
+            // Require presence at default width. At fold and minimum widths,
+            // only test the placement of painted controls. The roll scroll
+            // reachability pin is `v505_roll_trailing_toolbar_controls_reachable_by_scroll`.
             for word in ["curve type:", "straight", "settle", "rush", "amount"] {
                 let hits: Vec<_> = texts
                     .iter()
@@ -102825,8 +102778,8 @@ mod tests {
         }
     }
 
-    /// Hover/echo copy source-scan (v97 doctrine): the copy the runtime
-    /// pins cannot observe exists EXACTLY as written in prod.
+    /// Check source wording and occurrence counts for these hover and echo
+    /// strings. This scan does not check whether each string paints.
     #[test]
     fn v179_hover_and_echo_copy_present() {
         let prod = v178_prod();
@@ -104313,8 +104266,8 @@ mod tests {
         assert!(app.mix_col_x.iter().all(|v| v.abs() < 0.01), "LINKED never writes per-column tables");
     }
 
-    /// R3: PER-STRIP — the same gesture over ONE column moves ONLY it; the
-    /// shared page offset stays frozen (switching back restores it).
+    /// R3: PER-STRIP moves only the cursor column and leaves the shared
+    /// offset unchanged. Returning to LINKED preserves the per-strip offset.
     #[test]
     fn v184_scroll_independent_moves_only_cursor_column() {
         let mut app = headless_app("v184ind");
@@ -104342,14 +104295,9 @@ mod tests {
             .collect();
         assert_eq!(moved, vec![1], "only the cursor column moved: {moved:?}");
         assert!(app.mix_hscroll.abs() < 0.01, "PER-STRIP never touches the shared page offset");
-        // Mode switch back: the linked position ignores the per-column
-        // offset entirely (col1 snaps right of its per-strip spot) and
-        // the per-column offset survives untouched. (Comparing exact x
-        // against the pre-gesture frame is NOT stable: egui's
-        // smooth_scroll_delta decays exponentially after the injected
-        // wheel and the v99-inherited read re-applies the residue for a
-        // few frames — the LINKED shared offset drifts a little before
-        // settling, so assert the RELATIONSHIP, not the absolute.)
+        // Switching back to linked moves column 1 away from its per-strip
+        // position without clearing that offset. Check the direction and
+        // retained offset, not an exact return to the pre-wheel position.
         app.set_mixer_scroll_linked(true);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
@@ -105689,14 +105637,11 @@ mod tests {
             "no echo for a click the UI refused to accept: {}",
             app.status
         );
-        // Headless frames cannot be trusted to paint tooltip galleys, so
-        // the reason contract is pinned in source (and the v174 hover
-        // audit already forces the attachment on every item):
+        // Check the shared row’s copy and disabled gate here.
+        // `v1189_route_popup_explains_disabled_cycle_on_hover` checks that
+        // the explanation actually paints on hover.
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
-        // v387: the per-destination row (cycle refusal + hover copy) moved
-        // into the shared `route_track_row` — the ONE renderer for the Route
-        // popup AND the cable-drag chooser (law 6); the contract is unchanged.
         let rp = v86_fn_region(prod, "fn route_track_row(");
         assert!(
             rp.contains("would create a cycle with track {}"),
@@ -107307,11 +107252,10 @@ mod tests {
         (app, ctx)
     }
 
-    /// Rig: chain window open over the grid (mixer dock closed — the ONLY
-    /// "SC" galleys then live in the window), track 0 =
-    /// [Sidechain Compressor (SC-capable), Overdrive (deaf v1)], 4 tracks.
-    /// v207 retarget: the plain compressor became SC-capable with the
-    /// MIX-SC-3 sweep, so the deaf counterexample moved to overdrive.
+    /// Isolate the chain window with Mixer and Master Out hidden. Track 1
+    /// has Sidechain Compressor (capable) and Overdrive (not capable).
+    /// The v441 and v437 pins use this rig to check that the chain itself
+    /// paints neither a sidechain control nor the old readout.
     fn v204_chain(tag: &str) -> (App, egui::Context) {
         let mut app = headless_app(tag);
         app.drain_events();
@@ -107327,11 +107271,9 @@ mod tests {
         (app, ctx)
     }
 
-    /// AC1: per-instance picker on the sidechain-capable chain row — the
-    /// row's `SC` button opens the popup; picking Track 2 sets the slot
-    /// mask EXACTLY (the sibling slot, the track-level key row and the
-    /// routing all stay bit-identical — § 9 decoupling), and the mixer badge
-    /// names the per-effect source. The deaf slot gets no control.
+    /// AC1: pick Track 2 in the mixer strip’s per-effect SC scope. Check
+    /// the slot mask and badge; the sibling slot, track-level SC selection
+    /// and routing must stay unchanged.
     #[test]
     fn v204_sc_slot_pick_badge_decoupled() {
         let (mut app, ctx) = v441_strip("v204slot");
@@ -107496,9 +107438,9 @@ mod tests {
         assert!(v1100_sc_badge_texts(&mut app, &ctx, band).is_empty(), "the last source cleared");
     }
 
-    /// v441: the chain row paints NO `SC` button for any slot (ruling
-    /// 2026-12-14: the strip popup is the one surface) while a saved
-    /// per-effect pick still keys; the retired popup fns stay gone.
+    /// The chain row has no SC button or badge, even after a per-effect
+    /// source is assigned. The assignment remains in the row state; the
+    /// obsolete chain-popup functions must not return.
     #[test]
     fn v441_chain_row_has_no_sc_button() {
         let (mut app, ctx) = v204_chain("v441neg");
@@ -107800,13 +107742,10 @@ mod tests {
     // Glyph↔action correspondence (icons read backwards) + the advertised
     // default keys dead on poisoned configs (see `load_short_keys`).
 
-    /// v206 (v1025-retargeted): at the shared 1440-px headless viewport
-    /// the grid strip WRAPS — widgets pushed into a clipped overflow row
-    /// die under synthetic clicks (measured pre-v1025: the skip glyphs in
-    /// a clipped row at x≈1358, y≈56; v1025 moved them to the top bar,
-    /// which stays one full-tier row at 1440). Every real user window is
-    /// wider; pins that INTERACT with the strip drive a 2560-px frame so
-    /// it stays one row. Pure shape pins may keep 1440.
+    /// Drive a headless frame at the caller’s viewport, keeping the probe
+    /// and its pointer events in the same coordinate space. The skip pair
+    /// lives in the transport; `v1025_skip_pair_rides_the_more_hub_at_fold`
+    /// covers its narrow-window seat.
     fn v206_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>, w: f32, h: f32) {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -108124,8 +108063,8 @@ mod tests {
         let ctx = egui::Context::default();
         v206_frame(&mut app, &ctx, vec![], 2560.0, 1400.0);
         let g = v206_skip_glyphs(&mut app, &ctx, 2560.0, 1400.0);
-        // hover_until_tip drives the shared 1440-px frame() — the strip
-        // wraps there (see v206_frame) — so this pin hovers at 2560.
+        // Use the same 2560 × 1400 viewport as the glyph probe. The default
+        // viewport hover is covered by `v1025_skip_pair_lives_beside_play`.
         let tip_at = |app: &mut App, p: egui::Pos2, needle: &str| -> Vec<String> {
             v206_frame(app, &ctx, vec![moved(p)], 2560.0, 1400.0);
             let mut texts = Vec::new();
@@ -109451,10 +109390,9 @@ mod tests {
             "the treated zone is the key strip: {:?}",
             d2[0]
         );
-        // The EMPTY map keeps the same law (empty row + key strip co-exist).
-        // NOTE: smap_probe keeps STALE lane/key coords when zero rows paint
-        // (it only updates when a lane row exists) — re-aim the key point
-        // off the fresh per-frame `smap_black_probe` instead.
+        // With no lane rows, the combined lane/key probe is not updated.
+        // Reset the key-only probe and use the next painted key rect to check
+        // the key strip’s drop target in the empty map.
         v89_set_slots(&mut app, 0);
         app.smap_black_probe = None;
         frame(&mut app, &ctx, vec![]);
