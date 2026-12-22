@@ -1312,10 +1312,9 @@ fn v173_surface_roster_scan() {
 
 /// v581 (card t_338cccb7): Sliders/DragValue ARE hover-bearing affordances.
 /// `v173_hover_program_scan` skips them (module doc, known scope limits), so
-/// this sibling pin counts production `Slider::new(` / `DragValue::new(`
-/// in ui.rs and the shared sample tools and envelope renderers. It requires
-/// `on_hover_text`/`on_hover` within a 25-line window from the constructor.
-/// The exemption set is intentionally EMPTY: an unhovered slider is a regression.
+/// this sibling pin scans production sliders and DragValues in ui.rs and both
+/// shared sample renderers. Each constructor or kit call site must attach
+/// hover within 25 lines. No exemptions.
 #[test]
 fn v581_slider_dragvalue_hover_scan() {
     let raw = include_str!("../ui.rs");
@@ -1325,9 +1324,9 @@ fn v581_slider_dragvalue_hover_scan() {
     };
     let mut gaps: Vec<String> = Vec::new();
     for (file, src, floor) in [
-        // v1141, v1142 and v1147 moved pitch/bend, envelope and trim sites out of ui.rs.
-        ("ui.rs", prod, 37 - 3 - 4 - 2),
-        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 3),
+        // Shared pitch/bend, envelope, trim and stretch renderers now own these sites.
+        ("ui.rs", prod, 37 - 3 - 4 - 2 - 1),
+        ("sample_header_tools.rs", include_str!("sample_header_tools.rs"), 4),
         ("sample_envelope_controls.rs", include_str!("sample_envelope_controls.rs"), 1),
     ] {
         let lines: Vec<&str> = src.lines().collect();
@@ -1336,7 +1335,7 @@ fn v581_slider_dragvalue_hover_scan() {
             if l.trim_start().starts_with("//") {
                 continue;
             }
-            if !(l.contains("Slider::new(") || l.contains("DragValue::new(")) {
+            if !(l.contains("Slider::new(") || l.contains("DragValue::new(") || l.contains("kit::filled_slider(")) {
                 continue;
             }
             sites += 1;

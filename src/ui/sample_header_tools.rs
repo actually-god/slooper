@@ -34,6 +34,10 @@ const EXPORT_LABEL: &str = "save as new asset";
 const EXPORT_HELP: &str = "Rendered into the WAV: reverse, ping-pong, pitch, pitch bend, stretch, and fades.\n\
     Only in the project: sampler loop, attack skip, tail cut, and envelope.\n\
     Saves to the recordings folder (right-click a folder to set it). Existing files are kept.";
+const STRETCH: &str = "stretch";
+pub(super) const STRETCH_RANGE: std::ops::RangeInclusive<f32> = 0.25..=4.0;
+const STRETCH_HELP: &str = "Stretch ratio: below \u{d7}1.00 shortens, above lengthens, \u{d7}1.00 applies no stretch";
+const KEEP_PITCH_HELP: &str = "On: WSOLA time stretch (pitch preserved); off: resample (pitch changes with duration)";
 
 pub(super) const TOOLS: &[Tool] = &[
     Tool {
@@ -56,6 +60,20 @@ pub(super) const TOOLS: &[Tool] = &[
         help: BEND_HELP,
         width: None,
         draw: ToolDraw::Edit(bend_popup),
+    },
+    Tool {
+        id: STRETCH,
+        label: "Stretch",
+        help: STRETCH_HELP,
+        width: None,
+        draw: ToolDraw::Edit(header_stretch_ratio),
+    },
+    Tool {
+        id: "keep-pitch",
+        label: "Keep pitch",
+        help: KEEP_PITCH_HELP,
+        width: None,
+        draw: ToolDraw::Edit(keep_pitch_toggle),
     },
     Tool {
         id: "fade-in",
@@ -206,6 +224,57 @@ fn header_export(ui: &mut Ui, app: &mut App, key: &str, asset_name: &str, fence:
         app.se_save_draft(key);
     }
     field.secondary_clicked() || button.secondary_clicked()
+}
+
+/// The editor and header use the same value-entry widget and limits.
+pub(super) fn stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let caption = crate::kit::caption(ui, STRETCH, false).on_hover_text(STRETCH_HELP);
+    let before = ed.stretch;
+    let slider = ui.add_sized(
+        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
+        crate::kit::filled_slider(&mut ed.stretch, STRETCH_RANGE)
+            .logarithmic(true)
+            .text("\u{d7}")
+            .custom_formatter(|v, _| format!("{v:.2}")),
+    ).on_hover_text(STRETCH_HELP);
+    // The slider rail senses drags from every button. Do not let a
+    // context-menu gesture change the ratio on press, move, or release.
+    if slider.drag_stopped() && !slider.drag_stopped_by(egui::PointerButton::Primary) {
+        ed.stretch = before;
+    }
+    let _ = super::p_changed(&slider, before, &mut ed.stretch);
+    slider | caption
+}
+
+pub(super) fn keep_pitch_toggle(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    ui.checkbox(&mut ed.preserve_pitch, "keep pitch")
+        .on_hover_text(KEEP_PITCH_HELP)
+}
+
+fn text_width(ui: &Ui, text: &str, style: egui::TextStyle) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), style.resolve(ui.style()), ui.visuals().text_color()).size().x
+}
+
+fn header_stretch_ratio(ui: &mut Ui, ed: &mut SampleEdit) -> Response {
+    let sp = ui.spacing();
+    let value_w = text_width(ui, "4.00", egui::TextStyle::Button) + 2.0 * sp.button_padding.x;
+    let slider_w = sp.slider_width + value_w.max(sp.interact_size.x)
+        + text_width(ui, "\u{d7}", egui::TextStyle::Body) + 2.0 * sp.item_spacing.x;
+    let width = text_width(ui, STRETCH, egui::TextStyle::Small) + sp.item_spacing.x
+        + slider_w.max(crate::kit::CLIP_SLIDER_W);
+    // Reserve the caption, rail, value box, and unit as one wrapping cell.
+    let size = egui::vec2(width.min(ui.clip_rect().width()), crate::kit::CLIP_ROW_H);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        stretch_ratio(ui, ed)
+    }).inner
+}
+
+// Hover-only captions and the drag-only ratio rail do not report a
+// secondary click. Hit-test their visible rects without claiming clicks
+// over the value field or stealing its primary click-to-type gesture.
+fn secondary_on(ui: &Ui, response: &Response) -> bool {
+    ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary))
+        && ui.rect_contains_pointer(response.rect)
 }
 
 const PITCH_HELP: &str = "whole-sample pitch offset in cents (100 ct = 1 semitone; + raises, \u{2212} lowers)";
@@ -430,6 +499,7 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
             continue;
         }
         let mut ed = app.sample_edits.get(key).cloned().unwrap_or_default();
+        let stretch = tool.id == STRETCH;
         let r = match tool.draw {
             ToolDraw::Edit(draw) => {
                 // Reserve a composite's cell so it wraps as a unit before drawing.
@@ -456,11 +526,24 @@ pub(super) fn draw_enabled(ui: &mut Ui, app: &mut App, asset: usize, key: &str, 
                 continue;
             }
         };
-        // Disabled tools (e.g. already-auto) can still open the checklist.
-        right |= r.secondary_clicked() || (!r.enabled() && r.contains_pointer()
-            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
+        // Stretch's rail and captions, and disabled buttons such as Auto,
+        // can open the checklist without a secondary-click response.
+        right |= r.secondary_clicked() || (stretch && secondary_on(ui, &r))
+            || (!r.enabled() && r.contains_pointer()
+                && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
         if r.changed() {
             app.se_commit(key, ed, false);
+        }
+        // Readouts flow as their own cells, rather than forcing the whole
+        // stretch group onto one wide row. Read the buffer after the commit.
+        if !stretch {
+            continue;
+        }
+        if let Some(asset) = app.assets.iter().find(|a| a.path.to_string_lossy() == key) {
+            let (source, edited) = app.se_duration_captions(key, asset.data.len());
+            let source = crate::kit::caption(ui, source, false).on_hover_text("Original sample duration");
+            let edited = crate::kit::caption(ui, edited, false).on_hover_text("Rendered sample duration, after all edits");
+            right |= secondary_on(ui, &source) || secondary_on(ui, &edited);
         }
     }
     right
