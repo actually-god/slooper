@@ -56,7 +56,9 @@
 
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use level_history::{palette::{AXIS, GRID, INPUT as IMPULSE, OUTPUT as WET}, DbPlot, History, PeakCapture, Peaks, Rgba};
 
 const FN: usize = 2048; // real-FFT size
 const FL: usize = 1024; // hop (block size); latency = FL samples
@@ -358,13 +360,26 @@ fn half_forward(vr: &[f32; FM], vi: &[f32; FM], xr: &mut [f32; NB], xi: &mut [f3
 
 // ----------------------------------------------------------- Convolver ---
 
+// Immutable after create. Keep the display data with the same IR the DSP
+// uses, in compact peak bins of the resampled, trimmed, normalized samples.
 struct Ir {
     spectra: Vec<(Box<[f32; NB]>, Box<[f32; NB]>)>, // half-spectrum per FL-hop partition
+    samples: usize,
+    peaks: Box<[f32]>,
 }
 
+struct Instance {
+    irs: Box<[Ir]>,
+    // Effective rate used to build the IR (48 kHz fallback if unset).
+    ir_sample_rate: f64,
+    dsp: Conv,
+    capture: PeakCapture,
+    history: History,
+}
+
+// Audio-only. The GUI borrows just irs and history, never the DSP state.
 struct Conv {
     sr: f64,
-    irs: Vec<Ir>,
     cur: AtomicUsize,
     // Runtime history: half-spectra of the last PBUF input windows.
     pbuf: usize,
@@ -446,7 +461,14 @@ fn make_ir(x: &[f64]) -> Option<Ir> {
         spectra.push((xr, xi));
         p += 1;
     }
-    Some(Ir { spectra })
+    // Pick the largest absolute sample in each time bin, so narrow taps
+    // survive downsampling. In particular, don't trim off leading silence.
+    let n = x.len().min(240);
+    let peaks = (0..n).map(|i| {
+        x[i * x.len() / n..(i + 1) * x.len() / n]
+            .iter().map(|v| (*v as f32).abs()).fold(0.0, f32::max)
+    }).collect();
+    Some(Ir { spectra, samples: x.len(), peaks })
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
@@ -510,9 +532,8 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
 
     let max_parts = irs.iter().map(|i| i.spectra.len()).max().unwrap_or(1);
     let pbuf = max_parts + 1;
-    let c = Box::new(Conv {
+    let dsp = Conv {
         sr,
-        irs,
         cur: AtomicUsize::new(0),
         pbuf,
         xring: (0..pbuf)
@@ -530,13 +551,19 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         k_a: 0.0,
         mix: 0.35,
         gain: 1.0,
-    });
-    Box::into_raw(c) as *mut core::ffi::c_void
+    };
+    Box::into_raw(Box::new(Instance {
+        irs: irs.into_boxed_slice(),
+        ir_sample_rate: sr,
+        dsp,
+        capture: PeakCapture::new(sr),
+        history: History::new(),
+    })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
     if !state.is_null() {
-        drop(unsafe { Box::from_raw(state as *mut Conv) });
+        drop(unsafe { Box::from_raw(state.cast::<Instance>()) });
     }
 }
 
@@ -558,8 +585,8 @@ fn reset(c: &mut Conv) {
 /// run in one symmetric sweep (pairs (k, FM-k) need each other anyway),
 /// then one unnormalized IFFT_M and the de-interleaved OLA of the
 /// second half of the window (overlap-save valid region).
-fn process_block(c: &mut Conv) {
-    let cur = c.cur.load(Relaxed).min(c.irs.len() - 1);
+fn process_block(c: &mut Conv, irs: &[Ir]) {
+    let cur = c.cur.load(Relaxed).min(irs.len() - 1);
     // Pack the newest FN window (circular xbuf) into even/odd streams.
     let wp = c.wp;
     {
@@ -576,11 +603,11 @@ fn process_block(c: &mut Conv) {
         half_forward(&c.vr, &c.vi, xr, xi);
     }
     c.block.fill(0.0);
-    let n_part = c.irs[cur].spectra.len().min(c.pbuf);
+    let n_part = irs[cur].spectra.len().min(c.pbuf);
     let th = theta();
     for i in 0..n_part {
         let slot = (c.slot + c.pbuf - i) % c.pbuf;
-        let (hr, hi) = &c.irs[cur].spectra[i];
+        let (hr, hi) = &irs[cur].spectra[i];
         let (gr, gi) = &c.xring[slot];
         {
             let (vr, vi) = (&mut c.vr, &mut c.vi);
@@ -631,12 +658,15 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     if state.is_null() {
         return input;
     }
-    let c = unsafe { &mut *(state as *mut Conv) };
+    let state = state.cast::<Instance>();
+    // Keep the &mut borrows disjoint from the shared fields GUI draw reads.
+    let (c, irs, capture, history) = unsafe {
+        (&mut (*state).dsp, &(*state).irs, &mut (*state).capture, &(*state).history)
+    };
     let mix_t = unsafe { *params.add(1) }.clamp(0.0, 1.0);
     let gain_t = unsafe { *params.add(2) }.clamp(0.0, 2.0);
     let damp = unsafe { *params.add(3) }.clamp(100.0, 20000.0);
-    let want = unsafe { *params.add(0) } as usize;
-    let want = want.min(c.irs.len() - 1);
+    let want = ir_index(unsafe { *params.add(0) }, irs);
     if want != c.cur.load(Relaxed) {
         c.cur.store(want, Relaxed);
     }
@@ -653,7 +683,7 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     c.wp = (c.wp + 1) & (FN - 1);
 
     if c.bk >= FL {
-        process_block(c);
+        process_block(c, irs);
     }
     let wet = c.block[c.bk];
     c.bk += 1;
@@ -662,13 +692,25 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
     c.mix += (mix_t - c.mix) * 0.002;
     c.gain += (gain_t - c.gain) * 0.002;
 
-    let out = (1.0 - c.mix) * input + c.mix * wet * c.gain;
+    let wet_out = c.mix * wet * c.gain;
+    let out = (1.0 - c.mix) * input + wet_out;
+    // Meter only what the effect actually adds to the mix, before dry.
+    // No meter math or publishing while the editor is closed.
+    capture.record(history, || Peaks {
+        output: if out.is_finite() { wet_out } else { 0.0 },
+        ..Peaks::default()
+    });
     if out.is_finite() {
         out
     } else {
         reset(c);
         0.0
     }
+}
+
+// Match the existing truncate-and-clamp behavior, including unloaded indices.
+fn ir_index(index: f32, irs: &[Ir]) -> usize {
+    (index as usize).min(irs.len() - 1)
 }
 
 /// The impulses-folder hint in the effect-list description. The old
@@ -740,4 +782,96 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+// Read-only canvas above the host preset strip's usual parameter rows.
+// Shape and wet history have separate time axes.
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<History>())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // FxEditor keeps the instance alive through this callback.
+    let history = *unsafe { Box::from_raw(gui.cast::<*const History>()) };
+    if let Some(history) = unsafe { history.as_ref() } {
+        history.set_open(false);
+    }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+fn plot_grid(api: &GuiApiV1, bounds: [f32; 4], rows: &[&CStr]) -> Option<DbPlot> {
+    let [left, top, _, height] = bounds;
+    let steps = (rows.len() - 1) as u32;
+    let plot = DbPlot::new(bounds, [-20.0 * steps as f32, 0.0])?;
+    plot.draw_grid(api, [3, steps], GRID);
+    for (i, label) in rows.iter().enumerate() {
+        caption(api, left - 7.0, top + height * i as f32 / steps as f32, 2, AXIS, label);
+    }
+    Some(plot)
+}
+
+fn draw_impulse(api: &GuiApiV1, ir: &Ir, index: usize, sr: f64, [left, top, width, height]: [f32; 4]) {
+    if plot_grid(api, [left, top, width, height], &[c"0", c"-20", c"-40", c"-60", c"-80"]).is_none() {
+        return;
+    }
+    let title = if index == 0 { "Built-in hall - IR peak (dBFS)".to_owned() } else { format!("IR {index} - peak (dBFS)") };
+    if let Ok(text) = std::ffi::CString::new(title) {
+        caption(api, 10.0, top - 17.0, 0, IMPULSE, &text);
+    }
+    caption(api, left, top + height + 12.0, 0, AXIS, c"0 ms");
+    let ms = ir.samples as f64 * 1000.0 / sr;
+    let places = if ms < 1.0 { 3 } else { 0 };
+    if let Ok(text) = std::ffi::CString::new(format!("{ms:.places$} ms")) {
+        caption(api, left + width, top + height + 12.0, 2, AXIS, &text);
+    }
+    let n = ir.peaks.len();
+    let mut xy = Vec::with_capacity(2 * (n + 2));
+    for (i, &peak) in ir.peaks.iter().enumerate() {
+        let y = top + height * (-dsp::db(peak) / 80.0).clamp(0.0, 1.0);
+        if i == 0 { xy.extend_from_slice(&[left, y]); }
+        xy.extend_from_slice(&[left + width * (i as f32 + 0.5) / n as f32, y]);
+        if i == n - 1 { xy.extend_from_slice(&[left + width, y]); }
+    }
+    let [r, g, b, a] = IMPULSE;
+    (api.polyline)(api.ctx, xy.as_ptr(), (xy.len() / 2) as u32, 0, 1.4, r, g, b, a);
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let state = state.cast::<Instance>();
+    let (irs, history, frame, api, sr) = unsafe {
+        (&(*state).irs, &(*state).history, &*frame, &*api, (*state).ir_sample_rate)
+    };
+    unsafe { *gui.cast::<*const History>() = history; }
+    history.set_open(true);
+
+    let left = 44.0;
+    let right = frame.width - 12.0;
+    let height = (frame.height - 100.0) * 0.5;
+    let index = ir_index((api.get_param)(api.ctx, 0), irs);
+    draw_impulse(api, &irs[index], index, sr, [left, 31.0, right - left, height]);
+
+    let top = 76.0 + height;
+    let bottom = top + height;
+    let Some(plot) = plot_grid(api, [left, top, right - left, height], &[c"0", c"-20", c"-40", c"-60"]) else { return; };
+    caption(api, 10.0, top - 17.0, 0, WET, c"Wet level (peak dBFS)");
+    caption(api, left, bottom + 12.0, 0, AXIS, c"3 s ago");
+    caption(api, right, bottom + 12.0, 2, AXIS, c"Now");
+    plot.draw_history(api, &history.snapshot(), [None, Some(WET), None, None]);
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 258.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }
