@@ -68826,9 +68826,10 @@ mod tests {
         assert!(app2.tempo_compiled().is_some(), "restored map is published");
     }
 
-    /// The button + marker + popover controls all carry hover copy (the
-    /// top-bar corridor pin v182_topbar_hover_completeness covers the
-    /// button; this one covers the ruler marker + popover source).
+    /// Source inventory for marker/popover hover, not a per-widget check:
+    /// the denominator can match the nearby remove button's hover call.
+    /// `v1188_tempo_denominator_shows_its_own_hover` checks that choice in
+    /// the rendered popover; `v182_topbar_hover_completeness` scans the bar.
     #[test]
     fn v424_tempo_marker_controls_carry_hover_copy() {
         let srcs = include_str!("ui.rs");
@@ -70491,9 +70492,8 @@ mod tests {
         let mut app = headless_app("v30sw");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        // v44: dragging a docked header off-band no longer floats (it
-        // returns the window to its slot) — the header's "float" button is
-        // the way out. Click it and the float geometry is captured.
+        // Click the rack header's float button and check the saved geometry.
+        // Off-band release is covered by `v44_docked_title_drag_offband_returns_to_slot`.
         let p = label_center(&mut app, &ctx, "float").expect("float button painted");
         click_pt(&mut app, &ctx, p);
         for _ in 0..3 {
@@ -70912,9 +70912,8 @@ mod tests {
         let track = {
             let mut out = ctx.run_ui(
                 egui::RawInput {
-                    // v327: probe at the CLICK viewport (frame()'s
-                    // 1440x853) — the frozen-width slider can no longer
-                    // absorb a probe-vs-frame width mismatch.
+                    // Use frame()'s 1440×853 viewport so the probed slider
+                    // rect is in the same layout as the drag frames.
                     screen_rect: Some(egui::Rect::from_min_max(
                         egui::Pos2::ZERO,
                         egui::pos2(1440.0, 853.0),
@@ -70985,9 +70984,8 @@ mod tests {
         let track = {
             let mut out = ctx.run_ui(
                 egui::RawInput {
-                    // v327: probe at the CLICK viewport (frame()'s
-                    // 1440x853) — the frozen-width slider can no longer
-                    // absorb a probe-vs-frame width mismatch.
+                    // Use frame()'s 1440×853 viewport for the measured slider
+                    // rect and the subsequent pointer frames.
                     screen_rect: Some(egui::Rect::from_min_max(
                         egui::Pos2::ZERO,
                         egui::pos2(1440.0, 853.0),
@@ -71096,9 +71094,7 @@ mod tests {
         let sp = {
             let mut out = ctx.run_ui(
                 egui::RawInput {
-                    // v327: probe at the CLICK viewport (frame()'s
-                    // 1440x853) — the frozen-width slider can no longer
-                    // absorb a probe-vs-frame width mismatch.
+                    // Match the 1440×853 viewport used by the click frames.
                     screen_rect: Some(egui::Rect::from_min_max(
                         egui::Pos2::ZERO,
                         egui::pos2(1440.0, 853.0),
@@ -71266,11 +71262,9 @@ mod tests {
         );
     }
 
-    /// v32: the settings-menu binding list is for GLOBAL standard actions
-    /// only. Master volume joins it (every project, no project to live
-    /// in); the per-track value rows (volume/gain/pan/mute/solo) are
-    /// deprecated there — those bind per PROJECT in the MIDI BINDINGS
-    /// window. Transport/record rows stay (they have no second home).
+    /// SETTINGS lists global MIDI actions, including master volume,
+    /// transport, and record. The per-track knob rows belong to the
+    /// project-scoped MIDI BINDINGS window, not SETTINGS.
     #[test]
     #[ignore = "slow-tier: wall-clock heavy (deep render/scan flow)"]
     fn v32_settings_binding_menu_globals_only() {
@@ -71883,9 +71877,9 @@ mod tests {
         );
     }
 
-    /// v34 R10: export renders EXACTLY the arrangement on screen — exact
-    /// clip placement, immune to transport position, and no longer riding
-    /// the (droppable, lagging) command queue.
+    /// Export uses the current arrangement and writes clip positions
+    /// independent of transport. The null-backend fixture checks both
+    /// the impulse placement and the off-thread WAV from the live UI state.
     #[test]
     fn v34_export_renders_the_on_screen_state() {
         use std::sync::Arc;
@@ -73121,9 +73115,8 @@ mod tests {
         );
     }
 
-    /// R4 + R1: MASTER OUT at a SMALL float size stays small (bodies no
-    /// longer size-lock their window) and folds its readout column: the
-    /// spectrum disappears, the LUFS list keeps momentary + integrated.
+    /// MASTER OUT stays close to its 260×140 float size. The narrow
+    /// fixture folds LRA but still paints the integrated reset button.
     #[test]
     fn v44_master_out_folds_when_small() {
         let mut app = headless_app("v44master2");
@@ -75462,15 +75455,9 @@ mod tests {
         assert!(crate::config::Config::load().record_target.is_empty());
     }
 
-    // ================= v980: picker rescan duplicate retired ============
-    /// v980 (card t_9f063755): the synth picker's "Rescan Plugins" was a
-    /// duplicate of the MIXER CHAIN window's button (same `vst_rescan()`
-    /// Cmd, and the picker already delegates plugin-folder management
-    /// there). Source polarity: the picker region must NOT carry the
-    /// button while the chain region must (active lines only — a
-    /// commented-out call is not a surviving seam). Runtime: the picker
-    /// (tall viewport — its rescan sat below the 853 fold) no longer
-    /// paints one, and the surviving twin fires and echoes.
+    /// The synth picker does not duplicate the chain's plug-in rescan.
+    /// Check active call sites, then a tall picker frame (including its
+    /// lower rows); finally click the chain button and check its echo.
     #[test]
     fn v980_picker_rescan_plugins_retired_chain_twin_works() {
         let srcs = include_str!("ui.rs");
@@ -76161,15 +76148,11 @@ mod tests {
         );
     }
 
-    // ================= v52 R6: glide lane, velocity lane, roll knobs ====
-    //
-    // The piano roll gained native pitch GLIDES (editable segments baked
-    // to MIDI pitch-bend), a drag-anywhere velocity lane, a configurable
-    // wheel step, zoom buttons and an octave nudge. Pins below.
+    // v52 roll fixtures: velocity, wheel step, zoom and octave controls.
+    // v105 replaced strip-created glides with curves drawn on notes.
 
-    /// Shared rig: an open roll on a cleared canvas with pinned geometry.
-    /// Returns the canvas rect plus the closures' constants the test math
-    /// repeats (grid_x0 offset 58, bottom bar 10, lanes 30+46).
+    /// Open a cleared roll, set zoom/scroll, and return the painted canvas
+    /// rect. Callers derive hit points from that rect and the roll state.
     fn v52_roll_rig(app: &mut App, ctx: &egui::Context) -> egui::Rect {
         clear_canvas(app);
         let canvas = open_roll_headless(app, ctx);
@@ -76191,10 +76174,8 @@ mod tests {
 
     #[test]
     fn v105_retired_lane_drag_creates_nothing() {
-        // v105 CONTRACT CHANGE (retargets v52_roll_glide_lane_drag...):
-        // the old bottom glide STRIP no longer creates segments by drag —
-        // drawing moved ONTO the notes. A drag there on a clean pattern
-        // must leave zero bend_segs (it rubber-bands like empty grid).
+        // Dragging the retired bottom glide strip on a clean pattern leaves
+        // `bend_segs` empty. New curves are drawn on notes (v105).
         let mut app = headless_app("v105laneretire");
         let ctx = egui::Context::default();
         let c = v52_roll_rig(&mut app, &ctx);
@@ -76247,10 +76228,8 @@ mod tests {
 
     #[test]
     fn v105_z_drag_note_to_note_lands_pitch() {
-        // v105 CONTRACT CHANGE (retargets v52_roll_z_drag...): Z+drag from
-        // a note now DRAWS THE CURVE ON THE NOTE; released OVER another
-        // note the curve ENDS at that note's pitch delta (+300 cents) —
-        // the note-to-note slide survives as one gesture, no lane, no seg.
+        // Z+drag draws on the note. Releasing over another note ends the
+        // curve at that note's pitch delta (+300 cents) in one gesture.
         let mut app = headless_app("v105zland");
         let ctx = egui::Context::default();
         let c = v105_two_note_rig(&mut app, &ctx);
@@ -78672,57 +78651,13 @@ mod tests {
             "empty lane paints no hover guide");
     }
 
-    // ================= v266 RETIRED by v273 (t_001da578) ==============
-    // The user's 2026-12-05 instruction OVERRULED the v266 scaled-window
-    // design: the velocity view is ALWAYS 0-127, and the ONLY
-    // velocity-view configuration is the lane-height resize (v271,
-    // t_e1e33b3c — Config vel_lane_h + the seam drag). Every v266 pin
-    // asserted scaled-range behavior; this manifest records each one's
-    // fate (no silent deletion — the card demands the amendment cited):
-    //   v266_vel_view_law_units              RETIRED — the pair/norm/denorm
-    //                                        law fns are gone; the
-    //                                        always-full law IS the v127
-    //                                        math, pinned by
-    //                                        v127_vel_lane_* (4/4) and by
-    //                                        the inlined closures'
-    //                                        byte-identity with the v266
-    //                                        default-window reduction.
-    //   v266_vel_view_paint_matches_scaled_law RETIRED — scaled paint is
-    //                                        gone; full-range paint at any
-    //                                        height: v271_law_scales_with_height
-    //                                        (the [bot-58, bot-2] wall at
-    //                                        H=60) + v273_vel_view_always_full_readouts.
-    //   v266_vel_view_scaled_roundtrip_exact RETIRED — the roundtrip
-    //                                        sweep in the only law left
-    //                                        is v127_vel_lane_roundtrip_sweep_exact.
-    //   v266_vel_view_coupling_in_scaled_space RETIRED — the v127
-    //                                        coupling pins (press_at_bar_top /
-    //                                        release_at_painted_top /
-    //                                        press_at_actual_painted_top)
-    //                                        cover the always-full law.
-    //   v266_vel_view_readouts_and_label     AMENDED -> successor
-    //                                        v273_vel_view_always_full_readouts
-    //                                        (the one polarity that
-    //                                        survives: the full-view
-    //                                        strings, never a window
-    //                                        suffix).
-    //   v266_vel_view_reset_restores_full    RETIRED — the picker (and
-    //                                        its reset) is gone with the
-    //                                        scaled window; the picker's
-    //                                        absence is pinned by
-    //                                        v273_vel_view_scaled_law_retired.
-    //   v266_vel_view_wheel_stays_raw        KEPT + amended below — the
-    //                                        raw wheel law is unchanged;
-    //                                        the view setup lines are
-    //                                        deleted and the pin now
-    //                                        guards the always-full lane
-    //                                        against any future scaling
-    //                                        regression.
-    //   v266_vel_view_config_persists        RETIRED — the fields are
-    //                                        gone; the migration (old
-    //                                        configs keep the keys,
-    //                                        ignored) is pinned by
-    //                                        config.rs v273_config_legacy_vel_view_keys_ignored.
+    // v273 (t_001da578) retired v266's scaled velocity view: the lane
+    // always maps 0–127, and only its height is configurable. Coverage:
+    // `v271_vel_lane_law_scales_with_height` (paint geometry),
+    // `v127_vel_lane_roundtrip_sweep_exact` (inverse), the v127 coupling
+    // pins, and `v273_vel_view_always_full_readouts` (no window suffix).
+    // `v273_vel_view_scaled_law_retired` and
+    // `v273_config_legacy_vel_view_keys_ignored` guard the removal.
 
     #[test]
     fn v266_vel_view_wheel_stays_raw() {
@@ -78922,13 +78857,9 @@ mod tests {
     }
 
 
-    // ============ v271 (t_e1e33b3c): velocity-lane view-window resize ====
-    // The lane IS the velocity view window: drag its seam — the
-    // arrangement TRACK-SEPARATOR family (TRACK_SEP band, COL_SEP_BAR /
-    // COL_SEP_BAR_HOT seam bar, ResizeVertical cursor, signed-delta drag,
-    // clamped setter, save-on-release commit echo) — to resize it, exactly
-    // like resizing a track. The v127 ONE-geometry law and the v266 view
-    // law ride ANY height; the default geometry stays byte-identical.
+    // v271 (t_e1e33b3c): drag the velocity lane's top separator to resize
+    // it. The separator uses the track-resize affordance and commits on
+    // release. v273 keeps the full 0–127 mapping at every lane height.
 
     #[test]
     fn v271_vel_lane_seam_handle_paints_hover() {
@@ -79581,9 +79512,8 @@ mod tests {
         kit_clear();
         frame(&mut app, &ctx, vec![]);
         let del = galley_at_last(&mut app, &ctx, "Delete").expect("preset-strip Delete painted");
-        // Nothing selected -> the tooltip explains why clicking would fail.
-        // (The button is deliberately ENABLED: a disabled egui widget is
-        // never hoverable, so a disabled-state tooltip cannot exist.)
+        // With nothing selected, the enabled Delete button explains the
+        // refusal on hover; clicking it must also report the refusal.
         let texts = hover_until_tip(&mut app, &ctx, del.center(), &["pick a preset", "delete the"]);
         assert!(
             texts.iter().any(|t| t.contains("pick a preset to delete first")),
@@ -79622,13 +79552,9 @@ mod tests {
             ("fxgui.rs", include_str!("fxgui.rs").to_string()),
         ] {
             let mut srcs = srcs;
-            // Production window only: stop at the tests module. v304 fix
-            // (law 10 retarget): the marker must match the repo's column-0
-            // `mod tests` convention (ui.rs:42021 — "MUST stay column-0,
-            // a dozen source-scan pins anchor on it"); the old 4-space
-            // marker never matched, so this scan silently ran whole-file.
-            // Prod-only is the honest window: the v304 fixture's old-accent
-            // literal moved to kit::ACCENT (law 7) in the same commit.
+            // Limit the accent scan to production. The tests module is
+            // declared at column 0; the v304 palette migration changed
+            // the positive polarity below from RGB literals to kit reads.
             if let Some(i) = srcs.find("\nmod tests") {
                 srcs.truncate(i);
             }
@@ -81758,10 +81684,9 @@ mod tests {
         }
     }
 
-    /// R4 regression (THE user bug): ticking "reverse" in the editor must
-    /// not only mirror the GUI buffer — it must reach the engine asset
-    /// table (the Cmd::SetProject push), or playback keeps mixing the
-    /// stale snapshot forever, which is exactly what shipped broken.
+    /// Clicking Reverse must mirror the reversed samples and request a
+    /// new engine asset snapshot. The headless backend counts SetProject
+    /// pushes here; it does not run the playback callback.
     #[test]
     fn v63_se_reverse_checkbox_pushes_engine_table() {
         let mut app = headless_app("v63push");
@@ -81782,9 +81707,9 @@ mod tests {
         );
     }
 
-    /// R2: the fade-in handle rides the curve on the canvas; dragging it
-    /// right lengthens the fade (edit + re-render + push, live per frame
-    /// since fades are cheap).
+    /// Dragging the fade-in handle right lengthens the existing fade and
+    /// requests a new engine asset snapshot. This fixture does not time
+    /// rendering or assert a per-frame update rate.
     #[test]
     fn v63_se_fade_handle_drag_sets_length_and_sound() {
         let mut app = headless_app("v63fade");
@@ -82178,12 +82103,9 @@ mod tests {
         v
     }
 
-    /// v589: the Edit-sample window's header is the title bar + ONE body
-    /// row (info line + play/stop audition share a wrapped row), not two
-    /// stacked body rows. Rows = distinct galley centre-y bands among the
-    /// header captions above the canvas; height = title-bar galley top ->
-    /// canvas top. Every header control stays painted; at the fold / min
-    /// sizes no header galley paints into the canvas.
+    /// At the default viewport, info and Play share one body row and the
+    /// title-to-canvas height is at most 62 pt. At all three fixture sizes
+    /// the title, info and Play paint above the canvas without overlap.
     #[test]
     fn v589_sample_edit_header_rows_consolidated() {
         const INFO: &str = "Edits apply live, are saved with the project, and never touch the source file.";
@@ -82772,11 +82694,10 @@ mod tests {
             let mut e = (egui::Vec2::ZERO, egui::Vec2::ZERO);
             let mut bars = Vec::new();
             let mut texts = Vec::new();
-            // Wheel anchor: the info-row galley (top of the body - always
-            // visible; only the BOTTOM overflows), captured on frame 0
-            // before any wheel. A plain label, never a widget that could
-            // eat the wheel, and position-independent: egui centers/clamps
-            // a new window, so the pin must not assume where it lands.
+            // Prefer the frame-0 "Edits apply live" label as the wheel
+            // target when painted; fall back to the fixture's viewport
+            // center x at y=150. The in-view save-as row below proves the
+            // wheel actually reached the editor's scroll area.
             let mut anchor = egui::pos2(scr.x * 0.5, 150.0);
             for f in 0..8 {
                 ctx.global_style_mut(|s| s.animation_time = 0.0);
@@ -83908,11 +83829,9 @@ mod tests {
         );
     }
 
-    /// v67 (goal 5, parity pin): a Clap-kind row must round-trip the
-    /// generic v34 user-preset bar - save captures the live cell mirror,
-    /// apply writes through the entry, delete removes the file. For CLAP
-    /// this bar is the ONLY user-preset surface (no factory list by ABI),
-    /// so its coverage is pinned explicitly for a Clap-kind entry.
+    /// A CLAP row round-trips the shared user-preset bar: save captures
+    /// the live mirror, apply writes through the entry, and delete removes
+    /// the file. CLAP factory discovery is separate (v79).
     #[test]
     fn v67_clap_kind_user_preset_roundtrip() {
         fn d67() -> &'static [crate::vsthost::VstParamDesc] {
@@ -84056,10 +83975,8 @@ mod tests {
         );
     }
 
-    // v335 (card t_a4c0609e): v68_mix_tab_f9_hotkey is REPLACED by
-    // v335_f9_flips_mixer_not_grid — the F9 contract changed: the flip
-    // now targets the mixer SUBWINDOW's view (the grid is never touched,
-    // the view persists per edge class, and a closed mixer opens).
+    // `v335_f9_flips_mixer_not_grid` pins the F9 contract: flip the mixer
+    // window's view without replacing the grid.
 
     /// Alignment (goal 4): every PAINTED column shares the header line,
     /// the fader top/height, and the pan row line. Off-screen columns
@@ -88204,13 +88121,11 @@ mod tests {
         );
     }
 
-    // ---- v87 (TS-013): identity on truncated rows --------------------------------
-    //
-    // Truncation is DETECTED, never assumed: `kit::row_clipped` (post-paint
-    // right-overflow past the clip) and `kit::label_clipped` (pre-paint galley
-    // probe for fixed-height rows). ONLY a clipped row grows the identity
-    // tooltip (full text + on-disk file before the action copy); a fully
-    // visible row keeps its existing hover verbatim — both polarities pinned.
+    // v87 (TS-013): `kit::row_clipped` tests post-paint right overflow;
+    // `kit::label_clipped` tests fixed-height rows before paint. The
+    // clipped chain fixture grows an identity prefix; the visible one
+    // keeps its action copy (`v87_chain_row_hover_carries_full_identity`,
+    // `v87_chain_short_rows_keep_plain_hover`).
 
     /// v87 R1: a MIXER CHAIN row whose 72-char unbreakable name overflows the
     /// chain list (width forced narrow via the dyn_seed rect, so the FIRST
@@ -88275,13 +88190,10 @@ mod tests {
         assert!(!tip.contains(".rs"), "an untruncated row grows NO path: {tip:?}");
     }
 
-    /// v87 R2: "+ VST plugin" popup rows. A ComboBox popup AUTO-SIZES to its
-    /// widest row (measured: a 633 px row opens a 641 px popup — the row is
-    /// never clipped, PROD-DIAG 11-18), so the correct TS-013 verdict is NO
-    /// identity tooltip at all: the row keeps ONLY its action copy. The
-    /// kit::row_clipped guard stays at the site for any future fixed-width
-    /// picker; the audit pin freezes the wiring (and the chain-window width
-    /// pins prove the positive polarity of that same detection class).
+    /// The visible ShortEq row in the plug-in popup keeps its action
+    /// hover without a path prefix. This fits the fixture; it does not
+    /// prove arbitrary names always fit. The `kit::row_clipped` wiring
+    /// remains covered by `v87_truncation_detection_single_home`.
     #[test]
     fn v87_vst_browser_visible_row_stays_plain() {
         let mut app = headless_app("v87vsts");
@@ -88353,10 +88265,9 @@ mod tests {
         );
     }
 
-    /// v87 R4: TRACK TEMPLATES picker (the ONE v77 renderer). Like the add
-    /// combos, the picker popup auto-sizes — no row clips, so no row grows
-    /// an identity tooltip; every row keeps its plain row_hover verbatim
-    /// (positive polarity pinned by the chain + synth picker tests).
+    /// The visible kick-kit template row has action hover without a path
+    /// prefix. Clipped identity is covered by the chain and synth picker
+    /// fixtures; this test exercises only one visible template row.
     #[test]
     fn v87_template_picker_visible_row_stays_plain() {
         let mut app = headless_app("v87tpls");
@@ -89138,7 +89049,7 @@ mod tests {
     /// a false green, so the pin must capture the shapes of the frame
     /// whose events triggered the mutation (shapes scan BEFORE
     /// tessellate, per egui-headless-testing).
-    fn v135_frame_texts(
+    pub(super) fn v135_frame_texts(
         app: &mut App,
         ctx: &egui::Context,
         events: Vec<egui::Event>,
