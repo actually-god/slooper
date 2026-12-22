@@ -52,7 +52,12 @@ fn v1119_sample_toolbar_reflows_inside_the_docked_header() {
             text.iter().filter(|(s, r, _)| {
                 s == label && r.min.x >= ruler.min.x - 0.5 && r.min.x < dock_left && r.max.y <= ruler.min.y
             }).map(|(_, rect, clip)| (*rect, *clip)).next()
-                .unwrap_or_else(|| panic!("{size:?}: missing header {label:?}; ruler {ruler:?}, dock x={dock_left}"))
+                .unwrap_or_else(|| {
+                    let row: Vec<_> = text.iter().filter(|(_, rect, _)| {
+                        rect.min.x < dock_left && rect.min.y >= ruler.min.y - 85.0 && rect.min.y < ruler.max.y
+                    }).collect();
+                    panic!("{size:?}: missing header {label:?}; ruler {ruler:?}, dock x={dock_left}; nearby galleys: {row:?}")
+                })
         };
         let labels: Vec<&str> = ["sample", "reverse", export_name.as_str(), "save as new asset"].into_iter()
             .chain(fixture.iter().flat_map(|t| [t.label, t.help]))
