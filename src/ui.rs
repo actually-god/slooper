@@ -11732,6 +11732,15 @@ impl App {
         }
     }
 
+    /// Both stretch surfaces describe the pristine and actually rendered
+    /// buffers, not a ratio estimate or the selected clip's trim length.
+    fn se_duration_captions(&self, key: &str, out_len: usize) -> (String, String) {
+        let sr = self.sample_rate.max(48_000) as f64;
+        let source_len = self.se_source.get(key).map_or(out_len, |data| data.len());
+        let ratio = self.sample_edits.get(key).map_or(1.0, |ed| ed.stretch);
+        se_strip_captions(source_len as f64 / sr, out_len as f64 / sr, ratio)
+    }
+
     fn sample_edit_window(&mut self, ui: &mut egui::Ui) {
         let Some(key) = self.sample_edit_win.clone() else {
             return;
@@ -12000,7 +12009,7 @@ impl App {
                         p.circle_filled(center, crate::kit::SAMPLE_FADE_DOT_R, color.linear_multiply(0.9));
                     }
                 }
-                let stretch_range = 0.25_f32..=4.0;
+                let stretch_range = sample_header_tools::STRETCH_RANGE;
                 // ---- gestures -------------------------------------------------
                 let primary = egui::PointerButton::Primary;
                 let release = ui.input(|i| {
@@ -12095,20 +12104,8 @@ impl App {
                 });
                 ui.horizontal(|ui| {
                     sample_header_tools::pitch_control(ui, &mut ed);
-                    crate::kit::caption(ui, "stretch", false);
-                    ui.add_sized(
-                        [crate::kit::CLIP_SLIDER_W, crate::kit::CLIP_SLIDER_H],
-                        egui::Slider::new(&mut ed.stretch, stretch_range)
-                            .logarithmic(true)
-                            .text("\u{d7}")
-                            .custom_formatter(|v, _| format!("{v:.2}"))
-                            .trailing_fill(true),
-                    )
-                        // v178 (TS-023): the strip marker mirrors this
-                        // slider — the hover ties them together.
-                        .on_hover_text("duration ratio, edited \u{f7} source: below \u{d7}1.00 shortens, above lengthens, \u{d7}1.00 = as-is; drag the strip's blue edited-end marker for the same edit");
-                    ui.checkbox(&mut ed.preserve_pitch, "keep pitch")
-                        .on_hover_text("on: WSOLA time stretch (pitch preserved); off: resample (pitch rides)");
+                    sample_header_tools::stretch_ratio(ui, &mut ed);
+                    sample_header_tools::keep_pitch_toggle(ui, &mut ed);
                 });
                 ui.label(crate::kit::section_title("Pitch bend"));
                 ui.horizontal_wrapped(|ui| sample_header_tools::bend_controls(ui, &mut ed));
@@ -82947,15 +82944,16 @@ mod tests {
         let body = v86_fn_region(prod, "fn sample_edit_window(");
         let tools = include_str!("ui/sample_header_tools.rs");
         let shared = [
-            "fn pitch_control(", "fn bend_controls(", "fn fade(",
+            "fn pitch_control(", "fn bend_controls(", "fn fade(", "fn stretch_ratio(",
             "fn loop_seam_curve(", "fn attack_skip(", "fn tail_cut(",
         ].map(|anchor| tools.split_once(anchor).unwrap().1.split_once("\n\x7d").unwrap().0);
         // Leading captions use the shared cell; mid-row captions stay natural width.
+        let stretch = shared[3];
         assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::", "caption(")).count()).sum::<usize>(), 5, "mid-row captions stay natural width");
         assert_eq!(std::iter::once(body).chain(shared).map(|src| src.matches(concat!("kit::caption_", "cell(")).count()).sum::<usize>(), 7, "seven leading caption sites across the editor and shared renderers");
         assert_eq!(body.matches(concat!("kit::", "transport_label(")).count(), 1);
-        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
-        assert_eq!(body.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
+        assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "W")).count(), 1);
+        assert_eq!(stretch.matches(concat!("kit::CLIP_SLIDER_", "H")).count(), 1);
         app.preview_playing = app.sample_edit_win.clone();
         assert!(galley_at_last(&mut app, &ctx, "stop").is_some(), "the styled audition button still paints Stop when playing");
 
@@ -102327,11 +102325,12 @@ mod tests {
             .expect("sample editor");
         let e1 = e0 + prod[e0..].find("fn rekey_path_state").expect("editor end");
         let body = &prod[e0..e1];
-        let shared = include_str!("ui/sample_header_tools.rs");
+        let tools = include_str!("ui/sample_header_tools.rs");
+        let stretch = v86_fn_region(tools, "fn stretch_ratio(");
+        assert!(stretch.contains(".on_hover_text(STRETCH_HELP)"), "shared stretch control explains its ratio");
         for (site, src, needle) in [
-            ("stretch slider", body, "Slider::new(&mut ed.stretch"),
-            ("shared pitch and bend cents", shared, "DragValue::new(value)"),
-            ("shared fade ms pair", shared, "DragValue::new(ms)"),
+            ("shared pitch and bend cents", v86_fn_region(tools, "fn cents("), "DragValue::new(value)"),
+            ("shared fade ms pair", v86_fn_region(tools, "fn fade("), "DragValue::new(ms)"),
         ] {
             let i = src
                 .find(needle)
@@ -102369,9 +102368,12 @@ mod tests {
         let body = &prod[e0..e1];
         // (control family, call-site needle, audited count)
         for (what, needle, want) in [
-            ("checkboxes: ping-pong, keep pitch", "ui.checkbox(", 2usize),
+            ("checkbox: ping-pong", "ui.checkbox(", 1usize),
+            ("shared reverse", "sample_header_tools::reverse_toggle(", 1),
+            ("shared keep pitch", "sample_header_tools::keep_pitch_toggle(", 1),
+            ("shared stretch slider", "sample_header_tools::stretch_ratio(", 1),
             ("drag-values now use shared renderers", "egui::DragValue::new(", 0),
-            ("slider: stretch", "egui::Slider::new(", 1),
+            ("sliders now use shared renderers", "egui::Slider::new(", 0),
             ("bend and seam combos now use shared renderers", "egui::ComboBox::from_id_salt(", 0),
             ("shared pitch offset (v1141)", "sample_header_tools::pitch_control(", 1),
             ("shared bend endpoints, curve and preview (v1141)", "sample_header_tools::bend_controls(", 1),
@@ -132600,6 +132602,7 @@ mod tests {
     include!("ui/v1142_sample_header_envelope_tests.rs");
     include!("ui/v1149_sample_header_export_tests.rs");
     include!("ui/v1169_sample_reset_tests.rs");
+    include!("ui/v1146_sample_stretch_tests.rs");
     include!("ui/v1148_sample_header_reset_tests.rs");
 
     // v1147: per-asset sampler loop controls in the sample toolbar.
