@@ -38789,21 +38789,26 @@ fn rack_project_row(
 }
 
 
-/// v39 input guard: the RIGHT button must never change a value.
-/// egui 0.36 sliders/drag-values sense a bare `Sense::drag()`, and a drag
-/// is ANY button — so a right press on a slider marks it dragged at once
-/// and `interact_pointer_pos()` jumps the value to the pointer (that is
-/// why right-clicking the volume slider used to change the value while
-/// ALSO opening the value menu). Revert a change caused by a non-primary
-/// button; primary drags and keyboard edits pass through untouched.
+/// A pointer edit must come from the primary button. egui sliders use
+/// `interact_pointer_pos()` even on the release frame, when `dragged()`
+/// is already false. Gate that position's edit, not the drag flag, so a
+/// secondary click can open the value menu without committing a jump.
+/// Keyboard-only edits have no interaction position and pass through.
 /// Take `before` before adding the widget; call INSTEAD of `resp.changed()`.
 #[must_use]
 pub(crate) fn p_changed<T: Copy>(resp: &egui::Response, before: T, value: &mut T) -> bool {
-    if resp.changed() && resp.dragged() && !resp.dragged_by(egui::PointerButton::Primary) {
+    if !resp.changed() {
+        return false;
+    }
+    if resp.interact_pointer_pos().is_some()
+        && !resp.ctx.input(|i| {
+            i.pointer.primary_down() || i.pointer.button_released(egui::PointerButton::Primary)
+        })
+    {
         *value = before;
         return false;
     }
-    resp.changed()
+    true
 }
 
 /// v39: amplitude → dBFS, floored for display math.
@@ -70940,6 +70945,107 @@ mod tests {
             "dragging the vol slider right must raise track volume (got {})",
             app.trk_vol[0]
         );
+    }
+
+    #[test]
+    fn v1201_side_mixer_volume_right_click_preserves_level() {
+        let outcomes = [(1080.0, 640.0), (780.0, 480.0)].map(|(w, h)| {
+            let mut app = headless_app("v1201-mixer-rmb");
+            let ctx = egui::Context::default();
+            clear_canvas(&mut app);
+            app.show_master = false;
+            app.show_mixer = true;
+            app.side_wins.dock[3] = [1, 1, 0]; // right dock
+            app.mixer_view.side = MixerView::Strip;
+            app.set_trk_vol(0, VOL_UNITY_MIDI);
+            let initial_amp = app.backend.engine.loop_vol(0);
+            let draw = |app: &mut App, events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(w, h),
+                        )),
+                        time: Some(test_time()),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| app.ui_root(ui),
+                );
+                out.textures_delta.clear();
+                out.shapes
+            };
+            for _ in 0..3 {
+                draw(&mut app, vec![]);
+            }
+            let mixer = app.mix_panel_rect;
+            assert!(mixer.is_positive(), "{w}×{h}: mixer did not paint");
+            draw(&mut app, vec![moved(mixer.center())]);
+            let shapes = draw(&mut app, vec![]);
+            let strip = app.mix_strip_rects.iter().find(|(t, _)| *t == 0)
+                .expect("track 1 strip is visible").1;
+            let y = shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Text(t) if t.galley.text().trim() == "+0.0"
+                    && strip.contains(t.visual_bounding_rect().center()) => {
+                    Some(t.visual_bounding_rect().center().y)
+                }
+                _ => None,
+            }).expect("track 1 volume readout is visible");
+            let rail = shapes.iter().find_map(|cs| match &cs.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == egui::Color32::from_gray(60)
+                        && (r.rect.center().y - y).abs() < 4.0
+                        && r.rect.width() > 30.0 => Some(r.rect),
+                _ => None,
+            }).expect("track 1 volume rail is on its readout row");
+            let p = egui::pos2(rail.left() + 4.0, rail.center().y);
+            assert!(mixer.contains(p), "{w}×{h}: rail is clipped: {rail:?}");
+            let secondary = egui::PointerButton::Secondary;
+            let primary = egui::PointerButton::Primary;
+            let key = |key| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+
+            draw(&mut app, vec![moved(p), btn(p, secondary, true)]);
+            let pressed = app.trk_vol[0];
+            assert!(app.value_menu.is_none(), "menu opens on release");
+            draw(&mut app, vec![btn(p, secondary, false)]);
+            let released = app.trk_vol[0];
+            let engine = app.backend.engine.loop_vol(0);
+            let (track, target, current, _) = app.value_menu.as_ref()
+                .expect("stationary secondary release opens the value menu");
+            assert_eq!((*track, target.as_str()), (0, crate::automation::TARGET_TRACK_VOL));
+            assert!((current - vol_amp(VOL_UNITY_MIDI)).abs() <= 1e-5,
+                "menu displays unity (0 dB), got {current}");
+
+            let away = egui::pos2(10.0, h - 30.0);
+            draw(&mut app, vec![moved(away), btn(away, primary, true)]);
+            draw(&mut app, vec![btn(away, primary, false)]);
+            assert!(app.value_menu.is_none(), "click-away closes the value menu");
+            // Use a different point from the secondary click and the current
+            // value, so this is a real edit even on the pre-fix build.
+            let p = rail.center();
+            draw(&mut app, vec![moved(p)]);
+            draw(&mut app, vec![btn(p, primary, true)]);
+            let slider = ctx.dragged_id().expect("primary press hits the slider");
+            draw(&mut app, vec![btn(p, primary, false)]);
+            let clicked = app.trk_vol[0];
+            assert_ne!(clicked, released, "{w}×{h}: primary click still edits volume");
+            ctx.memory_mut(|m| m.request_focus(slider));
+            draw(&mut app, vec![]);
+            draw(&mut app, vec![key(egui::Key::ArrowRight)]);
+            assert!(app.trk_vol[0] > clicked, "{w}×{h}: focused Right still raises volume");
+
+            (w as u32, h as u32, pressed, released, engine == initial_amp)
+        });
+        assert_eq!(outcomes, [
+            (1080, 640, VOL_UNITY_MIDI, VOL_UNITY_MIDI, true),
+            (780, 480, VOL_UNITY_MIDI, VOL_UNITY_MIDI, true),
+        ], "secondary press/release must preserve the app and engine level");
     }
 
     /// v39: the right-button guard on value widgets. Reported bug:
