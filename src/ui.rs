@@ -18330,7 +18330,7 @@ impl App {
     /// preview from `from_tick` — the one body behind the preview button,
     /// SPACE, and the start-marker re-seek (v38 R1/v96/v46 semantics
     /// unchanged; only the origin moved off tick 0).
-    fn roll_start_preview(&mut self, pat: &Pattern, from_tick: u32) {
+    fn roll_start_preview(&mut self, pat: &Pattern, from_tick: u32, meter: RollMeter) {
         // v38 R6: an empty pattern previews to silence — say so
         // instead of pretending a transport started.
         if pat.notes.is_empty() && pat.ccs.is_empty() && pat.press.is_empty() {
@@ -18386,18 +18386,9 @@ impl App {
             }
         }
         if from_tick > 0 && self.preview_playing.is_some() {
-            let at = Self::roll_pos_label(from_tick);
+            let at = meter.pos_label(from_tick);
             self.status = format!("{} \u{b7} from {at}", self.status);
         }
-    }
-
-    /// Format a roll tick using fixed 4/4 numbering. The painted ruler can
-    /// use a different meter from the clip’s start section.
-    fn roll_pos_label(tick: u32) -> String {
-        let beat_t = PPQ as u32;
-        let bar = tick / (beat_t * 4) + 1;
-        let beat = (tick % (beat_t * 4)) / beat_t + 1;
-        format!("bar {bar} beat {beat}")
     }
 
     /// v1005 (card t_0d07f605): the button-up watchdog kills gestures that
@@ -18490,9 +18481,10 @@ impl App {
             Some(r) => r,
             None => return,
         };
-        // Take the tempo from the same start-section axis as the roll ruler;
-        // fall back to the project tempo when no section was resolved.
+        // Resolve one axis for the whole roll, including the ruler's marker
+        // labels and the preview echo. Unplaced/legacy rolls keep the fallback.
         let roll_axis = self.roll_start_section(roll.edit_asset);
+        let roll_meter = roll_axis.map(|(_, meter)| meter);
         roll.pat.bpm = match roll_axis {
             Some((bpm, _)) => bpm.clamp(20, 999) as u16,
             None => self.bpm().clamp(20, 999) as u16,
@@ -18955,6 +18947,7 @@ impl App {
             self.roll_inner(
                 ui,
                 &mut roll,
+                roll_meter,
                 sec_per_beat,
                 step_sec,
                 min_len_ticks,
@@ -18989,6 +18982,7 @@ impl App {
                     app.roll_inner(
                         ui,
                         &mut roll,
+                        roll_meter,
                         sec_per_beat,
                         step_sec,
                         min_len_ticks,
@@ -19104,7 +19098,7 @@ impl App {
             // v296: the preview starts at the roll's START MARKER.
             let pat = roll.pat.clone();
             let from = roll.start_tick.min(pat.len_ticks);
-            self.roll_start_preview(&pat, from);
+            self.roll_start_preview(&pat, from, roll_meter.unwrap_or(RollMeter::FOUR_FOUR));
         }
         // v105 (pb-3): the curve-edit echo survives the audition echo —
         // "what you did · what you're hearing" in one line (placed pattern).
@@ -19174,6 +19168,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         roll: &mut PianoRoll,
+        roll_meter: Option<RollMeter>,
         sec_per_beat: f64,
         step_sec: f64,
         min_len_ticks: u32,
@@ -19199,8 +19194,8 @@ impl App {
         // paints straight through (the `body_clipped` rule).
         if !ui.available_size().is_finite() {
             return self.roll_body(
-                ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
-                preview, stop_preview, audition, placed, curve_echo,
+                ui, roll, roll_meter, sec_per_beat, step_sec, min_len_ticks, playhead, sr,
+                save, clear, preview, stop_preview, audition, placed, curve_echo,
             );
         }
         let out = crate::kit::solid_scroll(
@@ -19208,8 +19203,8 @@ impl App {
             |a| a.id_salt("roll_body_scroll").auto_shrink([false, false]),
             |ui| {
                 self.roll_body(
-                    ui, roll, sec_per_beat, step_sec, min_len_ticks, playhead, sr, save, clear,
-                    preview, stop_preview, audition, placed, curve_echo,
+                    ui, roll, roll_meter, sec_per_beat, step_sec, min_len_ticks, playhead, sr,
+                    save, clear, preview, stop_preview, audition, placed, curve_echo,
                 )
             },
         );
@@ -19227,6 +19222,7 @@ impl App {
         &mut self,
         ui: &mut egui::Ui,
         roll: &mut PianoRoll,
+        roll_meter: Option<RollMeter>,
         sec_per_beat: f64,
         step_sec: f64,
         min_len_ticks: u32,
@@ -19240,8 +19236,7 @@ impl App {
         placed: &mut Option<u8>,
         curve_echo: &mut Option<String>,
     ) {
-        // Use the clip’s start-section meter for the ruler’s bar spacing.
-        let roll_axis = self.roll_start_section(roll.edit_asset);
+        let marker_meter = roll_meter.unwrap_or(RollMeter::FOUR_FOUR);
         // ---- toolbar ----
         // v52 R6: numeric start/end/curve edits for the selected glide
         // ("easy start and end point edits and curvature amounts").
@@ -19836,7 +19831,7 @@ impl App {
             if x > grid_x0 {
                 let beats = tt / sec_per_beat;
                 let is_beat = (beats - beats.round()).abs() < 0.01;
-                let (is_bar, bar_no) = roll_bar_at(beats, is_beat, roll_axis);
+                let (is_bar, bar_no) = roll_bar_at(beats, is_beat, roll_meter);
                 let col = if is_bar {
                     COL_ROLL_BAR_LINE
                 } else if is_beat {
@@ -20388,7 +20383,7 @@ impl App {
                     if x > grid_x0 && x < vel_lane.max.x {
                         let beats = tt / sec_per_beat;
                         let is_beat = (beats - beats.round()).abs() < 0.01;
-                        let is_bar = roll_bar_at(beats, is_beat, roll_axis).0;
+                        let is_bar = roll_bar_at(beats, is_beat, roll_meter).0;
                         painter.line_segment(
                             [
                                 egui::pos2(x, vel_lane.min.y + 1.0),
@@ -20963,7 +20958,7 @@ impl App {
                 egui::Align2::LEFT_TOP,
                 format!(
                     "start marker \u{b7} {} \u{b7} click or drag = preview plays from here",
-                    Self::roll_pos_label(roll.start_tick)
+                    marker_meter.pos_label(roll.start_tick)
                 ),
                 egui::FontId::proportional(9.0),
                 COL_VEL_HOVER_TXT,
@@ -21103,7 +21098,7 @@ impl App {
                     roll.start_tick = tk;
                     self.status = format!(
                         "start marker \u{b7} {} \u{b7} preview + SPACE play from here",
-                        Self::roll_pos_label(tk)
+                        marker_meter.pos_label(tk)
                     );
                     // Mid-play: re-seek the live preview voice to the marker.
                     if self.preview_running() && self.roll_hold.is_none() {
@@ -21792,7 +21787,7 @@ impl App {
                             roll.start_tick = tk;
                             self.status = format!(
                                 "start marker \u{b7} {} \u{b7} release, then preview or SPACE",
-                                Self::roll_pos_label(tk)
+                                marker_meter.pos_label(tk)
                             );
                         }
                     }
@@ -22447,7 +22442,7 @@ impl App {
     /// single-section map or no matching clip (project BPM and 4/4 fallback).
     /// Use that one meter across the roll, including for a straddling clip
     /// (`v1177_roll_uses_start_meter_past_the_next_section_boundary`).
-    fn roll_start_section(&self, asset: Option<u32>) -> Option<(u32, f64)> {
+    fn roll_start_section(&self, asset: Option<u32>) -> Option<(u32, RollMeter)> {
         let asset = asset?;
         let cm = self.tempo_compiled()?;
         let sel = (self.sel_clips.len() == 1).then(|| self.sel_clips[0]);
@@ -22466,7 +22461,7 @@ impl App {
         })?;
         let k = cm.section_at_sample(pos);
         let (num, den, _) = cm.meter_of(k);
-        Some((cm.bpm_at(pos), num as f64 * 4.0 / den.max(1) as f64))
+        Some((cm.bpm_at(pos), RollMeter::new(num, den)))
     }
 
     /// v64 (S10): open the piano roll, or — when it is already open —
@@ -43510,19 +43505,47 @@ fn roll_grid_step_sec(step_sec: f64, sec_per_beat: f64, px_per_sec: f64) -> f64 
     u
 }
 
-/// Return whether `beats` lands on a bar and the bar index. With no
-/// tempo axis use four quarter-beats per bar; otherwise use the start
-/// section's bar length in quarter-beats (e.g. 7/8 is 3.5).
-fn roll_bar_at(beats: f64, is_beat: bool, axis: Option<(u32, f64)>) -> (bool, i64) {
-    match axis {
+/// Pattern-local ruler meter: beat length comes from the start section's
+/// denominator, while the bar length is shared by painting and marker text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RollMeter {
+    beat_ticks: u32,
+    beats_per_bar: u32,
+}
+
+impl RollMeter {
+    const FOUR_FOUR: Self = Self::new(4, 4);
+
+    const fn new(num: u32, den: u32) -> Self {
+        // The compiled tempo map validates den (1, 2, 4, 8 or 16).
+        Self { beat_ticks: PPQ as u32 * 4 / den, beats_per_bar: num }
+    }
+
+    fn bar_ticks(self) -> u32 {
+        // Preserve the ruler's minimum of half a quarter note per bar.
+        (self.beat_ticks * self.beats_per_bar).max(PPQ as u32 / 2)
+    }
+
+    fn pos_label(self, tick: u32) -> String {
+        let bar_ticks = self.bar_ticks();
+        let bar = tick / bar_ticks + 1;
+        let beat = (tick % bar_ticks) / self.beat_ticks + 1;
+        format!("bar {bar} beat {beat}")
+    }
+}
+
+/// Return whether `beats` (quarter notes) lands on a bar and the bar index.
+/// Preserve the legacy 4/4 paint behavior when there is no section axis.
+fn roll_bar_at(beats: f64, is_beat: bool, meter: Option<RollMeter>) -> (bool, i64) {
+    match meter {
         None => (
             is_beat && ((beats.round() as i64) % 4 == 0),
             (beats.round() as i64) / 4 + 1,
         ),
-        Some((_, bar_q)) => {
-            let bq = bar_q.max(0.5);
-            let bars = beats / bq;
-            let is_bar = (bars - bars.round()).abs() < 0.01 / bq;
+        Some(meter) => {
+            let bar_q = meter.bar_ticks() as f64 / PPQ as f64;
+            let bars = beats / bar_q;
+            let is_bar = (bars - bars.round()).abs() < 0.01 / bar_q;
             (is_bar, bars.round() as i64 + 1)
         }
     }
@@ -130123,10 +130146,11 @@ mod tests {
         let (_a1, _a2) = v64_two_midi(&mut app);
         assert_eq!(app.roll_start_section(Some(_a1)), None, "one section: legacy axis");
         // 3/4 and 7/8 bar lengths for the multi-section branch.
-        assert!(roll_bar_at(3.0, true, Some((90, 3.0))).0);
-        assert!(!roll_bar_at(4.0, true, Some((90, 3.0))).0);
-        assert_eq!(roll_bar_at(6.0, true, Some((90, 3.0))).1, 3);
-        assert!(roll_bar_at(3.5, false, Some((90, 3.5))).0, "7/8 bar = 3.5 quarters");
+        let three_four = Some(RollMeter::new(3, 4));
+        assert!(roll_bar_at(3.0, true, three_four).0);
+        assert!(!roll_bar_at(4.0, true, three_four).0);
+        assert_eq!(roll_bar_at(6.0, true, three_four).1, 3);
+        assert!(roll_bar_at(3.5, false, Some(RollMeter::new(7, 8))).0, "7/8 bar = 3.5 quarters");
     }
 
     // ---- v422 (card t_76274f58, tm-grid-ui): the main grid follows the tempo map ----
