@@ -11804,19 +11804,14 @@ impl App {
                 let t_of = |x: f32| ((x - rect.min.x) as f64 / rect.width() as f64) * domain;
                 let mid = (rect.min.y + rect.max.y) * 0.5;
                 let half = (rect.height() * 0.5 - 2.0).max(3.0);
-                // seconds grid
+                // seconds grid: the faint time marks stay under the waveform,
+                // but their seconds captions carry a canvas-coloured patch so
+                // loud full-scale columns cannot paint through the glyphs.
                 for gi in 1..8 {
                     let gx = rect.min.x + rect.width() * gi as f32 / 8.0;
                     p.line_segment(
                         [egui::pos2(gx, rect.min.y), egui::pos2(gx, rect.max.y)],
                         egui::Stroke::new(1.0, COL_SE_GRID_LINE),
-                    );
-                    p.text(
-                        egui::pos2(gx + 2.0, rect.max.y - 8.0),
-                        egui::Align2::LEFT_CENTER,
-                        se_seconds(domain * gi as f64 / 8.0 / sr),
-                        egui::FontId::proportional(crate::kit::RULER_NUM_PX),
-                        crate::kit::legible(ui.visuals(), crate::kit::RULER_NUM),
                     );
                 }
                 // waveform: min/max column per pixel, peak-normalized like the
@@ -11878,6 +11873,18 @@ impl App {
                 } else {
                     rect.right_top()
                 };
+                // Keep bright waveform ink out from under the ruler glyphs.
+                let ruler_tone = crate::kit::legible(ui.visuals(), crate::kit::RULER_NUM);
+                let ruler_font = egui::FontId::proportional(crate::kit::RULER_NUM_PX);
+                for gi in 1..8 {
+                    let gx = rect.min.x + rect.width() * gi as f32 / 8.0;
+                    let galley = p.layout_no_wrap(se_seconds(domain * gi as f64 / 8.0 / sr), ruler_font.clone(), ruler_tone);
+                    let label = egui::Align2::LEFT_CENTER.anchor_size(
+                        egui::pos2(gx + 2.0, rect.max.y - 8.0), galley.size(),
+                    );
+                    p.rect_filled(label, 0.0, COL_SE_CANVAS);
+                    p.galley(label.min, galley, ruler_tone);
+                }
                 // ---- stretch strip ----------------------------------------
                 p.rect_filled(strip, 0.0, COL_SE_STRIP_BG);
                 p.rect_stroke(strip, 0.0, egui::Stroke::new(1.0, crate::kit::active_palette().sep_soft), egui::StrokeKind::Inside);
