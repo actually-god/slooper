@@ -172,6 +172,7 @@ const ENTRY_V4: &[u8] = b"slooper_effect_info_v4\0";
 /// Optional symbol exporting the custom child-GUI vtable. Absent = the
 /// effect gets the auto slider window; the audio ABI does not care.
 const GUI_ENTRY: &[u8] = b"slooper_effect_gui\0";
+const VIZ_ENTRY: &[u8] = b"slooper_effect_viz\0";
 
 // ---------------------------------------------------------------------------
 // Directory handling
@@ -1073,7 +1074,11 @@ pub struct ParamMetaView<'a> {
 
 /// Owning wrapper for a loaded library (raw handle inside ⇒ manual impls;
 /// only ever touched while building instances or dropping them).
-struct LibHandle(std::mem::ManuallyDrop<libloading::Library>);
+struct LibHandle {
+    _image: std::mem::ManuallyDrop<libloading::Library>,
+    desc: Arc<EffectDesc>,
+    gui: Option<GuiExport>,
+}
 // Intentional leak: dropping libloading::Library calls dlclose, and closing
 // a plugin that embeds its own Rust std runtime frees that runtime's TLS
 // entries and lazy pool bookkeeping while the process's own teardown
@@ -1236,6 +1241,16 @@ impl Instance {
         let Some(duck) = &self.key_duck else { return false };
         duck.amount.store(normalize_sc_duck_amount(amount).to_bits(), Ordering::Relaxed);
         true
+    }
+
+    pub(crate) fn editor_desc(&self) -> &EffectDesc {
+        &self._lib.desc
+    }
+
+    /// Use the image that created this instance, not the registry's latest
+    /// image for the same stem. After a rescan an instance can still be live.
+    pub(crate) fn editor_gui(&self) -> Option<EffectGuiRef> {
+        EffectGuiRef::from_image(&self._lib)
     }
 
     /// Raw pointer to the effect's per-instance state (what `create`
@@ -1548,11 +1563,17 @@ impl Drop for Instance {
 // Custom child GUI handles
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+struct GuiExport {
+    v: &'static EffectGuiV1,
+    visualizer: bool,
+}
+
 /// A validated child-GUI vtable from a loaded effect, plus the library ref
 /// that keeps its code mapped. Cheap to clone; the editor window owns one.
 #[derive(Clone)]
 pub struct EffectGuiRef {
-    v: &'static EffectGuiV1,
+    export: GuiExport,
     _lib: Arc<LibHandle>,
 }
 // Same reasoning as LibHandle: the Arc keeps the dlopen'd library mapped
@@ -1561,10 +1582,18 @@ unsafe impl Send for EffectGuiRef {}
 unsafe impl Sync for EffectGuiRef {}
 
 impl EffectGuiRef {
+    fn from_image(lib: &Arc<LibHandle>) -> Option<Self> {
+        Some(Self { export: lib.gui?, _lib: lib.clone() })
+    }
+
+    pub(crate) fn is_visualizer(&self) -> bool {
+        self.export.visualizer
+    }
+
     /// Preferred canvas size (0/NaN hints fall back to a sane default).
     pub fn size_hint(&self) -> (f32, f32) {
-        let w = self.v.want_width;
-        let h = self.v.want_height;
+        let w = self.export.v.want_width;
+        let h = self.export.v.want_height;
         let w = if w.is_finite() && w >= 120.0 {
             w
         } else {
@@ -1576,7 +1605,7 @@ impl EffectGuiRef {
 
     /// Open a per-window GUI state. Null = effect declined (auto window).
     pub fn create(&self, sample_rate: f64) -> *mut core::ffi::c_void {
-        (self.v.create)(sample_rate)
+        (self.export.v.create)(sample_rate)
     }
 
     /// Draw one frame. `state` is the audio instance state (valid while
@@ -1593,12 +1622,12 @@ impl EffectGuiRef {
         frame: &GuiFrameV1,
         api: &GuiApiV1,
     ) {
-        (self.v.draw)(gs, state, frame, api)
+        (self.export.v.draw)(gs, state, frame, api)
     }
 
     /// Close the window's GUI state. The instance must still be alive.
     pub fn destroy(&self, gs: *mut core::ffi::c_void) {
-        (self.v.destroy)(gs)
+        (self.export.v.destroy)(gs)
     }
 }
 
@@ -1612,10 +1641,8 @@ impl EffectGuiRef {
 pub struct EffectEntry {
     /// File stem (display id + persistence key).
     pub stem: String,
-    pub desc: Option<EffectDesc>,
+    pub desc: Option<Arc<EffectDesc>>,
     fns: Option<EffectFns>,
-    /// Custom child GUI exported by this effect (None = auto slider window).
-    gui: Option<&'static EffectGuiV1>,
     pub error: Option<String>,
     /// Keep the library mapped while instances may exist.
     _lib: Option<Arc<LibHandle>>,
@@ -1674,7 +1701,7 @@ impl Registry {
     }
 
     pub fn desc(&self, stem: &str) -> Option<&EffectDesc> {
-        self.find(stem).and_then(|e| e.desc.as_ref())
+        self.find(stem).and_then(|e| e.desc.as_deref())
     }
 
     /// True for a loaded script that owns its key path. Unlike the older
@@ -1810,19 +1837,12 @@ impl Registry {
 
     /// Map/validate an already-built artifact into a registry entry.
     fn load_effect(&self, stem: &str, so: &Path) -> EffectEntry {
-        let mk = |error: String| EffectEntry {
-            stem: stem.to_string(),
-            desc: None,
-            fns: None,
-            gui: None,
-            error: Some(error),
-            _lib: None,
+        let reject = |error| rejected_effect(stem.to_string(), error);
+        let image = match unsafe { libloading::Library::new(so) } {
+            Ok(l) => std::mem::ManuallyDrop::new(l),
+            Err(e) => return reject(format!("could not load {}: {e}", so.display())),
         };
-        let lib = match unsafe { libloading::Library::new(so) } {
-            Ok(l) => Arc::new(LibHandle(std::mem::ManuallyDrop::new(l))),
-            Err(e) => return mk(format!("could not load {}: {e}", so.display())),
-        };
-        match unsafe { validate(&lib.0) } {
+        match unsafe { validate(&image) } {
             Ok((desc, mut fns, gui)) => {
                 // These bundled stereo effects export compatibility hooks
                 // but ignore the key in their DSP. The registry seeds these
@@ -1833,16 +1853,16 @@ impl Registry {
                 {
                     fns.has_native_key = false;
                 }
+                let desc = Arc::new(desc);
                 EffectEntry {
                     stem: stem.to_string(),
-                    desc: Some(desc),
+                    desc: Some(desc.clone()),
                     fns: Some(fns),
-                    gui,
                     error: None,
-                    _lib: Some(lib),
+                    _lib: Some(Arc::new(LibHandle { _image: image, desc, gui })),
                 }
             }
-            Err(e) => mk(e),
+            Err(e) => reject(e),
         }
     }
 
@@ -1899,20 +1919,15 @@ impl Registry {
     ) -> Option<Arc<Instance>> {
         let e = self.find(stem)?;
         let fns = e.fns?;
-        let desc = e.desc.as_ref()?;
+        let desc = e.desc.as_deref()?;
         let lib = e._lib.as_ref()?.clone();
         Instance::new(fns, lib, desc, sample_rate, values)
     }
 
-    /// The effect's custom child GUI, if it exported a valid one. The
-    /// handle keeps the library mapped independently of the registry.
+    /// Test probe for the legacy full-custom export (not an inline viz).
+    #[cfg(test)]
     pub fn gui(&self, stem: &str) -> Option<EffectGuiRef> {
-        let e = self.find(stem)?;
-        let v = e.gui?;
-        Some(EffectGuiRef {
-            v,
-            _lib: e._lib.as_ref()?.clone(),
-        })
+        EffectGuiRef::from_image(self.find(stem)?._lib.as_ref()?).filter(|g| !g.is_visualizer())
     }
 }
 
@@ -1983,7 +1998,6 @@ fn rejected_effect(stem: String, error: String) -> EffectEntry {
         stem,
         desc: None,
         fns: None,
-        gui: None,
         error: Some(error),
         _lib: None,
     }
@@ -2019,13 +2033,10 @@ fn sanitize_crate_name(stem: &str) -> String {
     s
 }
 
-/// Read + validate the exported description from a loaded library. Also
-/// picks up the optional custom child-GUI vtable (an effect that exports a
-/// broken one is rejected outright — silent auto-fallback would hide the
-/// very bug the author needs to see in the effects window).
+/// Read + validate the exported description and optional editor vtable.
 unsafe fn validate(
     lib: &libloading::Library,
-) -> Result<(EffectDesc, EffectFns, Option<&'static EffectGuiV1>), String> {
+) -> Result<(EffectDesc, EffectFns, Option<GuiExport>), String> {
     // v32 R5: v2 side symbol first (sidechain-capable scripts). A script
     // exporting both symbols lands here; v1-only scripts are unchanged.
     // The v2 struct's prefix is bit-identical to v1 (validated in the ABI
@@ -2193,28 +2204,30 @@ unsafe fn validate(
             }
         }
     }
-    let gui = match lib.get(GUI_ENTRY) {
-        Ok(gsym) => {
-            let gsym: libloading::Symbol<extern "C" fn() -> *const EffectGuiV1> = gsym;
-            let g = gsym();
-            if g.is_null() {
-                return Err("slooper_effect_gui returned null".into());
-            }
-            let g = &*g;
-            if g.abi != GUI_ABI_VERSION {
-                return Err(format!(
-                    "child GUI ABI version {} (this slooper speaks {GUI_ABI_VERSION})",
-                    g.abi
-                ));
-            }
-            // create/draw/destroy are non-nullable fn types in the shared
-            // ABI file — a script cannot put null in them and compile, so
-            // (like EffectInfoV1) there is nothing to null-check.
-            Some(g)
+    // Full custom takes precedence. A malformed selected export rejects
+    // the script instead of silently hiding the author's error.
+    let mut gui = None;
+    for (symbol, name, visualizer) in [
+        (GUI_ENTRY, "slooper_effect_gui", false),
+        (VIZ_ENTRY, "slooper_effect_viz", true),
+    ] {
+        let Ok(entry) = lib.get::<extern "C" fn() -> *const EffectGuiV1>(symbol) else {
+            continue;
+        };
+        let v = entry();
+        if v.is_null() {
+            return Err(format!("{name} returned null"));
         }
-        // No GUI symbol: the auto slider window handles this effect.
-        Err(_) => None,
-    };
+        // Read only the version prefix before accessing the V1 table.
+        let abi = v.cast::<u32>().read();
+        if abi != GUI_ABI_VERSION {
+            return Err(format!(
+                "{name}: child GUI ABI version {abi} (this slooper speaks {GUI_ABI_VERSION})"
+            ));
+        }
+        gui = Some(GuiExport { v: &*v, visualizer });
+        break;
+    }
     Ok((
         EffectDesc {
             name,
@@ -8939,4 +8952,9 @@ mod v550_tests {
             assert!(!prod.contains(needle), "{needle} must not return (v550)");
         }
     }
+}
+
+#[cfg(test)]
+mod v1215_level_history_tests {
+    include!("fx/v1215_level_history_tests.inc");
 }

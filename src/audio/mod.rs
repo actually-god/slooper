@@ -50,6 +50,7 @@ mod wasapi;
 // on Linux, so the module itself compiles everywhere (the OS-only items
 // carry their own cfg inside).
 mod rt_recovery;
+mod synth_output;
 
 use crate::arrange::Arrangement;
 
@@ -1471,6 +1472,7 @@ pub struct Engine {
     vst_held: std::sync::Mutex<Vec<Arc<dyn crate::vsthost::StageEntry>>>,
     /// Jack rate, published once at connect (drives tick math + samplers).
     sample_rate: AtomicU32,
+    synth_output: synth_output::SynthOutput,
 
     // ---- metronome ---------------------------------------------------------
     /// Metronome: 0 = off, 1 = on; tempo (BPM); clicks per beat; beats per
@@ -1687,6 +1689,7 @@ impl Engine {
             vst_refreshed: AtomicU64::new(0),
             vst_held: std::sync::Mutex::new(Vec::new()),
             sample_rate: AtomicU32::new(0),
+            synth_output: synth_output::SynthOutput::new(),
             count_in_req: AtomicU32::new(0),
             count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
@@ -2759,6 +2762,23 @@ impl Engine {
     }
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Relaxed)
+    }
+
+    /// Subscribe the native instrument window to one track, or disarm on close.
+    /// Call from the GUI thread only, alongside `drain_synth_output`.
+    pub fn set_synth_output_track(&self, track: Option<usize>) {
+        self.synth_output.select(track);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synth_output_track(&self) -> Option<usize> {
+        self.synth_output.target().map(|(_, track)| track)
+    }
+
+    /// Drain up to `max_frames` mono pre-mix instrument frames on the GUI
+    /// thread. Clears `out`; an inactive or different track returns 0 frames.
+    pub fn drain_synth_output(&self, track: usize, out: &mut Vec<f32>, max_frames: usize) -> usize {
+        self.synth_output.drain(track, out, max_frames)
     }
 
     pub fn assets(&self) -> Arc<AssetTable> {
@@ -8770,6 +8790,18 @@ impl Proc {
         // then the roll's stop button flips back on the next UI frame.
         self.host_tp_instr = self.host_tp_for(&self.sync_for(p0, transport));
         let has_midi = self.render_midi_block(p0, block_n, live_mask, midi_live_on);
+        // Observe the final per-track synth sum (including poly voices and
+        // track audition) before clips, gain, routing or effects can touch it.
+        if let Some((request, t)) = self.engine.synth_output.target() {
+            let samples = if self.midi_live[t] {
+                &self.midi_scratch[t][..block_n]
+            } else {
+                &[]
+            };
+            // A loop boundary can shorten the rendered span; clock the rest
+            // of the block as silence, like the mix below.
+            self.engine.synth_output.publish(request, samples, n);
+        }
         if has_midi {
             // A track whose synth is sounding is audible even when the
             // transport is stopped: the live feed rides the track's own
@@ -12753,6 +12785,87 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             b += take;
         }
         out
+    }
+
+    fn v1213_fm_registry() -> crate::synth::Registry {
+        let dir = std::env::temp_dir().join(format!("sp-v1213-fm-{}", std::process::id()));
+        crate::synth::Registry::open(dir)
+    }
+
+    fn v1213_fm_engine(reg: &crate::synth::Registry) -> Arc<Engine> {
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_midi_live(true);
+        let fm = reg.create_instance("fm", 48000.0, &[]).expect("bundled FM instrument");
+        e.set_track_synth(0, Some(Arc::new(SynthHandle::Script(fm))));
+        e
+    }
+
+    #[test]
+    fn v1213_synth_output_follows_the_rendered_track() {
+        let e = v1213_fm_engine(&v1213_fm_registry());
+        let mut proc = v117_proc(&e);
+        let n = 256;
+        let io = V117Io { out: vec![0.0; n] };
+        let mut events = Vec::new();
+        let mut samples = Vec::new();
+
+        e.set_synth_output_track(Some(0));
+        proc.process_block(n, &mut events, &io);
+        assert_eq!(e.drain_synth_output(0, &mut samples, n), n, "an open idle window gets clocked silence");
+        assert!(samples.iter().all(|&x| x == 0.0));
+
+        events.push((0, vec![0x90, 60, 100]));
+        proc.process_block(n, &mut events, &io);
+        assert_eq!(e.drain_synth_output(1, &mut samples, n), 0, "other tracks cannot read this tap");
+        assert_eq!(e.drain_synth_output(0, &mut samples, n), n);
+        assert!(samples.iter().any(|x| x.abs() > 1e-4), "a held FM note must reach its own tap");
+        assert_eq!(samples, proc.midi_scratch[0][..n], "tap is the exact pre-mix synth signal");
+        assert_eq!(crate::testing_alloc::allocs_during(|| proc.process_block(n, &mut events, &io)), 0);
+
+        // Leave the last sounding block unread, then switch to a quiet track.
+        e.set_synth_output_track(Some(1));
+        assert_eq!(e.drain_synth_output(1, &mut samples, n), 0, "no previous track's data");
+        proc.process_block(n, &mut events, &io);
+        assert_eq!(e.drain_synth_output(1, &mut samples, n), n);
+        assert!(samples.iter().all(|&x| x == 0.0));
+
+        e.set_synth_output_track(None);
+        proc.process_block(n, &mut events, &io);
+        assert_eq!(e.drain_synth_output(1, &mut samples, n), 0);
+        assert!(samples.is_empty());
+    }
+
+    #[test]
+    fn v1213_synth_tap_preserves_output_bits() {
+        let reg = v1213_fm_registry();
+        let render = |track| {
+            let e = v1213_fm_engine(&reg);
+            let mut arr = Arrangement::new();
+            arr.insert(1, 0, crate::arrange::Clip::new(0, 0));
+            let backing: Arc<[f32]> = Arc::from(vec![0.125; 4096]);
+            e.set_project(Arc::new(vec![backing]), Arc::new(arr), 4096);
+            e.set_transport(true);
+            e.set_synth_output_track(track);
+            let mut proc = v117_proc(&e);
+            let mut events = vec![(0, vec![0x90, 60, 100])];
+            let io = V117Io { out: vec![0.0; 256] };
+            proc.process_block(256, &mut events, &io);
+            assert!(io.out.windows(2).any(|p| (p[0] - p[1]).abs() > 1e-5), "synth audible over backing clip");
+            if let Some(t) = track {
+                let mut samples = Vec::new();
+                assert_eq!(e.drain_synth_output(t, &mut samples, 256), 256);
+                if t == 0 {
+                    assert!(samples.iter().any(|x| x.abs() > 1e-4));
+                } else {
+                    assert!(samples.iter().all(|&x| x == 0.0), "an audio clip is not synth output");
+                }
+            }
+            io.out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        };
+        let closed = render(None);
+        assert_eq!(closed, render(Some(0)), "tapping the sounding synth is bit-identical");
+        assert_eq!(closed, render(Some(1)), "tapping a quiet synth lane is also bit-identical");
     }
 
     /// v560 (card t_fef4eb49): the fx_cache comment claimed the RT thread's
