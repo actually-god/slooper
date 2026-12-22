@@ -80013,33 +80013,8 @@ mod tests {
 
     /// v56 test helper: painted text (trimmed) + absolute galley centers,
     /// from one zero-input 853-viewport frame.
-    fn v56_texts(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Pos2)> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        ctx.global_style_mut(|s| s.animation_time = 0.0);
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let g = out
-            .shapes
-            .iter()
-            .filter_map(|cs| {
-                if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    let local = t.galley.rect;
-                    let c = t.pos + (local.center() - local.min);
-                    return Some((t.galley.text().trim().to_string(), c));
-                }
-                None
-            })
-            .collect();
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        g
+    pub(super) fn v56_texts(app: &mut App, ctx: &egui::Context) -> Vec<(String, egui::Pos2)> {
+        v135_frame_texts(app, ctx, vec![])
     }
 
     /// v56 test helper: painted rects (fill, rect) from one frame.

@@ -115,3 +115,4 @@
 #[path = "v1202_mixer_galley_tests.rs"] mod v1202_mixer_galley_pins;
 #[path = "v1203_roll_pitch_landing_tests.rs"] mod v1203_roll_pitch_landing_pins;
 #[path = "v1195_docking_source_tests.rs"] mod v1195_docking_source_pins;
+#[path = "v1205_frame_text_tests.rs"] mod v1205_frame_text_pins;
