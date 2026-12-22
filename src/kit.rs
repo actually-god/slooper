@@ -358,6 +358,11 @@ pub(crate) const METER_YELLOW: Color32 = Color32::from_rgb(224, 204, 70);
 pub(crate) const METER_HOT: Color32 = Color32::from_rgb(232, 84, 60);
 pub(crate) const METER_TRACK: Color32 = Color32::from_rgb(20, 20, 24);
 pub(crate) const METER_HOLD: Color32 = Color32::from_rgb(130, 130, 138);
+/// Compact output plots in the native instrument's scroll body.
+pub(crate) const OUTPUT_WAVE_H: f32 = 28.0;
+pub(crate) const OUTPUT_SPECTRUM_H: f32 = 60.0;
+/// Plot stack plus one Body caption and the standard inter-row spacing.
+pub(crate) const OUTPUT_PLOTS_H: f32 = OUTPUT_WAVE_H + OUTPUT_SPECTRUM_H + 24.0;
 pub(crate) const SPEC_BG: Color32 = Color32::from_rgb(24, 24, 29);
 pub(crate) const SPEC_GRID: Color32 = Color32::from_rgb(58, 58, 66);
 pub(crate) const SPEC_TXT: Color32 = Color32::from_rgb(120, 120, 128);
