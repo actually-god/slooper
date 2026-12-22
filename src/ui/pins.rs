@@ -130,3 +130,4 @@
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;
 #[path = "v920_sub_custom_tests.rs"] mod v920_sub_custom_pins;
+#[path = "v1224_delay_echo_tests.rs"] mod v1224_delay_echo_pins;
