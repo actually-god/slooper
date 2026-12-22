@@ -45,6 +45,7 @@ include!("effect_api.rs");
 
 use core::ffi::{c_void, CStr};
 use level_history::{DbPlot, History, PeakCapture, Peaks, Rgba};
+use level_history::palette::{AXIS, GRID, INPUT, OUTPUT, rgb};
 
 struct Compressor {
     dsp: Dynamics,
@@ -289,17 +290,9 @@ pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
 // Read-only inline canvas. The host still owns the preset strip, actual
 // sliders and sidechain routing. The script ABI always supplies a dark bed.
 // Opaque WCAG contrast vs KIT_BG, stock dark and stock light panels:
-const AXIS: Rgba = rgb(126, 133, 151);       // 4.86 / 4.67 / 3.48 : 1
-const INPUT: Rgba = rgb(93, 142, 192);       // 5.20 / 5.00 / 3.24 : 1
-const OUTPUT: Rgba = rgb(126, 149, 120);     // 5.51 / 5.30 / 3.06 : 1
 const KEY: Rgba = rgb(157, 117, 190);        // 4.89 / 4.69 / 3.46 : 1
 const REDUCTION: Rgba = rgb(199, 117, 80);   // 5.20 / 4.99 / 3.25 : 1
 const THRESHOLD: Rgba = rgb(169, 126, 49);   // 4.88 / 4.69 / 3.46 : 1
-const GRID: Rgba = rgb(104, 112, 129);       // 3.61 / 3.46 / 4.68 : 1
-
-const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
-}
 
 extern "C" fn viz_create(_sr: f64) -> *mut c_void {
     Box::into_raw(Box::new(core::ptr::null::<History>())).cast()
