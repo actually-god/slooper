@@ -132,9 +132,9 @@ fn v1223_multiband_canvas_leaves_the_existing_controls_legible() {
     for caption in legends {
         assert!(save.bottom() < caption.top() && caption.bottom() < first.top());
     }
-    for name in ["mid/high Hz", "low thr dB", "ratio", "compress"] { label(&shapes, name); }
-    // The 15-row editor uses the stock scroll body; the added graph must
-    // not make the existing last control unreachable at the default size.
+    for name in ["mid/high Hz", "low thr dB", "ratio"] { label(&shapes, name); }
+    // With the shared sidechain header, the mode picker joins the last
+    // parameter below the fold. Both must remain reachable by scrolling.
     let p = first.center();
     for _ in 0..5 {
         frame(&mut rig.app, &rig.ctx, vec![egui::Event::PointerMoved(p), egui::Event::MouseWheel {
@@ -144,7 +144,9 @@ fn v1223_multiband_canvas_leaves_the_existing_controls_legible() {
             modifiers: egui::Modifiers::NONE,
         }]);
     }
-    label(&rig.paint(), "ext sc");
+    let scrolled = rig.paint();
+    label(&scrolled, "compress");
+    label(&scrolled, "ext sc");
 }
 
 #[test]

@@ -22,7 +22,7 @@ fn paint(ctx: &egui::Context, editor: &mut FxEditor) -> Vec<egui::epaint::Clippe
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 260.0))),
         ..Default::default()
     };
-    let mut out = ctx.run_ui(raw, |ui| body(ui, editor));
+    let mut out = ctx.run_ui(raw, |ui| { body(ui, editor, None); });
     out.textures_delta.clear();
     out.shapes
 }

@@ -82,7 +82,7 @@ numbers drift).
 |---|---|---|
 | arrangement + topbar | 26 / 7 | 15 / 5 |
 | mixer | 98 / 18 | 89 / 18 |
-| plugin editor | 28 / 3 | 24 / 3 |
+| plugin editor | 28 / 3 | 22 / 3 |
 | piano roll (config rows) | 32 / 58 | 30 / 56 |
 
 _v1101: the configurable arranger action strip can wrap onto a second row. The census keeps the same measurement bands, so it also reflects the resulting shift of the grid and tied mixer, including background paint behind the roll._

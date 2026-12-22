@@ -27,7 +27,7 @@ include!("effect_api.rs");
 
 const NBANDS: usize = 18;
 
-const NPARAMS: usize = 9;
+const NPARAMS: usize = 10;
 const P_ATT: usize = 0; //     0.5..50 ms envelope attack
 const P_REL: usize = 1; //     5..300 ms envelope release
 const P_PEAK: usize = 2; //    0.5..2.5 band reshaping
@@ -37,6 +37,7 @@ const P_BRIGHT: usize = 5; //  -12..12 tilt on the summed output
 const P_MIX: usize = 6; //     0..1
 const P_OUT: usize = 7; //     0..2
 const P_SPREAD: usize = 8; //  0..1 band-interleave depth
+const P_MODULATOR: usize = 9; // 0..1 key level (unity is the legacy default)
 
 // v352: the DF1 biquad + NaN-reset run() + BYPASS const moved to the
 // shared `dsp::DspBiquad` (byte-identical laws); bpf() below still builds
@@ -190,7 +191,7 @@ extern "C" fn process_sc(
     let out = unsafe { *params.add(P_OUT) } as f64;
 
     let car = input as f64;
-    let mut modu = sc as f64;
+    let mut modu = sc as f64 * unsafe { *params.add(P_MODULATOR) } as f64;
     if !car.is_finite() {
         for b in s.bands.iter_mut() {
             b.env = 0.0;
@@ -301,7 +302,7 @@ extern "C" fn process_st(
 
     let car_l = if l.is_finite() { l as f64 } else { 0.0 };
     let car_r = if r.is_finite() { r as f64 } else { 0.0 };
-    let mut modu = sc as f64;
+    let mut modu = sc as f64 * unsafe { *params.add(P_MODULATOR) } as f64;
     if !modu.is_finite() {
         modu = 0.0;
     }
@@ -404,6 +405,7 @@ static PARAMS: [EffectParamV1; NPARAMS] = [
     EffectParamV1 { label: c"mix".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
     EffectParamV1 { label: c"out".as_ptr(), min: 0.0, max: 2.0, default: 1.1 },
     EffectParamV1 { label: c"spread".as_ptr(), min: 0.0, max: 1.0, default: 0.5 },
+    EffectParamV1 { label: c"modulator level".as_ptr(), min: 0.0, max: 1.0, default: 1.0 },
 ];
 
 pub static DESC: EffectInfoV1 = EffectInfoV1 {
@@ -431,6 +433,7 @@ static META: [ParamMetaV1; NPARAMS] = [
     ParamMetaV1 { unit: SLOOPER_UNIT_DB, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: SLOOPER_UNIT_TIMES, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
+    ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
     ParamMetaV1 { unit: 0, flags: 0, step: 0.0, labels: core::ptr::null(), n_labels: 0 },
 ];
 
