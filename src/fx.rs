@@ -8849,3 +8849,8 @@ mod v550_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod v1215_level_history_tests {
+    include!("fx/v1215_level_history_tests.inc");
+}

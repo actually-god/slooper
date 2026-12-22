@@ -1822,3 +1822,8 @@ mod v550_tests {
         assert_eq!(label_param_index(&params, "timex"), None);
     }
 }
+
+#[cfg(test)]
+mod v1215_level_history_canvas_tests {
+    include!("fx/v1215_level_history_canvas_tests.inc");
+}
