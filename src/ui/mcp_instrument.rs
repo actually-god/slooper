@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 use crate::audio::SynthHandle;
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 
-use super::mcp_mixer::{ensure_plugin_scan, scan_state_json, wait_plugin_scan};
+use super::mcp_mixer::{ensure_plugin_scan, scan_state_json, wait_plugin_scan, want_track};
 use super::{App, vst_synth_decode, vst_synth_encode};
 
 #[cfg(test)]
@@ -111,22 +111,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
     });
 }
 
-// ── helpers ───────────────────────────────────────────────────────────────
-
-fn want_track(app: &App, args: &Value) -> Result<usize, ToolError> {
-    let t = args
-        .get("track")
-        .and_then(|t| t.as_u64())
-        .ok_or_else(|| ToolError::invalid("needs an integer \"track\" (0-based)"))?;
-    if t >= app.n_tracks as u64 {
-        return Err(ToolError::out_of_range(format!(
-            "track {t} does not exist \u{2014} this project has {} track(s): 0..{}",
-            app.n_tracks,
-            app.n_tracks - 1
-        )));
-    }
-    Ok(t as usize)
-}
+// ── helpers (want_track: ONE home in mcp_mixer) ───────────────────────────
 
 /// One track's binding row, re-read from the live tables (the same source
 /// the read tool and the observed-then-ack echo share).

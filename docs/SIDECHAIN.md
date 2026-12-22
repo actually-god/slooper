@@ -80,9 +80,9 @@ This ruling removes CONTROLS, never data: no field in
 `Config`/`ChainSave`/project files is renamed, dropped or reinterpreted, so
 every saved project loads bit-exact and every stored per-effect pick keeps
 keying that effect. A pick that used to be editable on the chain row is
-edited from the strip popup scope instead; the strip badge reads `SC+`
-(per-effect-only) / `SC<n>` and its hover names every effect and source, so
-the user can always see and change what the removed button used to show.
+edited from the strip popup scope instead; the strip badge lists its source
+IDs even when only effects listen, and its hover names every effect and source,
+so the user can always see and change what the removed button used to show.
 Ordering guarantees it: the removal cards depend (native parent link) on
 `sc-strip-effect-scope`, so the replacement lands BEFORE the old control
 goes. Plugin slots that stored a pick but whose plugin has no SC bus stay
@@ -194,23 +194,70 @@ Everything runs on the realtime thread with zero allocations and no locks:
   from an audible track or give the sender its own instrument.
   (Poly tracks, whose copies render independently, key regardless.)
 
-## Script ABI v2
+## Script ABI v4 (sidechain key; v2 legacy)
 
-A scripted effect opts into the sidechain with a second entry point:
+A scripted effect takes the sidechain key through the **v4 table**, the
+newest rung of the optional ladder. Export `slooper_effect_info_v4`
+returning an `EffectInfoV4` whose nullable `process_sc` slot is
+`Some(fn)`:
 
 ```rust
 #[no_mangle]
-pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { ... }
+pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 { &DESC4 }
 ```
 
-`EffectInfoV2` adds a `sidechain: u32` flag, and the v2 process fn takes
-one extra `sc: f32` argument (the summed key for this sample; silence
-when nothing is routed). v1 scripts are untouched — the host keeps the
-v1 vtable for them and passes no key. The bundled reference script is
-`effects/sidechain_comp.rs` (deprecated v349 as a user-facing effect —
-the stock Compressor's `ext sc` + `duck` replace it; the script stays as
-the ABI reference and so saved chains load): a feed-forward compressor whose detector
-takes `max(|input|, depth × |sc|)`, i.e. key-only ducking at `depth = 1`.
+`process_sc(state, input, params, sc)` receives `sc: f32`, the summed key
+for this slot (sources picked on the effect itself feed it exclusively,
+else the strip's sidechain bus; silence / 0.0 when nothing is routed).
+A mono key-only effect sets `process_st` to null and `stereo` to 0; the
+v4 sidechain flag is then set. A v4 table that carries BOTH `process_sc`
+and a real `process_st` is never flagged as a sidechain slot (exact-v2
+rule, `v144`/`v354` pins in `src/fx.rs`). `process_sc` set to null keeps
+the mono fallback: the host runs `process` on the mid sample, so the
+slot never claims a key it does not read. Do not stub the fn to fake the
+capability.
+
+The loader probes v4, then v3, v2, v1 and runs the newest table it finds
+(`effects/template.rs`, "THE OPTIONAL LADDER", is the copy-me skeleton).
+The v4 table also carries `set_sync` and `param_meta`, which a v2 export
+cannot — the reason new sidechain effects should start at v4.
+
+**v2 is legacy, compat-only.** A script that still exports only
+`slooper_effect_info_v2` loads through the same `process_sc` shape and
+keeps working, but it cannot publish transport sync, param metadata or a
+stereo pair. Do not copy the v2 table for new work. The v354 sweep
+removed the dead v2/v3 entry symbols from the bundled scripts; the loader
+still reads v2 for third-party builds.
+
+The bundled reference is `effects/sidechain_comp.rs`, now a v1 + v4
+script (its `DESC4` / `slooper_effect_info_v4` carry `process_sc`). It is
+deprecated as a user-facing effect: the stock Compressor's `ext sc` +
+`duck` replace it, and the script stays as the `process_sc` ABI reference
+so saved chains load. Its detector takes `max(|input|, depth × |sc|)`,
+i.e. key-only ducking at `depth = 1`.
+
+## Host key duck for keyless scripts (v1214)
+
+A scripted insert without its own key path can let a sidechain source
+push the insert toward dry. The setting belongs to the slot: `0` is off
+(the original wet output is bit-exact), and `1` allows the full dry
+signal through under a full-strength key. The same blend is applied to
+each channel using that slot's input, not the track's untouched input.
+The effect still runs, so its tails keep advancing while ducked.
+
+The detector follows the absolute mono key (clamped at unity) with a
+5 ms attack and 140 ms release. It uses the slot's own mixer picks if
+present, otherwise the track's SC row. Silent keys release the duck;
+muted source tracks still key under the existing tap law. Project and
+stem exports use the same detector with the sample-aligned offline key
+(the live bus still delivers the key one callback later).
+
+The optional `sc_duck_amount` lives on the saved scripted chain slot;
+old projects load with it off. Compressor, limiter, multiband, vfilter,
+delay, vocoder, and the legacy Sidechain Compressor keep their native
+key behavior. Unknown scripts with a key-capable callback are also left
+in charge of their key; no script ABI changes. Hosted plugins and the
+master chain are unchanged.
 
 ## Offline mirror
 
@@ -311,7 +358,7 @@ are unchanged by this ruling.
 ## Hosted plugin side-chain bus (v260)
 
 Hosted plugins that expose a side-chain input now HEAR the selected
-sources; scripts keep their ABI-v2 `process_sc` path untouched, and
+sources; scripts keep their ABI-v4 `process_sc` path untouched, and
 plugins without a SC input behave exactly as before (no bus, no key).
 
 * **VST3.** At open, the audio INPUT bus list is enumerated
@@ -358,12 +405,16 @@ plugins without a SC input behave exactly as before (no bus, no key).
 
 ## Mixer integration
 
-* v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip /
-  column-layout channel (the mixer window's column view, flipped with F9) carries an **`SC`** row under `Route` opening a popup
-  in the shared click-toggle language (plain click toggles a source
-  track, Shift+click extends a run, `none` clears; self excluded). The
-  badge reads `SC<n>` (n track-level keys) or `SC+` (only per-effect
-  picks) — hover names every actual source. An ON row carries the
+* v204 (MIX-SC-2) moved sidechain INTO the mixer: the mixer strip and
+  column-layout channel (the mixer window's column view, flipped with F9)
+  carry an **`SC`** button opening a popup in the shared click-toggle
+  language (plain click toggles a source track, Shift+click extends a run,
+  `none` clears; self excluded). The badge lists track-level and per-effect
+  source IDs together (for example, `T2, T5`), in track order and without
+  duplicates. Effect-only sources are included; with no sources there is no
+  badge. Edits update it immediately. When the list is too wide, `…` marks
+  omitted IDs; hover the badge or `SC` button to see all sources and the
+  per-effect breakdown. An ON row carries the
   per-source **receive level slider** (v97, relocated verbatim; on the
   LISTENER's side — the v260 listen-only model keeps it): 0–200 %,
   `nnn %`
@@ -372,6 +423,18 @@ plugins without a SC input behave exactly as before (no bus, no key).
   REMOVED (v204), and its read-only replacement line went with it
   (v437, 2026-12-14 ruling) — the chain window offers no sidechain
   surface at all.
+* **Drag-to-patch (v387, PR #397).** With an analog-style theme active
+  (one that draws jack plates), press a track's jack plate, drag to
+  another track's plate and release: a chooser opens at the drop point
+  with a `Route (audio)` row, then a `Sidechain` group — `whole track`
+  plus one row per sidechain-capable effect on the receiver
+  (`src/ui/cable_drag.rs` `chooser_items`). The OUT half of a plate is
+  the sender and the IN half the receiver, whichever end you start from.
+  The rows are the same ones the strip `SC` popup shows, so a pick
+  writes the same keys and echoes the same status line; clicking a
+  checked row removes the route. The built-in theme draws no jack
+  plates and has no cable gesture — use the strip `SC` popup there. The
+  master track's normalled route stays on the `Route` popup.
 * Per-effect overrides (v189) are edited from the MIXER, never on the
   effect row: the strip `SC` popup carries one scope group per
   sidechain-capable effect (v436) and the cable chooser paints the same

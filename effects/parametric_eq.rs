@@ -779,7 +779,7 @@ extern "C" fn gui_draw(
         let uses_gain = uses_gain(typ);
         let band_lab = format!("B{}: {}", sel + 1, TYPE_NAMES[typ.clamp(0, 7) as usize]);
         let s = std::ffi::CString::new(band_lab.clone()).unwrap();
-        (api.text)(c, 10.0, y2 + 6.0, 12.0, 0, 0.85, 0.85, 0.9, 1.0, s.as_ptr());
+        (api.text)(c, 10.0, y2 + 10.0, 12.0, 0, 0.85, 0.85, 0.9, 1.0, s.as_ptr());
         let mut cx2 = 10.0 + tw(12.0, &band_lab) + 16.0;
         let lab = format!("type > {}", TYPE_SHORT[typ.clamp(0, 7) as usize]);
         let lw = 16.0 + tw(11.0, &lab);

@@ -50,6 +50,7 @@ mod wasapi;
 // on Linux, so the module itself compiles everywhere (the OS-only items
 // carry their own cfg inside).
 mod rt_recovery;
+mod synth_output;
 
 use crate::arrange::Arrangement;
 
@@ -1055,6 +1056,11 @@ pub struct Backend {
     /// to headless pins (under SLOOPER_NULL_AUDIO the manager thread is
     /// gone, so `engine.assets()` can never show the command landing).
     pub set_project_pushes: Arc<AtomicU64>,
+    /// v680: count of transport-toggle commands (`Cmd::PlayAll` / `Cmd::StopAll`)
+    /// sent through `cmd` — the headless-observable half of a transport key
+    /// (under SLOOPER_NULL_AUDIO the manager thread is gone, so
+    /// `engine.transport_on()` never moves and cannot prove a Space fired).
+    pub transport_cmds: Arc<AtomicU64>,
     /// v251: a live clone of the backend's event sender (its events go
     /// nowhere new — same channel) so tests/CI can hand off a probe event
     /// through the real ping seam.
@@ -1080,6 +1086,7 @@ impl Backend {
         let midi_drops = Arc::new(AtomicU64::new(0));
         let rt = Arc::new(RtStats::default());
         let set_project_pushes = Arc::new(AtomicU64::new(0));
+        let transport_cmds = Arc::new(AtomicU64::new(0));
         let engine = Engine::new();
         let (t_gain, t_peak, t_meter, t_xruns, t_midi_drops, t_rt, t_engine) = (
             gain.clone(),
@@ -1119,6 +1126,7 @@ impl Backend {
             rt,
             engine,
             set_project_pushes,
+            transport_cmds,
             evt_wake,
             thread: Some(thread),
         }
@@ -1130,6 +1138,9 @@ impl Backend {
         // thread (headless tests) — see `set_project_pushes`.
         if matches!(c, Cmd::SetProject { .. }) {
             self.set_project_pushes.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(c, Cmd::PlayAll | Cmd::StopAll) {
+            self.transport_cmds.fetch_add(1, Ordering::Relaxed);
         }
         let _ = self.cmd_tx.send(c);
     }
@@ -1303,7 +1314,7 @@ pub struct Engine {
     /// unit). Distinct from the per-slot `FxSlot::bypass`: the chain and
     /// its plugin state stay installed (no reset); the RT crossfades
     /// wet<->dry across one block and, once fully off, stops driving the
-    /// chain. Offline renders mirror it (`Engine::chains_effective`).
+    /// chain. Offline renders mirror it (`OfflineRender::chains_effective`).
     chain_on: [AtomicU8; MAX_LOOPS],
     /// Count of currently-soloed tracks (RT reads it once per block:
     /// 0 = the solo filter is off, so the per-track loads are skipped).
@@ -1461,6 +1472,7 @@ pub struct Engine {
     vst_held: std::sync::Mutex<Vec<Arc<dyn crate::vsthost::StageEntry>>>,
     /// Jack rate, published once at connect (drives tick math + samplers).
     sample_rate: AtomicU32,
+    synth_output: synth_output::SynthOutput,
 
     // ---- metronome ---------------------------------------------------------
     /// Metronome: 0 = off, 1 = on; tempo (BPM); clicks per beat; beats per
@@ -1677,6 +1689,7 @@ impl Engine {
             vst_refreshed: AtomicU64::new(0),
             vst_held: std::sync::Mutex::new(Vec::new()),
             sample_rate: AtomicU32::new(0),
+            synth_output: synth_output::SynthOutput::new(),
             count_in_req: AtomicU32::new(0),
             count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
@@ -2216,24 +2229,6 @@ impl Engine {
         }
     }
 
-    /// v402: the live chain table as an export would run it — every
-    /// chain-disabled track's chain is replaced by an empty one (the
-    /// offline mirror of the RT whole-chain bypass).
-    fn chains_effective(&self) -> [TrackFx; MAX_LOOPS] {
-        let c = self.fx.lock().unwrap().clone();
-        self.mask_chain_off(&c)
-    }
-
-    fn mask_chain_off(&self, c: &[TrackFx; MAX_LOOPS]) -> [TrackFx; MAX_LOOPS] {
-        let mut out = c.clone();
-        for (t, ch) in out.iter_mut().enumerate() {
-            if !self.chain_enabled(t) {
-                *ch = TrackFx::default();
-            }
-        }
-        out
-    }
-
     /// v215: does ANY track carry a solo right now? (`false` = the solo
     /// filter is off; every track passes.)
     pub fn solo_active(&self) -> bool {
@@ -2538,7 +2533,9 @@ impl Engine {
     /// one - the same Arcs come back, so the default path is byte-for-byte
     /// today's) and publish the result.
     fn publish_project(&self, assets: Arc<AssetTable>, arr: Arc<Arrangement>, len: u64) {
-        let (assets, arr, len) = self.derive_rhythm(assets, arr, len);
+        let (assets, arr, len) = derive_rhythm(
+            &self.bake_cache, self.tempo_map().as_deref(), self.sample_rate(), assets, arr, len,
+        );
         // v229 (OPT-R2): the clip-xf pair table is derived HERE (manager
         // thread — this runs from `manager_loop`, never in the RT
         // callback): the O(clips²) sweep + Vecs stay off the RT thread
@@ -2634,103 +2631,6 @@ impl Engine {
         }
     }
 
-    /// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md 6.2/7): bake
-    /// every `Follow::Rhythm` AUDIO clip that crosses a differently-tempo'd
-    /// section into a time-stretched buffer appended to the asset table and
-    /// re-point the clip at it. Native tempo = the tempo of the section the
-    /// clip's audio STARTS in (the design's `native_bpm: None` law), so a
-    /// clip plays 1:1 where it starts and warps only after it crosses a
-    /// boundary. No map / one section / no Rhythm clip / nothing crossing =
-    /// the input Arcs come straight back. Runs off the RT thread (manager
-    /// or GUI thread); the engine plays an ordinary buffer.
-    fn derive_rhythm(
-        &self,
-        assets: Arc<AssetTable>,
-        arr: Arc<Arrangement>,
-        len: u64,
-    ) -> (Arc<AssetTable>, Arc<Arrangement>, u64) {
-        let sr = self.sample_rate();
-        let Some(map) = self
-            .tempo_map()
-            .filter(|m| m.len() > 1 && sr > 0 && m.sample_rate() == sr)
-        else {
-            return (assets, arr, len);
-        };
-        let mut new_arr: Option<Arrangement> = None;
-        let mut table: Vec<Arc<[f32]>> = Vec::new();
-        for (t, track) in arr.tracks.iter().enumerate() {
-            for (l, lane) in track.lanes.iter().enumerate() {
-                for (c, cl) in lane.clips.iter().enumerate() {
-                    if cl.follow.is_time() {
-                        continue;
-                    }
-                    let Some(data) = assets.get(cl.asset as usize).filter(|d| !d.is_empty()) else {
-                        continue;
-                    };
-                    let alen = data.len() as u64;
-                    let avail = cl.avail(alen);
-                    let src_len = avail.min(cl.play_len.unwrap_or(avail));
-                    if src_len == 0 {
-                        continue;
-                    }
-                    let start = cl.data_start();
-                    let segs = map.warp_segments(start, src_len, map.bpm_at(start));
-                    if segs.iter().all(|s| s.is_identity()) {
-                        continue;
-                    }
-                    let out_len: u64 = segs.iter().map(|s| s.out_len).sum();
-                    let baked = self.bake_warp(data, cl.cut, src_len, &segs);
-                    if table.is_empty() {
-                        table = assets.as_ref().clone();
-                    }
-                    let id = table.len() as u32;
-                    table.push(baked);
-                    let a2 = new_arr.get_or_insert_with(|| (*arr).clone());
-                    let c2 = &mut a2.tracks[t].lanes[l].clips[c];
-                    c2.asset = id;
-                    c2.cut = 0;
-                    c2.play_len = cl.play_len.map(|p| p - src_len + out_len);
-                }
-            }
-        }
-        let Some(a2) = new_arr else {
-            return (assets, arr, len);
-        };
-        let tbl = Arc::new(table);
-        let end = a2.max_end(&|id| tbl.get(id as usize).map(|d| d.len() as u64).unwrap_or(0));
-        (tbl, Arc::new(a2), len.max(end))
-    }
-
-    /// v431: bake (or fetch) the warp of `data[cut..cut+src_len]`.
-    fn bake_warp(
-        &self,
-        data: &Arc<[f32]>,
-        cut: u64,
-        src_len: u64,
-        segs: &[crate::tempo::WarpSeg],
-    ) -> Arc<[f32]> {
-        let mut cache = self.bake_cache.lock().unwrap();
-        if let Some(e) = cache.iter().find(|e| {
-            Arc::ptr_eq(&e.src, data) && e.cut == cut && e.src_len == src_len && e.segs == segs
-        }) {
-            return e.out.clone();
-        }
-        let pairs: Vec<(u64, u64)> = segs.iter().map(|s| (s.in_len, s.out_len)).collect();
-        let a = (cut as usize).min(data.len());
-        let b = (a + src_len as usize).min(data.len());
-        let out: Arc<[f32]> = Arc::from(crate::sample_edit::warp(&data[a..b], &pairs));
-        if cache.len() >= 16 {
-            cache.remove(0);
-        }
-        cache.push(BakeEntry {
-            src: data.clone(),
-            cut,
-            src_len,
-            segs: segs.to_vec(),
-            out: out.clone(),
-        });
-        out
-    }
     pub fn tempo_map(&self) -> Option<Arc<crate::tempo::CompiledMap>> {
         self.tempo.lock().unwrap().clone()
     }
@@ -2862,6 +2762,23 @@ impl Engine {
     }
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate.load(Ordering::Relaxed)
+    }
+
+    /// Subscribe the native instrument window to one track, or disarm on close.
+    /// Call from the GUI thread only, alongside `drain_synth_output`.
+    pub fn set_synth_output_track(&self, track: Option<usize>) {
+        self.synth_output.select(track);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synth_output_track(&self) -> Option<usize> {
+        self.synth_output.target().map(|(_, track)| track)
+    }
+
+    /// Drain up to `max_frames` mono pre-mix instrument frames on the GUI
+    /// thread. Clears `out`; an inactive or different track returns 0 frames.
+    pub fn drain_synth_output(&self, track: usize, out: &mut Vec<f32>, max_frames: usize) -> usize {
+        self.synth_output.drain(track, out, max_frames)
     }
 
     pub fn assets(&self) -> Arc<AssetTable> {
@@ -3083,26 +3000,201 @@ impl Engine {
     /// so an export never advances the live chain. `None` when the project
     /// holds no clips.
     pub fn render_project(&self) -> Option<Vec<f32>> {
-        self.render_tracks(None, self.proj_len() as usize)
+        self.offline_render(self.published_offline_project()).render_project()
     }
 
     /// Render one track's contribution (all lanes; the track's play/stop
     /// flag is ignored when a track export is explicitly requested).
     pub fn render_track(&self, t: usize) -> Option<Vec<f32>> {
-        self.render_tracks(Some(t), self.proj_len() as usize)
+        self.offline_render(self.published_offline_project()).render_track(t)
     }
 
+    #[cfg(test)]
     fn render_tracks(&self, only: Option<usize>, len: usize) -> Option<Vec<f32>> {
-        let arr = self.arrangement();
-        let assets = self.assets();
-        let midi = self.midi();
+        let mut project = self.published_offline_project();
+        project.len = len as u64;
+        self.offline_render(project).render_tracks(only)
+    }
+
+    /// Render staged MIDI events through a track's instrument AND its full
+    /// mixer chain — the piano roll's "preview through this track" voice,
+    /// so auditioning hears the same synth + effects the clip will play
+    /// through. Mono; the gain law mirrors the live order (track gain into
+    /// the chain; fader/pan belong to the mix, not the audition).
+    pub fn bounce_track_preview(
+        &self,
+        t: usize,
+        ev: &mut [(u64, u8, u8, u8, u8)],
+        len: usize,
+    ) -> Option<Vec<f32>> {
+        let h = self.synth_for(t)?;
+        let sr = self.sample_rate().max(1);
+        let n = len.max(1);
+        let mut buf = vec![0.0f32; n];
+        render_midi_any(&h, ev, 0, n, &mut buf, sr, &offline_host_tp(self, sr, 0));
+        let tamp = self.loop_vol(t) * self.loop_gain(t);
+        if (tamp - 1.0).abs() > f32::EPSILON {
+            for x in buf.iter_mut() {
+                *x *= tamp;
+            }
+        }
+        let chain = self.fx.lock().unwrap()[t].clone();
+        run_chain_over(&chain, sr, &mut buf, &offline_sync(self, sr, 0), &[], &[]);
+        Some(buf)
+    }
+
+    /// Render ONLY the listed clips from the engine's current project.
+    pub fn render_selection(&self, items: &[(usize, usize, usize)]) -> Option<(u64, Vec<f32>)> {
+        self.offline_render(self.published_offline_project()).render_selection(items)
+    }
+
+    fn published_offline_project(&self) -> OfflineProject {
+        OfflineProject {
+            assets: self.assets(),
+            arr: self.arrangement(),
+            len: self.proj_len(),
+            midi: self.midi(),
+            tempo: self.tempo_map(),
+            rate: self.sample_rate(),
+            bpm: self.metro_bpm.load(Ordering::Relaxed),
+            beats: self.metro_num.load(Ordering::Relaxed),
+            sampler_edits: None,
+        }
+    }
+
+    /// Snapshot the published mixer configuration separately from the project.
+    /// For UI export the latter comes directly from the UI, not the live
+    /// manager's queue. DSP instances are still spawned privately on render.
+    pub(crate) fn offline_render(&self, project: OfflineProject) -> OfflineRender {
+        OfflineRender {
+            project,
+            chains: self.fx.lock().unwrap().clone(),
+            master_fx: self.master_fx_table(),
+            clip_xf: self.clip_xf_cfg(),
+            tracks: std::array::from_fn(|t| OfflineTrack {
+                on: self.track_on(t),
+                solo: self.track_solo(t),
+                chain_on: self.chain_enabled(t),
+                vol: self.loop_vol(t),
+                gain: self.loop_gain(t),
+                pan: self.loop_pan(t),
+                route: self.track_route(t),
+                master: self.track_route_master(t),
+                sc_send: self.sc_send(t),
+                poly_on: self.poly_on(t),
+            }),
+            sc_recv: self.sc_recv.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).collect(),
+            synths: self.synths(),
+            default_synth: self.default_synth(),
+            poly_voices: self.poly_voices(),
+        }
+    }
+}
+
+/// Timeline inputs owned by an offline job. Audio and MIDI payloads are
+/// immutable Arcs; the arrangement is cloned from the UI at invocation.
+pub(crate) struct OfflineProject {
+    pub assets: Arc<AssetTable>,
+    pub arr: Arc<Arrangement>,
+    pub len: u64,
+    pub midi: Arc<Vec<Option<Arc<crate::midipat::Pattern>>>>,
+    pub tempo: Option<Arc<crate::tempo::CompiledMap>>,
+    pub rate: u32,
+    pub bpm: u32,
+    pub beats: u32,
+    pub sampler_edits: Option<crate::synth::SamplerAssetEdits>,
+}
+
+struct OfflineTrack {
+    on: bool,
+    solo: bool,
+    chain_on: bool,
+    vol: f32,
+    gain: f32,
+    pan: f32,
+    route: u128,
+    master: bool,
+    sc_send: u128,
+    poly_on: bool,
+}
+
+/// An export never holds the live engine: later manager publishes cannot
+/// change the inputs, even between stems of one job.
+pub(crate) struct OfflineRender {
+    project: OfflineProject,
+    chains: Arc<[TrackFx; MAX_LOOPS]>,
+    master_fx: TrackFx,
+    clip_xf: Arc<Vec<ClipXfCfg>>,
+    tracks: [OfflineTrack; MAX_LOOPS],
+    sc_recv: Vec<f32>,
+    synths: Arc<[Option<Arc<SynthHandle>>; MAX_LOOPS]>,
+    default_synth: Option<Arc<SynthHandle>>,
+    poly_voices: PolyTable,
+}
+
+impl OfflineRender {
+    /// Bake any preserve-rhythm audio from the captured tempo map on the
+    /// worker, without republishing the result or redoing it for each stem.
+    pub(crate) fn prepare(mut self) -> Self {
+        let p = &mut self.project;
+        (p.assets, p.arr, p.len) = derive_rhythm(
+            &std::sync::Mutex::default(), p.tempo.as_deref(), p.rate,
+            p.assets.clone(), p.arr.clone(), p.len,
+        );
+        self
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        self.project.rate.max(1)
+    }
+
+    pub(crate) fn render_project(&self) -> Option<Vec<f32>> {
+        self.with_sampler_rack(|| self.render_tracks(None))
+    }
+
+    pub(crate) fn render_track(&self, t: usize) -> Option<Vec<f32>> {
+        self.with_sampler_rack(|| self.render_tracks(Some(t)))
+    }
+
+    fn with_sampler_rack<R>(&self, f: impl FnOnce() -> R) -> R {
+        if let Some(edits) = &self.project.sampler_edits {
+            crate::synth::with_offline_rack(self.project.assets.clone(), self.sample_rate(), edits.clone(), f)
+        } else {
+            f()
+        }
+    }
+
+    fn synth_for(&self, t: usize) -> Option<Arc<SynthHandle>> {
+        self.synths[t].clone().or_else(|| self.default_synth.clone())
+    }
+
+    fn chains_effective(&self) -> [TrackFx; MAX_LOOPS] {
+        std::array::from_fn(|t| {
+            if self.tracks[t].chain_on { self.chains[t].clone() } else { TrackFx::default() }
+        })
+    }
+
+    fn sync(&self, pos: i64) -> crate::fx::SyncInfoV1 {
+        render_sync(self.project.tempo.as_deref(), self.sample_rate(), self.project.bpm, self.project.beats, pos)
+    }
+
+    fn host_transport(&self, pos: i64) -> crate::vsthost::HostTransport {
+        let p = &self.project;
+        render_host_transport(p.tempo.as_deref(), self.sample_rate(), p.bpm, p.beats, pos)
+    }
+
+    fn render_tracks(&self, only: Option<usize>) -> Option<Vec<f32>> {
+        let len = self.project.len as usize;
+        let arr = &self.project.arr;
+        let assets = &self.project.assets;
+        let midi = &self.project.midi;
         if only.is_none() && arr.is_empty() {
             return None;
         }
-        let sr = self.sample_rate().max(1);
-        let tmap = self.tempo_map();
+        let sr = self.sample_rate();
+        let tmap = &self.project.tempo;
         let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
-        let chains = self.fx.lock().unwrap().clone();
+        let chains = &self.chains;
         let mut out = vec![0.0f32; len.max(1)];
         let mut any = false;
 
@@ -3119,7 +3211,7 @@ impl Engine {
         let mut send = [0u128; MAX_LOOPS];
         let mut sc_any = false;
         for (tg, s) in send.iter_mut().enumerate() {
-            *s = self.sc_send(tg);
+            *s = self.tracks[tg].sc_send;
             sc_any |= *s != 0;
         }
         // v189 (MIX-SC-1): per-consumer (per-slot) feeds join the mirror
@@ -3137,7 +3229,7 @@ impl Engine {
         // v402: whole-chain bypass — the export runs a chain-off track
         // through NO chain (the union above still holds its sc taps, like
         // the live published union).
-        let chains = self.mask_chain_off(&chains);
+        let chains = self.chains_effective();
         // v186 (MIX-RT-1) export mirror (export-speakers-agreement law):
         // the SAME routing graph the speakers hear must shape the export —
         // mono law: OWN material carries the track's pan-fold (pdown),
@@ -3148,8 +3240,8 @@ impl Engine {
         let mut rt_master = [true; MAX_LOOPS];
         let mut r_fast = true;
         for t in 0..MAX_LOOPS {
-            rt_mask[t] = self.track_route(t);
-            rt_master[t] = self.track_route_master(t);
+            rt_mask[t] = self.tracks[t].route;
+            rt_master[t] = self.tracks[t].master;
             if rt_mask[t] != 0 || !rt_master[t] {
                 r_fast = false;
             }
@@ -3200,8 +3292,8 @@ impl Engine {
                 // v46: POLY mode exports like the mix sounds: every child
                 // lane renders through its own copy (holes merge into copy
                 // 0 like the live path), sums to one track row.
-                let poly_row = self.poly_voices().get(t).cloned().unwrap_or_default();
-                if self.poly_on(t) && !poly_row.is_empty() {
+                let poly_row = self.poly_voices.get(t).cloned().unwrap_or_default();
+                if self.tracks[t].poly_on && !poly_row.is_empty() {
                     let n_cp = poly_row.len().min(32);
                     for (li, lane) in arr.tracks[t].lanes.iter().enumerate() {
                         let ci = li.min(n_cp - 1);
@@ -3220,7 +3312,7 @@ impl Engine {
                             continue;
                         }
                         let mut lbuf = vec![0.0f32; len.max(1)];
-                        render_midi_any(&hh, &mut lev, 0, len.max(1), &mut lbuf, sr, &offline_host_tp(self, sr, 0));
+                        render_midi_any(&hh, &mut lev, 0, len.max(1), &mut lbuf, sr, &self.host_transport(0));
                         for (k, x) in lbuf.into_iter().enumerate() {
                             buf[k] += x;
                         }
@@ -3234,7 +3326,7 @@ impl Engine {
                             }
                         }
                     }
-                    render_midi_any(&h, &mut ev, 0, len.max(1), &mut buf, sr, &offline_host_tp(self, sr, 0));
+                    render_midi_any(&h, &mut ev, 0, len.max(1), &mut buf, sr, &self.host_transport(0));
                 }
                 for (k, x) in buf.into_iter().enumerate() {
                     trk[k] += x * scale;
@@ -3249,7 +3341,7 @@ impl Engine {
             // xfcurve law; outside any window the multiply is skipped and
             // the arithmetic is the historical expression bit-for-bit).
             let (xcv, x_nodes) = {
-                let cfg = self.clip_xf_cfg();
+                let cfg = &self.clip_xf;
                 let c = cfg.get(t).cloned().unwrap_or_default();
                 (crate::xfcurve::XfCurve::from_id(c.id), c.nodes)
             };
@@ -3288,7 +3380,7 @@ impl Engine {
             Some(trk)
         };
         let track_dry = |t: usize| -> Option<Vec<f32>> {
-            track_dry_s(t, self.loop_vol(t) * self.loop_gain(t))
+            track_dry_s(t, self.tracks[t].vol * self.tracks[t].gain)
         };
 
         // Target tracks: the export scope (an explicit track export
@@ -3299,16 +3391,16 @@ impl Engine {
         // holds — same law as the mute mirror below). An EXPLICIT
         // per-track render (only=Some) ignores solo exactly like the
         // play/stop flag: stem exports always come out complete.
-        let solo_filter = self.solo_active();
+        let solo_filter = self.tracks.iter().any(|t| t.solo);
         let mut targets: Vec<usize> = Vec::new();
         for t in 0..MAX_LOOPS {
             if let Some(w) = only {
                 if t != w {
                     continue;
                 }
-            } else if !self.track_on(t) {
+            } else if !self.tracks[t].on {
                 continue; // exports mirror the live mix
-            } else if solo_filter && !self.track_solo(t) {
+            } else if solo_filter && !self.tracks[t].solo {
                 continue; // v215: exports mirror the live solo state too
             }
             targets.push(t);
@@ -3322,17 +3414,17 @@ impl Engine {
             let src_mask = send.iter().fold(sc_slot_union, |m, s| m | *s);
             for (src, slot) in tap_hold.iter_mut().enumerate() {
                 if (src_mask >> src) & 1 != 0 {
-                    let (pgl, pgr) = pan_gains(self.loop_pan(src));
+                    let (pgl, pgr) = pan_gains(self.tracks[src].pan);
                     // v260 (SC-LISTEN): the v99 sender send gain/pan fold is
                     // retired — the tap is the pure v95 law, mirrored exactly
                     // by the live sc_fold below.
-                    let scale = self.loop_gain(src) * (pgl + pgr) * F1S2;
+                    let scale = self.tracks[src].gain * (pgl + pgr) * F1S2;
                     *slot = track_dry_s(src, scale);
                 }
             }
             // Mix-bus reuse cache for target tracks (unchanged post-trim).
             for (src, slot) in dry_hold.iter_mut().enumerate() {
-                if (src_mask >> src) & 1 != 0 && (self.track_on(src) || Some(src) == only) {
+                if (src_mask >> src) & 1 != 0 && (self.tracks[src].on || Some(src) == only) {
                     *slot = track_dry(src);
                 }
             }
@@ -3363,7 +3455,7 @@ impl Engine {
                                 // v97 (sc-4): per-(target, source) receive
                                 // level scales this send's contribution to
                                 // the row (unity = pre-v97 sum bit-exact).
-                                let g = self.sc_recv_gain(t, src);
+                                let g = self.sc_recv[t * MAX_LOOPS + src];
                                 for (r, x) in row.iter_mut().zip(d.iter()) {
                                     *r += *x * g;
                                 }
@@ -3390,7 +3482,7 @@ impl Engine {
                 for (src, d) in tap_hold.iter().enumerate() {
                     if (s.sc_srcs >> src) & 1 != 0 {
                         if let Some(d) = d {
-                            let g = self.sc_recv_gain(t, src);
+                            let g = self.sc_recv[t * MAX_LOOPS + src];
                             for (r, x) in row.iter_mut().zip(d.iter()) {
                                 *r += *x * g;
                             }
@@ -3404,7 +3496,7 @@ impl Engine {
         #[allow(clippy::collapsible_else_if)]
         if r_fast {
         for t in targets {
-            let (pgl, pgr) = pan_gains(self.loop_pan(t));
+            let (pgl, pgr) = pan_gains(self.tracks[t].pan);
             let pdown = (pgl + pgr) * F1S2;
             let trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
                 Some(b) => b,
@@ -3426,7 +3518,7 @@ impl Engine {
                 &chains[t],
                 sr,
                 trk,
-                &offline_sync(self, sr, 0),
+                &self.sync(0),
                 &sc_vec,
                 &slot_sc_rows(t),
                 pdown,
@@ -3451,7 +3543,7 @@ impl Engine {
                 } else {
                     // v215: solo joins the mute cascade — an un-soloed
                     // node forwards nothing (§ 4.3 cascade law).
-                    self.track_on(t) && (!solo_filter || self.track_solo(t))
+                    self.tracks[t].on && (!solo_filter || self.tracks[t].solo)
                 }
             };
             let mut rt_acc: Vec<Option<Vec<f32>>> = vec![None; MAX_LOOPS];
@@ -3461,7 +3553,7 @@ impl Engine {
                     continue; // § 4.3 cascade: a dead node propagates nothing
                 }
                 let pdown = {
-                    let (pgl, pgr) = pan_gains(self.loop_pan(t));
+                    let (pgl, pgr) = pan_gains(self.tracks[t].pan);
                     (pgl + pgr) * F1S2
                 };
                 let mut c: Vec<f32> = dry_hold
@@ -3516,7 +3608,7 @@ impl Engine {
                         &chains[t],
                         sr,
                         c,
-                        &offline_sync(self, sr, 0),
+                        &self.sync(0),
                         &sc_vec,
                         &slot_sc_rows(t),
                         pdown,
@@ -3538,7 +3630,7 @@ impl Engine {
                 if is_rt_node[t] || !rt_master[t] {
                     continue;
                 }
-                let (pgl, pgr) = pan_gains(self.loop_pan(t));
+                let (pgl, pgr) = pan_gains(self.tracks[t].pan);
                 let pdown = (pgl + pgr) * F1S2;
                 let trk = match dry_hold.get_mut(t).and_then(|o| o.take()) {
                     Some(b) => b,
@@ -3556,7 +3648,7 @@ impl Engine {
                     &chains[t],
                     sr,
                     trk,
-                    &offline_sync(self, sr, 0),
+                    &self.sync(0),
                     &sc_vec,
                     &slot_sc_rows(t),
                     pdown,
@@ -3573,9 +3665,9 @@ impl Engine {
         // stem (docs/MIXER-ROUTING.md § 13.3). An empty master chain
         // skips the stage — the default export stays bit-exact (§ 13.4).
         if any && only.is_none() {
-            let mch = self.master_fx.lock().unwrap().clone();
+            let mch = &self.master_fx;
             if !mch.is_empty() {
-                run_chain_over(&mch, sr, &mut out, &offline_sync(self, sr, 0), &[], &[]);
+                run_chain_over(mch, sr, &mut out, &self.sync(0), &[], &[]);
             }
         }
         if any {
@@ -3585,45 +3677,22 @@ impl Engine {
         }
     }
 
-    /// Render staged MIDI events through a track's instrument AND its full
-    /// mixer chain — the piano roll's "preview through this track" voice,
-    /// so auditioning hears the same synth + effects the clip will play
-    /// through. Mono; the gain law mirrors the live order (track gain into
-    /// the chain; fader/pan belong to the mix, not the audition).
-    pub fn bounce_track_preview(
-        &self,
-        t: usize,
-        ev: &mut [(u64, u8, u8, u8, u8)],
-        len: usize,
-    ) -> Option<Vec<f32>> {
-        let h = self.synth_for(t)?;
-        let sr = self.sample_rate().max(1);
-        let n = len.max(1);
-        let mut buf = vec![0.0f32; n];
-        render_midi_any(&h, ev, 0, n, &mut buf, sr, &offline_host_tp(self, sr, 0));
-        let tamp = self.loop_vol(t) * self.loop_gain(t);
-        if (tamp - 1.0).abs() > f32::EPSILON {
-            for x in buf.iter_mut() {
-                *x *= tamp;
-            }
-        }
-        let chain = self.fx.lock().unwrap()[t].clone();
-        run_chain_over(&chain, sr, &mut buf, &offline_sync(self, sr, 0), &[], &[]);
-        Some(buf)
-    }
-
     /// Render ONLY the listed clips (`(track, lane, clip index)` into the
     /// current snapshot), time-aligned so the earliest clip starts at
     /// sample 0 — the export counterpart of multi-clip selection. Track
     /// play/stop flags are ignored (an explicit selection always sounds).
     /// Returns the timeline position the selection started at plus the
     /// rendered mono mix, or `None` when no listed clip resolves to content.
-    pub fn render_selection(&self, items: &[(usize, usize, usize)]) -> Option<(u64, Vec<f32>)> {
-        let arr = self.arrangement();
-        let assets = self.assets();
-        let midi = self.midi();
-        let sr = self.sample_rate().max(1);
-        let tmap = self.tempo_map();
+    pub(crate) fn render_selection(&self, items: &[(usize, usize, usize)]) -> Option<(u64, Vec<f32>)> {
+        self.with_sampler_rack(|| self.render_selected_clips(items))
+    }
+
+    fn render_selected_clips(&self, items: &[(usize, usize, usize)]) -> Option<(u64, Vec<f32>)> {
+        let arr = &self.project.arr;
+        let assets = &self.project.assets;
+        let midi = &self.project.midi;
+        let sr = self.sample_rate();
+        let tmap = &self.project.tempo;
         let tc = crate::tempo::TickCtx::new(tmap.as_deref(), sr);
         let clips: Vec<(usize, u32, crate::arrange::Clip)> = items
             .iter()
@@ -3670,8 +3739,8 @@ impl Engine {
             }
         }
         for (t, tclips) in bytrk {
-            let tamp = self.loop_vol(t) * self.loop_gain(t);
-            let (pgl, pgr) = pan_gains(self.loop_pan(t));
+            let tamp = self.tracks[t].vol * self.tracks[t].gain;
+            let (pgl, pgr) = pan_gains(self.tracks[t].pan);
             let pdown = (pgl + pgr) * F1S2;
             let mut trk = vec![0.0f32; len];
             // MIDI clips through one fresh synth copy (window-aligned).
@@ -3686,7 +3755,7 @@ impl Engine {
             if has_midi {
                 if let Some(h) = self.synth_for(t) {
                     let mut buf = vec![0.0f32; len];
-                    render_midi_any(&h, &mut ev, from, len, &mut buf, sr, &offline_host_tp(self, sr, from as i64));
+                    render_midi_any(&h, &mut ev, from, len, &mut buf, sr, &self.host_transport(from as i64));
                     for (k, x) in buf.into_iter().enumerate() {
                         trk[k] += x * tamp;
                     }
@@ -3706,7 +3775,7 @@ impl Engine {
                 &|id| assets.get(id as usize).map(|d| d.len() as u64).unwrap_or(0),
             );
             let (xcv, x_nodes) = {
-                let cfg = self.clip_xf_cfg();
+                let cfg = &self.clip_xf;
                 let c = cfg.get(t).cloned().unwrap_or_default();
                 (crate::xfcurve::XfCurve::from_id(c.id), c.nodes)
             };
@@ -3736,7 +3805,7 @@ impl Engine {
                 &chains[t],
                 sr,
                 trk,
-                &offline_sync(self, sr, from as i64),
+                &self.sync(from as i64),
                 &[],
                 &[],
                 pdown,
@@ -4288,6 +4357,12 @@ struct ClipEntry {
     xf_span: [f32; MAX_XF_R],
     xf_hi: [bool; MAX_XF_R],
     xf_n: u8,
+    /// v790 (live look-ahead PDC): timeline position of output sample `i`
+    /// minus `p0 + i` — the fades / overlap ramps evaluate at the SOURCE
+    /// timeline, which a latent track reads `lead` samples ahead (and,
+    /// across a loop wrap, from the loop start). 0 for every dry track =
+    /// the historic expression bit-for-bit.
+    shift: i64,
 }
 
 /// v219: inline overlap-ramp slots per clip entry (see `ClipEntry`).
@@ -4426,15 +4501,19 @@ pub fn spawn_synth_copy(h: &SynthHandle, sr: u32) -> Option<Arc<SynthHandle>> {
 /// (per-clip passes are fed the clip's own start, whole-project renders 0).
 /// Scripts self-advance between pushes, so one push covers the whole pass.
 fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
-    if let Some(m) = engine.tempo_map().filter(|m| m.len() > 1 && m.sample_rate() == sr) {
+    render_sync(engine.tempo_map().as_deref(), sr, engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed), pos0)
+}
+
+fn render_sync(map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
+    if let Some(m) = map.filter(|m| m.len() > 1 && m.sample_rate() == sr) {
         let (mb, bq, pq) = m.sync_at(pos0.max(0) as u64);
         return crate::fx::SyncInfoV1::block_at(pos0, true, mb, bq, sr.max(1) as f64, pq);
     }
     crate::fx::SyncInfoV1::block(
         pos0,
         true,
-        engine.metro_bpm.load(Ordering::Relaxed) as f64,
-        engine.metro_num.load(Ordering::Relaxed).max(1) as f64,
+        bpm as f64,
+        beats.max(1) as f64,
         sr.max(1) as f64,
     )
 }
@@ -4443,14 +4522,17 @@ fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
 /// whose first sample sits at timeline `pos0` — [`offline_sync`] widened
 /// with the exact signature / bar edge from the tempo map (same map gate).
 fn offline_host_tp(engine: &Engine, sr: u32, pos0: i64) -> crate::vsthost::HostTransport {
-    let map = engine
-        .tempo_map()
-        .filter(|m| m.len() > 1 && m.sample_rate() == sr);
-    crate::vsthost::HostTransport::live(
-        &offline_sync(engine, sr, pos0),
-        map.as_deref(),
-        engine.metro_num.load(Ordering::Relaxed),
+    render_host_transport(
+        engine.tempo_map().as_deref(), sr,
+        engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed), pos0,
     )
+}
+
+fn render_host_transport(
+    map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats: u32, pos: i64,
+) -> crate::vsthost::HostTransport {
+    let map = map.filter(|m| m.len() > 1 && m.sample_rate() == sr);
+    crate::vsthost::HostTransport::live(&render_sync(map, sr, bpm, beats, pos), map, beats)
 }
 
 /// Run the whole chain (scripted + plugins, in order) over a full render
@@ -5349,6 +5431,12 @@ pub fn stage_edo_probe(
 /// EDO pitch instead of sharing the last note's bend. `res[c]` stays 0 on
 /// this path, so lane/curve bends compose to the plain lane value. At
 /// N == 12 the fast path returns first: bytes identical either way.
+///
+/// v1055 (card t_fbce4948): the configured A4 reference rides the same
+/// law — `tune::ref_offset_st()` folds into the residual on BOTH paths
+/// (the wheel and the kind-8 per-note carrier), so a plugin at a
+/// non-default reference plays the reference pitch even at N = 12 (the
+/// byte-identical fast path then only fires at the default reference).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_edo(
     evq: &mut Vec<(usize, [u8; 3])>,
@@ -5362,7 +5450,14 @@ pub(crate) fn stage_edo(
 ) {
     let mode: TuneMode = mode.into();
     let (n, root) = crate::tune::get();
-    if n == 12 && res.n == 0 {
+    // v1055 (card t_fbce4948): the configured A4 reference enters as a
+    // constant semitone offset folded into EVERY staged residual — the
+    // wheel, the kind-8 carrier and (through `res.res`) the lane and
+    // curve bends all carry reference + EDO together. Bit-exact 0.0 at
+    // the default reference, so the fast path and every identity pin are
+    // untouched.
+    let ref_off = crate::tune::ref_offset_st() as f32;
+    if n == 12 && res.n == 0 && ref_off == 0.0 {
         // Bit-identical fast path for every unretuned session.
         evq.push((off, midi3_raw(kind, ch, d1, d2)));
         return;
@@ -5375,7 +5470,12 @@ pub(crate) fn stage_edo(
     };
     match kind {
         3 => {
-            let (key, r) = crate::tune::residual(n, root, d1);
+            let (key, r_edo) = crate::tune::residual(n, root, d1);
+            // v1055: EDO residual + A4 reference offset = the staged
+            // residual. The kind-8 carrier clamps at ±1 st full scale,
+            // so an extreme reference degrades gracefully (it never wraps
+            // a note away); the wheel rides the ±12 st roll law.
+            let r = r_edo + ref_off;
             if mode != TuneMode::Off {
                 // v400 (t_fa75827a) CLAP / v401 (t_8497ae2e) VST3: exact
                 // per-note pitch — the residual rides WITH the note, never on
@@ -7463,16 +7563,56 @@ impl Proc {
         }
     }
 
+    /// v790 (card t_c80477b7): per-track live look-ahead for plugin-delay
+    /// compensation. A track gets `lead = TrackFx::latency_samples()`
+    /// only when its chain hosts a plugin, is not bypassed, and nobody
+    /// else taps its PRE-chain sum — a routing sender, a routing receiver
+    /// or a sidechain source would hear the dry clip `lead` early / the
+    /// mix would drift against its own tap (those keep the v710 report-only
+    /// behaviour). Stack array, atomics only: no RT allocation.
+    fn pdc_leads(&self, sc_src_any: u128) -> [u32; MAX_LOOPS] {
+        let mut lead = [0u32; MAX_LOOPS];
+        let mut any = false;
+        for (t, l) in lead.iter_mut().enumerate() {
+            let fx = &self.fx_cache[t];
+            if fx.is_empty() || !fx.has_vst() {
+                continue;
+            }
+            *l = fx.latency_samples().min(u32::MAX as u64) as u32;
+            any |= *l != 0;
+        }
+        if !any {
+            return lead;
+        }
+        let mut recv = 0u128;
+        for t in 0..MAX_LOOPS {
+            recv |= self.engine.track_route(t);
+        }
+        for (t, l) in lead.iter_mut().enumerate() {
+            if *l != 0
+                && (self.engine.chain_on[t].load(Ordering::Relaxed) == 0
+                    || self.engine.track_route(t) != 0
+                    || (recv >> t) & 1 != 0
+                    || (sc_src_any >> t) & 1 != 0)
+            {
+                *l = 0;
+            }
+        }
+        lead
+    }
+
     fn collect_clips(
         &self,
         p0: u64,
         n: usize,
         hold_mask: u128,
         sc_src_mask: u128,
+        look: (&[u32; MAX_LOOPS], (u64, u64)),
         entries: &mut Vec<ClipEntry>,
     ) {
+        // v790: (per-track look-ahead, looping-transport wrap region).
+        let (lead, wrap) = look;
         entries.clear();
-        let span_end = p0.saturating_add(n as u64);
         for (t, track) in self.arr.tracks.iter().enumerate() {
             // v32 R7: a just-muted track keeps its window while its release
             // ramp is running (hold_mask) — else the fade has nothing to
@@ -7488,6 +7628,11 @@ impl Proc {
             }
             // v219: serial counts EVERY clip of the walk (empty/MIDI ones
             // too) — the exact order `track_xf_serial_pairs` numbered.
+            // v790: this track's read windows for the block — ONE segment
+            // `(timeline start, out offset, len)` normally; a latent
+            // track (`lead` > 0) reads `lead` samples ahead and, when the
+            // looping transport wraps inside the look-ahead, TWO.
+            let (segs, nseg) = clip_read_segments(p0, n, lead[t] as u64, wrap);
             let mut serial = 0u32;
             for lane in &track.lanes {
                 for cl in &lane.clips {
@@ -7498,10 +7643,12 @@ impl Proc {
                         _ => continue,
                     };
                     let alen = data.len() as u64;
-                    // Clip window on the timeline vs. this block.
+                    for &(seg_t0, out_off, seg_n) in &segs[..nseg] {
+                    let span_end = seg_t0.saturating_add(seg_n as u64);
+                    // Clip window on the timeline vs. this segment.
                     let c0 = cl.pos;
                     let c1 = cl.end(alen);
-                    let w0 = c0.max(p0);
+                    let w0 = c0.max(seg_t0);
                     let w1 = c1.min(span_end);
                     // Only the part backed by SOURCE data contributes; a
                     // trimmed start (`cut`) shifts the read offset, and a
@@ -7542,8 +7689,8 @@ impl Proc {
                         entries.push(ClipEntry {
                             track: t as u8,
                             ptr: base,
-                            i0: (wd0 - p0) as usize,
-                            i1: (wd1 - p0) as usize,
+                            i0: out_off + (wd0 - seg_t0) as usize,
+                            i1: out_off + (wd1 - seg_t0) as usize,
                             gain: cl.gain,
                             pos: cl.pos,
                             fi_end: if fi > 0 { cl.data_start() + fi } else { 0 },
@@ -7556,7 +7703,9 @@ impl Proc {
                             xf_span,
                             xf_hi,
                             xf_n,
+                            shift: seg_t0 as i64 - (p0 + out_off as u64) as i64,
                         });
+                    }
                     }
                 }
             }
@@ -7564,10 +7713,138 @@ impl Proc {
     }
 }
 
+/// v790 (card t_c80477b7, live look-ahead PDC): the timeline windows one
+/// track's clips are READ from for the block `[p0, p0 + n)`. Returns up to
+/// two `(timeline start, output offset, len)` segments (stack only).
+/// `lead` = the track chain's reported plugin latency: the plugin emits
+/// `input[k]` at `output[k + lead]`, so feeding it the source `lead`
+/// samples AHEAD lands the sound on the grid. `wrap = (ls, le)` is the
+/// looping transport region (`(0, 0)` = not looping): a read running
+/// past `le` continues from `ls`, so a loop stays seamless. `lead == 0`
+/// is the identity `[(p0, 0, n)]` — dry tracks are bit-identical.
+fn clip_read_segments(p0: u64, n: usize, lead: u64, wrap: (u64, u64)) -> ([(u64, usize, usize); 2], usize) {
+    let t0 = p0.saturating_add(lead);
+    let (ls, le) = wrap;
+    if lead == 0 || le <= ls || t0.saturating_add(n as u64) <= le {
+        return ([(t0, 0, n), (0, 0, 0)], 1);
+    }
+    // The look-ahead window crosses the loop end: head up to `le`, tail
+    // from the loop start (modulo the region for a lead longer than it).
+    let region = le - ls;
+    if t0 >= le {
+        let t = ls + (t0 - le) % region;
+        let first = ((le - t) as usize).min(n);
+        return if first >= n {
+            ([(t, 0, n), (0, 0, 0)], 1)
+        } else {
+            ([(t, 0, first), (ls, first, n - first)], 2)
+        };
+    }
+    let head = (le - t0) as usize;
+    ([(t0, 0, head), (ls, head, n - head)], 2)
+}
+
 /// v431: the project exactly as pushed (assets, arrangement, length).
 type SrcProject = (Arc<AssetTable>, Arc<Arrangement>, u64);
 
-/// v431: one cached PRESERVE RHYTHM bake (`Engine::bake_warp`). Holds the
+/// v431 (tm-toggle-audio, docs/TEMPO-MAP-DESIGN.md 6.2/7): bake
+/// every `Follow::Rhythm` AUDIO clip that crosses a differently-tempo'd
+/// section into a time-stretched buffer appended to the asset table and
+/// re-point the clip at it. Native tempo = the tempo of the section the
+/// clip's audio STARTS in (the design's `native_bpm: None` law), so a
+/// clip plays 1:1 where it starts and warps only after it crosses a
+/// boundary. No map / one section / no Rhythm clip / nothing crossing =
+/// the input Arcs come straight back. Runs off the RT thread (manager
+/// or export worker); the engine plays an ordinary buffer.
+fn derive_rhythm(
+    cache: &std::sync::Mutex<Vec<BakeEntry>>,
+    map: Option<&crate::tempo::CompiledMap>,
+    sr: u32,
+    assets: Arc<AssetTable>,
+    arr: Arc<Arrangement>,
+    len: u64,
+) -> (Arc<AssetTable>, Arc<Arrangement>, u64) {
+    let Some(map) = map.filter(|m| m.len() > 1 && sr > 0 && m.sample_rate() == sr)
+    else {
+        return (assets, arr, len);
+    };
+    let mut new_arr: Option<Arrangement> = None;
+    let mut table: Vec<Arc<[f32]>> = Vec::new();
+    for (t, track) in arr.tracks.iter().enumerate() {
+        for (l, lane) in track.lanes.iter().enumerate() {
+            for (c, cl) in lane.clips.iter().enumerate() {
+                if cl.follow.is_time() {
+                    continue;
+                }
+                let Some(data) = assets.get(cl.asset as usize).filter(|d| !d.is_empty()) else {
+                    continue;
+                };
+                let alen = data.len() as u64;
+                let avail = cl.avail(alen);
+                let src_len = avail.min(cl.play_len.unwrap_or(avail));
+                if src_len == 0 {
+                    continue;
+                }
+                let start = cl.data_start();
+                let segs = map.warp_segments(start, src_len, map.bpm_at(start));
+                if segs.iter().all(|s| s.is_identity()) {
+                    continue;
+                }
+                let out_len: u64 = segs.iter().map(|s| s.out_len).sum();
+                let baked = bake_warp(cache, data, cl.cut, src_len, &segs);
+                if table.is_empty() {
+                    table = assets.as_ref().clone();
+                }
+                let id = table.len() as u32;
+                table.push(baked);
+                let a2 = new_arr.get_or_insert_with(|| (*arr).clone());
+                let c2 = &mut a2.tracks[t].lanes[l].clips[c];
+                c2.asset = id;
+                c2.cut = 0;
+                c2.play_len = cl.play_len.map(|p| p - src_len + out_len);
+            }
+        }
+    }
+    let Some(a2) = new_arr else {
+        return (assets, arr, len);
+    };
+    let tbl = Arc::new(table);
+    let end = a2.max_end(&|id| tbl.get(id as usize).map(|d| d.len() as u64).unwrap_or(0));
+    (tbl, Arc::new(a2), len.max(end))
+}
+
+/// v431: bake (or fetch) the warp of `data[cut..cut+src_len]`.
+fn bake_warp(
+    cache: &std::sync::Mutex<Vec<BakeEntry>>,
+    data: &Arc<[f32]>,
+    cut: u64,
+    src_len: u64,
+    segs: &[crate::tempo::WarpSeg],
+) -> Arc<[f32]> {
+    let mut cache = cache.lock().unwrap();
+    if let Some(e) = cache.iter().find(|e| {
+        Arc::ptr_eq(&e.src, data) && e.cut == cut && e.src_len == src_len && e.segs == segs
+    }) {
+        return e.out.clone();
+    }
+    let pairs: Vec<(u64, u64)> = segs.iter().map(|s| (s.in_len, s.out_len)).collect();
+    let a = (cut as usize).min(data.len());
+    let b = (a + src_len as usize).min(data.len());
+    let out: Arc<[f32]> = Arc::from(crate::sample_edit::warp(&data[a..b], &pairs));
+    if cache.len() >= 16 {
+        cache.remove(0);
+    }
+    cache.push(BakeEntry {
+        src: data.clone(),
+        cut,
+        src_len,
+        segs: segs.to_vec(),
+        out: out.clone(),
+    });
+    out
+}
+
+/// v431: one cached PRESERVE RHYTHM bake (`bake_warp`). Holds the
 /// source Arc so its pointer identity can never be recycled under the key.
 struct BakeEntry {
     src: Arc<[f32]>,
@@ -8264,7 +8541,11 @@ impl Proc {
         let mut entries = std::mem::take(&mut self.clip_buf);
         entries.clear();
         if clip_sound || env_held {
-            self.collect_clips(p0, block_n, env_mask, sc_src_any, &mut entries);
+            // v790: per-track look-ahead = the chain's reported plugin
+            // latency, for tracks whose pre-chain sum nobody else taps.
+            let lead = self.pdc_leads(sc_src_any);
+            let wrap = if advance && looping { (ls, le) } else { (0, 0) };
+            self.collect_clips(p0, block_n, env_mask, sc_src_any, (&lead, wrap), &mut entries);
         }
         // MIDI pattern clips of this block, rendered per track through the
         // track's synth into `midi_scratch` (mixed in the sample loop).
@@ -8509,6 +8790,18 @@ impl Proc {
         // then the roll's stop button flips back on the next UI frame.
         self.host_tp_instr = self.host_tp_for(&self.sync_for(p0, transport));
         let has_midi = self.render_midi_block(p0, block_n, live_mask, midi_live_on);
+        // Observe the final per-track synth sum (including poly voices and
+        // track audition) before clips, gain, routing or effects can touch it.
+        if let Some((request, t)) = self.engine.synth_output.target() {
+            let samples = if self.midi_live[t] {
+                &self.midi_scratch[t][..block_n]
+            } else {
+                &[]
+            };
+            // A loop boundary can shorten the rendered span; clock the rest
+            // of the block as silence, like the mix below.
+            self.engine.synth_output.publish(request, samples, n);
+        }
         if has_midi {
             // A track whose synth is sounding is audible even when the
             // transport is stopped: the live feed rides the track's own
@@ -9162,7 +9455,7 @@ impl Proc {
                     for e in entries.iter() {
                         if i >= e.i0 && i < e.i1 {
                             let mut v = unsafe { *e.ptr.add(i - e.i0) } * e.gain;
-                            let s = p0 + i as u64;
+                            let s = (p0 as i64 + i as i64 + e.shift) as u64;
                             if s < e.fi_end {
                                 v *= (s - e.pos) as f32 * e.fi_step;
                             } else if s >= e.fo_start {
@@ -9723,8 +10016,6 @@ impl Proc {
 mod tests {
     use super::*;
     use crate::arrange::Clip;
-
-    /// The project render must run each track's effect chain (on private
     /// instances, leaving the live ones untouched) after the vol x gain trim,
     /// and honour per-track play/stop, panning and clip placement.
     #[test]
@@ -12480,7 +12771,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         v281_proc(e, 0)
     }
 
-    fn v117_run_blocks(p: &mut Proc, len: usize, n: usize) -> Vec<f32> {
+    pub(super) fn v117_run_blocks(p: &mut Proc, len: usize, n: usize) -> Vec<f32> {
         let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut out = vec![0.0f32; len];
         let mut b = 0;
@@ -12494,6 +12785,95 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             b += take;
         }
         out
+    }
+
+    /// Feed real RT blocks to the UI tap without opening an audio device.
+    #[allow(clippy::type_complexity)] // same timestamped MIDI queue as process_block
+    pub(crate) fn test_synth_pump(e: &Arc<Engine>, block_frames: usize) -> impl FnMut(&mut Vec<(u32, Vec<u8>)>) {
+        let mut proc = v117_proc(e);
+        let io = V117Io { out: vec![0.0; block_frames] };
+        move |events| proc.process_block(block_frames, events, &io)
+    }
+
+    fn v1213_fm_registry() -> crate::synth::Registry {
+        let dir = std::env::temp_dir().join(format!("sp-v1213-fm-{}", std::process::id()));
+        crate::synth::Registry::open(dir)
+    }
+
+    fn v1213_fm_engine(reg: &crate::synth::Registry) -> Arc<Engine> {
+        let e = Engine::new();
+        e.set_sample_rate(48000);
+        e.set_midi_live(true);
+        let fm = reg.create_instance("fm", 48000.0, &[]).expect("bundled FM instrument");
+        e.set_track_synth(0, Some(Arc::new(SynthHandle::Script(fm))));
+        e
+    }
+
+    #[test]
+    fn v1213_synth_output_follows_the_rendered_track() {
+        let e = v1213_fm_engine(&v1213_fm_registry());
+        let mut proc = v117_proc(&e);
+        let n = 256;
+        let io = V117Io { out: vec![0.0; n] };
+        let mut events = Vec::new();
+        let mut samples = Vec::new();
+
+        e.set_synth_output_track(Some(0));
+        proc.process_block(n, &mut events, &io);
+        assert_eq!(e.drain_synth_output(0, &mut samples, n), n, "an open idle window gets clocked silence");
+        assert!(samples.iter().all(|&x| x == 0.0));
+
+        events.push((0, vec![0x90, 60, 100]));
+        proc.process_block(n, &mut events, &io);
+        assert_eq!(e.drain_synth_output(1, &mut samples, n), 0, "other tracks cannot read this tap");
+        assert_eq!(e.drain_synth_output(0, &mut samples, n), n);
+        assert!(samples.iter().any(|x| x.abs() > 1e-4), "a held FM note must reach its own tap");
+        assert_eq!(samples, proc.midi_scratch[0][..n], "tap is the exact pre-mix synth signal");
+        assert_eq!(crate::testing_alloc::allocs_during(|| proc.process_block(n, &mut events, &io)), 0);
+
+        // Leave the last sounding block unread, then switch to a quiet track.
+        e.set_synth_output_track(Some(1));
+        assert_eq!(e.drain_synth_output(1, &mut samples, n), 0, "no previous track's data");
+        proc.process_block(n, &mut events, &io);
+        assert_eq!(e.drain_synth_output(1, &mut samples, n), n);
+        assert!(samples.iter().all(|&x| x == 0.0));
+
+        e.set_synth_output_track(None);
+        proc.process_block(n, &mut events, &io);
+        assert_eq!(e.drain_synth_output(1, &mut samples, n), 0);
+        assert!(samples.is_empty());
+    }
+
+    #[test]
+    fn v1213_synth_tap_preserves_output_bits() {
+        let reg = v1213_fm_registry();
+        let render = |track| {
+            let e = v1213_fm_engine(&reg);
+            let mut arr = Arrangement::new();
+            arr.insert(1, 0, crate::arrange::Clip::new(0, 0));
+            let backing: Arc<[f32]> = Arc::from(vec![0.125; 4096]);
+            e.set_project(Arc::new(vec![backing]), Arc::new(arr), 4096);
+            e.set_transport(true);
+            e.set_synth_output_track(track);
+            let mut proc = v117_proc(&e);
+            let mut events = vec![(0, vec![0x90, 60, 100])];
+            let io = V117Io { out: vec![0.0; 256] };
+            proc.process_block(256, &mut events, &io);
+            assert!(io.out.windows(2).any(|p| (p[0] - p[1]).abs() > 1e-5), "synth audible over backing clip");
+            if let Some(t) = track {
+                let mut samples = Vec::new();
+                assert_eq!(e.drain_synth_output(t, &mut samples, 256), 256);
+                if t == 0 {
+                    assert!(samples.iter().any(|x| x.abs() > 1e-4));
+                } else {
+                    assert!(samples.iter().all(|&x| x == 0.0), "an audio clip is not synth output");
+                }
+            }
+            io.out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        };
+        let closed = render(None);
+        assert_eq!(closed, render(Some(0)), "tapping the sounding synth is bit-identical");
+        assert_eq!(closed, render(Some(1)), "tapping a quiet synth lane is also bit-identical");
     }
 
     /// v560 (card t_fef4eb49): the fx_cache comment claimed the RT thread's
@@ -13814,6 +14194,87 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             deaf[4000]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v1214_host_key_duck_follows_live_and_export_slot_rows() {
+        // Use the actual script loader and both live chain entry points.
+        // The simple v1 doubler is memoryless, so every sample (not just a
+        // steady-state window) can be compared across the SC block delay.
+        let (v1, _) = V253_X2_SRC.rsplit_once("#[no_mangle]\npub extern \"C\" fn slooper_effect_info_v2").unwrap();
+        let (reg, dir) = v48_reg("v1214key", "v1214x2", v1);
+        const BLOCK: usize = 128;
+        const START: usize = BLOCK * 4;
+        const END: usize = BLOCK * 24;
+        const LEN: usize = BLOCK * 300;
+        let render = |amount: f32, own: u128, shared: u128, mixed: bool, stem: &str| {
+            let e = Arc::new(Engine::new());
+            e.set_sample_rate(48000);
+            let mut a = Arrangement::new();
+            a.insert(0, 0, Clip::new(0, 0));
+            a.insert(1, 0, Clip::new(1, START as u64));
+            // Source 2 has no clip. An exclusive pick must NEVER fall back
+            // to the track row even when that row carries a full key.
+            e.set_project(Arc::new(vec![v189_const(0.125, LEN), v189_const(-1.0, END - START)]), Arc::new(a), LEN as u64);
+            e.set_track_on(1, false);
+            e.set_sc_send(0, shared);
+            let vals: Vec<f32> = reg.desc(stem).unwrap().params.iter().map(|p| match p.label.as_str() {
+                "ext sc" | "duck" => 1.0,
+                _ => p.default,
+            }).collect();
+            let inst = reg.create_instance(stem, 48000.0, &vals).unwrap();
+            let _ = inst.set_sc_duck_amount(amount);
+            let s = FxSlot::scripted(inst, reg.desc(stem).unwrap().clone()).with_sc_srcs(own);
+            let mut slots = vec![s];
+            if mixed {
+                // Identity probe selects the plugin-bearing block path.
+                slots.push(FxSlot::vst(Arc::new(super::w12g_tests::V261Probe::default())));
+            }
+            e.set_track_fx(0, TrackFx { slots: Arc::new(slots) });
+            let bounce = e.render_project().unwrap();
+            e.set_transport(true);
+            let play = v117_run_blocks(&mut v117_proc(&e), LEN, BLOCK);
+            (play, bounce)
+        };
+        let (play, bounce) = render(1.0, 0, 1 << 1, false, "v1214x2");
+        assert_eq!(play.len(), LEN);
+        assert_eq!(bounce.len(), LEN);
+        assert!((bounce[START - 1] - 0.25).abs() < 1e-6, "unkeyed wet output");
+        assert!((bounce[START + 239] - (0.125 + 0.125 / std::f32::consts::E)).abs() < 1e-5, "5 ms attack");
+        assert!((bounce[END + 6719] - (0.25 - 0.125 / std::f32::consts::E)).abs() < 1e-5, "140 ms release");
+        assert!((bounce[END - 1] - 0.125).abs() < 1e-5, "full key reaches dry");
+        assert!((bounce[LEN - 1] - 0.25).abs() < 0.001, "recovers when key stops");
+        for (i, (&live, &offline)) in play[BLOCK..].iter().zip(&bounce).enumerate() {
+            assert!((live - offline).abs() < 1e-6, "live/export differ at sample {i}: {live} vs {offline}");
+        }
+        let (mixed_play, mixed_bounce) = render(1.0, 1 << 1, 1 << 2, true, "v1214x2");
+        assert_eq!(mixed_play, play, "mixed chain uses its own (not the track) row");
+        assert_eq!(mixed_bounce, bounce, "export also uses the slot's own row");
+        let (_, half) = render(0.5, 0, 1 << 1, false, "v1214x2");
+        assert!((half[END - 1] - 0.1875).abs() < 1e-5, "half amount blends halfway to dry");
+        let (off_play, off_bounce) = render(0.0, 0, 1 << 1, false, "v1214x2");
+        let (unrouted_play, unrouted_bounce) = render(0.0, 0, 0, false, "v1214x2");
+        let (silent_play, silent_bounce) = render(1.0, 1 << 2, 1 << 1, false, "v1214x2");
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&off_play), bits(&unrouted_play));
+        assert_eq!(bits(&off_bounce), bits(&unrouted_bounce));
+        assert_eq!(bits(&silent_play), bits(&off_play), "exclusive silent key never falls back");
+        assert_eq!(bits(&silent_bounce), bits(&off_bounce));
+
+        // Delay and vocoder have stereo key paths, but not the exact-v2
+        // flag. An injected host amount must be inaudible for both.
+        assert!(!reg.has_native_key("overdrive"), "stock stereo compatibility hook ignores key");
+        for stem in ["compressor", "limiter", "multiband", "vfilter", "delay", "vocoder", "sidechain_comp"] {
+            assert!(reg.has_native_key(stem), "{stem} must keep its native key");
+        }
+        for stem in ["compressor", "delay", "vocoder"] {
+            let (on, on_bounce) = render(1.0, 0, 1 << 1, false, stem);
+            let (off, off_bounce) = render(0.0, 0, 1 << 1, false, stem);
+            assert!(off[START..END].iter().any(|x| (x - 0.125).abs() > 1e-4), "{stem}: audible non-dry control");
+            assert_eq!(bits(&on), bits(&off), "{stem}: no host duck in live");
+            assert_eq!(bits(&on_bounce), bits(&off_bounce), "{stem}: no host duck in export");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -15235,6 +15696,22 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             + tail.matches(concat!("        new_", "proc(\n")).count();
         assert_eq!(calls, 2, "RT-harness proc construction sites");
     }
+}
+
+#[cfg(test)]
+pub(crate) use tests::test_synth_pump;
+
+#[cfg(test)]
+// Drive exactly one queued project publish without opening an audio device.
+pub(crate) fn drain_project_cmd(engine: &Arc<Engine>, cmd: Cmd) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (evt_tx, _evt_rx) = mpsc::sync_channel(8);
+    cmd_tx.send(cmd).unwrap();
+    cmd_tx.send(Cmd::Quit).unwrap();
+    assert_eq!(
+        manager_loop(&cmd_rx, &EvtTx(evt_tx), engine, engine.sample_rate(), &mut NullSession),
+        ManagerExit::Quit,
+    );
 }
 
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
@@ -16875,7 +17352,7 @@ mod w12g_tests {
     /// empty one). Both trait methods are implemented explicitly so the
     /// default mutual-delegation can never recurse here.
     #[derive(Default)]
-    struct V261Probe {
+    pub(super) struct V261Probe {
         got: std::sync::Mutex<Vec<Vec<f32>>>,
     }
     impl crate::vsthost::StageEntry for V261Probe {
@@ -17224,6 +17701,95 @@ mod w12g_tests {
             [0xE1, (want & 0x7F) as u8, ((want >> 7) & 0x7F) as u8],
             "lane bend + EDO residual compose into ONE message"
         );
+        crate::tune::set(back.0, back.1);
+    }
+
+    // ---- v1055 (card t_fbce4948): the A4 reference rides the staging ----
+
+    /// Guard: the reference atomic is process state — every pin restores it.
+    struct V1055RefGuard(f64);
+    impl V1055RefGuard {
+        fn new() -> Self {
+            Self(crate::tune::get_ref())
+        }
+    }
+    impl Drop for V1055RefGuard {
+        fn drop(&mut self) {
+            crate::tune::set_ref(self.0);
+        }
+    }
+
+    #[test]
+    fn v1055_ref_stage_inherits_reference() {
+        let _g = V1055RefGuard::new();
+        let back = crate::tune::get();
+        crate::tune::set(12, 60);
+        // 432 Hz standard: 12·log2(432/440) ≈ -0.3177 st.
+        crate::tune::set_ref(432.0);
+        let want = crate::tune::ref_offset_st() as f32;
+        assert!((want - (12.0 * (432.0f64 / 440.0).log2()) as f32).abs() < 1e-6);
+
+        // Wheel path (TuneMode::Off): at N=12 the reference alone leaves
+        // the fast path — the note rides a bend of exactly the offset,
+        // and the sounded key stays the physical key.
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = EdoRes::default();
+        stage_edo(&mut evq, 10, 3, 1, 69, 99, &mut res, false);
+        assert_eq!(evq.len(), 2, "bend + note-on: {evq:?}");
+        assert!(
+            (v416_bend_st(evq[0].1) - want).abs() < 0.01,
+            "wheel bend {} vs {want}",
+            v416_bend_st(evq[0].1)
+        );
+        assert_eq!(evq[1], (10, [0x91, 69, 99]), "key 69 unchanged at N=12");
+
+        // Lane bend composes with the latched reference (never erases it).
+        evq.clear();
+        let lane = crate::midipat::st_to_bend(0.0);
+        stage_edo(
+            &mut evq,
+            4,
+            5,
+            1,
+            (lane & 0x7F) as u8,
+            ((lane >> 7) & 0x7F) as u8,
+            &mut res,
+            false,
+        );
+        assert_eq!(evq.len(), 1);
+        assert!(
+            (v416_bend_st(evq[0].1) - want).abs() < 0.01,
+            "lane composes the reference: {}",
+            v416_bend_st(evq[0].1)
+        );
+
+        // Per-note carriers (CLAP / VST3): the kind-8 carrier holds the
+        // reference offset exactly; the voice table stays empty on this
+        // path (res.res stays 0 — lane bends compose with a zero residual).
+        for mode in [TuneMode::Clap, TuneMode::Vst3] {
+            let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+            let mut res = EdoRes::default();
+            stage_edo(&mut evq, 8, 3, 0, 69, 100, &mut res, mode);
+            let carrier = evq[0].1;
+            assert_eq!(carrier[0], 0xF5, "kind-8 carrier first");
+            let got = tune_st(carrier[1], carrier[2]);
+            assert!((got - want as f64).abs() < 1e-3, "{mode:?} carrier {got} vs {want}");
+            if mode == TuneMode::Vst3 {
+                assert_eq!(evq[1].1[0], TUNE_KEY, "VST3 voice token");
+                assert_eq!(evq[2], (8, [0x90, 69, 100]));
+            } else {
+                assert_eq!(evq[1], (8, [0x90, 69, 100]));
+            }
+            assert_eq!(res.tracked(), 0, "{mode:?} path keeps the voice table empty");
+        }
+
+        // Default reference: the byte-identical fast path is back (the
+        // v164 pin's law — one event, plain bytes).
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let mut evq: Vec<(usize, [u8; 3])> = Vec::new();
+        let mut res = EdoRes::default();
+        stage_edo(&mut evq, 7, 3, 1, 60, 99, &mut res, false);
+        assert_eq!(evq, vec![(7, [0x91, 60, 99])], "default ref: fast path");
         crate::tune::set(back.0, back.1);
     }
 
@@ -17933,6 +18499,7 @@ mod w12g_tests {
             xf_span: [100.0, 100.0, 0.0, 0.0],
             xf_hi: [true, false, false, false],
             xf_n: 2,
+            shift: 0,
         };
         let cfg = ClipXfCfg { id: 0, nodes: std::sync::Arc::new([]) };
         assert_eq!(clip_xf_gain(&cfg, &e, 50), 1.0, "outside every window");
@@ -18178,6 +18745,7 @@ mod w12g_tests {
             xf_span: [100.0, 0.0, 0.0, 0.0],
             xf_hi: [true, false, false, false],
             xf_n: 1,
+            shift: 0,
         };
         let pairs = vec![(9usize, 7usize, 100u64, 200u64)];
         for s in [100u64, 133, 160, 199] {
@@ -19561,5 +20129,187 @@ mod v710_tests {
         );
         let midi = super::w4_tests::extract_fn(src, "fn render_midi_vst_aligned(");
         assert!(midi.contains(concat!("e.latency", "_samples()")), "VSTi bounce reads the latency");
+    }
+}
+
+#[cfg(test)]
+mod v790_tests {
+    //! v790 (card t_c80477b7): live look-ahead plugin-delay compensation.
+    //! The v710 fixed-latency fixture (100 samples) sits on track 0; track 1
+    //! is dry. Both play the same impulse clip through the REAL RT block
+    //! (`process_block`), mixed to one output.
+    use super::*;
+    use crate::arrange::{Arrangement, Clip};
+    use crate::vsthost::VstKind;
+
+    const SR: u32 = 48_000;
+    const LAT: usize = 100;
+    const AT: usize = 3000;
+
+    fn lat_entry() -> Arc<dyn crate::vsthost::StageEntry> {
+        let f = if cfg!(windows) { "v710-lat-vst3.dll" } else { "v710-lat-vst3.so" };
+        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v710").join(f);
+        assert!(p.is_file(), "v710 fixture missing: {}", p.display());
+        crate::vsthost::open(&p, VstKind::V3, SR, None).expect("vst3 fixture opens").entry
+    }
+
+    fn impulse_asset() -> Arc<[f32]> {
+        let mut v = vec![0.0f32; 8192];
+        v[AT] = 1.0;
+        Arc::from(v)
+    }
+
+    /// Live mix of the given tracks' impulse clips; returns the output.
+    /// `tweak` runs on the engine before the first block.
+    fn run(tracks: &[usize], latent: &[usize], tweak: impl FnOnce(&Arc<Engine>)) -> Vec<f32> {
+        let e = Arc::new(Engine::new());
+        e.set_sample_rate(SR);
+        let mut arr = Arrangement::new();
+        for &t in tracks {
+            arr.insert(t, 0, Clip::new(0, 0));
+        }
+        e.set_project(Arc::new(vec![impulse_asset()]), Arc::new(arr), 8192);
+        for &t in latent {
+            e.set_track_fx(
+                t,
+                TrackFx {
+                    slots: Arc::new(vec![FxSlot::vst(lat_entry())]),
+                },
+            );
+        }
+        tweak(&e);
+        e.set_transport(true);
+        let mut p = super::tests::v117_proc(&e);
+        super::tests::v117_run_blocks(&mut p, 6144, 1024)
+    }
+
+    fn hits(o: &[f32]) -> Vec<usize> {
+        o.iter().enumerate().filter(|(_, v)| v.abs() > 0.05).map(|(i, _)| i).collect()
+    }
+
+    /// The headline: a latent track's clip lands ON the grid, with the dry
+    /// track in the same live mix (one coincident impulse, not two).
+    #[test]
+    fn v790_latent_track_lands_on_the_grid_with_a_dry_track() {
+        let dry = hits(&run(&[1], &[], |_| {}));
+        assert_eq!(dry, vec![AT], "dry reference sits on its grid sample");
+        let mix = run(&[0, 1], &[0], |_| {});
+        assert_eq!(hits(&mix), vec![AT], "latent + dry impulses coincide at the grid sample: {:?}", hits(&mix));
+        let solo = run(&[0], &[0], |_| {});
+        assert_eq!(hits(&solo), vec![AT], "the latent track alone is on the grid too");
+    }
+
+    /// Negative control (also the documented limit): a track whose
+    /// pre-chain sum a sidechain taps keeps the v710 report-only
+    /// behaviour — the plugin delay is audible, proving the pin above is
+    /// not vacuous (the fixture REALLY delays by LAT).
+    #[test]
+    fn v790_sidechain_source_track_stays_report_only() {
+        // track 1 is keyed BY track 0 (set_sc_send names the receiver).
+        let o = run(&[0], &[0], |e| e.set_sc_send(1, 1u128 << 0));
+        assert_eq!(hits(&o), vec![AT + LAT], "SC-source latent track is LAT late, as before");
+    }
+
+    /// A routing sender (its pre-chain sum feeds another track) keeps today's
+    /// behaviour as well.
+    #[test]
+    fn v790_routing_sender_stays_report_only() {
+        let o = run(&[0], &[0], |e| {
+            e.set_track_route(0, 1u128 << 2, true);
+        });
+        // The destination track hears the dry pre-chain sum on the grid, the
+        // master leg hears the plugin output LAT late — exactly v710.
+        assert_eq!(hits(&o), vec![AT, AT + LAT], "a routing sender keeps its report-only behaviour");
+    }
+
+    /// Whole-chain bypass: no plugin runs, so no look-ahead (else the clip
+    /// would sound LAT early).
+    #[test]
+    fn v790_chain_bypass_reads_no_lookahead() {
+        let o = run(&[0], &[0], |e| e.chain_on[0].store(0, Ordering::Relaxed));
+        assert_eq!(hits(&o), vec![AT], "bypassed chain = dry clip on the grid, not early");
+    }
+
+    /// Read-window geometry: identity for lead 0; ahead by `lead`; a loop
+    /// wrap splits the read (head to the loop end, tail from its start).
+    #[test]
+    fn v790_read_segments_geometry() {
+        assert_eq!(clip_read_segments(1000, 256, 0, (0, 0)), ([(1000, 0, 256), (0, 0, 0)], 1));
+        assert_eq!(clip_read_segments(1000, 256, 100, (0, 0)), ([(1100, 0, 256), (0, 0, 0)], 1));
+        // Loop 0..1200: block 1000..1256 reads 1100..1356 -> wraps at 1200.
+        assert_eq!(clip_read_segments(1000, 256, 100, (0, 1200)), ([(1100, 0, 100), (0, 100, 156)], 2));
+        // Look-ahead window entirely past the loop end -> from the start.
+        assert_eq!(clip_read_segments(1150, 64, 100, (0, 1200)), ([(50, 0, 64), (0, 0, 0)], 1));
+        // Not wrapping inside the region: single segment.
+        assert_eq!(clip_read_segments(0, 256, 100, (0, 1200)), ([(100, 0, 256), (0, 0, 0)], 1));
+    }
+
+    /// Looping transport: the look-ahead read wraps to the loop start, so a
+    /// clip just after the loop head stays on the grid on every pass. The
+    /// FIRST pass loses it (cold start: the plugin was not primed — the
+    /// documented L-sample limit); passes 2+ are exact.
+    #[test]
+    fn v790_loop_wrap_keeps_the_grid() {
+        let e = Arc::new(Engine::new());
+        e.set_sample_rate(SR);
+        let mut v = vec![0.0f32; 2048];
+        v[20] = 1.0;
+        let mut arr = Arrangement::new();
+        arr.insert(0, 0, Clip::new(0, 0));
+        e.set_project(Arc::new(vec![Arc::from(v)]), Arc::new(arr), 2048);
+        e.set_track_fx(0, TrackFx { slots: Arc::new(vec![FxSlot::vst(lat_entry())]) });
+        e.set_loop_region(0, 2048);
+        e.set_loop_tl(true);
+        e.set_transport(true);
+        let mut p = super::tests::v117_proc(&e);
+        let o = super::tests::v117_run_blocks(&mut p, 6144, 1024);
+        assert_eq!(hits(&o), vec![2048 + 20, 4096 + 20], "passes 2+ land on the loop grid: {:?}", hits(&o));
+    }
+
+    /// Fades evaluate at the SOURCE timeline position: a latent track's
+    /// fade-in must match the dry track's sample-for-sample once the plugin
+    /// is primed (the shifted read must not shift the envelope).
+    #[test]
+    fn v790_fade_follows_the_source_timeline() {
+        let go = |latent: bool| {
+            let e = Arc::new(Engine::new());
+            e.set_sample_rate(SR);
+            let mut arr = Arrangement::new();
+            let mut c = Clip::new(0, 0);
+            c.fade_in = 1500;
+            arr.insert(0, 0, c);
+            e.set_project(Arc::new(vec![Arc::from(vec![0.25f32; 4096])]), Arc::new(arr), 4096);
+            if latent {
+                e.set_track_fx(0, TrackFx { slots: Arc::new(vec![FxSlot::vst(lat_entry())]) });
+            }
+            e.set_transport(true);
+            let mut p = super::tests::v117_proc(&e);
+            super::tests::v117_run_blocks(&mut p, 2048, 1024)
+        };
+        let (dry, lat) = (go(false), go(true));
+        assert!(dry[700] > 0.01 && dry[700] < dry[1400], "dry fade ramps up");
+        // Skip the cold-start window (the plugin's first LAT samples).
+        for i in 4 * LAT..2048 {
+            assert!((dry[i] - lat[i]).abs() < 1e-5, "sample {i}: dry {} vs latent {}", dry[i], lat[i]);
+        }
+    }
+
+    /// Source pins (active-line scan): the RT path uses the look-ahead
+    /// helpers and allocates nothing — stack arrays only.
+    #[test]
+    fn v790_rt_wiring_and_no_alloc() {
+        let src = include_str!("mod.rs");
+        let core = super::w4_tests::extract_fn(src, "fn process_block_core(");
+        assert!(core.contains(concat!("self.pdc", "_leads(")), "block core derives the leads");
+        let leads = super::w4_tests::extract_fn(src, "fn pdc_leads(");
+        for bad in ["vec!", "Vec::", ".collect", "Box::", "to_vec", "String", "format!"] {
+            assert!(!leads.contains(bad), "pdc_leads must not allocate ({bad})");
+        }
+        let seg = super::w4_tests::extract_fn(src, "fn clip_read_segments(");
+        for bad in ["vec!", "Vec::", ".collect", "Box::", "to_vec"] {
+            assert!(!seg.contains(bad), "clip_read_segments must not allocate ({bad})");
+        }
+        let cc = super::w4_tests::extract_fn(src, "fn collect_clips(");
+        assert!(cc.contains(concat!("clip_read", "_segments(")), "collect_clips reads through the segments");
     }
 }

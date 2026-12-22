@@ -12,7 +12,7 @@
 //! Pipeline: [`jsonc`] parse (positions on every value) → ABI/base checks →
 //! var DAG (memoised, cycle-detected) → token evaluation ([`expr`]
 //! expressions, clamps from [`schema::TOKENS`]) → contrast floors
-//! ([`kit::contrast_ratio`], law 8) → [`Resolved`].
+//! ([`crate::kit::contrast_ratio`], law 8) → [`Resolved`].
 //!
 //! [`ThemeState`] is the GUI-thread seam: it snapshots the base `Style`,
 //! pushes a resolved theme onto the `egui::Context` once per change, and
@@ -78,7 +78,7 @@ pub enum Base {
 impl Base {
     pub fn visuals(self) -> egui::Visuals {
         match self {
-            Base::Dark => egui::Visuals::dark(),
+            Base::Dark => crate::kit::dark_visuals(),
             Base::Light => crate::kit::light_visuals(),
         }
     }
@@ -114,8 +114,6 @@ pub struct Resolved {
     pub chrome: BTreeMap<&'static str, [u8; 4]>,
     /// Supplied non-chrome tokens.
     pub tokens: BTreeMap<&'static str, TokenValue>,
-    /// Where each supplied token was written (floor diagnostics name it).
-    pub pos: BTreeMap<&'static str, jsonc::Pos>,
     /// Supplied `surfaces.*` values.
     pub surfaces: BTreeMap<&'static str, SurfaceValue>,
     /// `suggest.windows` flags (explicit-apply only, never automatic).
@@ -136,9 +134,8 @@ pub struct Entry {
     pub id: String,
     pub file: String,
     /// (mtime, len) at load — the hot-reload stat key (design D5).
-    pub stamp: (u64, u64),
+    pub stamp: (u128, u64),
     pub name: String,
-    pub base: Base,
     pub valid: bool,
     pub theme: Option<Resolved>,
     /// Warnings when valid, all diagnostics when rejected — rendered with
@@ -172,6 +169,13 @@ pub fn registry() -> Vec<Entry> {
     ENTRIES.read().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Borrow one published entry by id under the read guard: no registry
+/// deep-clone (each Entry carries whole overlay/skin trees).
+pub fn with_entry<R>(id: &str, f: impl FnOnce(&Entry) -> R) -> Option<R> {
+    let g = ENTRIES.read().unwrap_or_else(|p| p.into_inner());
+    g.iter().find(|e| e.id == id).map(f)
+}
+
 pub fn generation() -> u64 {
     *GEN.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -179,9 +183,19 @@ pub fn generation() -> u64 {
 /// The MCP/settings choices: `builtin` + every DISCOVERED id (a rejected
 /// theme stays selectable so its error remains visible; picking it falls
 /// back to the built-in with the stated message — design D5 "never bricks").
+/// v1013 (t_2de056d2): the >MAX_FILES scan note rides the registry as an
+/// EMPTY-id entry — its diagnostic is the intended surface (`echo` names it),
+/// but an empty id is not a theme, so it never becomes a selectable choice
+/// (else the Settings combo / palette / MCP enum show a blank row that is
+/// just a second spelling of `builtin`).
 pub fn choices() -> Vec<String> {
     let mut v = vec![BUILTIN_ID.to_string()];
-    v.extend(registry().into_iter().map(|e| e.id));
+    v.extend(
+        registry()
+            .into_iter()
+            .filter(|e| !e.id.is_empty())
+            .map(|e| e.id),
+    );
     v
 }
 
@@ -262,7 +276,6 @@ pub fn bundled_entries() -> Vec<Entry> {
                     file,
                     stamp: (0, 0),
                     name: theme.name.clone(),
-                    base: theme.base,
                     valid: true,
                     diags: theme.warnings.clone(),
                     theme: Some(theme),
@@ -272,7 +285,6 @@ pub fn bundled_entries() -> Vec<Entry> {
                     file,
                     stamp: (0, 0),
                     name: String::new(),
-                    base: Base::Dark,
                     valid: false,
                     theme: None,
                     diags,
@@ -355,7 +367,7 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
     files.sort();
     let mut notes: Vec<Diag> = Vec::new();
     if files.len() > MAX_FILES {
-        notes.push(Diag::err(
+        notes.push(Diag::new(
             &dir.display().to_string(),
             jsonc::Pos { line: 1, col: 1 },
             format!(
@@ -376,7 +388,6 @@ pub fn scan(dir: &Path) -> Vec<Entry> {
             file: dir.display().to_string(),
             stamp: (0, 0),
             name: String::new(),
-            base: Base::Dark,
             valid: false,
             theme: None,
             diags: vec![n],
@@ -393,10 +404,9 @@ fn scan_one(path: &Path, seen: &mut HashSet<String>) -> Entry {
         file: file.clone(),
         stamp: (0, 0),
         name: String::new(),
-        base: Base::Dark,
         valid: false,
         theme: None,
-        diags: vec![Diag::err(&file, at1(), msg)],
+        diags: vec![Diag::new(&file, at1(), msg)],
     };
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
     let id = stem.strip_suffix(".theme").unwrap_or(&stem).to_string();
@@ -425,7 +435,6 @@ fn scan_one(path: &Path, seen: &mut HashSet<String>) -> Entry {
                 file,
                 stamp,
                 name: theme.name.clone(),
-                base: theme.base,
                 valid: true,
                 theme: Some(theme),
                 diags,
@@ -436,7 +445,6 @@ fn scan_one(path: &Path, seen: &mut HashSet<String>) -> Entry {
             file,
             stamp,
             name: String::new(),
-            base: Base::Dark,
             valid: false,
             theme: None,
             diags,
@@ -477,7 +485,11 @@ fn read_capped(path: &Path) -> Result<String, String> {
     String::from_utf8(buf).map_err(|_| "file is not valid UTF-8".to_string())
 }
 
-fn stamp_of(path: &Path) -> (u64, u64) {
+/// Hot-reload identity of a theme file: (mtime in NANOseconds, byte length).
+/// Whole-second mtime made a same-length save inside the same second as the
+/// last load invisible to `poll` (t_32a4b2b9); the nanosecond field keeps
+/// that edit visible on any FS with sub-second timestamps.
+fn stamp_of(path: &Path) -> (u128, u64) {
     std::fs::metadata(path)
         .map(|m| {
             let len = m.len();
@@ -485,7 +497,7 @@ fn stamp_of(path: &Path) -> (u64, u64) {
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0);
             (mt, len)
         })
@@ -507,7 +519,7 @@ pub fn resolve(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>> {
         Ok(r) => r,
         Err(_) => {
             eprintln!("slooper: internal error resolving theme {id:?}");
-            Err(vec![Diag::err(file, jsonc::Pos { line: 1, col: 1 }, "internal error resolving theme")])
+            Err(vec![Diag::new(file, jsonc::Pos { line: 1, col: 1 }, "internal error resolving theme")])
         }
     }
 }
@@ -535,8 +547,8 @@ impl Drop for GuardDepth {
     }
 }
 
-/// True while THIS thread is inside a guarded theme pass (resolver or
-/// overlay paint). The process panic hook (main.rs) stands down — prints,
+/// True while THIS thread is inside a guarded pass (theme resolver, overlay
+/// paint, or the MCP tool firewall — v830). The process panic hook (main.rs) stands down — prints,
 /// but does not abort — exactly then, so the unwind reaches the
 /// `catch_unwind`; every other panic keeps the v42 print-and-abort contract.
 pub fn guarded() -> bool {
@@ -696,13 +708,13 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
     let mut diags: Vec<Diag> = Vec::new();
     let node = match jsonc::parse(src) {
         Ok(n) => n,
-        Err(e) => return Err(vec![Diag::err(file, e.pos, e.msg)]),
+        Err(e) => return Err(vec![Diag::new(file, e.pos, e.msg)]),
     };
     let jsonc::Val::Obj(root) = &node.val else {
-        return Err(vec![Diag::err(file, node.pos, format!("expected an object, got {}", node.kind()))]);
+        return Err(vec![Diag::new(file, node.pos, format!("expected an object, got {}", node.kind()))]);
     };
     let fatal = |msg: String, pos: jsonc::Pos| -> Vec<Diag> {
-        vec![Diag::err(file, pos, msg)]
+        vec![Diag::new(file, pos, msg)]
     };
 
     // —— ABI key (required, design D7) ------------------------------
@@ -744,7 +756,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         Some(m) => match &m.node.val {
             jsonc::Val::Str(s) if !s.trim().is_empty() => s.clone(),
             _ => {
-                diags.push(Diag::warn(file, m.node.pos, "name must be a non-empty string — using the file id"));
+                diags.push(Diag::new(file, m.node.pos, "name must be a non-empty string — using the file id"));
                 id.to_string()
             }
         },
@@ -754,7 +766,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
     // —— unknown top-level keys (warning, forward compat) ------------
     for m in root {
         if !schema::TOP_KEYS.contains(&m.key.as_str()) {
-            diags.push(Diag::warn(file, m.key_pos, format!("unknown key \"{}\"", m.key)));
+            diags.push(Diag::new(file, m.key_pos, format!("unknown key \"{}\"", m.key)));
         }
     }
 
@@ -772,7 +784,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 nodes.insert(m.key.as_str(), &m.node);
             }
         } else {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 v.node.pos,
                 format!("vars must be an object, got {} — ignored", v.node.kind()),
@@ -790,7 +802,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             if let Some(m) = fatal_err(&e) {
                 return Err(fatal(m, jsonc::Pos { line: 1, col: 1 }));
             }
-            diags.push(Diag::warn(file, jsonc::Pos { line: 1, col: 1 }, format!("var \"{name}\" is broken — {e}")));
+            diags.push(Diag::new(file, jsonc::Pos { line: 1, col: 1 }, format!("var \"{name}\" is broken — {e}")));
         }
     }
 
@@ -801,7 +813,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
     for block in schema::TOKEN_BLOCKS {
         let Some(b) = root.iter().find(|m| m.key == *block) else { continue };
         let jsonc::Val::Obj(members) = &b.node.val else {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 b.node.pos,
                 format!("{block} must be an object, got {} — ignored", b.node.kind()),
@@ -811,7 +823,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         for m in members {
             let key = format!("{block}.{}", m.key);
             let Some(tok) = schema::token(&key) else {
-                diags.push(Diag::warn(file, m.key_pos, format!("unknown key \"{key}\"")));
+                diags.push(Diag::new(file, m.key_pos, format!("unknown key \"{key}\"")));
                 continue;
             };
             match eval_token(tok, &m.node, &mut vars, &mut budget) {
@@ -828,7 +840,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                         }
                     }
                 }
-                Tok::Warn(msg) => diags.push(Diag::warn(file, m.node.pos, msg)),
+                Tok::Warn(msg) => diags.push(Diag::new(file, m.node.pos, msg)),
                 Tok::Fatal(msg) => return Err(fatal(msg, m.node.pos)),
             }
         }
@@ -841,8 +853,8 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 pos.insert(tok.key, m.node.pos);
                 tokens.insert(tok.key, TokenValue::Num(x));
             }
-            Tok::Ok(_) => diags.push(Diag::warn(file, m.node.pos, "animation_time needs a number")),
-            Tok::Warn(msg) => diags.push(Diag::warn(file, m.node.pos, msg)),
+            Tok::Ok(_) => diags.push(Diag::new(file, m.node.pos, "animation_time needs a number")),
+            Tok::Warn(msg) => diags.push(Diag::new(file, m.node.pos, msg)),
             Tok::Fatal(msg) => return Err(fatal(msg, m.node.pos)),
         }
     }
@@ -853,13 +865,13 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         if let jsonc::Val::Obj(members) = &s.node.val {
             for m in members {
                 let Some(sur) = schema::surface(&m.key) else {
-                    diags.push(Diag::warn(file, m.key_pos, format!("unknown surface key \"{}\"", m.key)));
+                    diags.push(Diag::new(file, m.key_pos, format!("unknown surface key \"{}\"", m.key)));
                     continue;
                 };
                 match (&sur.kind, &m.node.val) {
                     (schema::Kind::Bool, jsonc::Val::Bool(b)) => {
                         if !*b && sur.protect {
-                            diags.push(Diag::warn(file, m.node.pos, format!("{} is protected", sur.key)));
+                            diags.push(Diag::new(file, m.node.pos, format!("{} is protected", sur.key)));
                         } else {
                             surfaces.insert(sur.key, SurfaceValue::Bool(*b));
                         }
@@ -867,7 +879,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                     (schema::Kind::Enum(opts), jsonc::Val::Str(sv)) if opts.contains(&sv.as_str()) => {
                         surfaces.insert(sur.key, SurfaceValue::Str(sv.clone()));
                     }
-                    (kind, other) => diags.push(Diag::warn(
+                    (kind, other) => diags.push(Diag::new(
                         file,
                         m.node.pos,
                         format!("{} expects {}, got {}", sur.key, kind_name(kind), val_kind(other)),
@@ -875,7 +887,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                 }
             }
         } else {
-            diags.push(Diag::warn(
+            diags.push(Diag::new(
                 file,
                 s.node.pos,
                 format!("surfaces must be an object, got {} — ignored", s.node.kind()),
@@ -890,14 +902,14 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             if let jsonc::Val::Obj(members) = &w.val {
                 for m in members {
                     let Some(wk) = schema::WINDOW_KEYS.iter().find(|k| **k == m.key) else {
-                        diags.push(Diag::warn(file, m.key_pos, format!("unknown window key \"{}\"", m.key)));
+                        diags.push(Diag::new(file, m.key_pos, format!("unknown window key \"{}\"", m.key)));
                         continue;
                     };
                     match &m.node.val {
                         jsonc::Val::Bool(b) => {
                             windows.insert(wk, *b);
                         }
-                        other => diags.push(Diag::warn(
+                        other => diags.push(Diag::new(
                             file,
                             m.node.pos,
                             format!("suggest.windows.{} expects a boolean, got {}", m.key, val_kind(other)),
@@ -905,14 +917,14 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
                     }
                 }
             } else {
-                diags.push(Diag::warn(
+                diags.push(Diag::new(
                     file,
                     w.pos,
                     format!("suggest.windows must be an object, got {} — ignored", w.kind()),
                 ));
             }
         } else {
-            diags.push(Diag::warn(file, s.node.pos, "suggest must contain a \"windows\" object"));
+            diags.push(Diag::new(file, s.node.pos, "suggest must contain a \"windows\" object"));
         }
     }
 
@@ -922,7 +934,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
     let vbase = base.visuals();
     let tok_color = |k: &str, t: &BTreeMap<&str, TokenValue>, p: &crate::kit::Palette| -> Option<Color32> {
         match t.get(k) {
-            Some(TokenValue::Color(c)) => Some(c32(*c)),
+            Some(TokenValue::Color(c)) => Some(expr::to_color32(*c)),
             _ => match k.strip_prefix("visuals.") {
                 Some("panel_fill") => Some(vbase.panel_fill),
                 Some("window_fill") => Some(vbase.window_fill),
@@ -1037,7 +1049,11 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             let (Some(f), Some(b)) = (tok_color(fg, &tokens, &palette), tok_color(bg, &tokens, &palette)) else {
                 continue;
             };
-            let ratio = crate::kit::contrast_ratio(f, b);
+            // v1018 (card t_4c2d282a): measure the COMPOSITED pixel — a
+            // translucent token (alpha() / #rrggbbaa) paints source-over
+            // blended onto its surface, so the floor must judge the blend,
+            // not the raw RGB of either side.
+            let ratio = crate::kit::composited_contrast_ratio(f, b);
             if ratio < FLOOR_RATIO {
                 // Reject the token the THEME supplied (fg first — it is the
                 // one the author just wrote); the base value then inherits.
@@ -1089,7 +1105,7 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
             Some((victims, msg)) => {
                 for victim in victims {
                     let p = pos.get(&victim).copied().unwrap_or(jsonc::Pos { line: 1, col: 1 });
-                    diags.push(Diag::warn(file, p, format!("{victim} {msg}")));
+                    diags.push(Diag::new(file, p, format!("{victim} {msg}")));
                     chrome.remove(&victim);
                     tokens.remove(&victim);
                     pos.remove(&victim);
@@ -1120,7 +1136,6 @@ fn resolve_inner(file: &str, id: &str, src: &str) -> Result<Resolved, Vec<Diag>>
         base,
         chrome,
         tokens,
-        pos,
         surfaces,
         windows,
         warnings: diags,
@@ -1137,10 +1152,6 @@ fn kind_name(k: &schema::Kind) -> &'static str {
         schema::Kind::Bool => "a boolean",
         schema::Kind::Enum(_) => "a string from the table",
     }
-}
-
-fn c32(c: [u8; 4]) -> Color32 {
-    Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
 }
 
 /// Evaluate one token node against its declared kind.
@@ -1262,10 +1273,10 @@ pub fn apply(style: &mut Style, theme: &Resolved) {
     }
     // chrome tokens that also live on the Style (design § 3.1).
     if let Some(c) = theme.chrome.get("chrome.text") {
-        style.visuals.widgets.noninteractive.fg_stroke.color = c32(*c);
+        style.visuals.widgets.noninteractive.fg_stroke.color = expr::to_color32(*c);
     }
     if let Some(c) = theme.chrome.get("chrome.muted") {
-        style.visuals.weak_text_color = Some(c32(*c));
+        style.visuals.weak_text_color = Some(expr::to_color32(*c));
     }
 }
 
@@ -1273,32 +1284,32 @@ pub fn apply(style: &mut Style, theme: &Resolved) {
 /// apply step never lets egui see a NaN/negative size).
 fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
     match (key, v) {
-        ("visuals.panel_fill", TokenValue::Color(c)) => style.visuals.panel_fill = c32(*c),
-        ("visuals.window_fill", TokenValue::Color(c)) => style.visuals.window_fill = c32(*c),
-        ("visuals.faint_bg", TokenValue::Color(c)) => style.visuals.faint_bg_color = c32(*c),
-        ("visuals.extreme_bg", TokenValue::Color(c)) => style.visuals.extreme_bg_color = c32(*c),
-        ("visuals.selection_bg", TokenValue::Color(c)) => style.visuals.selection.bg_fill = c32(*c),
-        ("visuals.selection_stroke", TokenValue::Color(c)) => style.visuals.selection.stroke.color = c32(*c),
+        ("visuals.panel_fill", TokenValue::Color(c)) => style.visuals.panel_fill = expr::to_color32(*c),
+        ("visuals.window_fill", TokenValue::Color(c)) => style.visuals.window_fill = expr::to_color32(*c),
+        ("visuals.faint_bg", TokenValue::Color(c)) => style.visuals.faint_bg_color = expr::to_color32(*c),
+        ("visuals.extreme_bg", TokenValue::Color(c)) => style.visuals.extreme_bg_color = expr::to_color32(*c),
+        ("visuals.selection_bg", TokenValue::Color(c)) => style.visuals.selection.bg_fill = expr::to_color32(*c),
+        ("visuals.selection_stroke", TokenValue::Color(c)) => style.visuals.selection.stroke.color = expr::to_color32(*c),
         ("visuals.widget_inactive_bg", TokenValue::Color(c)) => {
-            style.visuals.widgets.inactive.bg_fill = c32(*c);
+            style.visuals.widgets.inactive.bg_fill = expr::to_color32(*c);
             // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
             // (bg_fill reaches sliders/checkboxes): one token drives both so
             // a themed button actually follows it (v320, card t_7088e9b2).
-            style.visuals.widgets.inactive.weak_bg_fill = c32(*c);
+            style.visuals.widgets.inactive.weak_bg_fill = expr::to_color32(*c);
         }
         ("visuals.widget_hover_bg", TokenValue::Color(c)) => {
-            style.visuals.widgets.hovered.bg_fill = c32(*c);
+            style.visuals.widgets.hovered.bg_fill = expr::to_color32(*c);
             // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
             // (bg_fill reaches sliders/checkboxes): one token drives both so
             // a themed button actually follows it (v320, card t_7088e9b2).
-            style.visuals.widgets.hovered.weak_bg_fill = c32(*c);
+            style.visuals.widgets.hovered.weak_bg_fill = expr::to_color32(*c);
         }
         ("visuals.widget_active_bg", TokenValue::Color(c)) => {
-            style.visuals.widgets.active.bg_fill = c32(*c);
+            style.visuals.widgets.active.bg_fill = expr::to_color32(*c);
             // egui paints a Button's frame from weak_bg_fill, NOT bg_fill
             // (bg_fill reaches sliders/checkboxes): one token drives both so
             // a themed button actually follows it (v320, card t_7088e9b2).
-            style.visuals.widgets.active.weak_bg_fill = c32(*c);
+            style.visuals.widgets.active.weak_bg_fill = expr::to_color32(*c);
         }
         ("visuals.widget_stroke", TokenValue::Num(w)) => {
             let w = (*w as f32).clamp(0.0, 2.5);
@@ -1313,9 +1324,9 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
         }
         ("visuals.button_frame", TokenValue::Bool(b)) => style.visuals.button_frame = *b,
         ("visuals.striped", TokenValue::Bool(b)) => style.visuals.striped = *b,
-        ("visuals.window_stroke", TokenValue::Color(c)) => style.visuals.window_stroke.color = c32(*c),
+        ("visuals.window_stroke", TokenValue::Color(c)) => style.visuals.window_stroke.color = expr::to_color32(*c),
         ("visuals.separator", TokenValue::Color(c)) => {
-            style.visuals.widgets.noninteractive.bg_stroke.color = c32(*c);
+            style.visuals.widgets.noninteractive.bg_stroke.color = expr::to_color32(*c);
         }
         ("visuals.window_corner_radius", TokenValue::Num(r)) => {
             style.visuals.window_corner_radius = CornerRadius::same(r.clamp(0.0, 12.0) as u8);
@@ -1365,10 +1376,6 @@ fn patch_style(style: &mut Style, key: &str, v: &TokenValue) {
     }
 }
 
-/// The GUI-thread theme seam. Owns the base `Style` snapshot, the installed
-/// palette and the change key; `sync` is the ONE place that pushes Visuals
-/// (design § 3.4 apply-seam row). With no theme active the legacy path runs
-/// byte-for-byte: `set_visuals(Visuals::light() | Visuals::dark())`.
 /// `SLOOPER_NO_THEME=1` (or `true`) forces the built-in look; read ONCE
 /// at boot (design failure row 15).
 pub fn no_theme_env() -> bool {
@@ -1383,8 +1390,8 @@ pub fn no_theme_env() -> bool {
 // `kit::active_palette` — painters READ, only [`ThemeState::sync`] WRITES —
 // so with no theme every reader answers the built-in default (law 9: the
 // compiled-in look stays byte-identical). Surfaces resolve into
-// [`Resolved::surfaces`] but no painter consumed them until this seam;
-// `suggest.windows` stays EXPLICIT-apply only (design § 3.2: a theme never
+// [`Resolved::surfaces`]; painters read them through the readers below
+// (`surface_bool`); `suggest.windows` stays EXPLICIT-apply only (design § 3.2: a theme never
 // rearranges windows by itself).
 // ---------------------------------------------------------------------------
 
@@ -1417,6 +1424,15 @@ thread_local! {
 /// the apply seam ([`ThemeState::sync`]) only.
 pub(crate) fn set_active_theme(t: Option<ActiveTheme>) {
     ACTIVE_THEME.with(|a| *a.borrow_mut() = t);
+}
+
+/// Does this frame need to collect the base paint footprints for L2?
+pub(crate) fn overlay_has_canvas() -> bool {
+    ACTIVE_THEME.with(|a| {
+        a.borrow().as_ref().and_then(|t| t.overlay.as_ref()).is_some_and(|doc| {
+            doc.elements.iter().any(|el| el.layer == overlay::Layer::Canvas)
+        })
+    })
 }
 
 /// The installed theme's id (None = built-in / `SLOOPER_NO_THEME`).
@@ -1526,13 +1542,17 @@ pub fn active_windows() -> BTreeMap<&'static str, bool> {
     })
 }
 
+/// The GUI-thread theme seam. Owns the base `Style` snapshot, the installed
+/// palette and the change key; `sync` is the ONE place that pushes Visuals
+/// (design § 3.4 apply-seam row). With no theme active the built-in path
+/// runs byte-for-byte: `set_visuals(light_visuals() | Visuals::dark())`.
 #[derive(Default)]
 pub struct ThemeState {
     key: Option<(bool, String, u64)>,
     applied: Option<String>,
     base: Option<Style>,
     no_theme: bool,
-    last_poll: Option<(std::time::Instant, (u64, u64))>,
+    last_poll: Option<(std::time::Instant, (u128, u64))>,
 }
 
 impl ThemeState {
@@ -1560,10 +1580,10 @@ impl ThemeState {
                 }
                 crate::kit::set_active_palette(None);
             }
-            ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+            ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
             return None;
         }
-        let entry = crate::theme::registry().into_iter().find(|e| e.id == id);
+        let entry = crate::theme::with_entry(id, Entry::clone);
         match entry {
             Some(e) if e.valid => {
                 let theme = e.theme.clone().expect("valid entry has a theme");
@@ -1614,7 +1634,7 @@ impl ThemeState {
                     }
                     crate::kit::set_active_palette(None);
                 }
-                ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+                ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
                 Some(format!(
                     "theme \"{}\" unavailable — using built-in{}",
                     e.id,
@@ -1629,7 +1649,7 @@ impl ThemeState {
                     }
                     crate::kit::set_active_palette(None);
                 }
-                ctx.set_visuals(if light { crate::kit::light_visuals() } else { egui::Visuals::dark() });
+                ctx.set_visuals(if light { crate::kit::light_visuals() } else { crate::kit::dark_visuals() });
                 Some(format!("theme \"{id}\" unavailable — using built-in"))
             }
         }
@@ -1645,21 +1665,16 @@ impl ThemeState {
                 return false;
             }
         }
-        let entry = crate::theme::registry().into_iter().find(|e| e.id == id);
-        let Some(e) = entry else { return false };
-        let stamp = crate::theme::stamp_of_path(std::path::Path::new(&e.file));
+        let entry = crate::theme::with_entry(&id, |e| (e.file.clone(), e.stamp));
+        let Some((file, e_stamp)) = entry else { return false };
+        let stamp = stamp_of(Path::new(&file));
         self.last_poll = Some((now, stamp));
-        if stamp != e.stamp {
+        if stamp != e_stamp {
             crate::theme::rescan(&crate::theme::default_dir());
             return true;
         }
         false
     }
-}
-
-/// `pub(crate)` alias so `poll` can stat without a private-fn reach.
-pub fn stamp_of_path(p: &Path) -> (u64, u64) {
-    stamp_of(p)
 }
 
 #[cfg(test)]

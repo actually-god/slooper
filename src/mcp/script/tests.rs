@@ -14,6 +14,17 @@ use crate::mcp::script::*;
 use crate::arrange::Clip;
 use crate::ui::{headless_app, App};
 
+/// The in-process transport: the REAL dispatcher on a live `App`. Lives with
+/// the pins (v860): production scripts reach the app over
+/// `script_cli::HttpTransport`; nothing outside tests constructs this.
+pub(crate) struct InProcess<'a>(pub &'a mut App);
+
+impl Transport for InProcess<'_> {
+    fn send(&mut self, req: &Value) -> Result<Value, TransportError> {
+        rpc::dispatch(req, self.0).ok_or_else(|| TransportError::Failed("the dispatcher returned no reply".into()))
+    }
+}
+
 fn no_vars() -> BTreeMap<String, Value> {
     BTreeMap::new()
 }
@@ -361,12 +372,12 @@ fn v405_script_parse_accepts_crlf_bom_and_ignores_comments_and_notes() {
 #[test]
 fn v405_script_runner_source_never_pokes_state_around_the_dispatcher() {
     // The seam law (S4): the script layer reaches the app ONLY through
-    // `Transport`; the one in-process impl calls `rpc::dispatch`.
+    // `Transport`; the one in-process impl (`InProcess`, this file) calls `rpc::dispatch`.
     let src = include_str!("../script.rs");
-    let code = src.split("#[cfg(test)]").next().unwrap();
+    let code = src; // script.rs holds no test code (v860: InProcess moved here)
     let live: Vec<&str> = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
     let joined = live.join("\n");
-    assert_eq!(joined.matches("rpc::dispatch(").count(), 1, "exactly one dispatch call site");
+    assert_eq!(joined.matches("rpc::dispatch(").count(), 0, "the runner never calls the dispatcher itself; the test transport above is the one in-process site");
     for banned in ["app.arr", "app.assets", ".execute(", "SystemTime", "Instant::now", "std::env::var", "thread::sleep", "std::fs"] {
         assert!(!joined.contains(banned), "script.rs must not use `{banned}`");
     }
@@ -662,7 +673,7 @@ fn v417_script_poll_through_real_dispatcher_and_in_loop() {
 #[test]
 fn v417_script_runner_source_sleeps_only_through_the_injected_sleeper() {
     let src = include_str!("../script.rs");
-    let code = src.split("#[cfg(test)]").next().unwrap();
+    let code = src; // script.rs holds no test code (v860: InProcess moved here)
     let joined: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
     assert_eq!(joined.matches("sleeper.sleep_ms(").count(), 1, "exactly one pacing site");
     for banned in ["thread::sleep", "Instant::now", "SystemTime"] {
@@ -974,4 +985,28 @@ fn v427_scripting_doc_is_linked_from_readme_and_agent_guide() {
     let guide = std::fs::read_to_string(root.join("docs").join("AGENT-GUIDE.md")).expect("AGENT-GUIDE.md");
     assert!(readme.contains("docs/SCRIPTING.md"), "README docs list links SCRIPTING.md");
     assert!(guide.contains("SCRIPTING.md"), "AGENT-GUIDE docs map links SCRIPTING.md");
+}
+
+/// t_9ccb5ab4: the agent section of docs/SCRIPTING.md and the AGENT-GUIDE
+/// docs map point to ONE skeleton file; the skeleton is the one the guide
+/// embeds, and it plans offline through the real planner.
+#[test]
+fn v427_scripting_agent_section_pins_the_skeleton_file() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let skel = std::fs::read_to_string(root.join("docs/scripting/skeleton.slscript"))
+        .expect("docs/scripting/skeleton.slscript exists");
+    let guide = std::fs::read_to_string(root.join("docs/SCRIPTING.md")).expect("docs/SCRIPTING.md");
+    let agent = std::fs::read_to_string(root.join("docs/AGENT-GUIDE.md")).expect("docs/AGENT-GUIDE.md");
+    assert!(guide.contains("docs/scripting/skeleton.slscript"), "agent section must name the skeleton file");
+    assert!(agent.contains("SCRIPTING.md"), "AGENT-GUIDE docs map must list SCRIPTING.md");
+    assert!(agent.contains("## Writing slooper scripts (for agents)"), "AGENT-GUIDE lost its agent scripting section");
+    assert!(agent.contains("docs/scripting/skeleton.slscript"), "AGENT-GUIDE section must name the same skeleton file");
+    assert!(agent.contains("mcp_tool_dump") && agent.contains("--dry-run"), "AGENT-GUIDE section must cover discovery + dry-run");
+    for line in skel.lines().filter(|l| l.starts_with('{')) {
+        assert!(guide.contains(line), "SCRIPTING.md lost skeleton line: {line}");
+    }
+    let script = parse(&skel).expect("skeleton parses");
+    let tools = crate::mcp::tools::table();
+    let plan = plan(&script, &tools, &BTreeMap::new(), Mode::Write).expect("skeleton validates offline");
+    assert_eq!(plan.steps.len(), 2, "plan lists calls only: mixer.set + mixer.get");
 }

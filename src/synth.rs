@@ -145,6 +145,7 @@ static HOST_TABLE: RwLock<Option<(Arc<Vec<crate::assets::AssetData>>, u32)>> = R
 thread_local! {
     static HOST_KEEP: std::cell::RefCell<Option<Arc<Vec<crate::assets::AssetData>>>> =
         const { std::cell::RefCell::new(None) };
+    static OFFLINE_RACK: std::cell::RefCell<Option<OfflineRack>> = const { std::cell::RefCell::new(None) };
     // The instance the host is currently INSIDE (set by the entry guards on
     // Instance). host_load_map reads it: the map is per track, and this is
     // the only way a bare fn-pointer host call can find "its" instance.
@@ -166,16 +167,71 @@ impl Drop for InstGuard {
     }
 }
 
+/// Sample settings indexed in lockstep with the rack PCM.
+#[derive(Clone)]
+pub(crate) struct SamplerAssetEdits {
+    pub loops: Arc<Vec<HostLoop>>,
+    pub trims: Arc<Vec<HostTrim>>,
+    pub envs: Arc<Vec<HostEnv>>,
+}
+
+struct OfflineRack {
+    assets: Arc<Vec<crate::assets::AssetData>>,
+    rate: u32,
+    edits: SamplerAssetEdits,
+}
+
+/// Private script instances run synchronously on the export worker. Their
+/// host callbacks must read that job's rack, not the manager's live table.
+pub(crate) fn with_offline_rack<R>(
+    assets: Arc<Vec<crate::assets::AssetData>>,
+    rate: u32,
+    edits: SamplerAssetEdits,
+    render: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<OfflineRack>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            OFFLINE_RACK.with(|rack| rack.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(OFFLINE_RACK.with(|rack| rack.replace(Some(OfflineRack { assets, rate, edits }))));
+    render()
+}
+
+fn with_asset_table<R>(f: impl FnOnce(&Arc<Vec<crate::assets::AssetData>>, u32) -> R) -> Option<R> {
+    OFFLINE_RACK.with(|rack| {
+        if let Some(rack) = rack.borrow().as_ref() {
+            return Some(f(&rack.assets, rack.rate));
+        }
+        let live = HOST_TABLE.read().ok()?;
+        live.as_ref().map(|(assets, rate)| f(assets, *rate))
+    })
+}
+
+fn host_edit<T: Copy>(
+    id: u32,
+    offline: impl FnOnce(&SamplerAssetEdits) -> &[T],
+    live: &RwLock<Option<Arc<Vec<T>>>>,
+) -> Option<T> {
+    OFFLINE_RACK.with(|rack| {
+        if let Some(rack) = rack.borrow().as_ref() {
+            return offline(&rack.edits).get(id as usize).copied();
+        }
+        let table = live.read().ok()?;
+        table.as_ref()?.get(id as usize).copied()
+    })
+}
+
+fn host_asset_len(id: u32) -> usize {
+    with_asset_table(|assets, _| assets.get(id as usize).map_or(0, |d| d.len())).unwrap_or(0)
+}
+
 /// The published asset table's sample rate in Hz (>= 1), 48 kHz before the
 /// first publish. v454: the single home of the lookup `host_load_loop` and
 /// [`trim_window`] each carried as a private copy.
 fn host_rate() -> f64 {
-    HOST_TABLE
-        .read()
-        .ok()
-        .and_then(|t| t.as_ref().map(|(_, r)| *r))
-        .unwrap_or(48_000)
-        .max(1) as f64
+    with_asset_table(|_, rate| rate).unwrap_or(48_000).max(1) as f64
 }
 
 pub fn set_host_assets(assets: Arc<Vec<crate::assets::AssetData>>, rate: u32) {
@@ -270,10 +326,7 @@ pub fn set_host_envs(envs: Arc<Vec<HostEnv>>) {
 /// voice), a negative time folds to 0, times cap at [`ENV_MAX_MS`],
 /// sustain clamps into 0..=1, an unknown curve id folds to linear (0).
 pub fn env_params(id: u32) -> Option<SynthEnvV1> {
-    let h = {
-        let t = HOST_ENVS.read().ok()?;
-        t.as_ref().and_then(|v| v.get(id as usize)).copied()?
-    };
+    let h = host_edit(id, |edits| &edits.envs, &HOST_ENVS)?;
     let time = |v: Option<f32>| v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, ENV_MAX_MS));
     let mut o = SynthEnvV1::default();
     if let Some(v) = time(h.attack_ms) {
@@ -330,27 +383,13 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     if start.is_null() || end.is_null() {
         return 0;
     }
-    let len = {
-        let Ok(t) = HOST_TABLE.read() else {
-            return 0;
-        };
-        let Some((table, _)) = t.as_ref() else {
-            return 0;
-        };
-        match table.get(id as usize) {
-            Some(d) if (d.len() as f64) >= MIN_LOOP_FRAMES + 1.0 => d.len(),
-            _ => return 0,
-        }
-    };
+    let len = host_asset_len(id);
+    if (len as f64) < MIN_LOOP_FRAMES + 1.0 {
+        return 0;
+    }
     let rate = host_rate();
-    let h = {
-        let Ok(l) = HOST_LOOPS.read() else {
-            return 0;
-        };
-        match l.as_ref().and_then(|v| v.get(id as usize)).copied() {
-            Some(h) if h.on => h,
-            _ => return 0,
-        }
+    let Some(h) = host_edit(id, |edits| &edits.loops, &HOST_LOOPS).filter(|h| h.on) else {
+        return 0;
     };
     let fpm = rate / 1000.0; // frames per millisecond
     let n1 = len as f64 - 1.0; // inclusive last addressable start frame
@@ -400,39 +439,37 @@ extern "C" fn host_load_loop(id: u32, start: *mut f64, end: *mut f64) -> u8 {
 /// vtable field: old scripts never touch it
 /// (`synth_api.rs` APPEND-ONLY law).
 extern "C" fn host_load_loop_xf(id: u32) -> u32 {
-    let l = HOST_LOOPS.read().ok();
-    match l.as_ref().and_then(|t| t.as_ref()).and_then(|v| v.get(id as usize)) {
+    match host_edit(id, |edits| &edits.loops, &HOST_LOOPS) {
         Some(h) if h.on => h.xf_curve as u32,
         _ => 0,
     }
 }
 
 extern "C" fn host_load_asset(id: u32, out: *mut SynthAssetV1) -> u8 {
-    let Ok(t) = HOST_TABLE.read() else {
-        return 0;
-    };
-    let Some((table, rate)) = t.as_ref() else {
-        return 0;
-    };
-    let Some(data) = table.get(id as usize) else {
-        return 0;
-    };
-    if data.is_empty() {
-        return 0;
-    }
-    HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
-    unsafe {
-        (*out).data = data.as_ptr();
-        (*out).len = data.len() as u32;
-        (*out).sample_rate = *rate;
-    }
-    1
+    with_asset_table(|table, rate| {
+        let Some(data) = table.get(id as usize).filter(|d| !d.is_empty()) else {
+            return 0;
+        };
+        HOST_KEEP.with(|k| *k.borrow_mut() = Some(table.clone()));
+        unsafe {
+            (*out).data = data.as_ptr();
+            (*out).len = data.len() as u32;
+            (*out).sample_rate = rate;
+        }
+        1
+    }).unwrap_or(0)
 }
 
 /// v164 (card t_0c73850c): host trampoline for the live N-EDO tuning —
 /// lock-free read of the process-wide atomic (see [`crate::tune`]).
 extern "C" fn host_tune_key(note: u8) -> f64 {
     crate::tune::tune_key(note)
+}
+
+/// v1055 (card t_fbce4948): host trampoline for the live A4 reference —
+/// lock-free read of the process-wide atomic (see [`crate::tune`]).
+extern "C" fn host_a4_hz() -> f64 {
+    crate::tune::get_ref()
 }
 
 /// v190 (card t_22ddd221): the EFFECTIVE attack/tail trim window of
@@ -446,33 +483,40 @@ extern "C" fn host_tune_key(note: u8) -> f64 {
 /// Callers substitute `(0.0, len - 1.0)` — `host_load_loop` does exactly
 /// that to fold the loop region into the window.
 pub fn trim_window(id: u32, len: usize) -> Option<(f64, f64)> {
-    let h = {
-        let Ok(t) = HOST_TRIMS.read() else {
-            return None;
-        };
-        match t.as_ref().and_then(|v| v.get(id as usize)).copied() {
-            Some(h) if h.attack_ms != 0.0 || h.tail_ms != 0.0 => h,
-            _ => return None,
+    let h = host_edit(id, |edits| &edits.trims, &HOST_TRIMS)
+        .filter(|h| h.attack_ms != 0.0 || h.tail_ms != 0.0)?;
+    h.window(len, host_rate())
+}
+
+impl HostTrim {
+    fn window(self, len: usize, rate: f64) -> Option<(f64, f64)> {
+        let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
+        if n1 < MIN_LOOP_FRAMES {
+            return None; // cannot hold the floor window at all
         }
-    };
-    let rate = host_rate();
-    let n1 = len as f64 - 1.0; // same exclusive cap as the loop end
-    if n1 < MIN_LOOP_FRAMES {
-        return None; // cannot hold the floor window at all
+        let fpm = rate / 1000.0;
+        let tail = if self.tail_ms.is_finite() {
+            (self.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
+        } else {
+            0.0
+        };
+        let e = n1 - tail;
+        let atk = if self.attack_ms.is_finite() { (self.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
+        let s = atk.min(e - MIN_LOOP_FRAMES);
+        if s == 0.0 && e == n1 {
+            return None; // the trims folded away: the asset plays untouched
+        }
+        Some((s, e))
     }
-    let fpm = rate / 1000.0;
-    let tail = if h.tail_ms.is_finite() {
-        (h.tail_ms as f64 * fpm).clamp(0.0, n1 - MIN_LOOP_FRAMES)
-    } else {
-        0.0
-    };
-    let e = n1 - tail;
-    let atk = if h.attack_ms.is_finite() { (h.attack_ms as f64 * fpm).max(0.0) } else { 0.0 };
-    let s = atk.min(e - MIN_LOOP_FRAMES);
-    if s == 0.0 && e == n1 {
-        return None; // the trims folded away: the asset plays untouched
+
+    /// Effective (attack skip, tail cut) in ms for the rendered buffer.
+    /// Use the same clamp as the host without waiting for SetProject to
+    /// publish the new buffer on the engine side.
+    pub(crate) fn effective_ms(self, len: usize, rate: f64) -> (f64, f64) {
+        let Some((start, end)) = self.window(len, rate) else { return (0.0, 0.0) };
+        let fpm = rate / 1000.0;
+        (start / fpm, (len as f64 - 1.0 - end) / fpm)
     }
-    Some((s, e))
 }
 
 /// Script-facing query ([`SynthHostV1::load_trim`]): 1 with the clamped
@@ -482,18 +526,10 @@ extern "C" fn host_load_trim(id: u32, start: *mut f64, end: *mut f64) -> u8 {
     if start.is_null() || end.is_null() {
         return 0;
     }
-    let len = {
-        let Ok(t) = HOST_TABLE.read() else {
-            return 0;
-        };
-        let Some((table, _)) = t.as_ref() else {
-            return 0;
-        };
-        match table.get(id as usize) {
-            Some(d) if !d.is_empty() => d.len(),
-            _ => return 0,
-        }
-    };
+    let len = host_asset_len(id);
+    if len == 0 {
+        return 0;
+    }
     match trim_window(id, len) {
         Some((s, e)) => {
             unsafe {
@@ -517,6 +553,7 @@ pub static HOST: SynthHostV1 = SynthHostV1 {
     load_xf: host_load_xf,
     load_loop_xf: host_load_loop_xf,
     load_env: host_load_env,
+    a4_hz: host_a4_hz,
 };
 
 /// v51: hard cap of one track's multi-sample key map (the GUI enforces it
@@ -1009,6 +1046,12 @@ impl Registry {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Set the directory label for a layout-only pin without seeding or rescanning.
+    #[cfg(test)]
+    pub(crate) fn set_dir_for_layout_test(&mut self, dir: PathBuf) {
+        self.dir = dir;
     }
 
     pub fn stems(&self) -> Vec<String> {
@@ -2039,6 +2082,193 @@ mod tests {
             );
         }
         inst.all_off();
+    }
+
+    // ---- v1055 (card t_fbce4948): the A4 reference through the script ABI ----
+
+    /// Guard: the reference atomic is process state — every pin restores it.
+    struct V1055RefGuard(f64);
+    impl V1055RefGuard {
+        fn new() -> Self {
+            Self(crate::tune::get_ref())
+        }
+    }
+    impl Drop for V1055RefGuard {
+        fn drop(&mut self) {
+            crate::tune::set_ref(self.0);
+        }
+    }
+
+    #[test]
+    fn v1055_ref_host_a4hz() {
+        let _g = V1055RefGuard::new();
+        // The vtable answers the live atomic (lock-free, RT-safe).
+        crate::tune::set_ref(432.0);
+        assert_eq!((HOST.a4_hz)().to_bits(), 432.0f64.to_bits());
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        assert_eq!((HOST.a4_hz)().to_bits(), 440.0f64.to_bits());
+        // The field is a plain extern "C" fn pointer — callable as one.
+        let f: extern "C" fn() -> f64 = HOST.a4_hz;
+        crate::tune::set_ref(415.0);
+        assert_eq!(f().to_bits(), 415.0f64.to_bits());
+    }
+
+    /// v1055 (card t_fbce4948): every bundled oscillator formula takes
+    /// the reference from the host vtable — no bare 440 in a runtime
+    /// pitch path. Positive needle AND the old shape's absence per file
+    /// (needles concat!-split; both polarities sabotage-proved).
+    #[test]
+    fn v1055_ref_script_formula_sites() {
+        let pad = include_str!("../synths/pad.rs");
+        assert!(
+            pad.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "pad formula rewired"
+        );
+        assert!(
+            !pad.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "pad kept a bare 440 base"
+        );
+        let fm = include_str!("../synths/fm.rs");
+        assert!(
+            fm.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "fm formula rewired"
+        );
+        assert!(
+            !fm.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "fm kept a bare 440 base"
+        );
+        let additive = include_str!("../synths/additive.rs");
+        assert!(
+            additive.contains(concat!("v.freq = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "additive formula rewired"
+        );
+        assert!(
+            additive.contains(concat!("k as f64 * slooper_", "a4_hz()")),
+            "additive formant reference follows the A4 reference"
+        );
+        assert!(
+            !additive.contains(concat!("v.freq = 440.0 ", "* (2.0f64).powf((slooper_vnote")),
+            "additive kept a bare 440 base"
+        );
+        assert!(
+            !additive.contains(concat!("k as f64 * ", "440.0")),
+            "additive formant kept 440"
+        );
+        let pluck = include_str!("../synths/pluck.rs");
+        assert!(
+            pluck.contains(concat!("let f = slooper_", "a4_hz()")),
+            "pluck formula rewired"
+        );
+        assert!(
+            !pluck.contains(concat!("let f = ", "440.0f64")),
+            "pluck kept a bare 440 base"
+        );
+        let drums = include_str!("../synths/drums.rs");
+        assert!(
+            drums.contains(concat!(
+                "slooper_a4_hz() ",
+                "* (2.0f64).powf((slooper_vnote(note) - 60.0 - 24.0)"
+            )),
+            "drums tom formula rewired"
+        );
+        assert!(
+            !drums.contains(concat!("(440.0 ", "* (2.0f64).powf((slooper_vnote(note) - 60.0 - 24.0)")),
+            "drums kept a bare 440 base"
+        );
+        let tri = include_str!("../synths/tri_osc.rs");
+        assert!(
+            tri.contains(concat!("last_freq: slooper_", "a4_hz()")),
+            "tri_osc glide origin rewired"
+        );
+        assert!(
+            tri.contains(concat!("v.target = slooper_a4_hz() ", "* (2.0f64).powf((slooper_vnote")),
+            "tri_osc target rewired"
+        );
+        assert!(
+            !tri.contains(concat!("last_freq: ", "440.0")),
+            "tri_osc kept 440 glide origin"
+        );
+        assert!(
+            !tri.contains(concat!("v.target = ", "440.0 * (2.0f64).powf((slooper_vnote")),
+            "tri_osc kept a bare 440 base"
+        );
+    }
+
+    /// v1055 (card t_fbce4948, AC): a non-default reference measurably
+    /// shifts pitch — the native synth's MIDI-69 fundamental lands at
+    /// the configured A4 (432 Hz here), NOT the 440 grid. Measured with
+    /// the v332 Goertzel tooling on a real rendered note.
+    #[test]
+    fn v1055_ref_native_synth_432hz() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let _g = V1055RefGuard::new();
+        let tune_back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v1055ref");
+        let inst = reg
+            .create_instance("pad", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("pad instance — errors: {:?}", reg.errors()));
+        let desc = reg.desc("pad").unwrap().clone();
+        let mut p = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            p[k] = pd.default;
+        }
+        let sr = 48_000.0f64;
+        let render = |note: u8| -> Vec<f32> {
+            inst.all_off();
+            inst.note_on(0, note, 110);
+            let n = (0.30 * sr) as usize;
+            let mut out = vec![0.0f32; n];
+            let mut at = 0usize;
+            while at < n {
+                let end = (at + 1024).min(n);
+                let mut blk = vec![0.0f32; end - at];
+                unsafe { inst.process_into(&mut blk, &p) };
+                out[at..end].copy_from_slice(&blk);
+                at = end;
+            }
+            inst.note_off(0, note);
+            out
+        };
+        let a = (0.06 * sr) as usize;
+        let b = (0.28 * sr) as usize;
+        let rms_of = |out: &Vec<f32>| -> f64 {
+            (a..b).map(|i| out[i] as f64 * out[i] as f64).sum::<f64>() / (b - a) as f64
+        };
+        // CONTROL at the default reference: MIDI 69 reads ~0 cents rel A4.
+        crate::tune::set_ref(crate::tune::A4_DEFAULT_HZ);
+        let out = render(69);
+        assert!(rms_of(&out) > 1e-6, "default ref: pad must make sound");
+        let (est, score) = v332_dominant_cents(&out, sr, a, b, 440.0);
+        let floor = v332_floor_power(&out, sr, a, b, 440.0);
+        assert!(score >= 3.0 * floor, "default ref: no dominant line at 440");
+        assert!(est.abs() <= 15.0, "default ref: MIDI 69 read {est:.1} c rel 440");
+        // THE AC: reference 432 -> the same key sounds 432 Hz
+        // (= 12·log2(432/440) ≈ -31.77 cents relative to the 440 grid).
+        crate::tune::set_ref(432.0);
+        let want = 1200.0 * (432.0f64 / 440.0).log2();
+        let out = render(69);
+        assert!(rms_of(&out) > 1e-6, "ref 432: pad must make sound");
+        let (est, score) = v332_dominant_cents(&out, sr, a, b, 432.0);
+        let floor = v332_floor_power(&out, sr, a, b, 432.0);
+        eprintln!(
+            "v1055 ref432 note 69: dom {est:.1} c (want {want:.1} rel 440) ratio {:.1}",
+            score / floor.max(1e-30)
+        );
+        assert!(score >= 3.0 * floor, "ref 432: no dominant line at 432 Hz");
+        assert!(
+            (est - want).abs() <= 15.0,
+            "ref 432: MIDI 69 fundamental {est:.1} c rel 440 = {:.1} Hz, \
+             want 432 Hz ({want:.1} c)",
+            440.0 * (2.0f64).powf(est / 1200.0)
+        );
+        assert!(
+            est.abs() > 15.0,
+            "ref 432: the render must NOT sit on the 440 grid (read {est:.1} c)"
+        );
+        crate::tune::set(tune_back.0, tune_back.1);
     }
 
     /// v404 (card t_e2e79ccf): one piano note rendered to 0.30 s.

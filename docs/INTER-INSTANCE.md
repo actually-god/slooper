@@ -400,6 +400,25 @@ behind the § 6.3 toggle. External clients appear ONLY as dimmed edge
 endpoint labels (Reading A's neighborhood view). No new dependencies —
 egui painter primitives only.
 
+**Law 9.3a — signal flows left to right (AMENDS 9.3; card `t_908518ec`,
+v1063).** User, 2026-12-17, exact words: *"the routing graph should have its
+inputs displayed to the left of all slooper instances, and outputs to the
+right, to make it more clear to read and easy to adjust."* The "one vertical
+column per node" rule of 9.3 is OVERRULED for the DEVICE group only, which
+is no longer one block at the far right:
+- Every node (instance or device) keeps INPUT ports on its LEFT edge and
+  OUTPUT ports on its RIGHT edge (anchor + text alignment; unchanged).
+- Instance columns sit in the middle, Self first (unchanged).
+- A DEVICE column that is a SOURCE (more output ports than input ports:
+  capture endpoints, MIDI keyboards) is placed LEFT of all slooper
+  instances; every other device (SINK, or a mixed interface with
+  inputs >= outputs) is placed RIGHT of all instances. Each group is
+  separated from the instances by the usual seam (twice `COL_GAP`).
+- Wires therefore run left to right for the normal chain
+  source -> instance(s) -> sink; stubs, tooltips, legend, the MIDI toggle
+  and the connected / all-slots filters are unchanged. No new geometry
+  constants. Pins: `v1063_igraph_*`.
+
 **Law 9.4 — read-only.** No disconnect/reconnect actions in v1 (§ 3).
 Edge clicks do nothing beyond hover info; if the operator later wants
 editing, it is a new card.

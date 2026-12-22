@@ -96,9 +96,12 @@ On Windows the same works with `curl.exe` in PowerShell.
 - **Bounded**: at most 8 live connections and 16 queued commands (full
   queue → JSON-RPC `-32001`); a call whose result hasn't reached the app's
   frame loop within 5 s gets `-32002`. Neither hangs the app or the client.
-- **The DAW never dies for an agent bug**: every tool runs inside a panic
-  firewall (`-32000`, server keeps serving) and touches app state only on
-  the UI frame loop, through the same setter seams the GUI uses.
+- **A panicking tool does not kill the DAW**: every tool runs inside a
+  panic firewall (`-32000`, server keeps serving; the app's abort-on-panic
+  hook stands down only inside it) and touches app state only on the UI
+  frame loop, through the same setter seams the GUI uses. The firewall does
+  not roll back: a tool that panicked mid-write can leave that one change
+  half-applied, so re-read state after a `-32000`.
 - **Read-only latch**: while ticked, write tools answer JSON-RPC error
   `-32003` until you untick it.
 
@@ -357,7 +360,7 @@ the index completes. File imports stay synchronous (decode is fast).
 | `path` | string | no | rack file path (must be inside a rack folder) |
 
 #### `assets.assign`
-*write, not idempotent.* The rack-drag drop seams as a direct call. target=“sampler”: becomes the bound script synth's asset (needs a script synth on the track). target=“keymap”: adds a sampler key-map slot (C3, the “no samples mapped” drop zone). target=“pad” (+ pad: N): the drum kit pad sound (the per-pad “wav” button seam). target=“channel” (+ optional lane, pos in samples): places the asset as a clip on the arrange grid (the lane-strip drop contract). Source = `asset` (table id) or `path` (imported first via the same seam). Mixer values are MIDI-range ints 0..=127; asset ids are table indices.
+*write, not idempotent.* The rack-drag drop seams as a direct call. target=“sampler”: becomes the bound script synth's asset (needs a script synth on the track). target=“keymap”: adds a sampler key-map slot (C3, the “no samples mapped” drop zone). target=“pad” (+ pad: N): the drum kit pad sound (the pad-row file-drop seam). target=“channel” (+ optional lane, pos in samples): places the asset as a clip on the arrange grid (the lane-strip drop contract). Source = `asset` (table id) or `path` (imported first via the same seam). Mixer values are MIDI-range ints 0..=127; asset ids are table indices.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -843,6 +846,7 @@ The response carries `xruns`, `midi_drops`, `blocks`, `sample_rate`, `block_fram
 
 ## See also
 
+- [docs/SCRIPTING.md](SCRIPTING.md) — `.slscript` automation over these same tools, with an agent prompt skeleton.
 - [docs/MCP-DESIGN.md](MCP-DESIGN.md) — the internal architecture and its
   decision list (transport, threading, threat model).
 - [docs/AGENT-GUIDE.md](AGENT-GUIDE.md) — the code-level map of the repo.

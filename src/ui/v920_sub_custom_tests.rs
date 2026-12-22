@@ -2,15 +2,13 @@
 //! pick (MCP settings.set + project load), and the custom quantize/snap
 //! grid rides the project file.
 use super::*;
+use crate::mcp::testkit::structured;
+use serde_json::json;
 
-fn sub_cfg(app: &App, name: &str, steps: u32) -> Config {
-    let mut cfg = app.config_snapshot();
-    match name {
-        "q_sub" => cfg.q_sub = steps,
-        "snap_sub" => cfg.snap_sub = steps,
-        _ => cfg.auto_snap_sub = steps,
-    }
-    cfg
+fn write_sub(app: &mut App, name: &str, steps: u32) {
+    let reply = structured(app, "settings.set", json!({"name": name, "value": steps}));
+    assert_eq!(reply["applied"], "live");
+    assert_eq!(reply["value"], steps);
 }
 
 #[test]
@@ -20,13 +18,15 @@ fn v920_mcp_sub_write_clears_custom_pick() {
     app.q_custom = Some(7);
     app.snap_custom = Some(13);
     app.auto_snap_custom = Some(7);
-    let before = app.q_denom();
-    assert_eq!(before, 7);
-    for (name, steps) in [("q_sub", 2u32), ("snap_sub", 2), ("auto_snap_sub", 2)] {
-        let cfg = sub_cfg(&app, name, steps);
-        app.mcp_apply_setting(name, &cfg).unwrap();
+    app.open_auto_editor(None);
+    assert_eq!(app.q_denom(), 7);
+    assert_eq!(app.auto_edit.as_ref().unwrap().snap_denom(), 7);
+    for name in ["q_sub", "snap_sub", "auto_snap_sub"] {
+        write_sub(&mut app, name, 2);
     }
     assert_eq!((app.q_custom, app.snap_custom, app.auto_snap_custom), (None, None, None));
+    assert_eq!(app.auto_edit.as_ref().unwrap().snap_denom(), quantize::denom_of_steps(2),
+        "the open automation editor uses the written grid immediately");
     assert_eq!(app.q_denom(), quantize::denom_of_steps(2), "the written row is the EFFECTIVE grid");
     assert_eq!(app.snap_denom(), quantize::denom_of_steps(2));
     assert_eq!(app.snap_custom_presets, vec![7, 13], "the shared list is untouched");
@@ -38,8 +38,7 @@ fn v920_mcp_sub_write_leaves_other_selectors_alone() {
     app.snap_custom_presets = vec![7, 13];
     app.q_custom = Some(7);
     app.snap_custom = Some(13);
-    let cfg = sub_cfg(&app, "q_sub", 2);
-    app.mcp_apply_setting("q_sub", &cfg).unwrap();
+    write_sub(&mut app, "q_sub", 2);
     assert_eq!(app.q_custom, None);
     assert_eq!(app.snap_custom, Some(13), "only the matching selector drops its pick");
 }

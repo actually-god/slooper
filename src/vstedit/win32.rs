@@ -85,7 +85,6 @@ use crate::vsthost::Vst2Handle;
 
 /// VST2 editor opcodes (aeff.h / vestige.h, cross-checked against the
 /// vendored vst2 crate's OpCode enum).
-const EFF_EDIT_GET_RECT: i32 = 13;
 const EFF_EDIT_OPEN: i32 = 14;
 const EFF_EDIT_CLOSE: i32 = 15;
 const EFF_EDIT_IDLE: i32 = 19;
@@ -93,16 +92,6 @@ const EFF_EDIT_IDLE: i32 = 19;
 // VST2.4 editor resize negotiation (aeff.h).
 const EFF_EDIT_CAN_SIZE: i32 = 79;
 const EFF_EDIT_SIZE: i32 = 80;
-
-/// `ERect` from the VST2 SDK: four 16-bit screen coordinates.
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct ERect {
-    top: i16,
-    left: i16,
-    bottom: i16,
-    right: i16,
-}
 
 /// Distinctive container background (COLORREF 0x00BBGGRR of RGB(42,22,180)
 /// — the X twin's `0x2A16B4`). The "did the plugin paint?" probe compares
@@ -1054,36 +1043,6 @@ fn lock_wm_size(win: HWND, size: Option<(i32, i32)>) {
 
 // ----------------------------------------------------------------- VST2 core
 
-/// Query the plugin's preferred editor size via `effEditGetRect`.
-pub fn edit_rect(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let mut rect: *mut ERect = ptr::null_mut();
-    handle.dispatch(
-        EFF_EDIT_GET_RECT,
-        0,
-        0,
-        &mut rect as *mut *mut ERect as *mut c_void,
-        0.0,
-    );
-    if rect.is_null() {
-        return None;
-    }
-    let r = unsafe { *rect };
-    let w = (r.right as i32 - r.left as i32).max(0);
-    let h = (r.bottom as i32 - r.top as i32).max(0);
-    if w > 0 && h > 0 {
-        Some((w, h))
-    } else {
-        None
-    }
-}
-
-/// `edit_rect` under the loader lock (every GUI-thread AEffect call
-/// serializes with instantiation through it).
-fn edit_rect_locked(handle: &Vst2Handle) -> Option<(i32, i32)> {
-    let _loader = crate::vsthost::vst_loader_lock();
-    edit_rect(handle)
-}
-
 /// Shared state between an `EditorWindow` handle and its `Editor` running
 /// on the VST GUI thread.
 #[derive(Clone)]
@@ -1105,6 +1064,7 @@ struct Shared {
 }
 
 use super::SharedPatch;
+use super::{edit_rect_locked, id_cell_index, route_param_edits3};
 
 impl Shared {
     fn new() -> Self {
@@ -1660,6 +1620,8 @@ struct Editor3 {
     /// The shadow instance, owned by the GUI thread. `Option` so
     /// teardown can retire it under the loader lock exactly once.
     plugin: Option<vst3_host::Plugin>,
+    /// A refused seed permits parameter edits, but never a replacement chunk.
+    state_untrusted: bool,
     /// v36: `Some(size)` while the frame is pinned.
     fixed: Option<(i32, i32)>,
     /// VST3 parameter ids in `VstParams`-cell order.
@@ -1797,32 +1759,6 @@ pub fn mutate_shadow_model(hwnd: u64, cell: usize, v: f32) {
     })
 }
 
-/// v233 (OPT-R2 sweep #3): the `id → cell` index [`route_param_edits3`]
-/// consults. Build ONCE per editor; duplicate ids keep `Vec::position`
-/// semantics (FIRST occurrence wins). Identical to the X twin.
-pub(crate) fn id_cell_index(ids: &[u32]) -> std::collections::HashMap<u32, usize> {
-    let mut m = std::collections::HashMap::with_capacity(ids.len());
-    for (cell, &id) in ids.iter().enumerate() {
-        m.entry(id).or_insert(cell);
-    }
-    m
-}
-
-/// The host half of VST3 editor→sound sync (identical to the X twin —
-/// this is plugin logic, not window logic). `id_cells` is the
-/// [`id_cell_index`] of the editor's `ids`.
-pub(crate) fn route_param_edits3(
-    changes: Vec<(u32, f64)>,
-    id_cells: &std::collections::HashMap<u32, usize>,
-    params: &crate::vsthost::VstParams,
-) {
-    for (id, value) in changes {
-        if let Some(&cell) = id_cells.get(&id) {
-            params.set(cell, value as f32);
-        }
-    }
-}
-
 /// Advance every open VST3 editor one step; called by `pump_editors` on
 /// the shared GUI-thread cadence.
 fn pump_vst3_editors() {
@@ -1905,18 +1841,8 @@ unsafe fn make_editor3(
             }
         }
     };
-    // v20: restore the live instance's state chunk FIRST when it has one,
-    // then layer the cell mirror on top. A refused chunk degrades to
-    // cell-only priming.
-    if let Some(bytes) = &state {
-        if let Err(e) = plugin.load_state(bytes) {
-            if dbg {
-                eprintln!(
-                    "[vstedit3] {title}: shadow load_state refused ({e}) — cell priming only"
-                );
-            }
-        }
-    }
+    // Restore the sounding chunk first, then layer the live cells on top.
+    let state_untrusted = super::restore_shadow_state(&mut plugin, state.as_deref(), &title);
     // Prime from the sounding instance BEFORE the view exists, so the
     // editor paints its real current state, and adopt the preferred size.
     for (id, v) in &initial {
@@ -1973,6 +1899,7 @@ unsafe fn make_editor3(
     let id_cells = id_cell_index(&ids);
     Some(Editor3 {
         plugin: Some(plugin),
+        state_untrusted,
         fixed: None,
         ids,
         id_cells,
@@ -2160,7 +2087,7 @@ impl Editor3 {
                         // beat (the sticky gate serialized MB-sized
                         // states forever after one touch; the X twin
                         // carries the full comment).
-                        if self.harvest.due() {
+                        if !self.state_untrusted && self.harvest.due() {
                             if let Ok(bytes) = plugin.save_state() {
                                 if let Ok(mut cell) = self.shared.state.lock() {
                                     *cell = Some(bytes);
@@ -2215,17 +2142,14 @@ impl Editor3 {
         let _ = SetWindowPos(self.win, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     }
 
-    /// v20/v22: serialize a shadow's component state into `shared.state`
-    /// — silent-block flush first, then `save_state` (the full PROBE FACT
-    /// rationale lives on the X twin; identical reasoning, OS-independent).
-    fn harvest3(
+    /// Flush trusted state through silent audio before saving (v20): some
+    /// plugins do not include host-set parameter values until processing.
+    fn save_harvest_chunk(
         p: &mut vst3_host::Plugin,
         sr: u32,
         dbg: bool,
         title: &str,
-        shared: &Shared,
-        edited: &std::collections::HashSet<u32>,
-    ) {
+    ) -> Option<Vec<u8>> {
         if let Err(e) = p.start_processing() {
             if dbg {
                 eprintln!("[vstedit3] {title}: state-flush start failed: {e}");
@@ -2246,38 +2170,33 @@ impl Editor3 {
             let _ = p.stop_processing();
         }
         match p.save_state() {
-            Ok(bytes) => {
-                let all = p
-                    .get_parameters()
-                    .ok()
-                    .map(|v| v.into_iter().map(|x| (x.id, x.value)));
-                super::commit_harvest(&shared.state, &shared.params, bytes, all, edited);
-            }
+            Ok(bytes) => Some(bytes),
             Err(e) => {
                 if dbg {
                     eprintln!("[vstedit3] {title}: save_state failed: {e}");
                 }
+                None
             }
         }
     }
 
-    /// v20/v22: harvest the shadow's chunk (see [`Self::harvest3`]).
-    /// v221: the STICKY gate half (`is_changed`) — periodic saves commit
-    /// only the pending half (X twin: the flush + param snapshot here is
-    /// the only path that lands host-set values in the chunk, v20).
+    /// Harvest on close even if the live snapshot already ran (v221).
+    /// A refused shadow can hand off edited parameters, never its chunk.
     fn harvest(&mut self) {
         if !self.harvest.is_changed() {
             return;
         }
         if let Some(p) = self.plugin.as_mut() {
-            Self::harvest3(
-                p,
-                self.sr,
-                self.dbg,
-                &self.title,
-                &self.shared,
-                &self.edited,
-            );
+            let bytes = if self.state_untrusted {
+                None
+            } else {
+                Self::save_harvest_chunk(p, self.sr, self.dbg, &self.title)
+            };
+            if bytes.is_none() && !self.state_untrusted {
+                return; // preserve the last live snapshot if a trusted save fails
+            }
+            let all = p.get_parameters().ok().map(|v| v.into_iter().map(|x| (x.id, x.value)));
+            super::commit_harvest(&self.shared.state, &self.shared.params, bytes, all, &self.edited);
         }
     }
 

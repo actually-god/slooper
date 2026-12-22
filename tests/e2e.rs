@@ -2477,9 +2477,10 @@ fn v23_probe_child_dies_instead_of_the_host() {
     let wolf = std::path::Path::new(&home).join(".vst3/wolf-shaper.vst3");
     if wolf.is_dir() {
         let st = v23_probe_child(&wolf, "V3");
-        // Exit 2 = did not load in the child = NOT an editor verdict; that
-        // is a skip, a crash-or-hang verdict against a healthy editor is a
-        // test failure.
+        // probe_child exit contract (vstedit/mod.rs probe_exit milestones):
+        // 0 = editor healthy, 2 = the plugin FAILED TO LOAD in the child.
+        // Exit 2 is a skip ONLY because a load failure is not an editor
+        // verdict; any other status (crash, signal, hang) is a failure.
         if st.code() != Some(2) {
             assert!(
                 st.success(),
@@ -5715,7 +5716,9 @@ fn e2e_v295_held_audition_swap_kills_old_pitch() {
 // registry entries into the REAL data dir (the manager thread reads the
 // env at bring-up; set_var while manager threads run would race) — the
 // entries are pid-keyed, atomic and swept by the next instance's startup
-// sweep, and no shipped build reads them until IGRAPH-2 lands.
+// sweep. The shipped build reads them too: the JACK idle tick gates the
+// registry read on `igraph::graph_read_due` (audio/jack.rs), and the
+// routing-graph window renders the result (ui.rs -> igraph_view::window).
 
 #[test]
 fn v298_igraph_live_sibling_detection_and_edges() {

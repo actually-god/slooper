@@ -19,6 +19,10 @@
 // Param metadata renders `shape` as a label picker and units on sliders.
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use level_history::{DbPlot, History, PeakCapture, Peaks, Rgba};
+
 const NPARAMS: usize = 9;
 const P_RATE: usize = 0; //  0.05..40 Hz gate rate (song: cycles/beat)
 const P_SHAPE: usize = 1; // 0 sine 1 tri 2 pulse 3 pluck 4 random
@@ -31,6 +35,32 @@ const P_SPREAD: usize = 7; // 0..1 R-rail phase offset (x0.5 cycles)
 const P_HOST: usize = 8; //  0 free clock / 1 host song phase (tier 6)
 
 struct St {
+    dsp: Dsp,
+    capture: PeakCapture,
+    viz: VizReadback,
+}
+
+struct VizReadback {
+    history: History,
+    // Low 32 bits: L phase. High 32: current sample-and-hold value.
+    // One store keeps the cursor and the displayed random cycle coherent.
+    phase_and_random: AtomicU64,
+}
+
+impl VizReadback {
+    fn record(&self, capture: &mut PeakCapture, phase_and_random: Option<(f64, f64)>, l: f32, r: f32) {
+        capture.record(&self.history, || {
+            let (phase, random) = phase_and_random.unwrap_or((f64::NAN, 1.0));
+            self.phase_and_random.store(
+                u64::from((phase as f32).to_bits()) | (u64::from((random as f32).to_bits()) << 32),
+                Relaxed,
+            );
+            Peaks { output: l.abs().max(r.abs()), ..Peaks::default() }
+        });
+    }
+}
+
+struct Dsp {
     sr: f64,
     phase: f64,
     gate: f64,
@@ -61,24 +91,28 @@ struct St {
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     Box::into_raw(Box::new(St {
-        sr,
-        phase: 0.0,
-        gate: 1.0,
-        gate_r: 1.0,
-        rng: 0x2545_F491,
-        rnd: 1.0,
-        last_shape: -999,
-        sync_beats: 0.0,
-        sync_bps: 0.0,
-        sync_playing: false,
-        sync_in: 0,
-        sync_ready: false,
-        last_cyc: f64::MIN,
-        k_smooth: f64::NAN,
-        c_a: 0.5,
-        c_r: 0.5,
-        k_rate: f64::NAN,
-        rate_inc: 0.0,
+        dsp: Dsp {
+            sr,
+            phase: 0.0,
+            gate: 1.0,
+            gate_r: 1.0,
+            rng: 0x2545_F491,
+            rnd: 1.0,
+            last_shape: -999,
+            sync_beats: 0.0,
+            sync_bps: 0.0,
+            sync_playing: false,
+            sync_in: 0,
+            sync_ready: false,
+            last_cyc: f64::MIN,
+            k_smooth: f64::NAN,
+            c_a: 0.5,
+            c_r: 0.5,
+            k_rate: f64::NAN,
+            rate_inc: 0.0,
+        },
+        capture: PeakCapture::new(sr),
+        viz: VizReadback { history: History::new(), phase_and_random: AtomicU64::new(u64::from(f32::NAN.to_bits())) },
     })) as *mut core::ffi::c_void
 }
 
@@ -94,7 +128,7 @@ extern "C" fn set_sync(state: *mut core::ffi::c_void, sync: *const SyncInfoV1) {
     if state.is_null() || sync.is_null() {
         return;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let s = unsafe { &mut (*state.cast::<St>()).dsp };
     let sy = unsafe { &*sync };
     if sy.abi == SLOOPER_SYNC_ABI && sy.sample_rate > 0.0 {
         s.sync_beats = if sy.pos_beats.is_finite() && sy.pos_beats >= 0.0 {
@@ -174,7 +208,9 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let state = state.cast::<St>();
+    // The GUI borrows only viz. Do not create a mutable reference to St.
+    let (s, capture, viz) = unsafe { (&mut (*state).dsp, &mut (*state).capture, &(*state).viz) };
     let rate = unsafe { *params.add(P_RATE) } as f64;
     let shape = (unsafe { *params.add(P_SHAPE) } as f64).round() as i32;
     let width = unsafe { *params.add(P_WIDTH) } as f64;
@@ -195,6 +231,7 @@ extern "C" fn process_st(
             0.0
         };
         unsafe { *out_r = yr };
+        viz.record(capture, None, 0.0, yr);
         return 0.0;
     }
     let x = l as f64;
@@ -279,12 +316,14 @@ extern "C" fn process_st(
 
     let ol = x * (1.0 - mix + mix * s.gate) * out;
     let or = xr * (1.0 - mix + mix * s.gate_r) * out;
-    if !ol.is_finite() || !or.is_finite() {
-        unsafe { *out_r = 0.0 };
-        return 0.0;
-    }
-    unsafe { *out_r = (or.clamp(-4.0, 4.0)) as f32 };
-    (ol.clamp(-4.0, 4.0)) as f32
+    let (yl, yr) = if !ol.is_finite() || !or.is_finite() {
+        (0.0, 0.0)
+    } else {
+        ((ol.clamp(-4.0, 4.0)) as f32, (or.clamp(-4.0, 4.0)) as f32)
+    };
+    unsafe { *out_r = yr };
+    viz.record(capture, Some((p, s.rnd)), yl, yr);
+    yl
 }
 
 static PARAMS: [EffectParamV1; NPARAMS] = [
@@ -369,4 +408,113 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+// Read-only visualizer, using the compressor's dark-canvas trace palette.
+// Opaque contrast vs KIT_BG, stock dark and stock light panels, respectively.
+const AXIS: Rgba = rgb(126, 133, 151);   // 4.86 / 4.67 / 3.48 : 1
+const LEFT: Rgba = rgb(93, 142, 192);    // 5.20 / 5.00 / 3.24 : 1
+const RIGHT: Rgba = rgb(157, 117, 190);  // 4.89 / 4.69 / 3.46 : 1
+const CURSOR: Rgba = rgb(169, 126, 49);  // 4.88 / 4.69 / 3.46 : 1
+const OUTPUT: Rgba = rgb(126, 149, 120); // 5.51 / 5.30 / 3.06 : 1
+const GRID: Rgba = rgb(104, 112, 129);   // 3.61 / 3.46 / 4.68 : 1
+
+const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<VizReadback>())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // The bridge keeps the audio instance alive through this callback.
+    let viz = *unsafe { Box::from_raw(gui.cast::<*const VizReadback>()) };
+    if let Some(viz) = unsafe { viz.as_ref() } {
+        viz.history.set_open(false);
+    }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (viz, frame, api) = unsafe { (&(*state.cast::<St>()).viz, &*frame, &*api) };
+    unsafe { *gui.cast::<*const VizReadback>() = viz; }
+    viz.history.set_open(true);
+
+    let [left, right, top, bottom] = [44.0, frame.width - 12.0, 33.0, 101.0];
+    let [out_top, out_bottom] = [146.0, frame.height - 21.0];
+    let w = right - left;
+    let Some(target) = DbPlot::new([left, top, w, bottom - top], [0.0, 1.0]) else { return; };
+    let Some(output) = DbPlot::new([left, out_top, w, out_bottom - out_top], [-60.0, 0.0]) else { return; };
+
+    caption(api, 10.0, 14.0, 0, AXIS, c"Gate target");
+    caption(api, 91.0, 14.0, 0, LEFT, c"L");
+    caption(api, 110.0, 14.0, 0, RIGHT, c"R");
+    caption(api, 129.0, 14.0, 0, CURSOR, c"Playhead");
+    caption(api, left - 7.0, top, 2, AXIS, c"Open");
+    caption(api, left - 7.0, bottom, 2, AXIS, c"Shut");
+    caption(api, left, bottom + 12.0, 0, AXIS, c"0%");
+    caption(api, right, bottom + 12.0, 2, AXIS, c"1 cycle");
+    target.draw_grid(api, [4, 1], GRID);
+
+    // Live control values define the target preview. The cursor is the
+    // already phase-offset L clock from DSP, not a second GUI oscillator.
+    let shape = (api.get_param)(api.ctx, P_SHAPE as u32).round() as i32;
+    let width = f64::from((api.get_param)(api.ctx, P_WIDTH as u32)).clamp(0.02, 1.0);
+    let spread = f64::from((api.get_param)(api.ctx, P_SPREAD as u32)).clamp(0.0, 1.0);
+    let frames = viz.history.snapshot();
+    // The first new-session bucket is the freshness marker. Its publication
+    // follows the phase store, and a racing GUI read can only see newer audio.
+    let (phase, random) = if frames.is_empty() {
+        (f32::NAN, 1.0)
+    } else {
+        let packed = viz.phase_and_random.load(Relaxed);
+        (f32::from_bits(packed as u32), f64::from(f32::from_bits((packed >> 32) as u32)))
+    };
+    if width.is_finite() && spread.is_finite() {
+        for (offset, [r, g, b, a], stroke) in [(spread * 0.5, RIGHT, 2.8), (0.0, LEFT, 1.4)] {
+            const STEPS: usize = 128;
+            let mut xy = [0.0; 2 * (STEPS + 1)];
+            for (i, point) in xy.chunks_exact_mut(2).enumerate() {
+                let x = i as f32 / STEPS as f32;
+                // The right endpoint shows the end of this cycle, not the
+                // start of the next one (notably for pulse, pluck and random).
+                let p = (f64::from(x).min(1.0 - f64::EPSILON) + offset).fract();
+                point[0] = left + w * x;
+                point[1] = bottom - (bottom - top) * shape_at(shape, p, width, random) as f32;
+            }
+            (api.polyline)(api.ctx, xy.as_ptr(), (STEPS + 1) as u32, 0, stroke, r, g, b, a);
+        }
+    }
+    if phase.is_finite() {
+        let x = left + w * phase.clamp(0.0, 1.0);
+        let [r, g, b, a] = CURSOR;
+        (api.line)(api.ctx, x, top, x, bottom, 1.8, r, g, b, a);
+    }
+
+    caption(api, 10.0, 128.0, 0, OUTPUT, c"Output peak (dBFS)");
+    caption(api, left - 7.0, out_top, 2, AXIS, c"0");
+    caption(api, left - 7.0, out_bottom, 2, AXIS, c"-60");
+    caption(api, left, out_bottom + 11.0, 0, AXIS, c"3 s ago");
+    caption(api, right, out_bottom + 11.0, 2, AXIS, c"Now");
+    output.draw_grid(api, [3, 3], GRID);
+    output.draw_history(api, &frames, [None, Some(OUTPUT), None, None]);
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 224.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }

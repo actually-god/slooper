@@ -30,16 +30,53 @@ fn mark_scanned(app: &mut App, entries: Vec<crate::vsthost::VstEntry>) {
     app.vst_scan = entries;
 }
 
+/// Quiesce the ONE shared plugin GUI lane before a pin starts its clock.
+///
+/// Root cause of the full-suite flake (t_46b72cd4): `instrument.list` /
+/// `instrument.bind` call `ensure_plugin_scan`, which queues a `scan_async`
+/// job over the REAL system plugin folders (`/usr/lib/vst3`, `/usr/lib/clap`
+/// ... are absolute, so the HOME sandbox cannot hide them) on the single
+/// `vst2-gui` thread. A sibling pin that ends with that scan still running
+/// leaves the whole backlog (dlopen + instantiate of every installed plugin,
+/// seconds on a loaded host) ahead of the NEXT pin's async bind, and the
+/// bind's 5 s pump budget silently measured somebody else's scan. A no-op
+/// job posted behind the backlog returns exactly when the lane is free, so
+/// the pump budget below measures only this pin's own bind. Bounded: a lane
+/// that never drains fails loudly instead of hanging the suite.
+fn settle_gui_lane() {
+    let t0 = std::time::Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::vsthost::post(move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(120))
+        .expect("the vst2-gui lane never drained its backlog (a stuck leaked scan?)");
+    eprintln!("[v315] vst2-gui lane settled after {} ms", t0.elapsed().as_millis());
+}
+
 /// Pump the async plugin loaders to a verdict (the test rig's own pump).
+/// Settles the shared GUI lane FIRST: the bind job is already queued ahead
+/// of the settle marker, so returning from the settle means the load ran.
 fn pump_vst(app: &mut App) {
-    for _ in 0..200 {
+    pump_vst_polls(app, 200);
+}
+
+/// [`pump_vst`] with an explicit poll budget (25 ms each) AFTER the settle.
+fn pump_vst_polls(app: &mut App, polls: usize) {
+    settle_gui_lane();
+    assert!(pump_vst_n(app, polls), "async synth bind never landed");
+}
+
+/// `n` x 25 ms polls of the async loaders; true once every slot drained.
+fn pump_vst_n(app: &mut App, n: usize) -> bool {
+    for _ in 0..n {
         app.poll_vst_opens();
         if app.vst_synth_open.iter().all(|s| s.is_none()) {
-            return;
+            return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    panic!("async synth bind never landed");
+    false
 }
 
 fn row(app: &mut App, t: usize) -> serde_json::Value {
@@ -171,6 +208,23 @@ fn v315_plugin_binding_loads_async() {
     let u = structured(&mut app, "instrument.unbind", json!({"track": 0}));
     assert_eq!(u["status"], "unbound");
     assert_eq!(u["instrument"]["status"], "none");
+}
+
+/// t_46b72cd4: the shared `vst2-gui` lane is ONE thread — a long job ahead
+/// of a bind (in the full suite: a sibling pin's real-folder plugin scan)
+/// starves the pin's pump budget. A busy lane must not read as "bind never
+/// landed": after the lane settles the very same bind lands.
+#[test]
+fn v315_async_bind_waits_out_a_busy_gui_lane() {
+    let mut app = headless_app("v315busy");
+    mark_scanned(&mut app, vec![fake_vsti("FakeSynth", "/nonexistent/fake-synth.vst3")]);
+    crate::vsthost::post(|| std::thread::sleep(std::time::Duration::from_millis(600)));
+    structured(&mut app, "instrument.bind", json!({"track": 0, "instrument": "FakeSynth"}));
+    // A 200 ms budget is far shorter than the 600 ms the lane is busy: only
+    // a pump that SETTLES the lane first (the bind is queued ahead of the
+    // marker) can land inside it. Unsettled, this panics like the flake did.
+    pump_vst_polls(&mut app, 8);
+    assert_eq!(row(&mut app, 0)["status"], "failed", "{:?}", row(&mut app, 0));
 }
 
 // ── R5: unbind ────────────────────────────────────────────────────────────

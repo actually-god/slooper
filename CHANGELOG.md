@@ -8,12 +8,115 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Sampler: per-recording envelope, with automatic click removal.** A
+  recording that doesn't start or end at zero no longer clicks at the start
+  or end of a note: slooper measures each recording's edges and fades over
+  the shortest ramp that removes the step (at most 5 ms in, 10 ms out), so
+  the attack stays intact. **Edit sample** gains an envelope section —
+  attack, decay, sustain, release and curve per recording. A field you
+  haven't set shows the automatic value marked "(auto)", and **auto**
+  returns all five to automatic. **apply to all** copies the five values
+  onto every other recording after a confirmation that lists them; sample
+  edits are not covered by Ctrl+Z. (PRs #477, #478, #810, #813)
+
+- **Analog theme: drag a patch cable to route.** With the bundled `analog`
+  theme, press a track's jack plate (OUT or IN half) and drag to another
+  track — its jack plate, strip or column body is the target — and a
+  chooser opens at the drop point offering **Route** (audio) or
+  **Sidechain** (the whole track, or each sidechain-capable effect on the
+  target). Direction normalizes: the sender is the OUT side, the receiver
+  the IN side, whichever way the cable is dragged. The normalled
+  track→master route stays on the Route popup, themes without jack plates
+  get no gesture, and every write rides the existing Route/SC toggles and
+  their one status line. See docs/themes/analog.md § Patch cables.
+  (PR #397)
+
+- **The wheel goes to the window under the cursor.** Where windows
+  overlap, the wheel acts on the topmost surface at the pointer — a synth
+  window over the piano roll scrolls the synth while the roll stays put,
+  and the roll's exposed part still scrolls the roll. The same rule guards
+  the arrangement timeline (a floating window covering the pointer blocks
+  its Ctrl/Shift+wheel gestures), and clicking a window's title hands the
+  wheel over to it on the next frame. (PR #393)
+
+- **The bundled analog theme's controls are now full replacement skins.**
+  Faders, pan, mute/solo and REC draw as hardware — scale marks at unity,
+  state readable by shape rather than color alone, knurled caps, lever
+  switches, a REC bezel with lens and glow — and the master spectrum and
+  meters gain a bezel, an LED-ladder mask and a phosphor trace, with the
+  VU needle re-anchored clear of the dB labels. Every slider parameter row
+  (stock FX editor, hosted plugin parameter windows, script `tr_slider`
+  rows) shows a knob face under analog. Paint only: hit-tests, ranges,
+  hover text and labels are untouched, and the built-in look is unchanged.
+  See docs/themes/analog.md. (PRs #403, #419, #424, #427)
+
+- **Theme skins paint into the host's own layer and take more inputs.**
+  Skins clip to their rect ∩ the host clip and follow the host's z-order —
+  a clipped strip no longer bleeds over the MASTER OUT header, and a
+  floating window now covers a skin beneath it. Skin values bind `$hover`,
+  `$active`, `$kind`, `$unity` and `$rect.x/.y/.w/.h` (a `sel($hover, …)`
+  fill changes under the pointer), and `skins.<kind>.paint` adds up to 12
+  primitives per skin; `"replace": true` suppresses the base rail/handle
+  paint on faders, mute/solo and REC. Hit-testing and ranges are
+  unchanged, and a theme without skins paints exactly as before. See
+  docs/THEMING.md. (PRs #399, #404, #412)
+
+- **Custom snap fractions in the grid header.** The snap and quantize
+  combos end with a `1 / [N] save` row: type a denominator (1–1024) and
+  press Enter to add the fraction to the saved list — shared by both
+  combos, capped at 32, deduped and sorted — and the grid's snapping and
+  nudges follow the pick, painting a custom 1/N grid tier of its own.
+  Rejected input (empty, 0, non-numeric, outside 1–1024, or a fraction
+  shorter than one sample) echoes "custom fraction rejected: …" and
+  changes nothing. Picks persist across restarts and old configs load
+  unchanged. (PRs #400, #406, #411)
+
+- **Saved snap fractions can be deleted.** Every saved `1/N` row in the
+  snap, quantize, piano-roll and automation selectors carries a ×; delete
+  removes it from the one shared list and the config, and any selector
+  still holding it falls back to its built-in, the status line naming each
+  fallback. Built-in rows have no ×. (PR #417)
+
+- **New MCP tool `settings.reload_themes`.** It rescans the themes folder like the "reload themes" command, so a theme file written after launch becomes a valid `ui_theme` choice, and it returns per-theme diagnostics (found / valid / rejected counts and each rejection's line, column and message). It never changes the active theme.
+
+- **Playback through a look-ahead plugin now stays on the beat.** A track whose plugin chain reports latency reads its clips that many samples early, so it lines up with plain tracks while you listen, not just in exports. The live monitor input can't be read ahead and is unchanged; tracks that feed another track or a sidechain keep their old timing.
+
+- **The mixer chain window shows the chain's total plugin latency.** A small "lat 100 smp (2.1 ms)" readout sits on the "Chain (top = first)" header row (hidden when no plugin reports latency, and it drops a bypassed slot's share as soon as you mute it), and the strip's FX chip hover carries the same line.
 - **Exports and bounces through a look-ahead plugin now line up with the dry track.** slooper reads each hosted plugin's reported latency (VST2, VST3 and CLAP) and the offline renders (export, stems, selection, clip and preview bounces, instrument bounces) shift the plugin's output back by that amount, so a limiter or linear-phase EQ no longer lands late. The MCP `chain.list` now shows each slot's `latency_samples`. Live monitoring and playback are not compensated yet.
 
 - **On Windows, the Routing Graph window now lists every device Windows reports.** Playback and capture endpoints (with channel counts) and MIDI inputs and outputs are listed in four groups, with "none reported" for an empty group. Wires between devices cannot be observed under WASAPI, so none are drawn, and the window says so. The list is read only while the window is open.
 
+### Fixed
+
+- **Escape dismisses right-click menus and dialogs without moving the pointer.**
+  One press dismisses one surface. The reserved F9 shortcut and an alternate
+  mixer-layout binding also work while the piano roll has focus.
+
+- **The velocity-curve status line now says when a selection limited the stroke.** With notes selected, a curve stroke sets only those notes; the line reads "velocity curve: 3 of 7 bar(s) under the stroke set · selected notes only — Ctrl+A or deselect for all" instead of a bare count.
+
+- **Volume settings no longer shift down on the first launch of a
+  hand-edited or tool-written config.** A config that did not explicitly
+  say it came from the old pre-0.3 volume scale — e.g. one written by a
+  script that only includes the keys it cares about — was treated as
+  legacy, moved every master and track fader down about 0.9 dB, and
+  rewritten at boot. Only files that explicitly carry the old-scale
+  marker migrate now, still once and as before; partial files keep the
+  volumes they were written with.
+
+- **Patch cables no longer target tracks hidden by floating windows.** Dragging over a covering window no longer highlights the hidden track, and dropping there cancels without opening the routing chooser.
+
+- **Letting go of Shift mid-stroke now pauses the piano-roll Paint and Sweep tools.** Previously, lifting Shift to steer around notes during a Shift+right-drag sweep deleted every note the pointer had crossed once Shift was pressed again, and a Shift+drag paint back-filled the whole gap. Now the stroke resumes from where the pointer is when Shift goes back down.
+
 ### Changed
 
+- **More room for controls in smaller windows.** Settings, the asset rack,
+  built-in synth editors, and hosted plugin parameter windows use fewer
+  header rows; the mixer, sample editor, MIDI Bindings, and MIDI Monitor
+  scroll when their controls don't fit. Open Master Out and Drum Machine
+  from the Windows menu, and use **Rescan Plugins** in Mixer Chain rather
+  than the synth picker.
+
+- **The full test script now runs the live-audio slow-tier test.** `scripts/test-full.sh` gained an e2e slow-tier step, so the live-JACK routing test (`e2e_v186_rt_fanout_live_mix`) is no longer skipped by every gate. It runs when an audio server is up, and the step says plainly when it was skipped because none was.
 - **Overdrive and Pitch Shifter use less CPU.** Overdrive runs about 20% faster and Pitch Shifter about 5% faster (measured per sample); their sound is bit-for-bit unchanged. Dead code and redundant `unsafe` blocks were also removed from the bundled effect scripts.
 - **New clips follow the project's tempo-follow default.** Recorded takes,
   dropped files, drum steps and automation clips now start in the project's
@@ -24,7 +127,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Fixed
 
 - **Setting the quantize or snap grid from MCP (or opening a project) now takes effect even when a custom 1/N fraction is picked.** `settings.set q_sub / snap_sub / auto_snap_sub` and project load used to be swallowed by the custom pick. A project now also remembers its custom quantize/snap fraction and brings it back on any machine.
-
+- **Theme overlays now see the real parameter rows.** A theme reading the plugin-parameter rows got the wrong track, a row number instead of the row type, and a value of 0 every time. Each row now reports its owning track, whether it is a slider or a picker, and its current value.
+- **Theme PNG images no longer vanish after one frame.** An `image` primitive or `chrome.src` picture in a user theme painted for a single frame and then disappeared (and the flat-fill fallback never kicked in). The theme now keeps each uploaded texture alive for as long as the theme is active.
+- **The Analog theme's jack plates no longer show through windows dragged over the mixer.** With the Analog theme, a window floated over the mixer (or the master section or a parameters window) used to have the mixer's jack-plate sockets, meters and fader dressing painted on top of it. That dressing now sits in its own window's layer, so windows above it cover it and windows below it do not hide it.
+- **Space, Home and End no longer act behind an open dialog, and Home / End work while the piano roll has focus.** The Save, Load, Load-options, Track templates, Export, Rename, New folder and Set value boxes and the drum "commit" notice now hold the keyboard like the confirm dialogs do, so a stray Space can't start playback behind them. Home and End used to do nothing while the piano roll was focused; they now move the playhead (Space stays the roll's preview key). A button reached with Tab no longer also starts playback when you press Space on it.
+- **Analog parameter sliders fill their visible track from end to end.** Small nonzero values now show an accent instead of an empty rail, and maximum values fill the rail all the way to the right.
+- **`settings.set n_tracks` accepts the full track range.** The MCP settings tools capped the track count at 16 (refusing 17–128 as out of range, and a track count above 16 set in the GUI listed with a maximum of 16), although the app allows up to 128 tracks. Both now use the same 1–128 range.
+- **Right-click in the piano roll's velocity lane or ruler no longer deletes or menus the note hidden underneath.** Shift+RMB and the plain-RMB note menu now ignore both zones, matching the Shift+RMB sweep.
+- **On Windows, a stalled MIDI callback can no longer overwrite a live MIDI event.** If a MIDI device's callback thread froze mid-event, was skipped, and woke up after the input queue had wrapped around, its stale message could replace a note you had just played, and the live note was never heard. The queue now lets only one side own each slot, so the late message is simply discarded.
 - **Ctrl+Z / Ctrl+Y no longer die after a piano roll is collapsed or tabbed away.** A roll you had clicked in kept the keyboard even when it stopped being drawn, so undo, redo, Delete and Space did nothing until you clicked back into it. The roll now holds the keyboard only while it is on screen.
 - **Delete and Backspace now work on three more selections.** With the
   pointer on the asset rack, the selected asset is removed from the project
@@ -32,6 +142,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   sampler-map window the selected lane is dropped; on an FX-chain row that
   row is removed. Neither key acts while a text field has focus.
 - **Alternative-tuning note names no longer flip at exact half-steps in 88-note-per-octave tuning.** With the root between A4 and C6 (MIDI 69-84), 16 keys were labelled as the upper note minus 50 cents instead of the lower note plus 50 cents. Every tuning, root and key now follows the same lower-note rule, checked against exact arithmetic.
+- **A buggy MCP tool can no longer take the whole app down.** A panic inside a tool call is now caught and answered with a `-32000` error while the app and the MCP server keep running; before, the app's abort-on-panic safety net fired first and the whole DAW exited. A tool that panics part-way through a change can leave that one change half-applied, so re-read state after a `-32000`.
 - **Ctrl+wheel over a docked panel no longer zooms the timeline behind it.** With the rack, bindings, MIDI monitor, mixer, drums, master, automation, effect chain or synth picker docked, Ctrl/Cmd+wheel over the panel used to zoom the arrangement timeline. It now leaves the timeline alone. Ctrl+Shift+wheel over the piano roll no longer pans the timeline either.
 - **The playhead is no longer capped at the last bar.** It can be placed
   past the end of the content, and the transport keeps rolling until you
@@ -54,6 +165,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   bent one no longer inherits the old bend. A plugin that ignores MIDI
   channels plays the exact chord; one that routes by channel plays the
   rotated notes on other parts.
+- **The MCP endpoint token now comes from the operating system's secure random generator.** It was derived from the clock, process id and an address, which left far fewer than 128 bits of real randomness. The token is still 32 lowercase hex characters, so nothing that reads it changes.
 
 ### Added
 
@@ -183,9 +295,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   Kinds read by plug shape as well as color (route = disc, sidechain =
   ring, per-effect = square); the selected or hovered track's cables go
   thicker with a halo. Past 32 cables only the selected/hovered track's
-  cables draw. Cables are decoration — they never intercept a click, hide
-  while the Route/SC menus are open, and the Route/SC buttons stay the
-  way to edit routing. See docs/themes/analog.md.
+  cables draw. The wires stay decoration — they never intercept a click
+  and hide while the Route/SC menus are open — but each jack plate is a
+  routing handle: press a plate and drag to another track to patch
+  without opening a menu, and the Route/SC buttons remain the menu way.
+  See docs/themes/analog.md § Patch cables — Interactivity.
 - **Undo / redo.** `Ctrl+Z` undoes and `Ctrl+Shift+Z` (or `Ctrl+Y`) redoes
   — clip delete / cut / paste / split / merge / move and trims, the bare-`C`
   clear-track, lane add/remove, and MIDI / key binding clears. A whole drag

@@ -26,7 +26,7 @@ hides, and the alternate path that still reaches it.
 | `topbar.applied_label` | the `applied: N in / M out` I/O suffix | the status strip's live idle summary |
 | `hints.inline` | the parenthetical hints `(off: 1 sample)` and `(drag the ruler handles)` | the snap toggle and the loop handles themselves; the status strip echoes the state |
 | `mixer.strip_readout` | the strip's `0c/1L` clip / lane counter | the strip's `+` / `−` lane buttons (the status line names the lane count); the arrangement's own lane rows |
-| `fx.preset_label` | the plugin editor's `user preset` caption | the preset combo's own text plus the Load / Save / Delete buttons and their hovers |
+| `fx.preset_label` | the plugin editor's `user preset` caption | the combo's own text; selecting a preset applies it, and Save / Delete remain |
 
 Window suggestions (`suggest.windows`: `show_midi`, `show_binds`,
 `show_drums` → off) are a *starting point only*: they run through the normal
@@ -80,10 +80,22 @@ numbers drift).
 
 | surface | built-in (controls / separators) | minimal (controls / separators) |
 |---|---|---|
-| arrangement + topbar | 25 / 4 | 15 / 4 |
-| mixer | 100 / 18 | 97 / 18 |
-| plugin editor | 24 / 4 | 19 / 4 |
-| piano roll (config rows) | 31 / 50 | 30 / 48 |
+| arrangement + topbar | 26 / 7 | 15 / 5 |
+| mixer | 98 / 18 | 89 / 18 |
+| plugin editor | 28 / 3 | 24 / 3 |
+| piano roll (config rows) | 32 / 58 | 30 / 56 |
+
+_v1101: the configurable arranger action strip can wrap onto a second row. The census keeps the same measurement bands, so it also reflects the resulting shift of the grid and tied mixer, including background paint behind the roll._
+
+_v1034 (card t_11da752f, 2026-12-16): plugin editor 24/4 → 25/3 (built-in) and 19/4 → 19/3 (minimal) — the effect window's second header separator retired (one fewer separator; the description caption now sits in the census's control band).
+
+_v1046 (card t_e3f1c6f5, UI sweep native-fx-scroll): plugin editor 25/3 → 28/3 (built-in) and 19/3 → 24/3 (minimal) — the effect window now opens tall enough (and wide enough) for the whole body inside its shared scroll area, so rows the old default height scrolled out of view paint at once; no control was added (measured on the same project state)._
+
+_v1025 (card t_29d2b1d7, 2026-12-16): piano-roll minimal 30→31 — the go-to-start/end
+pair left the grid toolbar for the top bar, freeing ~56 px of that row; under
+`minimal` the row tail now fits, so the auto-quantize checkbox label paints where
+the built-in row (wider: the snap-offset readout still present) keeps it clipped
+out. Built-in column unchanged; the reduction holds (81 < 84)._
 
 ## Writing your own
 
