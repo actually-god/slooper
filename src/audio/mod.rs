@@ -15509,8 +15509,6 @@ pub(crate) fn drain_project_cmd(engine: &Arc<Engine>, cmd: Cmd) {
     );
 }
 
-/// The project render must run each track's effect chain (on private
-
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
 /// stay backend-neutral, the jack shim must stay ~pure plumbing, and the
 /// seam (`crate::backend::BlockIo`) must stay wired. These are source-text
