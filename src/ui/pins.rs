@@ -102,3 +102,4 @@
 #[path = "v1179_click_timing_tests.rs"] mod v1179_click_timing_pins;
 #[path = "v1184_preview_pcm_tests.rs"] mod v1184_preview_pcm_pins;
 #[path = "v1182_output_ports_tests.rs"] mod v1182_output_ports_pins;
+#[path = "v1185_midi_continuous_tests.rs"] mod v1185_midi_continuous_pins;
