@@ -8873,6 +8873,11 @@ impl App {
             .clamp(0.25, 600.0)
     }
 
+    /// Frame cap shared by playback and the sample audition tooltip.
+    fn preview_frame_cap(&self) -> usize {
+        ((self.preview_secs_f() as f64 * self.sample_rate as f64) as usize).max(1)
+    }
+
     /// Audition asset `k` at the master output (asset-rack preview): an
     /// asset no longer than the preview length plays in full, a longer one
     /// plays its first `preview_secs` seconds — i.e. playback stops at the
@@ -8911,9 +8916,8 @@ impl App {
             self.status = "preview: wait for the audio engine".into();
             return;
         }
-        let cap = (self.preview_secs_f() as f64 * self.sample_rate as f64) as usize;
         let full = a.data.len();
-        let end = full.min(cap.max(1));
+        let end = full.min(self.preview_frame_cap());
         let samples: Arc<[f32]> = if end >= full {
             a.data.clone()
         } else {
@@ -11739,7 +11743,7 @@ impl App {
                 // and the audition button share ONE wrapped row (the v584
                 // family idiom: folds at narrow widths, never clips).
                 ui.horizontal_wrapped(|ui| {
-                    audition = sample_header_tools::audition_button(ui, self, &key).clicked();
+                    audition = sample_header_tools::audition_button(ui, self, ai, &key).clicked();
                     if self.sample_rate == 0 {
                         ui.label("waiting for the audio engine\u{2026}");
                     }
