@@ -800,7 +800,7 @@ needed: every analog-theme requirement in § 11.7 is expressible in (a).
 | --- | --- | --- | --- |
 | **L0 `skin`** | INSIDE the base widget's own paint call (§ 11.4) | the widget rect | fader caps, knob faces, LED lamps — under the widget's own text, never over it |
 | **L1 `surface`** | after the panel's content, same painter | the anchor surface's rect; floating windows and popups paint ABOVE it | cheeks, scribble strips, panel textures, VU faces |
-| **L2 `canvas`** | `ctx.layer_painter(LayerId::new(Order::Foreground, …))` — the app's EXISTING foreground precedent (dock-ghost / carry-chip painting, `src/ui.rs:30686` region) | union of the element's anchor rects, MINUS every protected rect; windows and popups paint BELOW it within the clip | patch cables |
+| **L2 `canvas`** | `ctx.layer_painter(LayerId::new(Order::Foreground, …))` | bounding union of the anchor rects, or the mixer viewport with `clip: "mixer.view"`; separate popup/window yield. Protected footprints are not yet excluded (see § 11.11 item 5). | patch cables |
 
 **Anchors — a named-surface registry, single home = the `MixGeom` family.**
 `MixGeom` (`src/ui.rs:33635`) already records per-column `head` / `fader` /
@@ -970,12 +970,13 @@ Caps are WORK limits, deterministic — the D5 philosophy:
   an overlay may never be the SOLE carrier of routing/state information —
   the SC badge, route rows, meters and numeric readouts stay authoritative
   and are never suppressed by an overlay.
-- **Protected surfaces:** an element anchored to a protected surface is
-  rejected at resolve (`overlay anchored to protected surface "topbar.status"`);
-  the L2 clip is the union of anchor rects MINUS every protected rect
-  (belt-and-suspenders — the Foreground layer paints above windows). Overlays
-  never interact, so "obscuring" is visual-only, and the clip contract
-  guarantees protected rects are never painted over.
+- **Protected surfaces:** the shipped name check rejects an element at
+  resolve (`overlay anchored to protected surface "topbar.status"`). The
+  L2 visual requirement is separate: foreground decoration must not
+  obscure protected base text or controls. That requires excluding their
+  geometry from the actual paint footprint; the app does not enforce it
+  today (see § 11.11 item 5). Paint-only means clicks still reach the base
+  widgets, not that those widgets remain visible.
 - **D5 failure-table extension (rows 16–22 of § 3.3):**
 
 | # | Failure | Detection | Response | Surfaced |
@@ -1160,7 +1161,8 @@ for the engine card's reference; not a PR, never merged.
    `mix_column` faders, strip fader, master fader); L1 after panel content,
    clipped to the surface rect; L2 via
    `layer_painter(LayerId::new(Order::Foreground, …))` (precedent
-   `src/ui.rs:30686`), clip = anchor union minus protected rects.
+   `src/ui.rs:30686`); the original clip-exclusion design is still open
+   (§ 11.11 item 5).
 6. **Anchor registry:** extend `MixGeom` (`src/ui.rs:33635` —
    column/head/fader/gain/pan exist) with `strip[t]` (recorded in
    `mixer_strip`), `master.meter` face, `master.fader`; param-row recording
@@ -1212,12 +1214,30 @@ code):
    bools), so a `when` gate cannot be expressed yet — a non-bool gate
    skips the element with a diagnostic. Comparison functions are a
    follow-up to the shared language (additive; existing inputs unaffected).
-5. **Paint-time protected-overlap drop is deferred.** v1 ships the
-   resolve-time protected-anchor rejection (row 19) as THE contract; the
-   `protected` rect list in `OverlayFrame` is empty until the protected-
-   rect registry lands. The pass is paint-only by construction
-   (`OverlayFrame` carries `&Context`, never a `Ui` — it cannot allocate
-   widgets or register interaction), so clicks cannot be swallowed.
+5. **Geometric protection is still needed (v1207 audit); it is not shipped.**
+   Row 19 rejects exact protected T2 names before the T4 anchor lookup:
+   `topbar.xruns|status|transport|auto_miss` and `mixer.rows|master`.
+   None of those six names appears among the eleven T4 anchors. That is
+   a namespace boundary, not a spatial one: `mixer.head` and `mixer.column`
+   resolve over live mixer controls; `master.meter` and `master.fader`
+   resolve on MASTER OUT (v338). A canvas can paint inside those footprints
+   without naming `mixer.rows` or `mixer.master`. Popup/window yield is a
+   separate stacking rule; it does not protect docked base controls or
+   controls in the canvas's own mixer window.
+
+   `App` passes `protected: &[]`. The painter's dormant hook drops a canvas
+   iteration whose anchor-rect union intersects a supplied rect rather than
+   subtracting that rect. The `v1207_overlay_protected_rect_probe` shows
+   this with a legal `mixer.head` anchor; the separate v331 resolver pin
+   only proves name rejection. Wiring the existing hook as-is would not
+   establish the invariant: `clip: "mixer.view"` permits paint outside that
+   union, and treating whole mixer/master panels as protected would also
+   reject intended decoration in gaps and on dedicated decorative faces.
+   A follow-up needs frame-local footprints for the base information and
+   controls that must stay legible, exclusion against the effective L2
+   paint (including the viewport override), and a real-frame pin showing
+   both a protected control spared and adjacent decoration still visible.
+   This audit changes no paint behavior.
 6. **Skin seams wired in v1:** `fader` (mix-column vol + gain) and
    `knob` (fx-chain param rows). `toggle` / `led` schemas validate and
    resolve; their seams land with the analog-theme card.

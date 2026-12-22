@@ -998,6 +998,7 @@ const EXEMPTIONS: &[Ex] = &[
     Ex { kind: "fn", site: "ui.rs\tset_trk_pan\tset_trk_pan", n: 1, why: "skip:same-view — pan knob shows the value continuously (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_trk_vol\tset_trk_vol", n: 1, why: "skip:same-view — fader shows the value continuously; echo would flood (v86 R3)" },
     Ex { kind: "fn", site: "ui.rs\tset_visible\tset_visible", n: 1, why: "skip:view-state — visibility toggle paints itself (v86 R3)" },
+    Ex { kind: "fn", site: "ui.rs\tstart_rack_asset_drag\tstart_rack_asset_drag", n: 1, why: "skip:internal-flag — tracks the active egui payload for asset-table edits; the grabbing cursor and drop target show the gesture before any project change" },
     Ex { kind: "fn", site: "ui.rs\tstart_transport_now\tstart_transport_now", n: 1, why: "skip:self-evident-toggle — PLAY indicator shows transport state" },
     Ex { kind: "fn", site: "ui.rs\tstop_previews\tstop_previews", n: 1, why: "skip:internal-cleanup — silent preview stop; no user action to echo" },
     Ex { kind: "fn", site: "ui.rs\tundock_to\tundock_to", n: 1, why: "skip:window-chrome — undock visibly floats the window (v76 R3)" },
