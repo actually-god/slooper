@@ -119,3 +119,4 @@
 #[path = "v1204_roll_marker_meter_tests.rs"] mod v1204_roll_marker_meter_pins;
 #[path = "v1197_hosted_preset_tests.rs"] mod v1197_hosted_preset_pins;
 #[path = "v1206_sample_ruler_tests.rs"] mod v1206_sample_ruler_pins;
+#[path = "v1196_live_take_tests.rs"] mod v1196_live_take_pins;
