@@ -2461,6 +2461,8 @@ pub enum ChainRow {
         sc_srcs: u128,
         /// Host duck amount (0–1), separate from native script parameters.
         sc_duck_amount: f32,
+        /// Last nonzero amount when the editor turns this key off.
+        sc_last_amount: f32,
     },
     /// Hosted plugin. `entry` is None until it is opened at the engine
     /// sample rate (startup/Ready) or until an async load started by
@@ -2510,12 +2512,14 @@ impl Clone for ChainRow {
                 bypass,
                 sc_srcs,
                 sc_duck_amount,
+                sc_last_amount,
             } => ChainRow::Script {
                 stem: stem.clone(),
                 params: params.clone(),
                 bypass: *bypass,
                 sc_srcs: *sc_srcs,
                 sc_duck_amount: *sc_duck_amount,
+                sc_last_amount: *sc_last_amount,
             },
             ChainRow::Vst {
                 path,
@@ -2628,12 +2632,14 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
             bypass,
             sc_srcs,
             sc_duck_amount,
+            sc_last_amount,
         } => ChainSave::Fx {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
             sc_srcs: crate::config::sc_srcs_from_mask(*sc_srcs),
             sc_duck_amount: *sc_duck_amount,
+            sc_last_amount: *sc_last_amount,
         },
         ChainRow::Vst {
             path,
@@ -2680,12 +2686,14 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
             bypass,
             sc_srcs,
             sc_duck_amount,
+            sc_last_amount,
         } => Some(ChainRow::Script {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
             sc_srcs: crate::config::sc_srcs_to_mask(sc_srcs),
             sc_duck_amount: fx::normalize_sc_duck_amount(*sc_duck_amount),
+            sc_last_amount: fx::normalize_sc_duck_amount(*sc_last_amount),
         }),
         ChainSave::Vst {
             path,
@@ -6777,6 +6785,7 @@ impl App {
                     bypass,
                     sc_srcs,
                     sc_duck_amount,
+                    ..
                 } => {
                     if slots.len() >= fx::MAX_FX_PER_TRACK {
                         continue; // scripted slots share the historic cap; plugins are uncapped
@@ -6971,6 +6980,7 @@ impl App {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
             self.rebuild_master_fx();
             self.fx_save_pending = true;
@@ -6989,6 +6999,7 @@ impl App {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         self.rebuild_fx(i);
         self.fx_save_pending = true;
@@ -8711,11 +8722,27 @@ impl App {
         // borrow of `self.fx_editor` ends (the handlers take `&mut self`).
         let mut ctx_req: Option<(usize, String, f32)> = None;
         let mut dbl_req: Option<(usize, String, f32)> = None;
+        let sidechain = self.fx_rows.get(t).and_then(|rows| rows.get(r)).and_then(|row| {
+            let ChainRow::Script { sc_srcs, sc_last_amount, .. } = row else { return None };
+            // v189: each slot hears its own picks OR the track row, never
+            // the mixer's display union (which includes sibling slots).
+            let source = if *sc_srcs != 0 {
+                format!("own picks: {}", sc_src_text(*sc_srcs))
+            } else if self.sc_send[t] != 0 {
+                format!("track row: {}", sc_src_text(self.sc_send[t]))
+            } else {
+                "no source, pick in mixer SC".to_string()
+            };
+            Some((source, *sc_last_amount))
+        });
+        let mut sc_edit = None;
         if let Some(ed) = self.fx_editor.as_mut() {
             if ed.loop_i != t || ed.slot != r {
                 return;
             }
-            crate::fxgui::body(ui, ed);
+            sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, last_amount)| {
+                crate::fxgui::SidechainRow { source, last_amount: *last_amount }
+            }));
             // v272: the master bus carries NO automation targets in v272
             // (the value menu / Set-value dialog index the track tables);
             // master slots stay slider-only — an honest v272 limit. The
@@ -8758,6 +8785,18 @@ impl App {
                     self.fx_save_pending = true;
                 }
             }
+        }
+        if let Some(edit) = sc_edit.filter(|edit| !edit.duck || self.set_slot_sc_duck_amount(t, r, edit.active)) {
+            if let ChainRow::Script { sc_last_amount, .. } = &mut self.fx_rows[t][r] {
+                *sc_last_amount = edit.remember;
+            }
+            self.fx_save_pending = true;
+            let state = if edit.active == 0.0 {
+                "off".to_string()
+            } else {
+                format!("on ({})", fx::fmt_param_value(edit.active * 100.0, fx::SLOOPER_UNIT_PERCENT))
+            };
+            self.status = format!("track {} effect {}: sidechain {state}", t + 1, r + 1);
         }
         if let Some((loop_i, target, v)) = ctx_req {
             // v35 R7: right-click opens the same value mini-menu every
@@ -27184,6 +27223,7 @@ impl App {
                         bypass: false, // legacy fx list predates per-slot mute
                         sc_srcs: Vec::new(), // ... and per-slot SC feeds (v189)
                         sc_duck_amount: 0.0,
+                        sc_last_amount: 0.0,
                     })
                     .collect()
             };
@@ -54316,6 +54356,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.fx_window = Some(FX_MASTER);
         frame(&mut app, &ctx, vec![]);
@@ -68401,6 +68442,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
             stem: "LowPass".into(),
             params: vec![0.5, 0.5],
         }];
@@ -87041,6 +87083,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.rebuild_fx(0);
@@ -88435,7 +88478,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true; // never spawn a live rescan thread in pins
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 }];
+            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 }];
         frame(&mut app, &ctx, vec![]);
         let r = painted_text_rect(&ctx, &mut app, "TS013CHAIN")
             .expect("the clipped name paints its prefix");
@@ -88470,7 +88513,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true;
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 }];
+            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 }];
         frame(&mut app, &ctx, vec![]);
         // headless_app's registry HAS space_echo: the row paints its DESC
         // name (loaded, live family) — ~90 px, never clipped.
@@ -93490,6 +93533,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.add_fx_script(0, "chorus");
         let id = v115_curve(&mut app, "v115prune", "fx:1:0", 0, 0);
@@ -111402,6 +111446,7 @@ mod tests {
                     bypass: false,
                     sc_srcs: 0,
                     sc_duck_amount: 0.0,
+                    sc_last_amount: 0.0,
                 });
             }
             let ctx = egui::Context::default();
@@ -111980,6 +112025,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         for _ in 0..3 {
@@ -124091,6 +124137,7 @@ mod tests {
             bypass: false,
             sc_srcs: 1u128 << 4,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let out = v338_frame(&mut app, &ctx, vec![]);
@@ -124320,6 +124367,7 @@ mod tests {
             bypass: false,
             sc_srcs: 1u128 << 4,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let painted: Vec<egui::Color32> =
@@ -124448,6 +124496,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 1u128 << 3,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             }];
             let _ = v338_frame(&mut app, &ctx, vec![]);
             let out = v338_frame(&mut app, &ctx, vec![]);
@@ -124609,6 +124658,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.rebuild_fx(0);
         app.fx_window = Some(0);
@@ -127458,6 +127508,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.rebuild_fx(b);
@@ -131155,6 +131206,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.side_wins.dock[3] = [1, edge, 0];

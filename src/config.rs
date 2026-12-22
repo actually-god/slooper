@@ -375,6 +375,9 @@ pub enum ChainSave {
         /// Host wet-to-dry key amount (0–1). Old projects stay off.
         #[serde(default, skip_serializing_if = "sc_duck_off")]
         sc_duck_amount: f32,
+        /// Last nonzero sidechain amount, restored by the editor's toggle.
+        #[serde(default, skip_serializing_if = "sc_duck_off")]
+        sc_last_amount: f32,
     },
     /// In-process hosted plugin (VST2/VST3/CLAP).
     Vst {
@@ -1831,6 +1834,7 @@ impl Config {
                                 // per-slot feed (track-level only).
                                 sc_srcs: Vec::new(),
                                 sc_duck_amount: 0.0,
+                                sc_last_amount: 0.0,
                                 stem: f.stem.clone(),
                                 params: f.params.clone(),
                             })
@@ -3137,6 +3141,7 @@ mod tests {
             bypass: true,
             sc_srcs: Vec::new(),
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { bypass, .. } => assert!(bypass, "fx variant round-trips too"),
@@ -3196,6 +3201,7 @@ mod tests {
             bypass: false,
             sc_srcs: vec![0, 40],
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { sc_srcs, .. } => assert_eq!(sc_srcs, vec![0, 40], "fx variant too"),

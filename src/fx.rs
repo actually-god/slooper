@@ -1243,6 +1243,10 @@ impl Instance {
         true
     }
 
+    pub(crate) fn sc_duck_amount(&self) -> Option<f32> {
+        self.key_duck.as_ref().map(|duck| f32::from_bits(duck.amount.load(Ordering::Relaxed)))
+    }
+
     pub(crate) fn editor_desc(&self) -> &EffectDesc {
         &self._lib.desc
     }
@@ -6094,11 +6098,20 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             assert!(d.stereo, "gater: still an ABI-v4 stereo script");
             assert!(!d.sidechain, "gater: sidechain flag is exact-v2-only");
         }
-        freeze!("vocoder", [
-            "attack ms" => 5.0, "release ms" => 60.0, "peakiness" => 1.3,
-            "freq low" => 220.0, "freq high" => 7500.0, "brightness" => 0.0,
-            "mix" => 1.0, "out" => 1.1
-        ], "spread");
+        // v1234 appends the modulator level; the original nine indices
+        // (including spread) remain frozen for projects and automation.
+        let voc = reg.desc("vocoder").unwrap();
+        let want = [
+            ("attack ms", 5.0), ("release ms", 60.0), ("peakiness", 1.3),
+            ("freq low", 220.0), ("freq high", 7500.0), ("brightness", 0.0),
+            ("mix", 1.0), ("out", 1.1), ("spread", 0.5), ("modulator level", 1.0),
+        ];
+        assert_eq!(voc.params.len(), want.len());
+        for (param, (label, default)) in voc.params.iter().zip(want) {
+            assert_eq!(param.label, label);
+            assert!((param.default - default).abs() < 1e-6, "{label} default changed");
+        }
+        assert!(voc.stereo && !voc.sidechain, "vocoder keeps its stereo ABI");
         freeze!("pitchshft", [
             "mode" => 0.0, "semitones" => 0.0, "fine cents" => 0.0,
             "strength" => 0.7, "slew ms" => 15.0, "tone" => 0.8, "wet" => 1.0,

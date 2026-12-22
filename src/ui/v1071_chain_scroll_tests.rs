@@ -64,7 +64,7 @@ fn wheel(p: egui::Pos2, d: egui::Vec2) -> Vec<egui::Event> {
 fn chain_rows() -> Vec<ChainRow> {
     ["reverb", "delay", "compressor", "eq", "chorus", "tremolo", "limiter"]
         .iter()
-        .map(|s| ChainRow::Script { stem: (*s).into(), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 })
+        .map(|s| ChainRow::Script { stem: (*s).into(), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 })
         .collect()
 }
 
