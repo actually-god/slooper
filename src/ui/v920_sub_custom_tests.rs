@@ -46,17 +46,16 @@ fn v920_mcp_sub_write_leaves_other_selectors_alone() {
 #[test]
 fn v920_project_load_replaces_custom_grid() {
     let mut app = headless_app("v920load");
+    // Round-trip a built-in grid first so the JSON has neither custom key,
+    // as in projects saved before v920.
+    let mut pr = app.build_project("a".into());
+    pr.quantize.q_sub = 2;
+    pr.quantize.snap_sub = 2;
+    let legacy: Project = serde_json::from_str(&serde_json::to_string(&pr).unwrap()).unwrap();
     app.snap_custom_presets = vec![7, 13];
     app.q_custom = Some(7);
     app.snap_custom = Some(13);
-    // Project A recorded at a built-in grid: load drops the session pick.
-    let mut pr = app.build_project("a".into());
-    assert_eq!((pr.quantize.q_custom, pr.quantize.snap_custom), (Some(7), Some(13)), "save carries the pick");
-    pr.quantize.q_custom = None;
-    pr.quantize.snap_custom = None;
-    pr.quantize.q_sub = 2;
-    pr.quantize.snap_sub = 2;
-    app.apply_load(Path::new("."), &pr, &LoadSel::all());
+    app.apply_load(Path::new("."), &legacy, &LoadSel::all());
     assert_eq!((app.q_custom, app.snap_custom), (None, None));
     assert_eq!(app.q_denom(), quantize::denom_of_steps(2));
     assert_eq!(app.snap_denom(), quantize::denom_of_steps(2));
