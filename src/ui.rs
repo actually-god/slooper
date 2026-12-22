@@ -27801,6 +27801,28 @@ impl App {
         self.show_export = false;
     }
 
+    /// Batch destination shared by the writer and the MCP overwrite precheck.
+    fn export_tracks_folder(&self, path: &str) -> PathBuf {
+        let mut folder = PathBuf::from(path.trim());
+        if folder.as_os_str().is_empty() || folder.as_os_str() == "." {
+            // v34 R9 default, folder form: the project folder.
+            folder = self.projects_dir().join(&self.proj_name);
+        }
+        // Existing directories win over the dotted filename hint, which
+        // still makes a typed file path select its parent for batch export.
+        if folder
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains('.'))
+            && !folder.is_dir()
+        {
+            if let Some(parent) = folder.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return parent.to_path_buf();
+            }
+        }
+        folder
+    }
+
     /// v212: the "Every track" batch scope. Renders every track that has
     /// placed clips through the SAME single-track path the "Track N"
     /// scope uses (`render_track`: all lanes, play-flag ignored, chain
@@ -27811,22 +27833,7 @@ impl App {
     /// starting the worker, just as for single-file export.
     fn do_export_tracks(&mut self, fmt: crate::audio_io::ExportFormat) {
         let ext = fmt.extension();
-        let mut folder = PathBuf::from(self.export_path.trim());
-        if folder.as_os_str().is_empty() || folder.to_string_lossy() == "." {
-            // v34 R9 default, folder form: the project folder.
-            folder = self.projects_dir().join(&self.proj_name);
-        }
-        // A dot in the final component is treated as a filename hint and
-        // selects the parent; this does not distinguish dotted folders.
-        if folder
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.contains('.'))
-        {
-            if let Some(par) = folder.parent().filter(|p| !p.as_os_str().is_empty()) {
-                folder = par.to_path_buf();
-            }
-        }
+        let folder = self.export_tracks_folder(&self.export_path);
         // An export remembers where it went (same memo key as the
         // single-file scopes — one shared "last export place").
         self.dir_memo
