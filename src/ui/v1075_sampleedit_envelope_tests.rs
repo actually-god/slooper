@@ -240,8 +240,16 @@ fn v1075_env_section_rides_kit_chrome() {
         assert_eq!(active.matches(&format!("sample_envelope_controls::{call}(")).count(), 1,
             "editor delegates each envelope control to the shared renderer: {call}");
     }
-    // Editor-only Apply to all still has its own enabled and disabled help.
-    assert_eq!(active.matches(concat!("on_hover_", "text(")).count(), 1);
-    assert_eq!(active.matches(concat!("on_disabled_hover_", "text(")).count(), 1);
+    // Both surfaces delegate to one button, with enabled and disabled help.
+    let call = concat!("env_apply_all_", "button(");
+    assert_eq!(active.matches(call).count(), 1);
+    let header = include_str!("sample_header_tools.rs");
+    assert_eq!(header.lines().filter(|l| !l.trim_start().starts_with("//")
+        && l.contains(call)).count(), 1);
+    let renderer = prod.split_once(concat!("fn env_apply_all_", "button(")).unwrap().1;
+    let renderer = renderer.split_once("\n}\n").unwrap().0;
+    let renderer: String = renderer.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    assert_eq!(renderer.matches(concat!("on_hover_", "text(")).count(), 1);
+    assert_eq!(renderer.matches(concat!("on_disabled_hover_", "text(")).count(), 1);
     assert!(active.contains(concat!("se_auto_", "env(&data")), "auto values come from the shared v445 rule");
 }
