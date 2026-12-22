@@ -3239,6 +3239,7 @@ pub struct App {
     last_auto_asset: Option<u32>,
     /// Quantize every fresh recording's content onto the grid.
     auto_quantize: bool,
+    follow_playhead: bool,
     latency_ms: String,
 
     // --- project content (GUI master copies; engine holds Arc snapshots) ---
@@ -4516,6 +4517,7 @@ impl App {
             last_auto_asset: None,
             dir_memo: cfg.dir_memo.clone(),
             auto_quantize: cfg.auto_quantize,
+            follow_playhead: cfg.follow_playhead,
             latency_ms: if cfg.latency_ms == 0.0 {
                 "0".into()
             } else {
@@ -10940,6 +10942,7 @@ impl App {
             q_sub: SUBDIVISIONS[self.q_sub].0,
             snap_sub: SUBDIVISIONS[self.snap_sub].0,
             auto_quantize: self.auto_quantize,
+            follow_playhead: self.follow_playhead,
             rec_loop_all: self.loop_rec_all,
             loop_tl: self.loop_tl,
             loop_mode: self.loop_mode,
@@ -11156,6 +11159,7 @@ impl App {
             "snap_sub" => self.snap_sub = sub_idx(cfg.snap_sub),
             "auto_snap_sub" => self.auto_snap_sub = sub_idx(cfg.auto_snap_sub),
             "auto_quantize" => self.auto_quantize = cfg.auto_quantize,
+            "follow_playhead" => self.follow_playhead = cfg.follow_playhead,
             "loop_tl" => self.loop_tl = cfg.loop_tl,
             "rec_loop_all" => self.loop_rec_all = cfg.rec_loop_all,
             "loop_mode" => self.loop_mode = cfg.loop_mode,
@@ -30421,7 +30425,7 @@ impl App {
     }
 }
 
-/// Top-bar layout budgets. Automatic tiers fold skips, record, position and
+/// Top-bar layout budgets. Automatic tiers fold skips, follow, record, position and
 /// grid controls into More… at `TOPBAR_FOLD_AVAIL`, then fold Export, Load and
 /// Save as at `TOPBAR_COMPACT_AVAIL`. Each `TOPBAR_TAIL_*` reserves space for
 /// its tier's inline controls; status takes the remaining width.
@@ -30432,7 +30436,7 @@ const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
 const TOPBAR_FOLD_AVAIL: f32 = 1228.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 1132.0;
+const TOPBAR_TAIL_FULL: f32 = 1186.0;
 const TOPBAR_TAIL_FOLD: f32 = 600.0;
 const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
@@ -30595,7 +30599,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 } else {
                     TOPBAR_TAIL_FULL
                 };
-                let status_w = (avail - tail).clamp(TOPBAR_STATUS_MIN_W, TOPBAR_STATUS_MAX_W);
+                // At the full tier the Follow button borrows from the
+                // truncating status slot, not the established fold point.
+                let status_min = if fold { TOPBAR_STATUS_MIN_W } else { TOPBAR_FOLD_AVAIL - TOPBAR_TAIL_FULL };
+                let status_w = (avail - tail).clamp(status_min, TOPBAR_STATUS_MAX_W);
                 let weak_c = ui.visuals().weak_text_color();
                 ui.add_sized(
                     egui::vec2(status_w, 18.0),
@@ -30686,6 +30693,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // lives in this bar.
                 if !fold {
                     skip_button_pair(ui, app);
+                    follow_playhead_button(ui, app);
                 }
                 // v52 R4: RECORD GROUP master — one click arms every grouped
                 // track with its OWN ticked sources; while any member is
@@ -30985,7 +30993,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // survive focus (v47 trap).
                     if fold {
                         let mresp = ui.button("More\u{2026}").on_hover_text(format!(
-                            "folded controls: grid tempo / beats / REC group / LOOP REC / COUNT-IN / go to start-end{} \
+                            "folded controls: grid tempo / beats / REC group / LOOP REC / COUNT-IN / go to start-end / Follow{} \
                              \u{b7} widen the window to show them inline",
                             if compact {
                                 ", Export"
@@ -31008,7 +31016,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 // joins the hub through the SAME seam as the
                                 // inline row (law 6) — horizontal pair row,
                                 // the count_in idiom.
-                                ui.horizontal(|ui| skip_button_pair(ui, app));
+                                ui.horizontal(|ui| {
+                                    skip_button_pair(ui, app);
+                                    follow_playhead_button(ui, app);
+                                });
                                 // v1061: hub order mirrors the inline row —
                                 // record cluster first, then the playhead.
                                 rec_group_button(ui, app);
@@ -31032,6 +31043,22 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
             });
             app.mix_geom.protected.record(ui, footprints);
         });
+}
+
+fn follow_playhead_button(ui: &mut egui::Ui, app: &mut App) {
+    if ui
+        .add_sized(
+            [44.0, crate::kit::TB_BTN_H],
+            egui::Button::selectable(app.follow_playhead, crate::kit::tb_toggle("FOLLOW")),
+        )
+        .on_hover_text("Keep the playhead visible during playback. Turn off to pan freely.")
+        .clicked()
+    {
+        app.follow_playhead = !app.follow_playhead;
+        let state = if app.follow_playhead { "on" } else { "off" };
+        app.status = format!("Follow playhead: {state}");
+        app.save_config();
+    }
 }
 
 /// v444 (card t_d5e05f6c): the top-bar COUNT-IN control — since v1061 (card
@@ -42808,8 +42835,9 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // by this drawing extent.
         let tail = app.bar_samples() * GRID_TAIL_BARS;
         let avail_w = ui.available_width().max(200.0);
-        let w = grid_extent_px(total + tail, app.backend.engine.pos(), 0.0, avail_w, sr, px);
-        let w_pan = grid_extent_px(total + tail, app.backend.engine.pos(), app.hscroll, avail_w, sr, px);
+        let playhead = app.backend.engine.pos();
+        let w = grid_extent_px(total + tail, playhead, 0.0, avail_w, sr, px);
+        let w_pan = grid_extent_px(total + tail, playhead, app.hscroll, avail_w, sr, px);
         if ui.input(|i| !i.pointer.any_down()) {
             app.scrub_drag = false;
         }
@@ -42817,6 +42845,8 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // modifier combos (Ctrl = zoom, Shift = pan) are intercepted at the
         // top of `ui_root` before egui converts them to scroll deltas.
         let area = ui.available_rect_before_wrap();
+        // Both the follow band and the scrollbar stop at the painted edge.
+        let grid_right = area.max.x.min(ui.clip_rect().max.x).max(area.min.x);
         if ui.rect_contains_pointer(area) {
             let dx = ui.input(|i| i.smooth_scroll_delta.x);
             if dx != 0.0 && !ui.input(|i| i.modifiers.shift) {
@@ -42824,6 +42854,18 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             }
         }
         let avail = ui.available_width().max(200.0);
+        // Move only when the playhead leaves the middle 80% of the view.
+        // The ruler keeps its pointer-to-time mapping while dragged, as
+        // does an active scrub on a lane.
+        let following = app.follow_playhead
+            && app.backend.engine.transport_on()
+            && !app.scrub_drag
+            && !ui.ctx().is_being_dragged(ruler_id(ui));
+        if following {
+            let visible_w = (grid_right - area.min.x).min(avail);
+            let x = x_of(0.0, playhead, sr, px);
+            app.hscroll = app.hscroll.clamp(x - 0.9 * visible_w, x - 0.1 * visible_w);
+        }
         app.hscroll = app.hscroll.clamp(0.0, (w_pan - avail).max(0.0));
         // v240 (OPT-R2 sweep #4): the visible window for vertical lane
         // culling MUST be measured before the ScrollArea allocates the
@@ -42946,7 +42988,11 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         }
         // One continuous playhead across the whole track stack (drawn over
         // lanes AND separation bars, so it shows no break).
-        let gx = x_of(grid_top.x - app.hscroll, app.backend.engine.pos(), sr, px);
+        // Follow and paint the same position even if an RT block advanced
+        // the playhead while the grid was drawing. Otherwise keep the
+        // latest-position paint (including while scrubbing).
+        let paint_pos = if following { playhead } else { app.backend.engine.pos() };
+        let gx = x_of(grid_top.x - app.hscroll, paint_pos, sr, px);
         let gr = egui::Rect::from_min_max(grid_top, ui.max_rect().right_bottom());
         if gx >= gr.min.x && gx <= gr.max.x {
             ui.painter().line_segment(
@@ -42977,15 +43023,10 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             // Keep both paint and drag hit-testing inside the visible
             // grid, even if the layout rect extends past the panel clip.
             // v340_hscrollbar_drag_pans_timeline exercises band ownership.
-            let right = grid_area
-                .max
-                .x
-                .min(ui.clip_rect().max.x)
-                .max(grid_area.min.x);
             let top = (grid_area.max.y - GRID_HSB_W).max(grid_area.min.y);
             let hit = egui::Rect::from_min_max(
                 egui::pos2(grid_area.min.x, top),
-                egui::pos2(right, grid_area.max.y),
+                egui::pos2(grid_right, grid_area.max.y),
             );
             // Allocated AFTER the ScrollArea so the grab wins the
             // hit-test over the lane pile inside the band (the documented
@@ -43015,7 +43056,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             // pixels the hit band does not own.
             let band = egui::Rect::from_min_max(
                 egui::pos2(grid_area.min.x, grid_area.max.y - band_h),
-                egui::pos2(right, grid_area.max.y),
+                egui::pos2(grid_right, grid_area.max.y),
             );
             let (track_a, handle_a) = if bar_hover {
                 (0.7, 1.0)
@@ -43879,8 +43920,14 @@ fn tempo_markers(
     }
 }
 
+fn ruler_id(ui: &egui::Ui) -> egui::Id {
+    ui.make_persistent_id("timeline_ruler")
+}
+
 fn ruler_row(ui: &mut egui::Ui, app: &mut App, avail: f32, px: f64, sr: f64) {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail, 20.0), Sense::click_and_drag());
+    let id = ruler_id(ui);
+    let (_, rect) = ui.allocate_space(egui::vec2(avail, 20.0));
+    let resp = ui.interact(rect, id, Sense::click_and_drag());
     app.ruler_rect = Some(rect); // v35 R2 test hook
     let x0 = rect.min.x - app.hscroll;
     paint_grid(ui, app, rect, px, sr, true, x0, None);
