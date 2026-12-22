@@ -34139,6 +34139,13 @@ fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
         egui::Order::Foreground,
         egui::Id::new("dock-corner-map"),
     ));
+    // Docked panels share this layer. Use the rack slot to scope the
+    // check, then the galleys' clipped ink to distinguish text from its
+    // empty padding. No layout, row geometry, or hit targets change.
+    let [x, y, w, h] = app.dock_rects[0];
+    let rack = (app.show_rack && is_docked(app, 0)).then(|| {
+        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+    });
     for (c, tag) in CORNER_TAG.iter().enumerate() {
         let owner = corner_owner_at(app, c);
         let label = format!("{tag}·{}", CORNER_INITIAL[owner as usize]);
@@ -34156,6 +34163,21 @@ fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
         // `Order::Middle` layer) parked over the corner would show the
         // chip + tooltip THROUGH itself. Covered chip: no paint, no sense.
         if corner_chip_covered(ui.ctx(), chip) {
+            continue;
+        }
+        // v1191: yield to visible rack text too, including a partially
+        // scrolled file row at the bottom. An empty corner still tips.
+        if rack.is_some_and(|r| {
+            let overlap = r.intersect(chip);
+            overlap.is_positive() && ui.ctx().graphics(|g| {
+                g.get(ui.layer_id()).is_some_and(|paint| {
+                    paint.all_entries().any(|cs| {
+                        matches!(&cs.shape, egui::epaint::Shape::Text(t)
+                            if t.visual_bounding_rect().intersect(cs.clip_rect).intersect(overlap).is_positive())
+                    })
+                })
+            })
+        }) {
             continue;
         }
         p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
@@ -119437,7 +119459,7 @@ mod tests {
 
     /// v344 half (b): the corner map — a chip at each corner of the dock
     /// band labelling the EFFECTIVE owner (painted galleys; the quadrant
-    /// assert IS the position pin). Stock config: sides win all four.
+    /// assert IS the position pin). Stock corners: sides win all four.
     /// Pinwheel config 0110: the BR chip shows who WINS (bottom), not
     /// what was picked (right) — the fallback is never silent. Hidden
     /// where corners mean nothing (nothing docked).
@@ -119446,6 +119468,8 @@ mod tests {
         let mut app = headless_app("v344map");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
+        // Leave all four badge anchors clear of rack text (v1191).
+        app.show_rack = false;
         let chips = |app: &mut App, ctx: &egui::Context| -> Vec<(String, egui::Pos2)> {
             let raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -119516,12 +119540,13 @@ mod tests {
         let mut app = headless_app("v344steal");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
+        // Use the bindings header so the chip is visible rather than
+        // yielding to the Asset Rack caption (v1191).
+        app.show_rack = false;
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        // Inside the TL chip (band.min + 4,4 .. +4,+19) AND on the left
-        // strip's header.
-        let p = egui::pos2(30.0, 60.0);
+        let p = galley_at(&mut app, &ctx, "TL·L").expect("visible TL chip over bindings").center();
         frame(
             &mut app,
             &ctx,
@@ -119548,6 +119573,8 @@ mod tests {
         let mut app = headless_app("v419cmap");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
+        // Isolate floating-window clearance from the rack text guard.
+        app.show_rack = false;
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -119716,6 +119743,73 @@ mod tests {
             "the Windows button hover names the corner control (aid #2)"
         );
     }
+    /// v1191 (t_0dda982a): scan the actual clipped paint in a settled stock
+    /// layout. Fill rectangles, not badge galleys, are what hide the text.
+    fn v1191_rack_badge_clearance(tag: &str, size: egui::Vec2) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        let folder = std::path::PathBuf::from(&app.rack[0].path);
+        for n in 1..=40 {
+            std::fs::copy(folder.join("kick.wav"), folder.join(format!("Audit fixture {n:02}.wav")))
+                .unwrap();
+        }
+        app.rack_rescan(0);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(test_time()), ..Default::default() },
+                |ui| app.ui_root(ui),
+            );
+            shapes = std::mem::take(&mut out.shapes);
+            out.textures_delta.clear();
+        }
+        assert!(is_docked(&app, 0) && dock_edge(&app, 0) == 0, "stock left dock");
+        let mut caption = false;
+        let mut rows = 0;
+        let mut right_badges = 0;
+        let mut overlaps = Vec::new();
+        for (i, cs) in shapes.iter().enumerate() {
+            let egui::epaint::Shape::Text(t) = &cs.shape else { continue };
+            let text = t.galley.text();
+            if text.starts_with("TR·") || text.starts_with("BR·") {
+                right_badges += 1;
+            }
+            let visible = t.visual_bounding_rect().intersect(cs.clip_rect).intersect(screen);
+            if !visible.is_positive() { continue; }
+            if text == "ASSET RACK" {
+                caption = true;
+                assert!(!t.galley.elided, "rack caption does not truncate at {size:?}");
+            } else if text.starts_with("Audit fixture ") {
+                rows += 1;
+            } else {
+                continue;
+            }
+            for later in &shapes[i + 1..] {
+                let egui::epaint::Shape::Rect(r) = &later.shape else { continue };
+                if r.fill == COL_CARRY_CHIP
+                    && r.rect.center().x < screen.center().x
+                    && visible.intersect(r.rect).intersect(later.clip_rect).is_positive()
+                {
+                    overlaps.push((text.to_owned(), visible, r.rect));
+                }
+            }
+        }
+        assert!(caption && rows > 0, "rack caption and file rows must paint at {size:?}");
+        assert_eq!(right_badges, 2, "clear corners keep their badges at {size:?}");
+        assert!(overlaps.is_empty(), "badges cover rack text at {size:?}: {overlaps:?}");
+    }
+
+    #[test]
+    fn v1191_default_viewport_rack_text_is_uncovered() {
+        v1191_rack_badge_clearance("v1191default", egui::vec2(1080.0, 640.0));
+    }
+
+    #[test]
+    fn v1191_minimum_viewport_rack_text_is_uncovered() {
+        v1191_rack_badge_clearance("v1191minimum", egui::vec2(780.0, 480.0));
+    }
+
     // ───────────── v301 (IGRAPH-2, card t_96fc12ea) ─────────────
 
     /// One tall-viewport frame (AUDIO PORTS is below the 853-px fold —
