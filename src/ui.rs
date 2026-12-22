@@ -3851,22 +3851,19 @@ pub struct App {
     kit_presets: Vec<String>,
     kit_presets_ready: bool,
     synth_presets_for: String,
-    /// v60: factory program list shown by the parameter bar + the plugin
-    /// name it was cached from (same refresh pattern as `params_presets`).
-    /// Empty when the backend/plugin reports no programs — then the row
-    /// is not painted at all (no dead chrome).
+    /// The live entry that supplied both factory preset snapshots. A weak
+    /// reference distinguishes replacements without keeping the plugin alive.
+    params_factory_for: Option<std::sync::Weak<dyn crate::vsthost::StageEntry>>,
+    /// Factory programs; empty when there is no choice to show.
     params_programs: Vec<String>,
-    params_programs_for: String,
     /// v62: ctx time the parameters window may next re-read the plugin's
     /// LIVE factory program (editor-side-change sync, ~1 s throttle).
     params_prog_sync_at: f64,
     /// v67: throttle for the plugin-side preset-load report pump.
     params_preset_sync_at: f64,
-    /// v79: discovered host-loadable presets for the entry the PARAMETERS
-    /// window shows (cached per entry name — plugin code runs once, like
-    /// the v60 program snapshot).
+    /// Discovered CLAP presets for the live entry. The backend memoizes
+    /// discovery, so revisiting an entry does not run plugin discovery again.
     params_preset_locs: Vec<crate::vsthost::PresetLocation>,
-    params_preset_locs_for: String,
     /// v62: per-track selected VST2 factory program (-1 = none). Seeded
     /// from config, pushed by the PARAMETERS combo, captured on save.
     track_synth_program: Vec<i32>,
@@ -4799,12 +4796,11 @@ impl App {
             kit_presets: Vec::new(),
             kit_presets_ready: false,
             synth_presets_for: String::new(),
+            params_factory_for: None,
             params_programs: Vec::new(),
-            params_programs_for: String::new(),
             params_prog_sync_at: 0.0,
             params_preset_sync_at: 0.0,
             params_preset_locs: Vec::new(),
-            params_preset_locs_for: String::new(),
             track_synth_program: (0..MAX_LOOPS)
                 .map(|t| cfg.track_synth_programs.get(t).copied().unwrap_or(-1))
                 .collect(),
@@ -7703,14 +7699,17 @@ impl App {
                     crate::presetbar::PresetBarAction::Reset => {}
                 }
             }
-            // Factory programs are separate from the CLAP preset-load
-            // extension below. The selector is shown for instruments and
-            // chain FX only when the backend reports more than one program.
-            if self.params_programs_for != entry.name() {
-                let nm = entry.name().to_string();
-                self.params_programs_for = nm.clone();
+            // Factory metadata belongs to the live entry, unlike the named
+            // user preset store above. Compare allocation addresses without
+            // upgrading the old entry or allocating a key on every paint.
+            let can_pl = entry.supports_preset_load();
+            if !self.params_factory_for.as_ref().is_some_and(|cached| {
+                std::ptr::addr_eq(cached.as_ptr(), Arc::as_ptr(entry))
+            }) {
                 let ps = entry.programs();
                 self.params_programs = if ps.len() > 1 { ps } else { Vec::new() };
+                self.params_preset_locs = if can_pl { entry.preset_locations() } else { Vec::new() };
+                self.params_factory_for = Some(Arc::downgrade(entry));
             }
             if !self.params_programs.is_empty() {
                 // v62: the plugin may change its program INSIDE its own
@@ -7844,13 +7843,6 @@ impl App {
             }
             // CLAP preset-load support exposes discovered presets and a
             // file picker. Both use the entry's loader and echo the verdict.
-            // The window refreshes its list when the display name changes;
-            // the CLAP entry itself memoizes discovery under the loader lock.
-            let can_pl = entry.supports_preset_load();
-            if can_pl && self.params_preset_locs_for != entry.name() {
-                self.params_preset_locs_for = entry.name().to_string();
-                self.params_preset_locs = entry.preset_locations();
-            }
             if can_pl {
                 let locs = self.params_preset_locs.clone();
                 let mut pick_loc: Option<usize> = None;
