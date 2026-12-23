@@ -18,6 +18,7 @@ struct Action {
 
 const CLIP_COLOR: &str = "clip_color";
 const PAINT_NOTES: &str = "paint_notes";
+const PAINT: &str = "paint";
 
 const ACTIONS: &[Action] = &[
     Action {
@@ -298,6 +299,19 @@ const ACTIONS: &[Action] = &[
         run: toggle_paint_notes,
     },
     Action {
+        id: PAINT,
+        label: "Paint",
+        help: "Drag along an arranger lane to place copies of the selected rack asset back to back. Esc turns it off.",
+        // Opt-in like the other extra tools.
+        default_visible: false,
+        paint: paint_brush,
+        shortcut: |_| None,
+        // An armed tool can always be turned off.
+        disabled_reason: |app| (!app.asset_paint && app.paint_asset().is_none())
+            .then_some("Select an asset in the rack first."),
+        run: |app| app.set_asset_paint(!app.asset_paint),
+    },
+    Action {
         id: "audition_asset",
         label: "Audition asset",
         help: "Preview the asset selected in the rack. Click again to stop.",
@@ -361,6 +375,11 @@ const TOGGLES: &[Toggle] = &[
         id: PAINT_NOTES,
         active: |app| roll_paint_state(app) == Some(true),
         active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click to turn off.",
+    },
+    Toggle {
+        id: PAINT,
+        active: |app| app.asset_paint,
+        active_help: "Paint is on. Drag along a lane to place copies, or click (or Esc) to turn off.",
     },
     Toggle {
         id: "rack",
@@ -489,6 +508,17 @@ fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([edge[0], edge[1]], stroke);
     }
     p.line_segment([at(0.5, -3.5), at(3.5, -0.5)], stroke);
+}
+
+/// A paint brush: handle up-right, bristle tip down-left.
+fn paint_brush(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    p.line_segment([at(6.0, -6.0), at(0.5, -0.5)], stroke);
+    let tip = [at(-1.5, -1.5), at(1.5, 1.5), at(-1.5, 4.5), at(-6.0, 6.0), at(-4.5, 1.5), at(-1.5, -1.5)];
+    for edge in tip.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
 }
 
 fn roll_paint_state(app: &App) -> Option<bool> {
@@ -738,6 +768,8 @@ pub(super) fn visibility_picker(app: &mut App, band: &egui::Response, over_toolb
                 if ui.checkbox(&mut visible, action.label)
                     .on_hover_text(if action.id == PAINT_NOTES {
                         "Show or hide this toolbar icon. Hiding it turns off Paint notes."
+                    } else if action.id == PAINT {
+                        "Show or hide this toolbar icon. Hiding it turns off Paint."
                     } else {
                         "Show or hide this toolbar icon. Does not run the action."
                     })
@@ -748,10 +780,15 @@ pub(super) fn visibility_picker(app: &mut App, band: &egui::Response, over_toolb
                     } else {
                         app.main_toolbar_visibility.insert(action.id.to_owned(), visible);
                     }
-                    let disarmed = !visible && action.id == PAINT_NOTES && roll_paint_state(app) == Some(true);
-                    if disarmed {
+                    let notes = !visible && action.id == PAINT_NOTES && roll_paint_state(app) == Some(true);
+                    if notes {
                         toggle_paint_notes(app);
                     }
+                    let assets = !visible && action.id == PAINT && app.asset_paint;
+                    if assets {
+                        app.set_asset_paint(false);
+                    }
+                    let disarmed = notes || assets;
                     let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
                     app.status = format!("Toolbar: {} {visibility}", action.label);
                     app.save_config();
