@@ -4,15 +4,30 @@
 //! floor) — scrolled to both extremes. Comparison is on PAINTED GLYPH MESHES
 //! (galley.mesh_bounds in absolute coords), never galley.rect (a wrapped label
 //! carries a leading-space indentation: see the v598 measurement law).
-//! Ownership: a galley belongs to the surface iff its clip rect lies inside the
-//! surface's outer rect (cross-window show-through is the shipped t_04f29349
-//! family, not this card).
+//! Ownership: read floating windows' own egui paint layers before egui
+//! combines them with the background. The docked rack shares the root layer
+//! and is scoped by its clip rect.
 use super::tests::{frame, headless_app, test_time};
 use super::*;
 
 type G = (String, egui::Rect, egui::Rect);
 
-fn meshes(app: &mut App, ctx: &egui::Context, sz: egui::Vec2, events: Vec<egui::Event>) -> Vec<G> {
+fn visible_galley(cs: &egui::epaint::ClippedShape) -> Option<G> {
+    let egui::epaint::Shape::Text(t) = &cs.shape else { return None };
+    let mb = t.galley.mesh_bounds;
+    if mb.is_negative() || mb.width() < 0.5 {
+        return None;
+    }
+    let r = mb.translate(t.pos.to_vec2());
+    // A partly scrolled row still emits a shape: measure only visible glyphs.
+    let vis = r.intersect(cs.clip_rect);
+    if vis.is_negative() || vis.width() < 0.5 || vis.height() < 0.5 {
+        return None;
+    }
+    Some((t.galley.text().trim().to_string(), vis, cs.clip_rect))
+}
+
+fn meshes(app: &mut App, ctx: &egui::Context, sz: egui::Vec2, events: Vec<egui::Event>, float: Option<DynKind>) -> Vec<G> {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
         time: Some(test_time()),
@@ -20,38 +35,30 @@ fn meshes(app: &mut App, ctx: &egui::Context, sz: egui::Vec2, events: Vec<egui::
         ..Default::default()
     };
     ctx.global_style_mut(|s| s.animation_time = 0.0);
-    let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-    let v: Vec<G> = out
-        .shapes
-        .iter()
-        .filter_map(|cs| match &cs.shape {
-            egui::epaint::Shape::Text(t) => {
-                let mb = t.galley.mesh_bounds;
-                if mb.is_negative() || (mb.max.x - mb.min.x) < 0.5 {
-                    return None;
-                }
-                let r = egui::Rect::from_min_max(t.pos + mb.min.to_vec2(), t.pos + mb.max.to_vec2());
-                // VISIBLE glyphs only: a row half-scrolled under a ScrollArea
-                // fold paints (egui emits the shape) but is clipped away.
-                let vis = r.intersect(cs.clip_rect);
-                if vis.is_negative() || vis.width() < 0.5 || vis.height() < 0.5 {
-                    return None;
-                }
-                Some((t.galley.text().trim().to_string(), vis, cs.clip_rect))
-            }
-            _ => None,
-        })
-        .collect();
+    let mut v = Vec::new();
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.ui_root(ui);
+        if let Some(kind) = float {
+            let idx = dyn_idx(app, kind);
+            let layer = app.win_float_layers[idx].expect("float has a paint layer");
+            v = ctx.graphics(|g| {
+                g.get(layer).expect("float paint list").all_entries().filter_map(visible_galley).collect()
+            });
+        }
+    });
+    if float.is_none() {
+        v = out.shapes.iter().filter_map(visible_galley).collect();
+    }
     let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
     drop(prims);
     out.textures_delta.clear();
     v
 }
 
-fn settle(app: &mut App, ctx: &egui::Context, sz: egui::Vec2) -> Vec<G> {
-    let mut t = meshes(app, ctx, sz, vec![]);
+fn settle(app: &mut App, ctx: &egui::Context, sz: egui::Vec2, float: Option<DynKind>) -> Vec<G> {
+    let mut t = meshes(app, ctx, sz, vec![], float);
     for _ in 0..3 {
-        t = meshes(app, ctx, sz, vec![]);
+        t = meshes(app, ctx, sz, vec![], float);
     }
     t
 }
@@ -68,37 +75,24 @@ fn wheel(p: egui::Pos2, dy: f32) -> Vec<egui::Event> {
     ]
 }
 
-/// Owned galleys of one surface + (overlap pair count); evidence on stderr.
-fn report(tag: &str, t: &[G], outer: egui::Rect) -> (usize, usize) {
-    report_ex(tag, t, outer, &[])
-}
-
-/// `bg`: galleys that paint with the surface CLOSED (the main GUI under a
-/// float) - never the surface's own (v1071: a scrolled chain body now leaves
-/// the mixer strip's header galleys inside its rect).
-fn report_ex(tag: &str, t: &[G], outer: egui::Rect, bg: &[G]) -> (usize, usize) {
-    // v1071 (card t_6011f1f7): the chain body now scrolls, so a float parked
-    // at a small size no longer pushes the MAIN GUI's mixer-strip galleys out
-    // of its rect; galleys that ALSO paint with the surface closed (`bg`,
-    // identical text+rect+clip) are the main GUI's, never the surface's own.
-    let owned: Vec<&G> = t
-        .iter()
-        .filter(|(s, r, c)| outer.contains_rect(*c) && !bg.iter().any(|(bs, br, bc)| bs == s && br == r && bc == c))
-        .collect();
+/// Pairwise overlap of glyphs already scoped to the surface under test.
+fn report(tag: &str, owned: &[G]) -> (usize, usize) {
     let mut pairs = 0;
-    let own: Vec<&G> = owned.clone();
-    for i in 0..own.len() {
-        for j in (i + 1)..own.len() {
-            let (sa, ra, _) = own[i];
-            let (sb, rb, _) = own[j];
+    for (i, (sa, ra, _)) in owned.iter().enumerate() {
+        for (sb, rb, _) in &owned[i + 1..] {
             if ra.shrink(0.5).intersects(rb.shrink(0.5)) {
                 pairs += 1;
                 eprintln!("v1032 OVERLAP {tag}: {sa:?} {ra:?} <> {sb:?} {rb:?}");
             }
         }
     }
-    eprintln!("v1032 {tag}: {} owned galleys, {pairs} overlap pairs, outer {outer:?}", owned.len());
+    eprintln!("v1032 {tag}: {} owned galleys, {pairs} overlap pairs", owned.len());
     (owned.len(), pairs)
+}
+
+fn report_rack(tag: &str, mut t: Vec<G>, outer: egui::Rect) -> (usize, usize) {
+    t.retain(|(_, _, clip)| outer.contains_rect(*clip));
+    report(tag, &t)
 }
 
 fn fake_vsti() -> crate::vsthost::VstEntry {
@@ -113,12 +107,13 @@ fn fake_vsti() -> crate::vsthost::VstEntry {
     }
 }
 
+fn dyn_idx(app: &App, kind: DynKind) -> usize {
+    4 + app.dyn_wins.iter().position(|w| w.kind == kind).expect("dyn window registered")
+}
+
 fn dyn_outer(app: &App, kind: DynKind) -> egui::Rect {
-    let w = app.dyn_wins.iter().find(|w| w.kind == kind).expect("dyn window registered");
-    egui::Rect::from_min_size(
-        egui::pos2(w.rect[0], w.rect[1]),
-        egui::vec2(w.rect[2], w.rect[3]),
-    )
+    let r = app.dyn_wins[dyn_idx(app, kind) - 4].rect;
+    egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
 }
 
 const SIZES: [(&str, f32, f32); 3] =
@@ -147,37 +142,56 @@ fn v1032_chain_window_overlap_sweep() {
                 }
                 app.fx_window = Some(bus);
                 let sz = egui::vec2(w, h);
-                let t = settle(&mut app, &ctx, sz);
-                let _ = t;
                 let kind = DynKind::Chain(bus);
+                settle(&mut app, &ctx, sz, Some(kind));
                 if ww > 0.0 {
-                    let idx = 4 + app.dyn_wins.iter().position(|d| d.kind == kind).unwrap();
+                    let idx = dyn_idx(&app, kind);
                     let r = app.dyn_wins[idx - 4].rect;
                     app.request_float_rect(idx, [r[0], r[1], ww, r[3]]);
                 }
-                let t = settle(&mut app, &ctx, sz);
+                let t = settle(&mut app, &ctx, sz, Some(kind));
                 let outer = dyn_outer(&app, kind);
-                let bg = {
-                    let mut bgapp = headless_app("v1032chainbg");
-                    let bgctx = egui::Context::default();
-                    bgapp.vst_scanned = true;
-                    settle(&mut bgapp, &bgctx, sz)
-                };
                 let tag = format!("chain{bus}-{label}-{wl}-top");
-                let (n, pairs) = report_ex(&tag, &t, outer, &bg);
+                let (n, pairs) = report(&tag, &t);
                 assert!(n >= 12, "{tag}: ownership floor, got {n}");
                 assert_eq!(pairs, 0, "{tag}: overlapping painted glyphs");
                 for _ in 0..30 {
-                    meshes(&mut app, &ctx, sz, wheel(outer.center(), -60.0));
+                    meshes(&mut app, &ctx, sz, wheel(outer.center(), -60.0), Some(kind));
                 }
-                let t = settle(&mut app, &ctx, sz);
+                let t = settle(&mut app, &ctx, sz, Some(kind));
                 let tag = format!("chain{bus}-{label}-{wl}-bottom");
-                let (n, pairs) = report_ex(&tag, &t, dyn_outer(&app, kind), &bg);
+                let (n, pairs) = report(&tag, &t);
                 assert!(n >= 8, "{tag}: ownership floor, got {n}");
                 assert_eq!(pairs, 0, "{tag}: overlapping painted glyphs");
             }
         }
     }
+}
+
+#[test]
+fn v1238_master_chain_overlap_ignores_unsynced_toolbar_notice() {
+    let notice = "null audio (SLOOPER_NULL_AUDIO)";
+    let sz = egui::vec2(560.0, 380.0);
+    let mut app = headless_app("v1238-chain");
+    let ctx = egui::Context::default();
+    app.vst_scanned = true;
+    app.fx_window = Some(FX_MASTER);
+    app.master_fx_rows = chain_rows();
+    app.handle_evt(Evt::Unavailable(notice.into()));
+    let t = settle(&mut app, &ctx, sz, None);
+    let toolbar = t.iter().find(|(s, _, _)| s == notice).expect("top-bar notice paints");
+    let title = t.iter().find(|(s, _, _)| s == "MIXER CHAIN — MASTER").expect("chain title paints");
+    let kind = DynKind::Chain(FX_MASTER);
+    assert!(dyn_outer(&app, kind).contains_rect(toolbar.2), "clip containment would include the notice");
+    assert!(toolbar.1.shrink(0.5).intersects(title.1.shrink(0.5)),
+        "fixture must exercise intersecting glyph bounds from different layers");
+
+    let own = meshes(&mut app, &ctx, sz, vec![], Some(kind));
+    let (n, pairs) = report("chain-master-with-notice", &own);
+    assert!(n >= 12, "must still audit the real chain contents, got {n}");
+    assert_eq!(pairs, 0, "toolbar notice is on the layer behind the chain");
+    assert!(own.iter().any(|(s, _, _)| s == "MIXER CHAIN — MASTER"));
+    assert!(own.iter().all(|(s, _, _)| s != notice));
 }
 
 #[test]
@@ -190,25 +204,25 @@ fn v1032_synth_picker_overlap_sweep() {
             app.vst_scan = (0..12).map(|_| fake_vsti()).collect();
             app.synth_pick = Some(0);
             let sz = egui::vec2(w, h);
-            settle(&mut app, &ctx, sz);
             let kind = DynKind::Synths(0);
+            settle(&mut app, &ctx, sz, Some(kind));
             if ww > 0.0 {
-                let idx = 4 + app.dyn_wins.iter().position(|d| d.kind == kind).unwrap();
+                let idx = dyn_idx(&app, kind);
                 let r = app.dyn_wins[idx - 4].rect;
                 app.request_float_rect(idx, [r[0], r[1], ww, r[3]]);
             }
-            let t = settle(&mut app, &ctx, sz);
+            let t = settle(&mut app, &ctx, sz, Some(kind));
             let outer = dyn_outer(&app, kind);
             let tag = format!("synth-{label}-{wl}-top");
-            let (n, pairs) = report(&tag, &t, outer);
+            let (n, pairs) = report(&tag, &t);
             assert!(n >= 8, "{tag}: ownership floor, got {n}");
             assert_eq!(pairs, 0, "{tag}: overlapping painted glyphs");
             for _ in 0..30 {
-                meshes(&mut app, &ctx, sz, wheel(outer.center(), -60.0));
+                meshes(&mut app, &ctx, sz, wheel(outer.center(), -60.0), Some(kind));
             }
-            let t = settle(&mut app, &ctx, sz);
+            let t = settle(&mut app, &ctx, sz, Some(kind));
             let tag = format!("synth-{label}-{wl}-bottom");
-            let (n, pairs) = report(&tag, &t, dyn_outer(&app, kind));
+            let (n, pairs) = report(&tag, &t);
             assert!(n >= 4, "{tag}: ownership floor, got {n}");
             assert_eq!(pairs, 0, "{tag}: overlapping painted glyphs");
         }
@@ -244,20 +258,20 @@ fn v1032_asset_rack_overlap_sweep() {
         app.assets.push(pa.mark_project());
         app.show_rack = true;
         let sz = egui::vec2(w, h);
-        let t = settle(&mut app, &ctx, sz);
+        let t = settle(&mut app, &ctx, sz, None);
         let r = app.dock_rects[0];
         let r = if r[2] > 8.0 { r } else { app.side_wins.rack };
         let outer = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]));
         let tag = format!("rack-{label}-top");
-        let (n, pairs) = report(&tag, &t, outer);
+        let (n, pairs) = report_rack(&tag, t, outer);
         assert!(n >= 8, "{tag}: ownership floor, got {n}");
         assert_eq!(pairs, 0, "{tag}: overlapping painted glyphs");
         for _ in 0..30 {
-            meshes(&mut app, &ctx, sz, wheel(outer.center(), -60.0));
+            meshes(&mut app, &ctx, sz, wheel(outer.center(), -60.0), None);
         }
-        let t = settle(&mut app, &ctx, sz);
+        let t = settle(&mut app, &ctx, sz, None);
         let tag = format!("rack-{label}-bottom");
-        let (n, pairs) = report(&tag, &t, outer);
+        let (n, pairs) = report_rack(&tag, t, outer);
         assert!(n >= 3, "{tag}: ownership floor, got {n}");
         assert_eq!(pairs, 0, "{tag}: overlapping painted glyphs");
     }
