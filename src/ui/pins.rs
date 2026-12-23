@@ -132,3 +132,4 @@
 #[path = "v920_sub_custom_tests.rs"] mod v920_sub_custom_pins;
 #[path = "v1224_delay_echo_tests.rs"] mod v1224_delay_echo_pins;
 #[path = "v1233_topbar_status_tests.rs"] mod v1233_topbar_status_pins;
+#[path = "v1223_multiband_meter_tests.rs"] mod v1223_multiband_meter_pins;
