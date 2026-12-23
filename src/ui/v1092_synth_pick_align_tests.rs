@@ -138,10 +138,9 @@ fn v1092_spread(xs: &[f32]) -> f32 {
 /// default float, the 853-px fold and the 240 px floor.
 #[test]
 fn v1092_synth_pick_labels_and_controls_align() {
-    // The 240x320 floor paints the LIST only: its 340 px viewport (v1074) fills
-    // the body, so the folder section sits below the fold (the v1081
-    // minimum-width rule - the row-group clauses are measured where the full
-    // row paints; the floor's no-overlap clause is the v1032 sweep's).
+    // At narrow widths the full folder row may require scrolling. Check
+    // row-group alignment where the full row paints; v1032 separately pins
+    // the narrow picker's no-overlap contract.
     for (case, scr, rect, wide) in [
         ("default", egui::vec2(1440.0, 853.0), [10.0f32, 10.0, 920.0, 750.0], true),
         ("fold853", egui::vec2(853.0, 853.0), [10.0, 10.0, 833.0, 750.0], true),

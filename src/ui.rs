@@ -1262,11 +1262,10 @@ fn snap_selector_body(
     }
     // The saved list scrolls inside its own capped band so the entry row
     // below stays on screen at any list length (cap = SNAP_CUSTOM_CAP).
-    egui::ScrollArea::vertical()
+    crate::kit::floating_scroll(ui, |a| a.hscroll(false)
         .id_salt("snap_saved_fractions")
         .max_height(SNAP_SAVED_BAND_H)
-        .auto_shrink([true, true])
-        .show(ui, |ui| {
+        .auto_shrink([true, true]), |ui| {
             for n in presets.clone() {
                 let on = *custom == Some(n);
                 ui.horizontal(|ui| {
@@ -3441,11 +3440,6 @@ pub struct App {
     /// merges their results in `poll_rack_index`. If a worker cannot start,
     /// `rack_index_start` falls back to a synchronous scan.
     rack_index_jobs: Vec<RackIndexJob>,
-    /// v286: cached gesture guard — the rename editor is open or a rack
-    /// drag is in flight. Refreshed by `rack_live_tick` every painted
-    /// frame; `poll_rack_index` reads it so landing NEVER reflows rows
-    /// mid-gesture (the v211 law, extended to the async lane).
-    rack_gesture_busy: bool,
     /// v237 (card t_10ef8e14): `rack_dir_order` change counter — bumped at
     /// EVERY mutation of the user order prefs (set_rack_dir_order + the
     /// config-reload arm). Together with `rack_files_gen` it keys the
@@ -4601,7 +4595,6 @@ impl App {
             rack_path_set: std::collections::HashSet::new(),
             // No asynchronous rack-index job or gesture is in flight at boot.
             rack_index_jobs: Vec::new(),
-            rack_gesture_busy: false,
             // v237: same init-mismatch law — the empty cache rebuilds the
             // first painted rack frame (gen 1 matches nothing baked).
             rack_dirorder_gen: 1,
@@ -7782,15 +7775,14 @@ impl App {
         // reads). The viewport is fenced to the width available NOW and
         // a fixed height (the repo idiom, cf. the v35 panel bodies).
         let body_w = ui.available_width().max(240.0);
-        egui::ScrollArea::both()
+        crate::kit::floating_scroll(ui, |a| a
             .id_salt("slooper-params-body")
             .auto_shrink([false, true])
             .max_width(body_w)
             // v1011: 360 -> 370 — the header consolidation reclaimed 10 px
             // (see the row comment above); the cap grows with it so the
             // reclaimed band lands in the parameter list.
-            .max_height(370.0)
-            .show(ui, |ui| {
+            .max_height(370.0), |ui| {
             // v34 R2: user preset bar — save/load the CURRENT value
             // snapshot for ANY hosted plugin (works even when the
             // plugin has no usable window of its own).
@@ -8693,7 +8685,7 @@ impl App {
             true,
             RichText::new(title).strong(),
             egui::Id::new(("fxeditor", t, r)),
-            |w| w.resizable(true).default_size([hw.max(crate::fxgui::FX_BODY_MIN_W) + 16.0 + egui::style::ScrollStyle::solid().allocated_width(), hh + 64.0]),
+            |w| w.resizable(true).default_size([hw.max(crate::fxgui::FX_BODY_MIN_W) + 16.0 + crate::kit::SCROLLBAR_W, hh + 64.0]),
             false,
             |app, ui| app.fx_editor_body(ui, t, r),
         );
@@ -11873,7 +11865,7 @@ impl App {
                 // WIDTH against the content min) or the screen clamp at the
                 // 780x480 app floor - the loop / fade / save-as rows were
                 // silently CLIPPED with no scrollbar. The whole body now rides
-                // the shared `kit::solid_scroll` (law 6, the v505/v587 idiom):
+                // the shared `kit::floating_scroll` (law 6, the v505/v587 idiom):
                 // bars paint ONLY on overflow, none when it fits. Rows keep
                 // wrapping at the VIEWPORT width (`set_max_width`, minus the
                 // SOLID bar band the wrapper installs); an unbounded region
@@ -12236,8 +12228,8 @@ impl App {
                     body(ui);
                     return;
                 }
-                let w = (ui.available_width() - egui::style::ScrollStyle::solid().allocated_width()).max(40.0);
-                let out = crate::kit::solid_scroll(
+                let w = (ui.available_width() - crate::kit::SCROLLBAR_W).max(40.0);
+                let out = crate::kit::floating_scroll(
                     ui,
                     |a| a.id_salt("se_body_scroll").auto_shrink([false, false]),
                     |ui| {
@@ -13021,14 +13013,22 @@ impl App {
         true
     }
 
+    fn rack_gesture_active(&self, ctx: &egui::Context) -> bool {
+        self.rack_rename.is_some()
+            || egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
+            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ctx)
+    }
+
     /// v286: the ONE landing home for rack index workers — the only place
     /// worker results touch App state. Bounded per job per frame
     /// (`MSG_BUDGET` messages — a count budget, not a time limit)
     /// and deferred while a rack gesture is in flight (v211 law: rows
     /// never reflow mid-rename / mid-drag). Returns true when anything
     /// landed (forces a repaint).
-    fn poll_rack_index(&mut self) -> bool {
-        if self.rack_index_jobs.is_empty() || self.rack_gesture_busy {
+    fn poll_rack_index(&mut self, ctx: &egui::Context) -> bool {
+        // Row widgets can arm a drag after rack_live_tick. Read the live
+        // gesture here so neither drain can land work using a stale guard.
+        if self.rack_index_jobs.is_empty() || self.rack_gesture_active(ctx) {
             return false;
         }
         /// The per-job message cap does not bound elapsed merge time;
@@ -13280,12 +13280,8 @@ impl App {
         // rides the paint cadence even when the poll gate below is closed
         // (a job started three frames ago must land now), and the headless
         // frame() pumps only reach the rack through here.
-        self.poll_rack_index();
-        let gesture = self.rack_rename.is_some()
-            || egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
-            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ctx);
-        self.rack_gesture_busy = gesture;
-        if gesture {
+        self.poll_rack_index(ctx);
+        if self.rack_gesture_active(ctx) {
             return; // never reflow rows mid-rename / mid-drag (v211 law)
         }
         let now = ctx.input(|i| i.time);
@@ -14821,10 +14817,9 @@ impl App {
                 );
                 let q = target_search_box(ui, "filter parameter names");
                 let ql = q.to_lowercase();
-                egui::ScrollArea::vertical()
+                crate::kit::floating_scroll(ui, |a| a.hscroll(false)
                     .max_height(PICK_SCROLL_H)
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
+                    .auto_shrink([false; 2]), |ui| {
                         // ---- the mixer: one strip per track + master ----
                         ui.label(RichText::new("MIXER").strong().small());
                         ui.horizontal(|ui| {
@@ -15161,7 +15156,7 @@ impl App {
 
     /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the DRUM MACHINE
     /// body (toolbar row + step grid + footer note) rides ONE shared
-    /// `kit::solid_scroll` (law 6, the v1071/v1073 idiom): below its roomy
+    /// `kit::floating_scroll` (law 6, the v1071/v1073 idiom): below its roomy
     /// size the toolbar's trailing buttons and footer would otherwise clip
     /// with no bar (the grid itself already scrolls, v178). Bars paint ONLY
     /// on overflow; the inner grid area keeps its bounded scroll. Float
@@ -15171,7 +15166,7 @@ impl App {
             return self.drum_win_body(ui);
         }
         let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-        let out = crate::kit::solid_scroll(
+        let out = crate::kit::floating_scroll(
             ui,
             |a| {
                 a.id_salt("drum_body_scroll")
@@ -16043,17 +16038,12 @@ impl App {
         // floor and columns at the right — the exact v89 sampler-map
         // class. Vertical is bounded against the offered height (floored
         // so tiny frames still show a strip of pads, the v44 kit-list
-        // rule); an unbounded (auto-sized) window keeps painting straight
-        // through. Solid chrome per v89: dormant 2-px scrollbars read as
-        // "no scroll here".
+        // rule). The chrome is shared with the outer scroll (v1236).
         let grid_h = (ui.available_height() - 42.0).max(88.0);
-        let old_scroll_style = ui.spacing().scroll;
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::both()
-            .id_salt("drumgrid")
-            .max_height(grid_h)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+        crate::kit::floating_scroll(
+            ui,
+            |a| a.id_salt("drumgrid").max_height(grid_h).auto_shrink([false, true]),
+            |ui| {
                 egui::Grid::new("drum_grid")
                     .num_columns(self.drum.steps + 3)
                     .spacing([2.0, 3.0])
@@ -16212,8 +16202,8 @@ impl App {
                     ui.end_row();
                 }
                     });
-            });
-        ui.spacing_mut().scroll = old_scroll_style;
+            },
+        );
         ui.label(crate::kit::dialog_note(format!(
             "kit of track {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
@@ -16463,7 +16453,7 @@ impl App {
     /// scroll frame. Below the content's natural size (the window floor is
     /// 80x70; the canvas alone is 596x240 and the v44 `body_clipped` floor
     /// silently CLIPPED the preset / Save rows) the body now rides the shared
-    /// `kit::solid_scroll` (law 6, the roll's v505 idiom): bars paint only on
+    /// `kit::floating_scroll` (law 6, the roll's v505 idiom): bars paint only on
     /// overflow, none when it fits. Rows keep wrapping at the VIEWPORT width
     /// (`set_max_width`) - only the canvas / unbreakable rows widen the
     /// content into the horizontal bar. Unbounded region (auto-sized float):
@@ -16485,7 +16475,7 @@ impl App {
             return self.auto_inner(ui, ed, targets, sr, bpm, beats, beat_s, bar_s, action);
         }
         let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-        let out = crate::kit::solid_scroll(
+        let out = crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("auto_body_scroll").auto_shrink([false, false]),
             |ui| {
@@ -19280,7 +19270,7 @@ impl App {
         // natural size (the window floor is 80x70, far under the toolbar's
         // width and the canvas's 120 px floor) the toolbar's trailing
         // controls, the canvas and the footer were silently CLIPPED. The
-        // whole body now rides the shared `kit::solid_scroll` (v89 chrome):
+        // whole body now rides the shared `kit::floating_scroll` (v1236 chrome):
         // bars paint only on overflow, none when it fits. An unbounded
         // region (auto-sized float) has no frame to scroll inside, so it
         // paints straight through (the `body_clipped` rule).
@@ -19290,7 +19280,7 @@ impl App {
                 save, clear, preview, stop_preview, audition, placed, curve_echo,
             );
         }
-        let out = crate::kit::solid_scroll(
+        let out = crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("roll_body_scroll").auto_shrink([false, false]),
             |ui| {
@@ -19300,13 +19290,7 @@ impl App {
                 )
             },
         );
-        // Published for the v505 pin: (content size, viewport size).
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                egui::Id::new(ROLL_SCROLL_EXTENT),
-                (out.content_size, out.inner_rect.size()),
-            )
-        });
+        publish_scroll_extent(ui.ctx(), ROLL_SCROLL_EXTENT, &out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -19873,7 +19857,7 @@ impl App {
         // after `ui`-mutating widgets never races).
         let painter = ui.painter_at(rect);
 
-        const SB: f32 = 10.0; // scrollbar thickness
+        use crate::kit::SCROLLBAR_W as SB;
         const KEYS_W: f32 = 58.0;
         let grid_x0 = rect.min.x + KEYS_W;
         let view_w = (rect.max.x - SB - grid_x0).max(40.0);
@@ -22203,80 +22187,47 @@ impl App {
             egui::pos2(rect.max.x - SB, rect.min.y),
             egui::pos2(rect.max.x, rect.max.y - SB),
         );
-        // v565 (card t_380a6329): the roll's hand-painted bars take the ONE
-        // kit scrollbar chrome (palette sb_track / sb_thumb, hot face
-        // sb_thumb_hi on hover/drag - the grid + mixer bars' contract; the
-        // idle values are the same bytes the roll's own consts held).
-        let sb_pal = crate::kit::active_palette();
-        let sb_hot = |r: egui::Rect, id: &str| {
-            hover.is_some_and(|p| r.contains(p))
-                || ui.ctx().dragged_id() == Some(egui::Id::new(id))
-        };
-        let h_hot = sb_hot(hbar, "roll_hsb");
-        let v_hot = sb_hot(vbar, "roll_vsb");
-        let h_thumb = if h_hot { sb_pal.sb_thumb_hi } else { sb_pal.sb_thumb };
-        let v_thumb = if v_hot { sb_pal.sb_thumb_hi } else { sb_pal.sb_thumb };
-        painter.rect_filled(hbar, 0.0, sb_pal.sb_track);
-        painter.rect_filled(vbar, 0.0, sb_pal.sb_track);
         let h_max_px = (content_w - view_w as f64).max(0.0);
-        let thumb_w = (view_w as f64 / content_w * view_w as f64).clamp(24.0, view_w as f64) as f32;
-        let hx = hbar.min.x
-            + if h_max_px > 0.0 {
-                (roll.scroll_sec * px_per_sec / h_max_px) as f32 * (hbar.width() - thumb_w)
-            } else {
-                0.0
-            };
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(hx, hbar.min.y + 1.5),
-                egui::pos2(hx + thumb_w, hbar.max.y - 1.5),
-            ),
-            3.0,
-            h_thumb,
-        );
-        let thumb_h = (view_h / (128.0 * roll.row_h) * view_h).clamp(24.0, view_h);
-        let v_frac = if v_max > 0.0 {
-            (roll.vscroll_px / v_max).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        // Bottom-anchored: fraction 0 (note 0 at the bottom) puts
-        // the thumb at the bar's bottom edge.
-        let vy = vbar.max.y - thumb_h - v_frac * (vbar.height() - thumb_h);
-        painter.rect_filled(
-            egui::Rect::from_min_max(
-                egui::pos2(vbar.min.x + 1.5, vy),
-                egui::pos2(vbar.max.x - 1.5, vy + thumb_h),
-            ),
-            3.0,
-            v_thumb,
-        );
-        // Alloced AFTER the canvas so the bars steal their pixels.
-        let hresp = ui.interact(hbar, egui::Id::new("roll_hsb"), Sense::drag());
-        if hresp.dragged_by(egui::PointerButton::Primary) || hresp.clicked() {
-            if let Some(hp) = hresp.interact_pointer_pos() {
-                if h_max_px > 0.0 && hbar.width() > thumb_w {
-                    let r = ((hp.x - hbar.min.x - thumb_w / 2.0) / (hbar.width() - thumb_w))
-                        .clamp(0.0, 1.0) as f64;
-                    roll.scroll_sec = r * h_max_px / px_per_sec;
-                }
+        let area_hover = ui.rect_contains_pointer(rect);
+        // Each canvas bar owns only its axis and only while that axis overflows.
+        // The pitch axis remains bottom-anchored; the kit just paints its thumb.
+        if h_max_px > 0.0 && hbar.width() >= 24.0 {
+            let thumb_w = (view_w as f64 / content_w * view_w as f64)
+                .clamp(24.0, hbar.width() as f64) as f32;
+            let hx = hbar.min.x + (roll.scroll_sec * px_per_sec / h_max_px) as f32 * (hbar.width() - thumb_w);
+            let resp = ui.interact(hbar, egui::Id::new("roll_hsb"), Sense::drag());
+            crate::kit::paint_floating_scrollbar(
+                ui, resp.id, &painter, hbar, 0, hx..hx + thumb_w,
+                resp.hovered() || resp.dragged(), area_hover,
+            );
+            if let Some(hp) = resp.interact_pointer_pos().filter(|_| {
+                (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked()) && hbar.width() > thumb_w
+            }) {
+                let r = ((hp.x - hbar.min.x - thumb_w / 2.0) / (hbar.width() - thumb_w)).clamp(0.0, 1.0);
+                roll.scroll_sec = r as f64 * h_max_px / px_per_sec;
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
         }
-        if hresp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        }
-        let vresp = ui.interact(vbar, egui::Id::new("roll_vsb"), Sense::drag());
-        if vresp.dragged_by(egui::PointerButton::Primary) || vresp.clicked() {
-            if let Some(hp) = vresp.interact_pointer_pos() {
-                if v_max > 0.0 && vbar.height() > thumb_h {
-                    let r = ((vbar.max.y - hp.y - thumb_h / 2.0) / (vbar.height() - thumb_h))
-                        .clamp(0.0, 1.0) as f64;
-                    roll.vscroll_px = (r * v_max as f64) as f32;
-                }
+        if v_max > 0.0 && vbar.height() >= 24.0 {
+            let thumb_h = (view_h / (128.0 * roll.row_h) * view_h).clamp(24.0, vbar.height());
+            let frac = (roll.vscroll_px / v_max).clamp(0.0, 1.0);
+            let vy = vbar.max.y - thumb_h - frac * (vbar.height() - thumb_h);
+            let resp = ui.interact(vbar, egui::Id::new("roll_vsb"), Sense::drag());
+            crate::kit::paint_floating_scrollbar(
+                ui, resp.id, &painter, vbar, 1, vy..vy + thumb_h,
+                resp.hovered() || resp.dragged(), area_hover,
+            );
+            if let Some(hp) = resp.interact_pointer_pos().filter(|_| {
+                (resp.dragged_by(egui::PointerButton::Primary) || resp.clicked()) && vbar.height() > thumb_h
+            }) {
+                let r = ((vbar.max.y - hp.y - thumb_h / 2.0) / (vbar.height() - thumb_h)).clamp(0.0, 1.0);
+                roll.vscroll_px = r * v_max;
             }
-        }
-        if vresp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            }
         }
 
         ui.separator();
@@ -23730,23 +23681,10 @@ impl App {
                 }
             }
         }
-        // v89 (card t_3bee89a5): BOTH axes, with SOLID bars. One lane row
-        // per mapped sample (24px, cap 64) outgrows the clipped window body
-        // vertically too — with only horizontal enabled the lower samples
-        // were unreachable (no bar, no wheel), and the unbounded inner
-        // height also pushed the bottom scroll chrome off-screen. And the
-        // egui 0.36 DEFAULT floating style (2px, dormant opacity 0 until
-        // hovered) reads as "no scrollbar" — the acceptance bar is visible
-        // chrome; chrome still appears only when the content overflows
-        // (ScrollBarVisibility::VisibleWhenNeeded, the default). Vertical
-        // scroll follows the same live-scrolled-rect rule the horizontal
-        // drags already use.
-        let old_scroll_style = ui.spacing().scroll;
-        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        egui::ScrollArea::both()
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.smap_body(ui, t, col_w));
-        ui.spacing_mut().scroll = old_scroll_style;
+        // v89 reachability stays; v1236 replaces the solid chrome (UX intake item 6).
+        crate::kit::floating_scroll(ui, |a| a.auto_shrink([false, false]), |ui| {
+            self.smap_body(ui, t, col_w);
+        });
     }
 
     /// v373: the audio-asset picker snapshot, memoised behind
@@ -24599,7 +24537,7 @@ impl App {
     /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the synth /
     /// sampler window body (`synth_sliders_body`: preset bar, sliders, sampler
     /// picker + drop zone + key map, drum-kit chrome) rides ONE shared
-    /// `kit::solid_scroll` (law 6, the v1071 chain / v1073 rack idiom): when
+    /// `kit::floating_scroll` (law 6, the v1071 chain / v1073 rack idiom): when
     /// the window shrinks, the tail stays reachable with a solid bar only on
     /// overflowing axes. The width is fenced by the bar's allocated width.
     /// The inner areas (kit pad list, sampler key map) keep their own bounded
@@ -24610,7 +24548,7 @@ impl App {
             return self.synth_sliders_body(ui, t);
         }
         let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-        let out = crate::kit::solid_scroll(
+        let out = crate::kit::floating_scroll(
             ui,
             |a| {
                 a.id_salt(("synth_body_scroll", t))
@@ -24990,12 +24928,11 @@ impl App {
         // unbounded auto-size branch are unchanged.
         let avail_h = ui.available_height();
         let pad_list_h = (avail_h - 150.0).max(88.0).min(avail_h).max(KIT_LIST_MIN_H);
-        let kitlist_out = egui::ScrollArea::vertical()
+        let kitlist_out = crate::kit::floating_scroll(ui, |a| a.hscroll(false)
             .id_salt(("kitlist", t))
             .max_height(pad_list_h)
             .min_scrolled_height(pad_list_h)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
+            .auto_shrink([false, true]), |ui| {
                 for p in 0..kit.len() {
                     let rowr = ui.horizontal(|ui| {
                         if ui
@@ -25675,15 +25612,11 @@ impl App {
             (0.0, 0.0)
         };
         if xid != 0 && (max.0 > 0.0 || max.1 > 0.0) {
-            let old_scroll_style = ui.spacing().scroll;
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            let out = egui::ScrollArea::both()
-                .id_salt(("embed-scroll", xid))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.allocate_exact_size(want, egui::Sense::hover());
-                });
-            ui.spacing_mut().scroll = old_scroll_style;
+            let out = crate::kit::floating_scroll(
+                ui,
+                |a| a.id_salt(("embed-scroll", xid)).auto_shrink([false, false]),
+                |ui| { ui.allocate_exact_size(want, egui::Sense::hover()); },
+            );
             let vp = out.inner_rect;
             let vmax = crate::vstedit::embed_scroll_extent((sw, sh), (vp.width(), vp.height()));
             let off = crate::vstedit::embed_scroll_offset_px(
@@ -28773,7 +28706,7 @@ impl eframe::App for App {
         // frame loop never walks a rack tree itself. rack_live_tick polls
         // again per painted frame for the headless pumps; the second drain
         // finds an empty channel and costs nothing.
-        if self.poll_rack_index() {
+        if self.poll_rack_index(ctx) {
             ctx.request_repaint();
         }
 
@@ -29646,7 +29579,7 @@ impl App {
         // bpm box paints; if it stops painting (narrow window, different
         // chrome) the swallow zone must vanish with it instead of eating
         // right-presses over stale coordinates forever.
-        let bpm_rect = self.bpm_rect.take();
+        let bpm_rect = self.bpm_rect.take().filter(|r| ui.rect_contains_pointer(*r));
         let mut rmb_bpm: Option<egui::Pos2> = None;
         // While the pointer sits over an open piano-roll canvas its
         // ctrl/alt-wheel gestures belong to the ROLL (time / row zoom) —
@@ -30573,7 +30506,7 @@ const STATUS_TTL_S: f64 = 12.0;
 const STATUS_FADE_FLOOR: f32 = 0.15;
 
 fn top_bar(ui: &mut egui::Ui, app: &mut App) {
-    egui::Panel::top("topbar")
+    let bar = egui::Panel::top("topbar")
         .exact_size(TOPBAR_H)
         .show(ui, |ui| {
             let footprints = app.mix_geom.protected.begin(ui);
@@ -30801,7 +30734,8 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     )
                     .on_hover_text(
                         "Metronome start/stop: ticks the grid at the playhead \
-                     without moving it (never recorded). M also toggles it.",
+                     without moving it (never recorded). M also toggles it. \
+                     Right-click the header for dock corners.",
                     );
                 if metro_btn.clicked() {
                     // v182: ONE seam for both entry points (button AND the
@@ -30832,7 +30766,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     let wresp = ui
                         .button("Windows")
                         .on_hover_text(
-                            "Show / hide / re-dock any window; layout actions; dock corner priority.",
+                            "Show / hide / re-dock any window; layout actions.",
                         );
                     // v47: CloseOnClickOutside, NOT the menu default — the
                     // layout-name box is a TextEdit, and CloseOnClick would
@@ -31034,24 +30968,6 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 reset_window_layout(app);
                                 ui.close();
                             }
-                            ui.separator();
-                            // v299 (DOCK-CORNERS): per-corner priority —
-                            // which of the two meeting strips runs
-                            // corner-to-corner where the docks overlap.
-                            // The 2x2 grid MIRRORS the screen corners
-                            // (TL/TR on top, BL/BR below). Each corner is a
-                            // segmented two-button toggle (NOT a ComboBox —
-                            // a nested dropdown would close this popup; see
-                            // corner_toggle).
-                            ui.label(RichText::new("dock corners").weak());
-                            ui.horizontal(|ui| {
-                                corner_toggle(ui, app, 0);
-                                corner_toggle(ui, app, 1);
-                            });
-                            ui.horizontal(|ui| {
-                                corner_toggle(ui, app, 2);
-                                corner_toggle(ui, app, 3);
-                            });
                         });
                     // v182 (TS-026): the More… hub carries what the narrow
                     // tiers folded away — grid controls always (fold tier),
@@ -31161,6 +31077,31 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             app.mix_geom.protected.record(ui, footprints);
+        }).response;
+
+    // v1242: use the whole painted panel, not a click-sensing overlay
+    // over its children. The layer-aware test also yields to windows and
+    // menus above the bar. The BPM field keeps its tempo automation menu.
+    let open = ui.rect_contains_pointer(bar.rect)
+        && ui.input(|i| {
+            i.pointer.button_clicked(egui::PointerButton::Secondary)
+                && i.pointer.interact_pos().is_some_and(|p| !app.bpm_rect.is_some_and(|r| r.contains(p)))
+        });
+    egui::Popup::menu(&bar)
+        .at_pointer_fixed()
+        .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
+        .close_behavior(if open {
+            // This secondary click opens or re-anchors the popup; don't
+            // also treat it as an outside click on the old position.
+            egui::PopupCloseBehavior::IgnoreClicks
+        } else {
+            egui::PopupCloseBehavior::CloseOnClickOutside
+        })
+        .show(|ui| {
+            ui.label(RichText::new("dock corners").weak());
+            for corner in 0..CORNER_MEET.len() {
+                corner_toggle(ui, app, corner);
+            }
         });
 }
 
@@ -33112,10 +33053,7 @@ const NATIVE_SCROLL_WIN_MIN_H: f32 = 88.0;
 /// overruns the outer scroll's viewport (no dead zone at any window size).
 const KIT_LIST_MIN_H: f32 = 38.0;
 const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
-/// v1073 (card t_fb491afb): ctx temp-data keys of the ASSET RACK scroll - the
-/// outer viewport height published for the folder list's fill height, and the
-/// (content, viewport) extent read by the v1073 pin.
-const RACK_VIEWPORT_H: &str = "rack_viewport_h";
+/// v1073/v1236: extent of the asset rack’s single scroll viewport.
 const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
 /// v1074 (card t_2d212502): ctx temp-data key of the SYNTHS picker body
 /// scroll extent (content, viewport), read by the v1074 pin.
@@ -33585,14 +33523,11 @@ fn snap_zone(vp: egui::Rect, pt: egui::Pos2) -> Option<i16> {
     }
 }
 
-/// Per-corner pairs of competing dock edges, shared by the toggle and
-/// corner map. Indices refer to `CORNER_EDGE_NAME`.
+/// Per-corner pairs of competing dock edges, used by layout and menu.
+/// Indices refer to `CORNER_EDGE_NAME`.
 const CORNER_MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
 const CORNER_EDGE_NAME: [&str; 4] = ["left", "right", "bottom", "top"];
 const CORNER_TAG: [&str; 4] = ["TL", "TR", "BL", "BR"];
-/// One-letter owner tag for the corner map chips: the map labels each
-/// corner with WHO wins it; single letters stay inside the bundled fonts.
-const CORNER_INITIAL: [&str; 4] = ["L", "R", "B", "T"];
 
 /// v299 (DOCK-CORNERS): the order `side_frames` reserves the four dock
 /// edges in, derived from `SideWins::corners`. An edge reserved EARLIER
@@ -34178,8 +34113,7 @@ fn reset_window_layout(app: &mut App) {
 /// (egui 0.36 `clicked_elsewhere()` sees the fresh dropdown's higher
 /// layer and trips the parent's close), so the pick must use the
 /// in-popup button family — the checkbox/action idiom this popup already
-/// uses. v72 status echo + save_config: the existing window-layout-area
-/// idioms, no new chrome.
+/// uses. Keep the v72 status echo and save_config path.
 fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
     // Edges meeting at each corner: TL=(L,T) TR=(R,T) BL=(L,B) BR=(R,B).
     // (Tables: CORNER_MEET / CORNER_EDGE_NAME / CORNER_TAG — one home.)
@@ -34228,123 +34162,6 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
             }
         }
     });
-}
-
-/// v419: is any part of `chip` covered by a floating window? Probes the
-/// centre + four corners with `layer_id_at` (the v385 wheel-gate layer
-/// semantics): a `Order::Middle` layer at any probe = a window sits on
-/// top of the chip there. Exposed corners are untouched.
-fn corner_chip_covered(ctx: &egui::Context, chip: egui::Rect) -> bool {
-    [
-        chip.center(),
-        chip.left_top(),
-        chip.right_top(),
-        chip.left_bottom(),
-        chip.right_bottom(),
-    ]
-    .iter()
-    .any(|&q| {
-        ctx.layer_id_at(q)
-            .is_some_and(|l| l.order == egui::Order::Middle)
-    })
-}
-
-/// v344 (DOCK-CORNERS discoverability, card t_fee57d58): the corner map —
-/// one chip at each corner of the dock band labelling WHO wins that
-/// corner. The label is the EFFECTIVE owner (`corner_owner_at`, the ONE
-/// home the ghost, the landing and the popup readout share), so the map
-/// can never disagree with the layout; a pinwheel-fallback corner
-/// discloses itself in the hover (the fallback stays honest, never
-/// silent). PAINT + HOVER only: the chip claims NO click (the window
-/// header underneath keeps its drag — pinned), so the dock geometry is
-/// untouched (doctrine law 1). The chip look is the established carry-chip
-/// idiom (fill + 1 px accent ring + small galley on the Foreground layer)
-/// reusing `COL_CARRY_CHIP` — no new color or chrome (laws 6-7). Shown
-/// only where corner priority means something: two or more distinct
-/// edges hold a docked window.
-fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
-    let mut held = [false; 4];
-    for i in 0..win_count(app) {
-        if win_visible(app, i) && is_docked(app, i) && app.dock_rects[i][2] > 8.0 {
-            held[dock_edge(app, i) as usize] = true;
-        }
-    }
-    if held.iter().filter(|h| **h).count() < 2 {
-        return;
-    }
-    let pal = crate::kit::active_palette();
-    let fid = ui.style().text_styles[&egui::TextStyle::Small].clone();
-    let p = ui.ctx().layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::new("dock-corner-map"),
-    ));
-    // Docked panels share this layer. Use the rack slot to scope the
-    // check, then the galleys' clipped ink to distinguish text from its
-    // empty padding. No layout, row geometry, or hit targets change.
-    let [x, y, w, h] = app.dock_rects[0];
-    let rack = (app.show_rack && is_docked(app, 0)).then(|| {
-        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
-    });
-    for (c, tag) in CORNER_TAG.iter().enumerate() {
-        let owner = corner_owner_at(app, c);
-        let label = format!("{tag}·{}", CORNER_INITIAL[owner as usize]);
-        let galley = p.layout_no_wrap(label, fid.clone(), pal.accent);
-        let sz = galley.size() + egui::vec2(12.0, 6.0);
-        let min = match c {
-            0 => band.min + egui::vec2(4.0, 4.0),
-            1 => egui::pos2(band.max.x - sz.x - 4.0, band.min.y + 4.0),
-            2 => egui::pos2(band.min.x + 4.0, band.max.y - sz.y - 4.0),
-            _ => egui::pos2(band.max.x - sz.x - 4.0, band.max.y - sz.y - 4.0),
-        };
-        let chip = egui::Rect::from_min_size(min, sz);
-        // v419 (RC-paint-2): the chip lives on a Foreground layer and its
-        // hover sense is layer-agnostic, so a floating window (an
-        // `Order::Middle` layer) parked over the corner would show the
-        // chip + tooltip THROUGH itself. Covered chip: no paint, no sense.
-        if corner_chip_covered(ui.ctx(), chip) {
-            continue;
-        }
-        // v1191: yield to visible rack text too, including a partially
-        // scrolled file row at the bottom. An empty corner still tips.
-        if rack.is_some_and(|r| {
-            let overlap = r.intersect(chip);
-            overlap.is_positive() && ui.ctx().graphics(|g| {
-                g.get(ui.layer_id()).is_some_and(|paint| {
-                    paint.all_entries().any(|cs| {
-                        matches!(&cs.shape, egui::epaint::Shape::Text(t)
-                            if t.visual_bounding_rect().intersect(cs.clip_rect).intersect(overlap).is_positive())
-                    })
-                })
-            })
-        }) {
-            continue;
-        }
-        p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
-        p.rect_stroke(
-            chip,
-            3.0,
-            egui::Stroke::new(1.0, pal.accent),
-            egui::StrokeKind::Inside,
-        );
-        p.galley(chip.min + egui::vec2(6.0, 3.0), galley, pal.accent);
-        // HOVER-only feedback: `Sense::hover` claims no click, so the
-        // header's drag survives under the chip. The tip names the path
-        // to the control and discloses a pinwheel fallback if this
-        // corner's stored pick is NOT what the layout honours.
-        let pick = app.side_wins.corners.get(c).copied().unwrap_or(0);
-        let mut tip = format!(
-            "Dock corner {tag}: the {name} strip runs corner-to-corner here. Set it in the Windows menu, \"dock corners\".",
-            name = CORNER_EDGE_NAME[owner as usize],
-        );
-        if pick != owner {
-            tip.push_str(&format!(
-                " Your pick ({}) is overridden here — a full pinwheel cannot be honoured; one corner falls back.",
-                CORNER_EDGE_NAME[pick as usize],
-            ));
-        }
-        ui.interact(chip, egui::Id::new(("dock-corner-map", c)), egui::Sense::hover())
-            .on_hover_text(tip);
-    }
 }
 
 /// Capture the ENTIRE arrangement — all float rects, dock slots, tab
@@ -35527,13 +35344,13 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
             }
             ui.separator();
             // v1036 (card t_433f7af3, law 6): the list rides the shared
-            // `kit::solid_scroll` (was a themed raw ScrollArea) and its
+            // `kit::floating_scroll` (was a themed raw ScrollArea) and its
             // height is capped by the room BELOW the cursor as well as the
             // old 320 px: at the 780x480 window floor the fixed 320 ended
             // at 482 px - the last rows sat off-screen with no bar.
             let list_h = (ui.ctx().content_rect().max.y - ui.cursor().min.y - PALETTE_BOTTOM_PAD)
                 .clamp(PALETTE_MIN_LIST_H, 320.0);
-            let out = crate::kit::solid_scroll(
+            let out = crate::kit::floating_scroll(
                 ui,
                 |a| {
                     a.id_salt("palette_scroll")
@@ -35662,11 +35479,11 @@ fn win_menu_pass(ui: &mut egui::Ui, app: &mut App) {
         .resizable(false)
         .show(ui.ctx(), |ui| {
             // v1036 (card t_433f7af3, law 6): the entries scroll on the
-            // shared `kit::solid_scroll` once they outgrow the viewport
+            // shared `kit::floating_scroll` once they outgrow the viewport
             // (dock edges + tab-merge rows grow with the window count);
             // no bar while they fit.
             let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
-            let out = crate::kit::solid_scroll(
+            let out = crate::kit::floating_scroll(
                 ui,
                 |a| {
                     a.id_salt("win_menu_scroll")
@@ -36171,9 +35988,6 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     free_drag_pass(ui, app);
     let carried = app.free_drag.map(|(i, _)| i);
     let n = win_count(app);
-    // v344: the dock band (below the top bar, right of any open side
-    // panel) — the corner map pins its chips to THESE corners.
-    let band = ui.available_rect_before_wrap();
     // v47 R1: tab strips hit-test through `tab_rects`, refreshed every
     // frame the dock draws (cleared first so a stale tab can never steal).
     app.tab_rects.clear();
@@ -36529,9 +36343,6 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             }
         }
     }
-    // v344: the corner map rides the SAME pass — it annotates the dock
-    // geometry this pass just reserved.
-    corner_map_pass(ui, app, band);
 }
 
 /// v29 R7: the automation manager's bindings rack — all MIDI-to-VALUE
@@ -36542,7 +36353,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
 /// v1028 (card t_940aba7f, UI sweep settings-scroll): the MIDI BINDINGS body
 /// used to be a bare `body_clipped` list — at the minimum float size the
 /// last row's relearn/× buttons never painted (the v598 sweep's routed
-/// finding). The whole body now rides the shared `kit::solid_scroll`
+/// finding). The whole body now rides the shared `kit::floating_scroll`
 /// (law 6, the v505/v587/v596/v512 idiom): bars paint only on overflow,
 /// none when the content fits. An unbounded region (auto-sized float) has
 /// no frame to scroll inside, so it paints straight through (the
@@ -36565,7 +36376,7 @@ fn value_binds_body(ui: &mut egui::Ui, app: &mut App) {
         return;
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt("vb_body_scroll").auto_shrink([false, false]),
         |ui| {
@@ -37695,37 +37506,19 @@ pub(crate) fn rack_arm_extent(paths: &[&str]) {
 pub(crate) static RACK_ROWS_CULLED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-/// v1073 (card t_fb491afb, UI sweep panels-scroll-c): the ASSET RACK body rides
-/// ONE shared `kit::solid_scroll` (law 6, the v1071 chain idiom): at the
-/// window floor the header row, pinned project section, folder list and
-/// selected-asset toolbar used to clip out of reach with no bar. Bars paint
-/// ONLY on overflow (none at the default open - the folder list takes the
-/// viewport's remaining height, `rack_body`); the width is fenced by the bar's
-/// allocated width so rows truncate instead of sliding under it. The inner
-/// areas (pinned list, folder list) keep their own pre-existing bar style. An
-/// unbounded region paints straight through (the `body_clipped` rule).
+/// The rack has one scroll owner (2026-12-22 UX intake, item 6). Header,
+/// project rows, folder tree and asset actions share the same viewport;
+/// there is no nested list to catch the wheel or paint over its rows.
 fn rack_win_scrolled(ui: &mut egui::Ui, app: &mut App) {
     if !ui.available_size().is_finite() {
-        ui.ctx().data_mut(|d| d.remove::<f32>(egui::Id::new(RACK_VIEWPORT_H)));
         return rack_body(ui, app);
     }
-    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let vh = ui.available_height();
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(RACK_VIEWPORT_H), vh));
-    let inner_scroll = ui.spacing().scroll;
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt("rack_body_scroll").auto_shrink([false, false]),
-        |ui| {
-            ui.spacing_mut().scroll = inner_scroll;
-            ui.set_max_width(w);
-            rack_body(ui, app)
-        },
+        |ui| rack_body(ui, app),
     );
-    // Published for the v1073 pin: (content size, viewport size).
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::new(RACK_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
-    });
+    publish_scroll_extent(ui.ctx(), RACK_SCROLL_EXTENT, &out);
 }
 
 /// The asset rack: pinned project assets, folder trees and the selected
@@ -37924,29 +37717,13 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                  appear here",
         ));
     } else {
-        egui::ScrollArea::vertical()
-            .max_height(132.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (k, name, dirty, kind) in extra {
-                    rack_project_row(ui, app, k, &name, dirty, kind);
-                }
-            });
+        for (k, name, dirty, kind) in extra {
+            rack_project_row(ui, app, k, &name, dirty, kind);
+        }
     }
     ui.add_space(2.0);
-    // v1073 (card t_fb491afb): under the rack's shared outer scroll
-    // (`rack_win_scrolled`) the folder list keeps the height the viewport has
-    // left, floored at 120 - at the minimum window the header +
-    // pinned section eat the viewport and this floor overflows INTO the outer
-    // bar instead of clipping out of reach.
-    let mut folder_area = egui::ScrollArea::vertical().auto_shrink([false, false]);
-    if let Some(vh) = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(RACK_VIEWPORT_H))) {
-        let used = ui.cursor().top() - ui.min_rect().top();
-        let h = (vh - used - ui.spacing().item_spacing.y).max(120.0);
-        folder_area = folder_area.max_height(h).min_scrolled_height(h);
-    }
-    let folder_out = folder_area
-                .show(ui, |ui| {
+    // Keep the folder tree's existing stable widget scope; it doesn't scroll independently.
+    ui.scope(|ui| {
                     // Snapshot so rows can call &mut App methods (ensure_asset).
                     let snap: Vec<RackRow> = app
                         .rack
@@ -38794,8 +38571,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                             );
                         }
                     }
-                });
-    if std::env::var("V1073_FOLDER").is_ok() { eprintln!("V1073FOLDER inner {:?} content {:?} offset {:?}", folder_out.inner_rect, folder_out.content_size, folder_out.state.offset); }
+    });
 }
 
 /// v200 (card t_f8d94d5c): ONE renderer for a row of the PINNED project-assets
@@ -40580,23 +40356,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     app.mix_geom.protected.record(ui, footprints);
 }
 
-/// v279 (card t_b3777f34): the mixer's vertical scrollbar at FULL reveal
-/// — the main GUI's floating-scroll-bar width (egui 0.36
-/// `ScrollStyle::floating()` `bar_width` = 10.0). This overrules v254's
-/// 12 px SOLID chrome on the user's explicit ask (report 2026-12-05:
-/// "smaller and only appears when mouse is near"); the v89 solid-chrome
-/// law it cited belongs to the SAMPLER-MAP surface and stays there.
-/// ONE home, read only by `mixer_body` (hit band + chrome paint).
-const MIX_SB_W: f32 = 10.0;
-
-/// v279 (card t_b3777f34): the DORMANT width — egui 0.36
-/// `ScrollStyle::floating()` `floating_width` = 2.0. Dormant the bar is
-/// INVISIBLE (opacity 0, the main GUI's law); it grows to MIX_SB_W only
-/// while the pointer hovers the bar band. The HIT rect stays the full
-/// MIX_SB_W band in every state (egui: "we always sense interaction with
-/// the full width"), so a dormant bar is still grabbable and hovering
-/// where it will be reveals it.
-const MIX_SB_W_DORMANT: f32 = 2.0;
+use crate::kit::SCROLLBAR_W as MIX_SB_W;
 
 /// v475 (card t_3e12c3ce): does the strip view's vertical scrollbar paint
 /// (and sense) this frame? ONE pure home for the overflow law the bar's own
@@ -40928,8 +40688,7 @@ fn mixer_body(ui: &mut egui::Ui, app: &mut App) {
     // v89 OVERFLOW-REACHABILITY half stays: overflow publishes the bar
     // and the clipped content stays reachable (wheel in every placement
     // + drag + the pointer-near reveal below); ZERO chrome when
-    // everything fits. The sampler-map surface keeps its solid law
-    // (v89) — a different surface.
+    // everything fits. v1236 extends the same chrome to the sampler map.
     let view_top = band_bottom.max(base.min.y);
     let stack_h: f32 = (0..app.n_tracks)
         .map(|t| {
@@ -41081,55 +40840,15 @@ fn mix_float_bar(
     let resp = ui.interact(hit, egui::Id::new(id), Sense::drag()).on_hover_text(hover);
     let bar_hover = resp.hovered() || resp.dragged();
     let panel_hover = ui.rect_contains_pointer(panel);
-    let width_t = ui
-        .ctx()
-        .animate_bool_responsive(egui::Id::new((id, "bar_hover")), bar_hover);
-    let outer_t = ui
-        .ctx()
-        .animate_bool_responsive(egui::Id::new((id, "outer_hover")), panel_hover);
-    let band_w = MIX_SB_W_DORMANT + (MIX_SB_W - MIX_SB_W_DORMANT) * width_t;
-    let band = if vertical {
-        egui::Rect::from_min_max(egui::pos2(hit.max.x - band_w, hit.min.y), hit.max)
-    } else {
-        egui::Rect::from_min_max(egui::pos2(hit.min.x, hit.max.y - band_w), hit.max)
-    };
-    let (track_a, handle_a) = if bar_hover {
-        (0.7, 1.0)
-    } else if panel_hover {
-        (0.4, 0.6 * outer_t)
-    } else {
-        (0.0, 0.0)
-    };
-    let len = if vertical { hit.height() } else { hit.width() }.max(1.0);
+    let axis = usize::from(vertical);
+    let len = hit.size()[axis].max(1.0);
     let thumb_len = (view / content.max(1.0) * len).clamp(24.0, len);
-    let lo = if vertical { hit.min.y } else { hit.min.x };
+    let lo = hit.min[axis];
     let off = lo + (scroll / max) * (len - thumb_len);
-    if track_a > 0.0 {
-        ui.painter()
-            .rect_filled(band, 0.0, crate::kit::active_palette().sb_track.gamma_multiply(track_a));
-    }
-    let thumb = if bar_hover {
-        crate::kit::active_palette().sb_thumb_hi
-    } else {
-        crate::kit::active_palette().sb_thumb
-    };
-    // The v254 1.5 px inset scales with the animated width so the thumb
-    // never degenerates while the bar is thin.
-    let inset = 1.5 * (band_w / MIX_SB_W);
-    if handle_a > 0.0 {
-        let r = if vertical {
-            egui::Rect::from_min_max(
-                egui::pos2(band.min.x + inset, off + 1.5),
-                egui::pos2(band.max.x - inset, off + thumb_len - 1.5),
-            )
-        } else {
-            egui::Rect::from_min_max(
-                egui::pos2(off + 1.5, band.min.y + inset),
-                egui::pos2(off + thumb_len - 1.5, band.max.y - inset),
-            )
-        };
-        ui.painter().rect_filled(r, 3.0, thumb.gamma_multiply(handle_a));
-    }
+    crate::kit::paint_floating_scrollbar(
+        ui, resp.id, ui.painter(), hit, axis, off + 1.5..off + thumb_len - 1.5,
+        bar_hover, panel_hover,
+    );
     if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
         if let Some(pp) = resp.interact_pointer_pos() {
             let travel = (len - thumb_len).max(1.0);
@@ -42342,7 +42061,9 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
         true,
         RichText::new(format!("SYNTHS \u{2014} track {}", t + 1)).strong(),
         egui::Id::new(("dynwin-synthpick", t)),
-        |w| w.default_height(460.0),
+        // Leave room for the single scrollbar gutter without wrapping the
+        // caption's scan note on the first open. Saved sizes still win.
+        |w| w.default_width(360.0).default_height(460.0),
         true,
         |app, ui| synth_pick_scrolled(ui, app, t),
     );
@@ -42351,33 +42072,19 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
 }
 
-/// v1074 (card t_2d212502, UI sweep panels-scroll-b): the SYNTHS picker body
-/// (`synth_pick_body`, the real controls) rides ONE shared `kit::solid_scroll`
-/// (law 6, the v1071 chain idiom): the folder section used to sit below the
-/// fixed 340 px list and clip out of reach with no bar — unreachable at the
-/// 460 px default open (v1066's own settle note) AND at the 240x120 float
-/// floor (the `win_min_size` chain/synths floor). Bars paint ONLY on overflow
-/// (none at a tall open); the width is fenced by the bar's allocated width so
-/// rows wrap instead of sliding under it. An unbounded region (auto-sized
-/// float) paints straight through (the `body_clipped` rule). Floating window
-/// AND docked panel share this one entry (`dyn_body`).
+/// v1250: the entire picker shares one floating scrollbar viewport in
+/// both the float and the dock. The kit keeps the vertical grab band clear
+/// of text and still allows horizontal scrolling for long folder paths.
 fn synth_pick_scrolled(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if !ui.available_size().is_finite() {
         return synth_pick_body(ui, app, t);
     }
-    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt(("synthpick_body_scroll", t)).auto_shrink([false, false]),
-        |ui| {
-            ui.set_max_width(w);
-            synth_pick_body(ui, app, t)
-        },
+        |ui| synth_pick_body(ui, app, t),
     );
-    // Published for the v1074 pin: (content size, viewport size).
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::new(SYNTPICK_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
-    });
+    publish_scroll_extent(ui.ctx(), SYNTPICK_SCROLL_EXTENT, &out);
 }
 
 /// v35: SYNTHS picker body — ONE body shared by the floating window and
@@ -42437,91 +42144,78 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         ));
     }
     let scanning = !app.vst_scanned || app.vst_scan_rx.is_some();
-    egui::ScrollArea::vertical()
-        .id_salt(("synthpicklist", t))
-        // Tier 2 grew the stock synth list (8 scripts + plugins); 190 px
-        // hid the plugin rows below the fold. The window itself is still
-        // resizable and the area keeps scrolling past ~14 rows.
-        .max_height(340.0)
-        // v1074: the list keeps its 340 px viewport INSIDE the body's shared
-        // scroll (min_scrolled_height) — without it the nested area shrank to
-        // the outer viewport's remaining height (the v1071 chain trap).
-        .min_scrolled_height(340.0)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let full_w = ui.available_width();
-            let n_rows = rows.len();
-            let mut pick: Option<String> = None;
-            for (tag, label, stem, path) in rows {
-                let active = stem == cur;
-                let txt = format!("[{tag}]  {label}");
-                // v87 (TS-013): these rows are FIXED-height buttons, so a
-                // long name silently loses its wrapped tail — the only clip
-                // class a post-paint rect test cannot see. Pre-measure the
-                // label against the row (width AND the 24 px height); only a
-                // measured-clipped row hovers its full text + file.
-                let clipped = crate::kit::label_clipped(
-                    ui, &txt, full_w - 14.0, egui::TextStyle::Body, Some(24.0),
-                );
-                let rich = if active {
-                    RichText::new(txt.clone()).strong()
-                } else {
-                    RichText::new(txt.clone())
-                };
-                // v1092 (card t_71d174b9, UI sweep panels-align-b): the row
-                // keeps its FULL-WIDTH click target and 24 px frame, but its
-                // galley rides ONE left edge instead of the centered column
-                // `add_sized` imposes (`Layout::centered_and_justified`) — the
-                // `[tag]` label column of a list is a column, so every row's
-                // label starts on the same x (the chain window's slot rows have
-                // always read that way; here the centring scattered them over
-                // 38 px). Layout only: same rect, same height, same click.
-                let btn = egui::Button::new(rich)
-                    .frame(false)
-                    .min_size(egui::vec2(full_w, 24.0));
-                let resp = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2(full_w, 24.0),
-                        egui::Layout::left_to_right(egui::Align::Center)
-                            .with_main_align(egui::Align::Min),
-                        |ui| ui.add(btn),
-                    )
-                    .inner;
-                let tip = if clipped {
-                    format!("{txt}\n{path}\nswitch this track to this instrument")
-                } else {
-                    "switch this track to this instrument".to_string()
-                };
-                let resp = resp.on_hover_text(tip);
-                if resp.clicked() && !active {
-                    pick = Some(stem);
-                }
-                if active {
-                    // THE marker: a border around the selected synth.
-                    let rect = resp.rect.expand(2.0);
-                    ui.painter().rect(
-                        rect,
-                        4.0,
-                        Color32::TRANSPARENT,
-                        egui::Stroke::new(1.6, COL_SYNTH_PICK),
-                        egui::StrokeKind::Middle,
-                    );
-                }
-            }
-            if n_rows <= 2 {
-                ui.label(crate::kit::dialog_note(if scanning {
-                    "scanning plugin folders\u{2026}"
-                } else {
-                    "(only script synths found \u{2014} drop a VST instrument into \
-                                 one of the folders below, or add its folder there)"
-                }));
-            }
-            if let Some(stem) = pick {
-                // set_track_synth_stem auto-opens the plugin's GUI
-                // (v0.10 standard) and persists the binding.
-                app.set_track_synth_stem(t, &stem);
-            }
-        });
+    let full_w = ui.available_width();
+    let n_rows = rows.len();
+    let mut pick: Option<String> = None;
+    for (tag, label, stem, path) in rows {
+        let active = stem == cur;
+        let txt = format!("[{tag}]  {label}");
+        // v87 (TS-013): these rows are FIXED-height buttons, so a
+        // long name silently loses its wrapped tail — the only clip
+        // class a post-paint rect test cannot see. Pre-measure the
+        // label against the row (width AND the 24 px height); only a
+        // measured-clipped row hovers its full text + file.
+        let clipped = crate::kit::label_clipped(
+            ui, &txt, full_w - 14.0, egui::TextStyle::Body, Some(24.0),
+        );
+        let rich = if active {
+            RichText::new(txt.clone()).strong()
+        } else {
+            RichText::new(txt.clone())
+        };
+        // v1092 (card t_71d174b9, UI sweep panels-align-b): the row
+        // keeps its FULL-WIDTH click target and 24 px frame, but its
+        // galley rides ONE left edge instead of the centered column
+        // `add_sized` imposes (`Layout::centered_and_justified`) — the
+        // `[tag]` label column of a list is a column, so every row's
+        // label starts on the same x (the chain window's slot rows have
+        // always read that way; here the centring scattered them over
+        // 38 px). Layout only: same rect, same height, same click.
+        let btn = egui::Button::new(rich)
+            .frame(false)
+            .min_size(egui::vec2(full_w, 24.0));
+        let resp = ui
+            .allocate_ui_with_layout(
+                egui::vec2(full_w, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center)
+                    .with_main_align(egui::Align::Min),
+                |ui| ui.add(btn),
+            )
+            .inner;
+        let tip = if clipped {
+            format!("{txt}\n{path}\nswitch this track to this instrument")
+        } else {
+            "switch this track to this instrument".to_string()
+        };
+        let resp = resp.on_hover_text(tip);
+        if resp.clicked() && !active {
+            pick = Some(stem);
+        }
+        if active {
+            // THE marker: a border around the selected synth.
+            let rect = resp.rect.expand(2.0);
+            ui.painter().rect(
+                rect,
+                4.0,
+                Color32::TRANSPARENT,
+                egui::Stroke::new(1.6, COL_SYNTH_PICK),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+    if n_rows <= 2 {
+        ui.label(crate::kit::dialog_note(if scanning {
+            "scanning plugin folders\u{2026}"
+        } else {
+            "(only script synths found \u{2014} drop a VST instrument into \
+                         one of the folders below, or add its folder there)"
+        }));
+    }
+    if let Some(stem) = pick {
+        // set_track_synth_stem auto-opens the plugin's GUI
+        // (v0.10 standard) and persists the binding.
+        app.set_track_synth_stem(t, &stem);
+    }
     // v76 R1c: a failed probe is never invisible — count it here, name
     // it in the MIXER CHAIN window's + VST list.
     let failed = app.vst_scan.iter().filter(|e| e.error.is_some()).count();
@@ -42905,11 +42599,10 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
 /// the main GUI's floating chrome on the kit scrollbar family (the v279
 /// mixer idiom, law 6/7). Band thicknesses at the grid's bottom edge:
 /// GRID_HSB_W at full reveal (= the main GUI's egui floating bar_width),
-/// GRID_HSB_W_DORMANT dormant; the HIT band stays the full GRID_HSB_W in
+/// crate::kit::SCROLLBAR_IDLE_W dormant; the HIT band stays the full GRID_HSB_W in
 /// every state (egui: a dormant bar is still grabbable). ONE home: the bar
 /// drives `app.hscroll`, the field the wheel router + pan clamp own.
-const GRID_HSB_W: f32 = 10.0;
-const GRID_HSB_W_DORMANT: f32 = 2.0;
+use crate::kit::SCROLLBAR_W as GRID_HSB_W;
 
 fn central_panels(ui: &mut egui::Ui, app: &mut App) {
     egui::CentralPanel::default().show(ui, |ui| {
@@ -42925,33 +42618,32 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar
         // row is wider than the docked canvas / the 780 px window floor
         // ("loop" / "current longest" sat off-screen). It rides the shared
-        // `kit::solid_scroll` horizontally: the bar paints ONLY while the
+        // `kit::floating_scroll` horizontally: the bar paints ONLY while the
         // row overflows. `TOOLBAR_SCROLL_EXTENT` = (content, viewport).
         // The scroll wrapper engages by the CONSTANT natural width
         // (`TOOLBAR_NATURAL_W`, pinned against the measured content) so the
         // layout is stable from frame 1 - a measured-last-frame switch
         // shifted every row below mid-gesture. When the value row fits,
         // the action strip can use the remaining space in the same flow.
-        let ext = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        let toolbar = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             // Keep the wrapping strip inside the original docked column.
             // The scope reserves the height of every wrapped row before the
             // clip properties and ruler get their own layout below it.
             ui.shrink_clip_rect(rect);
-            if rect.width() < TOOLBAR_NATURAL_W {
-                // Constant height from frame 1: one row + the SOLID bar band,
+            let ext = if rect.width() < TOOLBAR_NATURAL_W {
+                // Constant height from frame 1: one row + the scrollbar gutter,
                 // allocated exactly (an unfenced horizontal-only area claims
                 // the whole canvas height; a content-sized one resizes when
                 // the bar appears and shifts every row below).
-                let band = egui::style::ScrollStyle::solid().allocated_width();
+                let band = crate::kit::SCROLLBAR_W;
                 let h = (TOOLBAR_ROW_H + band).min(rect.height());
                 let (slot, _) = ui.allocate_exact_size(egui::vec2(rect.width(), h), egui::Sense::hover());
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(slot));
-                let o = crate::kit::solid_scroll(
+                let o = crate::kit::floating_scroll(
                     &mut child,
                     |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
                     |ui| grid_toolbar(ui, app),
                 );
-                // Keep Tools reachable without scrolling the value controls.
                 ui.horizontal_wrapped(|ui| main_toolbar::action_strip(ui, app));
                 (o.content_size, o.inner_rect.size())
             } else {
@@ -42961,10 +42653,16 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     grid.response.rect.size()
                 }).inner;
                 (grid_size, rect.size())
-            }
-        }).inner;
+            };
+            // The background includes inter-widget gaps and each row's
+            // unused tail, even with every optional icon hidden.
+            ui.set_min_width(rect.width());
+            ext
+        });
         ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), ext));
+            .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), toolbar.inner));
+        let band = toolbar.response.on_hover_text("Right-click the toolbar to choose visible tools.");
+        main_toolbar::visibility_picker(app, &band, ui.rect_contains_pointer(band.rect.intersect(rect)));
         let start2 = ui.cursor().min;
         let rect2 = egui::Rect::from_min_max(start2, fence.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {
@@ -43152,7 +42850,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // measurement ordering above is untouched. Chrome = the v279
         // mixer idiom on the kit tokens (law 6/7): DORMANT invisible
         // until pointer-near, faint on grid hover (track 0.4, handle
-        // 0.6·outer_t, GRID_HSB_W_DORMANT tall), full + hot face on band
+        // 0.6·outer_t, crate::kit::SCROLLBAR_IDLE_W tall), full + hot face on band
         // hover/drag (track 0.7, handle 1.0, GRID_HSB_W tall); the HIT
         // band stays the full GRID_HSB_W in every state. ONE home: the
         // drag writes `app.hscroll` — the field the wheel router, the
@@ -43188,27 +42886,6 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 || app
                     .ruler_rect
                     .is_some_and(|r| ui.rect_contains_pointer(r));
-            let width_t = ui
-                .ctx()
-                .animate_bool_responsive(egui::Id::new("grid_hsb_bar_hover"), bar_hover);
-            let outer_t = ui
-                .ctx()
-                .animate_bool_responsive(egui::Id::new("grid_hsb_outer_hover"), grid_hover);
-            let band_h = GRID_HSB_W_DORMANT + (GRID_HSB_W - GRID_HSB_W_DORMANT) * width_t;
-            // The paint band spans the SAME clamped x-range as the hit
-            // band — a track running past the clip would paint dead
-            // pixels the hit band does not own.
-            let band = egui::Rect::from_min_max(
-                egui::pos2(grid_area.min.x, grid_area.max.y - band_h),
-                egui::pos2(grid_right, grid_area.max.y),
-            );
-            let (track_a, handle_a) = if bar_hover {
-                (0.7, 1.0)
-            } else if grid_hover {
-                (0.4, 0.6 * outer_t)
-            } else {
-                (0.0, 0.0)
-            };
             let bar_w = hit.width().max(1.0);
             // The thumb spans the VISIBLE fraction of the content — the
             // mixer bar's `view_h / stack_h` shape with the band's own
@@ -43223,31 +42900,10 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
             // `clamp(24.0, bar_w)` with bar_w < 24 would PANIC min>max.
             let thumb_w = (bar_w / w.max(1.0) * bar_w).clamp(24.0f32.min(bar_w), bar_w);
             let tx = hit.min.x + (app.hscroll / h_max).min(1.0) * (bar_w - thumb_w);
-            if track_a > 0.0 {
-                ui.painter().rect_filled(
-                    band,
-                    0.0,
-                    crate::kit::active_palette().sb_track.gamma_multiply(track_a),
-                );
-            }
-            let thumb = if bar_hover {
-                crate::kit::active_palette().sb_thumb_hi
-            } else {
-                crate::kit::active_palette().sb_thumb
-            };
-            // The 1.5 px inset scales with the animated thickness so the
-            // thumb never degenerates while the bar is thin (v279).
-            let inset = 1.5 * (band_h / GRID_HSB_W);
-            if handle_a > 0.0 {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_max(
-                        egui::pos2(tx + inset, band.min.y + inset),
-                        egui::pos2(tx + thumb_w - inset, band.max.y - inset),
-                    ),
-                    3.0,
-                    thumb.gamma_multiply(handle_a),
-                );
-            }
+            crate::kit::paint_floating_scrollbar(
+                ui, resp.id, ui.painter(), hit, 0, tx + 1.5..tx + thumb_w - 1.5,
+                bar_hover, grid_hover,
+            );
             if resp.dragged_by(egui::PointerButton::Primary) || resp.clicked() {
                 if let Some(pp) = resp.interact_pointer_pos() {
                     let travel = (bar_w - thumb_w).max(1.0);
@@ -47115,12 +46771,12 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
         .min_width(440.0)
         .show(ui, |ui| {
           // v1038 (card t_5ee11138, law 6): the whole body rides the shared
-          // `kit::solid_scroll` (the mixer/roll/sample-edit idiom). EXPORT is
+          // `kit::floating_scroll` (the mixer/roll/sample-edit idiom). EXPORT is
           // resizable: dragged smaller than its radios/destination rows the
           // body used to clip with no way to reach it; the bars paint only
           // while the content overflows. max_height keeps the window on screen.
           let max_h = (ui.ctx().content_rect().height() - WIN_MENU_CHROME_H).max(PALETTE_MIN_LIST_H);
-          let sc = crate::kit::solid_scroll(
+          let sc = crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("export_scroll").max_height(max_h).auto_shrink([true, true]),
             |ui| {
@@ -47374,7 +47030,7 @@ fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
 }
 
 /// v1071 (card t_6011f1f7, UI sweep panels-scroll-a): the MIXER CHAIN body
-/// (`chain_win_body`, the real controls) rides ONE shared `kit::solid_scroll` (law 6, the v1028 binds/monitor
+/// (`chain_win_body`, the real controls) rides ONE shared `kit::floating_scroll` (law 6, the v1028 binds/monitor
 /// idiom): at the 240x120 float floor the add rows, folder rows and footer
 /// used to clip out of reach with no bar. Bars paint ONLY on overflow (none
 /// at the default open); the width is fenced by the bar's allocated width so
@@ -47386,7 +47042,7 @@ fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         return chain_win_body(ui, app, loop_i);
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt(("chain_body_scroll", loop_i)).auto_shrink([false, false]),
         |ui| {
@@ -47426,11 +47082,10 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     // v1071: the slot list keeps its 210 px viewport INSIDE the body's shared
     // scroll (min_scrolled_height) - without it the nested area shrank to the
     // outer viewport's remaining height (64 px at the float floor).
-    egui::ScrollArea::vertical()
+    crate::kit::floating_scroll(ui, |a| a.hscroll(false)
         .max_height(210.0)
         .min_scrolled_height(210.0)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .auto_shrink([false, false]), |ui| {
             for (k, row) in rows.iter().enumerate() {
                 // v80: the row knows its FULL state: tag, name, loaded,
                 // muted (v80), and whether its plugin bridge died (v42
@@ -47692,9 +47347,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                                      Rescan Plugins below",),
                     );
                 }
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
+                crate::kit::floating_scroll(ui, |a| a.hscroll(false)
+                    .max_height(240.0), |ui| {
                         for e in app.vst_scan.clone() {
                             if let Some(err) = e.error.as_ref() {
                                 // v76 R1b: broken files are LISTED, dimmed
@@ -48190,7 +47844,7 @@ fn midi_msg_row(
 /// used to keep its status row + Clear button OUTSIDE the log's own
 /// default-style ScrollArea — at the minimum float size those top controls
 /// clipped out of reach (the v598 sweep's routed finding). The whole body
-/// now rides ONE shared `kit::solid_scroll` (law 6, the v505/v587/v596/v512
+/// now rides ONE shared `kit::floating_scroll` (law 6, the v505/v587/v596/v512
 /// idiom): bars paint only on overflow, none when the content fits; the
 /// inner log-only area is retired into it (no twin, no nested areas). An
 /// unbounded region (auto-sized float) paints straight through.
@@ -48200,7 +47854,7 @@ fn monitor_body(ui: &mut egui::Ui, app: &mut App) {
         return monitor_inner(ui, app, wide);
     }
     let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt("midi_monitor_scroll").auto_shrink([false, false]),
         |ui| {
@@ -48371,7 +48025,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
         // Keep horizontal layout while scrolling Settings vertically:
         // the binding rows use their natural width. See
         // v1028_settings_footer_reaches_wheel for footer reachability.
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        crate::kit::floating_scroll(ui, |a| a.hscroll(false), |ui| {
 
             // ---- v43 R5: navigation -----------------------------------------
             // The panel is one long scroll otherwise; finding (say) the MPE
@@ -49873,7 +49527,7 @@ fn load_window(ui: &mut egui::Ui, app: &mut App) {
             // footer and cap the list viewport at 340 points (120 minimum).
             // See v1038_load_scroll_extent_covers_content.
             let list_max_h = 340.0_f32.min((ui.available_height() - 40.0).max(120.0));
-            let sc = crate::kit::solid_scroll(
+            let sc = crate::kit::floating_scroll(
                 ui,
                 |a| a.id_salt("load_scroll").max_height(list_max_h),
                 |ui| {
@@ -51450,9 +51104,6 @@ mod tests {
         app.tick_plugin_persist();
         app.poll_editor_probes();
         app.poll_vst_opens();
-        // v286: rack index workers land here too (the production frame
-        // loop drains them from `logic` + `rack_live_tick`).
-        app.poll_rack_index();
     }
 
     // v107: the MCP half of `App::logic` for headless pins is
@@ -58250,7 +57901,7 @@ mod tests {
     }
 
     /// Right-click press + release at p (separate frames, pointer armed).
-    fn rmb(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
+    pub(super) fn rmb(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
         frame(
             app,
             ctx,
@@ -82987,7 +82638,7 @@ mod tests {
     /// viewport (the v505 reachability idiom - a fully clipped control
     /// emits NO galley, so `!shown` IS the unreachable premise). At the
     /// default open the content fits and NO bar paints. Source polarity:
-    /// the body rides the shared kit::solid_scroll.
+    /// the body rides the shared kit::floating_scroll.
     #[test]
     fn v596_sample_edit_body_scrolls_when_it_cannot_fit() {
         // Run the editor open at `scr`, optionally wheeling down over the
@@ -83108,7 +82759,7 @@ mod tests {
         // Source polarity (split needles): the body rides the shared helper.
         let prod = v178_prod();
         let body = v86_fn_region(prod, "fn sample_edit_window(");
-        assert!(body.contains(concat!("kit::solid_", "scroll(")), "body uses the shared helper");
+        assert!(body.contains(concat!("kit::floating_", "scroll(")), "body uses the shared helper");
         assert!(body.contains(concat!("se_body_", "scroll")), "the ONE scroll id_salt");
     }
 
@@ -88867,16 +88518,9 @@ mod tests {
             1,
             "the title string must not fork again"
         );
-        // The list scroll is the honest both()-scroll with a stable id.
-        assert_eq!(
-            ui_src
-                .matches(concat!(
-                    "ScrollArea::both().id_salt(\"slooper",
-                    "-params-body\")"
-                ))
-                .count(),
-            1
-        );
+        // v1236 (2026-12-22 UX intake, item 6): use the shared floating
+        // chrome, keeping the two scroll axes and the stable body id.
+        assert_eq!(ui_src.matches(concat!("crate::kit::floating_", "scroll(ui,|a|a.id_salt(\"slooper", "-params-body\")")).count(), 1);
         // ...and BOTH of its extents are fenced (the floating-window
         // size-feedback loop: an unbounded scroll inside a
         // content-sized window grows it a few px per frame). v1011: the
@@ -90226,10 +89870,8 @@ mod tests {
         }
     }
 
-    /// v89 helper: one zero-input frame; collect thin filled prims —
-    /// vertical scrollbar candidates (width 4..18, height >= 60) and
-    /// horizontal ones (height 4..18, width >= 60). Lane rows and keys
-    /// paint roll_w-wide (excluded); separators are ~1px thick (excluded).
+    /// v89 reachability with the floating bars (2026-12-22 UX intake, item 6).
+    /// Scan the thin filled tracks after revealing them with a pointer move.
     /// animation_time is zeroed FIRST (egui 0.36 fades Areas; card rule).
     fn v89_scroll_chrome(
         app: &mut App,
@@ -90253,9 +89895,10 @@ mod tests {
                 if rs.fill.a() == 0 || rs.rect.is_negative() {
                     continue;
                 }
-                if (4.0..=18.0).contains(&w) && h >= 60.0 {
+                let width = crate::kit::SCROLLBAR_IDLE_W..=crate::kit::SCROLLBAR_W;
+                if width.contains(&w) && h >= 60.0 {
                     vbars.push(rs.rect);
-                } else if (4.0..=18.0).contains(&h) && w >= 60.0 {
+                } else if width.contains(&h) && w >= 60.0 {
                     hbars.push(rs.rect);
                 }
             }
@@ -90290,6 +89933,7 @@ mod tests {
             (20.0..=40.0).contains(&pitch),
             "lane pitch sane, measured {pitch}"
         );
+        frame(&mut app, &ctx, vec![moved(egui::pos2(lx0 + 400.0, ly0 + 40.0))]);
         let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
         let fit_vbars: Vec<egui::Rect> =
             vb.into_iter().filter(|v| hb.iter().any(|h| (h.max.x - v.max.x).abs() < 16.0 && h.width() >= 300.0)).collect();
@@ -90324,7 +89968,8 @@ mod tests {
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let (kx, ky, lx, ly, _) = app.smap_probe.expect("map painted");
+        let (_, _, lx, ly, _) = app.smap_probe.expect("map painted");
+        frame(&mut app, &ctx, vec![moved(egui::pos2(lx + 400.0, ly + 40.0))]);
         let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
         let h = hb
             .iter()
@@ -90333,10 +89978,7 @@ mod tests {
             .expect("horizontal bar exists (roll wider than viewport)");
         let paired: Vec<egui::Rect> = vb
             .into_iter()
-            // Solid bars reserve their 6px INSIDE the offered rect, so the
-            // vertical bar can sit up to one bar-width outside the
-            // horizontal bar's x-range (6px bar + 4px inner margin); 16px pairs
-            // the corner for either allocation order.
+            // A shared, at most 10 px gutter separates the axes at the corner.
             .filter(|v| (h.max.x - v.max.x).abs() < 16.0)
             .collect();
         assert!(
@@ -90344,7 +89986,6 @@ mod tests {
             "overflowing map must paint a vertical scrollbar meeting the \
              horizontal bar's right corner (h={h:?})"
         );
-        let _ = (kx, ky, lx, ly);
         // -- wheel scrolls the lane stack through the viewport.
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![moved(egui::pos2(lx0 + 400.0, ly + 40.0))]);
@@ -90381,6 +90022,7 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         let (_, _, lx, ly, _) = app.smap_probe.expect("map painted");
+        frame(&mut app, &ctx, vec![moved(egui::pos2(lx + 400.0, ly + 40.0))]);
         let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
         let h = hb
             .iter()
@@ -101316,14 +100958,18 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
+        // v1236 (2026-12-22 UX intake, item 6): idle is hidden; hover reveals
+        // the same thin, translucent thumb as the arranger, expanding at the edge.
+        app.piano_roll.as_mut().unwrap().pat.len_ticks = 64 * u32::from(PPQ);
         let pal = crate::kit::active_palette();
         let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas painted");
         let hbar_y = cv.max.y - 5.0;
         let in_hbar = |r: &egui::Rect| r.center().y > cv.max.y - 10.0 && r.center().y < cv.max.y && r.width() > 10.0;
         let (_, rects) = v565_roll_paint(&mut app, &ctx, vec![]);
-        assert!(rects.iter().any(|(r, f)| *f == pal.sb_track && r.width() > 100.0 && r.center().y > cv.max.y - 10.0), "h bar bed paints the kit sb_track");
-        assert!(rects.iter().any(|(r, f)| *f == pal.sb_thumb && in_hbar(r)), "resting h thumb = kit sb_thumb");
-        assert!(!rects.iter().any(|(r, f)| *f == pal.sb_thumb_hi && in_hbar(r)), "no hot face at rest");
+        let faint = pal.sb_thumb.gamma_multiply(0.6);
+        assert!(!rects.iter().any(|(r, f)| in_hbar(r) && [pal.sb_thumb, faint, pal.sb_thumb_hi].contains(f)), "no thumb at rest");
+        let (_, rects) = v565_roll_paint(&mut app, &ctx, vec![moved(cv.center())]);
+        assert!(rects.iter().any(|(r, f)| *f == faint && in_hbar(r) && r.height() <= crate::kit::SCROLLBAR_IDLE_W), "pointer over canvas reveals the thin thumb");
         // Hover the bar: the thumb takes the hot face.
         let over = egui::pos2(cv.min.x + 80.0, hbar_y);
         let mut got = false;
@@ -101538,8 +101184,9 @@ mod tests {
             match &cs.shape {
                 egui::epaint::Shape::Rect(rs) => {
                     let (w, h) = (rs.rect.width(), rs.rect.height());
-                    // solid bar chrome: ~4..12 px thick, below the canvas, inside the window
-                    if rs.fill.a() > 0 && h > 3.0 && h <= 12.0 && w >= 20.0 && wr.contains_rect(rs.rect) {
+                    // The floating outer bar can reveal at its thin width.
+                    if rs.fill.a() > 0 && (crate::kit::SCROLLBAR_IDLE_W..=crate::kit::SCROLLBAR_W).contains(&h)
+                        && w >= 20.0 && wr.contains_rect(rs.rect) {
                         bars.push(rs.rect);
                     }
                 }
@@ -101561,7 +101208,7 @@ mod tests {
 
     #[test]
     fn v505_roll_body_scrolls_when_it_cannot_fit() {
-        // Law 6: the bars come from the shared `kit::solid_scroll`. Default
+        // Law 6: the bars come from the shared `kit::floating_scroll`. Default
         // size: the content fits, NO scroll chrome. Folded / minimum / tiny
         // windows: the body overflows, the extent covers the whole content
         // (content > viewport on the overflowing axis) and a bar paints.
@@ -101578,9 +101225,13 @@ mod tests {
             for _ in 0..4 {
                 r = v505_roll_run(&mut app, &ctx, sz, vec![]);
             }
-            let ((content, view), bars, _) = r;
-            // the bar TRACK spans the viewport width (footer slider rails are 100 px)
-            let bars: Vec<egui::Rect> = bars.into_iter().filter(|b| b.width() >= view.x - 2.0).collect();
+            let (_, view) = r.0;
+            let (center, _): (egui::Pos2, egui::Vec2) = ctx.data(|d| d.get_temp(egui::Id::new((ROLL_SCROLL_EXTENT, "probe")))).unwrap();
+            let viewport = egui::Rect::from_center_size(center, view);
+            let ((content, view), bars, _) = v505_roll_run(&mut app, &ctx, sz, vec![moved(center)]);
+            let bars: Vec<egui::Rect> = bars.into_iter().filter(|b| {
+                b.width() >= view.x - 2.0 && (b.bottom() - viewport.bottom() - crate::kit::SCROLLBAR_W).abs() < 1.0
+            }).collect();
             if over_x {
                 assert!(content.x > view.x + 1.0, "{label}: content {content:?} must outgrow viewport {view:?} horizontally");
                 assert!(!bars.is_empty(), "{label}: an overflowing roll body paints a scrollbar");
@@ -101593,7 +101244,7 @@ mod tests {
         let prod = &src[..src.find("\nmod tests").expect("mod tests anchor")];
         let inner = v86_fn_region(prod, "fn roll_inner(");
         assert!(
-            inner.contains(concat!("kit::solid_", "scroll(")),
+            inner.contains(concat!("kit::floating_", "scroll(")),
             "roll_inner rides the shared kit helper (no twin)"
         );
         assert!(!inner.contains("ScrollArea::"), "no hand-rolled ScrollArea in roll_inner");
@@ -109994,6 +109645,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211drag"));
     }
 
+    #[test]
+    fn v1241_rack_ready_scan_waits_for_drag_release() {
+        let tag = "v1241rackdrag";
+        let (mut app, samples) = v211_rig(tag, &["kit-a/filler.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let start = galley_centers(&mut app, &ctx, "kit-a", false)[0];
+        let held = start + egui::vec2(40.0, 0.0);
+        frame(&mut app, &ctx, vec![moved(start)]);
+        frame(&mut app, &ctx, vec![btn(start, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(held)]);
+        assert!(egui::DragAndDrop::has_payload_of_type::<FolderDrag>(&ctx));
+
+        // Control the worker's timing: its completed scan is ready for the
+        // very first frame after the rack row armed the drag payload.
+        let before = app.rack[0].files.clone();
+        v28_wav(&samples, "late.wav");
+        let listing = crate::assets::scan_folder(&samples).unwrap();
+        assert_eq!(listing.len(), before.len() + 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::assets::IndexMsg::Done(Ok(listing.clone()))).unwrap();
+        app.rack_index_jobs.clear();
+        app.rack_index_jobs.push(RackIndexJob {
+            path: app.rack[0].path.clone(),
+            kind: crate::assets::IndexKind::Scan,
+            rx,
+            echo_old: before.iter().map(|file| file.path.clone()).collect(),
+            echo: RackIndexEcho::Live,
+        });
+        eframe::App::logic(&mut app, &ctx, &mut eframe::Frame::_new_kittest());
+        assert_eq!(app.rack[0].files, before, "logic drained a scan while the drag was held");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rack[0].files, before, "paint drained a scan while the drag was held");
+
+        let release = held + egui::vec2(0.0, 420.0);
+        frame(&mut app, &ctx, vec![moved(release)]);
+        frame(&mut app, &ctx, vec![btn(release, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!egui::DragAndDrop::has_payload_of_type::<FolderDrag>(&ctx));
+        assert_eq!(app.rack[0].files, listing, "queued scan did not land after release");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("sp-uity-{tag}")));
+    }
+
     // ==================== v213 (DOCK-HOLD) pins ====================
     // Dragging a DOCKED window must NOT re-flow the dock nor corrupt its
     // config rect: the layout freezes while held, a title chip rides the
@@ -116451,7 +116145,7 @@ mod tests {
         let thumb_a = crate::kit::SB_THUMB.gamma_multiply(0.6);
         let track = fam
             .iter()
-            .find(|(r, f)| *f == track_a && (r.width() - MIX_SB_W_DORMANT).abs() < 0.6)
+            .find(|(r, f)| *f == track_a && (r.width() - crate::kit::SCROLLBAR_IDLE_W).abs() < 0.6)
             .map(|(r, _)| *r)
             .expect("faint track bed at the dormant width");
         assert!(
@@ -117003,7 +116697,7 @@ mod tests {
         let thumb_a = crate::kit::SB_THUMB.gamma_multiply(0.6);
         let track = fam
             .iter()
-            .find(|(r, f)| *f == track_a && (r.height() - GRID_HSB_W_DORMANT).abs() < 0.6)
+            .find(|(r, f)| *f == track_a && (r.height() - crate::kit::SCROLLBAR_IDLE_W).abs() < 0.6)
             .map(|(r, _)| *r)
             .expect("faint track bed at the dormant thickness");
         assert!(
@@ -118865,43 +118559,6 @@ mod tests {
         );
     }
 
-    /// v299: an exact-text galley center on the ROW at `y` (the Windows
-    /// popup's 2x2 corner grid puts two combos per row, and the TL combo's
-    /// selected text ("left") is shared with the BL combo's — the pick is
-    /// anchored on the ROW, the galley-anchored-click idiom).
-    fn v299_row_galley(
-        app: &mut App,
-        ctx: &egui::Context,
-        want: &str,
-        y: f32,
-    ) -> Option<egui::Pos2> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let mut hit = None;
-        for cs in &out.shapes {
-            if let egui::epaint::Shape::Text(t) = &cs.shape {
-                if t.galley.text() == want {
-                    let p = t.pos + t.galley.rect.center().to_vec2();
-                    if (p.y - y).abs() < 6.0 {
-                        hit = Some(p);
-                        break;
-                    }
-                }
-            }
-        }
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        hit
-    }
-
     /// v299 AC1: the stock corner table resolves to the pre-v299 FIXED
     /// reservation order [0,1,2,3] — an untouched config lays out
     /// byte-identically (that fixed order IS today's corner ownership: the
@@ -119482,28 +119139,16 @@ mod tests {
         );
     }
 
-    /// v299 AC1 (control): the corner pickers live where the dock/layout
-    /// settings already live — the Windows popup's window-layout area —
-    /// and a pick sets the corner, echoes the status (v72) and saves.
-    /// Real UI: open the popup, click the TL corner's "top strip" toggle.
-    /// (A segmented two-button toggle, NOT a ComboBox — a nested dropdown
-    /// inside this CloseOnClickOutside popup closes the parent; see
-    /// corner_toggle.)
+    /// v299 AC1 (t_07f9fdee): right-click the top header and pick TL's
+    /// "top strip"; it sets the corner, echoes (v72), and saves.
     #[test]
     fn v299_corner_control_roundtrip() {
         let mut app = headless_app("v299ctl");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        let w = label_center(&mut app, &ctx, "Windows").expect("Windows button");
-        click_pt(&mut app, &ctx, w);
-        frame(&mut app, &ctx, vec![]);
-        // The 2x2 grid mirrors the screen: find the TL tag, then the
-        // "top strip" toggle on its ROW (the TR corner also offers a
-        // "top strip", so the pick anchors on the row — the
-        // galley-anchored-click idiom).
-        let tl = label_center(&mut app, &ctx, "TL").expect("TL tag");
-        let top = v299_row_galley(&mut app, &ctx, "top strip", tl.y)
-            .expect("TL 'top strip' toggle on the TL row");
+        let metro = label_center(&mut app, &ctx, "METRO").expect("header METRO button");
+        rmb(&mut app, &ctx, metro);
+        let top = super::v1237_dock_corner_pins::v1237_corner_pick(&mut app, &ctx, 0, 3);
         click_pt(&mut app, &ctx, top);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -119527,15 +119172,11 @@ mod tests {
 
     /// v299 AC1 (source law, doctrine law 10): ONE corner-priority
     /// renderer, called for exactly the four corners in screen order,
-    /// offering ONLY the corner's two meeting edges; a changed, realizable
-    /// pick writes, saves and echoes (the existing window-layout-area idioms —
-    /// no forked chrome, no twins). The renderer must stay a segmented
-    /// toggle: a ComboBox dropdown nested in the CloseOnClickOutside
-    /// Windows popup closes the parent (egui 0.36 clicked_elsewhere layer
-    /// trap), tripwired below.
+    /// offering only the meeting edges. t_07f9fdee moves its sole caller
+    /// into the top bar's secondary-click popup.
     #[test]
     fn v299_corner_control_offers_meeting_edges_only() {
-        let prod = include_str!("ui.rs");
+        let prod = include_str!("ui.rs").split_once("\nmod tests {").unwrap().0;
         assert_eq!(
             prod.matches(concat!(
                 "fn corner_toggle",
@@ -119545,30 +119186,9 @@ mod tests {
             1,
             "ONE corner-priority renderer (bridge-kit: no twins)"
         );
-        for c in 0..4usize {
-            assert_eq!(
-                prod.matches(&format!("corner_toggle(ui, app, {c})")).count(),
-                1,
-                "exactly one control per corner"
-            );
-        }
-        // The 2x2 grid mirrors the screen: TL+TR share the first row,
-        // BL+BR the second. (Needles SPLIT with concat!: this pin lives in
-        // the file it include_str!'s — a bare literal would match its own
-        // assert and inflate the counts, the W12e vacuous-pass trap.)
-        let grid = prod
-            .find(concat!("corner_toggle(ui, app, ", "0)"))
-            .expect("the corner grid");
-        let seg = &prod[grid..(grid + 500).min(prod.len())];
-        assert!(
-            seg.contains(concat!("corner_toggle(ui, app, ", "1)")),
-            "TL+TR share the first row"
-        );
-        assert!(
-            seg.contains(concat!("corner_toggle(ui, app, ", "2)"))
-                && seg.contains(concat!("corner_toggle(ui, app, ", "3)")),
-            "BL+BR follow on the second row"
-        );
+        let bar = prod.split_once("fn top_bar(").unwrap().1.split_once("fn follow_playhead_button(").unwrap().0;
+        assert_eq!(prod.matches(concat!("corner_toggle(ui, app, ", "corner)")).count(), 1);
+        assert!(bar.contains(concat!("for corner in 0..CORNER_MEET.len() {\n", "                corner_toggle(ui, app, corner);")));
         // Scope to the renderer's body: the pick must offer ONLY the two
         // MEETING edges, write the corner, save and echo (v72).
         let start = prod
@@ -119579,11 +119199,7 @@ mod tests {
             .find("\n}\n")
             .expect("corner_toggle closes at column 0");
         let body = &rest[..end];
-        // v344 RETARGET (mirror rule, doctrine law 10): the meeting-edge
-        // table moved OUT of the control body to the module home
-        // CORNER_MEET — the v344 corner map is a second consumer of the
-        // same words (bridge-kit law 6: one home, no twins). The control
-        // still offers ONLY the corner's meeting pair (asserted below).
+        // The layout and menu read the same meeting-edge table.
         assert_eq!(
             prod.matches(concat!(
                 "const CORNER_MEET: [(i16, i16); 4] = ",
@@ -119591,7 +119207,7 @@ mod tests {
             ))
             .count(),
             1,
-            "the meeting-edge table lives in the ONE module home (v344 hoist)"
+            "the meeting-edge table lives in one place"
         );
         assert_eq!(
             body.matches(concat!("for &e in &[a, b]", " {")).count(),
@@ -119744,294 +119360,80 @@ mod tests {
         }
     }
 
-    /// v344 half (b): the corner map — a chip at each corner of the dock
-    /// band labelling the EFFECTIVE owner (painted galleys; the quadrant
-    /// assert IS the position pin). Stock corners: sides win all four.
-    /// Pinwheel config 0110: the BR chip shows who WINS (bottom), not
-    /// what was picked (right) — the fallback is never silent. Hidden
-    /// where corners mean nothing (nothing docked).
+    /// v344 (t_07f9fdee): the menu's selectable buttons now show the
+    /// effective owner, including the fallback for saved legacy pinwheels.
     #[test]
-    fn v344_corner_map_labels_the_effective_owner() {
-        let mut app = headless_app("v344map");
+    fn v344_corner_menu_shows_effective_owner() {
+        let mut app = headless_app("v344menu");
         let ctx = egui::Context::default();
-        v299_dock_bindings_on_top(&mut app, &ctx);
-        // Leave all four badge anchors clear of rack text (v1191).
-        app.show_rack = false;
-        let chips = |app: &mut App, ctx: &egui::Context| -> Vec<(String, egui::Pos2)> {
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1440.0, 853.0),
-                )),
-                time: Some(test_time()),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-            let mut v = Vec::new();
-            for cs in &out.shapes {
-                if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    let txt = t.galley.text();
-                    if ["TL·", "TR·", "BL·", "BR·"]
-                        .iter()
-                        .any(|p| txt.starts_with(p))
-                    {
-                        let p = t.pos + t.galley.rect.center().to_vec2();
-                        v.push((txt.to_string(), p));
-                    }
-                }
-            }
-            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-            drop(prims);
-            out.textures_delta.clear();
-            v
-        };
-        // Stock: the side strips win every corner.
-        let v = chips(&mut app, &ctx);
-        assert_eq!(v.len(), 4, "four corner chips painted: {v:?}");
-        for (txt, p) in &v {
-            match txt.as_str() {
-                "TL·L" => assert!(p.x < 300.0 && p.y < 200.0, "TL chip at the top-left corner: {p:?}"),
-                "TR·R" => assert!(p.x > 1100.0 && p.y < 200.0, "TR chip at the top-right corner: {p:?}"),
-                "BL·L" => assert!(p.x < 300.0 && p.y > 650.0, "BL chip at the bottom-left corner: {p:?}"),
-                "BR·R" => assert!(p.x > 1100.0 && p.y > 650.0, "BR chip at the bottom-right corner: {p:?}"),
-                other => panic!("unexpected chip label {other:?}"),
-            }
-        }
-        // Pinwheel 0110: BR picked RIGHT, effective owner is BOTTOM — the
-        // map shows the winner.
-        app.side_wins.corners = [0, 3, 2, 1];
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let v = chips(&mut app, &ctx);
-        let mut labels: Vec<&str> = v.iter().map(|(t, _)| t.as_str()).collect();
-        labels.sort();
-        assert_eq!(
-            labels,
-            vec!["BL·B", "BR·B", "TL·L", "TR·T"],
-            "the map labels the EFFECTIVE owner (BR shows the fallback winner)"
-        );
-        // Nothing docked: no overlap to arbitrate, no chips.
-        float_all_windows(&mut app);
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert!(chips(&mut app, &ctx).is_empty(), "no chips with an empty dock");
+        ctx.enable_accesskit();
+        app.side_wins.corners = [0, 3, 2, 1]; // legacy pinwheel: bottom wins BR
+        let metro = label_center(&mut app, &ctx, "METRO").expect("header METRO button");
+        rmb(&mut app, &ctx, metro);
+        let br = label_center(&mut app, &ctx, "BR").expect("bottom-right corner row");
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        }, |ui| app.ui_root(ui));
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("accessible corner controls");
+        let row = |name| tree.nodes.iter().find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button && node.label() == Some(name)
+                && node.bounds().is_some_and(|b| b.y0 <= f64::from(br.y) && f64::from(br.y) <= b.y1)
+        }).unwrap_or_else(|| panic!("{name} on the BR row")).1.toggled();
+        assert_eq!(row("right strip"), Some(egui::accesskit::Toggled::False));
+        assert_eq!(row("bottom strip"), Some(egui::accesskit::Toggled::True));
     }
 
-    /// v344 half (b): the chip claims NO click — the window header under
-    /// it still arms the carry (a click-sensing chip would steal the
-    /// press and this pin goes red).
+    /// v344 (t_07f9fdee): the top dock's title still arms a carry after
+    /// the corner controls move to the separate main header.
     #[test]
-    fn v344_corner_map_never_steals_header_clicks() {
+    fn v344_top_dock_header_still_arms_carry() {
         let mut app = headless_app("v344steal");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
-        // Use the bindings header so the chip is visible rather than
-        // yielding to the Asset Rack caption (v1191).
-        app.show_rack = false;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let p = galley_at(&mut app, &ctx, "TL·L").expect("visible TL chip over bindings").center();
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
-        );
-        frame(&mut app, &ctx, vec![moved(egui::pos2(p.x + 40.0, p.y + 40.0))]);
-        assert!(
-            app.free_drag.is_some(),
-            "the header under the chip still arms the carry — the chip \
-             claims no click (hover-only)"
-        );
+        let p = label_center(&mut app, &ctx, "MIDI BINDINGS").expect("docked title");
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(&mut app, &ctx, vec![btn(p, egui::PointerButton::Primary, true)]);
+        let dest = p + egui::vec2(40.0, 40.0);
+        frame(&mut app, &ctx, vec![moved(dest)]);
+        assert!(app.free_drag.is_some(), "dragging the dock title still carries its window");
+        frame(&mut app, &ctx, vec![btn(dest, egui::PointerButton::Primary, false)]);
     }
 
-    /// v419 (card t_20298af0, RC-paint-2): the corner-map chips paint on a
-    /// Foreground layer and hover through a layer-agnostic sense, so a
-    /// floating window parked over a band corner showed the chip (and its
-    /// tooltip) THROUGH itself. Pin: float the synth picker over the TL
-    /// chip -> that chip neither paints inside the window rect nor tips on
-    /// hover there; the three exposed chips still paint (no blanket
-    /// suppression); with the window moved away the TL chip returns and
-    /// its tooltip fires (the control that proves the hover probe works).
+    /// v419 (t_07f9fdee): chips no longer paint, even at exposed dock
+    /// corners. Moving a float over the top-left corner cannot reveal one.
     #[test]
-    fn v419_corner_map_chips_yield_to_floating_windows() {
+    fn v419_no_corner_chips_with_exposed_or_covered_docks() {
         let mut app = headless_app("v419cmap");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
-        // Isolate floating-window clearance from the rack text guard.
-        app.show_rack = false;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        // One frame -> every painted chip label + centre, every chip-fill
-        // rect, and whether the corner tooltip painted.
-        let probe = |app: &mut App, ctx: &egui::Context, hover: Option<egui::Pos2>| {
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1440.0, 853.0),
-                )),
-                time: Some(test_time()),
-                events: hover
-                    .map(|p| vec![egui::Event::PointerMoved(p)])
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-            let mut chips: Vec<(String, egui::Pos2)> = Vec::new();
-            let mut fills: Vec<egui::Rect> = Vec::new();
-            for cs in &out.shapes {
-                match &cs.shape {
-                    egui::epaint::Shape::Text(t) => {
-                        let txt = t.galley.text();
-                        if ["TL·", "TR·", "BL·", "BR·"]
-                            .iter()
-                            .any(|p| txt.starts_with(p))
-                        {
-                            chips.push((
-                                txt.to_string(),
-                                t.pos + t.galley.rect.center().to_vec2(),
-                            ));
-                        }
-                    }
-                    egui::epaint::Shape::Rect(r) if r.fill == COL_CARRY_CHIP => {
-                        fills.push(r.rect);
-                    }
-                    _ => {}
-                }
+        app.show_rack = false; // the legacy chips painted here, without the rack text guard
+        let gone = |app: &mut App| {
+            for prefix in ["TL·", "TR·", "BL·", "BR·"] {
+                assert!(galley_at(app, &ctx, prefix).is_none(), "old chip {prefix} must not paint");
             }
-            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-            drop(prims);
-            out.textures_delta.clear();
-            (chips, fills, false)
         };
-        let (chips0, _, _) = probe(&mut app, &ctx, None);
-        for (t, q) in &chips0 {
-            let tt = hover_until_tip(&mut app, &ctx, *q, &["corner-to-corner"]);
-            eprintln!("DIAG {t} {q:?} tip={}", tt.iter().any(|x| x.contains("corner-to-corner")));
-        }
-        assert_eq!(chips0.len(), 4, "four chips with the dock exposed: {chips0:?}");
-        let tl = chips0
-            .iter()
-            .find(|(t, _)| t.starts_with("TL·"))
-            .map(|(_, p)| *p)
-            .expect("TL chip");
-        // Float the synth picker over the TL chip.
+        gone(&mut app);
+        let top = v299_strip_rect(&app, 3).expect("painted top dock");
+        let corner = top.left_top() + egui::vec2(8.0, 8.0);
         app.synth_pick = Some(0);
         frame(&mut app, &ctx, vec![]);
-        let pidx = app
-            .dyn_wins
-            .iter()
-            .position(|w| w.kind == DynKind::Synths(0))
-            .map(|n| 4 + n)
-            .expect("picker slot registered");
-        let pr = [tl.x - 40.0, tl.y - 30.0, 300.0, 220.0];
-        *win_rect_mut(&mut app, pidx) = pr;
-        app.request_float_rect(pidx, pr);
+        let idx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Synths(0))
+            .expect("synth picker registered");
+        let at = corner - egui::vec2(6.0, 6.0);
+        app.request_float_rect(idx, [at.x, at.y, 300.0, 220.0]);
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let wr = egui::Rect::from_min_size(egui::pos2(pr[0], pr[1]), egui::vec2(pr[2], pr[3]));
-        assert!(
-            wr.contains(tl),
-            "the window covers the TL chip (chip {tl:?}, window {wr:?})"
-        );
-        // Hover INSIDE the window on the chip, many frames (tooltip delay).
-        let tip = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
-            .iter()
-            .any(|t| t.contains("corner-to-corner"));
-        let (chips, fills, _) = probe(&mut app, &ctx, None);
-        assert!(
-            !chips.iter().any(|(t, _)| t.starts_with("TL·")),
-            "the covered TL chip label must not paint through the window: {chips:?}"
-        );
-        assert!(
-            !fills.iter().any(|r| r.intersects(wr)),
-            "no chip fill may paint inside the floating window rect {wr:?}: {fills:?}"
-        );
-        assert!(
-            !tip,
-            "hovering the window over the chip must not raise the corner tooltip"
-        );
-        for want in ["TR·", "BL·", "BR·"] {
-            assert!(
-                chips
-                    .iter()
-                    .any(|(t, p)| t.starts_with(want) && !wr.contains(*p)),
-                "exposed chip {want} still paints (no blanket suppression): {chips:?}"
-            );
-        }
-        // Control: window away -> TL chip back, tooltip fires.
-        let away = [1000.0f32, 600.0, 200.0, 150.0];
-        *win_rect_mut(&mut app, pidx) = away;
-        app.request_float_rect(pidx, away);
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        // Leave first so egui's tooltip delay re-arms on the re-entry.
-        frame(&mut app, &ctx, vec![moved(egui::pos2(720.0, 400.0))]);
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let tip2 = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
-            .iter()
-            .any(|t| t.contains("corner-to-corner"));
-        let (chips2, _, _) = probe(&mut app, &ctx, None);
-        assert!(
-            chips2.iter().any(|(t, _)| t.starts_with("TL·")),
-            "uncovered, the TL chip paints again: {chips2:?}"
-        );
-        assert!(tip2, "uncovered, the TL chip's hover tooltip fires (control)");
+        assert!(ctx.layer_id_at(corner).is_some_and(|l| l.order == egui::Order::Middle),
+            "floating picker covers the dock corner at {corner:?}");
+        gone(&mut app);
     }
 
-    /// v344 half (b) source law (doctrine law 10): the corner map is
-    /// paint + hover ONLY (no click sense, effective-owner labels, the
-    /// carry-chip layer idiom), ONE call site at the end of the dock
-    /// pass, and the Windows popup entry point names the control.
-    #[test]
-    fn v344_corner_map_is_paint_and_hover_only() {
-        let prod = include_str!("ui.rs");
-        assert_eq!(
-            prod.matches(concat!("fn corner_map", "_pass(ui: &mut egui::Ui")).count(),
-            1,
-            "ONE corner-map renderer (bridge-kit: no twins)"
-        );
-        assert_eq!(
-            prod.matches(concat!("corner_map_pass(ui, app, ", "band)")).count(),
-            1,
-            "ONE call site, in the dock pass"
-        );
-        let start = prod
-            .find("fn corner_map_pass")
-            .expect("corner_map_pass home");
-        let rest = &prod[start..];
-        let end = rest.find("\n}\n").expect("corner_map_pass closes at column 0");
-        let body = &rest[..end];
-        assert!(
-            body.contains("egui::Sense::hover()"),
-            "the chip is hover-only feedback"
-        );
-        assert!(
-            !body.contains("Sense::click()"),
-            "the chip claims NO click (the header's drag survives)"
-        );
-        assert!(
-            body.contains("corner_owner_at(app, c)"),
-            "the label is the EFFECTIVE owner (the ONE ownership home)"
-        );
-        assert!(
-            body.contains("layer_painter"),
-            "the Foreground-layer chip idiom (above the dock content)"
-        );
-        assert!(
-            prod.contains(concat!("layout actions; dock corner ", "priority")),
-            "the Windows button hover names the corner control (aid #2)"
-        );
-    }
-    /// v1191 (t_0dda982a): scan the actual clipped paint in a settled stock
-    /// layout. Fill rectangles, not badge galleys, are what hide the text.
+    /// v1191 (t_07f9fdee): retain the clipped rack-text coverage check
+    /// after retiring the badges at all four corners.
     fn v1191_rack_badge_clearance(tag: &str, size: egui::Vec2) {
         let mut app = headless_app(tag);
         let ctx = egui::Context::default();
@@ -120054,14 +119456,12 @@ mod tests {
         assert!(is_docked(&app, 0) && dock_edge(&app, 0) == 0, "stock left dock");
         let mut caption = false;
         let mut rows = 0;
-        let mut right_badges = 0;
         let mut overlaps = Vec::new();
         for (i, cs) in shapes.iter().enumerate() {
             let egui::epaint::Shape::Text(t) = &cs.shape else { continue };
             let text = t.galley.text();
-            if text.starts_with("TR·") || text.starts_with("BR·") {
-                right_badges += 1;
-            }
+            assert!(!["TL·", "TR·", "BL·", "BR·"].iter().any(|p| text.starts_with(p)),
+                "no overlay badges at {size:?}: {text}");
             let visible = t.visual_bounding_rect().intersect(cs.clip_rect).intersect(screen);
             if !visible.is_positive() { continue; }
             if text == "ASSET RACK" {
@@ -120083,7 +119483,6 @@ mod tests {
             }
         }
         assert!(caption && rows > 0, "rack caption and file rows must paint at {size:?}");
-        assert_eq!(right_badges, 2, "clear corners keep their badges at {size:?}");
         assert!(overlaps.is_empty(), "badges cover rack text at {size:?}: {overlaps:?}");
     }
 
@@ -123177,6 +122576,9 @@ mod tests {
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         let canvas = open_roll_headless(&mut app, &ctx);
+        // v1236 (2026-12-22 UX intake, item 6): use an overflowing timeline.
+        // An axis that fits no longer has a thumb or claims the cursor.
+        app.piano_roll.as_mut().unwrap().pat.len_ticks = 64 * u32::from(PPQ);
         let grid_x0 = canvas.min.x + 58.0;
         // v38 vocabulary: the empty grid (no notes) reads Crosshair — the
         // hover owner must KEEP it under ctrl, not swap in the zoom hint.
@@ -131604,7 +131006,7 @@ mod tests {
 
     /// v512 (card t_ffd1fbaf, UI sweep main GUI x scroll): the toolbar row
     /// outgrows narrow windows; it scrolls horizontally on the shared
-    /// `kit::solid_scroll` and paints NO bar while it fits. At 780x480 the
+    /// `kit::floating_scroll` and paints NO bar while it fits. At 780x480 the
     /// scroll content must be wider than the viewport, the whole content is
     /// reachable (hit-tested via max offset), and a bar paints; at 1440 the
     /// row fits and nothing paints.
@@ -131657,7 +131059,7 @@ mod tests {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
         let cp = &prod[prod.find(concat!("fn central_", "panels(")).unwrap()..];
-        assert!(cp.contains(concat!("kit::solid_", "scroll(")), "toolbar uses the shared helper");
+        assert!(cp.contains(concat!("kit::floating_", "scroll(")), "toolbar uses the shared helper");
     }
 
 

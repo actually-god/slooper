@@ -950,14 +950,22 @@ pub mod level_history {
         pub fn snapshot_with_detector(&self) -> (Vec<Peaks>, Option<f32>) {
             let mut detector = None;
             let mut newest = true;
-            let frames = self.snapshot_with(|[input, output, key, gain_reduction_db, level]| {
+            let frames = self.snapshot_with_readback(|peaks, level| {
                 if newest && level.is_finite() {
                     detector = Some(level);
                 }
                 newest = false;
-                Peaks { input, output, key, gain_reduction_db }
+                peaks
             });
             (frames, detector)
+        }
+
+        /// Decode the peaks and instantaneous end-of-bucket value together.
+        /// `decode` visits newest first; the returned frames are oldest first.
+        pub fn snapshot_with_readback<T>(&self, mut decode: impl FnMut(Peaks, f32) -> T) -> Vec<T> {
+            self.snapshot_with(|[input, output, key, gain_reduction_db, level]| {
+                decode(Peaks { input, output, key, gain_reduction_db }, level)
+            })
         }
     }
 
@@ -1192,22 +1200,29 @@ pub mod level_history {
         /// Pass the effect's own static transfer law (ratio, knee, etc.),
         /// not a duplicate approximation. Non-finite outputs break the line.
         pub fn draw_transfer(&self, api: &GuiApiV1, color: Rgba, mut output_db: impl FnMut(f32) -> f32) {
-            const SEGMENTS: usize = 64;
-            let mut xy = [0.0; (SEGMENTS + 1) * 2];
+            self.draw_curve::<65>(api, color, |frac| output_db(self.min + self.span * frac));
+        }
+
+        /// Draw a dB curve over a caller-defined horizontal scale. The
+        /// callback maps a normalized x (0..=1) to dB; for a logarithmic
+        /// frequency axis, convert x to Hz inside it. Non-finite values
+        /// break the line. Used on the GUI thread only.
+        pub fn draw_curve<const POINTS: usize>(&self, api: &GuiApiV1, color: Rgba, mut db_at: impl FnMut(f32) -> f32) {
+            if POINTS < 2 { return; }
+            let mut xy = [[0.0; 2]; POINTS];
             let mut len = 0;
-            for i in 0..=SEGMENTS {
-                let frac = i as f32 / SEGMENTS as f32;
-                let out = output_db(self.min + self.span * frac);
+            for i in 0..POINTS {
+                let frac = i as f32 / (POINTS - 1) as f32;
+                let out = db_at(frac);
                 if !out.is_finite() {
-                    trace(api, &xy[..len], color);
+                    trace(api, xy[..len].as_flattened(), color);
                     len = 0;
                     continue;
                 }
-                xy[len] = self.x(frac);
-                xy[len + 1] = self.y(out);
-                len += 2;
+                xy[len] = [self.x(frac), self.y(out)];
+                len += 1;
             }
-            trace(api, &xy[..len], color);
+            trace(api, xy[..len].as_flattened(), color);
         }
     }
 

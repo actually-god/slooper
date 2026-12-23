@@ -99,9 +99,7 @@ fn v1107_toolbar_copy_hides_independently_and_keeps_the_original_command() {
     // Show again (Escape closes the checklist, as in the v1101 pin).
     frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE)]);
     frame_keys(&mut app, &ctx, vec![key_up(egui::Key::Escape, egui::Modifiers::NONE)]);
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").unwrap();
-    v1101_toolbar_click(&mut app, &ctx, tools.center(), Primary);
-    frame(&mut app, &ctx, vec![]);
+    open_arranger_tool_picker(&mut app, &ctx);
     let row = painted_text_rect(&ctx, &mut app, "Copy").expect("reopened checklist");
     v1101_toolbar_click(&mut app, &ctx, row.center(), Primary);
     assert!(v1107_icon(&mut app, &ctx, "Copy").is_some());

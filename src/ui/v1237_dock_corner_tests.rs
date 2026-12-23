@@ -1,27 +1,23 @@
 //! v1237 (t_9dce979b): real pointer picks, painted dock extents, and persistence.
+//! t_07f9fdee: drive the same picks through the header context menu.
 
 use super::*;
-use super::tests::{click_pt, frame, label_center, moved, test_time, v299_dock_bindings_on_top, v299_strip_rect};
+use super::tests::{click_pt, frame, label_center, moved, rmb, test_time, v299_dock_bindings_on_top, v299_strip_rect};
 
 fn v1237_corner_fixture(tag: &str) -> (App, egui::Context) {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
     v299_dock_bindings_on_top(&mut app, &ctx);
-    let windows = label_center(&mut app, &ctx, "Windows").expect("Windows button");
-    click_pt(&mut app, &ctx, windows);
+    let metro = label_center(&mut app, &ctx, "METRO").expect("header METRO button");
+    rmb(&mut app, &ctx, metro);
     frame(&mut app, &ctx, vec![]);
     (app, ctx)
 }
 
-// The two horizontal-strip buttons share text on each row. Find the
-// one between this corner's tag and the next tag, in the click viewport.
-fn v1237_corner_pick(app: &mut App, ctx: &egui::Context, c: usize, edge: i16) -> egui::Pos2 {
+// Top/bottom picks repeat across rows. Match the tag's painted row
+// in the same viewport the pointer events use.
+pub(super) fn v1237_corner_pick(app: &mut App, ctx: &egui::Context, c: usize, edge: i16) -> egui::Pos2 {
     let tag = label_center(app, ctx, CORNER_TAG[c]).expect("corner tag");
-    let end_x = if c.is_multiple_of(2) {
-        label_center(app, ctx, CORNER_TAG[c + 1]).expect("next corner tag").x
-    } else {
-        f32::INFINITY
-    };
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO, egui::vec2(1440.0, 853.0),
@@ -35,7 +31,7 @@ fn v1237_corner_pick(app: &mut App, ctx: &egui::Context, c: usize, edge: i16) ->
         if let egui::epaint::Shape::Text(t) = &cs.shape {
             let p = t.pos + t.galley.rect.center().to_vec2();
             if t.galley.text() == label && cs.clip_rect.contains(p)
-                && (p.y - tag.y).abs() < 6.0 && tag.x < p.x && p.x < end_x
+                && (p.y - tag.y).abs() < 6.0 && tag.x < p.x
             {
                 return Some(p);
             }

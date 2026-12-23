@@ -49,9 +49,19 @@
 
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use level_history::{palette::{AXIS, GRID, INPUT as LEFT, OUTPUT as RIGHT}, DbPlot, History, PeakCapture, Peaks, Rgba, CAPACITY};
+
 const NPARAMS: usize = 11;
 
 struct St {
+    dsp: Dsp,
+    capture: PeakCapture,
+    history: History,
+}
+
+// Only the audio callbacks borrow this state. The editor borrows History alone.
+struct Dsp {
     sr: f64,
     th1: f64, // pan LFO phase (turns)
     th2: f64, // volume LFO phase
@@ -80,29 +90,33 @@ struct St {
     slew_c: f32,
 }
 
-extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
+extern "C" fn create(sample_rate: f64) -> *mut c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     Box::into_raw(Box::new(St {
-        sr,
-        th1: 0.0,
-        th2: 0.0,
-        gl: 1.0,
-        gr: 1.0,
-        hold: 1.0,
-        prev_th2: f64::MAX, // sentinel: the FIRST sample latches immediately
-        sh_state: 0x9E37_79B9,
-        sync_beats: 0.0,
-        sync_bps: 0.0,
-        sync_playing: false,
-        sync_in: 0,
-        sync_ready: false,
-        k_prate: f64::NAN,
-        k_vrate: f64::NAN,
-        k_slew: f64::NAN,
-        inc1: 0.0,
-        inc2: 0.0,
-        slew_c: 1.0,
-    })) as *mut core::ffi::c_void
+        dsp: Dsp {
+            sr,
+            th1: 0.0,
+            th2: 0.0,
+            gl: 1.0,
+            gr: 1.0,
+            hold: 1.0,
+            prev_th2: f64::MAX, // sentinel: the FIRST sample latches immediately
+            sh_state: 0x9E37_79B9,
+            sync_beats: 0.0,
+            sync_bps: 0.0,
+            sync_playing: false,
+            sync_in: 0,
+            sync_ready: false,
+            k_prate: f64::NAN,
+            k_vrate: f64::NAN,
+            k_slew: f64::NAN,
+            inc1: 0.0,
+            inc2: 0.0,
+            slew_c: 1.0,
+        },
+        capture: PeakCapture::new(sr),
+        history: History::new(),
+    })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
@@ -116,7 +130,7 @@ extern "C" fn set_sync(state: *mut core::ffi::c_void, sync: *const SyncInfoV1) {
     if state.is_null() || sync.is_null() {
         return;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let s = unsafe { &mut (*state.cast::<St>()).dsp };
     let sy = unsafe { &*sync };
     if sy.abi == SLOOPER_SYNC_ABI && sy.sample_rate > 0.0 {
         s.sync_beats = if sy.pos_beats.is_finite() && sy.pos_beats >= 0.0 {
@@ -203,7 +217,7 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let s = unsafe { &mut (*state.cast::<St>()).dsp };
     let sr = s.sr;
 
     let psh = (unsafe { *params.add(0) } as i32).clamp(0, 3);
@@ -303,40 +317,113 @@ extern "C" fn process_st(
     let fl = s.gl * vol_l * l * gain;
     let fr = s.gr * vol_r * r * gain;
 
-    if !fl.is_finite() || !fr.is_finite() {
+    let (fl, fr) = if !fl.is_finite() || !fr.is_finite() {
         s.gl = 0.0;
         s.gr = 0.0;
-        unsafe { *out_r = 0.0 };
-        return 0.0;
-    }
+        (0.0, 0.0)
+    } else {
+        (fl, fr)
+    };
+    // Borrow the audio accumulator and shared history separately. The
+    // closure doesn't run at all with the editor closed. Store L/R peaks
+    // and a signed gain balance from the last sample of the same bucket;
+    // the editor converts that balance back to an equal-power pan angle.
+    let (capture, history) = unsafe { (&mut (*state.cast::<St>()).capture, &(*state.cast::<St>()).history) };
+    capture.record_with_detector(history, || (
+        Peaks { input: fl, output: fr, ..Peaks::default() },
+        (s.gr - s.gl) / (s.gr + s.gl),
+    ));
     unsafe { *out_r = fr };
     fl
 }
 
 // ===================== scripted editor ========================
 
-struct Gs {
-    _unused: u8,
+extern "C" fn gui_create(_sample_rate: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<History>())).cast()
 }
 
-extern "C" fn gui_create(_sample_rate: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(Gs { _unused: 0 })) as *mut core::ffi::c_void
-}
-
-extern "C" fn gui_destroy(gs: *mut core::ffi::c_void) {
+extern "C" fn gui_destroy(gs: *mut c_void) {
     if !gs.is_null() {
-        drop(unsafe { Box::from_raw(gs as *mut Gs) });
+        let history = *unsafe { Box::from_raw(gs.cast::<*const History>()) };
+        // FxEditor keeps the instance alive until this callback returns.
+        if let Some(history) = unsafe { history.as_ref() } {
+            history.set_open(false);
+        }
     }
 }
 
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+fn level_caption(rail: char, peak: Option<f32>) -> std::ffi::CString {
+    let text = match peak {
+        None => format!("{rail} -- dBFS"),
+        Some(0.0) => format!("{rail} -inf dBFS"),
+        Some(peak) => format!("{rail} {:.1} dBFS", 20.0 * peak.log10()),
+    };
+    std::ffi::CString::new(text).expect("ASCII level caption")
+}
+
+fn draw_pan_history(api: &GuiApiV1, history: &History, w: f32, h: f32) {
+    // Leave the existing controls in place, and use only the canvas below.
+    let [left, right, top, bottom] = [56.0, w - 16.0, 242.0, h - 52.0];
+    if bottom - top < 36.0 { return; }
+    let Some(plot) = DbPlot::new([left, top, right - left, bottom - top], [-1.0, 1.0]) else { return; };
+    let frames = history.snapshot_with_readback(|peaks, balance| (peaks.input, peaks.output, balance));
+
+    caption(api, 16.0, top - 18.0, 0, AXIS, c"Pan position");
+    caption(api, left - 7.0, top, 2, AXIS, c"Right");
+    caption(api, left - 7.0, (top + bottom) * 0.5, 2, AXIS, c"Center");
+    caption(api, left - 7.0, bottom, 2, AXIS, c"Left");
+    caption(api, left, bottom + 13.0, 0, AXIS, c"3 s ago");
+    caption(api, right, bottom + 13.0, 2, AXIS, c"Now");
+    plot.draw_grid(api, [3, 2], GRID);
+
+    let [r, g, b, a] = AXIS;
+    let mut xy = [0.0; CAPACITY * 2];
+    let mut len = 0;
+    let pad = CAPACITY - frames.len();
+    let draw_segment = |xy: &[f32]| {
+        if xy.len() >= 4 {
+            (api.polyline)(api.ctx, xy.as_ptr(), (xy.len() / 2) as u32, 0, 1.6, r, g, b, a);
+        }
+    };
+    for (i, &(_, _, balance)) in frames.iter().enumerate() {
+        if !balance.is_finite() {
+            draw_segment(&xy[..len]);
+            len = 0;
+            continue;
+        }
+        // atan((R-L)/(R+L)) == atan2(R,L) - pi/4 for positive gains.
+        let pan = balance.atan() * (4.0 / core::f32::consts::PI);
+        xy[len] = left + (right - left) * ((pad + i) as f32 / (CAPACITY - 1) as f32);
+        xy[len + 1] = bottom - (bottom - top) * (pan * 0.5 + 0.5);
+        len += 2;
+    }
+    if frames.len() == 1 && len == 2 {
+        xy[2] = xy[0];
+        xy[3] = xy[1];
+        xy[0] -= (right - left) / (CAPACITY - 1) as f32;
+        len = 4;
+    }
+    draw_segment(&xy[..len]);
+
+    let level_y = bottom + 34.0;
+    caption(api, 16.0, level_y, 0, AXIS, c"Output peaks");
+    let latest = frames.last();
+    caption(api, w * 0.42, level_y, 0, LEFT, &level_caption('L', latest.map(|p| p.0)));
+    caption(api, right, level_y, 2, RIGHT, &level_caption('R', latest.map(|p| p.1)));
+}
+
 extern "C" fn gui_draw(
-    gs: *mut core::ffi::c_void,
-    _state: *mut core::ffi::c_void,
+    gs: *mut c_void,
+    state: *mut c_void,
     frame: *const GuiFrameV1,
     api: *const GuiApiV1,
 ) {
-    let _ = gs;
-    if frame.is_null() || api.is_null() {
+    if gs.is_null() || state.is_null() || frame.is_null() || api.is_null() {
         return;
     }
     let f = unsafe { &*frame };
@@ -370,12 +457,17 @@ extern "C" fn gui_draw(
     sl!(8, 0, 4, 1.0, 200.0, c"slew ms".as_ptr(), 0.5);
     sl!(9, 1, 4, 0.0, 2.0, c"gain".as_ptr(), 1.0);
     sl!(10, 0, 5, 0.0, 1.0, c"host 0 free / 1 song".as_ptr(), 1.0);
+
+    let history = unsafe { &(*state.cast::<St>()).history };
+    unsafe { *gs.cast::<*const History>() = history };
+    history.set_open(true);
+    draw_pan_history(api, history, w, h);
 }
 
 pub static GUI: EffectGuiV1 = EffectGuiV1 {
     abi: SLOOPER_EFFECT_GUI_ABI,
-    want_width: 430.0,
-    want_height: 220.0,
+    want_width: 560.0, // Room for the unchanged long shape labels in both columns.
+    want_height: 400.0,
     create: gui_create,
     draw: gui_draw,
     destroy: gui_destroy,
