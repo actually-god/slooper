@@ -8,7 +8,7 @@
 // copied from v596/v505: published extent (content, viewport), the v596
 // bar-track filter, fits-vs-overflow polarity, wheel-to-end reachability,
 // and split-needle source checks that the two bodies ride the ONE shared
-// `kit::solid_scroll` helper (law 6 — no twin).
+// `kit::floating_scroll` helper (law 6 — no twin).
 
 /// (content, viewport) published by a body's scroll wrapper.
 fn v1028_extent(ctx: &egui::Context, key: &str) -> (egui::Vec2, egui::Vec2) {
@@ -413,25 +413,20 @@ fn v1028_settings_footer_reaches_wheel() {
     );
 }
 
-/// v1028 source polarity (v596 idiom, split needles so neither polarity can
-/// pass vacuously off its own assert literal): the BINDINGS and MONITOR
-/// bodies ride the ONE shared `kit::solid_scroll` helper with their own
-/// id_salts, the retired plain-ScrollArea twins are GONE from the monitor
-/// body, and SETTINGS KEEPS its pre-existing vertical area (the helper
-/// restyle was tried and reverted — it broke the v302 slack law and the
-/// v210/v307 keybinding click geometry; see the `settings_panel` comment).
+/// Retargeted for 2026-12-22 UX intake item 6: settings keeps vertical-only
+/// behavior while all three bodies now use the common floating chrome.
 #[test]
 fn v1028_shared_helper_source_polarity() {
     let prod = v178_prod();
     let vb = v86_fn_region(prod, "fn value_binds_body(");
     assert!(
-        vb.contains(concat!("kit::solid_", "scroll(")),
+        vb.contains(concat!("kit::floating_", "scroll(")),
         "binds body uses the shared helper"
     );
     assert!(vb.contains(concat!("vb_body_", "scroll")), "the ONE binds id_salt");
     let mb = v86_fn_region(prod, "fn monitor_body(");
     assert!(
-        mb.contains(concat!("kit::solid_", "scroll(")),
+        mb.contains(concat!("kit::floating_", "scroll(")),
         "monitor body uses the shared helper"
     );
     assert!(
@@ -445,11 +440,7 @@ fn v1028_shared_helper_source_polarity() {
     );
     let sb = v86_fn_region(prod, "fn settings_panel(");
     assert!(
-        sb.contains(concat!("egui::ScrollArea::", "vertical()")),
-        "settings KEEPS its pre-existing vertical area"
-    );
-    assert!(
-        !sb.contains(concat!("kit::solid_", "scroll(")),
-        "the reverted helper wrapper stays out of settings_panel"
+        sb.contains(concat!("kit::floating_", "scroll(ui, |a| a.hscroll(false)")),
+        "settings keeps vertical-only scrolling with shared chrome"
     );
 }

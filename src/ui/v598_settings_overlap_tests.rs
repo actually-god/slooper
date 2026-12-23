@@ -14,7 +14,7 @@
 // it); the BINDINGS list overflow at minimum size is the documented
 // `body_clipped` backstop and belongs to the scroll-axis sibling card
 // (t_940aba7f), not this axis. v1028 UPDATE (SHIPPED): the binds body now
-// rides the shared kit::solid_scroll — that overflow finding is FIXED and
+// rides the shared kit::floating_scroll — that overflow finding is FIXED and
 // this pin's floors/pairs re-verify against the new layout.
 //
 // Measurement law (learned the hard way in this sweep): the overlap test
