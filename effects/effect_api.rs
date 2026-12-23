@@ -925,22 +925,33 @@ pub mod level_history {
         /// completed bucket, if supplied. It is not a peak or an input/key
         /// meter. A new editor session cannot see a previous session's dot.
         pub fn snapshot_with_detector(&self) -> (Vec<Peaks>, Option<f32>) {
+            let mut detector = None;
+            let mut newest = true;
+            let frames = self.snapshot_with_readback(|peaks, level| {
+                if newest && level.is_finite() {
+                    detector = Some(level);
+                }
+                newest = false;
+                peaks
+            });
+            (frames, detector)
+        }
+
+        /// Decode the peaks and instantaneous end-of-bucket value together.
+        /// `decode` visits newest first; the returned frames are oldest first.
+        pub fn snapshot_with_readback<T>(&self, mut decode: impl FnMut(Peaks, f32) -> T) -> Vec<T> {
             let session = self.session.load(Relaxed);
             let mut frames = Vec::new();
-            let mut detector = None;
             if session & 1 == 0 {
-                return (frames, detector);
+                return frames;
             }
             let head = self.head.load(Acquire);
             for stamp in ((head.saturating_sub(CAPACITY as u64 - 1)).max(1)..=head).rev() {
                 let Some((peaks, level)) = self.slot(stamp).read(stamp, session) else { break };
-                if frames.is_empty() && level.is_finite() {
-                    detector = Some(level);
-                }
-                frames.push(peaks);
+                frames.push(decode(peaks, level));
             }
             frames.reverse();
-            (frames, detector)
+            frames
         }
     }
 
