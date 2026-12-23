@@ -55,6 +55,8 @@
 // v1046: native effect window scroll pins (card t_e3f1c6f5).
 #[path = "v1046_native_fx_scroll_tests.rs"] mod v1046_native_fx_scroll_pins;
 
+#[path = "v1229_chorus_history_tests.rs"] mod v1229_chorus_history_pins;
+
 // v1065: native effect window control-style pins (card t_747a4ba4).
 #[path = "v1065_native_fx_style_tests.rs"] mod v1065_native_fx_style_pins;
 

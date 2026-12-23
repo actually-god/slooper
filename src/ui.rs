@@ -61371,13 +61371,27 @@ mod tests {
             1,
             "docked editor paints ONCE — no owner ghost"
         );
-        assert!(
-            galley_at(&mut app, &ctx, "rate").is_some(),
-            "the editor body (auto grid) renders inside the dock"
-        );
+        let dr = app.dock_rects[idx];
+        // Chorus puts its live canvas above the auto grid. A short dock
+        // can clip the rate row initially, but scrolling must reach it.
+        let body = egui::pos2(dr[0] + dr[2] * 0.5, dr[1] + dr[3] * 0.5);
+        let mut rate_visible = false;
+        for _ in 0..16 {
+            rate_visible = galley_at(&mut app, &ctx, "rate").is_some_and(|r| {
+                r.center().x >= dr[0] && r.center().x <= dr[0] + dr[2]
+                    && r.center().y >= dr[1] && r.center().y <= dr[1] + dr[3]
+            });
+            if rate_visible { break; }
+            frame(&mut app, &ctx, vec![moved(body), egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -32.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(rate_visible, "the host rate row stays reachable inside the dock");
 
         // The dock chrome's x clears the OWNER state, not just visibility.
-        let dr = app.dock_rects[idx];
         let close = galleys_all(&mut app, &ctx, "x")
             .into_iter()
             .find(|c| {
