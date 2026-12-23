@@ -16,6 +16,9 @@
 // script sidechain-capable and the slot picker appears.
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use level_history::{DbPlot, History, PeakCapture, Peaks, Rgba};
+
 const NPARAMS: usize = 15;
 // Crossovers
 const P_LO: usize = 0; //   40..800   Hz  low/mid
@@ -145,6 +148,12 @@ struct St {
     k_rel: f32,
 }
 
+struct Multiband {
+    dsp: St,
+    captures: [PeakCapture; 3],
+    histories: [History; 3],
+}
+
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     let f1 = 160.0f64;
@@ -169,12 +178,16 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         k_att: 3.0,
         k_rel: 120.0,
     };
-    Box::into_raw(Box::new(st)) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Multiband {
+        dsp: st,
+        captures: core::array::from_fn(|_| PeakCapture::new(sr)),
+        histories: core::array::from_fn(|_| History::new()),
+    })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
     if !state.is_null() {
-        drop(unsafe { Box::from_raw(state as *mut St) });
+        drop(unsafe { Box::from_raw(state.cast::<Multiband>()) });
     }
 }
 
@@ -203,7 +216,9 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     if state.is_null() {
         return input;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let state = state.cast::<Multiband>();
+    // The GUI borrows only histories; never take &mut to the whole instance.
+    let (s, captures, histories) = unsafe { (&mut (*state).dsp, &mut (*state).captures, &(*state).histories) };
     let lo_x = unsafe { *params.add(P_LO) };
     let hi_x = unsafe { *params.add(P_HI) };
     let ratio = unsafe { *params.add(P_RATIO) } as f64;
@@ -252,6 +267,7 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     let hs = s.hp2.run(s.hp1.run(x));
     let mut mid = s.b2lo2.run(s.b2lo1.run(hs));
     let mut hi = s.b2hi2.run(s.b2hi1.run(hs));
+    let band_inputs = [low, mid, hi];
 
     // ---- per-band dynamics ------------------------------------------------
     let db2lin = |d: f32| (d as f64 * 0.05).exp2();
@@ -265,6 +281,19 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
 
     let wet = (low + mid + hi) * out;
     let o = x * (1.0 - mix) + wet * mix;
+
+    for (((capture, history), input), band) in captures.iter_mut().zip(histories)
+        .zip(band_inputs).zip([&s.lo_env, &s.mid_env, &s.hi_env])
+    {
+        // Pre-dynamics signal, independent of the key. Read the actual
+        // smoothed gain before makeup/mix; maximiser boost is not reduction.
+        // PeakCapture never runs this closure with the editor closed.
+        capture.record(history, || Peaks {
+            input: input as f32,
+            gain_reduction_db: if band.gain < 1.0 { -dsp::db(band.gain as f32) } else { 0.0 },
+            ..Peaks::default()
+        });
+    }
     if !o.is_finite() {
         return 0.0;
     }
@@ -359,4 +388,101 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+// Read-only inline canvas: reuse the compressor's script data palette. The
+// host owns the editor chrome, preset strip, sliders and sidechain routing.
+// Opaque WCAG contrast vs KIT_BG / stock dark / stock light panels:
+const AXIS: Rgba = rgb(126, 133, 151);      // 4.86 / 4.67 / 3.48 : 1
+const LEVEL: Rgba = rgb(93, 142, 192);      // 5.20 / 5.00 / 3.24 : 1
+const REDUCTION: Rgba = rgb(199, 117, 80);  // 5.20 / 4.99 / 3.25 : 1
+const CROSSOVER: Rgba = rgb(169, 126, 49);  // 4.88 / 4.69 / 3.46 : 1
+const GRID: Rgba = rgb(104, 112, 129);      // 3.61 / 3.46 / 4.68 : 1
+
+const fn rgb(r: u8, g: u8, b: u8) -> Rgba {
+    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0]
+}
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<[History; 3]>())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // The bridge keeps the audio instance alive through this callback.
+    let histories = *unsafe { Box::from_raw(gui.cast::<*const [History; 3]>()) };
+    if let Some(histories) = unsafe { histories.as_ref() } {
+        for history in histories { history.set_open(false); }
+    }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+fn bar(api: &GuiApiV1, x: f32, y: f32, height: f32, [r, g, b, a]: Rgba) {
+    (api.rect_filled)(api.ctx, x, y, 4.0, height, r, g, b, a);
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (histories, frame, api) = unsafe { (&(*state.cast::<Multiband>()).histories, &*frame, &*api) };
+    unsafe { *gui.cast::<*const [History; 3]>() = histories; }
+    for history in histories { history.set_open(true); }
+
+    let [left, right, top, bottom] = [42.0, frame.width - 42.0, 44.0, frame.height - 24.0];
+    let Some(plot) = DbPlot::new([left, top, right - left, bottom - top], [-60.0, 0.0]) else { return; };
+    let x_at = |hz: f32| left + (right - left) * (hz / 20.0).log10() / 3.0;
+    let crossover = |k: usize| {
+        let p = &PARAMS[k];
+        let hz = (api.get_param)(api.ctx, k as u32);
+        x_at(if hz.is_finite() { hz.clamp(p.min, p.max) } else { p.default })
+    };
+    let edges = [left, crossover(P_LO), crossover(P_HI), right];
+
+    caption(api, left, 13.0, 0, LEVEL, c"Band input (dBFS)");
+    caption(api, right, 13.0, 2, REDUCTION, c"Gain reduction (dB)");
+    plot.draw_grid(api, [0, 3], GRID);
+    let h = bottom - top;
+    for (i, (dbfs, gr)) in [(c"0", c"0"), (c"-20", c"20"), (c"-40", c"40"), (c"-60", c"60")].into_iter().enumerate() {
+        let y = top + h * i as f32 / 3.0;
+        caption(api, left - 7.0, y, 2, AXIS, dbfs);
+        caption(api, right + 7.0, y, 0, AXIS, gr);
+    }
+    for (hz, align, label) in [(20.0, 0, c"20 Hz"), (100.0, 1, c"100"), (1000.0, 1, c"1k"),
+        (10000.0, 1, c"10k"), (20000.0, 2, c"20k")]
+    {
+        caption(api, x_at(hz), bottom + 12.0, align, AXIS, label);
+    }
+    let [r, g, b, a] = CROSSOVER;
+    for &x in &edges[1..3] {
+        (api.line)(api.ctx, x, top, x, bottom, 1.25, r, g, b, a);
+    }
+    for (i, (history, label)) in histories.iter().zip([c"Low", c"Mid", c"High"]).enumerate() {
+        let x = (edges[i] + edges[i + 1]) * 0.5;
+        caption(api, x, 30.0, 1, AXIS, label);
+        let peaks = history.snapshot().last().copied().unwrap_or_default();
+        let db = dsp::db(peaks.input);
+        if db > -60.0 {
+            let height = (1.0 + db.min(0.0) / 60.0) * h;
+            bar(api, x - 5.0, bottom - height, height, LEVEL);
+        }
+        if peaks.gain_reduction_db >= 0.1 {
+            let height = (peaks.gain_reduction_db / 60.0).min(1.0) * h;
+            bar(api, x + 1.0, top, height, REDUCTION);
+        }
+    }
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 158.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }
