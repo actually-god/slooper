@@ -221,8 +221,8 @@ fn v1135_minimum_instrument_windows_keep_the_scroll_path() {
         let extent = extent(&mut app, &ctx, idx, kind, [16.0, 16.0, w, h]);
         let outer = win_rect(&app, idx);
         let outer = egui::Rect::from_min_size(egui::pos2(outer[0], outer[1]), egui::vec2(outer[2], outer[3]));
-        let shapes = run(&mut app, &ctx, vec![]);
         let view = egui::Rect::from_center_size(probe(&ctx, kind).0, extent.1);
+        let shapes = run(&mut app, &ctx, vec![egui::Event::PointerMoved(view.center())]);
         let bars = [0, 1].map(|axis| painted_thumb(&shapes, view, axis).expect("visible minimum-size scrollbar"));
         assert!(outer.contains_rect(view) && bars.iter().all(|r| outer.contains_rect(*r) && !view.intersects(*r))
             && !bars[0].intersects(bars[1]), "{kind:?}: viewport {view:?}, bars {bars:?}, outer {outer:?}");
