@@ -86,6 +86,9 @@ numbers drift).
 | piano roll (config rows) | 31 / 58 | 30 / 56 |
 
 _v1235: removing the Tools button changes the fixed-band paint census: the Minimal tied mixer shows 95 rather than 89 text controls, and the built-in piano-roll sample counts 31 rather than 32, including the underlying arranger paint. The Minimal census still shrinks on every surface._
+| mixer | 98 / 18 | 89 / 18 |
+| plugin editor | 28 / 3 | 22 / 3 |
+| piano roll (config rows) | 32 / 58 | 30 / 56 |
 
 _v1101: the configurable arranger action strip can wrap onto a second row. The census keeps the same measurement bands, so it also reflects the resulting shift of the grid and tied mixer, including background paint behind the roll._
 
