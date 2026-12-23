@@ -5,6 +5,14 @@ fn move_to(pt: egui::Pos2) -> Vec<egui::Event> {
     vec![egui::Event::PointerMoved(pt)]
 }
 
+fn settle_idle(app: &mut App, ctx: &egui::Context) -> Vec<egui::epaint::ClippedShape> {
+    // Run pointer_gone and the next hover in separate frames, like a real pointer.
+    run(app, ctx, vec![egui::Event::PointerGone]);
+    run(app, ctx, vec![]);
+    run(app, ctx, move_to(egui::Pos2::ZERO));
+    run(app, ctx, vec![])
+}
+
 fn wheel_down() -> egui::Event {
     egui::Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
@@ -74,7 +82,7 @@ fn scroll_contract(kind: Kind) {
         let [x, y, ww, wh] = app.dyn_rect(idx).expect("float window rect");
         let window = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(ww, wh));
         let view = egui::Rect::from_center_size(probe(&ctx, kind).0, viewport);
-        let dormant = run(&mut app, &ctx, vec![egui::Event::PointerGone]);
+        let dormant = settle_idle(&mut app, &ctx);
         assert!(vertical_tracks(&dormant, window).is_empty(), "{kind:?} {w}x{h}: idle thumb");
         let shapes = run(&mut app, &ctx, move_to(view.center()));
         let thumb = painted_thumb(&shapes, view, 1);
