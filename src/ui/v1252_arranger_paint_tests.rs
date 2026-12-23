@@ -152,7 +152,8 @@ fn v1252_paint_escape_icon_and_hiding_turn_it_off() {
     assert!(v1252_starts(&app, 0, sr).is_empty());
     v1252_click_icon(&mut app, &ctx);
     open_arranger_tool_picker(&mut app, &ctx);
-    let row = painted_text_rect(&ctx, &mut app, "Paint").expect("Paint checklist row");
+    // "Paint notes" is the row above; the last match is the plain "Paint" row.
+    let row = galley_at_last(&mut app, &ctx, "Paint").expect("Paint checklist row");
     click_pt(&mut app, &ctx, row.center());
     assert!(!app.asset_paint, "hiding the icon disarms");
 }
