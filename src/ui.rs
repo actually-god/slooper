@@ -33621,6 +33621,12 @@ const CORNER_INITIAL: [&str; 4] = ["L", "R", "B", "T"];
 /// the order-implied owner — `corner_owner_at` exposes the EFFECTIVE
 /// ownership so ghost, control readout and landing never disagree.
 fn dock_reserve_order(app: &App) -> [i16; 4] {
+    resolve_dock_order(app.side_wins.corners).0
+}
+
+// Also report whether every request could be honoured, so selectors can
+// reject an impossible candidate before replacing the current layout.
+fn resolve_dock_order(corners: [i16; 4]) -> ([i16; 4], bool) {
     // The edges meeting at each corner: TL=(L,T) TR=(R,T) BL=(L,B)
     // BR=(R,B). Edge ids as everywhere in the dock model: 0 left,
     // 1 right, 2 bottom, 3 top. (Table: CORNER_MEET, one home.)
@@ -33645,9 +33651,10 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
         false
     };
     let mut edges: Vec<(i16, i16)> = Vec::new();
+    let mut all_honoured = true;
     for (corner, &(a, b)) in CORNER_MEET.iter().enumerate() {
         // The owner reserves FIRST at this corner (else the other edge).
-        let (x, y) = if app.side_wins.corners[corner] == a {
+        let (x, y) = if corners[corner] == a {
             (a, b)
         } else {
             (b, a)
@@ -33655,6 +33662,7 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
         // x -> y would close a cycle iff y already reaches x: skip it
         // (the pinwheel break — exactly one corner falls back).
         if reaches(&edges, y, x) {
+            all_honoured = false;
             continue;
         }
         edges.push((x, y));
@@ -33673,7 +33681,7 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
         placed[pick as usize] = true;
         *o = pick;
     }
-    order
+    (order, all_honoured)
 }
 
 /// v299: EFFECTIVE corner ownership — the corner is owned by whichever
@@ -33682,7 +33690,10 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
 /// preview, control readout and landing can never disagree (the v243
 /// mirror law, corner half).
 fn corner_owner_at(app: &App, corner: usize) -> i16 {
-    let order = dock_reserve_order(app);
+    dock_owner_in_order(dock_reserve_order(app), corner)
+}
+
+fn dock_owner_in_order(order: [i16; 4], corner: usize) -> i16 {
     let (a, b) = CORNER_MEET[corner];
     let pa = order.iter().position(|&e| e == a).unwrap_or(usize::MAX);
     let pb = order.iter().position(|&e| e == b).unwrap_or(usize::MAX);
@@ -34183,32 +34194,41 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
     // (Tables: CORNER_MEET / CORNER_EDGE_NAME / CORNER_TAG — one home.)
     let (a, b) = CORNER_MEET[corner];
     let tag = CORNER_TAG[corner];
-    // A corrupt/foreign value heals to the first meeting edge (the pick
-    // must be one of the two — any other edge would own nothing here).
-    let cur = if app.side_wins.corners[corner] == b { b } else { a };
+    // Start from the painted layout, including the fallback for an old
+    // pinwheel config. Editing one corner must not revive a previously
+    // overridden request at another corner.
+    let order = dock_reserve_order(app);
+    let effective = std::array::from_fn(|c| dock_owner_in_order(order, c));
+    let cur = effective[corner];
     ui.horizontal(|ui| {
         ui.label(RichText::new(tag).weak());
         // The two meeting edges, side by side; the active owner is the
         // highlighted (selected) label. ONE loop over the meeting pair —
         // no other edge can ever be offered here.
         for &e in &[a, b] {
-            if ui
-                .selectable_label(
+            let mut candidate = effective;
+            candidate[corner] = e;
+            let (_, allowed) = resolve_dock_order(candidate);
+            let response = ui.add_enabled(
+                allowed,
+                egui::Button::selectable(
                     cur == e,
                     format!("{} strip", CORNER_EDGE_NAME[e as usize]),
-                )
-                .on_hover_text(format!(
-                    "Which strip runs corner-to-corner where the {} and {} \
-                     docks meet. Per corner — the side strips win by default. \
-                     (A full pinwheel — all four corners owned by the next \
-                     edge around — cannot be honoured by nested panels; one \
-                     corner falls back to the order-implied owner.)",
+                ),
+            );
+            let response = if allowed {
+                response.on_hover_text(format!(
+                    "Which strip runs into the corner where the {} and {} docks meet.",
                     CORNER_EDGE_NAME[a as usize],
                     CORNER_EDGE_NAME[b as usize],
                 ))
-                .clicked()
-            {
-                app.side_wins.corners[corner] = e;
+            } else {
+                response.on_disabled_hover_text(
+                    "This pick would make a pinwheel. Change another corner first.",
+                )
+            };
+            if response.clicked() && cur != e {
+                app.side_wins.corners = candidate;
                 app.save_config();
                 app.status = format!(
                     "dock corner {tag}: {} strip on top",
@@ -50523,7 +50543,7 @@ mod tests {
         out.textures_delta.clear();
     }
 
-    fn moved(p: egui::Pos2) -> egui::Event {
+    pub(super) fn moved(p: egui::Pos2) -> egui::Event {
         egui::Event::PointerMoved(p)
     }
     fn btn(p: egui::Pos2, b: egui::PointerButton, down: bool) -> egui::Event {
@@ -51324,7 +51344,7 @@ mod tests {
 
     /// Center of the first painted glyph galley exactly `want` (top-level
     /// draw order: the top bar paints before every dock).
-    fn label_center(app: &mut App, ctx: &egui::Context, want: &str) -> Option<egui::Pos2> {
+    pub(super) fn label_center(app: &mut App, ctx: &egui::Context, want: &str) -> Option<egui::Pos2> {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -55890,7 +55910,7 @@ mod tests {
         get(app)
     }
 
-    fn click_pt(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
+    pub(super) fn click_pt(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
         frame(
             app,
             ctx,
@@ -118798,7 +118818,7 @@ mod tests {
     /// (several windows may tile one edge: the default right stack is
     /// MIXER + MASTER OUT, so "the right strip spans the full band" is a
     /// claim about the union, never about one member's share).
-    fn v299_strip_rect(app: &App, edge: i16) -> Option<egui::Rect> {
+    pub(super) fn v299_strip_rect(app: &App, edge: i16) -> Option<egui::Rect> {
         let mut acc: Option<egui::Rect> = None;
         for i in 0..win_count(app) {
             if is_docked(app, i) && dock_edge(app, i) == edge && app.dock_rects[i][2] > 8.0 {
@@ -118817,7 +118837,7 @@ mod tests {
     /// edges (the card's precondition). Same drag idiom as
     /// v243_ghost_slot_equals_landing: press the header, move, release in
     /// the top snap band (y < SNAP_BOTTOM=110, 150 <= x <= 1290).
-    fn v299_dock_bindings_on_top(app: &mut App, ctx: &egui::Context) {
+    pub(super) fn v299_dock_bindings_on_top(app: &mut App, ctx: &egui::Context) {
         frame(app, ctx, vec![]);
         let h = app.dock_rects[1];
         assert!(h[2] > 8.0, "bindings painted in its bottom slot");
@@ -119502,8 +119522,8 @@ mod tests {
 
     /// v299 AC1 (source law, doctrine law 10): ONE corner-priority
     /// renderer, called for exactly the four corners in screen order,
-    /// offering ONLY the corner's two meeting edges; every pick writes the
-    /// corner, saves and echoes (the existing window-layout-area idioms —
+    /// offering ONLY the corner's two meeting edges; a changed, realizable
+    /// pick writes, saves and echoes (the existing window-layout-area idioms —
     /// no forked chrome, no twins). The renderer must stay a segmented
     /// toggle: a ComboBox dropdown nested in the CloseOnClickOutside
     /// Windows popup closes the parent (egui 0.36 clicked_elsewhere layer
@@ -119574,21 +119594,21 @@ mod tests {
             "the control offers the corner's MEETING pair only"
         );
         assert_eq!(
-            body.matches("app.side_wins.corners[corner] = e;").count(),
+            body.matches(concat!("app.side_wins.corners = ", "candidate;")).count(),
             1,
-            "the pick writes the corner"
+            "an accepted pick writes the realizable layout"
         );
         assert_eq!(
             body.matches("app.save_config();").count(),
             1,
-            "every pick saves"
+            "every accepted pick saves"
         );
         assert!(
             body.contains("app.status = format!("),
-            "v72 status echo on every pick"
+            "v72 status echo on every accepted pick"
         );
         assert!(
-            body.contains("selectable_label"),
+            body.contains(concat!("egui::Button::", "selectable")),
             "the in-popup button family (the popup's checkbox/action idiom)"
         );
         assert!(
