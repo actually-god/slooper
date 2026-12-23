@@ -217,7 +217,7 @@ fn v594_header_source_shape() {
     let src = include_str!("../ui.rs");
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     // v1028 retarget (mirror rule): the binds body's CONTENT moved into
-    // `value_binds_inner` when the wrapper adopted kit::solid_scroll (card
+    // `value_binds_inner` when the wrapper adopted kit::floating_scroll (card
     // t_940aba7f); the search-shape contract is asserted on the inner body.
     let b0 = prod.find(concat!("fn value_binds_", "inner(")).expect("binds inner");
     let binds = &prod[b0..b0 + 2500];
