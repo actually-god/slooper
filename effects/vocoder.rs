@@ -25,7 +25,89 @@
 // resyncs the ramp instantly.
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use level_history::{DbPlot, Rgba, BUCKET_MS, palette::{AXIS, GRID, INPUT}};
+
 const NBANDS: usize = 18;
+const METER_WORDS: usize = NBANDS + 2; // frequency controls, then linear detector levels
+
+// Latest-value capture, not a second filter bank or 18 rolling histories.
+// One audio producer; one GUI controller. Odd sessions are open.
+struct Meter {
+    session: AtomicU64,
+    stamp: AtomicU64,
+    packet_session: AtomicU64,
+    words: [AtomicU32; METER_WORDS],
+}
+
+impl Meter {
+    fn new() -> Self {
+        Self {
+            session: AtomicU64::new(0), stamp: AtomicU64::new(0),
+            packet_session: AtomicU64::new(0), words: [const { AtomicU32::new(0) }; METER_WORDS],
+        }
+    }
+
+    fn set_open(&self, open: bool) {
+        let session = self.session.load(Relaxed);
+        if (session & 1 != 0) != open {
+            self.session.store(session.wrapping_add(1), Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> Option<[f32; METER_WORDS]> {
+        let session = self.session.load(Relaxed);
+        if session & 1 == 0 { return None; }
+        let stamp = self.stamp.load(Acquire);
+        if stamp == 0 || self.packet_session.load(Relaxed) != session { return None; }
+        let values = self.words.each_ref().map(|word| f32::from_bits(word.load(Relaxed)));
+        // Same invalidation protocol as level_history: observing any new
+        // word also makes the invalidation visible on this final read.
+        fence(Acquire);
+        (self.stamp.load(Relaxed) == stamp).then_some(values)
+    }
+}
+
+struct Capture {
+    period: u32,
+    remaining: u32,
+    session: u64,
+    sequence: u64,
+}
+
+impl Capture {
+    fn new(sr: f64) -> Self {
+        let period = ((sr * (f64::from(BUCKET_MS) / 1000.0)).round() as u32).max(1);
+        Self { period, remaining: period, session: 0, sequence: 0 }
+    }
+
+    #[inline]
+    fn record(&mut self, meter: &Meter, s: &St) {
+        let session = meter.session.load(Relaxed);
+        if session & 1 == 0 { return; }
+        if session != self.session {
+            self.session = session;
+            self.remaining = self.period;
+        }
+        self.remaining -= 1;
+        if self.remaining != 0 { return; }
+        self.remaining = self.period;
+        // A close racing publication can finish this packet, but the next
+        // GUI session cannot read it. Nothing is collected while closed.
+        if meter.session.load(Relaxed) != session { return; }
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        meter.stamp.store(0, Relaxed);
+        fence(Release);
+        meter.packet_session.store(session, Relaxed);
+        meter.words[0].store(s.k_flo.to_bits(), Relaxed);
+        meter.words[1].store(s.k_fhi.to_bits(), Relaxed);
+        for (word, band) in meter.words[2..].iter().zip(&s.bands) {
+            word.store((band.env as f32).to_bits(), Relaxed);
+        }
+        meter.stamp.store(self.sequence, Release);
+    }
+}
 
 const NPARAMS: usize = 9;
 const P_ATT: usize = 0; //     0.5..50 ms envelope attack
@@ -87,9 +169,20 @@ struct St {
     c_lp3k: f64,
 }
 
+struct Vocoder {
+    dsp: St,
+    capture: Capture,
+    meter: Meter,
+}
+
+#[inline]
+fn filter_center(f0: f64, sr: f64) -> f64 {
+    f0.clamp(20.0, 0.45 * sr)
+}
+
 #[inline]
 fn bpf(f0: f64, q: f64, sr: f64) -> Biquad {
-    let f0 = f0.clamp(20.0, 0.45 * sr);
+    let f0 = filter_center(f0, sr);
     let q = q.max(0.5);
     let w0 = core::f64::consts::TAU * f0 / sr;
     let (sw, cw) = w0.sin_cos();
@@ -108,10 +201,14 @@ fn bpf(f0: f64, q: f64, sr: f64) -> Biquad {
     }
 }
 
+fn band_spacing(low: f32, high: f32) -> (f64, f64) {
+    let lo = low.max(20.0) as f64;
+    let hi = (high as f64).max(lo * 3.0);
+    (lo, (hi / lo).powf(1.0 / (NBANDS - 1) as f64))
+}
+
 fn rebuild(s: &mut St) {
-    let lo = s.k_flo.max(20.0) as f64;
-    let hi = (s.k_fhi as f64).max(lo * 3.0);
-    let ratio = (hi / lo).powf(1.0 / (NBANDS - 1) as f64);
+    let (lo, ratio) = band_spacing(s.k_flo, s.k_fhi);
     let q = (1.0 / (ratio - 1.0)).clamp(1.0, 12.0);
     if s.bands.len() != NBANDS {
         s.bands = vec![
@@ -156,12 +253,12 @@ extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
         c_lp3k: dsp::one_pole_hz(3000.0, sr),
     };
     rebuild(&mut st);
-    Box::into_raw(Box::new(st)) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Vocoder { dsp: st, capture: Capture::new(sr), meter: Meter::new() })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
     if !state.is_null() {
-        drop(unsafe { Box::from_raw(state as *mut St) });
+        drop(unsafe { Box::from_raw(state.cast::<Vocoder>()) });
     }
 }
 
@@ -179,7 +276,9 @@ extern "C" fn process_sc(
     if state.is_null() {
         return input;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let state = state.cast::<Vocoder>();
+    // Audio owns the DSP and capture cursor; GUI only borrows the meter.
+    let (s, capture, meter) = unsafe { (&mut (*state).dsp, &mut (*state).capture, &(*state).meter) };
     let att = unsafe { *params.add(P_ATT) };
     let rel = unsafe { *params.add(P_REL) };
     let peak = unsafe { *params.add(P_PEAK) } as f64;
@@ -197,6 +296,7 @@ extern "C" fn process_sc(
             b.w = 0.0;
             b.w_inc = 0.0;
         }
+        capture.record(meter, s);
         return 0.0;
     }
     if !modu.is_finite() {
@@ -254,6 +354,8 @@ extern "C" fn process_sc(
         s.wp = 0;
     }
 
+    capture.record(meter, s);
+
     // Brightness tilt on the summed vocoded sound.
     let cl = s.c_lp3k;
     s.lp += (sum - s.lp) * (1.0 - cl);
@@ -288,7 +390,9 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let state = state.cast::<Vocoder>();
+    // Audio owns the DSP and capture cursor; GUI only borrows the meter.
+    let (s, capture, meter) = unsafe { (&mut (*state).dsp, &mut (*state).capture, &(*state).meter) };
     let att = unsafe { *params.add(P_ATT) };
     let rel = unsafe { *params.add(P_REL) };
     let peak = unsafe { *params.add(P_PEAK) } as f64;
@@ -312,6 +416,7 @@ extern "C" fn process_st(
             b.w = 0.0;
             b.w_inc = 0.0;
         }
+        capture.record(meter, s);
         unsafe { *out_r = 0.0 };
         return 0.0;
     }
@@ -367,6 +472,8 @@ extern "C" fn process_st(
     if s.wp >= GWIN {
         s.wp = 0;
     }
+
+    capture.record(meter, s);
 
     // Brightness tilt on each rail (linear one-poles => the downmix of
     // the tilted rails equals the tilt of the downmix).
@@ -459,4 +566,84 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+struct Viz {
+    meter: *const Meter,
+    latest: Option<[f32; METER_WORDS]>,
+}
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(Viz { meter: core::ptr::null(), latest: None })).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // The host drops this editor before dropping its audio instance.
+    let viz = unsafe { Box::from_raw(gui.cast::<Viz>()) };
+    if let Some(meter) = unsafe { viz.meter.as_ref() } { meter.set_open(false); }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (viz, meter, frame, api) = unsafe {
+        (&mut *gui.cast::<Viz>(), &(*state.cast::<Vocoder>()).meter, &*frame, &*api)
+    };
+    if viz.meter.is_null() {
+        viz.meter = meter;
+        meter.set_open(true);
+    }
+    if let Some(values) = meter.snapshot() { viz.latest = Some(values); }
+
+    const FLOOR: f32 = -60.0;
+    let (left, top) = (38.0, 28.0);
+    let (width, height) = (frame.width - left - 16.0, frame.height - top - 24.0);
+    let Some(plot) = DbPlot::new([left, top, width, height], [FLOOR, 0.0]) else { return; };
+    let bottom = top + height;
+    let x_at = |hz: f32| left + width * (hz / 20.0).log10().clamp(0.0, 3.0) / 3.0;
+    caption(api, left, 12.0, 0, INPUT, c"Key envelopes (dBFS)");
+    plot.draw_grid(api, [0, 3], GRID);
+    for (i, label) in [c"0", c"-20", c"-40", c"-60"].into_iter().enumerate() {
+        caption(api, left - 7.0, top + height * i as f32 / 3.0, 2, AXIS, label);
+    }
+    for (hz, align, label) in [(20.0, 0, c"20 Hz"), (100.0, 1, c"100"), (1000.0, 1, c"1k"),
+        (10000.0, 1, c"10k"), (20000.0, 2, c"20k")]
+    {
+        caption(api, x_at(hz), bottom + 12.0, align, AXIS, label);
+    }
+
+    let Some([low, high, envelopes @ ..]) = viz.latest else { return; };
+    // A knob edit may arrive ahead of the next audio tick. Never paint
+    // old detector levels under new band centers.
+    if low != (api.get_param)(api.ctx, P_FLO as u32) || high != (api.get_param)(api.ctx, P_FHI as u32) {
+        return;
+    }
+    let (lo, ratio) = band_spacing(low, high);
+    let sr = if frame.sample_rate <= 0.0 { 48000.0 } else { frame.sample_rate };
+    let [r, g, b, a] = INPUT;
+    for (i, level) in envelopes.into_iter().enumerate() {
+        if !level.is_finite() { continue; }
+        let db = dsp::db(level);
+        if db <= FLOOR { continue; }
+        let x = x_at(filter_center(lo * ratio.powi(i as i32), sr) as f32);
+        let y = plot.transfer_point(FLOOR, db)[1];
+        (api.line)(api.ctx, x, bottom, x, y, 2.0, r, g, b, a);
+    }
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 146.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }
