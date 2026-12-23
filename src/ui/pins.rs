@@ -126,6 +126,7 @@
 #[path = "v1212_native_fx_visualizer_tests.rs"] mod v1212_native_fx_visualizer_pins;
 #[path = "v1230_phaser_response_tests.rs"] mod v1230_phaser_response_pins;
 #[path = "v1216_follow_playhead_tests.rs"] mod v1216_follow_playhead_pins;
+#[path = "v1228_vfilter_response_tests.rs"] mod v1228_vfilter_response_pins;
 #[path = "v1218_compressor_history_tests.rs"] mod v1218_compressor_history_pins;
 #[path = "v1239_crush_scope_tests.rs"] mod v1239_crush_scope_pins;
 #[path = "v1219_instrument_output_tests.rs"] mod v1219_instrument_output_pins;
