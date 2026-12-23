@@ -22,7 +22,8 @@ fn v1242_blank_header_labels_and_buttons_open_dock_corners() {
         rmb(&mut app, &ctx, point);
         assert!(label_center(&mut app, &ctx, "dock corners").is_some(), "{kind} must open the dock corner menu");
         assert_eq!(app.metro_on, metro_before, "secondary click must not toggle METRO");
-        assert!(label_center(&mut app, &ctx, "layout templates").is_none(), "secondary click must not open Windows");
+        // v1255: this menu now carries the Windows entries too.
+        assert!(label_center(&mut app, &ctx, "layout templates").is_some(), "{kind} menu lists the Windows entries");
         frame(&mut app, &ctx, vec![egui::Event::Key {
             key: egui::Key::Escape, physical_key: None, pressed: true,
             repeat: false, modifiers: egui::Modifiers::NONE,
