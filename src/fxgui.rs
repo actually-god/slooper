@@ -1633,14 +1633,16 @@ mod convolver_tests {
             None => std::env::remove_var("SLOOPER_IMPULSES_DIR"),
         }
         let inst = inst.expect("Convolver instance");
-        let mut ed = FxEditor::new(0, 0, stem.into(), desc, inst, reg.gui(stem), 48_000.0, dir.clone());
+        let viz = inst.editor_gui().expect("Convolver must export its inline visualizer");
+        assert!(viz.is_visualizer(), "Convolver must not replace its generic controls");
+        let mut ed = FxEditor::new(0, 0, stem.into(), desc, inst, Some(viz), 48_000.0, dir.clone());
         let ctx = egui::Context::default();
         let mut time = 0.0;
         let mut frame = |ed: &mut FxEditor, events| {
             time += 1.0 / 60.0;
             KIT_PROBE.lock().unwrap().borrow_mut().clear();
             let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 560.0))),
                 time: Some(time),
                 events,
                 ..Default::default()
@@ -1671,14 +1673,10 @@ mod convolver_tests {
         for k in [0, 2, 3] {
             assert_eq!(ed.inst.param(k), saved[k]);
         }
-        // The baseline already draws auto rows; this assertion distinguishes
-        // no GUI export from a GUI export whose create callback declines.
-        let has_gui = reg.gui(stem).is_some();
         KIT_PROBE.lock().unwrap().borrow_mut().clear();
         drop(ed);
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir); // mapped DLL may outlive the test
-        assert!(!has_gui, "Convolver must not export an unreachable custom editor");
     }
 }
 
