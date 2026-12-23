@@ -45,8 +45,15 @@ fn visible_rows(
     seen: &mut std::collections::BTreeSet<usize>,
 ) {
     let gutter = egui::Rect::from_min_max(view.right_top(), view.right_bottom() + egui::vec2(crate::kit::SCROLLBAR_W, 0.0));
+    if std::env::var("V1248_DIAG").is_ok() {
+        eprintln!("DIAG view {view:?} gutter {gutter:?}");
+    }
     for shape in shapes {
         let egui::Shape::Text(text) = &shape.shape else { continue };
+        if std::env::var("V1248_DIAG").is_ok() && text.galley.text().contains("layer") {
+            let g = text.galley.rect.translate(text.pos.to_vec2());
+            eprintln!("DIAG row {:?} galley {g:?} clip {:?} elided {}", text.galley.text(), shape.clip_rect, text.galley.elided);
+        }
         let Some(i) = names.iter().position(|s| s == text.galley.text()) else { continue };
         let galley = text.galley.rect.translate(text.pos.to_vec2());
         let visible = galley.intersect(shape.clip_rect);
