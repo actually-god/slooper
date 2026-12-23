@@ -117,9 +117,16 @@ fn v290_mcp_transport_position_forms() {
     assert_eq!(s["transport"]["bar"], json!(3));
     assert_eq!(s["transport"]["beat"], json!(1));
     // Seek + play in ONE call starts from the NEW position (apply order).
+    // v561 retarget (card t_e74c0979): the `|| == 0` branch tolerated the OLD
+    // PlayAll restart-at-top; v474 removed it — play starts exactly at the
+    // seek target (NULL audio: the position cannot advance, so it is exact).
     let s = structured(&mut app, "transport.set", json!({"playing": true, "position": 48_000}));
     assert_eq!(s["transport"]["playing"], json!(true));
-    assert!(s["transport"]["position"].as_u64().unwrap() >= 48_000 || s["transport"]["position"] == json!(0));
+    assert_eq!(
+        s["transport"]["position"],
+        json!(48_000),
+        "play starts at the NEW position, never restarts at 0 (v474/v561)"
+    );
 }
 
 #[test]
@@ -386,4 +393,141 @@ fn v346_transport_set_seconds_bar_seek_when_rate_known() {
     let s = structured(&mut app, "transport.set", json!({"bar": 4}));
     assert_eq!(s["transport"]["position"], json!(3 * bar));
     assert!(3 * bar > 3, "bar length must be a real length at a known rate");
+}
+
+// ── v561 (card t_e74c0979 / user-req-20261214-playhead-d-mcp-position) ────
+// The MCP transport seam matches the uncapped-playhead engine (v456 seek +
+// v474 roll): positions beyond the project end are accepted (SEEK_MAX only),
+// play starts AT the playhead (no jump-to-0), project_len stays the CONTENT
+// length. Requirement -> pin map:
+// ~/.hermes/cache/scratch/slooper-v561/REQUIREMENTS.md
+
+/// R1: `transport.set` position N beyond the project end is accepted and read
+/// back EXACTLY (ack + engine atomic + a later get), and `project_len` stays
+/// the content length — it is not stretched to the playhead and is no cap.
+#[test]
+fn v561_mcp_transport_position_beyond_project_end_roundtrips() {
+    let mut app = headless_app("v561pos");
+    let bar = app.bar_samples();
+    let content_len = structured(&mut app, "transport.get", json!({}))["project_len"]
+        .as_u64()
+        .expect("project_len");
+    // Far past the content end (an empty project's content_len is 0 or the
+    // 1-bar floor), far below the sanity bound.
+    let target = content_len + 50 * bar;
+    let s = structured(&mut app, "transport.set", json!({"position": target}));
+    assert_eq!(
+        s["transport"]["position"],
+        json!(target),
+        "position N beyond the end is accepted verbatim: {s}"
+    );
+    assert_eq!(app.backend.engine.pos(), target, "the engine atomic really holds it");
+    assert_eq!(
+        structured(&mut app, "transport.get", json!({}))["position"],
+        json!(target),
+        "a later read agrees"
+    );
+    assert_eq!(
+        s["transport"]["project_len"],
+        json!(content_len),
+        "project_len stays the CONTENT length — not a playhead cap"
+    );
+}
+
+/// R1 (bound): the ONLY cap left is the SEEK_MAX sanity ceiling (v456 dropped
+/// the project-end cap) — past it the playhead clamps AT the bound.
+#[test]
+fn v561_mcp_transport_position_clamps_at_seek_max_only() {
+    let mut app = headless_app("v561max");
+    let max = crate::audio::SEEK_MAX;
+    let s = structured(&mut app, "transport.set", json!({"position": max + 999}));
+    assert_eq!(s["transport"]["position"], json!(max), "SEEK_MAX is the ONLY bound: {s}");
+    assert_eq!(app.backend.engine.pos(), max);
+}
+
+/// R2: playing from past the end PLAYS FROM THERE — no jump-to-0 (v474 removed
+/// the PlayAll restart guard; the MCP seam mirrors it). NULL audio: the RT
+/// thread never runs, so the position must hold EXACTLY through the play call.
+#[test]
+fn v561_mcp_transport_play_past_end_starts_there() {
+    let mut app = headless_app("v561play");
+    let bar = app.bar_samples();
+    let past = 30 * bar; // past any content an empty project can hold
+    structured(&mut app, "transport.set", json!({"position": past}));
+    let s = structured(&mut app, "transport.set", json!({"playing": true}));
+    assert_eq!(s["transport"]["playing"], json!(true));
+    assert_eq!(
+        s["transport"]["position"],
+        json!(past),
+        "play starts AT the playhead, never restarts at 0 (v474): {s}"
+    );
+    assert!(app.backend.engine.transport_on(), "the engine atomic really flipped");
+    assert_eq!(app.backend.engine.pos(), past, "the position holds through the play call");
+    // Seek + play in ONE call starts at the NEW target (apply order).
+    structured(&mut app, "transport.set", json!({"playing": false}));
+    let s2 = structured(&mut app, "transport.set", json!({"playing": true, "position": 7 * bar}));
+    assert_eq!(s2["transport"]["playing"], json!(true));
+    assert_eq!(s2["transport"]["position"], json!(7 * bar));
+}
+
+/// R3: the tool description strings state the new rule (read from the LIVE
+/// registry, so a reverted description reds this), and docs/MCP.md — folded
+/// from the registry — carries the same strings.
+#[test]
+fn v561_mcp_tool_descriptions_state_the_uncapped_rule() {
+    let table = crate::mcp::tools::table();
+    let set = table
+        .iter()
+        .find(|t| t.name == "transport.set")
+        .expect("transport.set registered");
+    assert!(
+        !set.description.contains("restarts from the top"),
+        "stale PlayAll restart rule in the description: {}",
+        set.description
+    );
+    assert!(
+        set.description.contains("rolls on past the project end until STOP"),
+        "description must state the v474 roll rule: {}",
+        set.description
+    );
+    let pos_desc = set.schema["properties"]["position"]["description"]
+        .as_str()
+        .expect("position description");
+    assert!(
+        !pos_desc.contains("clamped a little past the project end"),
+        "stale project-end clamp in the position description: {pos_desc}"
+    );
+    assert!(
+        pos_desc.contains("SEEK_MAX"),
+        "position description must name the only bound: {pos_desc}"
+    );
+    let get = table
+        .iter()
+        .find(|t| t.name == "transport.get")
+        .expect("transport.get registered");
+    assert!(
+        get.description.contains("CONTENT length"),
+        "transport.get must document project_len as the content length: {}",
+        get.description
+    );
+    // docs/MCP.md is folded from the registry — it carries the same strings.
+    let doc = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("docs")
+            .join("MCP.md"),
+    )
+    .expect("docs/MCP.md readable");
+    assert!(
+        doc.contains("rolls on past the project end until STOP"),
+        "docs/MCP.md transport.set fold is stale"
+    );
+    assert!(doc.contains("CONTENT length"), "docs/MCP.md must document project_len");
+    assert!(
+        !doc.contains("clamped a little past the project end"),
+        "docs/MCP.md still carries the stale position clamp"
+    );
+    assert!(
+        !doc.contains("`playing:true` at/past the project end restarts from the top"),
+        "docs/MCP.md still carries the stale PlayAll restart rule"
+    );
 }
