@@ -67,6 +67,11 @@ fn rack_rig(tag: &str, many_rows: bool) -> (App, egui::Context, std::path::PathB
         }
     }
     let mut app = headless_app(tag);
+    // Windows resolves the default projects folder through USERPROFILE,
+    // not the HOME sandbox. Unrelated saves add rows below the samples.
+    let projects = dir.join(".projects");
+    std::fs::create_dir(&projects).unwrap();
+    app.project_dir = projects.to_string_lossy().into_owned();
     let ctx = egui::Context::default();
     app.rack.clear();
     let mut f = RackFolder::new(dir.to_string_lossy().into_owned());
@@ -116,8 +121,13 @@ fn v1073_rack_default_fits_min_overflows() {
 }
 
 #[test]
-fn v1236_rack_scrollbar_reveals_once_without_covering_rows() {
-    let (mut app, ctx, dir) = rack_rig("v1236-overflow", true);
+fn v1244_rack_scrollbar_reveals_once_without_covering_rows() {
+    let (mut app, ctx, dir) = rack_rig("v1244-overflow", true);
+    assert_eq!(
+        app.projects_dir(),
+        dir.join(".projects"),
+        "rack scroll geometry must not depend on saved projects in the user profile",
+    );
     let sz = egui::vec2(560.0, 380.0);
     for _ in 0..5 { run_frame(&mut app, &ctx, sz, vec![]); }
     let (_, dormant) = run_frame(&mut app, &ctx, sz, vec![egui::Event::PointerGone]);
@@ -155,8 +165,9 @@ fn v1236_rack_scrollbar_reveals_once_without_covering_rows() {
     assert!(dragged.y > start.y + 100.0 && (dragged.y - (content.y - view.height())).abs() <= 2.0,
         "thumb drag must reach the end: {start:?} → {dragged:?}");
     let (text, _) = run_frame(&mut app, &ctx, sz, vec![]);
-    assert!(text.iter().any(|(s, g, c)| s == "sample-39" && c.contains_rect(*g)), "tail list row reached by drag");
-    let anchor = text.iter().find(|(s, g, c)| s == "sample-39" && c.contains_rect(*g)).unwrap().1.center();
+    let anchor = text.iter().find(|(s, g, c)| s == "sample-39" && c.contains_rect(*g))
+        .unwrap_or_else(|| panic!("tail list row reached by drag: viewport {:?}, projects {:?}, paint {text:?}", viewport(&ctx), app.projects_dir()))
+        .1.center();
     run_frame(&mut app, &ctx, sz, wheel(anchor, egui::vec2(0.0, 80.0)));
     for _ in 0..20 { run_frame(&mut app, &ctx, sz, vec![]); }
     let (_, _, wheeled) = viewport(&ctx);
