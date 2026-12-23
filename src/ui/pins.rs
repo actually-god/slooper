@@ -127,6 +127,7 @@
 #[path = "v1230_phaser_response_tests.rs"] mod v1230_phaser_response_pins;
 #[path = "v1216_follow_playhead_tests.rs"] mod v1216_follow_playhead_pins;
 #[path = "v1218_compressor_history_tests.rs"] mod v1218_compressor_history_pins;
+#[path = "v1239_crush_scope_tests.rs"] mod v1239_crush_scope_pins;
 #[path = "v1219_instrument_output_tests.rs"] mod v1219_instrument_output_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;
@@ -139,3 +140,5 @@
 #[path = "v1227_flanger_comb_tests.rs"] mod v1227_flanger_comb_pins;
 #[path = "v1231_enhancer_spectrum_tests.rs"] mod v1231_enhancer_spectrum_pins;
 #[path = "v1232_overdrive_transfer_tests.rs"] mod v1232_overdrive_transfer_pins;
+#[path = "v1240_shifter_spectrum_tests.rs"] mod v1240_shifter_spectrum_pins;
+#[path = "v1242_header_corner_tests.rs"] mod v1242_header_corner_pins;
