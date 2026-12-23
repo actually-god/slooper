@@ -83,6 +83,9 @@ fn v1034_native_fx_header_one_separator_one_caption_band() {
         let ctx = egui::Context::default();
         // Keep the descriptor and its original two-line caption identical
         // while isolating the host header from the inline graph's geometry.
+        // A NON-bundled stem is required: seed_api re-seeds embedded files
+        // on every rescan, so a viz-hidden copy under a bundled stem would
+        // be reverted before the scan reads it.
         let source = include_str!("../../effects/chorus.rs")
             .replace("fn slooper_effect_viz(", "fn fixture_hidden_visualizer(");
         let dir = app.fx_registry.dir().to_path_buf();
@@ -121,9 +124,14 @@ fn v1034_native_fx_header_one_separator_one_caption_band() {
         let preset = find("user preset", true);
         let save = find("Save", true);
         let delete = find("Delete", true);
-        let key_toggle = find("Sidechain off", true);
-        // DragValue owns the formatted number/padding; locate its label.
-        let amount = find("Amount", false);
+        // The fixture's stem is NOT in the registry's bundled-stereo key
+        // exemption (fx.rs load_effect), so the instance takes the ABI
+        // default — it exports process hooks, so the host reads it as
+        // "owns its key" — and the sidechain row paints its chips-only
+        // variant: the "Sidechain" chip + the source chip, no toggle or
+        // Amount. The band geometry is identical across variants; the
+        // full-variant controls are pinned by v1234's own pins.
+        let sc_chip = find("Sidechain", true);
         let source = find("no source, pick in mixer SC", true);
         let caption = find("Modulated-delay chorus", false);
         let first = find("rate", true);
@@ -137,14 +145,12 @@ fn v1034_native_fx_header_one_separator_one_caption_band() {
         }
         // Bands stack preset strip -> sidechain -> caption -> first row.
         let strip_bot = preset.max.y.max(save.max.y).max(delete.max.y);
-        for (n, rc) in [("amount", amount), ("source", source)] {
-            assert!(
-                (rc.center().y - key_toggle.center().y).abs() < 8.0,
-                "{label}: {n} shares the sidechain band ({rc:?} vs {key_toggle:?})"
-            );
-        }
-        let sc_top = key_toggle.min.y.min(amount.min.y).min(source.min.y);
-        let sc_bot = key_toggle.max.y.max(amount.max.y).max(source.max.y);
+        assert!(
+            (source.center().y - sc_chip.center().y).abs() < 8.0,
+            "{label}: source shares the sidechain band ({source:?} vs {sc_chip:?})"
+        );
+        let sc_top = sc_chip.min.y.min(source.min.y);
+        let sc_bot = sc_chip.max.y.max(source.max.y);
         assert!(sc_top >= strip_bot - 1.0 && caption.min.y >= sc_bot - 1.0,
             "{label}: preset, sidechain and caption bands must not overlap");
         assert!(
