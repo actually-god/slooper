@@ -29954,7 +29954,10 @@ impl App {
         // must also die on button-up, drag or no drag).
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.scrub_drag = false;
-            self.paint_stroke = None;
+            // v1252: the stroke's one undo step lands on the release frame.
+            if self.paint_stroke.take().is_some() {
+                self.history_observe(false, true);
+            }
             self.auto_click_pt = None; // v34 R13: consumed (or missed)
             self.drag_clip = None;
             self.clip_resize = None;
@@ -45166,8 +45169,6 @@ fn lane_row(
         && app.drag_clip.is_none()
         && app.clip_resize.is_none()
         && app.marquee.is_none()
-        && app.paint_stroke.is_none()
-        && !painting
     {
         if let Some(hp) = hover_pt {
             for (ci, (c, _)) in clips.iter().enumerate() {
