@@ -584,9 +584,8 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const PALETTE_BOTTOM_PAD: f32 = 16.0;", 1), // v1036 t_433f7af3: command-palette list single home - room kept under the scroll list for the window frame (the list clips to the viewport minus this; below the 320 px cap it scrolls on kit::floating_scroll)
     ("ui.rs", "const PALETTE_MIN_LIST_H: f32 = 60.0;", 1), // v1036 t_433f7af3: command-palette list floor (also the window-menu max-height floor) - never collapses below ~3 rows
     ("ui.rs", "const WIN_MENU_CHROME_H: f32 = 48.0;", 1), // v1036 t_433f7af3: window-menu single home - title bar + frame subtracted from the viewport for the scroll max-height
-    ("ui.rs", "const TOPBAR_TAIL_COMPACT: f32 = 346.0;", 1), // v182 ts-026: topbar fold-tier single home
-    ("ui.rs", "const TOPBAR_TAIL_FOLD: f32 = 600.0;", 1), // v182 ts-026: topbar fold-tier single home
-    ("ui.rs", "const TOPBAR_TAIL_FULL: f32 = 1186.0;", 1), // v1216: +54 pt for FOLLOW, borrowed from the status slot; v444: 972->1072 = +the COUNT-IN toggle (58px) + bars picker (24px) + gaps; v182 ts-026: topbar fold-tier single home; v411: 850->920 = +the 58px LOOP REC button + gap in the full-tier row; v424: 920->972 = +the '+ time' add-time-section button + gap; v1025 (card t_29d2b1d7): 1072->1132 = +the skip pair (2x22 px + 2 gaps) moved from the grid toolbar into the full-tier row beside PLAY (fold tier: they ride the More… hub — TAIL_FOLD/TAIL_COMPACT stay frozen)
+    // v1233: diagnostics now use the measured gap between the fixed
+    // controls; the three estimated TOPBAR_TAIL_* budgets are retired.
     ("ui.rs", "const TOPBAR_TITLE_H: f32 = 25.75;", 1), // v182 ts-026: topbar title block home (probe-measured)
     ("ui.rs", "const TOPBAR_TITLE_W: f32 = 140.0;", 1), // v182 ts-026: topbar title block home
     ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)

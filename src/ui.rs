@@ -30490,8 +30490,8 @@ impl App {
 
 /// Top-bar layout budgets. Automatic tiers fold skips, follow, record, position and
 /// grid controls into More… at `TOPBAR_FOLD_AVAIL`, then fold Export, Load and
-/// Save as at `TOPBAR_COMPACT_AVAIL`. Each `TOPBAR_TAIL_*` reserves space for
-/// its tier's inline controls; status takes the remaining width.
+/// Save as at `TOPBAR_COMPACT_AVAIL`. Diagnostics use the actual gap between
+/// the inline controls and the right-anchored file actions.
 const TOPBAR_TITLE_W: f32 = 140.0;
 /// Heading line height + the row gap under it (probe-measured 25.75/2.0).
 const TOPBAR_TITLE_H: f32 = 25.75;
@@ -30499,9 +30499,6 @@ const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
 const TOPBAR_FOLD_AVAIL: f32 = 1228.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 1186.0;
-const TOPBAR_TAIL_FOLD: f32 = 600.0;
-const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
 /// pins can FREEZE the contract (v182_echo_lifetime): fresh = full until
 /// `STATUS_FADE_START_S`, dims to `STATUS_FADE_FLOOR`, after `STATUS_TTL_S`
@@ -30599,8 +30596,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // hook forces an EXISTING tier at any width (design § 3.2 —
                 // "auto" keeps the width-derived math). Paint/visibility only:
                 // the fold/compact tiers and the More… hub are the same render
-                // fns either way (law 1); the tail-width math below follows the
-                // tier exactly as the v182 pins freeze it.
+                // fns either way (law 1).
                 let tier = crate::theme::surface_str("topbar.tier");
                 let fold = match tier.as_deref() {
                     Some("fold") | Some("compact") => true,
@@ -30644,72 +30640,16 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     Some(_) => format!("{} Hz · {}{xsuf}", app.sample_rate, body),
                     None => body,
                 };
-                // v18: the status lives in a FIXED-WIDTH, truncating field. It
-                // used to be a bare label in the middle of the bar, so every
-                // longer message (e.g. after creating an automation asset)
-                // shoved the transport, tempo box and everything else rightward
-                // by hundreds of pixels — mid-session the widgets you had just
-                // right-clicked literally moved out from under the cursor, and
-                // on a narrow window they vanished off-screen entirely.
-                // v182: the width adapts to the fold tier (leftover of what
-                // the row still needs) so the bar fits down to 780 px.
-                let tail = if fold {
-                    if compact {
-                        TOPBAR_TAIL_COMPACT
-                    } else {
-                        TOPBAR_TAIL_FOLD
-                    }
-                } else {
-                    TOPBAR_TAIL_FULL
-                };
-                // At the full tier the Follow button borrows from the
-                // truncating status slot, not the established fold point.
-                let status_min = if fold { TOPBAR_STATUS_MIN_W } else { TOPBAR_FOLD_AVAIL - TOPBAR_TAIL_FULL };
-                let status_w = (avail - tail).clamp(status_min, TOPBAR_STATUS_MAX_W);
-                let weak_c = ui.visuals().weak_text_color();
-                ui.add_sized(
-                    egui::vec2(status_w, 18.0),
-                    egui::Label::new(RichText::new(status).color(weak_c.linear_multiply(fade)))
-                        .truncate(),
-                )
-                .on_hover_text(tip);
-                if age_s <= STATUS_TTL_S && !fold {
-                    // THEME-3: `topbar.applied_label` folds the informational
-                    // suffix (design § 3.2 — the status strip's idle summary
-                    // still carries the engine state; v304_surfaces_all_reachable).
-                    if crate::theme::surface_bool("topbar.applied_label", true) {
-                        if let Some((i, o)) = app.applied.filter(|(i, o)| *i + *o > 0) {
-                            // v25: zero is shown by the idle summary instead — after
-                            // "Stop" the bar reads honestly, not "applied: 0 in / 0
-                            // out"; and once the notice behind it has aged out, the
-                            // suffix goes with it.
-                            ui.label(RichText::new(format!("applied: {} in / {} out", i, o)).weak());
-                        }
-                    }
-                }
-                if xruns > 0 && !fold {
-                    ui.label(RichText::new(format!("xruns: {}", xruns)).color(crate::kit::legible(
-                        ui.visuals(),
-                        crate::kit::active_palette().warn,
-                    )));
-                }
+                // Snapshot the diagnostics before the row's actions. The
+                // missing-target one-shot still yields to user actions below.
+                let auto_miss = app.backend.engine.auto_miss();
+                let applied = app.applied.filter(|(i, o)| {
+                    !fold && age_s <= STATUS_TTL_S && (*i != 0 || *o != 0)
+                        && crate::theme::surface_bool("topbar.applied_label", true)
+                });
                 // v115: automation targets dead-drifted by chain edits (RT
                 // raised the sticky flag; a remap scan clears it again).
-                if app.backend.engine.auto_miss() {
-                    // v182: the side label only paints at the full tier; the
-                    // strip echo below carries the message at every tier.
-                    if !fold {
-                        ui.label(RichText::new("automation target lost").color(crate::kit::legible(
-                            ui.visuals(),
-                            crate::kit::active_palette().warn,
-                        )))
-                            .on_hover_text(
-                                "An automation curve aims at a chain slot that no \
-                                 longer exists (the plugin was removed or moved). \
-                                 The curve stays silent until rebound in the \
-                                 Automation window or the chain is fixed.",
-                            );
-                    }
+                if auto_miss {
                     if !app.auto_miss_seen {
                         app.auto_miss_seen = true;
                         let dead = app.dead_auto_targets();
@@ -30766,8 +30706,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // v1061 (card t_e535fb6a): the record cluster reads as ONE
                 // group — [REC GROUP][LOOP REC][COUNT-IN] — left of the
                 // playhead label; METRO stays with the grid boxes (same
-                // widgets, same seams, same total width: the v182 tail
-                // budgets are untouched). v411/v444 own the two buttons.
+                // widgets and seams). v411/v444 own the two buttons.
                 if !fold {
                     rec_group_button(ui, app);
                     loop_rec_button(ui, app);
@@ -30813,9 +30752,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     app.bpm_rect = None;
                 }
 
-                // File actions; the master volume + peak meter moved to the top
-                // of the mixer dock (`master_strip`).
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Lay out the right-anchored file actions before filling the
+                // remaining gap, so diagnostics cannot push either group.
+                let gap = ui.available_rect_before_wrap();
+                let files = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !compact {
                         view_buttons(ui, app);
                     }
@@ -31103,6 +31043,57 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                         app.request_save(false);
                     }
                 });
+                let end = files.response.rect.left() - ui.spacing().item_spacing.x;
+                if end > gap.left() {
+                    let rect = egui::Rect::from_min_max(gap.min, egui::pos2(end, gap.bottom()));
+                    let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("topbar_diagnostics")
+                        .max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    strip.shrink_clip_rect(rect);
+                    let weak = strip.visuals().weak_text_color();
+                    let warn = crate::kit::legible(strip.visuals(), crate::kit::active_palette().warn);
+                    let mut side = Vec::new();
+                    if let Some((i, o)) = applied {
+                        let text = format!("applied: {i} in / {o} out");
+                        side.push((text.clone(), text, weak));
+                    }
+                    if xruns > 0 && !fold {
+                        let text = format!("xruns: {xruns}");
+                        side.push((text.clone(), text, warn));
+                    }
+                    // Narrow tiers still use the strip echo for lost automation.
+                    if auto_miss && !fold {
+                        side.push((
+                            "automation target lost".to_string(),
+                            "An automation curve aims at a chain slot that no longer exists (the plugin \
+                             was removed or moved). The curve stays silent until rebound in the \
+                             Automation window or the chain is fixed.".to_string(),
+                            warn,
+                        ));
+                    }
+                    let widths: Vec<_> = side.iter().map(|(text, _, _)| {
+                        egui::WidgetText::from(text.as_str())
+                            .into_galley(&strip, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+                            .size().x.ceil()
+                    }).collect();
+                    // Keep room for the status, then share the rest between
+                    // the active side labels. Every label truncates in its slot.
+                    let available = rect.width();
+                    let pad = strip.spacing().item_spacing.x * side.len() as f32;
+                    let natural: f32 = widths.iter().sum();
+                    let side_budget = (available - TOPBAR_STATUS_MIN_W.min(available * 0.5) - pad).max(0.0);
+                    let scale = if natural > side_budget { side_budget / natural } else { 1.0 };
+                    let status_w = (available - natural * scale - pad).clamp(0.0, TOPBAR_STATUS_MAX_W);
+                    strip.add_sized(
+                        egui::vec2(status_w, 18.0),
+                        egui::Label::new(RichText::new(status).color(weak.linear_multiply(fade))).truncate(),
+                    ).on_hover_text(tip);
+                    for ((text, tip, tone), width) in side.into_iter().zip(widths) {
+                        strip.add_sized(
+                            egui::vec2(width * scale, 18.0),
+                            egui::Label::new(RichText::new(text).color(tone)).truncate(),
+                        ).on_hover_text(tip);
+                    }
+                }
             });
             app.mix_geom.protected.record(ui, footprints);
         });
@@ -33553,6 +33544,12 @@ const CORNER_INITIAL: [&str; 4] = ["L", "R", "B", "T"];
 /// the order-implied owner — `corner_owner_at` exposes the EFFECTIVE
 /// ownership so ghost, control readout and landing never disagree.
 fn dock_reserve_order(app: &App) -> [i16; 4] {
+    resolve_dock_order(app.side_wins.corners).0
+}
+
+// Also report whether every request could be honoured, so selectors can
+// reject an impossible candidate before replacing the current layout.
+fn resolve_dock_order(corners: [i16; 4]) -> ([i16; 4], bool) {
     // The edges meeting at each corner: TL=(L,T) TR=(R,T) BL=(L,B)
     // BR=(R,B). Edge ids as everywhere in the dock model: 0 left,
     // 1 right, 2 bottom, 3 top. (Table: CORNER_MEET, one home.)
@@ -33577,9 +33574,10 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
         false
     };
     let mut edges: Vec<(i16, i16)> = Vec::new();
+    let mut all_honoured = true;
     for (corner, &(a, b)) in CORNER_MEET.iter().enumerate() {
         // The owner reserves FIRST at this corner (else the other edge).
-        let (x, y) = if app.side_wins.corners[corner] == a {
+        let (x, y) = if corners[corner] == a {
             (a, b)
         } else {
             (b, a)
@@ -33587,6 +33585,7 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
         // x -> y would close a cycle iff y already reaches x: skip it
         // (the pinwheel break — exactly one corner falls back).
         if reaches(&edges, y, x) {
+            all_honoured = false;
             continue;
         }
         edges.push((x, y));
@@ -33605,7 +33604,7 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
         placed[pick as usize] = true;
         *o = pick;
     }
-    order
+    (order, all_honoured)
 }
 
 /// v299: EFFECTIVE corner ownership — the corner is owned by whichever
@@ -33614,7 +33613,10 @@ fn dock_reserve_order(app: &App) -> [i16; 4] {
 /// preview, control readout and landing can never disagree (the v243
 /// mirror law, corner half).
 fn corner_owner_at(app: &App, corner: usize) -> i16 {
-    let order = dock_reserve_order(app);
+    dock_owner_in_order(dock_reserve_order(app), corner)
+}
+
+fn dock_owner_in_order(order: [i16; 4], corner: usize) -> i16 {
     let (a, b) = CORNER_MEET[corner];
     let pa = order.iter().position(|&e| e == a).unwrap_or(usize::MAX);
     let pb = order.iter().position(|&e| e == b).unwrap_or(usize::MAX);
@@ -34115,32 +34117,41 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
     // (Tables: CORNER_MEET / CORNER_EDGE_NAME / CORNER_TAG — one home.)
     let (a, b) = CORNER_MEET[corner];
     let tag = CORNER_TAG[corner];
-    // A corrupt/foreign value heals to the first meeting edge (the pick
-    // must be one of the two — any other edge would own nothing here).
-    let cur = if app.side_wins.corners[corner] == b { b } else { a };
+    // Start from the painted layout, including the fallback for an old
+    // pinwheel config. Editing one corner must not revive a previously
+    // overridden request at another corner.
+    let order = dock_reserve_order(app);
+    let effective = std::array::from_fn(|c| dock_owner_in_order(order, c));
+    let cur = effective[corner];
     ui.horizontal(|ui| {
         ui.label(RichText::new(tag).weak());
         // The two meeting edges, side by side; the active owner is the
         // highlighted (selected) label. ONE loop over the meeting pair —
         // no other edge can ever be offered here.
         for &e in &[a, b] {
-            if ui
-                .selectable_label(
+            let mut candidate = effective;
+            candidate[corner] = e;
+            let (_, allowed) = resolve_dock_order(candidate);
+            let response = ui.add_enabled(
+                allowed,
+                egui::Button::selectable(
                     cur == e,
                     format!("{} strip", CORNER_EDGE_NAME[e as usize]),
-                )
-                .on_hover_text(format!(
-                    "Which strip runs corner-to-corner where the {} and {} \
-                     docks meet. Per corner — the side strips win by default. \
-                     (A full pinwheel — all four corners owned by the next \
-                     edge around — cannot be honoured by nested panels; one \
-                     corner falls back to the order-implied owner.)",
+                ),
+            );
+            let response = if allowed {
+                response.on_hover_text(format!(
+                    "Which strip runs into the corner where the {} and {} docks meet.",
                     CORNER_EDGE_NAME[a as usize],
                     CORNER_EDGE_NAME[b as usize],
                 ))
-                .clicked()
-            {
-                app.side_wins.corners[corner] = e;
+            } else {
+                response.on_disabled_hover_text(
+                    "This pick would make a pinwheel. Change another corner first.",
+                )
+            };
+            if response.clicked() && cur != e {
+                app.side_wins.corners = candidate;
                 app.save_config();
                 app.status = format!(
                     "dock corner {tag}: {} strip on top",
@@ -50317,7 +50328,7 @@ mod tests {
         out.textures_delta.clear();
     }
 
-    fn moved(p: egui::Pos2) -> egui::Event {
+    pub(super) fn moved(p: egui::Pos2) -> egui::Event {
         egui::Event::PointerMoved(p)
     }
     fn btn(p: egui::Pos2, b: egui::PointerButton, down: bool) -> egui::Event {
@@ -51118,7 +51129,7 @@ mod tests {
 
     /// Center of the first painted glyph galley exactly `want` (top-level
     /// draw order: the top bar paints before every dock).
-    fn label_center(app: &mut App, ctx: &egui::Context, want: &str) -> Option<egui::Pos2> {
+    pub(super) fn label_center(app: &mut App, ctx: &egui::Context, want: &str) -> Option<egui::Pos2> {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -55684,7 +55695,7 @@ mod tests {
         get(app)
     }
 
-    fn click_pt(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
+    pub(super) fn click_pt(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
         frame(
             app,
             ctx,
@@ -118592,7 +118603,7 @@ mod tests {
     /// (several windows may tile one edge: the default right stack is
     /// MIXER + MASTER OUT, so "the right strip spans the full band" is a
     /// claim about the union, never about one member's share).
-    fn v299_strip_rect(app: &App, edge: i16) -> Option<egui::Rect> {
+    pub(super) fn v299_strip_rect(app: &App, edge: i16) -> Option<egui::Rect> {
         let mut acc: Option<egui::Rect> = None;
         for i in 0..win_count(app) {
             if is_docked(app, i) && dock_edge(app, i) == edge && app.dock_rects[i][2] > 8.0 {
@@ -118611,7 +118622,7 @@ mod tests {
     /// edges (the card's precondition). Same drag idiom as
     /// v243_ghost_slot_equals_landing: press the header, move, release in
     /// the top snap band (y < SNAP_BOTTOM=110, 150 <= x <= 1290).
-    fn v299_dock_bindings_on_top(app: &mut App, ctx: &egui::Context) {
+    pub(super) fn v299_dock_bindings_on_top(app: &mut App, ctx: &egui::Context) {
         frame(app, ctx, vec![]);
         let h = app.dock_rects[1];
         assert!(h[2] > 8.0, "bindings painted in its bottom slot");
@@ -119296,8 +119307,8 @@ mod tests {
 
     /// v299 AC1 (source law, doctrine law 10): ONE corner-priority
     /// renderer, called for exactly the four corners in screen order,
-    /// offering ONLY the corner's two meeting edges; every pick writes the
-    /// corner, saves and echoes (the existing window-layout-area idioms —
+    /// offering ONLY the corner's two meeting edges; a changed, realizable
+    /// pick writes, saves and echoes (the existing window-layout-area idioms —
     /// no forked chrome, no twins). The renderer must stay a segmented
     /// toggle: a ComboBox dropdown nested in the CloseOnClickOutside
     /// Windows popup closes the parent (egui 0.36 clicked_elsewhere layer
@@ -119368,21 +119379,21 @@ mod tests {
             "the control offers the corner's MEETING pair only"
         );
         assert_eq!(
-            body.matches("app.side_wins.corners[corner] = e;").count(),
+            body.matches(concat!("app.side_wins.corners = ", "candidate;")).count(),
             1,
-            "the pick writes the corner"
+            "an accepted pick writes the realizable layout"
         );
         assert_eq!(
             body.matches("app.save_config();").count(),
             1,
-            "every pick saves"
+            "every accepted pick saves"
         );
         assert!(
             body.contains("app.status = format!("),
-            "v72 status echo on every pick"
+            "v72 status echo on every accepted pick"
         );
         assert!(
-            body.contains("selectable_label"),
+            body.contains(concat!("egui::Button::", "selectable")),
             "the in-popup button family (the popup's checkbox/action idiom)"
         );
         assert!(
