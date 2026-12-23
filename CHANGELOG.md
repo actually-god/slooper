@@ -8,6 +8,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Quantize clips.** A new main-toolbar tool (right-click the toolbar to show
+  it) snaps the start of every selected clip to the nearest snap grid line.
+  Clip lengths stay as they are, and one Undo puts the clips back.
+
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start
   or end of a note: slooper measures each recording's edges and fades over
