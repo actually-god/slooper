@@ -1,19 +1,24 @@
-//! Optional action shortcuts in the arranger header. The checklist never runs
-//! a command; hiding an armed editing mode also clears that mode.
+//! Optional icon toolbars: action shortcuts in the arranger header, and the
+//! piano roll's own row (note tools only). Both bars share one button renderer
+//! and one show/hide checklist, with separate saved choices. The checklist
+//! never runs a command; hiding an armed editing mode also clears that mode.
 
-use super::{key_display, App, MidiAction};
-use egui::{pos2, Painter, Popup, PopupCloseBehavior, Rect, SetOpenCommand, Stroke, Ui};
+use super::{key_display, App, MidiAction, PianoRoll};
+use egui::{pos2, Painter, Popup, PopupCloseBehavior, Rect, Response, SetOpenCommand, Stroke, Ui};
+use std::collections::BTreeMap;
 
-struct Action {
+/// `C` is what the tool reads and edits: the app for arranger tools, the open
+/// piano roll for roll tools.
+struct Action<C: 'static = App> {
     // Stable preference key, independent of label, order, and key binding.
     id: &'static str,
     label: &'static str,
     help: &'static str,
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
-    shortcut: fn(&App) -> Option<String>,
-    disabled_reason: fn(&App) -> Option<&'static str>,
-    run: fn(&mut App),
+    shortcut: fn(&C) -> Option<String>,
+    disabled_reason: fn(&C) -> Option<&'static str>,
+    run: fn(&mut C),
 }
 
 const CLIP_COLOR: &str = "clip_color";
@@ -288,16 +293,6 @@ const ACTIONS: &[Action] = &[
         run: |app| toggle_window(app, 3, "Mixer"),
     },
     Action {
-        id: PAINT_NOTES,
-        label: "Paint notes",
-        help: "Paint notes by dragging along a piano-roll row. Shift+drag also works with this mode off.",
-        default_visible: false,
-        paint: paint_pencil,
-        shortcut: |_| None,
-        disabled_reason: |app| roll_paint_state(app).is_none().then_some("Open or expand the piano roll to paint notes."),
-        run: toggle_paint_notes,
-    },
-    Action {
         id: "audition_asset",
         label: "Audition asset",
         help: "Preview the asset selected in the rack. Click again to stop.",
@@ -314,6 +309,25 @@ const ACTIONS: &[Action] = &[
         run: audition_selected,
     },
 ];
+
+/// The piano roll's row. Note tools only: nothing that acts on arranger clips,
+/// and no roll tool in the arranger bar above.
+const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
+    id: PAINT_NOTES,
+    label: "Paint notes",
+    help: "Paint notes by dragging along a piano-roll row. Shift+drag also works with this mode off.",
+    default_visible: true,
+    paint: paint_pencil,
+    shortcut: |_| None,
+    disabled_reason: |_| None,
+    run: toggle_paint_notes,
+}];
+
+const ROLL_TOGGLES: &[Toggle<PianoRoll>] = &[Toggle {
+    id: PAINT_NOTES,
+    active: |roll| roll.toolbar_paint == Some(true),
+    active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click to turn off.",
+}];
 
 fn audition_target(app: &App) -> Option<(usize, &super::Asset)> {
     let k = app.sel_asset?;
@@ -344,9 +358,9 @@ fn paint_audition(p: &Painter, r: Rect, stroke: Stroke) {
 
 /// Selected state for toggle actions, keyed by stable id so adding a toggle
 /// never touches the other actions' literals. Absent id = a plain command.
-struct Toggle {
+struct Toggle<C: 'static = App> {
     id: &'static str,
-    active: fn(&App) -> bool,
+    active: fn(&C) -> bool,
     /// Hover help while active (the state the click will cause).
     active_help: &'static str,
 }
@@ -356,11 +370,6 @@ const TOGGLES: &[Toggle] = &[
         id: "palette",
         active: |app| app.palette.is_some(),
         active_help: "Close the command palette.",
-    },
-    Toggle {
-        id: PAINT_NOTES,
-        active: |app| roll_paint_state(app) == Some(true),
-        active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click to turn off.",
     },
     Toggle {
         id: "rack",
@@ -491,34 +500,32 @@ fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
     p.line_segment([at(0.5, -3.5), at(3.5, -0.5)], stroke);
 }
 
-fn roll_paint_state(app: &App) -> Option<bool> {
-    app.piano_roll.as_ref()?.toolbar_paint
-}
-
-fn toggle_paint_notes(app: &mut App) {
-    if let Some(on) = app.piano_roll.as_mut().and_then(|roll| roll.toolbar_paint.as_mut()) {
+fn toggle_paint_notes(roll: &mut PianoRoll) {
+    if let Some(on) = roll.toolbar_paint.as_mut() {
         *on = !*on;
-        app.status = if *on { "Paint notes on: drag in the piano roll" } else { "Paint notes off" }.into();
     }
 }
 
 /// Keep only overrides for registry IDs that differ from the action default:
 /// unknown IDs (removed/future tools) are ignored, and the stored map stays sparse.
-pub(super) fn sanitize(
-    raw: &std::collections::BTreeMap<String, bool>,
-) -> std::collections::BTreeMap<String, bool> {
-    ACTIONS
+fn sanitize_for<C>(actions: &[Action<C>], raw: &BTreeMap<String, bool>) -> BTreeMap<String, bool> {
+    actions
         .iter()
         .filter_map(|a| raw.get(a.id).filter(|&&v| v != a.default_visible).map(|&v| (a.id.to_owned(), v)))
         .collect()
 }
 
-impl Action {
-    fn visible(&self, app: &App) -> bool {
-        app.main_toolbar_visibility.get(self.id).copied().unwrap_or(self.default_visible)
-    }
-    fn toggle(&self) -> Option<&'static Toggle> {
-        TOGGLES.iter().find(|t| t.id == self.id)
+pub(super) fn sanitize(raw: &BTreeMap<String, bool>) -> BTreeMap<String, bool> {
+    sanitize_for(ACTIONS, raw)
+}
+
+pub(super) fn sanitize_roll(raw: &BTreeMap<String, bool>) -> BTreeMap<String, bool> {
+    sanitize_for(ROLL_ACTIONS, raw)
+}
+
+impl<C> Action<C> {
+    fn visible(&self, choices: &BTreeMap<String, bool>) -> bool {
+        choices.get(self.id).copied().unwrap_or(self.default_visible)
     }
 }
 
@@ -653,8 +660,8 @@ fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
 #[test]
 fn v1101_toolbar_action_ids_are_unique() {
     let mut ids = std::collections::HashSet::new();
-    for action in ACTIONS {
-        assert!(!action.id.is_empty() && ids.insert(action.id), "invalid or duplicate toolbar ID: {}", action.id);
+    for id in ACTIONS.iter().map(|a| a.id).chain(ROLL_ACTIONS.iter().map(|a| a.id)) {
+        assert!(!id.is_empty() && ids.insert(id), "invalid or duplicate toolbar ID: {id}");
     }
 }
 
@@ -666,16 +673,20 @@ pub(super) fn show_all_for_layout_test(app: &mut App) -> Vec<&'static str> {
     }).collect()
 }
 
-/// Draw into a wrapping row, after the grid controls when there is room.
-pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
-    for action in ACTIONS {
-        if !action.visible(app) {
-            continue;
-        }
-        let key = (action.shortcut)(app);
-        let disabled_reason = (action.disabled_reason)(app);
-        let toggle = action.toggle();
-        let selected = toggle.is_some_and(|t| (t.active)(app));
+/// The one toolbar button row: icon, hover help, selected state and
+/// accessibility. `act` gets each response and decides what a click does.
+fn strip<C>(
+    ui: &mut Ui,
+    cx: &mut C,
+    actions: Vec<&'static Action<C>>,
+    toggles: &'static [Toggle<C>],
+    mut act: impl FnMut(&mut C, &Action<C>, Response),
+) {
+    for action in actions {
+        let key = (action.shortcut)(cx);
+        let disabled_reason = (action.disabled_reason)(cx);
+        let toggle = toggles.iter().find(|t| t.id == action.id);
+        let selected = toggle.is_some_and(|t| (t.active)(cx));
         let hover = |ui: &mut Ui| {
             let shortcut = key.as_ref().map_or_else(String::new, |key| format!(" (key: {key})"));
             let help = disabled_reason
@@ -699,6 +710,14 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                 node.set_description(reason);
             }
         });
+        act(cx, action, response);
+    }
+}
+
+/// Draw into a wrapping row, after the grid controls when there is room.
+pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
+    let shown = ACTIONS.iter().filter(|a| a.visible(&app.main_toolbar_visibility)).collect();
+    strip(ui, app, shown, TOGGLES, |app, action, response| {
         // Popup tools are keyed separately so command rows keep Action::run.
         if action.id == CLIP_COLOR {
             let pick = Popup::menu(&response)
@@ -711,17 +730,27 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         } else if response.clicked() {
             (action.run)(app);
         }
-    }
+    });
 }
 
-pub(super) fn visibility_picker(app: &mut App, band: &egui::Response, over_toolbar: bool) {
-    let id = egui::Id::new("main_toolbar_tool_picker");
+/// The right-click show/hide checklist. Returns the tool whose visibility the
+/// user just changed, already written into `choices`.
+fn picker<C>(
+    band: &Response,
+    over_toolbar: bool,
+    id: &'static str,
+    actions: &'static [Action<C>],
+    choices: &mut BTreeMap<String, bool>,
+    row_help: fn(&str) -> &'static str,
+) -> Option<(&'static Action<C>, bool)> {
+    let id = egui::Id::new(id);
     // A clipped band checks the layer without registering a click overlay.
     // If a child opened its own menu this frame, it gets first refusal.
     let ctx = &band.ctx;
     let open = over_toolbar
         && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary))
         && (!Popup::is_any_open(ctx) || Popup::is_id_open(ctx, id));
+    let mut changed = None;
     Popup::menu(band)
         .id(id)
         .at_pointer_fixed()
@@ -733,29 +762,75 @@ pub(super) fn visibility_picker(app: &mut App, band: &egui::Response, over_toolb
             PopupCloseBehavior::CloseOnClickOutside
         })
         .show(|ui| {
-            for action in ACTIONS {
-                let mut visible = action.visible(app);
-                if ui.checkbox(&mut visible, action.label)
-                    .on_hover_text(if action.id == PAINT_NOTES {
-                        "Show or hide this toolbar icon. Hiding it turns off Paint notes."
-                    } else {
-                        "Show or hide this toolbar icon. Does not run the action."
-                    })
-                    .changed()
-                {
+            for action in actions {
+                let mut visible = action.visible(choices);
+                if ui.checkbox(&mut visible, action.label).on_hover_text(row_help(action.id)).changed() {
                     if visible == action.default_visible {
-                        app.main_toolbar_visibility.remove(action.id);
+                        choices.remove(action.id);
                     } else {
-                        app.main_toolbar_visibility.insert(action.id.to_owned(), visible);
+                        choices.insert(action.id.to_owned(), visible);
                     }
-                    let disarmed = !visible && action.id == PAINT_NOTES && roll_paint_state(app) == Some(true);
-                    if disarmed {
-                        toggle_paint_notes(app);
-                    }
-                    let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
-                    app.status = format!("Toolbar: {} {visibility}", action.label);
-                    app.save_config();
+                    changed = Some((action, visible));
                 }
             }
         });
+    changed
+}
+
+pub(super) fn visibility_picker(app: &mut App, band: &Response, over_toolbar: bool) {
+    let changed = picker(band, over_toolbar, "main_toolbar_tool_picker", ACTIONS,
+        &mut app.main_toolbar_visibility, |_| "Show or hide this toolbar icon. Does not run the action.");
+    if let Some((action, visible)) = changed {
+        app.status = format!("Toolbar: {} {}", action.label, if visible { "shown" } else { "hidden" });
+        app.save_config();
+    }
+}
+
+/// The piano roll's own icon row, above its config row; the docked and floating
+/// roll share it. The row keeps one button of height with every tool hidden, so
+/// the right-click that brings them back still has somewhere to land.
+pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
+    let band = ui
+        .horizontal_wrapped(|ui| {
+            ui.set_min_height(ui.spacing().interact_size.y);
+            let shown = ROLL_ACTIONS
+                .iter()
+                .filter(|a| a.visible(&app.roll_toolbar_visibility))
+                .collect();
+            strip(ui, roll, shown, ROLL_TOGGLES, |roll, action, response| {
+                if response.clicked() {
+                    (action.run)(roll);
+                    if action.id == PAINT_NOTES {
+                        app.status = if roll.toolbar_paint == Some(true) {
+                            "Paint notes on: drag in the piano roll"
+                        } else {
+                            "Paint notes off"
+                        }
+                        .into();
+                    }
+                }
+            });
+            // The row's unused tail is toolbar too (right-click lands there).
+            if ui.available_width().is_finite() {
+                ui.allocate_space(egui::vec2(ui.available_size_before_wrap().x, 0.0));
+            }
+        })
+        .response
+        .on_hover_text("Right-click the toolbar to choose visible tools.");
+    let over = ui.rect_contains_pointer(band.rect.intersect(ui.clip_rect()));
+    let changed = picker(&band, over, "roll_toolbar_tool_picker", ROLL_ACTIONS,
+        &mut app.roll_toolbar_visibility, |id| if id == PAINT_NOTES {
+            "Show or hide this toolbar icon. Hiding it turns off Paint notes."
+        } else {
+            "Show or hide this toolbar icon. Does not run the action."
+        });
+    if let Some((action, visible)) = changed {
+        let disarmed = !visible && action.id == PAINT_NOTES && roll.toolbar_paint == Some(true);
+        if disarmed {
+            toggle_paint_notes(roll);
+        }
+        let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
+        app.status = format!("Roll toolbar: {} {visibility}", action.label);
+        app.save_config();
+    }
 }
