@@ -30,15 +30,16 @@ fn v1253_quantize_clips_nearest_line_keeps_lengths_one_undo() {
     app.arr.insert(1, 0, Clip::new(asset, 15_100));
     app.arr.insert(2, 0, Clip::new(asset, 7_000));
     app.sel_clips = vec![(0, 0, 0), (1, 0, 0)];
-    frame(&mut app, &ctx, vec![]);
-    frame(&mut app, &ctx, vec![]);
+    // History is observed by the logic tick, which only frame_keys drives.
+    frame_keys(&mut app, &ctx, vec![]);
+    frame_keys(&mut app, &ctx, vec![]);
     let before = app.arr.clone();
     let steps = app.hist.undo_len();
 
     let icon = toolbar_icon_probe(&mut app, &ctx, 1440.0, V1253).expect("shown");
     assert!(!icon.disabled && icon.vector, "enabled vector icon");
     click_pt(&mut app, &ctx, icon.rect.center());
-    frame(&mut app, &ctx, vec![]);
+    frame_keys(&mut app, &ctx, vec![]);
 
     let mut want = before.clone();
     want.move_clip(0, 0, 0, 6_000);
@@ -49,7 +50,7 @@ fn v1253_quantize_clips_nearest_line_keeps_lengths_one_undo() {
     assert_eq!(app.hist.undo_len(), steps + 1, "one history entry");
 
     click_pt(&mut app, &ctx, icon.rect.center());
-    frame(&mut app, &ctx, vec![]);
+    frame_keys(&mut app, &ctx, vec![]);
     assert_eq!(app.status, "quantize: already on the 1/16 grid");
     assert_eq!(app.hist.undo_len(), steps + 1, "no empty undo step");
 
