@@ -9,7 +9,7 @@
 //     0 clipped) -> NO scrollbar (a bar there is chrome for nothing).
 //   * EXPORT (resizable; up to 4 conditional notes) and LOAD PROJECT
 //     (resizable; one row per saved project, 390 px wide rows) CAN outgrow the
-//     viewport -> both ride the shared `kit::solid_scroll` (law 6) and publish
+//     viewport -> both ride the shared `kit::floating_scroll` (law 6) and publish
 //     (content, viewport) via `publish_scroll_extent`.
 
 fn v1038_export(state: &str, sz: egui::Vec2) -> (App, egui::Context) {
