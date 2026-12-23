@@ -107,7 +107,9 @@ fn scroll_contract(kind: Kind) {
         let end = content.y - viewport.y;
         assert!((probe(&ctx, kind).1.y - end).abs() <= 1.0,
             "{kind:?} {w}x{h}: a drag on the only thumb reaches the end ({end})");
-        if w == min_w { continue; } // width reachability is pinned by v1093/v1135
+        // Horizontal reachability is measured on the full MIDI range, not
+        // the narrow 80 px synthetic minimum.
+        if kind != Kind::Sampler && w == min_w { continue; }
         let shapes = run(&mut app, &ctx, move_to(view.center()));
         let mut seen = Default::default();
         visible_rows(&shapes, view, &names, &mut seen);
