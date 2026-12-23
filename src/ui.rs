@@ -42061,7 +42061,9 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
         true,
         RichText::new(format!("SYNTHS \u{2014} track {}", t + 1)).strong(),
         egui::Id::new(("dynwin-synthpick", t)),
-        |w| w.default_height(460.0),
+        // Leave room for the single scrollbar gutter without wrapping the
+        // caption's scan note on the first open. Saved sizes still win.
+        |w| w.default_width(360.0).default_height(460.0),
         true,
         |app, ui| synth_pick_scrolled(ui, app, t),
     );
@@ -42070,33 +42072,19 @@ fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
 }
 
-/// v1074 (card t_2d212502, UI sweep panels-scroll-b): the SYNTHS picker body
-/// (`synth_pick_body`, the real controls) rides ONE shared `kit::floating_scroll`
-/// (law 6, the v1071 chain idiom): the folder section used to sit below the
-/// fixed 340 px list and clip out of reach with no bar — unreachable at the
-/// 460 px default open (v1066's own settle note) AND at the 240x120 float
-/// floor (the `win_min_size` chain/synths floor). Bars paint ONLY on overflow
-/// (none at a tall open); the width is fenced by the bar's allocated width so
-/// rows wrap instead of sliding under it. An unbounded region (auto-sized
-/// float) paints straight through (the `body_clipped` rule). Floating window
-/// AND docked panel share this one entry (`dyn_body`).
+/// v1250: the entire picker shares one floating scrollbar viewport in
+/// both the float and the dock. The kit keeps the vertical grab band clear
+/// of text and still allows horizontal scrolling for long folder paths.
 fn synth_pick_scrolled(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if !ui.available_size().is_finite() {
         return synth_pick_body(ui, app, t);
     }
-    let w = (ui.available_width() - ui.spacing().scroll.allocated_width()).max(40.0);
     let out = crate::kit::floating_scroll(
         ui,
         |a| a.id_salt(("synthpick_body_scroll", t)).auto_shrink([false, false]),
-        |ui| {
-            ui.set_max_width(w);
-            synth_pick_body(ui, app, t)
-        },
+        |ui| synth_pick_body(ui, app, t),
     );
-    // Published for the v1074 pin: (content size, viewport size).
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::new(SYNTPICK_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
-    });
+    publish_scroll_extent(ui.ctx(), SYNTPICK_SCROLL_EXTENT, &out);
 }
 
 /// v35: SYNTHS picker body — ONE body shared by the floating window and
@@ -42156,90 +42144,78 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
         ));
     }
     let scanning = !app.vst_scanned || app.vst_scan_rx.is_some();
-    crate::kit::floating_scroll(ui, |a| a.hscroll(false)
-        .id_salt(("synthpicklist", t))
-        // Tier 2 grew the stock synth list (8 scripts + plugins); 190 px
-        // hid the plugin rows below the fold. The window itself is still
-        // resizable and the area keeps scrolling past ~14 rows.
-        .max_height(340.0)
-        // v1074: the list keeps its 340 px viewport INSIDE the body's shared
-        // scroll (min_scrolled_height) — without it the nested area shrank to
-        // the outer viewport's remaining height (the v1071 chain trap).
-        .min_scrolled_height(340.0)
-        .auto_shrink([false, false]), |ui| {
-            let full_w = ui.available_width();
-            let n_rows = rows.len();
-            let mut pick: Option<String> = None;
-            for (tag, label, stem, path) in rows {
-                let active = stem == cur;
-                let txt = format!("[{tag}]  {label}");
-                // v87 (TS-013): these rows are FIXED-height buttons, so a
-                // long name silently loses its wrapped tail — the only clip
-                // class a post-paint rect test cannot see. Pre-measure the
-                // label against the row (width AND the 24 px height); only a
-                // measured-clipped row hovers its full text + file.
-                let clipped = crate::kit::label_clipped(
-                    ui, &txt, full_w - 14.0, egui::TextStyle::Body, Some(24.0),
-                );
-                let rich = if active {
-                    RichText::new(txt.clone()).strong()
-                } else {
-                    RichText::new(txt.clone())
-                };
-                // v1092 (card t_71d174b9, UI sweep panels-align-b): the row
-                // keeps its FULL-WIDTH click target and 24 px frame, but its
-                // galley rides ONE left edge instead of the centered column
-                // `add_sized` imposes (`Layout::centered_and_justified`) — the
-                // `[tag]` label column of a list is a column, so every row's
-                // label starts on the same x (the chain window's slot rows have
-                // always read that way; here the centring scattered them over
-                // 38 px). Layout only: same rect, same height, same click.
-                let btn = egui::Button::new(rich)
-                    .frame(false)
-                    .min_size(egui::vec2(full_w, 24.0));
-                let resp = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2(full_w, 24.0),
-                        egui::Layout::left_to_right(egui::Align::Center)
-                            .with_main_align(egui::Align::Min),
-                        |ui| ui.add(btn),
-                    )
-                    .inner;
-                let tip = if clipped {
-                    format!("{txt}\n{path}\nswitch this track to this instrument")
-                } else {
-                    "switch this track to this instrument".to_string()
-                };
-                let resp = resp.on_hover_text(tip);
-                if resp.clicked() && !active {
-                    pick = Some(stem);
-                }
-                if active {
-                    // THE marker: a border around the selected synth.
-                    let rect = resp.rect.expand(2.0);
-                    ui.painter().rect(
-                        rect,
-                        4.0,
-                        Color32::TRANSPARENT,
-                        egui::Stroke::new(1.6, COL_SYNTH_PICK),
-                        egui::StrokeKind::Middle,
-                    );
-                }
-            }
-            if n_rows <= 2 {
-                ui.label(crate::kit::dialog_note(if scanning {
-                    "scanning plugin folders\u{2026}"
-                } else {
-                    "(only script synths found \u{2014} drop a VST instrument into \
-                                 one of the folders below, or add its folder there)"
-                }));
-            }
-            if let Some(stem) = pick {
-                // set_track_synth_stem auto-opens the plugin's GUI
-                // (v0.10 standard) and persists the binding.
-                app.set_track_synth_stem(t, &stem);
-            }
-        });
+    let full_w = ui.available_width();
+    let n_rows = rows.len();
+    let mut pick: Option<String> = None;
+    for (tag, label, stem, path) in rows {
+        let active = stem == cur;
+        let txt = format!("[{tag}]  {label}");
+        // v87 (TS-013): these rows are FIXED-height buttons, so a
+        // long name silently loses its wrapped tail — the only clip
+        // class a post-paint rect test cannot see. Pre-measure the
+        // label against the row (width AND the 24 px height); only a
+        // measured-clipped row hovers its full text + file.
+        let clipped = crate::kit::label_clipped(
+            ui, &txt, full_w - 14.0, egui::TextStyle::Body, Some(24.0),
+        );
+        let rich = if active {
+            RichText::new(txt.clone()).strong()
+        } else {
+            RichText::new(txt.clone())
+        };
+        // v1092 (card t_71d174b9, UI sweep panels-align-b): the row
+        // keeps its FULL-WIDTH click target and 24 px frame, but its
+        // galley rides ONE left edge instead of the centered column
+        // `add_sized` imposes (`Layout::centered_and_justified`) — the
+        // `[tag]` label column of a list is a column, so every row's
+        // label starts on the same x (the chain window's slot rows have
+        // always read that way; here the centring scattered them over
+        // 38 px). Layout only: same rect, same height, same click.
+        let btn = egui::Button::new(rich)
+            .frame(false)
+            .min_size(egui::vec2(full_w, 24.0));
+        let resp = ui
+            .allocate_ui_with_layout(
+                egui::vec2(full_w, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center)
+                    .with_main_align(egui::Align::Min),
+                |ui| ui.add(btn),
+            )
+            .inner;
+        let tip = if clipped {
+            format!("{txt}\n{path}\nswitch this track to this instrument")
+        } else {
+            "switch this track to this instrument".to_string()
+        };
+        let resp = resp.on_hover_text(tip);
+        if resp.clicked() && !active {
+            pick = Some(stem);
+        }
+        if active {
+            // THE marker: a border around the selected synth.
+            let rect = resp.rect.expand(2.0);
+            ui.painter().rect(
+                rect,
+                4.0,
+                Color32::TRANSPARENT,
+                egui::Stroke::new(1.6, COL_SYNTH_PICK),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+    if n_rows <= 2 {
+        ui.label(crate::kit::dialog_note(if scanning {
+            "scanning plugin folders\u{2026}"
+        } else {
+            "(only script synths found \u{2014} drop a VST instrument into \
+                         one of the folders below, or add its folder there)"
+        }));
+    }
+    if let Some(stem) = pick {
+        // set_track_synth_stem auto-opens the plugin's GUI
+        // (v0.10 standard) and persists the binding.
+        app.set_track_synth_stem(t, &stem);
+    }
     // v76 R1c: a failed probe is never invisible — count it here, name
     // it in the MIXER CHAIN window's + VST list.
     let failed = app.vst_scan.iter().filter(|e| e.error.is_some()).count();
@@ -42649,12 +42625,12 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // layout is stable from frame 1 - a measured-last-frame switch
         // shifted every row below mid-gesture. When the value row fits,
         // the action strip can use the remaining space in the same flow.
-        let ext = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        let toolbar = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             // Keep the wrapping strip inside the original docked column.
             // The scope reserves the height of every wrapped row before the
             // clip properties and ruler get their own layout below it.
             ui.shrink_clip_rect(rect);
-            if rect.width() < TOOLBAR_NATURAL_W {
+            let ext = if rect.width() < TOOLBAR_NATURAL_W {
                 // Constant height from frame 1: one row + the scrollbar gutter,
                 // allocated exactly (an unfenced horizontal-only area claims
                 // the whole canvas height; a content-sized one resizes when
@@ -42668,7 +42644,6 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
                     |ui| grid_toolbar(ui, app),
                 );
-                // Keep Tools reachable without scrolling the value controls.
                 ui.horizontal_wrapped(|ui| main_toolbar::action_strip(ui, app));
                 (o.content_size, o.inner_rect.size())
             } else {
@@ -42678,10 +42653,16 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     grid.response.rect.size()
                 }).inner;
                 (grid_size, rect.size())
-            }
-        }).inner;
+            };
+            // The background includes inter-widget gaps and each row's
+            // unused tail, even with every optional icon hidden.
+            ui.set_min_width(rect.width());
+            ext
+        });
         ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), ext));
+            .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), toolbar.inner));
+        let band = toolbar.response.on_hover_text("Right-click the toolbar to choose visible tools.");
+        main_toolbar::visibility_picker(app, &band, ui.rect_contains_pointer(band.rect.intersect(rect)));
         let start2 = ui.cursor().min;
         let rect2 = egui::Rect::from_min_max(start2, fence.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {

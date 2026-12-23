@@ -5,14 +5,11 @@ fn v1129_icon(app: &mut App, ctx: &egui::Context) -> Option<ToolbarIconProbe> {
 }
 
 fn v1129_toggle_pick(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-    let row = painted_text_rect(ctx, app, "Unsolo all").expect("Tools has an Unsolo all row");
+    open_arranger_tool_picker(app, ctx);
+    let row = painted_text_rect(ctx, app, "Unsolo all").expect("Picker has an Unsolo all row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 #[test]
