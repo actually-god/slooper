@@ -100,9 +100,9 @@ fn kitlist_view(ctx: &egui::Context) -> Option<egui::Rect> {
 /// "A valid scroll position" is a pair of (outer, inner) offsets.
 fn scan_outer(app: &mut App, ctx: &egui::Context, e: (egui::Vec2, egui::Vec2), winrect: egui::Rect, all: &[String], ever: &mut std::collections::BTreeMap<String, bool>) {
     let to_end = |app: &mut App| {
-        let shapes = run_ev(app, ctx, vec![]);
         let (c, _) = probe(ctx, Kind::Synth);
         let view = egui::Rect::from_center_size(c, e.1);
+        let shapes = run_ev(app, ctx, vec![egui::Event::PointerMoved(c)]);
         if let Some(th) = painted_thumb(&shapes, view, 1) {
             let mut to = th.center(); to[1] = view.max[1] + 12.0;
             drag_to(app, ctx, th.center(), to);
@@ -110,9 +110,9 @@ fn scan_outer(app: &mut App, ctx: &egui::Context, e: (egui::Vec2, egui::Vec2), w
     };
     to_end(app);
     for _ in 0..80 {
-        let shapes = run_ev(app, ctx, vec![]);
         let (c, _) = probe(ctx, Kind::Synth);
         let view = egui::Rect::from_center_size(c, e.1);
+        let shapes = run_ev(app, ctx, vec![egui::Event::PointerMoved(c)]);
         for (n, v) in row_visibility(&shapes, view, winrect) {
             if all.contains(&n) { *ever.entry(n).or_insert(false) |= v; }
         }

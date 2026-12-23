@@ -1179,7 +1179,7 @@ pub(crate) fn body(ui: &mut Ui, ed: &mut FxEditor, sc: Option<SidechainRow<'_>>)
     }
     // v1046 (card t_e3f1c6f5, UI sweep native-fx-scroll): the WHOLE body
     // (preset strip + auto rows / custom canvas) rides ONE shared
-    // `kit::solid_scroll` (law 6, the v505/v512/v596 idiom): below the
+    // `kit::floating_scroll` (law 6, the v505/v512/v596 idiom): below the
     // content's natural size (the strip's ~412 px row, the 150 px slider +
     // label + readout row, the custom canvas' 220 px floor) every control
     // stays reachable through a visible bar; the bars paint ONLY while the
@@ -1191,11 +1191,11 @@ pub(crate) fn body(ui: &mut Ui, ed: &mut FxEditor, sc: Option<SidechainRow<'_>>)
     // a 2 px margin so an exactly-fitting body never trips the bar.
     let view_h = ui.available_height();
     let salt = ("fxbody-scroll", ed.loop_i, ed.slot);
-    // Reserve the solid bar's band (the v596 se_body idiom) so the custom
+    // Reserve the floating bar's gutter (the v596 se_body idiom) so the custom
     // canvas (`available_width - 8`) never sizes itself UNDER a vertical bar.
-    let body_w = (ui.available_width() - egui::style::ScrollStyle::solid().allocated_width()).max(40.0);
+    let body_w = (ui.available_width() - crate::kit::SCROLLBAR_W).max(40.0);
     let mut sidechain_edit = None;
-    let out = crate::kit::solid_scroll(
+    let out = crate::kit::floating_scroll(
         ui,
         |a| {
             a.id_salt(salt)

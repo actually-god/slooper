@@ -119,25 +119,72 @@ pub(crate) const SB_THUMB: Color32 = Color32::from_gray(120);
 /// v254: hover/press highlight for the manual scrollbar thumb (the
 /// every-hover-has-feedback law; the piano-roll bars predate it).
 pub(crate) const SB_THUMB_HI: Color32 = Color32::from_gray(155);
-/// v505 (card t_1135b568, UI sweep roll-scroll): the ONE overflow-scroll
-/// wrapper — a `ScrollArea` on egui's SOLID bar style (the v89 chrome the
-/// sampler map, drum grid and hosted-embed scroll already use: a dormant
-/// 2 px floating bar reads as "no scrollbar here"). The bars paint ONLY
-/// while the content overflows (`VisibleWhenNeeded`, egui's default), so
-/// a surface that fits shows no chrome. `shape` configures the area
-/// (id_salt / auto_shrink / max_*); the spacing override is scoped to the
-/// call. New "content can outgrow its frame" surfaces call this instead
-/// of re-spelling the three-line idiom.
-pub(crate) fn solid_scroll<R>(
+/// v1236: the main arranger's near-pointer floating scrollbar family.
+pub(crate) const SCROLLBAR_W: f32 = 10.0;
+pub(crate) const SCROLLBAR_IDLE_W: f32 = 2.0;
+
+fn scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: SCROLLBAR_W,
+        floating_width: SCROLLBAR_IDLE_W,
+        // Keep the whole revealed/interactive band off the contents.
+        // egui reserves this gutter only on overflowing axes, not on hover.
+        floating_allocated_width: SCROLLBAR_W,
+        ..egui::style::ScrollStyle::floating()
+    }
+}
+
+/// v1236 (2026-12-22 UX intake, item 6): replaces the v89/v505 solid
+/// chrome. Keep egui's native wheel, thumb drag and overflow detection.
+pub(crate) fn floating_scroll<R>(
     ui: &mut Ui,
     shape: impl FnOnce(egui::ScrollArea) -> egui::ScrollArea,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
     let old = ui.spacing().scroll;
-    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+    ui.spacing_mut().scroll = scroll_style();
     let out = shape(egui::ScrollArea::both()).show(ui, body);
     ui.spacing_mut().scroll = old;
     out
+}
+
+/// Paint-only twin of the arranger's egui floating style for drawn canvases.
+/// `thumb` supplies only the along-axis extent; the caller owns scroll math.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_floating_scrollbar(
+    ui: &Ui,
+    id: egui::Id,
+    painter: &Painter,
+    hit: Rect,
+    axis: usize,
+    thumb: std::ops::Range<f32>,
+    bar_hover: bool,
+    area_hover: bool,
+) {
+    let style = scroll_style();
+    let width_t = ui.ctx().animate_bool_responsive(id.with("bar_hover"), bar_hover);
+    let area_t = ui.ctx().animate_bool_responsive(id.with("area_hover"), area_hover);
+    let (track_a, thumb_a) = if bar_hover {
+        (style.interact_background_opacity, style.interact_handle_opacity)
+    } else if area_hover {
+        (style.active_background_opacity, style.active_handle_opacity * area_t)
+    } else {
+        return;
+    };
+    let cross = 1 - axis;
+    let width = egui::lerp(style.floating_width..=style.bar_width, width_t).min(hit.size()[cross]);
+    let mut band = hit;
+    band.min[cross] = band.max[cross] - width;
+    let pal = active_palette();
+    painter.rect_filled(band, 0.0, pal.sb_track.gamma_multiply(track_a));
+    let inset = 1.5 * (width / style.bar_width);
+    let mut handle = band;
+    handle.min[cross] += inset;
+    handle.max[cross] -= inset;
+    handle.min[axis] = thumb.start.clamp(hit.min[axis], hit.max[axis]);
+    handle.max[axis] = thumb.end.clamp(hit.min[axis], hit.max[axis]);
+    let color = if bar_hover { pal.sb_thumb_hi } else { pal.sb_thumb };
+    painter.rect_filled(handle, 3.0, color.gamma_multiply(thumb_a));
 }
 
 /// v513 (card t_44e4f08a, UI sweep main-style): the main GUI's shared
