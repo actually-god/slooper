@@ -8686,7 +8686,12 @@ impl App {
         } else {
             format!("{} \u{2014} track {}", ed.name, t + 1)
         };
-        let (hw, hh) = ed.size_hint();
+        let (hw, mut hh) = ed.size_hint();
+        // v1234: the host's sidechain row sits above a full custom canvas,
+        // so it must not eat into the height the script asked for.
+        if ed.is_custom() && matches!(self.fx_rows.get(t).and_then(|rows| rows.get(r)), Some(ChainRow::Script { .. })) {
+            hh += crate::kit::TB_BTN_H + ui.spacing().item_spacing.y;
+        }
         let idx = self.dyn_reg(DynKind::Fx(t, r), title.clone());
         // The scripted editor supplies its own content minimum; use that
         // rather than the generic clipped-body floor.

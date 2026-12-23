@@ -151,3 +151,44 @@ fn v1234_native_fx_sidechain_bundled_coverage() {
         assert_eq!(has_amount, stem != "sidechain_comp", "{stem}: only the deprecated script owns its controls");
     }
 }
+
+/// The row is host chrome: a custom script canvas must still open at least
+/// as tall as the script asked for, with nothing cut off under the row.
+#[test]
+fn v1234_native_fx_sidechain_row_keeps_custom_canvas_height() {
+    let mut app = headless_app("v1234-sc-canvas");
+    let mut seen = 0;
+    let mut short = Vec::new();
+    for (file, _) in fx::EXAMPLES {
+        let stem = file.strip_suffix(".rs").unwrap();
+        app.fx_editor = None;
+        app.fx_rows[0].clear();
+        app.add_fx_script(0, stem);
+        // A fresh context per effect: a window keeps its first size per id.
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|s| s.animation_time = 0.0);
+        open(&mut app, &ctx, 0, 0);
+        let ed = app.fx_editor.as_ref().unwrap();
+        if !ed.is_custom() {
+            continue;
+        }
+        seen += 1;
+        let want = ed.size_hint().1;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(super::tests::test_time()),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        out.textures_delta.clear();
+        let canvas = out.shapes.iter().rev().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == crate::kit::KIT_BG => Some(r.rect.intersect(s.clip_rect)),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{stem}: no painted canvas"));
+        if canvas.height() < want - 1.0 {
+            short.push(format!("{stem}: {} < {want}", canvas.height()));
+        }
+    }
+    assert!(seen > 0, "no bundled custom editor exercised");
+    assert!(short.is_empty(), "canvas clipped under the sidechain row: {short:?}");
+}
