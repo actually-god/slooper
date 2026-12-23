@@ -27,6 +27,12 @@ fn v1077_open(screen: egui::Vec2, rect: [f32; 4]) -> V1077Paint {
     app.side_wins.binds = rect;
     app.request_float_rect(1, rect);
     v598_seed_binds(&mut app);
+    // v1236 (2026-12-22 UX intake, item 6): the overflow gutter can wrap
+    // the header at the minimum. Measure five complete rows there; the
+    // crowded fixture in v1028_binds_min_reaches_last_row covers the tail.
+    if screen.y == 380.0 {
+        app.value_binds.truncate(5);
+    }
     let mut v = Vec::new();
     for _ in 0..4 {
         let raw = egui::RawInput {
