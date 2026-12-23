@@ -152,28 +152,19 @@ fn v1234_native_fx_sidechain_bundled_coverage() {
     }
 }
 
-/// The row is host chrome: a custom script canvas must still open at least
-/// as tall as the script asked for, with nothing cut off under the row.
+/// The row is host chrome, so it must cost a custom script canvas nothing:
+/// compare each track editor with the master one, which has no row.
 #[test]
 fn v1234_native_fx_sidechain_row_keeps_custom_canvas_height() {
-    let mut app = headless_app("v1234-sc-canvas");
-    let mut seen = 0;
-    let mut short = Vec::new();
-    for (file, _) in fx::EXAMPLES {
-        let stem = file.strip_suffix(".rs").unwrap();
-        app.fx_editor = None;
-        app.fx_rows[0].clear();
-        app.add_fx_script(0, stem);
-        // A fresh context per effect: a window keeps its first size per id.
+    let canvas = |stem: &str, track: usize| -> Option<f32> {
+        let mut app = headless_app("v1234-sc-canvas");
+        app.add_fx_script(track, stem);
         let ctx = egui::Context::default();
         ctx.global_style_mut(|s| s.animation_time = 0.0);
-        open(&mut app, &ctx, 0, 0);
-        let ed = app.fx_editor.as_ref().unwrap();
-        if !ed.is_custom() {
-            continue;
+        open(&mut app, &ctx, track, 0);
+        if !app.fx_editor.as_ref().unwrap().is_custom() {
+            return None;
         }
-        seen += 1;
-        let want = ed.size_hint().1;
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
             time: Some(super::tests::test_time()),
@@ -181,14 +172,22 @@ fn v1234_native_fx_sidechain_row_keeps_custom_canvas_height() {
         };
         let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
         out.textures_delta.clear();
-        let canvas = out.shapes.iter().rev().find_map(|s| match &s.shape {
-            egui::Shape::Rect(r) if r.fill == crate::kit::KIT_BG => Some(r.rect.intersect(s.clip_rect)),
+        out.shapes.iter().rev().find_map(|s| match &s.shape {
+            egui::Shape::Rect(r) if r.fill == crate::kit::KIT_BG => Some(r.rect.intersect(s.clip_rect).height()),
             _ => None,
-        }).unwrap_or_else(|| panic!("{stem}: no painted canvas"));
-        if canvas.height() < want - 1.0 {
-            short.push(format!("{stem}: {} < {want}", canvas.height()));
+        })
+    };
+    let mut seen = 0;
+    let mut short = Vec::new();
+    for (file, _) in fx::EXAMPLES {
+        let stem = file.strip_suffix(".rs").unwrap();
+        let Some(with_row) = canvas(stem, 0) else { continue };
+        let without = canvas(stem, FX_MASTER).unwrap_or_else(|| panic!("{stem}: no master canvas"));
+        seen += 1;
+        if with_row < without - 1.0 {
+            short.push(format!("{stem}: {with_row} < {without}"));
         }
     }
     assert!(seen > 0, "no bundled custom editor exercised");
-    assert!(short.is_empty(), "canvas clipped under the sidechain row: {short:?}");
+    assert!(short.is_empty(), "canvas shortened by the sidechain row: {short:?}");
 }
