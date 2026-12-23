@@ -57,12 +57,13 @@ fn v1149_header_export_matches_editor_name_render_and_destination() {
     let from_editor = dir.join(format!("{default}.wav"));
     assert_eq!(std::fs::read(&from_editor).expect("blank uses the default in the same destination"), header_wav);
     assert_eq!(std::fs::read(&source).unwrap(), original, "source stays byte-identical");
-    // This rig hides the rack; its regular frame tick does not run. Land
-    // the background scan through the same logic tick as the application.
+    // The hidden rack does not paint. Pump the real logic pass with the
+    // same context so the rack drain can see the live gesture state.
     let rack_has_copy = |app: &App| app.rack[0].files.iter().any(|row| row.path == from_editor);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut logic_frame = eframe::Frame::_new_kittest();
     while !rack_has_copy(&app) && std::time::Instant::now() < deadline {
-        logic_tick(&mut app);
+        eframe::App::logic(&mut app, &ctx, &mut logic_frame);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(rack_has_copy(&app), "the new WAV lands as a rack asset");

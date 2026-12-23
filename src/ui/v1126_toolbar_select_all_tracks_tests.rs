@@ -27,12 +27,11 @@ fn v1126_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, bool, b
 }
 
 fn v1126_toggle_pick(app: &mut App, ctx: &egui::Context, echo: &str) {
-    let tools = label_center(app, ctx, "Tools").expect("Tools picker");
-    click_pt(app, ctx, tools);
-    let row = label_center(app, ctx, "Select all tracks").expect("Tools has a Select all tracks row");
+    open_arranger_tool_picker(app, ctx);
+    let row = label_center(app, ctx, "Select all tracks").expect("Picker has a Select all tracks row");
     click_pt(app, ctx, row);
     assert_eq!(app.status, echo);
-    click_pt(app, ctx, tools); // close the checklist (Escape would clear selection)
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 #[test]

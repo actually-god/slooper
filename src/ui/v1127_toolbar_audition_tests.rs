@@ -6,14 +6,11 @@ fn v1127_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, bool, b
 }
 
 fn v1127_toggle_visibility(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-    let row = painted_text_rect(ctx, app, "Audition asset").expect("Tools has an Audition asset row");
+    open_arranger_tool_picker(app, ctx);
+    let row = painted_text_rect(ctx, app, "Audition asset").expect("Picker has an Audition asset row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 fn v1127_click_kick(app: &mut App, ctx: &egui::Context) {

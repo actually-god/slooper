@@ -35,16 +35,13 @@ fn v1125_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, bool, b
 }
 
 fn v1125_toggle_picker(app: &mut App, ctx: &egui::Context, expect_status: &str) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-    let row = painted_text_rect(ctx, app, "Nudge later").expect("Tools has a Nudge later row");
+    open_arranger_tool_picker(app, ctx);
+    let row = painted_text_rect(ctx, app, "Nudge later").expect("Picker has a Nudge later row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
     assert_eq!(app.status, expect_status);
     // Close the checklist without Escape (which deliberately clears selection).
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 fn v1125_pos(app: &App) -> u64 {
@@ -139,7 +136,7 @@ fn v1125_toolbar_nudge_later_is_disabled_not_hidden_and_key_works_when_hidden() 
     app.snap_on = true;
     let before = v1125_pos(&app);
     v1125_toggle_picker(&mut app, &ctx, "Toolbar: Nudge later hidden");
-    assert_eq!(v1125_pos(&app), before, "the Tools row changes visibility only");
+    assert_eq!(v1125_pos(&app), before, "the toolbar row changes visibility only");
     assert!(v1125_icon(&mut app, &ctx).is_none());
     assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "Split visibility independent");
     frame_keys(&mut app, &ctx, vec![key_ev(egui::Key::ArrowRight, egui::Modifiers::NONE), key_up(egui::Key::ArrowRight, egui::Modifiers::NONE)]);
