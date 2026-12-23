@@ -135,3 +135,4 @@
 #[path = "v1223_multiband_meter_tests.rs"] mod v1223_multiband_meter_pins;
 #[path = "v1226_convolver_visualizer_tests.rs"] mod v1226_convolver_visualizer_pins;
 #[path = "v1237_dock_corner_tests.rs"] mod v1237_dock_corner_pins;
+#[path = "v1232_overdrive_transfer_tests.rs"] mod v1232_overdrive_transfer_pins;
