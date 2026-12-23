@@ -30555,8 +30555,8 @@ impl App {
 
 /// Top-bar layout budgets. Automatic tiers fold skips, follow, record, position and
 /// grid controls into More… at `TOPBAR_FOLD_AVAIL`, then fold Export, Load and
-/// Save as at `TOPBAR_COMPACT_AVAIL`. Each `TOPBAR_TAIL_*` reserves space for
-/// its tier's inline controls; status takes the remaining width.
+/// Save as at `TOPBAR_COMPACT_AVAIL`. Diagnostics use the actual gap between
+/// the inline controls and the right-anchored file actions.
 const TOPBAR_TITLE_W: f32 = 140.0;
 /// Heading line height + the row gap under it (probe-measured 25.75/2.0).
 const TOPBAR_TITLE_H: f32 = 25.75;
@@ -30564,9 +30564,6 @@ const TOPBAR_STATUS_MAX_W: f32 = 300.0;
 const TOPBAR_STATUS_MIN_W: f32 = 96.0;
 const TOPBAR_FOLD_AVAIL: f32 = 1228.0;
 const TOPBAR_COMPACT_AVAIL: f32 = 700.0;
-const TOPBAR_TAIL_FULL: f32 = 1186.0;
-const TOPBAR_TAIL_FOLD: f32 = 600.0;
-const TOPBAR_TAIL_COMPACT: f32 = 346.0;
 /// v182 (TS-026): the echo strip's lifetime, hoisted from the fn-scope so
 /// pins can FREEZE the contract (v182_echo_lifetime): fresh = full until
 /// `STATUS_FADE_START_S`, dims to `STATUS_FADE_FLOOR`, after `STATUS_TTL_S`
@@ -30664,8 +30661,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // hook forces an EXISTING tier at any width (design § 3.2 —
                 // "auto" keeps the width-derived math). Paint/visibility only:
                 // the fold/compact tiers and the More… hub are the same render
-                // fns either way (law 1); the tail-width math below follows the
-                // tier exactly as the v182 pins freeze it.
+                // fns either way (law 1).
                 let tier = crate::theme::surface_str("topbar.tier");
                 let fold = match tier.as_deref() {
                     Some("fold") | Some("compact") => true,
@@ -30709,72 +30705,16 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     Some(_) => format!("{} Hz · {}{xsuf}", app.sample_rate, body),
                     None => body,
                 };
-                // v18: the status lives in a FIXED-WIDTH, truncating field. It
-                // used to be a bare label in the middle of the bar, so every
-                // longer message (e.g. after creating an automation asset)
-                // shoved the transport, tempo box and everything else rightward
-                // by hundreds of pixels — mid-session the widgets you had just
-                // right-clicked literally moved out from under the cursor, and
-                // on a narrow window they vanished off-screen entirely.
-                // v182: the width adapts to the fold tier (leftover of what
-                // the row still needs) so the bar fits down to 780 px.
-                let tail = if fold {
-                    if compact {
-                        TOPBAR_TAIL_COMPACT
-                    } else {
-                        TOPBAR_TAIL_FOLD
-                    }
-                } else {
-                    TOPBAR_TAIL_FULL
-                };
-                // At the full tier the Follow button borrows from the
-                // truncating status slot, not the established fold point.
-                let status_min = if fold { TOPBAR_STATUS_MIN_W } else { TOPBAR_FOLD_AVAIL - TOPBAR_TAIL_FULL };
-                let status_w = (avail - tail).clamp(status_min, TOPBAR_STATUS_MAX_W);
-                let weak_c = ui.visuals().weak_text_color();
-                ui.add_sized(
-                    egui::vec2(status_w, 18.0),
-                    egui::Label::new(RichText::new(status).color(weak_c.linear_multiply(fade)))
-                        .truncate(),
-                )
-                .on_hover_text(tip);
-                if age_s <= STATUS_TTL_S && !fold {
-                    // THEME-3: `topbar.applied_label` folds the informational
-                    // suffix (design § 3.2 — the status strip's idle summary
-                    // still carries the engine state; v304_surfaces_all_reachable).
-                    if crate::theme::surface_bool("topbar.applied_label", true) {
-                        if let Some((i, o)) = app.applied.filter(|(i, o)| *i + *o > 0) {
-                            // v25: zero is shown by the idle summary instead — after
-                            // "Stop" the bar reads honestly, not "applied: 0 in / 0
-                            // out"; and once the notice behind it has aged out, the
-                            // suffix goes with it.
-                            ui.label(RichText::new(format!("applied: {} in / {} out", i, o)).weak());
-                        }
-                    }
-                }
-                if xruns > 0 && !fold {
-                    ui.label(RichText::new(format!("xruns: {}", xruns)).color(crate::kit::legible(
-                        ui.visuals(),
-                        crate::kit::active_palette().warn,
-                    )));
-                }
+                // Snapshot the diagnostics before the row's actions. The
+                // missing-target one-shot still yields to user actions below.
+                let auto_miss = app.backend.engine.auto_miss();
+                let applied = app.applied.filter(|(i, o)| {
+                    !fold && age_s <= STATUS_TTL_S && (*i != 0 || *o != 0)
+                        && crate::theme::surface_bool("topbar.applied_label", true)
+                });
                 // v115: automation targets dead-drifted by chain edits (RT
                 // raised the sticky flag; a remap scan clears it again).
-                if app.backend.engine.auto_miss() {
-                    // v182: the side label only paints at the full tier; the
-                    // strip echo below carries the message at every tier.
-                    if !fold {
-                        ui.label(RichText::new("automation target lost").color(crate::kit::legible(
-                            ui.visuals(),
-                            crate::kit::active_palette().warn,
-                        )))
-                            .on_hover_text(
-                                "An automation curve aims at a chain slot that no \
-                                 longer exists (the plugin was removed or moved). \
-                                 The curve stays silent until rebound in the \
-                                 Automation window or the chain is fixed.",
-                            );
-                    }
+                if auto_miss {
                     if !app.auto_miss_seen {
                         app.auto_miss_seen = true;
                         let dead = app.dead_auto_targets();
@@ -30831,8 +30771,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 // v1061 (card t_e535fb6a): the record cluster reads as ONE
                 // group — [REC GROUP][LOOP REC][COUNT-IN] — left of the
                 // playhead label; METRO stays with the grid boxes (same
-                // widgets, same seams, same total width: the v182 tail
-                // budgets are untouched). v411/v444 own the two buttons.
+                // widgets and seams). v411/v444 own the two buttons.
                 if !fold {
                     rec_group_button(ui, app);
                     loop_rec_button(ui, app);
@@ -30878,9 +30817,10 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     app.bpm_rect = None;
                 }
 
-                // File actions; the master volume + peak meter moved to the top
-                // of the mixer dock (`master_strip`).
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Lay out the right-anchored file actions before filling the
+                // remaining gap, so diagnostics cannot push either group.
+                let gap = ui.available_rect_before_wrap();
+                let files = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !compact {
                         view_buttons(ui, app);
                     }
@@ -31168,6 +31108,57 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                         app.request_save(false);
                     }
                 });
+                let end = files.response.rect.left() - ui.spacing().item_spacing.x;
+                if end > gap.left() {
+                    let rect = egui::Rect::from_min_max(gap.min, egui::pos2(end, gap.bottom()));
+                    let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("topbar_diagnostics")
+                        .max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)));
+                    strip.shrink_clip_rect(rect);
+                    let weak = strip.visuals().weak_text_color();
+                    let warn = crate::kit::legible(strip.visuals(), crate::kit::active_palette().warn);
+                    let mut side = Vec::new();
+                    if let Some((i, o)) = applied {
+                        let text = format!("applied: {i} in / {o} out");
+                        side.push((text.clone(), text, weak));
+                    }
+                    if xruns > 0 && !fold {
+                        let text = format!("xruns: {xruns}");
+                        side.push((text.clone(), text, warn));
+                    }
+                    // Narrow tiers still use the strip echo for lost automation.
+                    if auto_miss && !fold {
+                        side.push((
+                            "automation target lost".to_string(),
+                            "An automation curve aims at a chain slot that no longer exists (the plugin \
+                             was removed or moved). The curve stays silent until rebound in the \
+                             Automation window or the chain is fixed.".to_string(),
+                            warn,
+                        ));
+                    }
+                    let widths: Vec<_> = side.iter().map(|(text, _, _)| {
+                        egui::WidgetText::from(text.as_str())
+                            .into_galley(&strip, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body)
+                            .size().x.ceil()
+                    }).collect();
+                    // Keep room for the status, then share the rest between
+                    // the active side labels. Every label truncates in its slot.
+                    let available = rect.width();
+                    let pad = strip.spacing().item_spacing.x * side.len() as f32;
+                    let natural: f32 = widths.iter().sum();
+                    let side_budget = (available - TOPBAR_STATUS_MIN_W.min(available * 0.5) - pad).max(0.0);
+                    let scale = if natural > side_budget { side_budget / natural } else { 1.0 };
+                    let status_w = (available - natural * scale - pad).clamp(0.0, TOPBAR_STATUS_MAX_W);
+                    strip.add_sized(
+                        egui::vec2(status_w, 18.0),
+                        egui::Label::new(RichText::new(status).color(weak.linear_multiply(fade))).truncate(),
+                    ).on_hover_text(tip);
+                    for ((text, tip, tone), width) in side.into_iter().zip(widths) {
+                        strip.add_sized(
+                            egui::vec2(width * scale, 18.0),
+                            egui::Label::new(RichText::new(text).color(tone)).truncate(),
+                        ).on_hover_text(tip);
+                    }
+                }
             });
             app.mix_geom.protected.record(ui, footprints);
         });
