@@ -2892,6 +2892,8 @@ pub struct App {
     show_mixer: bool,
     /// Arranger toolbar visibility overrides, keyed by stable action ID.
     main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
+    /// The piano roll's own toolbar choices, kept apart from the arranger's.
+    roll_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v52 R5: while true (default), a LEFT/RIGHT-docked mixer mirrors the
     /// main GUI's track heights + scroll. Off: strips keep a uniform height,
     /// start below the header row and own their scroll even when docked.
@@ -4382,6 +4384,7 @@ impl App {
             show_rack: cfg.show_rack,
             show_mixer: cfg.show_mixer,
             main_toolbar_visibility: main_toolbar::sanitize(&cfg.main_toolbar_visibility),
+            roll_toolbar_visibility: main_toolbar::sanitize_roll(&cfg.roll_toolbar_visibility),
             mixer_follow_tracks: cfg.mixer_follow_tracks,
             spectrum_line: cfg.spectrum_line,
             spec_peak_hold: cfg.spec_peak_hold,
@@ -11085,6 +11088,7 @@ impl App {
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
             main_toolbar_visibility: main_toolbar::sanitize(&self.main_toolbar_visibility),
+            roll_toolbar_visibility: main_toolbar::sanitize_roll(&self.roll_toolbar_visibility),
             nb_draw_mode: self.nb_draw_mode,
             vel_edit_mode: self.vel_edit_mode,
             sample_header_tools: self.sample_header_tools.iter().cloned().collect(),
@@ -11320,6 +11324,9 @@ impl App {
             // v1114: stable-ID map; unknown IDs dropped by the sanitizer.
             "main_toolbar_visibility" => {
                 self.main_toolbar_visibility = main_toolbar::sanitize(&cfg.main_toolbar_visibility)
+            }
+            "roll_toolbar_visibility" => {
+                self.roll_toolbar_visibility = main_toolbar::sanitize_roll(&cfg.roll_toolbar_visibility)
             }
             // v268: pitch-curve draw mode (0 continuous / 1 simple).
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
@@ -19335,6 +19342,7 @@ impl App {
                 .map(|p| p.c.unwrap_or(0.0))
         });
         let mut nb_picked: Option<(&'static str, f32)> = None;
+        main_toolbar::roll_toolbar(ui, self, roll);
         ui.horizontal(|ui| {
                     // DAW-style routing: pick the TRACK whose instrument AND
                     // mixer chain previews this pattern.
@@ -29846,9 +29854,8 @@ impl App {
         if self.piano_roll.is_some() {
             self.piano_roll_window(ui);
         }
-        // The toolbar is between the docked and floating passes. An
-        // unpainted roll (collapsed or in a background tab) cannot retain
-        // its mode; the next body paint makes it available but unarmed.
+        // An unpainted roll (collapsed or in a background tab) cannot retain
+        // its paint mode; the next body paint brings it back unarmed.
         if !self.roll_painted
             && self.piano_roll.as_mut().and_then(|roll| roll.toolbar_paint.take()) == Some(true)
         {
@@ -77377,6 +77384,7 @@ mod tests {
     }
 
     include!("ui/v1120_toolbar_paint_tests.rs");
+    include!("ui/v1254_roll_toolbar_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes

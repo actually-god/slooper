@@ -777,10 +777,11 @@ new asset:
   Delete removes. Note placement follows the grid-toolbar **snap** setting
   (off = any sample).
 - **Paint a line of notes** — hold **Shift** and drag with the left button,
-  or right-click the arranger toolbar, enable **Paint notes** in the
-  checklist, and click its pencil icon while the piano roll is open. With
-  the pencil active, drag without Shift. Click it again to return to normal
-  drawing; hiding it also turns the mode off. In either case, the row is
+  or click the **Paint notes** pencil on the piano roll's own toolbar, the
+  icon row above its controls (right-click that row to show or hide its
+  tools). With the pencil active, drag without Shift. Click it again to
+  return to normal drawing; hiding it also turns the mode off. In either
+  case, the row is
   locked to the one you pressed on, and one note lands on every snap step
   the pointer travels across (each note is one step long, at the
   roll's **vel** setting; with snap off the step is a sixteenth). Steps that
