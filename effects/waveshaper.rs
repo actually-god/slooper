@@ -17,16 +17,95 @@ const P_MIX: usize = 10; //  0..1
 const P_OUT: usize = 11; //  0..1.5 post trim
 const P_DC: usize = 12; //  0/1   remove DC from the output
 
+use core::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use level_history::{palette, Rgba};
+
+// A latest-value tap, not a history: preserve the polarity of the largest
+// input in each 20 ms window, alongside its *same-sample* native output.
+// Only the editor thread changes session (odd = open), and only the audio
+// thread writes samples. A close racing a callback can finish a write for
+// the old session; a reopened editor must ignore it.
+#[derive(Default)]
+struct SignalTap {
+    session: AtomicU64,
+    published_session: AtomicU64,
+    samples: AtomicU64,
+}
+
+impl SignalTap {
+    fn set_open(&self, open: bool) {
+        let session = self.session.load(Relaxed);
+        if (session & 1 != 0) != open {
+            self.session.store(session.wrapping_add(1), Relaxed);
+        }
+    }
+
+    fn latest(&self) -> Option<(f32, f32)> {
+        let session = self.session.load(Relaxed);
+        if session & 1 == 0 || self.published_session.load(Acquire) != session {
+            return None;
+        }
+        // Acquire sees the first pair in this session or a later whole pair.
+        // This reader also owns open/close, so no future session can publish
+        // until we return. Both samples travel in one atomic word.
+        let pair = self.samples.load(Relaxed);
+        Some((f32::from_bits(pair as u32), f32::from_bits((pair >> 32) as u32)))
+    }
+}
+
+struct Capture {
+    window: u32,
+    remaining: u32,
+    session: u64,
+    input: f32,
+    output: f32,
+}
+
+impl Capture {
+    fn new(sr: f64) -> Self {
+        let sr = if sr.is_finite() && sr > 0.0 { sr } else { 48_000.0 };
+        let window = ((sr * (f64::from(level_history::BUCKET_MS) / 1000.0)).round() as u32).max(1);
+        Self { window, remaining: window, session: 0, input: 0.0, output: 0.0 }
+    }
+
+    #[inline]
+    fn record(&mut self, tap: &SignalTap, input: f32, output: f32) {
+        let session = tap.session.load(Relaxed);
+        if session & 1 == 0 { return }
+        if self.session != session {
+            self.session = session;
+            self.remaining = self.window;
+        }
+        if self.remaining == self.window || input.abs() > self.input.abs() {
+            self.input = input;
+            self.output = output;
+        }
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            if tap.session.load(Relaxed) == session {
+                let pair = u64::from(self.input.to_bits()) | (u64::from(self.output.to_bits()) << 32);
+                tap.samples.store(pair, Relaxed);
+                tap.published_session.store(session, Release);
+            }
+            self.remaining = self.window;
+        }
+    }
+}
+
 struct St {
     sr: f64,
     // DC remover (one-pole HP ~24 Hz) on the output.
     dc_x: f64,
     dc_y: f64,
+    capture: Capture,
+    signal: SignalTap,
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
-    Box::into_raw(Box::new(St { sr, dc_x: 0.0, dc_y: 0.0 })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(St {
+        sr, dc_x: 0.0, dc_y: 0.0, capture: Capture::new(sr), signal: SignalTap::default(),
+    })) as *mut core::ffi::c_void
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
@@ -52,11 +131,21 @@ fn shape(params: *const f32, x: f64) -> f64 {
     ys[seg] + (ys[seg + 1] - ys[seg]) * f
 }
 
+#[inline]
+fn drive_gain(drive: f64) -> f64 {
+    if drive <= 1.0 { 1.0 } else { drive }
+}
+
 extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const f32) -> f32 {
     if state.is_null() {
         return input;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    // The editor borrows `signal` concurrently. Never borrow all of St
+    // mutably; only the sample callback owns the DC state and capture cursor.
+    let s = state.cast::<St>();
+    let (sr, dc_x, dc_y, capture, signal) = unsafe {
+        ((*s).sr, &mut (*s).dc_x, &mut (*s).dc_y, &mut (*s).capture, &(*s).signal)
+    };
     let drive = unsafe { *params.add(P_DRIVE) } as f64;
     let mix = unsafe { *params.add(P_MIX) } as f64;
     let out = unsafe { *params.add(P_OUT) } as f64;
@@ -64,34 +153,34 @@ extern "C" fn process(state: *mut core::ffi::c_void, input: f32, params: *const 
 
     let x = input as f64;
     if !x.is_finite() {
-        s.dc_x = 0.0;
-        s.dc_y = 0.0;
+        *dc_x = 0.0;
+        *dc_y = 0.0;
+        capture.record(signal, 0.0, 0.0);
         return 0.0;
     }
 
     // Drive into normalized curve space; mix back at a compensating trim
     // so heavy drive does not slam the output.
-    let g = if drive <= 1.0 { 1.0 } else { drive };
+    let g = drive_gain(drive);
     let y = shape(params, (x * g).clamp(-1.0, 1.0));
     let mut o = (x * (1.0 - mix) + y * mix) * out * g.sqrt().recip().min(1.0);
 
     // DC removal: one-pole ~24 Hz highpass ON THE OUTPUT (asymmetric
     // curves bias DC; this drains it). States follow the output signal.
     if dc > 0.5 {
-        let a = (core::f64::consts::TAU * 24.0 / s.sr).min(1.0);
-        let hp = a * s.dc_y + (o - s.dc_x);
-        s.dc_x = o;
-        s.dc_y = hp;
+        let a = (core::f64::consts::TAU * 24.0 / sr).min(1.0);
+        let hp = a * *dc_y + (o - *dc_x);
+        *dc_x = o;
+        *dc_y = hp;
         o = hp;
     } else {
-        s.dc_x = 0.0;
-        s.dc_y = 0.0;
+        *dc_x = 0.0;
+        *dc_y = 0.0;
     }
 
-    if !o.is_finite() {
-        return 0.0;
-    }
-    o.clamp(-4.0, 4.0) as f32
+    let output = if o.is_finite() { o.clamp(-4.0, 4.0) as f32 } else { 0.0 };
+    capture.record(signal, input, output);
+    output
 }
 
 static PARAMS: [EffectParamV1; NPARAMS] = [
@@ -115,15 +204,17 @@ static PARAMS: [EffectParamV1; NPARAMS] = [
 // ---------------------------------------------------------------------------
 struct Gs {
     sel: i32, // interior knot index 0..8 while dragging, -1 idle
+    signal: *const SignalTap, // valid until gui_destroy; the host holds the instance
 }
 
 extern "C" fn gui_create(_sample_rate: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(Gs { sel: -1 })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Gs { sel: -1, signal: core::ptr::null() })) as *mut core::ffi::c_void
 }
 
 extern "C" fn gui_destroy(gs: *mut core::ffi::c_void) {
     if !gs.is_null() {
-        drop(unsafe { Box::from_raw(gs as *mut Gs) });
+        let gs = unsafe { Box::from_raw(gs.cast::<Gs>()) };
+        if let Some(signal) = unsafe { gs.signal.as_ref() } { signal.set_open(false); }
     }
 }
 
@@ -139,7 +230,7 @@ static PRESETS: [(&str, [f32; 9]); 6] = [
 
 extern "C" fn gui_draw(
     gs: *mut core::ffi::c_void,
-    _state: *mut core::ffi::c_void,
+    state: *mut core::ffi::c_void,
     frame: *const GuiFrameV1,
     api: *const GuiApiV1,
 ) {
@@ -147,6 +238,15 @@ extern "C" fn gui_draw(
         return;
     }
     let gs = unsafe { &mut *(gs as *mut Gs) };
+    let signal = if state.is_null() { core::ptr::null() } else {
+        // `addr_of!` does not create a reference covering the audio fields.
+        unsafe { core::ptr::addr_of!((*state.cast::<St>()).signal) }
+    };
+    if signal != gs.signal {
+        if let Some(old) = unsafe { gs.signal.as_ref() } { old.set_open(false); }
+        if let Some(new) = unsafe { signal.as_ref() } { new.set_open(true); }
+        gs.signal = signal;
+    }
     let fr = unsafe { &*frame };
     let api = unsafe { &*api };
     let c = api.ctx;
@@ -177,19 +277,14 @@ extern "C" fn gui_draw(
         }
         (api.line)(c, pad, mid_y, pad + plot_w, mid_y, 1.4, 0.45, 0.5, 0.6, 0.9);
 
-        // curve (sampled through the same knot grid process uses)
-        let mut pts: Vec<f32> = Vec::with_capacity(160);
-        for i in 0..80 {
-            let x = -1.0 + i as f32 / 79.0 * 2.0;
-            let segf = (x + 1.0) * 5.0;
-            let seg = segf.clamp(0.0, 9.999) as usize;
-            let f = segf - seg as f32;
-            let y0 = knot_y(gp, seg);
-            let y1 = knot_y(gp, seg + 1);
-            pts.push(px(x));
-            pts.push(py(y0 + (y1 - y0) * f));
+        // Draw the exact piecewise-linear segments. Sampling across a sharp
+        // knot can cut its corner and leave the live marker off the curve.
+        let mut pts = [0.0; NKK * 2];
+        for (i, xy) in pts.chunks_exact_mut(2).enumerate() {
+            xy[0] = px(-1.0 + i as f32 * 0.2);
+            xy[1] = py(knot_y(gp, i));
         }
-        (api.polyline)(c, pts.as_ptr(), 80, 0, 2.0, 0.35, 0.85, 1.0, 0.95);
+        (api.polyline)(c, pts.as_ptr(), NKK as u32, 0, 2.0, 0.35, 0.85, 1.0, 0.95);
 
         // handles
         for i in 0..9 {
@@ -255,7 +350,43 @@ extern "C" fn gui_draw(
                 }
             }
         }
+        // Paint only: these markers don't participate in hit testing. The
+        // diamond uses the current Drive and curve, while the square stays a
+        // measurement until another audio window completes. Both axes clip
+        // to the existing normalized canvas (including output above unity).
+        let [ir, ig, ib, ia] = INPUT_INK;
+        let [or, og, ob, oa] = OUTPUT_INK;
+        if let Some((input, output)) = unsafe { gs.signal.as_ref() }.and_then(SignalTap::latest) {
+            let raw_drive = gp(P_DRIVE as u32);
+            if raw_drive.is_finite() {
+                let x = (f64::from(input) * drive_gain(f64::from(raw_drive))).clamp(-1.0, 1.0);
+                let params: [f32; 9] = core::array::from_fn(|i| gp(i as u32));
+                let cx = px(x as f32);
+                diamond(api, cx, py(shape(params.as_ptr(), x) as f32), 10.0);
+                let oy = py(output.clamp(-1.0, 1.0));
+                (api.rect_stroke)(c, cx - 4.0, oy - 4.0, 8.0, 8.0, 2.0, or, og, ob, oa);
+            }
+        }
+        let y = mid_y + plot_h * 0.5 + 13.5;
+        let text = c"Input peak on curve";
+        diamond(api, pad + 5.0, y, 4.0);
+        (api.text)(c, pad + 16.0, y, 11.0, 0, ir, ig, ib, ia, text.as_ptr());
+        let right = pad + 32.0 + (api.text_width)(c, 11.0, text.as_ptr());
+        (api.rect_stroke)(c, right, y - 4.0, 8.0, 8.0, 2.0, or, og, ob, oa);
+        (api.text)(c, right + 14.0, y, 11.0, 0, or, og, ob, oa,
+            c"Output at input peak (after mix, trim, DC)".as_ptr());
     }
+}
+
+// Against the actual legacy Wave Shaper canvas / stock dark / stock light
+// panels: input 5.10 / 5.00 / 3.24; output 5.40 / 5.30 / 3.06 (WCAG).
+const INPUT_INK: Rgba = palette::INPUT;
+const OUTPUT_INK: Rgba = palette::OUTPUT;
+
+fn diamond(api: &GuiApiV1, x: f32, y: f32, radius: f32) {
+    let [r, g, b, a] = INPUT_INK;
+    let xy = [x, y - radius, x + radius, y, x, y + radius, x - radius, y];
+    (api.polyline)(api.ctx, xy.as_ptr(), 4, 1, 2.0, r, g, b, a);
 }
 
 /// Knot y at expanded index 0..10 (corner knots fixed at -1/+1).
