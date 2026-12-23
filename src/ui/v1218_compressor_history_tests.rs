@@ -90,7 +90,16 @@ fn path(shapes: &[ClippedShape], legend: &str) -> Option<Vec<Pos2>> {
 
 fn level_at(shapes: &[ClippedShape], y: f32) -> f32 {
     let zero = label(shapes, "0").expect("0 dBFS axis marking").0.center().y;
-    let floor = label(shapes, "-60").expect("-60 dBFS axis marking").0.center().y;
+    // The transfer plot can also label -60 on its x axis. Match only
+    // the history axis gutter, left of the history's time stamps.
+    let left = label(shapes, "3 s ago").unwrap().0.left();
+    let floor = shapes.iter().find_map(|s| match &s.shape {
+        Shape::Text(t) if t.galley.text() == "-60" => {
+            let rect = t.galley.rect.translate(t.pos.to_vec2());
+            (rect.right() < left).then_some(rect.center().y)
+        }
+        _ => None,
+    }).expect("-60 dBFS history axis marking");
     assert!(floor > zero + 65.0, "default history plot is too short");
     -60.0 * (y - zero) / (floor - zero)
 }
@@ -223,4 +232,157 @@ fn v1218_compressor_history_meters_the_selected_key_without_changing_audio() {
     near(latest(&bypass, "Input"), -6.02);
     near(latest(&bypass, "Output"), -6.02);
     assert!(path(&bypass, "Reduction").is_none(), "unity bypass must meter but never show reduction");
+}
+
+struct Transfer {
+    points: Vec<Pos2>,
+    top: f32,
+    bottom: f32,
+}
+
+impl Transfer {
+    fn painted(shapes: &[ClippedShape]) -> Self {
+        let (title, color) = label(shapes, "Transfer").expect("visible compressor transfer curve caption");
+        let points = shapes.iter().find_map(|s| match &s.shape {
+            Shape::Path(p) if p.stroke.color == ColorMode::Solid(color)
+                && p.points.first()?.x <= title.center().x && p.points.last()?.x >= title.center().x => {
+                assert!(p.points.iter().all(|pt| s.clip_rect.contains(*pt)), "clipped transfer curve");
+                Some(p.points.clone())
+            }
+            _ => None,
+        }).expect("painted transfer curve");
+        let top = label(shapes, "+12 dB").expect("transfer output ceiling").0.center().y;
+        let bottom = label(shapes, "-60 dB").expect("transfer output floor").0.center().y;
+        Self { points, top, bottom }
+    }
+
+    fn x(&self, db: f32) -> f32 {
+        self.points[0].x + (self.points.last().unwrap().x - self.points[0].x) * ((db + 60.0) / 72.0)
+    }
+
+    fn db(&self, y: f32) -> f32 { 12.0 - 72.0 * (y - self.top) / (self.bottom - self.top) }
+
+    fn output_db(&self, input_db: f32) -> f32 {
+        let x = self.x(input_db);
+        let i = self.points.partition_point(|p| p.x < x).clamp(1, self.points.len() - 1);
+        let [a, b] = [self.points[i - 1], self.points[i]];
+        self.db(a.y + (b.y - a.y) * ((x - a.x) / (b.x - a.x)))
+    }
+
+    fn dot(&self, shapes: &[ClippedShape]) -> Option<Pos2> {
+        let color = label(shapes, "Input").unwrap().1;
+        shapes.iter().find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.fill == color && (5.0..=9.0).contains(&r.rect.width())
+                && (r.rect.width() - r.rect.height()).abs() < 0.01
+                && (self.x(-60.0)..=self.x(12.0)).contains(&r.rect.center().x) => {
+                assert!(s.clip_rect.contains_rect(r.rect), "clipped detector marker");
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+    }
+}
+
+fn amp(db: f32) -> f32 { 10.0_f32.powf(db / 20.0) }
+
+#[test]
+fn v1222_compressor_painted_transfer_matches_steady_state_audio() {
+    let mut rig = Rig::new("v1222-compressor-law");
+    let shapes = rig.open();
+    let curve = Transfer::painted(&shapes);
+    assert!(label(&shapes, "Now").unwrap().0.right() < curve.x(-60.0), "transfer sits beside history");
+    for name in ["Output dBFS", "Detector dBFS", "Save", "threshold", "mix"] {
+        assert!(label(&shapes, name).is_some(), "missing default editor label: {name}");
+    }
+    let color = label(&shapes, "Transfer").unwrap().1;
+    let dark = egui::Visuals::dark();
+    let light = egui::Visuals::light();
+    for bg in [crate::kit::KIT_BG, dark.panel_fill, dark.window_fill, light.panel_fill, light.window_fill] {
+        assert!(crate::kit::contrast_ratio(color, bg) >= 3.0, "transfer curve against {bg:?}");
+    }
+    let twin = rig.inst.spawn_fresh(rig.inst.editor_desc()).unwrap();
+    for (threshold, ratio, knee, makeup, mix, duck, levels) in [
+        (-30.0, 12.0, 18.0, 2.0, 1.0, 1.0, [-42.0, -21.0, -2.0]),
+        (-30.0, 12.0, 18.0, 1.6, 0.8, 0.55, [-42.0, -21.0, 2.0]),
+        (0.0, 12.0, 18.0, 1.0, 1.0, 1.0, [-10.0, 2.0, 8.0]),
+    ] {
+        for (k, v) in [(0, threshold), (1, ratio), (4, knee), (5, makeup), (6, mix), (8, duck)] {
+            rig.inst.set_param(k, v);
+        }
+        let curve = Transfer::painted(&rig.paint());
+        for db in levels {
+            let measured = feed(&rig.inst, Some(&twin), amp(db), 0.0, 6);
+            near(curve.output_db(db), measured);
+        }
+    }
+}
+
+#[test]
+fn v1222_compressor_controls_reshape_transfer_without_audio() {
+    let mut rig = Rig::new("v1222-compressor-transfer-controls");
+    rig.open();
+    for (k, name, level, dx) in [
+        (0, "threshold", -2.0, -35.0), (1, "ratio", -2.0, -65.0),
+        (4, "knee dB", -14.0, 80.0), (5, "makeup", -45.0, 60.0),
+    ] {
+        crate::fxgui::KIT_PROBE.lock().unwrap().borrow_mut().clear();
+        let before = Transfer::painted(&rig.paint()).output_db(level);
+        let param = rig.inst.param(k);
+        let row = crate::fxgui::KIT_PROBE.lock().unwrap().borrow().iter()
+            .find(|(label, _)| label == name).unwrap().1;
+        let start = Pos2::new(row.left() + 55.0, row.center().y);
+        let end = start + egui::vec2(dx, 0.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut rig.app, &rig.ctx, vec![egui::Event::PointerMoved(start)]);
+        frame(&mut rig.app, &rig.ctx, vec![button(start, true)]);
+        frame(&mut rig.app, &rig.ctx, vec![egui::Event::PointerMoved(end)]);
+        let after = Transfer::painted(&rig.paint()).output_db(level);
+        frame(&mut rig.app, &rig.ctx, vec![button(end, false)]);
+        assert_ne!(rig.inst.param(k), param, "{name} drag missed the slider");
+        assert!((after - before).abs() > 0.8, "{name} did not reshape the curve while held: {before} -> {after} dB");
+        rig.inst.set_param(k, param);
+    }
+}
+
+#[test]
+fn v1222_compressor_dot_tracks_the_smoothed_detector_on_the_curve() {
+    let mut rig = Rig::new("v1222-compressor-detector-dot");
+    let empty = rig.open();
+    assert!(Transfer::painted(&empty).dot(&empty).is_none());
+    rig.inst.set_param(7, 1.0);
+    rig.inst.set_param(3, 100.0);
+    for (key_db, detector_db) in [(-42.0, -42.0), (-6.0, -6.0), (-42.0, -7.71)] {
+        feed(&rig.inst, None, amp(-30.0), amp(key_db), 1);
+        let shapes = rig.paint();
+        let curve = Transfer::painted(&shapes);
+        let dot = curve.dot(&shapes).expect("live detector marker after audio");
+        // After the key drops, the 100 ms follower takes one 20 ms step
+        // toward the new target; neither the raw key nor its held peak
+        // (nor the unrelated program level) should determine this x.
+        assert!((dot.x - curve.x(detector_db)).abs() < 1.0, "detector marker at {dot:?}, expected x for {detector_db} dB");
+        near(curve.db(dot.y), curve.output_db(detector_db));
+    }
+    rig.app.fx_editor = None;
+    let reopened = rig.open();
+    assert!(Transfer::painted(&reopened).dot(&reopened).is_none(), "no stale detector on reopen");
+}
+
+#[test]
+fn v1222_compressor_transfer_stacks_in_a_narrow_editor() {
+    let mut rig = Rig::new("v1222-compressor-transfer-narrow");
+    rig.open();
+    let idx = rig.app.dyn_wins.iter().position(|w| matches!(w.kind, DynKind::Fx(0, 0))).unwrap() + 4;
+    let narrow = [20.0, 20.0, 320.0, 600.0];
+    *win_rect_mut(&mut rig.app, idx) = narrow;
+    rig.app.request_float_rect(idx, narrow);
+    for _ in 0..6 { frame(&mut rig.app, &rig.ctx, vec![]); }
+    let shapes = rig.paint();
+    Transfer::painted(&shapes);
+    let history_end = label(&shapes, "Now").unwrap().0.bottom();
+    let title = label(&shapes, "Transfer").unwrap().0;
+    let detector_axis = label(&shapes, "Detector dBFS").unwrap().0;
+    assert!(history_end < title.top() && title.bottom() < detector_axis.top());
+    assert!(detector_axis.bottom() < label(&shapes, "threshold").unwrap().0.top());
 }
