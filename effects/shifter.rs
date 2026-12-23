@@ -91,7 +91,7 @@ impl Ch {
     }
 }
 
-struct St {
+struct DspState {
     sr: f64,
     l: Ch,
     r: Ch,
@@ -106,17 +106,30 @@ struct St {
     inc_r: f64,
 }
 
+struct St {
+    dsp: DspState,
+    capture: Capture,
+    tap: SpectrumTap,
+}
+
+fn effective_rate(sample_rate: f64) -> f64 {
+    if sample_rate <= 0.0 { 48000.0 } else { sample_rate }
+}
+
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
-    let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     Box::into_raw(Box::new(St {
-        sr,
-        l: Ch::new(),
-        r: Ch::new(),
-        k_sh_l: f64::NAN,
-        k_sh_r: f64::NAN,
-        inc_l: 0.0,
-        inc_r: 0.0,
-    })) as *mut core::ffi::c_void
+        dsp: DspState {
+            sr: effective_rate(sample_rate),
+            l: Ch::new(),
+            r: Ch::new(),
+            k_sh_l: f64::NAN,
+            k_sh_r: f64::NAN,
+            inc_l: 0.0,
+            inc_r: 0.0,
+        },
+        capture: Capture::default(),
+        tap: SpectrumTap::new(),
+    })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
@@ -159,7 +172,10 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let st = state.cast::<St>();
+    // The editor can borrow the atomic tap concurrently, so never take a
+    // mutable reference to the whole instance in the audio callback.
+    let s = unsafe { &mut (*st).dsp };
     let shift = unsafe { *params.add(P_SHIFT) } as f64;
     let fb = unsafe { *params.add(P_FB) } as f64;
     let mix = unsafe { *params.add(P_MIX) } as f64;
@@ -177,10 +193,13 @@ extern "C" fn process_st(
         s.inc_r = core::f64::consts::TAU * shift_r.abs() / s.sr;
     }
 
-    let yl = s.l.run(l as f64, shift, s.inc_l, fb, mix, out);
-    let yr = s.r.run(r as f64, shift_r, s.inc_r, fb, mix, out);
-    unsafe { *out_r = yr as f32 };
-    yl as f32
+    let yl = s.l.run(l as f64, shift, s.inc_l, fb, mix, out) as f32;
+    let yr = s.r.run(r as f64, shift_r, s.inc_r, fb, mix, out) as f32;
+    unsafe {
+        *out_r = yr;
+        (*st).tap.record(&mut (*st).capture, [l, r], [yl, yr]);
+    }
+    yl
 }
 
 static PARAMS: [EffectParamV1; NPARAMS] = [
@@ -241,3 +260,245 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
 }
+
+// ---------------------------------------------------------------------------
+// INPUT / OUTPUT SPECTRUM — inline, above the unchanged auto controls.
+// ---------------------------------------------------------------------------
+
+use core::ffi::{CStr, c_void};
+use core::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}, fence};
+use level_history::{DbPlot, Rgba, palette};
+
+const FFT_N: usize = 4096;
+const BINS: usize = FFT_N / 2 + 1;
+
+// Stereo pairs keep L/R from the same time in one word. The stamp also
+// protects the correspondence between the input and output pairs.
+fn pack_stereo(pair: [f32; 2]) -> u64 {
+    u64::from(pair[0].to_bits()) | (u64::from(pair[1].to_bits()) << 32)
+}
+
+struct PcmWindow {
+    stamp: AtomicU64,
+    session: AtomicU64,
+    frames: Box<[[AtomicU64; 2]]>,
+}
+
+impl PcmWindow {
+    fn new() -> Self {
+        Self {
+            stamp: AtomicU64::new(0), session: AtomicU64::new(0),
+            frames: (0..FFT_N).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Capture { session: u64, pos: usize, stamp: u64 }
+
+struct SpectrumTap {
+    // Odd = editor open. Count both transitions so even close/reopen
+    // between two process calls starts a fresh capture window.
+    session: AtomicU64,
+    latest: AtomicU64,
+    windows: [PcmWindow; 2],
+}
+
+impl SpectrumTap {
+    fn new() -> Self {
+        Self { session: AtomicU64::new(0), latest: AtomicU64::new(0), windows: [PcmWindow::new(), PcmWindow::new()] }
+    }
+
+    fn set_open(&self, open: bool) {
+        let session = self.session.load(Relaxed);
+        if (session & 1 != 0) != open {
+            self.session.store(session.wrapping_add(1), Relaxed);
+        }
+    }
+
+    #[inline]
+    fn record(&self, capture: &mut Capture, input: [f32; 2], output: [f32; 2]) {
+        let session = self.session.load(Relaxed);
+        if session & 1 == 0 { return; }
+        if capture.session != session {
+            capture.session = session;
+            capture.pos = 0;
+        }
+        let stamp = capture.stamp.wrapping_add(1);
+        let window = &self.windows[stamp as usize & 1];
+        if capture.pos == 0 {
+            // Same invalidation/fence protocol as level_history::History:
+            // seeing any replacement data makes the old stamp unreadable.
+            window.stamp.store(0, Relaxed);
+            fence(Release);
+            window.session.store(session, Relaxed);
+        }
+        let frame = &window.frames[capture.pos];
+        frame[0].store(pack_stereo(input), Relaxed);
+        frame[1].store(pack_stereo(output), Relaxed);
+        capture.pos += 1;
+        if capture.pos == FFT_N {
+            // A write racing close belongs to the old session and cannot
+            // surface in the new editor, even if completed after reopening.
+            window.stamp.store(stamp, Release);
+            self.latest.store(stamp, Release);
+            capture.stamp = stamp;
+            capture.pos = 0;
+        }
+    }
+
+    fn copy_latest(&self, after: u64, dst: &mut [[u64; 2]]) -> Option<u64> {
+        let session = self.session.load(Relaxed);
+        let stamp = self.latest.load(Acquire);
+        if session & 1 == 0 || stamp == 0 || stamp == after { return None; }
+        let window = &self.windows[stamp as usize & 1];
+        if window.stamp.load(Acquire) != stamp || window.session.load(Relaxed) != session { return None; }
+        for (dst, src) in dst.iter_mut().zip(&window.frames) {
+            *dst = [src[0].load(Relaxed), src[1].load(Relaxed)];
+        }
+        fence(Acquire);
+        (window.stamp.load(Relaxed) == stamp).then_some(stamp)
+    }
+}
+
+struct SpectrumView {
+    tap: *const SpectrumTap,
+    stamp: u64,
+    pcm: Vec<[u64; 2]>,
+    hann: Vec<f32>,
+    twiddles: Vec<(f32, f32)>,
+    fft: Vec<(f32, f32)>,
+    levels: [Vec<f32>; 2],
+}
+
+impl SpectrumView {
+    fn new() -> Self {
+        let phase = |n: usize| core::f32::consts::TAU * n as f32 / FFT_N as f32;
+        Self {
+            tap: core::ptr::null(), stamp: 0, pcm: vec![[0; 2]; FFT_N],
+            hann: (0..FFT_N).map(|n| 0.5 - 0.5 * phase(n).cos()).collect(),
+            twiddles: (0..FFT_N / 2).map(|n| (-phase(n)).sin_cos()).collect(),
+            fft: vec![(0.0, 0.0); FFT_N], levels: [vec![0.0; BINS], vec![0.0; BINS]],
+        }
+    }
+
+    fn refresh(&mut self, tap: &SpectrumTap) {
+        let Some(stamp) = tap.copy_latest(self.stamp, &mut self.pcm) else { return; };
+        self.stamp = stamp;
+        for (trace, levels) in self.levels.iter_mut().enumerate() {
+            levels.fill(0.0);
+            // Analyze L and R independently, then keep the larger magnitude
+            // at each bin. Summing PCM hides opposite-polarity input and can
+            // also disguise the two shifts set by the Spread control.
+            for bits in [0, 32] {
+                for (i, (frame, &win)) in self.pcm.iter().zip(&self.hann).enumerate() {
+                    let x = f32::from_bits((frame[trace] >> bits) as u32);
+                    let k = i.reverse_bits() >> (usize::BITS - FFT_N.trailing_zeros());
+                    self.fft[k] = (if x.is_finite() { x * win } else { 0.0 }, 0.0);
+                }
+                for stage in 1..=FFT_N.trailing_zeros() {
+                    let size = 1 << stage;
+                    for chunk in self.fft.chunks_exact_mut(size) {
+                        let (even, odd) = chunk.split_at_mut(size / 2);
+                        for (k, (a, b)) in even.iter_mut().zip(odd).enumerate() {
+                            let (sin, cos) = self.twiddles[k * (FFT_N / size)];
+                            let re = b.0 * cos - b.1 * sin;
+                            let im = b.0 * sin + b.1 * cos;
+                            *b = (a.0 - re, a.1 - im);
+                            *a = (a.0 + re, a.1 + im);
+                        }
+                    }
+                }
+                // Periodic Hann gain is 1/2; a real tone splits its energy
+                // between the two signed-frequency bins except at Nyquist.
+                for (k, level) in levels.iter_mut().enumerate().skip(1) {
+                    let (re, im) = self.fft[k];
+                    let gain = if k == FFT_N / 2 { 2.0 } else { 4.0 } / FFT_N as f32;
+                    *level = level.max(re.hypot(im) * gain);
+                }
+            }
+        }
+    }
+}
+
+extern "C" fn viz_create(_sample_rate: f64) -> *mut c_void {
+    Box::into_raw(Box::new(SpectrumView::new())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    let view = unsafe { Box::from_raw(gui.cast::<SpectrumView>()) };
+    // The host retains the instance until this callback returns.
+    if let Some(tap) = unsafe { view.tap.as_ref() } { tap.set_open(false); }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (view, tap, frame, api) = unsafe {
+        (&mut *gui.cast::<SpectrumView>(), &(*state.cast::<St>()).tap, &*frame, &*api)
+    };
+    view.tap = tap;
+    tap.set_open(true);
+
+    let [left, right, top, bottom] = [37.0, frame.width - 12.0, 39.0, frame.height - 24.0];
+    let (w, h) = (right - left, bottom - top);
+    // Mirror master/EQ nominal pitch (meter::SPEC_BAR_PITCH_PX).
+    const PITCH: f32 = 3.0;
+    const MAX_PAIRS: usize = 512;
+    if w < 2.0 * PITCH { return; }
+    let Some(plot) = DbPlot::new([left, top, w, h], [-90.0, 0.0]) else { return; };
+    caption(api, 11.0, 14.0, 0, palette::INPUT, c"Input");
+    let output_x = 27.0 + (api.text_width)(api.ctx, 12.0, c"Input".as_ptr());
+    caption(api, output_x, 14.0, 0, palette::OUTPUT, c"Output");
+    caption(api, right, 14.0, 2, palette::AXIS, c"Max L/R (dBFS)");
+
+    plot.draw_grid(api, [0, 3], palette::GRID);
+    for (i, text) in [c"0", c"-30", c"-60", c"-90"].into_iter().enumerate() {
+        caption(api, left - 7.0, top + h * i as f32 / 3.0, 2, palette::AXIS, text);
+    }
+    let log_pos = |hz: f32| (hz / 20.0).log10() / 3.0;
+    for (hz, label, align) in [(20.0, c"20 Hz", 0), (100.0, c"100", 1), (1000.0, c"1k", 1),
+        (5000.0, c"5k", 1), (20_000.0, c"20 kHz", 2)] {
+        let x = left + w * log_pos(hz);
+        let [r, g, b, a] = palette::GRID;
+        (api.line)(api.ctx, x, bottom, x, bottom + 4.0, 1.0, r, g, b, a);
+        caption(api, x, bottom + 14.0, align, palette::AXIS, label);
+    }
+
+    view.refresh(tap);
+    let count = ((w / (2.0 * PITCH)).floor() as usize).min(MAX_PAIRS);
+    let pitch = w / (2 * count) as f32;
+    // Match create's effective rate when the host hasn't set a rate yet.
+    let sr = effective_rate(frame.sample_rate) as f32;
+    let mut maxima = [[0.0_f32; MAX_PAIRS]; 2];
+    for (maxima, levels) in maxima.iter_mut().zip(&view.levels) {
+        for (k, &level) in levels.iter().enumerate().skip(1) {
+            let hz = (k as f32 / FFT_N as f32) * sr;
+            if !(20.0..=20_000.0).contains(&hz) { continue; }
+            let band = ((log_pos(hz) * count as f32) as usize).min(count - 1);
+            maxima[band] = maxima[band].max(level);
+        }
+    }
+    // Interleave equal-width bars in each band. Strokes preserve the 1 pt
+    // gap; the bridge's filled rectangles impose a 4 pt minimum width.
+    for (trace, (peaks, [r, g, b, a])) in maxima.iter().zip([palette::INPUT, palette::OUTPUT]).enumerate() {
+        for (band, &peak) in peaks[..count].iter().enumerate() {
+            let db = dsp::db(peak);
+            if db <= -90.0 { continue; }
+            let x = left + ((2 * band + trace) as f32 + 0.5) * pitch;
+            let y = plot.transfer_point(0.0, db)[1];
+            (api.line)(api.ctx, x, y, x, bottom, pitch - 1.0, r, g, b, a);
+        }
+    }
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI, want_width: 420.0, want_height: 164.0,
+    create: viz_create, draw: viz_draw, destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 { &VIZ }
