@@ -1,16 +1,7 @@
-//! v1074 (card t_2d212502, UI sweep panels-scroll-b): the SYNTHS picker body
-//! rides the ONE shared `kit::solid_scroll` (law 6, the v1071 chain idiom).
-//! The folder section used to sit below the fixed 340 px list with no bar —
-//! unreachable at the 460 px default open AND at the 240x120 float floor (the
-//! `win_min_size` chain/synths floor). Pins drive the real float through
-//! ui_root: the default open overflows and NOW paints a bar; a tall open fits
-//! and paints NO bar ("no scrollbar when nothing overflows"); at the floor the
-//! two-axis wheel sweep brings EVERY control into the viewport (the path row
-//! with the Rescan-scripts button is ~458 px wide, so that button needs the
-//! HORIZONTAL bar — the v1071 chain add-row case) and the published extent
-//! covers the full natural content. Source split-needle pin: the shared helper
-//! is the only scroll idiom and docked + floating entries both route through
-//! it.
+//! The SYNTHS picker uses one shared `kit::floating_scroll`. Through real
+//! `ui_root` frames, v1074 pins overflow and folder-control reachability
+//! (including horizontal overflow for long paths); v1250 verifies the
+//! floating chrome and walks a long list via wheel and thumb drag.
 use super::tests::{frame, headless_app, test_time};
 use super::*;
 
@@ -42,7 +33,9 @@ fn run_frame(
                 let r = egui::Rect::from_min_max(t.pos + mb.min.to_vec2(), t.pos + mb.max.to_vec2());
                 texts.push((t.galley.text().trim().to_string(), r, cs.clip_rect));
             }
-            egui::epaint::Shape::Rect(r) => rects.push(r.rect),
+            egui::epaint::Shape::Rect(r) if r.fill.a() > 0 => {
+                rects.push(r.rect.intersect(cs.clip_rect));
+            }
             _ => {}
         }
     }
@@ -125,6 +118,10 @@ fn run_with_synth_dir(
         .find(|(t, _, c)| t == "Synthesizers (click binds to this track):" && outer.expand(1.0).contains_rect(*c))
         .map(|(_, g, c)| g.center().clamp(c.min, c.max))
         .expect("synth header galley painted");
+    if wheel_v + wheel_h == 0 {
+        // The shared floating track is intentionally invisible away from its viewport.
+        run_frame(&mut app, &ctx, sz, vec![egui::Event::PointerMoved(anchor)]);
+    }
     for i in 0..(wheel_v + wheel_h) {
         // 1-line steps: a big delta saturates the scroll in ONE frame and the
         // sweep would only ever sample the two ends.
@@ -176,20 +173,19 @@ const VNEEDLES: [&str; 3] = [
     "Add folder\u{2026}",     // folder-section button (v1066)
 ];
 
-/// ACCEPTANCE PIN 1 (polarity pair): the default 460 px open overflows (the
-/// folder block sits below it — v1066's own settle note) and NOW paints a bar;
-/// a tall open fits and paints NO bar ("no scrollbar when nothing overflows").
+/// The minimum-height open overflows, but a tall open with the same short
+/// list fits and must not paint a vertical bar.
 #[test]
 fn v1074_synth_pick_overflow_polarity() {
-    let d = run("v1074def", None, 0, 0);
-    eprintln!("v1074 default: content {:?} viewport {:?} outer {:?} vbars {:?}", d.content, d.viewport, d.outer, d.vbars);
+    let d = run("v1074-overflow", Some([40.0, 40.0, 560.0, 120.0]), 0, 0);
+    eprintln!("v1074 short: content {:?} viewport {:?} outer {:?} vbars {:?}", d.content, d.viewport, d.outer, d.vbars);
     assert!(
         d.content.y > d.viewport.y + 1.0,
-        "default open overflows vertically: {:?} vs {:?}",
+        "short open overflows vertically: {:?} vs {:?}",
         d.content,
         d.viewport
     );
-    assert!(!d.vbars.is_empty(), "the overflowing default open paints a vertical bar");
+    assert!(!d.vbars.is_empty(), "the overflowing short open paints a vertical bar");
     let t = run("v1074tall", Some([40.0, 40.0, 560.0, 760.0]), 0, 0);
     eprintln!("v1074 tall: content {:?} viewport {:?}", t.content, t.viewport);
     assert!(
@@ -273,20 +269,168 @@ fn v1074_synth_pick_floor_reaches_every_control() {
     assert!(shown(&end.texts, "Add folder\u{2026}"), "wheel-to-end lands the folder block");
 }
 
-/// SOURCE pin (law 6, no twin): both entries (floating `synth_pick_window` +
-/// docked `dyn_body`) call the scroll wrapper, and the wrapper rides
-/// `kit::solid_scroll` (never a raw ScrollArea::both / second helper).
+fn fixture_instruments() -> impl Iterator<Item = usize> {
+    0..40
+}
+
+const LAST_FOLDER: &str = "v1250-last-plugin-folder";
+const SYNTH_SCREEN: egui::Vec2 = egui::vec2(1440.0, 853.0);
+
+fn overflow_picker(tag: &str, rect: [f32; 4]) -> (App, egui::Context, egui::Rect) {
+    let mut app = headless_app(tag);
+    app.synth_registry.set_dir_for_layout_test("synths".into());
+    app.vst_scanned = true;
+    app.vst_dirs = vec![LAST_FOLDER.into()];
+    app.vst_note.clear();
+    app.vst_scan = fixture_instruments().map(|i| {
+        let name = format!("Inst {i:02}");
+        crate::vsthost::VstEntry {
+            path: std::path::PathBuf::from(format!("mock-{i}.vst3")),
+            kind: crate::vsthost::VstKind::V3,
+            name,
+            vendor: String::new(),
+            instrument: true,
+            plugin_id: None,
+            error: None,
+        }
+    }).collect();
+    app.synth_pick = Some(0);
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, vec![]);
+    let at = app.dyn_wins.iter().position(|d| d.kind == DynKind::Synths(0)).unwrap();
+    app.dyn_wins[at].rect = rect;
+    app.request_float_rect(4 + at, rect);
+    let mut texts = Vec::new();
+    for _ in 0..5 {
+        texts = run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![]).0;
+    }
+    let w = app.dyn_wins[at].rect;
+    assert!((w[2]-rect[2]).abs() < 2.0 && (w[3]-rect[3]).abs() < 2.0, "picker size: {w:?}");
+    let outer = egui::Rect::from_min_size(egui::pos2(w[0], w[1]), egui::vec2(w[2], w[3]));
+    let view = texts.iter().find(|(s, _, c)| {
+        s == "Synthesizers (click binds to this track):" && outer.expand(1.0).contains_rect(*c)
+    }).expect("picker caption anchors its viewport").2;
+    (app, ctx, view)
+}
+
+fn vertical_chrome(rects: &[egui::Rect], view: egui::Rect) -> Vec<egui::Rect> {
+    let band = view.expand2(egui::vec2(2.0 * crate::kit::SCROLLBAR_W, 1.0));
+    rects.iter().copied().filter(|r| {
+        band.contains_rect(*r) && r.left() >= view.right() - 2.0 * crate::kit::SCROLLBAR_W
+            && r.width() > 0.0 && r.width() <= crate::kit::SCROLLBAR_W + 0.5
+            && r.height() > r.width()
+    }).collect()
+}
+
+fn assert_one_bar(app: &mut App, ctx: &egui::Context, view: egui::Rect) -> egui::Rect {
+    let (_, idle) = run_frame(app, ctx, SYNTH_SCREEN, vec![egui::Event::PointerGone]);
+    assert!(vertical_chrome(&idle, view).is_empty(), "idle vertical chrome must be hidden");
+    // Sample over the list, not just over the outer thumb: both nested axes
+    // reveal their thin tracks here if both own overflowing content.
+    let p = view.left_top() + egui::vec2(view.width() * 0.5, view.height().min(70.0) * 0.5);
+    run_frame(app, ctx, SYNTH_SCREEN, vec![egui::Event::PointerMoved(p)]);
+    let (_, thin) = run_frame(app, ctx, SYNTH_SCREEN, vec![]);
+    let thin = vertical_chrome(&thin, view);
+    assert_eq!(thin.len(), 2, "expected one track and one thumb: {thin:?}, viewport {view:?}");
+    let edge = view.right_center() + egui::vec2(crate::kit::SCROLLBAR_W * 0.5, 0.0);
+    run_frame(app, ctx, SYNTH_SCREEN, vec![egui::Event::PointerMoved(edge)]);
+    let (texts, hot) = run_frame(app, ctx, SYNTH_SCREEN, vec![]);
+    let hot = vertical_chrome(&hot, view);
+    assert_eq!(hot.len(), 2, "expanded track and thumb only: {hot:?}, viewport {view:?}");
+    let bar = hot.iter().max_by(|a, b| a.height().total_cmp(&b.height())).unwrap();
+    assert!((bar.width() - crate::kit::SCROLLBAR_W).abs() < 0.6, "revealed track uses the shared width: {bar:?}");
+    assert!(texts.iter().any(|(s, g, c)| s.starts_with("[rust]  ") && c.contains(g.center())));
+    for (text, galley, clip) in texts.iter().filter(|(_, _, c)| view.expand(1.0).contains_rect(*c)) {
+        let overlap = bar.intersect(galley.intersect(*clip));
+        assert!(!overlap.is_positive(), "track overlaps {text:?}: {bar:?} vs {galley:?} clipped to {clip:?}");
+    }
+    *bar
+}
+
 #[test]
-fn v1074_synth_pick_rides_shared_solid_scroll() {
+fn v1250_synth_pick_one_vertical_bar_at_large_size() {
+    let (mut app, ctx, view) = overflow_picker("v1250-tall", [40.0, 40.0, 560.0, 760.0]);
+    assert_one_bar(&mut app, &ctx, view);
+}
+
+fn visible_rows(texts: &[G], view: egui::Rect, seen: &mut std::collections::BTreeSet<String>) {
+    for (s, g, c) in texts {
+        if view.expand(1.0).contains_rect(*c) && c.contains_rect(*g) {
+            seen.insert(s.clone());
+        }
+    }
+}
+
+fn assert_rows_seen(seen: &std::collections::BTreeSet<String>, app: &App, gesture: &str) {
+    for i in fixture_instruments() {
+        let name = format!("[vst3]  Inst {i:02} — plugin instrument");
+        assert!(seen.contains(&name), "{gesture} never exposed {name:?}");
+    }
+    assert!(seen.contains("[rust]  piano — default"), "{gesture} misses the default row");
+    for stem in app.synth_registry.stems().iter().filter(|s| s.as_str() != "piano") {
+        assert!(seen.contains(&format!("[rust]  {stem}")), "{gesture} misses {stem}");
+    }
+    assert!(seen.contains(LAST_FOLDER) && seen.contains("Add folder…"), "{gesture} misses the folder controls");
+}
+
+#[test]
+fn v1250_synth_pick_floor_wheel_and_thumb_reach_all_rows() {
+    let (mut app, ctx, view) = overflow_picker("v1250-floor", FLOOR);
+    let bar = assert_one_bar(&mut app, &ctx, view);
+    let start = view.center();
+    let (initial, _) = run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![egui::Event::PointerMoved(start)]);
+    let mut seen = std::collections::BTreeSet::new();
+    visible_rows(&initial, view, &mut seen);
+    assert!(!seen.contains(LAST_FOLDER), "fixture must overflow at the floor");
+    for _ in 0..180 {
+        let (t, _) = run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -20.0),
+            phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE,
+        }]);
+        visible_rows(&t, view, &mut seen);
+        if seen.contains(LAST_FOLDER) { break; }
+    }
+    assert_rows_seen(&seen, &app, "wheel");
+
+    let p = bar.center();
+    run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![egui::Event::PointerMoved(p)]);
+    let (tail, rects) = run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![]);
+    let thumb = vertical_chrome(&rects, view).into_iter().find(|r| {
+        bar.expand(0.5).contains_rect(*r) && r.height() < bar.height() - 1.0
+    }).expect("visible thumb at the bottom").center();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+    };
+    seen.clear();
+    visible_rows(&tail, view, &mut seen);
+    run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![egui::Event::PointerMoved(thumb)]);
+    run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![button(thumb, true)]);
+    let mut end = thumb;
+    // Walk the actual grab area at sub-point intervals: at the minimum
+    // height, dragging one point can scroll several pixels of content.
+    while end.y > bar.top() - 2.0 {
+        end.y -= 0.5;
+        let (t, _) = run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![egui::Event::PointerMoved(end)]);
+        visible_rows(&t, view, &mut seen);
+    }
+    run_frame(&mut app, &ctx, SYNTH_SCREEN, vec![button(end, false)]);
+    assert_rows_seen(&seen, &app, "thumb drag");
+}
+
+/// Completeness: the float and dock both use the shared kit wrapper once;
+/// neither the instrument rows nor the folder block create a second owner.
+#[test]
+fn v1250_synth_pick_scroll_owner_completeness_audit() {
     let src = include_str!("../ui.rs");
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     let s = prod.find(concat!("fn synth_pick_", "scrolled(")).expect("wrapper");
-    let e = prod.find(concat!("fn synth_pick_", "body(")).expect("body");
-    assert!(s < e);
-    let wrap = &prod[s..e];
-    let active = |t: &str, n: &str| t.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(n));
-    assert!(active(wrap, "crate::kit::solid_scroll("), "wrapper rides the shared helper");
-    assert!(!active(wrap, "egui::ScrollArea::"), "no twin ScrollArea in the wrapper");
+    let e = prod.find(concat!("fn plugin_folders_", "block(")).expect("folder block");
+    let end = prod[e..].find("\nfn grid_toolbar(").map(|n| e + n).expect("end of folder block");
+    let active = |t: &str, n: &str| t.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(n)).count();
+    let shared = concat!("kit::floating_", "scroll(");
+    assert_eq!(active(&prod[s..e], shared), 1, "picker must have a single scroll owner");
+    assert_eq!(active(&prod[e..end], shared), 0, "folder block must not own scroll");
+    assert_eq!(active(&prod[s..end], concat!("egui::", "ScrollArea::")), 0, "use the shared kit");
     assert_eq!(
         prod.matches(concat!("synth_pick_", "scrolled(ui, app, ")).count(),
         2,

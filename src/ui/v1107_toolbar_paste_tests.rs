@@ -27,14 +27,8 @@ fn v1107_toolbar_paste_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui:
     icon
 }
 
-fn v1107_toolbar_paste_open_picker(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button painted");
-    v1101_toolbar_click(app, ctx, tools.center(), egui::PointerButton::Primary);
-    frame(app, ctx, vec![]);
-}
-
 fn v1107_toolbar_paste_toggle(app: &mut App, ctx: &egui::Context) {
-    let row = painted_text_rect(ctx, app, "Paste").expect("Tools offers an independent Paste checkbox");
+    let row = painted_text_rect(ctx, app, "Paste").expect("Picker offers an independent Paste checkbox");
     v1101_toolbar_click(app, ctx, row.center(), egui::PointerButton::Primary);
 }
 
@@ -49,9 +43,9 @@ fn v1107_toolbar_paste_preserves_group_offsets() {
     app.last_click_track = Some(2);
     app.backend.engine.seek_to(144_000);
 
-    v1107_toolbar_paste_open_picker(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1107_toolbar_paste_toggle(&mut app, &ctx);
-    v1107_toolbar_paste_open_picker(&mut app, &ctx); // same Tools anchor closes the checklist
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let (icon, disabled) = v1107_toolbar_paste_icon(&mut app, &ctx).expect("Paste icon shown");
     assert!(!disabled, "a copied group makes Paste available");
     v1101_toolbar_click(&mut app, &ctx, icon.center(), egui::PointerButton::Primary);
@@ -68,9 +62,9 @@ fn v1107_toolbar_paste_preserves_group_offsets() {
 #[test]
 fn v1107_toolbar_paste_explains_empty_clipboard() {
     let (mut app, ctx) = v1101_toolbar_app("v1107-empty-paste");
-    v1107_toolbar_paste_open_picker(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1107_toolbar_paste_toggle(&mut app, &ctx);
-    v1107_toolbar_paste_open_picker(&mut app, &ctx); // close checklist before interacting with icon
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let (icon, disabled) = v1107_toolbar_paste_icon(&mut app, &ctx).expect("disabled Paste icon shown");
     assert!(disabled, "empty clipboard must disable Paste");
     let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["clipboard is empty"]);
@@ -88,7 +82,7 @@ fn v1107_toolbar_paste_picker_only_changes_visibility() {
     frame_keys(&mut app, &ctx, vec![egui::Event::Copy]);
     assert!(app.clipboard.is_some());
     assert!(v1107_toolbar_paste_icon(&mut app, &ctx).is_none(), "Paste is opt-in");
-    v1107_toolbar_paste_open_picker(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1107_toolbar_paste_toggle(&mut app, &ctx);
     assert!(v1107_toolbar_paste_icon(&mut app, &ctx).is_some());
     assert_eq!(app.status, "Toolbar: Paste shown");
@@ -100,7 +94,7 @@ fn v1107_toolbar_paste_picker_only_changes_visibility() {
     assert_eq!(app.arr.tracks[0].lanes[0].clips.len(), 1);
     assert_eq!(app.sel_clips, [(0, 0, 0)]);
 
-    v1107_toolbar_paste_open_picker(&mut app, &ctx); // dismiss popup, then use the real winit Paste event
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     app.last_click_track = Some(2);
     frame_keys(&mut app, &ctx, vec![egui::Event::Paste(String::new())]);
     assert_eq!(app.sel_clips, [(2, 0, 0)]);

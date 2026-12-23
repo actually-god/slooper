@@ -36,9 +36,9 @@ fn v1181_minimum_window_keeps_arrangement_usable() {
     }
     let mut out = frame_at(&mut app, &ctx, MINIMUM, vec![]);
     out.textures_delta.clear();
-    let tools = out.shapes.iter().find_map(|s| {
+    let toolbar = out.shapes.iter().find_map(|s| {
         let egui::Shape::Text(text) = &s.shape else { return None };
-        if text.galley.text() != "Tools" || text.galley.elided {
+        if text.galley.text() != "Automation" || text.galley.elided {
             return None;
         }
         let bounds = text.galley.rect.translate(text.pos.to_vec2());
@@ -49,16 +49,16 @@ fn v1181_minimum_window_keeps_arrangement_usable() {
     let right_edge = app.dock_rects[3][0];
     assert!(right_edge - left_edge >= 152.0 && grid.width() >= 128.0 && grid.height() >= 40.0,
         "stock docks must leave a usable timeline, got {grid:?}; docks={:?}", &app.dock_rects[..5]);
-    let tools = tools.expect("the arrangement Tools label is visible, not clipped");
-    assert!(tools.x >= grid.left() && tools.x <= grid.right() && tools.y < grid.top());
+    let toolbar = toolbar.expect("the arrangement toolbar is visible, not clipped");
+    assert!(toolbar.x >= grid.left() && toolbar.x <= grid.right() && toolbar.y < grid.top());
     let master = (4..win_count(&app)).find(|&i| win_title(&app, i) == "MASTER OUT").expect("stock master dock");
     for i in [0, 1, 2, 3, master] {
         let [_, _, w, h] = app.dock_rects[i];
         assert!(win_visible(&app, i) && is_docked(&app, i) && w >= 32.0 && h >= 32.0,
             "each stock dock stays open and laid out: {} = {:?}", win_title(&app, i), app.dock_rects[i]);
     }
-    click(&mut app, &ctx, MINIMUM, tools, egui::PointerButton::Primary);
-    assert!(egui::Popup::is_id_open(&ctx, egui::Id::new("main_toolbar_tool_picker")), "Tools opens by click");
+    click(&mut app, &ctx, MINIMUM, toolbar, egui::PointerButton::Secondary);
+    assert!(egui::Popup::is_id_open(&ctx, egui::Id::new("main_toolbar_tool_picker")), "the visible toolbar opens its picker by right-click");
     click(&mut app, &ctx, MINIMUM, egui::pos2(grid.left() - 30.0, grid.top()), egui::PointerButton::Primary);
     let first_lane = app.lane_rects.iter().find(|(lane, _)| *lane == (0, 0)).unwrap().1.intersect(app.grid_vis);
     assert!(first_lane.is_positive(), "first timeline lane actually intersects the visible grid");

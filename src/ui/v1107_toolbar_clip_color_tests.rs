@@ -79,9 +79,9 @@ fn v1137_toolbar_paste_then_color_only_the_new_clip() {
     let (mut app, ctx) = v1101_toolbar_app("v1137-paste-color");
     frame_keys(&mut app, &ctx, vec![egui::Event::Copy]);
     app.last_click_track = Some(1);
-    v1107_toolbar_paste_open_picker(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1107_toolbar_paste_toggle(&mut app, &ctx);
-    v1107_toolbar_paste_open_picker(&mut app, &ctx); // dismiss Tools
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let (paste, disabled) = v1107_toolbar_paste_icon(&mut app, &ctx).expect("Paste shown");
     assert!(!disabled);
     v1107_click(&mut app, &ctx, paste.center(), Primary);

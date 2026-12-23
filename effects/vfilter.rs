@@ -14,6 +14,10 @@
 // so the loader flags this script sidechain-capable and the picker shows.
 include!("effect_api.rs");
 
+use core::ffi::{c_void, CStr};
+use level_history::{DbPlot, History, PeakCapture, Peaks, Rgba};
+use level_history::palette::{rgb, AXIS, GRID, INPUT as RESPONSE};
+
 const NPARAMS: usize = 11;
 const P_MODE: usize = 0; //  0 LP, 1 BP, 2 HP, 3 notch
 const P_CUT: usize = 1; //   20..18000 Hz
@@ -43,23 +47,33 @@ struct St {
     k_rel: f32,
 }
 
+struct Filter {
+    dsp: St,
+    capture: PeakCapture,
+    history: History,
+}
+
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
-    Box::into_raw(Box::new(St {
-        sr,
-        s1: Stage { vl: 0.0, vb: 0.0 },
-        s2: Stage { vl: 0.0, vb: 0.0 },
-        env: 0.0,
-        c_att: dsp::one_pole_ms(1.0, sr),
-        c_rel: dsp::one_pole_ms(120.0, sr),
-        k_att: 1.0,
-        k_rel: 120.0,
-    })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Filter {
+        dsp: St {
+            sr,
+            s1: Stage { vl: 0.0, vb: 0.0 },
+            s2: Stage { vl: 0.0, vb: 0.0 },
+            env: 0.0,
+            c_att: dsp::one_pole_ms(1.0, sr),
+            c_rel: dsp::one_pole_ms(120.0, sr),
+            k_att: 1.0,
+            k_rel: 120.0,
+        },
+        capture: PeakCapture::new(sr),
+        history: History::new(),
+    })).cast()
 }
 
 extern "C" fn destroy(state: *mut core::ffi::c_void) {
     if !state.is_null() {
-        drop(unsafe { Box::from_raw(state as *mut St) });
+        drop(unsafe { Box::from_raw(state.cast::<Filter>()) });
     }
 }
 
@@ -105,11 +119,34 @@ extern "C" fn process_sc(
     run(state, input, params, sc)
 }
 
+#[inline]
+fn feedback_q(res: f64, two: bool) -> f64 {
+    // The cascade caps resonance lower than a single stage.
+    res * if two { 0.85 } else { 0.97 }
+}
+
+#[inline]
+fn effective_cutoff(cut: f64, env_amt: f64, env: f64, sr: f64) -> f64 {
+    let mut fc = cut;
+    if env_amt > 0.0 {
+        fc = cut * (1.0 + env * env_amt * 9.0);
+    }
+    fc.min(0.45 * sr)
+}
+
+#[inline]
+fn frequency_coeff(fc: f64, sr: f64) -> f64 {
+    (core::f64::consts::PI * fc / sr).sin()
+}
+
 fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -> f32 {
     if state.is_null() {
         return input;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let state = state.cast::<Filter>();
+    // The editor may hold a reference to the history; borrow only the
+    // disjoint audio fields mutably. DSP never reads the capture.
+    let (s, capture, history) = unsafe { (&mut (*state).dsp, &mut (*state).capture, &(*state).history) };
     let mode = (unsafe { *params.add(P_MODE) } as f64).round() as i32;
     let cut = unsafe { *params.add(P_CUT) } as f64;
     let res = unsafe { *params.add(P_RES) } as f64;
@@ -126,6 +163,7 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
         s.s1 = Stage { vl: 0.0, vb: 0.0 };
         s.s2 = Stage { vl: 0.0, vb: 0.0 };
         s.env = 0.0;
+        capture.record(history, Peaks::default);
         return 0.0;
     }
 
@@ -157,16 +195,8 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
 
     // Drive into a soft saturator so resonance peaks stay bounded.
     let mut x = (xi * drive).tanh();
-    // resonance -> filter q in [0, 0.99]; 24 dB mode caps q lower so the
-    // cascade never self-oscillates hot.
-    let q = res * if two { 0.85 } else { 0.97 };
-
-    // Cutoff, pushed by the envelope (wah).
-    let mut fc = cut;
-    if env_amt > 0.0 {
-        fc = cut * (1.0 + s.env * env_amt * 9.0);
-    }
-    let f = (core::f64::consts::PI * fc.min(0.45 * s.sr) / s.sr).sin();
+    let q = feedback_q(res, two);
+    let f = frequency_coeff(effective_cutoff(cut, env_amt, s.env, s.sr), s.sr);
 
     x = svf(&mut s.s1, x, f, q, mode);
     if two {
@@ -174,6 +204,9 @@ fn run(state: *mut core::ffi::c_void, input: f32, params: *const f32, sc: f32) -
     }
     // mode's LP/BP/HP gains differ a lot in level; keep it musical.
     let o = (xi * (1.0 - mix) + x * mix) * out;
+    // This is the actual detector envelope, not the input or raw key.
+    // Use the helper's first linear-amplitude lane for the follower peak.
+    capture.record(history, || Peaks { input: s.env as f32, ..Peaks::default() });
     if !o.is_finite() {
         return 0.0;
     }
@@ -269,4 +302,172 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {
 #[no_mangle]
 pub extern "C" fn slooper_effect_info_v4() -> *const EffectInfoV4 {
     &DESC4
+}
+
+// Violet distinguishes the detector from the response. WCAG ratios against
+// the canvas / stock dark window / stock light window: 4.89/4.69/3.46.
+const FOLLOWER: Rgba = rgb(157, 117, 190);
+
+extern "C" fn viz_create(_sr: f64) -> *mut c_void {
+    Box::into_raw(Box::new(core::ptr::null::<History>())).cast()
+}
+
+extern "C" fn viz_destroy(gui: *mut c_void) {
+    // The bridge holds the audio instance alive until destroy returns.
+    let history = *unsafe { Box::from_raw(gui.cast::<*const History>()) };
+    if let Some(history) = unsafe { history.as_ref() } {
+        history.set_open(false);
+    }
+}
+
+fn caption(api: &GuiApiV1, x: f32, y: f32, align: u32, [r, g, b, a]: Rgba, text: &CStr) {
+    (api.text)(api.ctx, x, y, 12.0, align, r, g, b, a, text.as_ptr());
+}
+
+struct Response {
+    f: f64,
+    damping: f64,
+    mode: i32,
+    two: bool,
+    wet: f64,
+    dry: f64,
+}
+
+impl Response {
+    fn db_at(&self, omega: f64) -> f32 {
+        // Z-transform of svf's update order, z = exp(i*omega). After
+        // multiplying numerator and denominator by z, the shared
+        // denominator is z + (1-d*f)/z + f*f + d*f - 2. Keep phase
+        // through the cascade and dry sum; adding magnitudes would hide
+        // cancellation in the parallel mix. The tanh slope at zero is 1.
+        let (sin, cos) = omega.sin_cos();
+        let dc = cos - 1.0;
+        let f2 = self.f * self.f;
+        let df = self.damping * self.f;
+        let dr = f2 + (2.0 - df) * dc;
+        let di = df * sin;
+        let (nr, ni) = match self.mode {
+            0 => (f2, 0.0),                        // LP: f*f
+            1 => (self.f * dc, self.f * sin),       // BP: f*(z-1)
+            2 => (2.0 * dc, 0.0),                  // HP: (z-1)^2/z
+            _ => (f2 + 2.0 * dc, 0.0),             // notch: LP + HP
+        };
+        let den = dr * dr + di * di;
+        let mut re = (nr * dr + ni * di) / den;
+        let mut im = (ni * dr - nr * di) / den;
+        if self.two {
+            (re, im) = (re * re - im * im, 2.0 * re * im);
+        }
+        dsp::db((self.dry + self.wet * re).hypot(self.wet * im) as f32)
+    }
+}
+
+extern "C" fn viz_draw(gui: *mut c_void, state: *mut c_void, frame: *const GuiFrameV1, api: *const GuiApiV1) {
+    if state.is_null() { return; }
+    let (history, frame, api) = unsafe { (&(*state.cast::<Filter>()).history, &*frame, &*api) };
+    unsafe { *gui.cast::<*const History>() = history; }
+    history.set_open(true);
+
+    let (left, right) = (42.0, frame.width - 12.0);
+    let (top, bottom) = (48.0, 132.0);
+    let (meter_top, meter_bottom) = (183.0, frame.height - 22.0);
+    if right - left < 150.0 || meter_bottom <= meter_top { return; }
+    let sr = if frame.sample_rate > 0.0 { frame.sample_rate } else { 48_000.0 };
+    let max_hz = (sr * 0.5).min(20_000.0);
+    if max_hz < 200.0 { return; }
+    let span = (max_hz / 20.0).ln();
+    let x_at = |hz: f64| left + (right - left) * ((hz / 20.0).ln() / span) as f32;
+    let y_at = |db: f32| top + (bottom - top) * ((24.0 - db) / 72.0).clamp(0.0, 1.0);
+    let p = |k| f64::from((api.get_param)(api.ctx, k as u32));
+    let frames = history.snapshot();
+    // Visualize a frozen small-signal response at the most recent 20 ms
+    // follower peak. Live control values still take effect between blocks.
+    let env = frames.last().map_or(0.0, |p| f64::from(p.input));
+    let fc = effective_cutoff(p(P_CUT), p(P_ENV), env, sr);
+    let two = p(P_SLOPE) > 0.5;
+    let mix = p(P_MIX);
+    let out = p(P_OUT);
+    let response = Response {
+        f: frequency_coeff(fc, sr),
+        damping: 1.0 - feedback_q(p(P_RES), two),
+        mode: p(P_MODE).round() as i32,
+        two,
+        wet: p(P_DRIVE) * mix * out,
+        dry: (1.0 - mix) * out,
+    };
+
+    caption(api, 10.0, 14.0, 0, RESPONSE, c"Filter response");
+    caption(api, 10.0, 32.0, 0, AXIS, c"dB (small signal)");
+    if let Ok(text) = std::ffi::CString::new(format!("Cutoff {fc:.0} Hz")) {
+        caption(api, right, 14.0, 2, RESPONSE, &text);
+    }
+    if let Some(grid) = DbPlot::new([left, top, right - left, bottom - top], [-48.0, 24.0]) {
+        grid.draw_grid(api, [0, 3], GRID);
+    }
+    for (db, text) in [(24.0, c"+24"), (0.0, c"0 dB"), (-24.0, c"-24"), (-48.0, c"-48")] {
+        caption(api, left - 7.0, y_at(db), 2, AXIS, text);
+    }
+    let [r, g, b, a] = GRID;
+    for (hz, text, align) in [(20.0, c"20", 0), (200.0, c"200", 1), (2000.0, c"2k", 1)] {
+        if hz > 20.0 && x_at(hz) > right - 48.0 { continue; }
+        let x = x_at(hz);
+        (api.line)(api.ctx, x, top, x, bottom, 1.0, r, g, b, a);
+        caption(api, x, bottom + 12.0, align, AXIS, text);
+    }
+    (api.line)(api.ctx, right, top, right, bottom, 1.0, r, g, b, a);
+    if max_hz == 20_000.0 {
+        caption(api, right, bottom + 12.0, 2, AXIS, c"20k Hz");
+    } else if let Ok(text) = std::ffi::CString::new(format!("{max_hz:.0} Hz")) {
+        caption(api, right, bottom + 12.0, 2, AXIS, &text);
+    }
+    let [r, g, b, a] = RESPONSE;
+    if (20.0..=max_hz).contains(&fc) {
+        let x = x_at(fc);
+        let mut y = top;
+        while y < bottom {
+            (api.line)(api.ctx, x, y, x, (y + 4.0).min(bottom), 1.0, r, g, b, a);
+            y += 8.0;
+        }
+    }
+    const POINTS: usize = 161;
+    let mut xy = [0.0; POINTS * 2];
+    for (i, point) in xy.chunks_exact_mut(2).enumerate() {
+        let frac = i as f64 / (POINTS - 1) as f64;
+        let hz = 20.0 * (span * frac).exp();
+        point[0] = left + (right - left) * frac as f32;
+        point[1] = y_at(response.db_at(core::f64::consts::TAU * hz / sr));
+    }
+    (api.polyline)(api.ctx, xy.as_ptr(), POINTS as u32, 0, 1.4, r, g, b, a);
+
+    let key = p(P_EXT_SC);
+    let source = if key >= 1.0 { c"Follower (SC key)" }
+        else if key > 0.0 { c"Follower (SC blend)" } else { c"Follower (input)" };
+    caption(api, 10.0, 169.0, 0, FOLLOWER, source);
+    if frames.is_empty() {
+        caption(api, right, 169.0, 2, AXIS, c"No audio yet");
+    } else if let Ok(text) = std::ffi::CString::new(format!("{:.1} dBFS", dsp::db(env as f32))) {
+        caption(api, right, 169.0, 2, FOLLOWER, &text);
+    }
+    if let Some(meter) = DbPlot::new([left, meter_top, right - left, meter_bottom - meter_top], [-60.0, 0.0]) {
+        meter.draw_grid(api, [3, 2], GRID);
+        meter.draw_history(api, &frames, [Some(FOLLOWER), None, None, None]);
+    }
+    caption(api, left - 7.0, meter_top, 2, AXIS, c"0");
+    caption(api, left - 7.0, meter_bottom, 2, AXIS, c"-60");
+    caption(api, left, meter_bottom + 12.0, 0, AXIS, c"3 s ago");
+    caption(api, right, meter_bottom + 12.0, 2, AXIS, c"Now");
+}
+
+static VIZ: EffectGuiV1 = EffectGuiV1 {
+    abi: SLOOPER_EFFECT_GUI_ABI,
+    want_width: 420.0,
+    want_height: 244.0,
+    create: viz_create,
+    draw: viz_draw,
+    destroy: viz_destroy,
+};
+
+#[no_mangle]
+pub extern "C" fn slooper_effect_viz() -> *const EffectGuiV1 {
+    &VIZ
 }

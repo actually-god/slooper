@@ -27,14 +27,11 @@ fn v1128_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, bool, b
 }
 
 fn v1128_toggle_pick(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-    let row = painted_text_rect(ctx, app, "Add child lane").expect("Tools has an Add child lane row");
+    open_arranger_tool_picker(app, ctx);
+    let row = painted_text_rect(ctx, app, "Add child lane").expect("Picker has an Add child lane row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 #[test]

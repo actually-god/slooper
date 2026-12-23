@@ -36,14 +36,11 @@ fn v1130_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, bool, b
 }
 
 fn v1130_toggle_picker(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-    let row = painted_text_rect(ctx, app, "Remove child lane").expect("Tools row for Remove child lane");
+    open_arranger_tool_picker(app, ctx);
+    let row = painted_text_rect(ctx, app, "Remove child lane").expect("Checklist row for Remove child lane");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 #[test]
