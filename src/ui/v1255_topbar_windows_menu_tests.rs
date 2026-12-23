@@ -26,7 +26,7 @@ const ENTRIES: [&str; 11] = [
 fn topbar_blank(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
     frame(app, ctx, vec![]);
     frame(app, ctx, vec![]);
-    let bar = egui::containers::panel::PanelState::load(&ctx, egui::Id::new("topbar"))
+    let bar = egui::containers::panel::PanelState::load(ctx, egui::Id::new("topbar"))
         .expect("painted top panel")
         .outer_rect;
     egui::pos2(bar.right() - 2.0, bar.top() + 2.0)
