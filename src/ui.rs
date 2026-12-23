@@ -29646,7 +29646,7 @@ impl App {
         // bpm box paints; if it stops painting (narrow window, different
         // chrome) the swallow zone must vanish with it instead of eating
         // right-presses over stale coordinates forever.
-        let bpm_rect = self.bpm_rect.take();
+        let bpm_rect = self.bpm_rect.take().filter(|r| ui.rect_contains_pointer(*r));
         let mut rmb_bpm: Option<egui::Pos2> = None;
         // While the pointer sits over an open piano-roll canvas its
         // ctrl/alt-wheel gestures belong to the ROLL (time / row zoom) —
@@ -30573,7 +30573,7 @@ const STATUS_TTL_S: f64 = 12.0;
 const STATUS_FADE_FLOOR: f32 = 0.15;
 
 fn top_bar(ui: &mut egui::Ui, app: &mut App) {
-    egui::Panel::top("topbar")
+    let bar = egui::Panel::top("topbar")
         .exact_size(TOPBAR_H)
         .show(ui, |ui| {
             let footprints = app.mix_geom.protected.begin(ui);
@@ -30801,7 +30801,8 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     )
                     .on_hover_text(
                         "Metronome start/stop: ticks the grid at the playhead \
-                     without moving it (never recorded). M also toggles it.",
+                     without moving it (never recorded). M also toggles it. \
+                     Right-click the header for dock corners.",
                     );
                 if metro_btn.clicked() {
                     // v182: ONE seam for both entry points (button AND the
@@ -30832,7 +30833,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     let wresp = ui
                         .button("Windows")
                         .on_hover_text(
-                            "Show / hide / re-dock any window; layout actions; dock corner priority.",
+                            "Show / hide / re-dock any window; layout actions.",
                         );
                     // v47: CloseOnClickOutside, NOT the menu default — the
                     // layout-name box is a TextEdit, and CloseOnClick would
@@ -31034,24 +31035,6 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 reset_window_layout(app);
                                 ui.close();
                             }
-                            ui.separator();
-                            // v299 (DOCK-CORNERS): per-corner priority —
-                            // which of the two meeting strips runs
-                            // corner-to-corner where the docks overlap.
-                            // The 2x2 grid MIRRORS the screen corners
-                            // (TL/TR on top, BL/BR below). Each corner is a
-                            // segmented two-button toggle (NOT a ComboBox —
-                            // a nested dropdown would close this popup; see
-                            // corner_toggle).
-                            ui.label(RichText::new("dock corners").weak());
-                            ui.horizontal(|ui| {
-                                corner_toggle(ui, app, 0);
-                                corner_toggle(ui, app, 1);
-                            });
-                            ui.horizontal(|ui| {
-                                corner_toggle(ui, app, 2);
-                                corner_toggle(ui, app, 3);
-                            });
                         });
                     // v182 (TS-026): the More… hub carries what the narrow
                     // tiers folded away — grid controls always (fold tier),
@@ -31161,6 +31144,31 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                 }
             });
             app.mix_geom.protected.record(ui, footprints);
+        }).response;
+
+    // v1242: use the whole painted panel, not a click-sensing overlay
+    // over its children. The layer-aware test also yields to windows and
+    // menus above the bar. The BPM field keeps its tempo automation menu.
+    let open = ui.rect_contains_pointer(bar.rect)
+        && ui.input(|i| {
+            i.pointer.button_clicked(egui::PointerButton::Secondary)
+                && i.pointer.interact_pos().is_some_and(|p| !app.bpm_rect.is_some_and(|r| r.contains(p)))
+        });
+    egui::Popup::menu(&bar)
+        .at_pointer_fixed()
+        .open_memory(open.then_some(egui::SetOpenCommand::Bool(true)))
+        .close_behavior(if open {
+            // This secondary click opens or re-anchors the popup; don't
+            // also treat it as an outside click on the old position.
+            egui::PopupCloseBehavior::IgnoreClicks
+        } else {
+            egui::PopupCloseBehavior::CloseOnClickOutside
+        })
+        .show(|ui| {
+            ui.label(RichText::new("dock corners").weak());
+            for corner in 0..CORNER_MEET.len() {
+                corner_toggle(ui, app, corner);
+            }
         });
 }
 
@@ -33585,14 +33593,11 @@ fn snap_zone(vp: egui::Rect, pt: egui::Pos2) -> Option<i16> {
     }
 }
 
-/// Per-corner pairs of competing dock edges, shared by the toggle and
-/// corner map. Indices refer to `CORNER_EDGE_NAME`.
+/// Per-corner pairs of competing dock edges, used by layout and menu.
+/// Indices refer to `CORNER_EDGE_NAME`.
 const CORNER_MEET: [(i16, i16); 4] = [(0, 3), (1, 3), (0, 2), (1, 2)];
 const CORNER_EDGE_NAME: [&str; 4] = ["left", "right", "bottom", "top"];
 const CORNER_TAG: [&str; 4] = ["TL", "TR", "BL", "BR"];
-/// One-letter owner tag for the corner map chips: the map labels each
-/// corner with WHO wins it; single letters stay inside the bundled fonts.
-const CORNER_INITIAL: [&str; 4] = ["L", "R", "B", "T"];
 
 /// v299 (DOCK-CORNERS): the order `side_frames` reserves the four dock
 /// edges in, derived from `SideWins::corners`. An edge reserved EARLIER
@@ -34178,8 +34183,7 @@ fn reset_window_layout(app: &mut App) {
 /// (egui 0.36 `clicked_elsewhere()` sees the fresh dropdown's higher
 /// layer and trips the parent's close), so the pick must use the
 /// in-popup button family — the checkbox/action idiom this popup already
-/// uses. v72 status echo + save_config: the existing window-layout-area
-/// idioms, no new chrome.
+/// uses. Keep the v72 status echo and save_config path.
 fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
     // Edges meeting at each corner: TL=(L,T) TR=(R,T) BL=(L,B) BR=(R,B).
     // (Tables: CORNER_MEET / CORNER_EDGE_NAME / CORNER_TAG — one home.)
@@ -34228,123 +34232,6 @@ fn corner_toggle(ui: &mut egui::Ui, app: &mut App, corner: usize) {
             }
         }
     });
-}
-
-/// v419: is any part of `chip` covered by a floating window? Probes the
-/// centre + four corners with `layer_id_at` (the v385 wheel-gate layer
-/// semantics): a `Order::Middle` layer at any probe = a window sits on
-/// top of the chip there. Exposed corners are untouched.
-fn corner_chip_covered(ctx: &egui::Context, chip: egui::Rect) -> bool {
-    [
-        chip.center(),
-        chip.left_top(),
-        chip.right_top(),
-        chip.left_bottom(),
-        chip.right_bottom(),
-    ]
-    .iter()
-    .any(|&q| {
-        ctx.layer_id_at(q)
-            .is_some_and(|l| l.order == egui::Order::Middle)
-    })
-}
-
-/// v344 (DOCK-CORNERS discoverability, card t_fee57d58): the corner map —
-/// one chip at each corner of the dock band labelling WHO wins that
-/// corner. The label is the EFFECTIVE owner (`corner_owner_at`, the ONE
-/// home the ghost, the landing and the popup readout share), so the map
-/// can never disagree with the layout; a pinwheel-fallback corner
-/// discloses itself in the hover (the fallback stays honest, never
-/// silent). PAINT + HOVER only: the chip claims NO click (the window
-/// header underneath keeps its drag — pinned), so the dock geometry is
-/// untouched (doctrine law 1). The chip look is the established carry-chip
-/// idiom (fill + 1 px accent ring + small galley on the Foreground layer)
-/// reusing `COL_CARRY_CHIP` — no new color or chrome (laws 6-7). Shown
-/// only where corner priority means something: two or more distinct
-/// edges hold a docked window.
-fn corner_map_pass(ui: &mut egui::Ui, app: &App, band: egui::Rect) {
-    let mut held = [false; 4];
-    for i in 0..win_count(app) {
-        if win_visible(app, i) && is_docked(app, i) && app.dock_rects[i][2] > 8.0 {
-            held[dock_edge(app, i) as usize] = true;
-        }
-    }
-    if held.iter().filter(|h| **h).count() < 2 {
-        return;
-    }
-    let pal = crate::kit::active_palette();
-    let fid = ui.style().text_styles[&egui::TextStyle::Small].clone();
-    let p = ui.ctx().layer_painter(egui::LayerId::new(
-        egui::Order::Foreground,
-        egui::Id::new("dock-corner-map"),
-    ));
-    // Docked panels share this layer. Use the rack slot to scope the
-    // check, then the galleys' clipped ink to distinguish text from its
-    // empty padding. No layout, row geometry, or hit targets change.
-    let [x, y, w, h] = app.dock_rects[0];
-    let rack = (app.show_rack && is_docked(app, 0)).then(|| {
-        egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
-    });
-    for (c, tag) in CORNER_TAG.iter().enumerate() {
-        let owner = corner_owner_at(app, c);
-        let label = format!("{tag}·{}", CORNER_INITIAL[owner as usize]);
-        let galley = p.layout_no_wrap(label, fid.clone(), pal.accent);
-        let sz = galley.size() + egui::vec2(12.0, 6.0);
-        let min = match c {
-            0 => band.min + egui::vec2(4.0, 4.0),
-            1 => egui::pos2(band.max.x - sz.x - 4.0, band.min.y + 4.0),
-            2 => egui::pos2(band.min.x + 4.0, band.max.y - sz.y - 4.0),
-            _ => egui::pos2(band.max.x - sz.x - 4.0, band.max.y - sz.y - 4.0),
-        };
-        let chip = egui::Rect::from_min_size(min, sz);
-        // v419 (RC-paint-2): the chip lives on a Foreground layer and its
-        // hover sense is layer-agnostic, so a floating window (an
-        // `Order::Middle` layer) parked over the corner would show the
-        // chip + tooltip THROUGH itself. Covered chip: no paint, no sense.
-        if corner_chip_covered(ui.ctx(), chip) {
-            continue;
-        }
-        // v1191: yield to visible rack text too, including a partially
-        // scrolled file row at the bottom. An empty corner still tips.
-        if rack.is_some_and(|r| {
-            let overlap = r.intersect(chip);
-            overlap.is_positive() && ui.ctx().graphics(|g| {
-                g.get(ui.layer_id()).is_some_and(|paint| {
-                    paint.all_entries().any(|cs| {
-                        matches!(&cs.shape, egui::epaint::Shape::Text(t)
-                            if t.visual_bounding_rect().intersect(cs.clip_rect).intersect(overlap).is_positive())
-                    })
-                })
-            })
-        }) {
-            continue;
-        }
-        p.rect_filled(chip, 3.0, COL_CARRY_CHIP);
-        p.rect_stroke(
-            chip,
-            3.0,
-            egui::Stroke::new(1.0, pal.accent),
-            egui::StrokeKind::Inside,
-        );
-        p.galley(chip.min + egui::vec2(6.0, 3.0), galley, pal.accent);
-        // HOVER-only feedback: `Sense::hover` claims no click, so the
-        // header's drag survives under the chip. The tip names the path
-        // to the control and discloses a pinwheel fallback if this
-        // corner's stored pick is NOT what the layout honours.
-        let pick = app.side_wins.corners.get(c).copied().unwrap_or(0);
-        let mut tip = format!(
-            "Dock corner {tag}: the {name} strip runs corner-to-corner here. Set it in the Windows menu, \"dock corners\".",
-            name = CORNER_EDGE_NAME[owner as usize],
-        );
-        if pick != owner {
-            tip.push_str(&format!(
-                " Your pick ({}) is overridden here — a full pinwheel cannot be honoured; one corner falls back.",
-                CORNER_EDGE_NAME[pick as usize],
-            ));
-        }
-        ui.interact(chip, egui::Id::new(("dock-corner-map", c)), egui::Sense::hover())
-            .on_hover_text(tip);
-    }
 }
 
 /// Capture the ENTIRE arrangement — all float rects, dock slots, tab
@@ -36171,9 +36058,6 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     free_drag_pass(ui, app);
     let carried = app.free_drag.map(|(i, _)| i);
     let n = win_count(app);
-    // v344: the dock band (below the top bar, right of any open side
-    // panel) — the corner map pins its chips to THESE corners.
-    let band = ui.available_rect_before_wrap();
     // v47 R1: tab strips hit-test through `tab_rects`, refreshed every
     // frame the dock draws (cleared first so a stale tab can never steal).
     app.tab_rects.clear();
@@ -36529,9 +36413,6 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
             }
         }
     }
-    // v344: the corner map rides the SAME pass — it annotates the dock
-    // geometry this pass just reserved.
-    corner_map_pass(ui, app, band);
 }
 
 /// v29 R7: the automation manager's bindings rack — all MIDI-to-VALUE
@@ -58250,7 +58131,7 @@ mod tests {
     }
 
     /// Right-click press + release at p (separate frames, pointer armed).
-    fn rmb(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
+    pub(super) fn rmb(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
         frame(
             app,
             ctx,
@@ -118851,43 +118732,6 @@ mod tests {
         );
     }
 
-    /// v299: an exact-text galley center on the ROW at `y` (the Windows
-    /// popup's 2x2 corner grid puts two combos per row, and the TL combo's
-    /// selected text ("left") is shared with the BL combo's — the pick is
-    /// anchored on the ROW, the galley-anchored-click idiom).
-    fn v299_row_galley(
-        app: &mut App,
-        ctx: &egui::Context,
-        want: &str,
-        y: f32,
-    ) -> Option<egui::Pos2> {
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let mut hit = None;
-        for cs in &out.shapes {
-            if let egui::epaint::Shape::Text(t) = &cs.shape {
-                if t.galley.text() == want {
-                    let p = t.pos + t.galley.rect.center().to_vec2();
-                    if (p.y - y).abs() < 6.0 {
-                        hit = Some(p);
-                        break;
-                    }
-                }
-            }
-        }
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        hit
-    }
-
     /// v299 AC1: the stock corner table resolves to the pre-v299 FIXED
     /// reservation order [0,1,2,3] — an untouched config lays out
     /// byte-identically (that fixed order IS today's corner ownership: the
@@ -119468,28 +119312,16 @@ mod tests {
         );
     }
 
-    /// v299 AC1 (control): the corner pickers live where the dock/layout
-    /// settings already live — the Windows popup's window-layout area —
-    /// and a pick sets the corner, echoes the status (v72) and saves.
-    /// Real UI: open the popup, click the TL corner's "top strip" toggle.
-    /// (A segmented two-button toggle, NOT a ComboBox — a nested dropdown
-    /// inside this CloseOnClickOutside popup closes the parent; see
-    /// corner_toggle.)
+    /// v299 AC1 (t_07f9fdee): right-click the top header and pick TL's
+    /// "top strip"; it sets the corner, echoes (v72), and saves.
     #[test]
     fn v299_corner_control_roundtrip() {
         let mut app = headless_app("v299ctl");
         let ctx = egui::Context::default();
         frame(&mut app, &ctx, vec![]);
-        let w = label_center(&mut app, &ctx, "Windows").expect("Windows button");
-        click_pt(&mut app, &ctx, w);
-        frame(&mut app, &ctx, vec![]);
-        // The 2x2 grid mirrors the screen: find the TL tag, then the
-        // "top strip" toggle on its ROW (the TR corner also offers a
-        // "top strip", so the pick anchors on the row — the
-        // galley-anchored-click idiom).
-        let tl = label_center(&mut app, &ctx, "TL").expect("TL tag");
-        let top = v299_row_galley(&mut app, &ctx, "top strip", tl.y)
-            .expect("TL 'top strip' toggle on the TL row");
+        let metro = label_center(&mut app, &ctx, "METRO").expect("header METRO button");
+        rmb(&mut app, &ctx, metro);
+        let top = super::v1237_dock_corner_pins::v1237_corner_pick(&mut app, &ctx, 0, 3);
         click_pt(&mut app, &ctx, top);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
@@ -119513,15 +119345,11 @@ mod tests {
 
     /// v299 AC1 (source law, doctrine law 10): ONE corner-priority
     /// renderer, called for exactly the four corners in screen order,
-    /// offering ONLY the corner's two meeting edges; a changed, realizable
-    /// pick writes, saves and echoes (the existing window-layout-area idioms —
-    /// no forked chrome, no twins). The renderer must stay a segmented
-    /// toggle: a ComboBox dropdown nested in the CloseOnClickOutside
-    /// Windows popup closes the parent (egui 0.36 clicked_elsewhere layer
-    /// trap), tripwired below.
+    /// offering only the meeting edges. t_07f9fdee moves its sole caller
+    /// into the top bar's secondary-click popup.
     #[test]
     fn v299_corner_control_offers_meeting_edges_only() {
-        let prod = include_str!("ui.rs");
+        let prod = include_str!("ui.rs").split_once("\nmod tests {").unwrap().0;
         assert_eq!(
             prod.matches(concat!(
                 "fn corner_toggle",
@@ -119531,30 +119359,9 @@ mod tests {
             1,
             "ONE corner-priority renderer (bridge-kit: no twins)"
         );
-        for c in 0..4usize {
-            assert_eq!(
-                prod.matches(&format!("corner_toggle(ui, app, {c})")).count(),
-                1,
-                "exactly one control per corner"
-            );
-        }
-        // The 2x2 grid mirrors the screen: TL+TR share the first row,
-        // BL+BR the second. (Needles SPLIT with concat!: this pin lives in
-        // the file it include_str!'s — a bare literal would match its own
-        // assert and inflate the counts, the W12e vacuous-pass trap.)
-        let grid = prod
-            .find(concat!("corner_toggle(ui, app, ", "0)"))
-            .expect("the corner grid");
-        let seg = &prod[grid..(grid + 500).min(prod.len())];
-        assert!(
-            seg.contains(concat!("corner_toggle(ui, app, ", "1)")),
-            "TL+TR share the first row"
-        );
-        assert!(
-            seg.contains(concat!("corner_toggle(ui, app, ", "2)"))
-                && seg.contains(concat!("corner_toggle(ui, app, ", "3)")),
-            "BL+BR follow on the second row"
-        );
+        let bar = prod.split_once("fn top_bar(").unwrap().1.split_once("fn follow_playhead_button(").unwrap().0;
+        assert_eq!(prod.matches(concat!("corner_toggle(ui, app, ", "corner)")).count(), 1);
+        assert!(bar.contains(concat!("for corner in 0..CORNER_MEET.len() {\n", "                corner_toggle(ui, app, corner);")));
         // Scope to the renderer's body: the pick must offer ONLY the two
         // MEETING edges, write the corner, save and echo (v72).
         let start = prod
@@ -119565,11 +119372,7 @@ mod tests {
             .find("\n}\n")
             .expect("corner_toggle closes at column 0");
         let body = &rest[..end];
-        // v344 RETARGET (mirror rule, doctrine law 10): the meeting-edge
-        // table moved OUT of the control body to the module home
-        // CORNER_MEET — the v344 corner map is a second consumer of the
-        // same words (bridge-kit law 6: one home, no twins). The control
-        // still offers ONLY the corner's meeting pair (asserted below).
+        // The layout and menu read the same meeting-edge table.
         assert_eq!(
             prod.matches(concat!(
                 "const CORNER_MEET: [(i16, i16); 4] = ",
@@ -119577,7 +119380,7 @@ mod tests {
             ))
             .count(),
             1,
-            "the meeting-edge table lives in the ONE module home (v344 hoist)"
+            "the meeting-edge table lives in one place"
         );
         assert_eq!(
             body.matches(concat!("for &e in &[a, b]", " {")).count(),
@@ -119730,294 +119533,80 @@ mod tests {
         }
     }
 
-    /// v344 half (b): the corner map — a chip at each corner of the dock
-    /// band labelling the EFFECTIVE owner (painted galleys; the quadrant
-    /// assert IS the position pin). Stock corners: sides win all four.
-    /// Pinwheel config 0110: the BR chip shows who WINS (bottom), not
-    /// what was picked (right) — the fallback is never silent. Hidden
-    /// where corners mean nothing (nothing docked).
+    /// v344 (t_07f9fdee): the menu's selectable buttons now show the
+    /// effective owner, including the fallback for saved legacy pinwheels.
     #[test]
-    fn v344_corner_map_labels_the_effective_owner() {
-        let mut app = headless_app("v344map");
+    fn v344_corner_menu_shows_effective_owner() {
+        let mut app = headless_app("v344menu");
         let ctx = egui::Context::default();
-        v299_dock_bindings_on_top(&mut app, &ctx);
-        // Leave all four badge anchors clear of rack text (v1191).
-        app.show_rack = false;
-        let chips = |app: &mut App, ctx: &egui::Context| -> Vec<(String, egui::Pos2)> {
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1440.0, 853.0),
-                )),
-                time: Some(test_time()),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-            let mut v = Vec::new();
-            for cs in &out.shapes {
-                if let egui::epaint::Shape::Text(t) = &cs.shape {
-                    let txt = t.galley.text();
-                    if ["TL·", "TR·", "BL·", "BR·"]
-                        .iter()
-                        .any(|p| txt.starts_with(p))
-                    {
-                        let p = t.pos + t.galley.rect.center().to_vec2();
-                        v.push((txt.to_string(), p));
-                    }
-                }
-            }
-            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-            drop(prims);
-            out.textures_delta.clear();
-            v
-        };
-        // Stock: the side strips win every corner.
-        let v = chips(&mut app, &ctx);
-        assert_eq!(v.len(), 4, "four corner chips painted: {v:?}");
-        for (txt, p) in &v {
-            match txt.as_str() {
-                "TL·L" => assert!(p.x < 300.0 && p.y < 200.0, "TL chip at the top-left corner: {p:?}"),
-                "TR·R" => assert!(p.x > 1100.0 && p.y < 200.0, "TR chip at the top-right corner: {p:?}"),
-                "BL·L" => assert!(p.x < 300.0 && p.y > 650.0, "BL chip at the bottom-left corner: {p:?}"),
-                "BR·R" => assert!(p.x > 1100.0 && p.y > 650.0, "BR chip at the bottom-right corner: {p:?}"),
-                other => panic!("unexpected chip label {other:?}"),
-            }
-        }
-        // Pinwheel 0110: BR picked RIGHT, effective owner is BOTTOM — the
-        // map shows the winner.
-        app.side_wins.corners = [0, 3, 2, 1];
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let v = chips(&mut app, &ctx);
-        let mut labels: Vec<&str> = v.iter().map(|(t, _)| t.as_str()).collect();
-        labels.sort();
-        assert_eq!(
-            labels,
-            vec!["BL·B", "BR·B", "TL·L", "TR·T"],
-            "the map labels the EFFECTIVE owner (BR shows the fallback winner)"
-        );
-        // Nothing docked: no overlap to arbitrate, no chips.
-        float_all_windows(&mut app);
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert!(chips(&mut app, &ctx).is_empty(), "no chips with an empty dock");
+        ctx.enable_accesskit();
+        app.side_wins.corners = [0, 3, 2, 1]; // legacy pinwheel: bottom wins BR
+        let metro = label_center(&mut app, &ctx, "METRO").expect("header METRO button");
+        rmb(&mut app, &ctx, metro);
+        let br = label_center(&mut app, &ctx, "BR").expect("bottom-right corner row");
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
+            time: Some(test_time()),
+            ..Default::default()
+        }, |ui| app.ui_root(ui));
+        out.textures_delta.clear();
+        let tree = out.platform_output.accesskit_update.expect("accessible corner controls");
+        let row = |name| tree.nodes.iter().find(|(_, node)| {
+            node.role() == egui::accesskit::Role::Button && node.label() == Some(name)
+                && node.bounds().is_some_and(|b| b.y0 <= f64::from(br.y) && f64::from(br.y) <= b.y1)
+        }).unwrap_or_else(|| panic!("{name} on the BR row")).1.toggled();
+        assert_eq!(row("right strip"), Some(egui::accesskit::Toggled::False));
+        assert_eq!(row("bottom strip"), Some(egui::accesskit::Toggled::True));
     }
 
-    /// v344 half (b): the chip claims NO click — the window header under
-    /// it still arms the carry (a click-sensing chip would steal the
-    /// press and this pin goes red).
+    /// v344 (t_07f9fdee): the top dock's title still arms a carry after
+    /// the corner controls move to the separate main header.
     #[test]
-    fn v344_corner_map_never_steals_header_clicks() {
+    fn v344_top_dock_header_still_arms_carry() {
         let mut app = headless_app("v344steal");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
-        // Use the bindings header so the chip is visible rather than
-        // yielding to the Asset Rack caption (v1191).
-        app.show_rack = false;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let p = galley_at(&mut app, &ctx, "TL·L").expect("visible TL chip over bindings").center();
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
-        );
-        frame(&mut app, &ctx, vec![moved(egui::pos2(p.x + 40.0, p.y + 40.0))]);
-        assert!(
-            app.free_drag.is_some(),
-            "the header under the chip still arms the carry — the chip \
-             claims no click (hover-only)"
-        );
+        let p = label_center(&mut app, &ctx, "MIDI BINDINGS").expect("docked title");
+        frame(&mut app, &ctx, vec![moved(p)]);
+        frame(&mut app, &ctx, vec![btn(p, egui::PointerButton::Primary, true)]);
+        let dest = p + egui::vec2(40.0, 40.0);
+        frame(&mut app, &ctx, vec![moved(dest)]);
+        assert!(app.free_drag.is_some(), "dragging the dock title still carries its window");
+        frame(&mut app, &ctx, vec![btn(dest, egui::PointerButton::Primary, false)]);
     }
 
-    /// v419 (card t_20298af0, RC-paint-2): the corner-map chips paint on a
-    /// Foreground layer and hover through a layer-agnostic sense, so a
-    /// floating window parked over a band corner showed the chip (and its
-    /// tooltip) THROUGH itself. Pin: float the synth picker over the TL
-    /// chip -> that chip neither paints inside the window rect nor tips on
-    /// hover there; the three exposed chips still paint (no blanket
-    /// suppression); with the window moved away the TL chip returns and
-    /// its tooltip fires (the control that proves the hover probe works).
+    /// v419 (t_07f9fdee): chips no longer paint, even at exposed dock
+    /// corners. Moving a float over the top-left corner cannot reveal one.
     #[test]
-    fn v419_corner_map_chips_yield_to_floating_windows() {
+    fn v419_no_corner_chips_with_exposed_or_covered_docks() {
         let mut app = headless_app("v419cmap");
         let ctx = egui::Context::default();
         v299_dock_bindings_on_top(&mut app, &ctx);
-        // Isolate floating-window clearance from the rack text guard.
-        app.show_rack = false;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        // One frame -> every painted chip label + centre, every chip-fill
-        // rect, and whether the corner tooltip painted.
-        let probe = |app: &mut App, ctx: &egui::Context, hover: Option<egui::Pos2>| {
-            let raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1440.0, 853.0),
-                )),
-                time: Some(test_time()),
-                events: hover
-                    .map(|p| vec![egui::Event::PointerMoved(p)])
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-            let mut chips: Vec<(String, egui::Pos2)> = Vec::new();
-            let mut fills: Vec<egui::Rect> = Vec::new();
-            for cs in &out.shapes {
-                match &cs.shape {
-                    egui::epaint::Shape::Text(t) => {
-                        let txt = t.galley.text();
-                        if ["TL·", "TR·", "BL·", "BR·"]
-                            .iter()
-                            .any(|p| txt.starts_with(p))
-                        {
-                            chips.push((
-                                txt.to_string(),
-                                t.pos + t.galley.rect.center().to_vec2(),
-                            ));
-                        }
-                    }
-                    egui::epaint::Shape::Rect(r) if r.fill == COL_CARRY_CHIP => {
-                        fills.push(r.rect);
-                    }
-                    _ => {}
-                }
+        app.show_rack = false; // the legacy chips painted here, without the rack text guard
+        let gone = |app: &mut App| {
+            for prefix in ["TL·", "TR·", "BL·", "BR·"] {
+                assert!(galley_at(app, &ctx, prefix).is_none(), "old chip {prefix} must not paint");
             }
-            let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-            drop(prims);
-            out.textures_delta.clear();
-            (chips, fills, false)
         };
-        let (chips0, _, _) = probe(&mut app, &ctx, None);
-        for (t, q) in &chips0 {
-            let tt = hover_until_tip(&mut app, &ctx, *q, &["corner-to-corner"]);
-            eprintln!("DIAG {t} {q:?} tip={}", tt.iter().any(|x| x.contains("corner-to-corner")));
-        }
-        assert_eq!(chips0.len(), 4, "four chips with the dock exposed: {chips0:?}");
-        let tl = chips0
-            .iter()
-            .find(|(t, _)| t.starts_with("TL·"))
-            .map(|(_, p)| *p)
-            .expect("TL chip");
-        // Float the synth picker over the TL chip.
+        gone(&mut app);
+        let top = v299_strip_rect(&app, 3).expect("painted top dock");
+        let corner = top.left_top() + egui::vec2(8.0, 8.0);
         app.synth_pick = Some(0);
         frame(&mut app, &ctx, vec![]);
-        let pidx = app
-            .dyn_wins
-            .iter()
-            .position(|w| w.kind == DynKind::Synths(0))
-            .map(|n| 4 + n)
-            .expect("picker slot registered");
-        let pr = [tl.x - 40.0, tl.y - 30.0, 300.0, 220.0];
-        *win_rect_mut(&mut app, pidx) = pr;
-        app.request_float_rect(pidx, pr);
+        let idx = 4 + app.dyn_wins.iter().position(|w| w.kind == DynKind::Synths(0))
+            .expect("synth picker registered");
+        let at = corner - egui::vec2(6.0, 6.0);
+        app.request_float_rect(idx, [at.x, at.y, 300.0, 220.0]);
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let wr = egui::Rect::from_min_size(egui::pos2(pr[0], pr[1]), egui::vec2(pr[2], pr[3]));
-        assert!(
-            wr.contains(tl),
-            "the window covers the TL chip (chip {tl:?}, window {wr:?})"
-        );
-        // Hover INSIDE the window on the chip, many frames (tooltip delay).
-        let tip = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
-            .iter()
-            .any(|t| t.contains("corner-to-corner"));
-        let (chips, fills, _) = probe(&mut app, &ctx, None);
-        assert!(
-            !chips.iter().any(|(t, _)| t.starts_with("TL·")),
-            "the covered TL chip label must not paint through the window: {chips:?}"
-        );
-        assert!(
-            !fills.iter().any(|r| r.intersects(wr)),
-            "no chip fill may paint inside the floating window rect {wr:?}: {fills:?}"
-        );
-        assert!(
-            !tip,
-            "hovering the window over the chip must not raise the corner tooltip"
-        );
-        for want in ["TR·", "BL·", "BR·"] {
-            assert!(
-                chips
-                    .iter()
-                    .any(|(t, p)| t.starts_with(want) && !wr.contains(*p)),
-                "exposed chip {want} still paints (no blanket suppression): {chips:?}"
-            );
-        }
-        // Control: window away -> TL chip back, tooltip fires.
-        let away = [1000.0f32, 600.0, 200.0, 150.0];
-        *win_rect_mut(&mut app, pidx) = away;
-        app.request_float_rect(pidx, away);
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        // Leave first so egui's tooltip delay re-arms on the re-entry.
-        frame(&mut app, &ctx, vec![moved(egui::pos2(720.0, 400.0))]);
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let tip2 = hover_until_tip(&mut app, &ctx, tl, &["corner-to-corner"])
-            .iter()
-            .any(|t| t.contains("corner-to-corner"));
-        let (chips2, _, _) = probe(&mut app, &ctx, None);
-        assert!(
-            chips2.iter().any(|(t, _)| t.starts_with("TL·")),
-            "uncovered, the TL chip paints again: {chips2:?}"
-        );
-        assert!(tip2, "uncovered, the TL chip's hover tooltip fires (control)");
+        assert!(ctx.layer_id_at(corner).is_some_and(|l| l.order == egui::Order::Middle),
+            "floating picker covers the dock corner at {corner:?}");
+        gone(&mut app);
     }
 
-    /// v344 half (b) source law (doctrine law 10): the corner map is
-    /// paint + hover ONLY (no click sense, effective-owner labels, the
-    /// carry-chip layer idiom), ONE call site at the end of the dock
-    /// pass, and the Windows popup entry point names the control.
-    #[test]
-    fn v344_corner_map_is_paint_and_hover_only() {
-        let prod = include_str!("ui.rs");
-        assert_eq!(
-            prod.matches(concat!("fn corner_map", "_pass(ui: &mut egui::Ui")).count(),
-            1,
-            "ONE corner-map renderer (bridge-kit: no twins)"
-        );
-        assert_eq!(
-            prod.matches(concat!("corner_map_pass(ui, app, ", "band)")).count(),
-            1,
-            "ONE call site, in the dock pass"
-        );
-        let start = prod
-            .find("fn corner_map_pass")
-            .expect("corner_map_pass home");
-        let rest = &prod[start..];
-        let end = rest.find("\n}\n").expect("corner_map_pass closes at column 0");
-        let body = &rest[..end];
-        assert!(
-            body.contains("egui::Sense::hover()"),
-            "the chip is hover-only feedback"
-        );
-        assert!(
-            !body.contains("Sense::click()"),
-            "the chip claims NO click (the header's drag survives)"
-        );
-        assert!(
-            body.contains("corner_owner_at(app, c)"),
-            "the label is the EFFECTIVE owner (the ONE ownership home)"
-        );
-        assert!(
-            body.contains("layer_painter"),
-            "the Foreground-layer chip idiom (above the dock content)"
-        );
-        assert!(
-            prod.contains(concat!("layout actions; dock corner ", "priority")),
-            "the Windows button hover names the corner control (aid #2)"
-        );
-    }
-    /// v1191 (t_0dda982a): scan the actual clipped paint in a settled stock
-    /// layout. Fill rectangles, not badge galleys, are what hide the text.
+    /// v1191 (t_07f9fdee): retain the clipped rack-text coverage check
+    /// after retiring the badges at all four corners.
     fn v1191_rack_badge_clearance(tag: &str, size: egui::Vec2) {
         let mut app = headless_app(tag);
         let ctx = egui::Context::default();
@@ -120040,14 +119629,12 @@ mod tests {
         assert!(is_docked(&app, 0) && dock_edge(&app, 0) == 0, "stock left dock");
         let mut caption = false;
         let mut rows = 0;
-        let mut right_badges = 0;
         let mut overlaps = Vec::new();
         for (i, cs) in shapes.iter().enumerate() {
             let egui::epaint::Shape::Text(t) = &cs.shape else { continue };
             let text = t.galley.text();
-            if text.starts_with("TR·") || text.starts_with("BR·") {
-                right_badges += 1;
-            }
+            assert!(!["TL·", "TR·", "BL·", "BR·"].iter().any(|p| text.starts_with(p)),
+                "no overlay badges at {size:?}: {text}");
             let visible = t.visual_bounding_rect().intersect(cs.clip_rect).intersect(screen);
             if !visible.is_positive() { continue; }
             if text == "ASSET RACK" {
@@ -120069,7 +119656,6 @@ mod tests {
             }
         }
         assert!(caption && rows > 0, "rack caption and file rows must paint at {size:?}");
-        assert_eq!(right_badges, 2, "clear corners keep their badges at {size:?}");
         assert!(overlaps.is_empty(), "badges cover rack text at {size:?}: {overlaps:?}");
     }
 
