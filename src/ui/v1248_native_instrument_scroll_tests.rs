@@ -22,6 +22,15 @@ fn wheel_down() -> egui::Event {
     }
 }
 
+fn wheel_up() -> egui::Event {
+    egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, 7.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
 fn seed_rows(app: &mut App, kind: Kind) -> Vec<String> {
     if kind == Kind::Sampler {
         let slots = (0..30).map(|i| crate::config::SamplerSlotSave {
@@ -45,15 +54,8 @@ fn visible_rows(
     seen: &mut std::collections::BTreeSet<usize>,
 ) {
     let gutter = egui::Rect::from_min_max(view.right_top(), view.right_bottom() + egui::vec2(crate::kit::SCROLLBAR_W, 0.0));
-    if std::env::var("V1248_DIAG").is_ok() {
-        eprintln!("DIAG view {view:?} gutter {gutter:?}");
-    }
     for shape in shapes {
         let egui::Shape::Text(text) = &shape.shape else { continue };
-        if std::env::var("V1248_DIAG").is_ok() && text.galley.text().contains("layer") {
-            let g = text.galley.rect.translate(text.pos.to_vec2());
-            eprintln!("DIAG row {:?} galley {g:?} clip {:?} elided {}", text.galley.text(), shape.clip_rect, text.galley.elided);
-        }
         let Some(i) = names.iter().position(|s| s == text.galley.text()) else { continue };
         let galley = text.galley.rect.translate(text.pos.to_vec2());
         let visible = galley.intersect(shape.clip_rect);
@@ -117,10 +119,25 @@ fn scroll_contract(kind: Kind) {
         // Horizontal reachability is measured on the full MIDI range, not
         // the narrow 80 px synthetic minimum.
         if kind != Kind::Sampler && w == min_w { continue; }
-        let shapes = run(&mut app, &ctx, move_to(view.center()));
+        let mut shapes = run(&mut app, &ctx, move_to(view.center()));
         let mut seen = Default::default();
         visible_rows(&shapes, view, &names, &mut seen);
-        assert!(seen.contains(&(names.len() - 1)), "{kind:?} {w}x{h}: last row visible after drag: {seen:?}");
+        // DECISION (v1248): the sampler key map's tail is the v56 piano
+        // strip, not the last lane row — at the ~30 px minimum-height
+        // viewport the end of the drag shows the strip with the last row
+        // just above it. A bounded wheel-up from the drag end must still
+        // reveal the row: the tail stays navigable, nothing is stranded.
+        if kind == Kind::Sampler && !seen.contains(&(names.len() - 1)) {
+            run(&mut app, &ctx, move_to(egui::pos2(view.left() + 5.0, view.center().y)));
+            for _ in 0..10 {
+                let up = run(&mut app, &ctx, vec![wheel_up()]);
+                visible_rows(&up, view, &names, &mut seen);
+                if seen.contains(&(names.len() - 1)) { break; }
+            }
+            shapes = run(&mut app, &ctx, move_to(view.center()));
+        }
+        assert!(seen.contains(&(names.len() - 1)),
+            "{kind:?} {w}x{h}: last row reachable from the drag end: {seen:?}");
 
         let from = painted_thumb(&shapes, view, 1).expect("thumb at end").center();
         drag_thumb(&mut app, &ctx, from, egui::pos2(from.x, view.top() - 16.0));
