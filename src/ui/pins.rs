@@ -139,3 +139,4 @@
 #[path = "v1227_flanger_comb_tests.rs"] mod v1227_flanger_comb_pins;
 #[path = "v1231_enhancer_spectrum_tests.rs"] mod v1231_enhancer_spectrum_pins;
 #[path = "v1232_overdrive_transfer_tests.rs"] mod v1232_overdrive_transfer_pins;
+#[path = "v1246_waveshaper_signal_tests.rs"] mod v1246_waveshaper_signal_pins;
