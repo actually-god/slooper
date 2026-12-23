@@ -100633,7 +100633,10 @@ mod tests {
         assert!(t0.x < wr2.max.x - 2.0, "glide controls stay inside the window");
         let hdr_glide = cv2.min.y - wr2.min.y;
         assert!((hdr_glide - hdr_none).abs() < 1.5, "selecting a glide never grows the header");
-        assert!(hdr_none <= 70.0, "roll header regrew: {hdr_none}px");
+        // v1254: the roll's icon toolbar adds exactly one button row.
+        let sp = ctx.global_style().spacing.clone();
+        let cap = 70.0 + sp.interact_size.y + sp.item_spacing.y;
+        assert!(hdr_none <= cap, "roll header regrew: {hdr_none}px");
     }
 
     /// v582 (card t_0346d1f4, UI sweep roll-align) probe: one painted frame of the
@@ -101006,9 +101009,10 @@ mod tests {
         let from = texts.iter().rposition(|t| t.0.contains("Piano roll")).unwrap_or(0);
         let t = &texts[from..];
         // The roll's bar numbers: bare digits painted at the ruler band top.
+        let top = app.piano_roll.as_ref().unwrap().canvas_rect.expect("roll canvas").min.y;
         let nums: Vec<_> = t
             .iter()
-            .filter(|x| x.0.chars().all(|c| c.is_ascii_digit()) && !x.0.is_empty() && x.1.min.y < 160.0 && x.1.min.y > 120.0)
+            .filter(|x| x.0.chars().all(|c| c.is_ascii_digit()) && !x.0.is_empty() && x.1.min.y >= top - 2.0 && x.1.min.y < top + 28.0)
             .collect();
         assert!(!nums.is_empty(), "roll ruler numbers paint: {t:?}");
         for n in &nums {
