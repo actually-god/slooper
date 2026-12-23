@@ -8,7 +8,7 @@
 //     screen at the sub-floor -> NO scrollbar (a bar there is chrome for
 //     nothing; pinned as "fits").
 //   * three surfaces CAN outgrow the viewport and now ride the shared
-//     `kit::solid_scroll` (law 6, the mixer/roll/sample-edit idiom): the
+//     `kit::floating_scroll` (law 6, the mixer/roll/sample-edit idiom): the
 //     command palette list (its fixed 320 px ran to y=482 at the 480 px
 //     floor - last rows off-screen, unreachable), the window menu (rows grow
 //     with the window count) and Instance routing (canvas 582 px wide; the
@@ -232,12 +232,12 @@ fn v1036_scroll_surfaces_use_the_shared_helper() {
     let prod = &iv[..iv.find(concat!("pub(crate) mod ", "tests {")).expect("tests mod marker")];
     let raw = concat!("egui::Scroll", "Area::");
     assert_eq!(prod.matches(raw).count(), 0, "routing view: no raw ScrollArea twin");
-    assert_eq!(prod.matches(concat!("kit::solid_", "scroll(")).count(), 2, "routing view: canvas + degraded helper calls");
+    assert_eq!(prod.matches(concat!("kit::floating_", "scroll(")).count(), 2, "routing view: canvas + degraded helper calls");
     let ui = include_str!("../ui.rs");
     let a = ui.find(concat!("fn palette_", "pass(")).unwrap();
     let b = ui.find(concat!("fn win_menu_", "pass(")).unwrap();
     let c = ui.find(concat!("fn draw_", "docked(")).unwrap();
     assert_eq!(ui[a..b].matches(raw).count(), 0, "palette: no raw ScrollArea");
-    assert_eq!(ui[a..b].matches(concat!("crate::kit::solid_", "scroll(")).count(), 1, "palette: shared helper");
-    assert_eq!(ui[b..c].matches(concat!("crate::kit::solid_", "scroll(")).count(), 1, "window menu: shared helper");
+    assert_eq!(ui[a..b].matches(concat!("crate::kit::floating_", "scroll(")).count(), 1, "palette: shared helper");
+    assert_eq!(ui[b..c].matches(concat!("crate::kit::floating_", "scroll(")).count(), 1, "window menu: shared helper");
 }

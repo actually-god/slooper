@@ -1,5 +1,5 @@
 //! v1071 (card t_6011f1f7, UI sweep panels-scroll-a): the MIXER CHAIN window
-//! body rides the ONE shared `kit::solid_scroll` (law 6). Pins drive the real
+//! body rides the ONE shared `kit::floating_scroll` (law 6). Pins drive the real
 //! float through ui_root: default open fits (published extent covers the
 //! content, NO bar paints); at the 240x120 float floor (the `win_min_size`
 //! chain/synths floor, the v1032 "win-floor" size) the body overflows, paints
@@ -210,9 +210,9 @@ fn v1071_chain_floor_scrolls_horizontally() {
 
 /// SOURCE pin (law 6, no twin): both entries (floating `effects_window` +
 /// docked `dyn_body`) call the scroll wrapper, and the wrapper rides
-/// `kit::solid_scroll` (never a raw ScrollArea::both / second helper).
+/// `kit::floating_scroll` (never a raw ScrollArea::both / second helper).
 #[test]
-fn v1071_chain_rides_shared_solid_scroll() {
+fn v1071_chain_rides_shared_floating_scroll() {
     let src = include_str!("../ui.rs");
     let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
     let s = prod.find(concat!("fn chain_win_", "scrolled(")).expect("wrapper");
@@ -220,7 +220,7 @@ fn v1071_chain_rides_shared_solid_scroll() {
     assert!(s < e);
     let wrap = &prod[s..e];
     let active = |t: &str, n: &str| t.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(n));
-    assert!(active(wrap, "crate::kit::solid_scroll("), "wrapper rides the shared helper");
+    assert!(active(wrap, "crate::kit::floating_scroll("), "wrapper rides the shared helper");
     assert!(!active(wrap, "egui::ScrollArea::"), "no twin ScrollArea in the wrapper");
     assert_eq!(
         prod.matches(concat!("chain_win_", "scrolled(ui, app, loop_i)")).count(),
