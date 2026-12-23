@@ -1,5 +1,34 @@
-use super::api::level_history::{History, PeakCapture, Peaks, CAPACITY};
+use super::api::level_history::{History, PeakCapture, Peaks, PointCapture, SampleHistory, CAPACITY};
 use crate::testing_alloc::allocs_during;
+
+#[test]
+fn v1229_point_history_samples_only_open_ticks_without_allocating() {
+    let history = SampleHistory::<8>::new();
+    let mut capture = PointCapture::new(100.0); // two frames per tick
+    let never = || panic!("sampled before a completed open tick");
+    for _ in 0..CAPACITY * 2 { capture.record(&history, never); }
+    history.set_open(true);
+    let count = allocs_during(|| {
+        for t in 0..CAPACITY + 2 {
+            capture.record(&history, never);
+            capture.record(&history, || std::array::from_fn(|i| (t * 8 + i) as f32));
+        }
+    });
+    assert_eq!(count, 0, "point capture allocated on the audio thread");
+    let frames = history.snapshot_points();
+    assert_eq!(frames.len(), CAPACITY);
+    assert_eq!(frames[0], [16.0, 17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0]);
+    assert!(frames.windows(2).all(|p| (0..8).all(|i| p[0][i] + 8.0 == p[1][i])));
+
+    capture.record(&history, never);
+    history.set_open(false);
+    for _ in 0..CAPACITY * 2 { capture.record(&history, never); }
+    history.set_open(true);
+    capture.record(&history, never);
+    assert!(history.snapshot_points().is_empty());
+    capture.record(&history, || [-1.0; 8]);
+    assert_eq!(history.snapshot_points(), [[-1.0; 8]]);
+}
 
 #[test]
 fn v1215_history_preserves_bucket_peaks_and_resets_on_reopen() {
