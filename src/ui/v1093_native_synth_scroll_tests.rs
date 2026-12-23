@@ -1,8 +1,9 @@
 //! v1093 (card t_4c63c928, UI sweep native-synth-scroll): the native synth /
 //! sampler body and the DRUM MACHINE body ride ONE shared `kit::floating_scroll`
 //! (law 6; the v1071 chain / v1073 rack / v1046 FX idiom). Pins drive the real
-//! floating windows through `ui_root`: at a roomy window nothing overflows (no
-//! bar); at the minimum float size the published (content, viewport) extent
+//! floating windows through `ui_root`: only overflowing axes get bars. The
+//! sampler can overflow horizontally even in a roomy window (full MIDI range).
+//! At the minimum float size the published (content, viewport) extent
 //! shows content past the viewport while the content still COVERS the whole
 //! natural body, and dragging each painted thumb reaches the end of its
 //! scroll range (clipped != reachable).
@@ -89,8 +90,8 @@ pub(super) fn probe(ctx: &egui::Context, kind: Kind) -> (egui::Pos2, egui::Vec2)
 
 /// The floating bar paints track then thumb (2026-12-22 UX intake, item 6).
 /// Reveal it first by moving into the viewport or onto the bar gutter.
-/// Match the track against the OUTER viewport edge so nested grid/map/pad
-/// bars don't satisfy this probe. Check the clip as well as the raw paint.
+/// Match the track against the viewport edge and check the clip as well as
+/// the raw paint.
 pub(super) fn painted_thumb(
     shapes: &[egui::epaint::ClippedShape],
     view: egui::Rect,
@@ -131,26 +132,25 @@ pub(super) fn drag_thumb(app: &mut App, ctx: &egui::Context, from: egui::Pos2, t
     run(app, ctx, vec![button(to, false)]);
 }
 
-/// ACCEPTANCE PIN: no bar when roomy; at the minimum float size both
+/// ACCEPTANCE PIN: no bar on a fitted axis; at minimum float size both
 /// painted thumbs can drag all the way to the end of the full body.
 #[test]
 fn v1093_native_instrument_bodies_scroll_when_they_cannot_fit() {
-    // (kind, roomy window, minimum content floor the body must cover)
-    for (kind, roomy, min_c) in [
-        (Kind::Synth, [20.0, 20.0, 700.0, 900.0], egui::vec2(200.0, 400.0)),
-        (Kind::Sampler, [20.0, 20.0, 1300.0, 900.0], egui::vec2(200.0, 250.0)),
-        (Kind::Drums, [20.0, 20.0, 900.0, 700.0], egui::vec2(100.0, 100.0)),
+    // (kind, roomy window, horizontal overflow, minimum content floor)
+    for (kind, roomy, wide, min_c) in [
+        (Kind::Synth, [20.0, 20.0, 700.0, 900.0], false, egui::vec2(200.0, 400.0)),
+        (Kind::Sampler, [20.0, 20.0, 1300.0, 900.0], true, egui::vec2(200.0, 250.0)),
+        (Kind::Drums, [20.0, 20.0, 900.0, 700.0], false, egui::vec2(100.0, 100.0)),
     ] {
         let tag = format!("v1093-{kind:?}");
         let (mut app, ctx, idx) = rig(&tag, kind);
         let e = extent(&mut app, &ctx, idx, kind, roomy);
         eprintln!("v1093 {kind:?} roomy: content {:?} viewport {:?}", e.0, e.1);
-        assert_eq!(overflows(e), (false, false), "{kind:?}: roomy window fits, no bar: {e:?}");
+        assert_eq!(overflows(e), (wide, false), "{kind:?}: roomy window extents: {e:?}");
         let view = egui::Rect::from_center_size(probe(&ctx, kind).0, e.1);
         let shapes = run(&mut app, &ctx, vec![egui::Event::PointerMoved(view.center())]);
-        for axis in 0..2 {
-            assert!(painted_thumb(&shapes, view, axis).is_none(), "{kind:?}: roomy window painted axis {axis}");
-        }
+        assert_eq!(painted_thumb(&shapes, view, 0).is_some(), wide, "{kind:?}: roomy horizontal paint");
+        assert!(painted_thumb(&shapes, view, 1).is_none(), "{kind:?}: roomy vertical axis fits");
         let [min_w, min_h] = win_min_size(&app, idx);
         let e = extent(&mut app, &ctx, idx, kind, [20.0, 20.0, min_w, min_h]);
         assert!(e.0.x >= min_c.x && e.0.y >= min_c.y, "{kind:?}: content covers the natural body: {e:?} vs {min_c:?}");
@@ -181,10 +181,8 @@ fn v1093_native_instrument_bodies_scroll_when_they_cannot_fit() {
     }
 }
 
-/// The DEFAULT-opened windows grow NO phantom bar: sampler + drums fit (no bar
-/// at all); the 10-param FM synth's 403 px body is 21 px taller than the 430 px
-/// default (those tail rows used to clip silently) so it gets the vertical bar
-/// ONLY - never a horizontal one (the viewport-narrowing feedback trap).
+/// The default windows grow no phantom bar: the synth kit extends vertically,
+/// the sampler keyboard extends horizontally, and the stock drum grid fits.
 #[test]
 fn v1093_native_instrument_default_windows_show_no_bar() {
     for kind in [Kind::Synth, Kind::Sampler, Kind::Drums] {
@@ -193,7 +191,11 @@ fn v1093_native_instrument_default_windows_show_no_bar() {
         let win = app.dyn_rect(idx).expect("float window rect");
         let e = extent(&mut app, &ctx, idx, kind, win);
         eprintln!("v1093 {kind:?} default: win {win:?} content {:?} viewport {:?}", e.0, e.1);
-        let want = if kind == Kind::Synth { (false, true) } else { (false, false) };
+        let want = match kind {
+            Kind::Synth => (false, true),
+            Kind::Sampler => (true, false),
+            Kind::Drums => (false, false),
+        };
         assert_eq!(overflows(e), want, "{kind:?}: default-open extents: {e:?}");
         let view = egui::Rect::from_center_size(probe(&ctx, kind).0, e.1);
         let shapes = run(&mut app, &ctx, vec![egui::Event::PointerMoved(view.center())]);
