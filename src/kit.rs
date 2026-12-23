@@ -123,7 +123,7 @@ pub(crate) const SB_THUMB_HI: Color32 = Color32::from_gray(155);
 pub(crate) const SCROLLBAR_W: f32 = 10.0;
 pub(crate) const SCROLLBAR_IDLE_W: f32 = 2.0;
 
-fn scroll_style() -> egui::style::ScrollStyle {
+pub(crate) fn scroll_style() -> egui::style::ScrollStyle {
     egui::style::ScrollStyle {
         bar_width: SCROLLBAR_W,
         floating_width: SCROLLBAR_IDLE_W,

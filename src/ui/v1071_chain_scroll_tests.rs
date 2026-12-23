@@ -12,13 +12,14 @@ use super::tests::{frame, headless_app, test_time};
 use super::*;
 
 type G = (String, egui::Rect, egui::Rect);
+type Paint = (Vec<G>, Vec<(egui::Rect, bool)>);
 
 fn run_frame(
     app: &mut App,
     ctx: &egui::Context,
     sz: egui::Vec2,
     events: Vec<egui::Event>,
-) -> (Vec<G>, Vec<egui::Rect>) {
+) -> Paint {
     let raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, sz)),
         time: Some(test_time()),
@@ -39,7 +40,7 @@ fn run_frame(
                 let r = egui::Rect::from_min_max(t.pos + mb.min.to_vec2(), t.pos + mb.max.to_vec2());
                 texts.push((t.galley.text().trim().to_string(), r, cs.clip_rect));
             }
-            egui::epaint::Shape::Rect(r) => rects.push(r.rect),
+            egui::epaint::Shape::Rect(r) => rects.push((r.rect, r.fill.a() != 0)),
             _ => {}
         }
     }
@@ -126,13 +127,13 @@ fn run(tag: &str, rect: Option<[f32; 4]>, wheel_v: usize, wheel_h: usize) -> Run
     let vbars = last
         .1
         .iter()
-        .copied()
+        .map(|(r, _)| *r)
         .filter(|b| b.height() >= viewport.y - 2.0 && b.width() <= 20.0 && region.contains_rect(*b))
         .collect();
     let hbars = last
         .1
         .iter()
-        .copied()
+        .map(|(r, _)| *r)
         .filter(|b| b.width() >= viewport.x - 2.0 && b.height() <= 20.0 && region.contains_rect(*b))
         .collect();
     if std::env::var("V1071_DUMP").is_ok() {
@@ -227,4 +228,148 @@ fn v1071_chain_rides_shared_floating_scroll() {
         2,
         "floating window + docked dyn_body both route through the wrapper"
     );
+}
+
+
+const FOOTER: &str = "Chain slots run top-down";
+
+fn slot_name(i: usize) -> String {
+    format!("slot-{i:02}")
+}
+
+fn viewport(ctx: &egui::Context) -> (egui::Rect, egui::Vec2, egui::Vec2) {
+    let (content, size) = ctx.data(|d| d.get_temp(egui::Id::new(CHAIN_SCROLL_EXTENT)))
+        .expect("chain scroll extent");
+    let (center, offset) = ctx.data(|d| d.get_temp(egui::Id::new((CHAIN_SCROLL_EXTENT, "probe"))))
+        .expect("chain scroll probe");
+    (egui::Rect::from_center_size(center, size), content, offset)
+}
+
+fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+    }
+}
+
+fn v1249_chain_scroll_case(tag: &str, width: f32, height: f32) {
+    let mut app = headless_app(tag);
+    let ctx = egui::Context::default();
+    let screen = egui::vec2(1440.0, 853.0);
+    app.vst_scanned = true;
+    app.fx_window = Some(0);
+    let slot_count = 44;
+    app.fx_rows[0] = (0..slot_count).map(|i| ChainRow::Script {
+        stem: slot_name(i), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0,
+    }).collect();
+    frame(&mut app, &ctx, vec![]);
+    let at = app.dyn_wins.iter().position(|d| d.kind == DynKind::Chain(0)).expect("chain registered");
+    let requested = [40.0, 40.0, width, height];
+    app.dyn_wins[at].rect = requested;
+    app.request_float_rect(4 + at, requested);
+    for _ in 0..4 { frame(&mut app, &ctx, vec![]); }
+    let [x, y, w, h] = app.dyn_wins[at].rect;
+    let outer = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)).expand(1.0);
+    assert!((w - width).abs() <= 2.0 && (h - height).abs() <= 2.0, "chain size did not apply: {outer:?}");
+    let (view, content, start) = viewport(&ctx);
+    assert!(content.y - view.height() > 100.0 && start.y == 0.0, "fixture must overflow: {view:?} {content:?}");
+    let edge = view.right_center() + egui::vec2(crate::kit::SCROLLBAR_W * 0.5, 0.0);
+    let (_, dormant) = run_frame(&mut app, &ctx, screen, vec![egui::Event::PointerGone]);
+    let tracks = |rects: &[(egui::Rect, bool)]| -> Vec<egui::Rect> {
+        rects.iter().filter_map(|(r, visible)| (*visible && outer.contains_rect(*r)
+            && (r.width() - crate::kit::SCROLLBAR_W).abs() <= 0.5
+            && (r.top() - view.top()).abs() <= 1.0 && (r.bottom() - view.bottom()).abs() <= 1.0
+        ).then_some(*r)).collect()
+    };
+    assert!(tracks(&dormant).is_empty(), "no revealed track away from chain");
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(edge)]);
+    let (texts, painted) = run_frame(&mut app, &ctx, screen, vec![]);
+    let bars = tracks(&painted);
+    assert_eq!(bars.len(), 1, "one outer vertical track when hovered: {bars:?}; viewport {view:?}");
+    let bar = bars[0];
+    assert!(bar.left() >= view.right() - 0.5, "track intrudes on the content clip: {bar:?} {view:?}");
+    let (thumb, _) = painted.iter().find(|(r, visible)| {
+        *visible && bar.expand(0.5).contains_rect(*r) && r.height() < bar.height() - 1.0
+            && (r.width() - bar.width()).abs() <= 0.5
+    }).expect("painted vertical thumb");
+    let thumb_travel = bar.height() - thumb.height();
+
+    let collect_rows = |seen: &mut [bool], paint: &[G]| {
+        for (label, ink, clip) in paint.iter().filter(|(_, _, c)| outer.contains_rect(*c)) {
+            assert!(!ink.intersect(*clip).intersects(bar.shrink(0.5)),
+                "track overlaps {label:?}: visible ink {:?}, track {bar:?}", ink.intersect(*clip));
+            if let Some(i) = label.strip_prefix("slot-").and_then(|s| s.parse::<usize>().ok()) {
+                assert!((clip.top() - view.top()).abs() <= 1.0 && (clip.bottom() - view.bottom()).abs() <= 1.0,
+                    "slot {i} has its own vertical viewport: {clip:?} vs {view:?}");
+                if clip.contains_rect(*ink) { seen[i] = true; }
+            }
+        }
+    };
+    let mut wheeled = vec![false; slot_count];
+    collect_rows(&mut wheeled, &texts);
+    assert!(wheeled[0] && !wheeled[slot_count - 1], "initial slots should start above and below the fold");
+    // Start over a slot and stay over the same viewport as the list scrolls beneath the pointer.
+    // The main window's own FX row list paints the same slot labels, so the
+    // anchor must stay inside the chain window's outer rect (v1071 `run()`
+    // filters the same way; an unfiltered find lands on the main-window
+    // galley and wheels the Background layer).
+    let anchor = texts.iter()
+        .filter(|(_, _, c)| outer.contains_rect(*c))
+        .find(|(s, g, c)| s == &slot_name(0) && c.contains_rect(*g))
+        .expect("visible first chain row").1.center();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(anchor)]);
+    let mut last = texts;
+    let steps = slot_count * 8;
+    for _ in 0..steps {
+        last = run_frame(&mut app, &ctx, screen, vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -7.0),
+            phase: egui::TouchPhase::Move, modifiers: egui::Modifiers::NONE,
+        }]).0;
+        collect_rows(&mut wheeled, &last);
+        if (viewport(&ctx).2.y - (content.y - view.height())).abs() <= 0.5 && shown_prefix(&last, FOOTER) { break; }
+    }
+    assert!(wheeled.iter().all(|v| *v), "wheel missed slots: {wheeled:?}; probe {:?}, anchor {anchor:?} on {:?}", viewport(&ctx), ctx.layer_id_at(anchor));
+    assert!(shown_prefix(&last, FOOTER), "wheel must reach the footer after the last slot");
+
+    // Grab the same thumb at the end, then sweep back in small moves so that every slot is sampled.
+    let grab = egui::pos2(bar.center().x, bar.bottom() - thumb.height() * 0.5);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(grab)]);
+    frame(&mut app, &ctx, vec![pointer_button(grab, true)]);
+    let mut dragged = vec![false; slot_count];
+    collect_rows(&mut dragged, &last);
+    let steps = slot_count * 2;
+    for i in 1..=steps {
+        let p = grab - egui::vec2(0.0, (thumb_travel + 1.0) * i as f32 / steps as f32);
+        let (paint, _) = run_frame(&mut app, &ctx, screen, vec![egui::Event::PointerMoved(p)]);
+        collect_rows(&mut dragged, &paint);
+    }
+    let top = grab - egui::vec2(0.0, thumb_travel + 2.0);
+    frame(&mut app, &ctx, vec![pointer_button(top, false)]);
+    assert!(viewport(&ctx).2.y <= 1.0, "the outer scrollbar thumb must reach the top");
+    assert!(dragged.iter().all(|v| *v), "thumb drag missed slots: {dragged:?}");
+}
+
+#[test]
+fn v1249_chain_one_scrollbar_at_float_floor() {
+    v1249_chain_scroll_case("v1249floor", 240.0, 120.0);
+}
+
+#[test]
+fn v1249_chain_one_scrollbar_at_large_size() {
+    v1249_chain_scroll_case("v1249large", 700.0, 630.0);
+}
+
+#[test]
+fn v1249_chain_scroll_owner_completeness() {
+    let source = include_str!("../ui.rs").split("\nmod tests").next().unwrap();
+    let chain = source.split_once(concat!("fn chain_win_", "scrolled(")).unwrap().1
+        .split_once(concat!("fn arrow_", "button(")).unwrap().0;
+    let body = chain.split_once(concat!("fn chain_win_", "body(")).unwrap().1;
+    let active = |s: &str, name: &str| s.lines()
+        .filter(|l| !l.trim_start().starts_with("//") && l.contains(name)).count();
+    let helper = concat!("kit::floating_", "scroll(");
+    assert_eq!(active(chain, helper), 1, "one shared owner for the FX chain window");
+    assert_eq!(active(body, helper), 0, "no nested list scroller, including inside the combo popup");
+    assert_eq!(active(chain, concat!("Scroll", "Area::")), 0, "no raw scroll-area twin");
+    assert_eq!(active(body, concat!("kit::scroll_", "style()")), 1,
+        "the hosted-plugin combo's built-in popup inherits the kit style");
 }
