@@ -1,6 +1,6 @@
 //! v1046 (card t_e3f1c6f5, UI sweep native-fx-scroll): the native effect
 //! editor body (user-preset strip + auto rows / custom canvas) rides ONE
-//! shared `kit::solid_scroll`. Pins drive the real floating window through
+//! shared `kit::floating_scroll`. Pins drive the real floating window through
 //! `ui_root` (the v1045 rig): at a roomy window nothing overflows (no bar);
 //! at the forced minimum the published (content, viewport) extent shows
 //! content past the viewport on the overflowing axis while the content
