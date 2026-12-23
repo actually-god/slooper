@@ -100,11 +100,11 @@ fn v1252_paint_leftward_and_snap_off_step_by_asset_length() {
     v1252_click_icon(&mut app, &ctx);
     v1252_drag(&mut app, &ctx, 0, &[3.0, 1.4]);
     let got = v1252_starts(&app, 0, sr);
-    assert_eq!(got.len(), 3, "leftward stroke: {got:?}");
+    assert_eq!(got.len(), 4, "leftward stroke reaches the slot under the pointer: {got:?}");
     for pair in got.windows(2) {
         assert!((pair[1] - pair[0] - 0.75).abs() < 1e-6, "back to back: {got:?}");
     }
-    assert!((got[2] - 3.0).abs() < 0.02, "anchored on the press: {got:?}");
+    assert!((got[3] - 3.0).abs() < 0.02, "anchored on the press: {got:?}");
 }
 
 #[test]
