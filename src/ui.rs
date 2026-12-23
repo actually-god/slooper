@@ -3441,11 +3441,6 @@ pub struct App {
     /// merges their results in `poll_rack_index`. If a worker cannot start,
     /// `rack_index_start` falls back to a synchronous scan.
     rack_index_jobs: Vec<RackIndexJob>,
-    /// v286: cached gesture guard — the rename editor is open or a rack
-    /// drag is in flight. Refreshed by `rack_live_tick` every painted
-    /// frame; `poll_rack_index` reads it so landing NEVER reflows rows
-    /// mid-gesture (the v211 law, extended to the async lane).
-    rack_gesture_busy: bool,
     /// v237 (card t_10ef8e14): `rack_dir_order` change counter — bumped at
     /// EVERY mutation of the user order prefs (set_rack_dir_order + the
     /// config-reload arm). Together with `rack_files_gen` it keys the
@@ -4601,7 +4596,6 @@ impl App {
             rack_path_set: std::collections::HashSet::new(),
             // No asynchronous rack-index job or gesture is in flight at boot.
             rack_index_jobs: Vec::new(),
-            rack_gesture_busy: false,
             // v237: same init-mismatch law — the empty cache rebuilds the
             // first painted rack frame (gen 1 matches nothing baked).
             rack_dirorder_gen: 1,
@@ -13021,14 +13015,22 @@ impl App {
         true
     }
 
+    fn rack_gesture_active(&self, ctx: &egui::Context) -> bool {
+        self.rack_rename.is_some()
+            || egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
+            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ctx)
+    }
+
     /// v286: the ONE landing home for rack index workers — the only place
     /// worker results touch App state. Bounded per job per frame
     /// (`MSG_BUDGET` messages — a count budget, not a time limit)
     /// and deferred while a rack gesture is in flight (v211 law: rows
     /// never reflow mid-rename / mid-drag). Returns true when anything
     /// landed (forces a repaint).
-    fn poll_rack_index(&mut self) -> bool {
-        if self.rack_index_jobs.is_empty() || self.rack_gesture_busy {
+    fn poll_rack_index(&mut self, ctx: &egui::Context) -> bool {
+        // Row widgets can arm a drag after rack_live_tick. Read the live
+        // gesture here so neither drain can land work using a stale guard.
+        if self.rack_index_jobs.is_empty() || self.rack_gesture_active(ctx) {
             return false;
         }
         /// The per-job message cap does not bound elapsed merge time;
@@ -13280,12 +13282,8 @@ impl App {
         // rides the paint cadence even when the poll gate below is closed
         // (a job started three frames ago must land now), and the headless
         // frame() pumps only reach the rack through here.
-        self.poll_rack_index();
-        let gesture = self.rack_rename.is_some()
-            || egui::DragAndDrop::has_payload_of_type::<usize>(ctx)
-            || egui::DragAndDrop::has_payload_of_type::<FolderDrag>(ctx);
-        self.rack_gesture_busy = gesture;
-        if gesture {
+        self.poll_rack_index(ctx);
+        if self.rack_gesture_active(ctx) {
             return; // never reflow rows mid-rename / mid-drag (v211 law)
         }
         let now = ctx.input(|i| i.time);
@@ -28773,7 +28771,7 @@ impl eframe::App for App {
         // frame loop never walks a rack tree itself. rack_live_tick polls
         // again per painted frame for the headless pumps; the second drain
         // finds an empty channel and costs nothing.
-        if self.poll_rack_index() {
+        if self.poll_rack_index(ctx) {
             ctx.request_repaint();
         }
 
@@ -51459,9 +51457,6 @@ mod tests {
         app.tick_plugin_persist();
         app.poll_editor_probes();
         app.poll_vst_opens();
-        // v286: rack index workers land here too (the production frame
-        // loop drains them from `logic` + `rack_live_tick`).
-        app.poll_rack_index();
     }
 
     // v107: the MCP half of `App::logic` for headless pins is
@@ -109987,6 +109982,49 @@ mod tests {
             "after the drag the live refresh resumes by itself"
         );
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v211drag"));
+    }
+
+    #[test]
+    fn v1241_rack_ready_scan_waits_for_drag_release() {
+        let tag = "v1241rackdrag";
+        let (mut app, samples) = v211_rig(tag, &["kit-a/filler.wav"]);
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let start = galley_centers(&mut app, &ctx, "kit-a", false)[0];
+        let held = start + egui::vec2(40.0, 0.0);
+        frame(&mut app, &ctx, vec![moved(start)]);
+        frame(&mut app, &ctx, vec![btn(start, egui::PointerButton::Primary, true)]);
+        frame(&mut app, &ctx, vec![moved(held)]);
+        assert!(egui::DragAndDrop::has_payload_of_type::<FolderDrag>(&ctx));
+
+        // Control the worker's timing: its completed scan is ready for the
+        // very first frame after the rack row armed the drag payload.
+        let before = app.rack[0].files.clone();
+        v28_wav(&samples, "late.wav");
+        let listing = crate::assets::scan_folder(&samples).unwrap();
+        assert_eq!(listing.len(), before.len() + 1);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(crate::assets::IndexMsg::Done(Ok(listing.clone()))).unwrap();
+        app.rack_index_jobs.clear();
+        app.rack_index_jobs.push(RackIndexJob {
+            path: app.rack[0].path.clone(),
+            kind: crate::assets::IndexKind::Scan,
+            rx,
+            echo_old: before.iter().map(|file| file.path.clone()).collect(),
+            echo: RackIndexEcho::Live,
+        });
+        eframe::App::logic(&mut app, &ctx, &mut eframe::Frame::_new_kittest());
+        assert_eq!(app.rack[0].files, before, "logic drained a scan while the drag was held");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.rack[0].files, before, "paint drained a scan while the drag was held");
+
+        let release = held + egui::vec2(0.0, 420.0);
+        frame(&mut app, &ctx, vec![moved(release)]);
+        frame(&mut app, &ctx, vec![btn(release, egui::PointerButton::Primary, false)]);
+        frame(&mut app, &ctx, vec![]);
+        assert!(!egui::DragAndDrop::has_payload_of_type::<FolderDrag>(&ctx));
+        assert_eq!(app.rack[0].files, listing, "queued scan did not land after release");
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("sp-uity-{tag}")));
     }
 
     // ==================== v213 (DOCK-HOLD) pins ====================
