@@ -13,13 +13,13 @@ fn v1136_click_label(app: &mut App, ctx: &egui::Context, label: &str) {
 fn v1136_toolbar_mixer_is_an_independent_opt_in_fader_icon() {
     let (mut app, ctx) = v1101_toolbar_app("v1136-picker");
     assert!(v1136_mixer_icon(&mut app, &ctx).is_none());
-    v1121_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1136_click_label(&mut app, &ctx, "Mixer");
     assert!(!app.show_mixer && !app.show_rack);
     assert_eq!(app.status, "Toolbar: Mixer shown");
     assert_eq!(Config::load().main_toolbar_visibility.get("mixer"), Some(&true));
     v1121_pick_rack(&mut app, &ctx);
-    v1136_click_label(&mut app, &ctx, "Tools");
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let mixer = v1136_mixer_icon(&mut app, &ctx).expect("accessible Mixer button");
     let rack = v1121_rack_icon(&mut app, &ctx).expect("accessible Rack button");
     assert!((mixer.rect.width() - mixer.rect.height()).abs() < 0.1);
@@ -32,9 +32,9 @@ fn v1136_toolbar_mixer_tracks_the_windows_checkbox_without_flipping_mix() {
     let (mut app, ctx) = v1101_toolbar_app("v1136-toggle");
     app.sel_clips.clear();
     let layout = app.mixer_view;
-    v1121_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1136_click_label(&mut app, &ctx, "Mixer");
-    v1136_click_label(&mut app, &ctx, "Tools");
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let off = v1136_mixer_icon(&mut app, &ctx).expect("Mixer button");
     let tips = hover_until_tip(&mut app, &ctx, off.rect.center(), &["Show the mixer"]);
     assert!(tips.iter().any(|s| s.contains("Show the mixer") && s.contains("MIX")));
@@ -72,12 +72,12 @@ fn v1136_toolbar_hidden_mixer_leaves_windows_palette_and_mix_live() {
     v1136_click_label(&mut app, &ctx, "mixer dock");
     v1136_click_label(&mut app, &ctx, "Windows");
     assert!(app.show_mixer);
-    v1121_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1136_click_label(&mut app, &ctx, "Mixer");
     assert!(app.show_mixer);
     v1136_click_label(&mut app, &ctx, "Mixer");
     assert_eq!(app.status, "Toolbar: Mixer hidden");
-    v1136_click_label(&mut app, &ctx, "Tools");
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     assert!(app.show_mixer && v1136_mixer_icon(&mut app, &ctx).is_none());
 
     let cmd = egui::Modifiers::COMMAND;

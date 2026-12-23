@@ -28,7 +28,7 @@ fn v1122_deselect_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect
 }
 
 fn v1122_pick_deselect(app: &mut App, ctx: &egui::Context) {
-    let row = painted_text_rect(ctx, app, "Deselect").expect("Tools has a Deselect checklist row");
+    let row = painted_text_rect(ctx, app, "Deselect").expect("Picker has a Deselect checklist row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
 }
@@ -53,16 +53,13 @@ fn v1122_toolbar_deselect_clears_only_clip_selection() {
     roll.sel_notes = vec![0];
     frame(&mut app, &ctx, vec![]);
 
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools button");
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1122_pick_deselect(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Deselect shown");
     assert_eq!(app.main_toolbar_visibility.get("deselect"), Some(&true));
-    assert_eq!(app.sel_clips, [(0, 0, 0), (0, 0, 1)], "Tools only changes visibility");
+    assert_eq!(app.sel_clips, [(0, 0, 0), (0, 0, 1)], "The picker only changes visibility");
     assert_eq!(app.sel_anchor, Some((0, 0, 0)));
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let (icon, disabled) = v1122_deselect_icon(&mut app, &ctx).expect("Deselect shown");
     assert!(!disabled);
     let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["Esc"]);
@@ -83,14 +80,12 @@ fn v1122_toolbar_deselect_clears_only_clip_selection() {
 fn v1122_toolbar_deselect_visibility_is_independent_and_escape_unchanged() {
     let (mut app, ctx) = v1101_toolbar_app("v1122-picker");
     assert!(v1122_deselect_icon(&mut app, &ctx).is_none(), "Deselect starts hidden");
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools button");
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1122_pick_deselect(&mut app, &ctx);
     v1122_pick_deselect(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Deselect hidden");
     assert_eq!(app.sel_clips, [(0, 0, 0)]);
-    click_pt(&mut app, &ctx, tools.center());
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     assert!(v1122_deselect_icon(&mut app, &ctx).is_none());
 
     let grid = egui::pos2(700.0, app.grid_anchor - app.vscroll + app.track_h(0) * 0.25);
@@ -99,12 +94,9 @@ fn v1122_toolbar_deselect_visibility_is_independent_and_escape_unchanged() {
     assert!(app.sel_clips.is_empty(), "Esc clears clips with the icon hidden");
     assert_eq!(app.status, "deselected 1 clip(s)");
 
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools button");
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1122_pick_deselect(&mut app, &ctx);
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let (icon, disabled) = v1122_deselect_icon(&mut app, &ctx).expect("visible with no selection");
     assert!(disabled, "empty selection disables, not hides");
     let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["No clips selected"]);

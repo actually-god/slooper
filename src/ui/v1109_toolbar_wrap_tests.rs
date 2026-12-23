@@ -57,15 +57,17 @@ fn v1109_main_toolbar_wraps_the_full_roster_in_the_docked_arranger() {
             assert!(hits.next().is_none(), "{width}: duplicate arranger target {label:?}");
             hit
         };
-        let tools = button("Tools");
         let icons: Vec<_> = labels.iter().map(|&label| button(label)).collect();
-        let mut prior = tools;
+        let first = *icons.first().expect("the full action roster is visible");
+        let mut prior: Option<Rect> = None;
         for (&label, r) in labels.iter().zip(&icons) {
             assert!((r.width() - r.height()).abs() < 0.1, "{width}: {label} is not square: {r:?}");
             assert!(r.left() >= ruler.left() && r.right() <= ruler.right(), "{width}: {label} outside the docked arranger: {r:?} vs {ruler:?}");
             assert!(r.bottom() < clip.top().min(sample.top()), "{width}: {label} overlaps the clip/sample controls: {r:?}");
-            assert!(r.top() > prior.bottom() || ((r.top() - prior.top()).abs() < 1.0 && r.left() > prior.right()),
-                    "{width}: {label} overlaps or changes order: {prior:?}, {r:?}");
+            if let Some(prior) = prior {
+                assert!(r.top() > prior.bottom() || ((r.top() - prior.top()).abs() < 1.0 && r.left() > prior.right()),
+                        "{width}: {label} overlaps or changes order: {prior:?}, {r:?}");
+            }
             assert!(out.shapes.iter().any(|cs| {
                 let vector = match &cs.shape {
                     Shape::LineSegment { .. } | Shape::Path(_) | Shape::Circle(_) => true,
@@ -77,13 +79,20 @@ fn v1109_main_toolbar_wraps_the_full_roster_in_the_docked_arranger() {
                     && cs.clip_rect.left() >= ruler.left()
                     && cs.clip_rect.right() <= ruler.right()
             }), "{width}: {label} must paint with its full target inside the toolbar fence: {r:?}");
-            prior = *r;
+            prior = Some(*r);
         }
-        assert_eq!(tools.y_range().intersects(grid.y_range()), inline,
-                   "{width}: Tools {tools:?} relative to the grid-controls row {grid:?}");
-        assert_eq!(icons.last().unwrap().top() > tools.bottom(), wraps,
-                   "{width}: expected wrapping={wraps}: Tools {tools:?}, icons {icons:?}");
-        (tools, icons, clip, sample, ruler)
+        assert_eq!(first.y_range().intersects(grid.y_range()), inline,
+                   "{width}: first icon {first:?} relative to the grid-controls row {grid:?}");
+        assert_eq!(icons.last().unwrap().top() > first.bottom(), wraps,
+                   "{width}: expected wrapping={wraps}: icons {icons:?}");
+        // The ruler can be wider than the clipped toolbar at the docked
+        // width floor. Read the last icon's actual paint fence for its tail.
+        let last = *icons.last().unwrap();
+        let fence = out.shapes.iter().filter(|cs| {
+            cs.clip_rect.contains_rect(last)
+                && last.shrink(1.0).contains_rect(cs.shape.visual_bounding_rect())
+        }).map(|cs| cs.clip_rect.right()).reduce(f32::min).expect("last icon paint fence");
+        (first, icons, clip, sample, fence)
     };
 
     let wide = measure(&mut app, 2500.0, false, true, false);
@@ -99,4 +108,27 @@ fn v1109_main_toolbar_wraps_the_full_roster_in_the_docked_arranger() {
     }
     assert_eq!(app.status, "audition: click-audition is off in Settings", "a wrapped icon invokes its action");
     assert_eq!(measure(&mut app, 2500.0, false, true, false), wide, "widening restores the original flow");
+
+    // Full-band menu audit: hit actual inter-button space, a wrapped icon,
+    // and the unused tail of a wrapped row in the dock-squeezed scroll path.
+    let narrow = measure(&mut app, 780.0, true, false, true);
+    let (first, second) = (narrow.1[0], narrow.1[1]);
+    assert!(first.y_range().intersects(second.y_range()) && first.right() < second.left());
+    let gap = pos2((first.right() + second.left()) * 0.5, first.center().y);
+    let last = *narrow.1.last().unwrap();
+    assert!(last.top() > first.bottom() && narrow.4 - last.right() > 4.0);
+    let tail = pos2((last.right() + narrow.4) * 0.5, last.center().y);
+    let picker = egui::Id::new("main_toolbar_tool_picker");
+    let click = |app: &mut App, p, button| {
+        for events in [vec![moved(p)], vec![btn(p, button, true)], vec![btn(p, button, false)], vec![]] {
+            draw(app, 780.0, events).textures_delta.clear();
+        }
+    };
+    for p in [gap, narrow.1[audition].center(), tail] {
+        click(&mut app, p, PointerButton::Secondary);
+        assert!(egui::Popup::is_id_open(&ctx, picker), "right-click at {p:?} opens the picker; gap={gap:?}, icon={:?}, tail={tail:?}, layer={:?}, popup={}", narrow.1[audition], ctx.layer_id_at(p), egui::Popup::is_any_open(&ctx));
+        assert_eq!(egui::Popup::position_of_id(&ctx, picker), Some(p), "menu is anchored to the opening click");
+        click(&mut app, pos2(1.0, 1.0), PointerButton::Primary);
+        assert!(!egui::Popup::is_id_open(&ctx, picker));
+    }
 }

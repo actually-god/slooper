@@ -28,7 +28,7 @@ fn v1108_select_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, 
 }
 
 fn v1108_pick_select_icon(app: &mut App, ctx: &egui::Context, echo: &str) {
-    let row = label_center(app, ctx, "Select all clips").expect("Select all clips row in Tools");
+    let row = label_center(app, ctx, "Select all clips").expect("Select all clips row in the picker");
     click_pt(app, ctx, row);
     assert_eq!(app.status, echo);
 }
@@ -55,12 +55,11 @@ fn v1108_toolbar_select_all_matches_menu_and_keeps_other_selections() {
     frame(&mut app, &ctx, vec![]);
 
     assert!(v1108_select_icon(&mut app, &ctx).is_none(), "new shortcut starts hidden");
-    let tools = label_center(&mut app, &ctx, "Tools").expect("Tools picker");
-    click_pt(&mut app, &ctx, tools);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1108_pick_select_icon(&mut app, &ctx, "Toolbar: Select all clips shown");
     assert_eq!(app.sel_clips, [(0, 0, 0)], "showing a shortcut never runs it");
     assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "Split stayed visible");
-    click_pt(&mut app, &ctx, tools); // toggle the picker closed
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     app.sel_clips.clear();
     app.sel_anchor = None;
     let (icon, disabled) = v1108_select_icon(&mut app, &ctx).expect("enabled icon is visible");
@@ -74,13 +73,12 @@ fn v1108_toolbar_select_all_matches_menu_and_keeps_other_selections() {
     assert_eq!(app.sel_asset, Some(rack_asset), "rack selection is untouched");
     assert_eq!(app.piano_roll.as_ref().unwrap().sel_notes, [1], "note selection is untouched");
 
-    let tools = label_center(&mut app, &ctx, "Tools").expect("Tools picker");
-    click_pt(&mut app, &ctx, tools);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1108_pick_select_icon(&mut app, &ctx, "Toolbar: Select all clips hidden");
     assert!(v1108_select_icon(&mut app, &ctx).is_none());
     assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_some(), "hiding Select All does not hide Split");
     assert_eq!(app.sel_clips, icon_selection, "hiding the icon leaves selection alone");
-    click_pt(&mut app, &ctx, tools);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     app.piano_roll = None;
 
     app.sel_clips.clear();
@@ -111,10 +109,9 @@ fn v1108_toolbar_select_all_explains_disabled_state() {
     app.arr.insert(app.n_tracks, 0, Clip::new(0, 0));
     app.sel_clips.clear();
     app.sel_anchor = None;
-    let tools = label_center(&mut app, &ctx, "Tools").expect("Tools picker");
-    click_pt(&mut app, &ctx, tools);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1108_pick_select_icon(&mut app, &ctx, "Toolbar: Select all clips shown");
-    click_pt(&mut app, &ctx, tools);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
 
     let (r, disabled) = v1108_select_icon(&mut app, &ctx).expect("shown even without placed clips");
     assert!(disabled, "no clips on configured tracks to select");
