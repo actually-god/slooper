@@ -46,6 +46,15 @@ fn v1255_rmb_menu_lists_the_same_windows_entries() {
             "the secondary-click menu must list {e:?}"
         );
     }
+    // A row in this menu drives the real state, and the menu stays open so
+    // two windows can be toggled in one visit (v47).
+    let drums = app.show_drums;
+    let row = label_center(&mut app, &ctx, "drum machine").expect("drum row");
+    click_pt(&mut app, &ctx, row);
+    assert_ne!(app.show_drums, drums, "the menu row toggles the drum machine");
+    assert!(label_center(&mut app, &ctx, "dock corners").is_some());
+    app.show_drums = drums;
+    frame(&mut app, &ctx, vec![]);
     // Escape dismisses the whole menu.
     frame(
         &mut app,
@@ -136,7 +145,11 @@ fn v1255_shared_renderer_completeness_audit() {
         .1
         .split_once("\nfn ")
         .unwrap()
-        .0;
+        .0
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
     for row in [
         "dock all windows",
         "float all windows",
