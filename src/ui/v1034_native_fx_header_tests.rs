@@ -13,6 +13,9 @@
 //! as the header's last line) -> first row label 121.5, 77.5 px under the
 //! title bar; header = strip + ONE separator + caption. v1234 adds one
 //! sidechain control band between the preset strip and that same separator.
+//! The fixture retains the bundled Chorus descriptor and controls but hides
+//! its newer visualizer export so this pin continues to measure the plain
+//! auto editor.
 //! (Merging the caption INTO the strip's wrapped row was measured and
 //! REJECTED: the 2-line caption wraps to 3 in the narrower row, +9 px.)
 use super::tests::{frame, headless_app, test_time};
@@ -78,12 +81,14 @@ fn v1034_native_fx_header_one_separator_one_caption_band() {
     ] {
         let mut app = headless_app("v1034hdr");
         let ctx = egui::Context::default();
-        if app.fx_registry.desc("chorus").is_none() {
-            let dir = app.fx_registry.dir().to_path_buf();
-            std::fs::write(dir.join("chorus.rs"), include_str!("../../effects/chorus.rs")).unwrap();
-            app.rescan_fx();
-        }
-        app.add_fx_script(0, "chorus");
+        // Keep the descriptor and its original two-line caption identical
+        // while isolating the host header from the inline graph's geometry.
+        let source = include_str!("../../effects/chorus.rs")
+            .replace("fn slooper_effect_viz(", "fn fixture_hidden_visualizer(");
+        let dir = app.fx_registry.dir().to_path_buf();
+        std::fs::write(dir.join("header_chorus.rs"), source).unwrap();
+        app.rescan_fx();
+        app.add_fx_script(0, "header_chorus");
         frame(&mut app, &ctx, vec![]);
         app.open_fx_editor(0, 0);
         // ONE settled frame feeds every assert (floating windows drift a few

@@ -1,5 +1,5 @@
 // Square icons have no text galley. Aim at the accessible button bounds;
-// the Tools picker below uses painted text for its click targets.
+// the toolbar picker below uses painted text for its click targets.
 fn v1110_duplicate_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, bool, bool, Option<String>)> {
     let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
@@ -27,7 +27,7 @@ fn v1110_duplicate_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rec
 }
 
 fn v1110_pick_duplicate(app: &mut App, ctx: &egui::Context) {
-    let row = painted_text_rect(ctx, app, "Duplicate").expect("Tools has a Duplicate checklist row");
+    let row = painted_text_rect(ctx, app, "Duplicate").expect("Picker has a Duplicate checklist row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
 }
@@ -49,13 +49,10 @@ fn v1110_toolbar_duplicate_preserves_originals_properties_and_clipboard() {
     app.last_click_track = Some(1);
     let n_assets = app.assets.len();
 
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools button");
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1110_pick_duplicate(&mut app, &ctx);
     // Close the checklist without Escape (which deliberately clears selection).
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let (icon, disabled, vector, key) = v1110_duplicate_icon(&mut app, &ctx).expect("Duplicate shown");
     assert!(!disabled && vector && (icon.width() - icon.height()).abs() < 0.1, "enabled square vector icon: {icon:?}");
     assert_eq!(key.as_deref(), Some("Ctrl+D"));
@@ -80,13 +77,10 @@ fn v1110_toolbar_duplicate_visibility_is_independent_of_command_availability() {
     let (mut app, ctx) = v1101_toolbar_app("v1110-picker");
     app.sel_clips.clear();
     assert!(v1110_duplicate_icon(&mut app, &ctx).is_none(), "Duplicate starts hidden");
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools button");
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1110_pick_duplicate(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Duplicate shown");
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     let (icon, disabled, _, _) = v1110_duplicate_icon(&mut app, &ctx).expect("visible with no selection");
     assert!(disabled, "no selection disables the button, not the picker");
     let tips = hover_until_tip(&mut app, &ctx, icon.center(), &["Select clips first"]);
@@ -96,7 +90,7 @@ fn v1110_toolbar_duplicate_visibility_is_independent_of_command_availability() {
 
     v1101_toolbar_click(&mut app, &ctx, icon.center(), egui::PointerButton::Secondary);
     frame(&mut app, &ctx, vec![]);
-    assert!(painted_text_rect(&ctx, &mut app, "Duplicate").is_some(), "disabled icon still opens Tools");
+    assert!(painted_text_rect(&ctx, &mut app, "Duplicate").is_some(), "disabled icon still opens the picker");
     app.select_one((0, 0, 0));
     assert!(!v1110_duplicate_icon(&mut app, &ctx).expect("still visible").1);
     v1110_pick_duplicate(&mut app, &ctx);

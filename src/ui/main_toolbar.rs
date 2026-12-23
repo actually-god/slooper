@@ -112,7 +112,7 @@ const ACTIONS: &[Action] = &[
             .map_or_else(|| "Ctrl+A".into(), |key| format!("Ctrl+A / {}", key_display(key)))),
         disabled_reason: |app| app.arr.tracks.iter().take(app.n_tracks)
             .all(|t| t.lanes.iter().all(|l| l.clips.is_empty()))
-            .then_some("No clips to select on the arranger. Use Tools to hide or show this icon."),
+            .then_some("No clips to select on the arranger."),
         run: App::select_all_clips,
     },
     Action {
@@ -667,12 +667,7 @@ pub(super) fn show_all_for_layout_test(app: &mut App) -> Vec<&'static str> {
 }
 
 /// Draw into a wrapping row, after the grid controls when there is room.
-/// The one popup always anchors to Tools, even when its opener hides itself.
 pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
-    let tools = ui.add(egui::Button::new("Tools").wrap_mode(egui::TextWrapMode::Extend)).on_hover_text(
-        "Choose which arranger action icons to show. You can also right-click a tool icon.",
-    );
-    let mut right_clicked = tools.secondary_clicked();
     for action in ACTIONS {
         if !action.visible(app) {
             continue;
@@ -704,10 +699,6 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
                 node.set_description(reason);
             }
         });
-        // Disabled icons cannot run commands, but must still offer the picker.
-        right_clicked |= response.secondary_clicked() || (!response.enabled()
-            && response.contains_pointer()
-            && ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary)));
         // Popup tools are keyed separately so command rows keep Action::run.
         if action.id == CLIP_COLOR {
             let pick = Popup::menu(&response)
@@ -721,16 +712,26 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
             (action.run)(app);
         }
     }
+}
 
-    let open = if right_clicked {
-        Some(SetOpenCommand::Bool(true))
-    } else {
-        tools.clicked().then_some(SetOpenCommand::Toggle)
-    };
-    Popup::menu(&tools)
-        .id(egui::Id::new("main_toolbar_tool_picker"))
-        .open_memory(open)
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+pub(super) fn visibility_picker(app: &mut App, band: &egui::Response, over_toolbar: bool) {
+    let id = egui::Id::new("main_toolbar_tool_picker");
+    // A clipped band checks the layer without registering a click overlay.
+    // If a child opened its own menu this frame, it gets first refusal.
+    let ctx = &band.ctx;
+    let open = over_toolbar
+        && ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary))
+        && (!Popup::is_any_open(ctx) || Popup::is_id_open(ctx, id));
+    Popup::menu(band)
+        .id(id)
+        .at_pointer_fixed()
+        .open_memory(open.then_some(SetOpenCommand::Bool(true)))
+        .close_behavior(if open {
+            // Do not dismiss a repositioned picker on the click that moved it.
+            PopupCloseBehavior::IgnoreClicks
+        } else {
+            PopupCloseBehavior::CloseOnClickOutside
+        })
         .show(|ui| {
             for action in ACTIONS {
                 let mut visible = action.visible(app);

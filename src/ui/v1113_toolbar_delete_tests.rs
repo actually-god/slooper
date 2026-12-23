@@ -47,14 +47,8 @@ fn v1113_delete_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, 
     result
 }
 
-fn v1113_open_tools(app: &mut App, ctx: &egui::Context) {
-    let tools = label_center(app, ctx, "Tools").expect("Tools button");
-    v1101_toolbar_click(app, ctx, tools, egui::PointerButton::Primary);
-    frame(app, ctx, vec![]);
-}
-
 fn v1113_toggle_delete(app: &mut App, ctx: &egui::Context) {
-    let row = label_center(app, ctx, "Delete").expect("Delete has its own Tools checkbox");
+    let row = label_center(app, ctx, "Delete").expect("Delete has its own checkbox");
     v1101_toolbar_click(app, ctx, row, egui::PointerButton::Primary);
 }
 
@@ -63,9 +57,9 @@ fn v1113_toolbar_delete_is_selection_only_and_undoable() {
     let (mut app, ctx, path, clips) = v1113_delete_rig("v1113-delete");
     let source = std::fs::read(&path).expect("source WAV");
     let asset_count = app.assets.len();
-    v1113_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1113_toggle_delete(&mut app, &ctx);
-    v1113_open_tools(&mut app, &ctx); // Toggle Tools closed.
+    dismiss_arranger_tool_picker(&mut app, &ctx);
 
     let (icon, disabled, key) = v1113_delete_icon(&mut app, &ctx).expect("Delete is visible");
     assert!(disabled, "no selected clips");
@@ -101,7 +95,7 @@ fn v1113_toolbar_delete_visibility_is_independent() {
     let (mut app, ctx, _, clips) = v1113_delete_rig("v1113-delete-picker");
     app.select_one((0, 0, 0));
     assert!(v1113_delete_icon(&mut app, &ctx).is_none(), "Delete is opt-in");
-    v1113_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     for (visible, echo) in [(true, "shown"), (false, "hidden")] {
         v1113_toggle_delete(&mut app, &ctx);
         assert!(app.status.ends_with(&format!("Delete {echo}")), "visibility echo: {}", app.status);
@@ -110,7 +104,7 @@ fn v1113_toolbar_delete_visibility_is_independent() {
         assert_eq!(app.sel_clips, vec![(0, 0, 0)], "picker preserves selection");
         assert_eq!(app.arr.tracks[0].lanes[0].clips.as_slice(), &clips, "picker never deletes");
     }
-    v1113_open_tools(&mut app, &ctx); // Close without clearing selection.
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     v377_press(&mut app, &ctx, egui::Key::Delete);
     assert_eq!(app.arr.tracks[0].lanes[0].clips.as_slice(), &clips[1..], "keyboard route still works");
 }
