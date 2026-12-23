@@ -30,9 +30,14 @@ const D_BITS: usize = 12; // 4096 samples (85 ms at 48k) covers 40 ms
 const D_SZ: usize = 1 << D_BITS;
 const D_MASK: usize = D_SZ - 1;
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::{fence, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 struct St {
+    audio: Audio,
+    field: Field,
+}
+
+struct Audio {
     sr: f64,
     dl: Vec<f32>,
     wp: usize,
@@ -46,23 +51,25 @@ struct St {
     c_lp: f64,
     k_rot: f64,
     rot_inc: f64,
-    // GUI meter atomics (f32 bits): |L-R| side energy (0..1-ish).
-    g_side: AtomicU32,
+    capture: FieldCapture,
 }
 
 extern "C" fn create(sample_rate: f64) -> *mut core::ffi::c_void {
     let sr = if sample_rate <= 0.0 { 48000.0 } else { sample_rate };
     Box::into_raw(Box::new(St {
-        sr,
-        dl: vec![0.0f32; D_SZ],
-        wp: 0,
-        lp: 0.0,
-        th: 0.0,
-        k_lp: f64::NAN,
-        c_lp: 0.0,
-        k_rot: f64::NAN,
-        rot_inc: 0.0,
-        g_side: AtomicU32::new(0),
+        audio: Audio {
+            sr,
+            dl: vec![0.0f32; D_SZ],
+            wp: 0,
+            lp: 0.0,
+            th: 0.0,
+            k_lp: f64::NAN,
+            c_lp: 0.0,
+            k_rot: f64::NAN,
+            rot_inc: 0.0,
+            capture: FieldCapture::new(sr),
+        },
+        field: Field::new(),
     })) as *mut core::ffi::c_void
 }
 
@@ -107,7 +114,9 @@ extern "C" fn process_st(
         unsafe { *out_r = r };
         return l;
     }
-    let s = unsafe { &mut *(state as *mut St) };
+    let st = state.cast::<St>();
+    // Split the audio-owned DSP from the atomic field shared with draw.
+    let (s, field) = unsafe { (&mut (*st).audio, &(*st).field) };
     let sr = s.sr;
 
     let width = unsafe { *params.add(0) }.clamp(0.0, 2.0) as f64;
@@ -178,36 +187,190 @@ extern "C" fn process_st(
     let fl = (li as f64 * (1.0 - mix) + ol * mix) * gain as f64;
     let fr = (ri as f64 * (1.0 - mix) + orv * mix) * gain as f64;
 
-    // Meter: running side energy for the GUI bar.
-    let e = (li - ri).abs() as f64 * 0.02 + (os.abs() * 0.98).min(1.0);
-    let prev = f32::from_bits(s.g_side.load(Relaxed)) as f64;
-    s.g_side
-        .store(((prev * 0.9 + e * 0.1) as f32).to_bits(), Relaxed);
-
     let (fl, fr) = (fl as f32, fr as f32);
     if !fl.is_finite() || !fr.is_finite() {
         s.lp = 0.0;
         s.dl.iter_mut().for_each(|v| *v = 0.0);
+        s.capture.record(field, 0.0, 0.0);
         unsafe { *out_r = 0.0 };
         return 0.0;
     }
+    s.capture.record(field, fl, fr);
     unsafe { *out_r = fr };
     fl
 }
 
 // ===================== scripted editor ========================
 
+// 20 ms of native stereo output, decimated to a bounded vector path. A
+// sample's two rails occupy one atomic word; the GUI consumes only complete
+// windows and never holds a slot. No capture work after the closed check.
+const FIELD_POINTS: usize = 120;
+
+struct FieldWindow {
+    stamp: AtomicU64,
+    session: AtomicU64,
+    pairs: [AtomicU64; FIELD_POINTS],
+}
+
+impl FieldWindow {
+    const fn new() -> Self {
+        Self {
+            stamp: AtomicU64::new(0),
+            session: AtomicU64::new(0),
+            pairs: [const { AtomicU64::new(0) }; FIELD_POINTS],
+        }
+    }
+}
+
+struct Field {
+    session: AtomicU64, // odd while open; distinguishes consecutive editors
+    head: AtomicU64,
+    windows: [FieldWindow; 2],
+}
+
+impl Field {
+    fn new() -> Self {
+        Self { session: AtomicU64::new(0), head: AtomicU64::new(0), windows: [const { FieldWindow::new() }; 2] }
+    }
+
+    // One editor controller, on the GUI thread.
+    fn set_open(&self, open: bool) -> u64 {
+        let mut session = self.session.load(Relaxed);
+        if (session & 1 != 0) != open {
+            session = session.wrapping_add(1);
+            self.session.store(session, Relaxed);
+        }
+        session
+    }
+
+    fn slot(&self, stamp: u64) -> &FieldWindow {
+        &self.windows[(stamp & 1) as usize]
+    }
+
+    fn snapshot(&self, session: u64) -> Option<[[f32; 2]; FIELD_POINTS]> {
+        let stamp = self.head.load(Acquire);
+        let slot = self.slot(stamp);
+        if stamp == 0 || slot.stamp.load(Acquire) != stamp || slot.session.load(Relaxed) != session {
+            return None;
+        }
+        let pairs = slot.pairs.each_ref().map(|p| {
+            let word = p.load(Relaxed);
+            [f32::from_bits(word as u32), f32::from_bits((word >> 32) as u32)]
+        });
+        // Match the writer's release fence: if we read any replacement
+        // data, we must also see invalidation on this second stamp read.
+        fence(Acquire);
+        (slot.stamp.load(Relaxed) == stamp).then_some(pairs)
+    }
+}
+
+struct FieldCapture {
+    session: u64,
+    window_samples: usize,
+    phase: usize,
+    index: usize,
+}
+
+impl FieldCapture {
+    fn new(sr: f64) -> Self {
+        let window_samples = ((sr * 0.020).round() as u32) as usize;
+        Self { session: 0, window_samples: window_samples.max(FIELD_POINTS), phase: 0, index: 0 }
+    }
+
+    #[inline]
+    fn record(&mut self, field: &Field, l: f32, r: f32) {
+        let session = field.session.load(Relaxed);
+        if session & 1 == 0 { return; }
+        if session != self.session {
+            self.session = session;
+            self.phase = 0;
+            self.index = 0;
+        }
+        self.phase += FIELD_POINTS;
+        if self.phase < self.window_samples { return; }
+        self.phase -= self.window_samples;
+        let stamp = field.head.load(Relaxed).wrapping_add(1);
+        let slot = field.slot(stamp);
+        if self.index == 0 {
+            slot.stamp.store(0, Relaxed);
+            fence(Release);
+            slot.session.store(session, Relaxed);
+        }
+        slot.pairs[self.index].store(u64::from(l.to_bits()) | (u64::from(r.to_bits()) << 32), Relaxed);
+        self.index += 1;
+        if self.index == FIELD_POINTS {
+            if field.session.load(Relaxed) == session {
+                slot.stamp.store(stamp, Release);
+                field.head.store(stamp, Release);
+            }
+            self.index = 0;
+        }
+    }
+}
+
 struct Gs {
-    peak: f32,
+    field: *const Field,
+    session: u64,
+    latest: Option<[[f32; 2]; FIELD_POINTS]>,
+}
+
+impl Gs {
+    fn update(&mut self, state: *const St) {
+        if state.is_null() { return; }
+        // Only Field is shared with audio. A GUI may retain the pointer
+        // because its host keeps the owning audio instance alive until drop.
+        let field = unsafe { &(*state).field };
+        self.field = field;
+        let session = field.set_open(true);
+        if self.session != session {
+            self.session = session;
+            self.latest = None;
+        }
+        if let Some(pairs) = field.snapshot(session) { self.latest = Some(pairs); }
+    }
+}
+
+fn draw_field(api: &GuiApiV1, w: f32, pairs: Option<&[[f32; 2]; FIELD_POINTS]>) {
+    use level_history::palette;
+    let c = api.ctx;
+    // Equal scale on both axes: a one-sided signal lies at 45 degrees.
+    // Keep the drawing in the old 54-point meter band, even when resized.
+    let (x, y, scale) = (w * 0.5, 27.0, 20.0);
+    let [r, g, b, a] = palette::GRID;
+    (api.rect_stroke)(c, x - scale, y - scale, scale * 2.0, scale * 2.0, 1.0, r, g, b, a);
+    (api.line)(c, x - scale, y, x + scale, y, 1.0, r, g, b, a);
+    (api.line)(c, x, y - scale, x, y + scale, 1.0, r, g, b, a);
+
+    let [r, g, b, a] = palette::AXIS;
+    (api.text)(c, x - scale - 8.0, 39.0, 11.0, 2, r, g, b, a, c"Mid (L+R)".as_ptr());
+    (api.text)(c, x + scale + 8.0, 27.0, 11.0, 0, r, g, b, a, c"Side (L-R)".as_ptr());
+    let [r, g, b, a] = palette::INPUT;
+    (api.text)(c, x - scale - 8.0, 15.0, 11.0, 2, r, g, b, a, c"Output stereo field".as_ptr());
+    if let Some(pairs) = pairs {
+        let mut xy = [0.0; FIELD_POINTS * 2];
+        for (pt, &[l, r]) in xy.chunks_exact_mut(2).zip(pairs) {
+            // Scale first so even very large finite rails cannot overflow
+            // before subtraction. Clamp display coordinates, not audio.
+            let mid = l * 0.5 + r * 0.5;
+            let side = l * 0.5 - r * 0.5;
+            pt[0] = x + scale * side.clamp(-1.0, 1.0);
+            pt[1] = y - scale * mid.clamp(-1.0, 1.0);
+        }
+        (api.polyline)(c, xy.as_ptr(), FIELD_POINTS as u32, 0, 1.6, r, g, b, a);
+    }
 }
 
 extern "C" fn gui_create(_sample_rate: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(Gs { peak: 0.0 })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Gs { field: core::ptr::null(), session: 0, latest: None })).cast()
 }
 
 extern "C" fn gui_destroy(gs: *mut core::ffi::c_void) {
     if !gs.is_null() {
-        drop(unsafe { Box::from_raw(gs as *mut Gs) });
+        let gs = unsafe { Box::from_raw(gs.cast::<Gs>()) };
+        if let Some(field) = unsafe { gs.field.as_ref() } {
+            field.set_open(false);
+        }
     }
 }
 
@@ -229,19 +392,11 @@ extern "C" fn gui_draw(
 
     (api.rect_filled)(c, 0.0, 0.0, w, h, 0.09, 0.10, 0.13, 1.0);
 
-    // Meter: mid bar + side bar.
-    let side = if state.is_null() {
-        0.0
-    } else {
-        f32::from_bits(unsafe { (*(state as *const St)).g_side.load(Relaxed) })
-    };
-    let mh = 54.0;
-    (api.text)(c, 12.0, 12.0, 12.0, 0, 0.6, 0.65, 0.72, 1.0, c"side energy".as_ptr());
-    let bar = ((w - 24.0) * side.min(1.0)).max(0.0);
-    (api.rect_filled)(c, 12.0, 26.0, bar, 12.0, 0.35, 0.75, 1.0, 0.9);
+    gs.update(state.cast::<St>());
+    draw_field(api, w, gs.latest.as_ref());
 
-    // Sliders: one column of 5 + a short second column.
-    let y0 = mh + 14.0;
+    // Existing two-column slider positions are unchanged.
+    let y0 = 54.0 + 14.0;
     let colw = (w - 48.0) * 0.5;
     let rh = 34.0;
     macro_rules! sl {
@@ -261,7 +416,6 @@ extern "C" fn gui_draw(
     sl!(4, 0, 2, 0.0, 1.0, c"flip R".as_ptr(), 1.0);
     sl!(5, 1, 2, 0.0, 1.0, c"mix".as_ptr(), 1.0);
     sl!(6, 0, 3, 0.0, 2.0, c"gain".as_ptr(), 1.0);
-    let _ = gs.peak; // reserved for peak-hold when meters grow
 }
 
 pub static GUI: EffectGuiV1 = EffectGuiV1 {
