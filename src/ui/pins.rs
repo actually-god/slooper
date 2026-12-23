@@ -126,6 +126,7 @@
 #[path = "v1212_native_fx_visualizer_tests.rs"] mod v1212_native_fx_visualizer_pins;
 #[path = "v1230_phaser_response_tests.rs"] mod v1230_phaser_response_pins;
 #[path = "v1216_follow_playhead_tests.rs"] mod v1216_follow_playhead_pins;
+#[path = "v1228_vfilter_response_tests.rs"] mod v1228_vfilter_response_pins;
 #[path = "v1218_compressor_history_tests.rs"] mod v1218_compressor_history_pins;
 #[path = "v1239_crush_scope_tests.rs"] mod v1239_crush_scope_pins;
 #[path = "v1219_instrument_output_tests.rs"] mod v1219_instrument_output_pins;
@@ -135,6 +136,7 @@
 #[path = "v1224_delay_echo_tests.rs"] mod v1224_delay_echo_pins;
 #[path = "v1233_topbar_status_tests.rs"] mod v1233_topbar_status_pins;
 #[path = "v1223_multiband_meter_tests.rs"] mod v1223_multiband_meter_pins;
+#[path = "v1225_limiter_history_tests.rs"] mod v1225_limiter_history_pins;
 #[path = "v1226_convolver_visualizer_tests.rs"] mod v1226_convolver_visualizer_pins;
 #[path = "v1237_dock_corner_tests.rs"] mod v1237_dock_corner_pins;
 #[path = "v1227_flanger_comb_tests.rs"] mod v1227_flanger_comb_pins;
@@ -142,3 +144,5 @@
 #[path = "v1232_overdrive_transfer_tests.rs"] mod v1232_overdrive_transfer_pins;
 #[path = "v1240_shifter_spectrum_tests.rs"] mod v1240_shifter_spectrum_pins;
 #[path = "v1242_header_corner_tests.rs"] mod v1242_header_corner_pins;
+#[path = "v1245_autopan_position_tests.rs"] mod v1245_autopan_position_pins;
+#[path = "v1246_waveshaper_signal_tests.rs"] mod v1246_waveshaper_signal_pins;
