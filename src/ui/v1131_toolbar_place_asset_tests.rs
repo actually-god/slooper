@@ -28,14 +28,11 @@ fn v1131_icon(app: &mut App, ctx: &egui::Context) -> Option<(egui::Rect, bool, b
 }
 
 fn v1131_toggle_picker(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-    let row = painted_text_rect(ctx, app, "Place asset").expect("Tools has a Place asset row");
+    open_arranger_tool_picker(app, ctx);
+    let row = painted_text_rect(ctx, app, "Place asset").expect("Picker has a Place asset row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
-    click_pt(app, ctx, tools.center()); // close without Escape
-    frame(app, ctx, vec![]);
+    dismiss_arranger_tool_picker(app, ctx);
 }
 
 #[test]

@@ -1,5 +1,5 @@
 // v1121 (card t_b24fe7bb): Rack toggle icon in the main toolbar. Square icons
-// have no galley: read the accessible button bounds; Tools rows are painted text.
+// have no galley: read the accessible button bounds; picker rows are painted text.
 struct V1121Icon {
     rect: egui::Rect,
     selected: bool,
@@ -51,15 +51,8 @@ fn v1121_toggle_widget(
     found
 }
 
-fn v1121_open_tools(app: &mut App, ctx: &egui::Context) -> egui::Rect {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools button");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
-    tools
-}
-
 fn v1121_pick_rack(app: &mut App, ctx: &egui::Context) {
-    let row = painted_text_rect(ctx, app, "Rack").expect("Tools has a Rack checklist row");
+    let row = painted_text_rect(ctx, app, "Rack").expect("Picker has a Rack checklist row");
     click_pt(app, ctx, row.center());
     frame(app, ctx, vec![]);
 }
@@ -70,12 +63,11 @@ fn v1121_toolbar_rack_toggles_and_agrees_with_the_windows_checkbox() {
     assert!(!app.show_rack, "v1101_toolbar_app starts with every window hidden");
     assert!(v1121_rack_icon(&mut app, &ctx).is_none(), "Rack icon is opt-in (default off)");
 
-    let tools = v1121_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1121_pick_rack(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Rack shown");
     assert!(!app.show_rack, "showing the icon never toggles the rack");
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
 
     let off = v1121_rack_icon(&mut app, &ctx).expect("Rack icon shown");
     assert!(!off.selected && !off.disabled && !off.strokes.is_empty(), "enabled, unselected vector icon");
@@ -121,21 +113,20 @@ fn v1121_toolbar_rack_toggles_and_agrees_with_the_windows_checkbox() {
 fn v1121_toolbar_rack_icon_visibility_is_independent_of_the_rack() {
     let (mut app, ctx) = v1101_toolbar_app("v1121-indep");
     app.show_rack = true;
-    let tools = v1121_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     v1121_pick_rack(&mut app, &ctx);
     assert!(app.show_rack, "showing the icon leaves the rack as it was");
     v1121_pick_rack(&mut app, &ctx);
     assert_eq!(app.status, "Toolbar: Rack hidden");
     assert!(app.show_rack, "hiding the icon never toggles the rack");
-    click_pt(&mut app, &ctx, tools.center());
-    frame(&mut app, &ctx, vec![]);
+    dismiss_arranger_tool_picker(&mut app, &ctx);
     assert!(v1121_rack_icon(&mut app, &ctx).is_none());
 
-    // Zero icons shown: the picker still opens from Tools.
+    // Zero icons shown: the picker still opens by right-clicking the toolbar.
     app.main_toolbar_visibility.insert("split".into(), false);
     frame(&mut app, &ctx, vec![]);
     assert!(v1101_split_icon(&mut app, &ctx, 1440.0).is_none(), "no icons left");
-    v1121_open_tools(&mut app, &ctx);
+    open_arranger_tool_picker(&mut app, &ctx);
     assert!(painted_text_rect(&ctx, &mut app, "Rack").is_some(), "picker opens with zero icons");
 
     // Checkbox + palette route still reach the rack with the icon hidden.

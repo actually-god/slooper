@@ -114,9 +114,7 @@ fn v1116_redo_picker_hides_the_icon_but_not_the_command() {
     app.main_toolbar_visibility.remove("redo");
     v1116_add_clip_then_undo(&mut app, &ctx);
     assert!(v1116_redo_icon(&mut app, &ctx).is_none(), "Redo is opt-in");
-    let tools = painted_text_rect(&ctx, &mut app, "Tools").expect("Tools button");
-    v1116_click(&mut app, &ctx, tools.center(), Primary);
-    frame(&mut app, &ctx, vec![]);
+    open_arranger_tool_picker(&mut app, &ctx);
     let row = painted_text_rect(&ctx, &mut app, "Redo").expect("checklist row for Redo");
     v1116_click(&mut app, &ctx, row.center(), Primary);
     assert!(v1116_redo_icon(&mut app, &ctx).is_some(), "Redo shown");

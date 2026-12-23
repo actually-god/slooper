@@ -42649,12 +42649,12 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
         // layout is stable from frame 1 - a measured-last-frame switch
         // shifted every row below mid-gesture. When the value row fits,
         // the action strip can use the remaining space in the same flow.
-        let ext = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        let toolbar = ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             // Keep the wrapping strip inside the original docked column.
             // The scope reserves the height of every wrapped row before the
             // clip properties and ruler get their own layout below it.
             ui.shrink_clip_rect(rect);
-            if rect.width() < TOOLBAR_NATURAL_W {
+            let ext = if rect.width() < TOOLBAR_NATURAL_W {
                 // Constant height from frame 1: one row + the scrollbar gutter,
                 // allocated exactly (an unfenced horizontal-only area claims
                 // the whole canvas height; a content-sized one resizes when
@@ -42668,7 +42668,6 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     |a| a.id_salt("grid_toolbar_scroll").vscroll(false).auto_shrink([false, false]),
                     |ui| grid_toolbar(ui, app),
                 );
-                // Keep Tools reachable without scrolling the value controls.
                 ui.horizontal_wrapped(|ui| main_toolbar::action_strip(ui, app));
                 (o.content_size, o.inner_rect.size())
             } else {
@@ -42678,10 +42677,16 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     grid.response.rect.size()
                 }).inner;
                 (grid_size, rect.size())
-            }
-        }).inner;
+            };
+            // The background includes inter-widget gaps and each row's
+            // unused tail, even with every optional icon hidden.
+            ui.set_min_width(rect.width());
+            ext
+        });
         ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), ext));
+            .data_mut(|d| d.insert_temp(egui::Id::new(TOOLBAR_SCROLL_EXTENT), toolbar.inner));
+        let band = toolbar.response.on_hover_text("Right-click the toolbar to choose visible tools.");
+        main_toolbar::visibility_picker(app, &band, ui.rect_contains_pointer(band.rect.intersect(rect)));
         let start2 = ui.cursor().min;
         let rect2 = egui::Rect::from_min_max(start2, fence.max);
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect2), |ui| {

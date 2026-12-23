@@ -38,9 +38,7 @@ fn v1120_paint_icon(
 }
 
 fn v1120_toggle_visibility(app: &mut App, ctx: &egui::Context) {
-    let tools = painted_text_rect(ctx, app, "Tools").expect("Tools picker anchor");
-    click_pt(app, ctx, tools.center());
-    frame(app, ctx, vec![]);
+    open_arranger_tool_picker(app, ctx);
     let row = painted_text_rect(ctx, app, "Paint notes").expect("Paint notes checklist row");
     click_pt(app, ctx, row.center());
     v377_press(app, ctx, egui::Key::Escape);

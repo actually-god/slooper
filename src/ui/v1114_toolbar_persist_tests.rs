@@ -51,12 +51,10 @@ fn v1114_toolbar_all_hidden_survives_restart() {
     // The toggle itself persisted (no separate save step).
     assert_eq!(Config::load().main_toolbar_visibility.get("split"), Some(&false));
 
-    // Restart: all-hidden stays all-hidden, and Tools stays reachable.
+    // Restart: all-hidden stays all-hidden, and right-click still opens the picker.
     let (mut app2, ctx2) = v1114_restart(app);
     assert!(v1101_split_icon(&mut app2, &ctx2, 1440.0).is_none(), "all-hidden survives restart");
-    let tools = painted_text_rect(&ctx2, &mut app2, "Tools").expect("Tools reachable with zero icons");
-    v1101_toolbar_click(&mut app2, &ctx2, tools.center(), Primary);
-    frame(&mut app2, &ctx2, vec![]);
+    open_arranger_tool_picker(&mut app2, &ctx2);
     let row = painted_text_rect(&ctx2, &mut app2, "Split").expect("picker lists the hidden tool");
     v1101_toolbar_click(&mut app2, &ctx2, row.center(), Primary);
     assert!(v1101_split_icon(&mut app2, &ctx2, 1440.0).is_some(), "re-shown after restart");
