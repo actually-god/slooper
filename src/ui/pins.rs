@@ -141,3 +141,4 @@
 #[path = "v1231_enhancer_spectrum_tests.rs"] mod v1231_enhancer_spectrum_pins;
 #[path = "v1232_overdrive_transfer_tests.rs"] mod v1232_overdrive_transfer_pins;
 #[path = "v1240_shifter_spectrum_tests.rs"] mod v1240_shifter_spectrum_pins;
+#[path = "v1242_header_corner_tests.rs"] mod v1242_header_corner_pins;
