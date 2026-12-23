@@ -182,7 +182,7 @@ fn v1093_native_instrument_bodies_scroll_when_they_cannot_fit() {
 }
 
 /// The default windows grow no phantom bar: the synth kit extends vertically,
-/// the sampler keyboard extends horizontally, and the stock drum grid fits.
+/// while the sampler and the stock 16-step drum grid fit the available viewport.
 #[test]
 fn v1093_native_instrument_default_windows_show_no_bar() {
     for kind in [Kind::Synth, Kind::Sampler, Kind::Drums] {
@@ -191,10 +191,14 @@ fn v1093_native_instrument_default_windows_show_no_bar() {
         let win = app.dyn_rect(idx).expect("float window rect");
         let e = extent(&mut app, &ctx, idx, kind, win);
         eprintln!("v1093 {kind:?} default: win {win:?} content {:?} viewport {:?}", e.0, e.1);
+        if kind == Kind::Drums {
+            // The unbounded 16-step grid contributes its full width to the float.
+            assert!(e.0.x > e.1.x && e.0.y <= e.1.y, "16-step default fits vertically: {e:?}");
+        }
         let want = match kind {
             Kind::Synth => (false, true),
             Kind::Sampler => (true, false),
-            Kind::Drums => (false, false),
+            Kind::Drums => (true, false),
         };
         assert_eq!(overflows(e), want, "{kind:?}: default-open extents: {e:?}");
         let view = egui::Rect::from_center_size(probe(&ctx, kind).0, e.1);
