@@ -47030,13 +47030,9 @@ fn chain_latency_text(samples: u64, sample_rate: u32) -> Option<String> {
 }
 
 /// v1071 (card t_6011f1f7, UI sweep panels-scroll-a): the MIXER CHAIN body
-/// (`chain_win_body`, the real controls) rides ONE shared `kit::floating_scroll` (law 6, the v1028 binds/monitor
-/// idiom): at the 240x120 float floor the add rows, folder rows and footer
-/// used to clip out of reach with no bar. Bars paint ONLY on overflow (none
-/// at the default open); the width is fenced by the bar's allocated width so
-/// rows wrap instead of sliding under it. An unbounded region (auto-sized
-/// float) paints straight through (the `body_clipped` rule). Floating window
-/// AND docked panel share this one entry (`dyn_body`).
+/// uses the kit's floating scrollbar in both the floating and docked layouts.
+/// v1249: the slot rows, add controls and footer all share this viewport;
+/// the kit reserves the gutter on overflow, including at the 240×120 floor.
 fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
     if !ui.available_size().is_finite() {
         return chain_win_body(ui, app, loop_i);
@@ -47050,10 +47046,7 @@ fn chain_win_scrolled(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
             chain_win_body(ui, app, loop_i)
         },
     );
-    // Published for the v1071 pin: (content size, viewport size).
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::new(CHAIN_SCROLL_EXTENT), (out.content_size, out.inner_rect.size()))
-    });
+    publish_scroll_extent(ui.ctx(), CHAIN_SCROLL_EXTENT, &out);
 }
 
 fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
@@ -47079,189 +47072,184 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         }
     });
     let n_rows = rows.len();
-    // v1071: the slot list keeps its 210 px viewport INSIDE the body's shared
-    // scroll (min_scrolled_height) - without it the nested area shrank to the
-    // outer viewport's remaining height (64 px at the float floor).
-    crate::kit::floating_scroll(ui, |a| a.hscroll(false)
-        .max_height(210.0)
-        .min_scrolled_height(210.0)
-        .auto_shrink([false, false]), |ui| {
-            for (k, row) in rows.iter().enumerate() {
-                // v80: the row knows its FULL state: tag, name, loaded,
-                // muted (v80), and whether its plugin bridge died (v42
-                // parked entry — the RT already passes audio around it).
-                let (tag, label, dead) = match row {
-                    ChainRow::Script { stem, .. } => {
-                        let d = app.fx_registry.desc(stem);
-                        let tag = match d {
-                            Some(d) if d.stereo && d.sidechain => "fx:sc,st",
-                            Some(d) if d.stereo => "fx:st",
-                            Some(d) if d.sidechain => "fx:sc",
-                            _ => "fx",
-                        };
-                        (
-                            tag,
-                            d.map(|d| d.name.clone()).unwrap_or_else(|| stem.clone()),
-                            false,
-                        )
-                    }
-                    ChainRow::Vst {
-                        kind, name, entry, ..
-                    } => (
-                        kind.tag(),
-                        name.clone(),
-                        entry.as_ref().is_some_and(|e| e.is_dead()),
-                    ),
-                };
-                let bypassed = match row {
-                    ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => *bypass,
-                };
-                let loaded = match row {
-                    ChainRow::Script { stem, .. } => app.fx_registry.desc(stem).is_some(),
-                    ChainRow::Vst { entry, .. } => entry.is_some(),
-                };
-                // v80: is THIS row's editor window live right now?
-                let editor_open = match row {
-                    ChainRow::Script { .. } => app
-                        .fx_editor
-                        .as_ref()
-                        .is_some_and(|e| e.loop_i == loop_i && e.slot == k),
-                    ChainRow::Vst { .. } => app
-                        .fx_vst_editors
-                        .get(&(loop_i, k))
-                        .is_some_and(|w| !w.is_closed()),
-                };
-                let inert = dead || !loaded; // v80: dead never looks live
-                let row_hr = ui.horizontal(|ui| {
-                    ui.monospace(format!("[{tag}]"));
-                    let txt = if loaded && !dead && !bypassed {
-                        RichText::new(&label).strong()
-                    } else {
-                        RichText::new(&label).weak()
+    // Slot rows flow into the outer viewport, not a second scroll area.
+    ui.scope(|ui| {
+        for (k, row) in rows.iter().enumerate() {
+            // v80: the row knows its FULL state: tag, name, loaded,
+            // muted (v80), and whether its plugin bridge died (v42
+            // parked entry — the RT already passes audio around it).
+            let (tag, label, dead) = match row {
+                ChainRow::Script { stem, .. } => {
+                    let d = app.fx_registry.desc(stem);
+                    let tag = match d {
+                        Some(d) if d.stereo && d.sidechain => "fx:sc,st",
+                        Some(d) if d.stereo => "fx:st",
+                        Some(d) if d.sidechain => "fx:sc",
+                        _ => "fx",
                     };
-                    // v25: a row whose script/plugin never loaded is
-                    // NOT clickable — its click used to do nothing
-                    // while the button still looked live. It now
-                    // paints dimmed and explains itself on hover.
-                    // v80: a dead bridge joins that family — parked by
-                    // the firewall, its window can never open, so the
-                    // row must not pretend otherwise.
-                    let resp = ui.add_enabled(!inert, egui::Button::new(txt).frame(false));
-                    // v87 (TS-013): a name clipped by the list's edge hovers
-                    // its identity (name + file) ABOVE the state copy; a
-                    // fully-visible row keeps its plain hover verbatim.
-                    let ident = chain_row_ident(ui, &resp, row, &label, app.fx_registry.dir());
-                    let resp = if inert {
-                        resp.on_disabled_hover_text(if dead {
-                            format!(
-                                "{ident}bridge lost \u{2014} the plugin stopped responding and the \
-                                 firewall parks it (audio passes through). Remove or replace this \
-                                 slot."
-                            )
-                        } else {
-                            format!("{ident}not loaded \u{2014} fix the folder or rescan below")
-                        })
-                    } else if editor_open {
-                        resp.on_hover_text(format!(
-                            "{ident}its editor window is open \u{2014} click to close it"
-                        ))
-                    } else {
-                        resp.on_hover_text(format!("{ident}click to open controls"))
-                    };
-                    if resp.clicked() {
-                        act = Some((0, k));
-                    }
-                    // v80: per-slot MUTE — the chain counterpart of the
-                    // v68 mixer mute: same word pair, reserved slot
-                    // (v32 rule: the label swap must not reflow), hover
-                    // explains the semantics, click echoes in status.
-                    let mb = ui
-                        .add(
-                            egui::Button::new(if bypassed { "mute" } else { "on" })
-                                .small()
-                                .min_size(egui::vec2(38.0, 0.0)),
-                        )
-                        .on_hover_text(if bypassed {
-                            "muted — audio passes through this slot while its settings \
-                             are kept; click to un-mute"
-                        } else {
-                            "mute this slot — the effect is skipped and audio passes \
-                             through, its settings stay; click to un-mute"
-                        });
-                    if mb.clicked() {
-                        act = Some((4, k));
-                    }
-                    if matches!(
-                        row,
-                        ChainRow::Vst {
-                            entry: None,
-                            open_rx: Some(_),
-                            ..
-                        }
-                    ) {
-                        // v16: loading on the plugin thread — the
-                        // UI stayed live; the entry lands via
-                        // `poll_vst_opens` and repaints.
-                        ui.label(crate::kit::dialog_note("loading…"));
-                    } else if dead {
-                        // v80: the parked bridge names itself — a row is
-                        // never silently wrong (v76 honesty doctrine).
-                        ui.label(
-                            crate::kit::dialog_note("× bridge lost — firewall-muted (remove or replace)")
-                                .color(crate::kit::active_palette().danger),
-                        );
-                    } else if matches!(row, ChainRow::Vst { entry: None, .. }) {
-                        ui.label(
-                            crate::kit::dialog_note("× not loaded (Rescan Plugins below)")
-                                .color(crate::kit::active_palette().danger),
-                        );
-                    } else if !loaded {
-                        ui.label(
-                            crate::kit::dialog_note("× script missing (Rescan effects below)")
-                                .color(crate::kit::active_palette().danger),
-                        );
-                    } else if bypassed {
-                        ui.label(crate::kit::dialog_note("muted — audio passes through"));
-                    } else if editor_open {
-                        ui.label(crate::kit::dialog_note("editor open"));
-                    } else {
-                        ui.label(crate::kit::dialog_note("click to open controls"));
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Remove from chain")
-                            .clicked()
-                        {
-                            act = Some((3, k));
-                        }
-                        // v80: an arrow at the chain edge is DISABLED with
-                        // an explanation — a dead-end click never hides.
-                        if arrow_button(ui, false, k + 1 < n_rows).clicked() {
-                            act = Some((2, k));
-                        }
-                        if arrow_button(ui, true, k > 0).clicked() {
-                            act = Some((1, k));
-                        }
-                    });
-                });
-                // v600: the row under the pointer is the Delete-key target
-                // (the row's × body); a text field / dialog still wins.
-                if ui.rect_contains_pointer(row_hr.response.rect) {
-                    app.del_hover = Some(DelHover::FxRow(loop_i, k));
+                    (
+                        tag,
+                        d.map(|d| d.name.clone()).unwrap_or_else(|| stem.clone()),
+                        false,
+                    )
                 }
-            }
-            if rows.is_empty() {
-                ui.label(
-                    crate::kit::dialog_note(if loop_i == FX_MASTER {
-                        "(chain empty — add an effect below · plugin hosting on \
-                         the master bus is future work)"
+                ChainRow::Vst {
+                    kind, name, entry, ..
+                } => (
+                    kind.tag(),
+                    name.clone(),
+                    entry.as_ref().is_some_and(|e| e.is_dead()),
+                ),
+            };
+            let bypassed = match row {
+                ChainRow::Script { bypass, .. } | ChainRow::Vst { bypass, .. } => *bypass,
+            };
+            let loaded = match row {
+                ChainRow::Script { stem, .. } => app.fx_registry.desc(stem).is_some(),
+                ChainRow::Vst { entry, .. } => entry.is_some(),
+            };
+            // v80: is THIS row's editor window live right now?
+            let editor_open = match row {
+                ChainRow::Script { .. } => app
+                    .fx_editor
+                    .as_ref()
+                    .is_some_and(|e| e.loop_i == loop_i && e.slot == k),
+                ChainRow::Vst { .. } => app
+                    .fx_vst_editors
+                    .get(&(loop_i, k))
+                    .is_some_and(|w| !w.is_closed()),
+            };
+            let inert = dead || !loaded; // v80: dead never looks live
+            let row_hr = ui.horizontal(|ui| {
+                ui.monospace(format!("[{tag}]"));
+                let txt = if loaded && !dead && !bypassed {
+                    RichText::new(&label).strong()
+                } else {
+                    RichText::new(&label).weak()
+                };
+                // v25: a row whose script/plugin never loaded is
+                // NOT clickable — its click used to do nothing
+                // while the button still looked live. It now
+                // paints dimmed and explains itself on hover.
+                // v80: a dead bridge joins that family — parked by
+                // the firewall, its window can never open, so the
+                // row must not pretend otherwise.
+                let resp = ui.add_enabled(!inert, egui::Button::new(txt).frame(false));
+                // v87 (TS-013): a name clipped by the list's edge hovers
+                // its identity (name + file) ABOVE the state copy; a
+                // fully-visible row keeps its plain hover verbatim.
+                let ident = chain_row_ident(ui, &resp, row, &label, app.fx_registry.dir());
+                let resp = if inert {
+                    resp.on_disabled_hover_text(if dead {
+                        format!(
+                            "{ident}bridge lost \u{2014} the plugin stopped responding and the \
+                             firewall parks it (audio passes through). Remove or replace this \
+                             slot."
+                        )
                     } else {
-                        "(chain empty — add an effect or a plugin below)"
-                    }),
-                );
+                        format!("{ident}not loaded \u{2014} fix the folder or rescan below")
+                    })
+                } else if editor_open {
+                    resp.on_hover_text(format!(
+                        "{ident}its editor window is open \u{2014} click to close it"
+                    ))
+                } else {
+                    resp.on_hover_text(format!("{ident}click to open controls"))
+                };
+                if resp.clicked() {
+                    act = Some((0, k));
+                }
+                // v80: per-slot MUTE — the chain counterpart of the
+                // v68 mixer mute: same word pair, reserved slot
+                // (v32 rule: the label swap must not reflow), hover
+                // explains the semantics, click echoes in status.
+                let mb = ui
+                    .add(
+                        egui::Button::new(if bypassed { "mute" } else { "on" })
+                            .small()
+                            .min_size(egui::vec2(38.0, 0.0)),
+                    )
+                    .on_hover_text(if bypassed {
+                        "muted — audio passes through this slot while its settings \
+                         are kept; click to un-mute"
+                    } else {
+                        "mute this slot — the effect is skipped and audio passes \
+                         through, its settings stay; click to un-mute"
+                    });
+                if mb.clicked() {
+                    act = Some((4, k));
+                }
+                if matches!(
+                    row,
+                    ChainRow::Vst {
+                        entry: None,
+                        open_rx: Some(_),
+                        ..
+                    }
+                ) {
+                    // v16: loading on the plugin thread — the
+                    // UI stayed live; the entry lands via
+                    // `poll_vst_opens` and repaints.
+                    ui.label(crate::kit::dialog_note("loading…"));
+                } else if dead {
+                    // v80: the parked bridge names itself — a row is
+                    // never silently wrong (v76 honesty doctrine).
+                    ui.label(
+                        crate::kit::dialog_note("× bridge lost — firewall-muted (remove or replace)")
+                            .color(crate::kit::active_palette().danger),
+                    );
+                } else if matches!(row, ChainRow::Vst { entry: None, .. }) {
+                    ui.label(
+                        crate::kit::dialog_note("× not loaded (Rescan Plugins below)")
+                            .color(crate::kit::active_palette().danger),
+                    );
+                } else if !loaded {
+                    ui.label(
+                        crate::kit::dialog_note("× script missing (Rescan effects below)")
+                            .color(crate::kit::active_palette().danger),
+                    );
+                } else if bypassed {
+                    ui.label(crate::kit::dialog_note("muted — audio passes through"));
+                } else if editor_open {
+                    ui.label(crate::kit::dialog_note("editor open"));
+                } else {
+                    ui.label(crate::kit::dialog_note("click to open controls"));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("×")
+                        .on_hover_text("Remove from chain")
+                        .clicked()
+                    {
+                        act = Some((3, k));
+                    }
+                    // v80: an arrow at the chain edge is DISABLED with
+                    // an explanation — a dead-end click never hides.
+                    if arrow_button(ui, false, k + 1 < n_rows).clicked() {
+                        act = Some((2, k));
+                    }
+                    if arrow_button(ui, true, k > 0).clicked() {
+                        act = Some((1, k));
+                    }
+                });
+            });
+            // v600: the row under the pointer is the Delete-key target
+            // (the row's × body); a text field / dialog still wins.
+            if ui.rect_contains_pointer(row_hr.response.rect) {
+                app.del_hover = Some(DelHover::FxRow(loop_i, k));
             }
-        });
+        }
+        if rows.is_empty() {
+            ui.label(
+                crate::kit::dialog_note(if loop_i == FX_MASTER {
+                    "(chain empty — add an effect below · plugin hosting on \
+                     the master bus is future work)"
+                } else {
+                    "(chain empty — add an effect or a plugin below)"
+                }),
+            );
+        }
+    });
     match act {
         Some((0, k)) => {
             // v272 (D5): the FX_MASTER sentinel rides the MASTER row
@@ -47333,6 +47321,9 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         egui::ComboBox::from_id_salt(("addvst", loop_i))
             .selected_text("+ VST plugin")
             .width(320.0)
+            // The combo owns its popup's scroll area; style that area directly.
+            .height(240.0)
+            .popup_style(egui::style::StyleModifier::new(|s| s.spacing.scroll = crate::kit::scroll_style()))
             .show_ui(ui, |ui| {
                 // v76 R1a: a rescan is never silent — the row shows even
                 // while a cached list is painted below it.
@@ -47347,46 +47338,43 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
                                      Rescan Plugins below",),
                     );
                 }
-                crate::kit::floating_scroll(ui, |a| a.hscroll(false)
-                    .max_height(240.0), |ui| {
-                        for e in app.vst_scan.clone() {
-                            if let Some(err) = e.error.as_ref() {
-                                // v76 R1b: broken files are LISTED, dimmed
-                                // and explain themselves — the documented
-                                // VstEntry.error contract (previously a
-                                // silent skip).
-                                let lbl = format!("\u{d7} {} \u{b7} failed to open", e.name);
-                                // A plain weak label: dimmed, inert.
-                                let rr = ui.label(crate::kit::dialog_note(lbl));
-                                rr.on_hover_text(format!("{} \u{b7} {err}", e.path.display()));
-                                continue;
-                            }
-                            // v0.19: an instrument is NOT an effect.
-                            // Synths never belong in the mixer
-                            // chain — they are bound through the
-                            // track header's synth (♪) picker.
-                            if e.instrument {
-                                continue;
-                            }
-                            let label =
-                                format!("[{}] {} \u{2014} {}", e.kind.tag(), e.name, e.vendor);
-                            // v87 (TS-013): clipped row -> full row text + the
-                            // plugin file it names (kit::row_clipped); the
-                            // visible row keeps only the action copy.
-                            let resp = ui.selectable_label(false, &label);
-                            let tip = if crate::kit::row_clipped(&resp, ui) {
-                                format!(
-                                    "{label}\n{}\nEffect plugin for this track's chain",
-                                    e.path.display()
-                                )
-                            } else {
-                                "Effect plugin for this track's chain".to_string()
-                            };
-                            if resp.on_hover_text(tip).clicked() {
-                                app.add_fx_plugin(loop_i, &e);
-                            }
-                        }
-                    });
+                for e in app.vst_scan.clone() {
+                    if let Some(err) = e.error.as_ref() {
+                        // v76 R1b: broken files are LISTED, dimmed
+                        // and explain themselves — the documented
+                        // VstEntry.error contract (previously a
+                        // silent skip).
+                        let lbl = format!("\u{d7} {} \u{b7} failed to open", e.name);
+                        // A plain weak label: dimmed, inert.
+                        let rr = ui.label(crate::kit::dialog_note(lbl));
+                        rr.on_hover_text(format!("{} \u{b7} {err}", e.path.display()));
+                        continue;
+                    }
+                    // v0.19: an instrument is NOT an effect.
+                    // Synths never belong in the mixer
+                    // chain — they are bound through the
+                    // track header's synth (♪) picker.
+                    if e.instrument {
+                        continue;
+                    }
+                    let label =
+                        format!("[{}] {} \u{2014} {}", e.kind.tag(), e.name, e.vendor);
+                    // v87 (TS-013): clipped row -> full row text + the
+                    // plugin file it names (kit::row_clipped); the
+                    // visible row keeps only the action copy.
+                    let resp = ui.selectable_label(false, &label);
+                    let tip = if crate::kit::row_clipped(&resp, ui) {
+                        format!(
+                            "{label}\n{}\nEffect plugin for this track's chain",
+                            e.path.display()
+                        )
+                    } else {
+                        "Effect plugin for this track's chain".to_string()
+                    };
+                    if resp.on_hover_text(tip).clicked() {
+                        app.add_fx_plugin(loop_i, &e);
+                    }
+                }
             })
             // v86 (TS-008): closed-combo hover — see the addfx combo note.
             .response
