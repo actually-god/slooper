@@ -145,3 +145,4 @@
 #[path = "v1240_shifter_spectrum_tests.rs"] mod v1240_shifter_spectrum_pins;
 #[path = "v1242_header_corner_tests.rs"] mod v1242_header_corner_pins;
 #[path = "v1245_autopan_position_tests.rs"] mod v1245_autopan_position_pins;
+#[path = "v1246_waveshaper_signal_tests.rs"] mod v1246_waveshaper_signal_pins;
