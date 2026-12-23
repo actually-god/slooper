@@ -609,7 +609,7 @@ fn body(ui: &mut egui::Ui, app: &mut App) {
         // copy wraps), no bar while the lists fit.
         GraphMode::NoGraph => {
             let max_h = ui.available_height().max(80.0);
-            let out = kit::solid_scroll(
+            let out = kit::floating_scroll(
                 ui,
                 |a| {
                     a.id_salt("igraph_degraded_scroll")
@@ -713,9 +713,9 @@ fn live(ui: &mut egui::Ui, app: &mut App) {
     let (placed, geos, size) = layout(&snap, cols, show_midi);
     let legend_h = ui.text_style_height(&egui::TextStyle::Small) * 3.0;
     let avail = (ui.available_height() - legend_h).max(80.0);
-    // v1036 (card t_433f7af3, law 6): the shared `kit::solid_scroll` (was a
+    // v1036 (card t_433f7af3, law 6): the shared `kit::floating_scroll` (was a
     // themed raw ScrollArea::both) - bars only while the canvas overflows.
-    let out = kit::solid_scroll(
+    let out = kit::floating_scroll(
         ui,
         |a| a.id_salt("igraph_scroll").max_height(avail).auto_shrink([false, true]),
         |ui| canvas(ui, &snap, &placed, &geos, size),

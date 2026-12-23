@@ -124,6 +124,7 @@
 #[path = "v1209_galley_probe_tests.rs"] mod v1209_galley_probe_pins;
 #[path = "v1211_header_envelope_copy_tests.rs"] mod v1211_header_envelope_copy_pins;
 #[path = "v1212_native_fx_visualizer_tests.rs"] mod v1212_native_fx_visualizer_pins;
+#[path = "v1230_phaser_response_tests.rs"] mod v1230_phaser_response_pins;
 #[path = "v1216_follow_playhead_tests.rs"] mod v1216_follow_playhead_pins;
 #[path = "v1218_compressor_history_tests.rs"] mod v1218_compressor_history_pins;
 #[path = "v1219_instrument_output_tests.rs"] mod v1219_instrument_output_pins;
@@ -136,3 +137,6 @@
 #[path = "v1226_convolver_visualizer_tests.rs"] mod v1226_convolver_visualizer_pins;
 #[path = "v1237_dock_corner_tests.rs"] mod v1237_dock_corner_pins;
 #[path = "v1234_native_fx_sidechain_tests.rs"] mod v1234_native_fx_sidechain_pins;
+#[path = "v1227_flanger_comb_tests.rs"] mod v1227_flanger_comb_pins;
+#[path = "v1231_enhancer_spectrum_tests.rs"] mod v1231_enhancer_spectrum_pins;
+#[path = "v1232_overdrive_transfer_tests.rs"] mod v1232_overdrive_transfer_pins;
