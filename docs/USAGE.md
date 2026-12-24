@@ -825,10 +825,10 @@ new asset:
   headless voice, it never starts the transport, never feeds the track's
   live synth, and goes silent the moment you release (or stop the
   playback preview) — no stuck notes, ever.
-- The toolbar carries **quantize** (snap every note start onto the NEAREST
-  quantize grid line — ties round up — and each length to the nearest step,
-  never below one step), **preview** (reads **STOP** while auditioning),
-  **clear**, and **save**. The pattern has no length control — it ends at
+- The roll's icon row carries **Quantize notes** (snap every note start onto
+  the NEAREST quantize grid line — ties round up — and each length to the
+  nearest step, never below one step). The controls row below it carries
+  **preview** (reads **STOP** while auditioning), **clear**, and **save**. The pattern has no length control — it ends at
   the last note's tail. The status shows `notes · seconds · bpm` — the tempo
   **is** the metronome's; change the bpm up top and the roll follows.
 - **Same-pitch notes never overlap** (a `.mid` file cannot hold two

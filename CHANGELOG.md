@@ -112,7 +112,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Piano roll: its own icon toolbar.** **Paint notes** moved from the main
   toolbar to a new icon row in the piano roll, docked or floating.
   Right-click that row to show or hide its tools; the choice is saved apart
-  from the main toolbar's.
+  from the main toolbar's. The roll's **quantize** text button is now the
+  **Quantize notes** icon on that row.
 
 - **More room for controls in smaller windows.** Settings, the asset rack,
   built-in synth editors, and hosted plugin parameter windows use fewer
