@@ -1415,7 +1415,7 @@ open popup steps aside), and grow with track height (PR #395). To patch by
 hand, press a jack (OUT or IN), drag to another track — its jack, strip or
 column body — and release: a chooser opens at the drop point with
 **Route (audio)**, **Sidechain** (whole track) and one
-row per sidechain-capable effect on the receiving track. The OUT side is
+row per effect with its sidechain on in the receiving track. The OUT side is
 always the sender, whichever way you drag; `Esc`, dropping on the same
 track or on empty space changes nothing. The chooser uses the same rows and
 status line as the Route and SC popups. The normal track-to-master route
@@ -1432,8 +1432,11 @@ on, `none` clears them all (a track never keys itself). Each routed
 source row carries its own **receive level** so several keys mix into
 one detector — e.g. 50 % kick + 100 % bass. Individual effects can
 override the track's list: the **SC** popup's per-effect scope — or the
-drag-to-patch cable chooser — sets what THAT effect listens to alone;
-the scope's `track row` button (or toggling the picks off) hands it
+drag-to-patch cable chooser — sets what THAT effect listens to alone.
+An effect gets a scope while its sidechain is on (the toggle in its
+editor; the Vocoder always has one, hosted plugins need a side-chain
+input). Turning it off hides the scope and keeps the picks.
+The scope's `track row` button (or toggling the picks off) hands it
 back to the track's list. The key is tapped **after** the sender's gain
 and
 pan but **before** — and fully independent of — its volume fader, its
