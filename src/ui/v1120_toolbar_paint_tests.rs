@@ -5,6 +5,12 @@
 fn v1120_paint_icon(
     app: &mut App, ctx: &egui::Context,
 ) -> Option<(egui::Rect, bool, egui::accesskit::Toggled, bool)> {
+    v1120_roll_icon(app, ctx, "Paint notes")
+}
+
+fn v1120_roll_icon(
+    app: &mut App, ctx: &egui::Context, label: &str,
+) -> Option<(egui::Rect, bool, egui::accesskit::Toggled, bool)> {
     let mut out = ctx.run_ui(egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0))),
         time: Some(test_time()),
@@ -12,10 +18,10 @@ fn v1120_paint_icon(
     }, |ui| app.ui_root(ui));
     let tree = out.platform_output.accesskit_update.take().expect("accessibility enabled");
     let mut icons = tree.nodes.iter().filter(|(_, node)| {
-        node.role() == egui::accesskit::Role::Button && node.label() == Some("Paint notes")
+        node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
     });
     let result = icons.next().map(|(_, node)| {
-        let b = node.bounds().expect("Paint notes button bounds");
+        let b = node.bounds().expect("roll toolbar button bounds");
         let rect = egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32));
         let mut vector = false;
         let mut selected_fill = false;
@@ -34,7 +40,7 @@ fn v1120_paint_icon(
         assert!(vector && (rect.width() - rect.height()).abs() < 0.1, "square vector icon: {rect:?}");
         (rect, node.is_disabled(), node.toggled().expect("toggle semantics"), selected_fill)
     });
-    assert!(icons.next().is_none(), "one accessible Paint notes toggle");
+    assert!(icons.next().is_none(), "one accessible {label} toggle");
     out.textures_delta.clear();
     result
 }

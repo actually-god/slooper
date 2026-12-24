@@ -520,6 +520,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("claphost.rs", "const DISCOVERY_MAX_PRESETS: usize = 1024;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("claphost.rs", "const DISCOVERY_MAX_PROVIDERS: u32 = 8;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("ui.rs", "const DRUM_MAX_PADS: usize = 16;", 1), // geometry single-home declaration
+    ("ui.rs", "const PAINT_STROKE_MAX: usize = 1024;", 1), // v1252 (card t_29103735): per-drag clip-count backstop for the arranger Paint tool, NOT layout geometry
     ("vstedit/win32.rs", "const EFF_EDIT_CAN_SIZE: i32 = 79;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const
     ("vstedit/x11.rs", "const EFF_EDIT_CAN_SIZE: i32 = 79;", 1), // non-UI file vstedit/x11.rs: ABI/plumbing const
     ("vstedit/win32.rs", "const EFF_EDIT_CLOSE: i32 = 15;", 1), // non-UI file vstedit/win32.rs: ABI/plumbing const

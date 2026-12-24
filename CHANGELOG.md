@@ -8,6 +8,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Paint tool in the arranger toolbar.** Turn on **Paint** (right-click the
+  toolbar to show its icon), select an asset in the rack, and drag along a lane
+  to place copies back to back, snapped to the grid. A click places one copy,
+  occupied spots are skipped, one drag is one undo step, and Esc turns it off.
+
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start
   or end of a note: slooper measures each recording's edges and fades over
@@ -114,6 +119,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   Right-click that row to show or hide its tools; the choice is saved apart
   from the main toolbar's. The roll's **quantize** text button is now the
   **Quantize notes** icon on that row.
+
+- **Piano roll: velocity curve is a toolbar icon.** The **vel curve** switch
+  moved from the roll's settings row to its icon row. Lit means curve mode, and
+  your saved choice carries over. Hiding the icon returns the velocity lane to
+  bars.
 
 - **More room for controls in smaller windows.** Settings, the asset rack,
   built-in synth editors, and hosted plugin parameter windows use fewer

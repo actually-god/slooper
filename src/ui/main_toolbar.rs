@@ -23,7 +23,9 @@ struct Action<C: 'static = App> {
 
 const CLIP_COLOR: &str = "clip_color";
 const PAINT_NOTES: &str = "paint_notes";
+const PAINT: &str = "paint";
 const QUANTIZE_NOTES: &str = "quantize_notes";
+const VEL_CURVE: &str = "vel_curve";
 
 const ACTIONS: &[Action] = &[
     Action {
@@ -294,6 +296,19 @@ const ACTIONS: &[Action] = &[
         run: |app| toggle_window(app, 3, "Mixer"),
     },
     Action {
+        id: PAINT,
+        label: "Paint",
+        help: "Drag along an arranger lane to place copies of the selected rack asset back to back. Esc turns it off.",
+        // Opt-in like the other extra tools.
+        default_visible: false,
+        paint: paint_brush,
+        shortcut: |_| None,
+        // An armed tool can always be turned off.
+        disabled_reason: |app| (!app.asset_paint && app.paint_asset().is_none())
+            .then_some("Select an asset in the rack first."),
+        run: |app| app.set_asset_paint(!app.asset_paint),
+    },
+    Action {
         id: "audition_asset",
         label: "Audition asset",
         help: "Preview the asset selected in the rack. Click again to stop.",
@@ -331,12 +346,25 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     shortcut: |_| None,
     disabled_reason: |_| None,
     run: |_| {}, // Needs the app's grid: `roll_toolbar` runs it.
+}, Action {
+    id: VEL_CURVE,
+    label: "Velocity curve",
+    help: "Velocity lane is in bars mode: drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it), or hold Z while dragging in the lane.",
+    default_visible: true,
+    paint: paint_vel_curve,
+    shortcut: |_| None,
+    disabled_reason: |_| None,
+    run: |roll| roll.toolbar_vel_curve = !roll.toolbar_vel_curve,
 }];
 
 const ROLL_TOGGLES: &[Toggle<PianoRoll>] = &[Toggle {
     id: PAINT_NOTES,
     active: |roll| roll.toolbar_paint == Some(true),
     active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click to turn off.",
+}, Toggle {
+    id: VEL_CURVE,
+    active: |roll| roll.toolbar_vel_curve,
+    active_help: "Velocity lane is in curve mode: drag across the lane to draw one freehand curve; on release every bar under the stroke snaps to its height at the bar's midpoint (only selected notes when a selection exists). One undo step per stroke. Click to return to bars.",
 }];
 
 fn audition_target(app: &App) -> Option<(usize, &super::Asset)> {
@@ -380,6 +408,11 @@ const TOGGLES: &[Toggle] = &[
         id: "palette",
         active: |app| app.palette.is_some(),
         active_help: "Close the command palette.",
+    },
+    Toggle {
+        id: PAINT,
+        active: |app| app.asset_paint,
+        active_help: "Paint is on. Drag along a lane to place copies, or click (or Esc) to turn off.",
     },
     Toggle {
         id: "rack",
@@ -526,10 +559,46 @@ fn paint_quantize(p: &Painter, r: Rect, stroke: Stroke) {
     }
 }
 
+/// A paint brush: handle up-right, bristle tip down-left.
+fn paint_brush(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    p.line_segment([at(6.0, -6.0), at(0.5, -0.5)], stroke);
+    let tip = [at(-1.5, -1.5), at(1.5, 1.5), at(-1.5, 4.5), at(-6.0, 6.0), at(-4.5, 1.5), at(-1.5, -1.5)];
+    for edge in tip.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+}
+
 fn toggle_paint_notes(roll: &mut PianoRoll) {
     if let Some(on) = roll.toolbar_paint.as_mut() {
         *on = !*on;
     }
+}
+
+/// Three velocity bars under one freehand stroke.
+fn paint_vel_curve(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    for (x, top) in [(-4.0, 1.0), (0.0, -1.0), (4.0, 1.0)] {
+        p.line_segment([at(x, 6.0), at(x, top)], stroke);
+    }
+    let curve = [at(-6.0, -1.0), at(-3.0, -4.0), at(0.0, -5.0), at(3.0, -4.0), at(6.0, -1.0)];
+    for edge in curve.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+}
+
+/// Velocity curve is a saved preference; the roll only mirrors it for its icon.
+fn commit_vel_curve(app: &mut App, on: bool) {
+    app.vel_edit_mode = u8::from(on);
+    app.save_config();
+    app.status = if on {
+        "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it"
+    } else {
+        "velocity lane: bars \u{b7} drag a bar to set its velocity"
+    }
+    .into();
 }
 
 /// Keep only overrides for registry IDs that differ from the action default:
@@ -805,9 +874,18 @@ fn picker<C>(
 
 pub(super) fn visibility_picker(app: &mut App, band: &Response, over_toolbar: bool) {
     let changed = picker(band, over_toolbar, "main_toolbar_tool_picker", ACTIONS,
-        &mut app.main_toolbar_visibility, |_| "Show or hide this toolbar icon. Does not run the action.");
+        &mut app.main_toolbar_visibility, |id| if id == PAINT {
+            "Show or hide this toolbar icon. Hiding it turns off Paint."
+        } else {
+            "Show or hide this toolbar icon. Does not run the action."
+        });
     if let Some((action, visible)) = changed {
-        app.status = format!("Toolbar: {} {}", action.label, if visible { "shown" } else { "hidden" });
+        let disarmed = !visible && action.id == PAINT && app.asset_paint;
+        if disarmed {
+            app.set_asset_paint(false);
+        }
+        let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
+        app.status = format!("Toolbar: {} {visibility}", action.label);
         app.save_config();
     }
 }
@@ -816,6 +894,7 @@ pub(super) fn visibility_picker(app: &mut App, band: &Response, over_toolbar: bo
 /// roll share it. The row keeps one button of height with every tool hidden, so
 /// the right-click that brings them back still has somewhere to land.
 pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
+    roll.toolbar_vel_curve = app.vel_edit_mode == 1;
     let band = ui
         .horizontal_wrapped(|ui| {
             ui.set_min_height(ui.spacing().interact_size.y);
@@ -835,6 +914,8 @@ pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
                             "Paint notes off"
                         }
                         .into();
+                    } else if action.id == VEL_CURVE {
+                        commit_vel_curve(app, roll.toolbar_vel_curve);
                     }
                 }
             });
@@ -847,15 +928,19 @@ pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
         .on_hover_text("Right-click the toolbar to choose visible tools.");
     let over = ui.rect_contains_pointer(band.rect.intersect(ui.clip_rect()));
     let changed = picker(&band, over, "roll_toolbar_tool_picker", ROLL_ACTIONS,
-        &mut app.roll_toolbar_visibility, |id| if id == PAINT_NOTES {
-            "Show or hide this toolbar icon. Hiding it turns off Paint notes."
-        } else {
-            "Show or hide this toolbar icon. Does not run the action."
+        &mut app.roll_toolbar_visibility, |id| match id {
+            PAINT_NOTES => "Show or hide this toolbar icon. Hiding it turns off Paint notes.",
+            VEL_CURVE => "Show or hide this toolbar icon. Hiding it returns the velocity lane to bars.",
+            _ => "Show or hide this toolbar icon. Does not run the action.",
         });
     if let Some((action, visible)) = changed {
-        let disarmed = !visible && action.id == PAINT_NOTES && roll.toolbar_paint == Some(true);
+        // A hidden icon could not show or clear its mode, so hiding disarms it.
+        let disarmed = !visible && ROLL_TOGGLES.iter().any(|t| t.id == action.id && (t.active)(roll));
         if disarmed {
-            toggle_paint_notes(roll);
+            (action.run)(roll);
+            if action.id == VEL_CURVE {
+                commit_vel_curve(app, false);
+            }
         }
         let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
         app.status = format!("Roll toolbar: {} {visibility}", action.label);
