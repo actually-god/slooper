@@ -16,6 +16,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   window, the Export scope, the child-track removal question and new recordings'
   default names use a track's own name. A long name is cut in the menu and
   dialog; its "Move to track" submenu and the Export hover spell it out.
+- **The FM synth shows its operator routing.** A diagram above the output plots
+  shows the modulator ratio, mod index, feedback and sub level as you move the
+  sliders. A part set to zero is greyed out.
+- **The additive synth shows its partial levels.** A bar chart above the output
+  plots shows the level of each harmonic a new note starts with, following the
+  partials, tilt, odd, morph and formant sliders.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.

@@ -91,6 +91,8 @@ mod main_toolbar;
 mod paint_erase;
 mod instrument_output;
 mod track_rename;
+mod fm_view;
+mod additive_view;
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
 /// they can be discarded after slot migration; never learn it as a shortcut.
@@ -24754,6 +24756,8 @@ impl App {
             .desc(&stem)
             .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
             .unwrap_or(false);
+        // v1284/v1302: a synth view adds to the control viewport instead of eating it.
+        let view_h = if matches!(stem.as_str(), "fm" | "additive") { crate::kit::FM_BLOCK_H } else { 0.0 };
         let (open, _) = self.dyn_window(
             ui.ctx(),
             idx,
@@ -24762,11 +24766,10 @@ impl App {
             egui::Id::new(("synthwin", t)),
             |w| {
                 w.default_size(if is_sampler {
-                    [SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H]
+                    egui::Vec2::from([SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H])
                 } else {
-                    // v180 (card t_bd658af5): was 420 — clipped the kit rows'
-                    // tail; the budget math lives at SYNTH_WIN_DEF_W.
-                    [SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]
+                    // v180: width budget at SYNTH_WIN_DEF_W; v1284: taller with a view.
+                    egui::Vec2::from([SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]) + egui::vec2(0.0, view_h)
                 })
             },
             true,
@@ -25020,6 +25023,12 @@ impl App {
             // The drop dispatcher in `ui_root` passes OS files to
             // `sampler_map_files_dropped`; this panel only paints the target.
             ui.separator();
+        }
+        // v1284/v1302: FM routing or additive partials, above the output plots.
+        match stem.as_str() {
+            "fm" => fm_view::show(ui, &desc, &vals),
+            "additive" => additive_view::show(ui, &desc, &vals),
+            _ => {}
         }
         self.synth_output.show(ui, &self.backend.engine, t, &inst);
         for (k, pd) in desc.params.iter().enumerate() {
