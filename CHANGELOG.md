@@ -121,6 +121,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Window menu from the whole header bar.** Right-click any blank part of a
+  docked, tabbed or floating window's header to dock, tab or close it, not just
+  the title. Dragging and double-click work from the same area; the header's
+  own buttons behave as before.
+
 - **Piano roll: its own icon toolbar.** **Paint notes** moved from the main
   toolbar to a new icon row in the piano roll, docked or floating.
   Right-click that row to show or hide its tools; the choice is saved apart
@@ -138,6 +143,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   scroll when their controls don't fit. Open Master Out and Drum Machine
   from the Windows menu, and use **Rescan Plugins** in Mixer Chain rather
   than the synth picker.
+
+- **The synth, sampler and Drum Machine windows now have one scrollbar each.**
+  The pad list, key map and step grid no longer scroll inside a second area:
+  the window's thin scrollbar moves the whole body, docked or floating, and
+  wide key maps and grids still scroll sideways.
 
 - **The full test script now runs the live-audio slow-tier test.** `scripts/test-full.sh` gained an e2e slow-tier step, so the live-JACK routing test (`e2e_v186_rt_fanout_live_mix`) is no longer skipped by every gate. It runs when an audio server is up, and the step says plainly when it was skipped because none was.
 - **Overdrive and Pitch Shifter use less CPU.** Overdrive runs about 20% faster and Pitch Shifter about 5% faster (measured per sample); their sound is bit-for-bit unchanged. Dead code and redundant `unsafe` blocks were also removed from the bundled effect scripts.
