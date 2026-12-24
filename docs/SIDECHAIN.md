@@ -259,6 +259,24 @@ key behavior. Unknown scripts with a key-capable callback are also left
 in charge of their key; no script ABI changes. Hosted plugins and the
 master chain are unchanged.
 
+## Amendment 2026-12-22: native effect editor readout
+
+Native track effect editors show a sidechain row above the effect surface.
+**Source selection stays in the mixer** (`SC` popup or cable chooser).
+The row identifies the slot's exclusive **own picks**, the inherited
+**track row**, or that no source is configured. Turning the effect's key
+off leaves those mixer picks intact; turning it back on restores its
+last nonzero amount (100% if no amount has been set yet).
+
+The amount is the existing `ext sc` detector blend on Compressor,
+Limiter, Multiband, VFilter and Delay. Vocoder scales its existing
+modulator feed, with 100% preserving the original sound. Keyless native
+effects use the host wet-to-dry duck amount described above. Legacy and
+third-party scripts with their own unrecognized key controls show the
+source without overriding their key behavior. The master chain has no
+sidechain row because it has no key input. Hosted plugin windows are
+unchanged.
+
 ## Offline mirror
 
 `render_tracks` exports with the same tap law: source rows are held

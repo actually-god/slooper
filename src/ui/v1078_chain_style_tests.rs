@@ -103,6 +103,7 @@ fn v1078_rows() -> Vec<ChainRow> {
         bypass: *bypass,
         sc_srcs: 0,
         sc_duck_amount: 0.0,
+        sc_last_amount: 0.0,
     })
     .collect()
 }

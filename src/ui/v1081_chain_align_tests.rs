@@ -64,6 +64,7 @@ fn v1081_rows() -> Vec<ChainRow> {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         },
         ChainRow::Script {
             stem: "v1081_a_much_longer_effect_name".into(),
@@ -71,6 +72,7 @@ fn v1081_rows() -> Vec<ChainRow> {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         },
         ChainRow::Script {
             stem: "v1081_dly".into(),
@@ -78,6 +80,7 @@ fn v1081_rows() -> Vec<ChainRow> {
             bypass: true,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         },
         v1081_vst(crate::vsthost::VstKind::V3, "Klanghelm MJUC jr"),
         v1081_vst(crate::vsthost::VstKind::V2, "deadplug"),
