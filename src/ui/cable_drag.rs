@@ -278,14 +278,14 @@ fn chooser_items(ui: &mut egui::Ui, app: &mut App, snd: usize, rcv: usize) -> bo
         .map(|rows| {
             rows.iter()
                 .enumerate()
-                .filter(|(_, r)| fx_row_sc_capable(app, r))
+                .filter(|&(k, r)| fx_row_sc_capable(app, rcv, k, r))
                 .map(|(k, _)| (k, app.fx_slot_name(rcv, k)))
                 .collect()
         })
         .unwrap_or_default();
     if slots.is_empty() {
         ui.label(
-            RichText::new(format!("no sidechain-capable effects on Track {}", rcv + 1))
+            RichText::new(format!("no effects with sidechain on in Track {}", rcv + 1))
                 .weak()
                 .small(),
         );

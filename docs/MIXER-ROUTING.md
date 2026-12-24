@@ -366,10 +366,11 @@ that stood here is revoked. The clauses below are the current law.)*
     tooltip), click-toggle and the echo line are identical;
   * **Sidechain · whole track** — the sender keys the receiver's whole
     chain (`sc_track_row`);
-  * one **effect N · name** row per sidechain-capable effect on the
-    receiver (`sc_slot_row`; scripted effects with a sidechain input and
-    hosted plugins that expose a sidechain bus — `fx_row_sc_capable`);
-    with none, the chooser says `no sidechain-capable effects on Track N`.
+  * one **effect N · name** row per effect on the receiver that hears a
+    key (`sc_slot_row`; scripted effects with their sidechain on, the
+    vocoder, and hosted plugins that expose a sidechain bus —
+    `fx_row_sc_capable`); with none, the chooser says
+    `no effects with sidechain on in Track N`.
 
   A row that is already on shows checked and a click removes it; a pick
   writes through the normal seams (`route_apply_toggle`, `sc_apply_toggle`,
