@@ -489,12 +489,16 @@ extern "C" fn gui_draw(
         // horizontal dB lines every 6 dB on the LOG axis (+30 top edge,
         // −∞ bottom edge — see DB_SPAN); 0 dB is drawn brighter.
         let mut db = DB_GRID_BOT;
+        // v1309: a short graph squeezes the low lines; skip a label that
+        // would sit on the one below it.
+        let mut lab_y = f32::MAX;
         while db <= DB_TOP + 0.1 {
             let y = gy + db2y(db, gph);
             let zero = db.abs() < 0.5;
             let col = if zero { (0.5, 0.5, 0.55) } else { (0.22, 0.24, 0.28) };
             (api.line)(c, gx, y, gx + gw, y, 1.0, col.0, col.1, col.2, 1.0);
-            if !zero {
+            if !zero && lab_y - y >= 11.0 {
+                lab_y = y;
                 let s = std::ffi::CString::new(format!("{:+.0}", db)).unwrap();
                 (api.text)(c, gx - 4.0, y, 9.0, 2, 0.55, 0.55, 0.6, 1.0, s.as_ptr());
             }
@@ -584,9 +588,11 @@ extern "C" fn gui_draw(
         // Legend naming the two layers, top-left inside the graph.
         {
             let pre = std::ffi::CString::new("pre EQ").unwrap();
-            (api.text)(c, gx + 4.0, gy + 2.0, 9.0, 1, 0.30, 0.85, 0.55, 0.95, pre.as_ptr());
+            // v1309: left-anchored inside the graph (centred, "pre EQ" sat
+            // on the "+30" axis label).
+            (api.text)(c, gx + 4.0, gy + 7.0, 9.0, 0, 0.30, 0.85, 0.55, 0.95, pre.as_ptr());
             let post = std::ffi::CString::new("post EQ").unwrap();
-            (api.text)(c, gx + 48.0, gy + 2.0, 9.0, 1, 1.00, 0.66, 0.25, 0.95, post.as_ptr());
+            (api.text)(c, gx + 44.0, gy + 7.0, 9.0, 0, 1.00, 0.66, 0.25, 0.95, post.as_ptr());
         }
         // Right-hand scale ticks for the analyser's own dB axis (0 dBFS at
         // the TOP — full-height bars reach it — down to −90 at the bottom).
@@ -660,7 +666,10 @@ extern "C" fn gui_draw(
         {
             (api.line)(c, mx, gy, mx, gy + gph, 1.0, 0.4, 0.4, 0.45, 0.7);
             let s = std::ffi::CString::new(fmt_hz(hf)).unwrap();
-            (api.text)(c, mx, gy + 7.0, 10.0, 1, 0.9, 0.9, 0.95, 1.0, s.as_ptr());
+            // below the legend row, so it never lands on "pre EQ" / "0"
+            // ...and clear of the scale labels at either edge
+            let tx = mx.clamp(gx + 22.0, gx + gw - 38.0);
+            (api.text)(c, tx, gy + 18.0, 10.0, 1, 0.9, 0.9, 0.95, 1.0, s.as_ptr());
         }
         // Press near a handle grabs it (same geometry that drew it).
         if fr.mouse_pressed != 0 {
@@ -802,12 +811,22 @@ extern "C" fn gui_draw(
         cx2 += 16.0 + tw(13.0, "on") + 18.0;
         // Knobs on one shared row; mix/out right-aligned on the SAME row.
         let ky = y2 + 16.0;
+        // v1309: knobs stand apart by the widest caption each can show (the
+        // host paints "label value" centred under it), so none ever meet.
+        let freq_cw = tw(11.0, "freq 20.0k 20000.00");
+        let gain_cw = tw(11.0, "gain -120.0 -120.00");
+        let q_cw = tw(11.0, "Q 16.00 16.00");
+        let mix_cw = tw(11.0, "mix 100% 1.00");
+        let out_cw = tw(11.0, "out -80.0dB 0.00x");
+        let apart = |a: f32, b: f32| (a + b) * 0.5 + 4.0;
+        let out_x = w - out_cw * 0.5 - 24.0;
+        let mix_x = out_x - apart(mix_cw, out_cw);
         let mut v = p[base + 1];
         let s = std::ffi::CString::new(format!("freq {}", fmt_hz(v))).unwrap();
         if (api.knob)(c, cx2, ky, 44.0, s.as_ptr(), &mut v, 20.0, 20000.0, 0.0) != 0 {
             sp(base as u32 + 1, v);
         }
-        cx2 += 60.0;
+        cx2 += apart(freq_cw, gain_cw);
         if uses_gain {
             let mut v = p[base + 2];
             let s = std::ffi::CString::new(format!("gain {:+.1}", v)).unwrap();
@@ -820,7 +839,7 @@ extern "C" fn gui_draw(
             let s = std::ffi::CString::new("gain —").unwrap();
             (api.text)(c, cx2 + 22.0, ky + 58.0, 10.0, 1, 0.55, 0.55, 0.6, 1.0, s.as_ptr());
         }
-        cx2 += 60.0;
+        cx2 += apart(gain_cw, q_cw);
         let mut v = p[base + 3];
         let s = std::ffi::CString::new(format!("Q {:.2}", v)).unwrap();
         if (api.knob)(c, cx2, ky, 44.0, s.as_ptr(), &mut v, 0.1, 16.0, 0.0) != 0 {
@@ -828,12 +847,12 @@ extern "C" fn gui_draw(
         }
         let mut v = p[P_MIX];
         let s = std::ffi::CString::new(format!("mix {:.0}%", v * 100.0)).unwrap();
-        if (api.knob)(c, w - 152.0, ky, 44.0, s.as_ptr(), &mut v, 0.0, 1.0, 1.0) != 0 {
+        if (api.knob)(c, mix_x, ky, 44.0, s.as_ptr(), &mut v, 0.0, 1.0, 1.0) != 0 {
             sp(P_MIX as u32, v);
         }
         let mut v = p[P_OUT];
         let s = std::ffi::CString::new(format!("out {:+.1}dB", 20.0f32 * (v.max(1e-4)).log10())).unwrap();
-        if (api.knob)(c, w - 88.0, ky, 44.0, s.as_ptr(), &mut v, 0.0, 2.0, 1.0) != 0 {
+        if (api.knob)(c, out_x, ky, 44.0, s.as_ptr(), &mut v, 0.0, 2.0, 1.0) != 0 {
             sp(P_OUT as u32, v);
         }
     }

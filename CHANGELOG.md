@@ -110,6 +110,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
+- **Parametric EQ controls no longer overlap.** Knob captions, graph labels and
+  the pointer's frequency readout each keep their own space, and the window
+  stops shrinking before controls would be cut off.
 - **Parametric EQ controls stay put.** Changing a node's type, switching bands
   or changing values no longer shifts the buttons and knobs. A filter type
   without gain leaves its gain slot empty, marked "gain —".
