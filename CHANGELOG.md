@@ -117,6 +117,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Window menu from the whole header bar.** Right-click any blank part of a
+  docked, tabbed or floating window's header to dock, tab or close it, not just
+  the title. Dragging and double-click work from the same area; the header's
+  own buttons behave as before.
+
 - **Piano roll: its own icon toolbar.** **Paint notes** moved from the main
   toolbar to a new icon row in the piano roll, docked or floating.
   Right-click that row to show or hide its tools; the choice is saved apart
