@@ -2462,6 +2462,8 @@ pub enum ChainRow {
         sc_srcs: u128,
         /// Host duck amount (0–1), separate from native script parameters.
         sc_duck_amount: f32,
+        /// Last nonzero amount when the editor turns this key off.
+        sc_last_amount: f32,
     },
     /// Hosted plugin. `entry` is None until it is opened at the engine
     /// sample rate (startup/Ready) or until an async load started by
@@ -2511,12 +2513,14 @@ impl Clone for ChainRow {
                 bypass,
                 sc_srcs,
                 sc_duck_amount,
+                sc_last_amount,
             } => ChainRow::Script {
                 stem: stem.clone(),
                 params: params.clone(),
                 bypass: *bypass,
                 sc_srcs: *sc_srcs,
                 sc_duck_amount: *sc_duck_amount,
+                sc_last_amount: *sc_last_amount,
             },
             ChainRow::Vst {
                 path,
@@ -2629,12 +2633,14 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
             bypass,
             sc_srcs,
             sc_duck_amount,
+            sc_last_amount,
         } => ChainSave::Fx {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
             sc_srcs: crate::config::sc_srcs_from_mask(*sc_srcs),
             sc_duck_amount: *sc_duck_amount,
+            sc_last_amount: *sc_last_amount,
         },
         ChainRow::Vst {
             path,
@@ -2681,12 +2687,14 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
             bypass,
             sc_srcs,
             sc_duck_amount,
+            sc_last_amount,
         } => Some(ChainRow::Script {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
             sc_srcs: crate::config::sc_srcs_to_mask(sc_srcs),
             sc_duck_amount: fx::normalize_sc_duck_amount(*sc_duck_amount),
+            sc_last_amount: fx::normalize_sc_duck_amount(*sc_last_amount),
         }),
         ChainSave::Vst {
             path,
@@ -3272,6 +3280,9 @@ pub struct App {
     /// A press on empty grid owns the pointer until release: dragging it
     /// scrubs the global playhead (aligned with the lane grid exactly).
     scrub_drag: bool,
+    /// v1252: toolbar Paint mode (session-only), and the stroke in flight.
+    asset_paint: bool,
+    paint_stroke: Option<PaintStroke>,
     /// Horizontal view offset of the timeline in px (shared by the pinned
     /// ruler and every lane strip — the playhead stays one straight line).
     hscroll: f32,
@@ -4540,6 +4551,8 @@ impl App {
             px_per_sec: ZOOM_DEFAULT,
             drag_clip: None,
             scrub_drag: false,
+            asset_paint: false,
+            paint_stroke: None,
             hscroll: 0.0,
             grid_view_w: 900.0,
             vscroll: 0.0,
@@ -5146,7 +5159,8 @@ impl App {
         // frame — before any early return — so edits made while a modal /
         // learn mode / roll owns the keyboard are still recorded.
         let down = ctx.input(|i| i.pointer.any_down());
-        self.history_observe(down, false);
+        // v1252: a paint stroke is one undo step, so it commits only once ended.
+        self.history_observe(down || self.paint_stroke.is_some(), false);
         // v356 (card t_e816e1c2): an open STANDARD confirm dialog
         // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
         // etc. must not act on the tree behind a destructive question the
@@ -6775,6 +6789,7 @@ impl App {
                     bypass,
                     sc_srcs,
                     sc_duck_amount,
+                    ..
                 } => {
                     if slots.len() >= fx::MAX_FX_PER_TRACK {
                         continue; // scripted slots share the historic cap; plugins are uncapped
@@ -6969,6 +6984,7 @@ impl App {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
             self.rebuild_master_fx();
             self.fx_save_pending = true;
@@ -6987,6 +7003,7 @@ impl App {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         self.rebuild_fx(i);
         self.fx_save_pending = true;
@@ -8680,7 +8697,12 @@ impl App {
         } else {
             format!("{} \u{2014} track {}", ed.name, t + 1)
         };
-        let (hw, hh) = ed.size_hint();
+        let (hw, mut hh) = ed.size_hint();
+        // v1234: the host's sidechain row sits above a full custom canvas,
+        // so it must not eat into the height the script asked for.
+        if ed.is_custom() && matches!(self.fx_rows.get(t).and_then(|rows| rows.get(r)), Some(ChainRow::Script { .. })) {
+            hh += crate::kit::TB_BTN_H + ui.spacing().item_spacing.y;
+        }
         let idx = self.dyn_reg(DynKind::Fx(t, r), title.clone());
         // The scripted editor supplies its own content minimum; use that
         // rather than the generic clipped-body floor.
@@ -8708,11 +8730,27 @@ impl App {
         // borrow of `self.fx_editor` ends (the handlers take `&mut self`).
         let mut ctx_req: Option<(usize, String, f32)> = None;
         let mut dbl_req: Option<(usize, String, f32)> = None;
+        let sidechain = self.fx_rows.get(t).and_then(|rows| rows.get(r)).and_then(|row| {
+            let ChainRow::Script { sc_srcs, sc_last_amount, .. } = row else { return None };
+            // v189: each slot hears its own picks OR the track row, never
+            // the mixer's display union (which includes sibling slots).
+            let source = if *sc_srcs != 0 {
+                format!("own picks: {}", sc_src_text(*sc_srcs))
+            } else if self.sc_send[t] != 0 {
+                format!("track row: {}", sc_src_text(self.sc_send[t]))
+            } else {
+                "no source, pick in mixer SC".to_string()
+            };
+            Some((source, *sc_last_amount))
+        });
+        let mut sc_edit = None;
         if let Some(ed) = self.fx_editor.as_mut() {
             if ed.loop_i != t || ed.slot != r {
                 return;
             }
-            crate::fxgui::body(ui, ed);
+            sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, last_amount)| {
+                crate::fxgui::SidechainRow { source, last_amount: *last_amount }
+            }));
             // v272: the master bus carries NO automation targets in v272
             // (the value menu / Set-value dialog index the track tables);
             // master slots stay slider-only — an honest v272 limit. The
@@ -8755,6 +8793,18 @@ impl App {
                     self.fx_save_pending = true;
                 }
             }
+        }
+        if let Some(edit) = sc_edit.filter(|edit| !edit.duck || self.set_slot_sc_duck_amount(t, r, edit.active)) {
+            if let ChainRow::Script { sc_last_amount, .. } = &mut self.fx_rows[t][r] {
+                *sc_last_amount = edit.remember;
+            }
+            self.fx_save_pending = true;
+            let state = if edit.active == 0.0 {
+                "off".to_string()
+            } else {
+                format!("on ({})", fx::fmt_param_value(edit.active * 100.0, fx::SLOOPER_UNIT_PERCENT))
+            };
+            self.status = format!("track {} effect {}: sidechain {state}", t + 1, r + 1);
         }
         if let Some((loop_i, target, v)) = ctx_req {
             // v35 R7: right-click opens the same value mini-menu every
@@ -9553,6 +9603,11 @@ impl App {
         {
             return false;
         }
+        // v1252: an armed Paint tool is what Escape lets go of first.
+        if self.asset_paint {
+            self.set_asset_paint(false);
+            return true;
+        }
         match self.del_hover {
             Some(DelHover::RackAsset(_)) if self.sel_asset.is_some() => {
                 self.sel_asset = None;
@@ -9977,6 +10032,7 @@ impl App {
         self.auto_node = None;
         self.auto_press_pt = None;
         self.auto_click_pt = None;
+        self.paint_stroke = None;
     }
 
     fn delete_selection(&mut self) {
@@ -10542,6 +10598,136 @@ impl App {
             "placed \u{201c}{name}\u{201d} at the playhead \u{b7} track {}",
             t + 1
         );
+    }
+
+    /// v1252: the asset a Paint press would copy, with its timeline length.
+    /// Unlike Place asset this includes automation.
+    fn paint_asset(&self) -> Option<(u32, u64)> {
+        let k = self.sel_asset?;
+        let len = self.assets.get(k)?.timeline_len(self.sample_rate);
+        (len > 0).then_some((k as u32, len))
+    }
+
+    fn set_asset_paint(&mut self, on: bool) {
+        self.asset_paint = on;
+        self.paint_stroke = None;
+        self.status = if on {
+            "Paint on: drag along a lane to place copies \u{b7} Esc turns it off"
+        } else {
+            "Paint off"
+        }
+        .into();
+    }
+
+    /// v1252: the grid line at or after `pos` (`up`) or at or before it, in
+    /// the tempo section that holds `pos`. Snap off returns `pos`.
+    fn paint_line(&self, pos: u64, up: bool) -> u64 {
+        if !self.snap_on {
+            return pos;
+        }
+        let (base, next, unit) = match self.tempo_compiled() {
+            Some(m) => {
+                let (base, next) = m.section_bounds(m.section_at_sample(pos));
+                (base, next, m.unit_at(pos, self.snap_denom()))
+            }
+            None => (0, None, self.snap_unit()),
+        };
+        if !unit.is_finite() || unit < 1.0 {
+            return pos;
+        }
+        // Half a sample of slack: lines of a fractional unit are rounded.
+        let rel = (pos - base) as f64;
+        let i = if up {
+            ((rel - 0.5) / unit).ceil()
+        } else {
+            ((rel + 0.5) / unit).floor()
+        };
+        let line = base + (i.max(0.0) * unit).round() as u64;
+        match next {
+            Some(n) if up => line.min(n),
+            _ => line,
+        }
+    }
+
+    /// v1252: place one painted copy unless the lane is occupied there.
+    fn paint_one(&mut self, s: &mut PaintStroke, pos: u64) -> bool {
+        let alen = arr_alen(&self.assets, self.sample_rate);
+        let free = self
+            .arr
+            .tracks
+            .get(s.t)
+            .and_then(|tr| tr.lanes.get(s.k))
+            .is_some_and(|l| !l.occupied(pos, s.len, &alen));
+        if !free || s.placed >= PAINT_STROKE_MAX {
+            return false;
+        }
+        let clip = self.new_clip(s.asset, pos);
+        self.arr.insert(s.t, s.k, clip);
+        let id = (s.t, s.k, self.arr.tracks[s.t].lanes[s.k].clips.len() - 1);
+        self.sel_clips.push(id);
+        self.sel_anchor.get_or_insert(id);
+        s.placed += 1;
+        true
+    }
+
+    /// v1252: press on lane `(t, k)` - the first copy lands in the grid cell
+    /// under the pointer.
+    fn paint_begin(&mut self, t: usize, k: usize, at: u64) {
+        let Some((asset, len)) = self.paint_asset() else { return };
+        let pos = self.paint_line(at, false);
+        let mut s = PaintStroke { t, k, asset, len, lo: pos, hi: pos, placed: 0 };
+        self.sel_clips.clear();
+        self.sel_anchor = None;
+        // A clip ending mid-cell leaves free room under the pointer that the
+        // cell's own line would miss: take the next line instead.
+        let pointer_free = {
+            let alen = arr_alen(&self.assets, self.sample_rate);
+            self.arr.tracks[t].lanes.get(k).is_some_and(|l| !l.occupied(at, 1, &alen))
+        };
+        let mut placed = self.paint_one(&mut s, pos);
+        if !placed && pointer_free {
+            let up = self.paint_line(at, true);
+            (s.lo, s.hi) = (up, up);
+            placed = self.paint_one(&mut s, up);
+        }
+        if placed {
+            self.paint_commit(&s);
+        } else {
+            self.status = "Paint: no room for a copy here".into();
+        }
+        self.paint_stroke = Some(s);
+    }
+
+    /// v1252: grow the run of slots back to back until it covers `at`, in
+    /// either direction. Occupied slots are skipped, never stacked on.
+    fn paint_extend(&mut self, at: u64) {
+        let Some(mut s) = self.paint_stroke.take() else { return };
+        let mut changed = false;
+        for _ in 0..PAINT_STROKE_MAX {
+            let next = self.paint_line(s.hi.saturating_add(s.len), true);
+            if at < next || next <= s.hi {
+                break;
+            }
+            s.hi = next;
+            changed |= self.paint_one(&mut s, next);
+        }
+        for _ in 0..PAINT_STROKE_MAX {
+            if at >= s.lo || s.lo < s.len {
+                break;
+            }
+            let prev = self.paint_line(s.lo - s.len, false);
+            s.lo = prev;
+            changed |= self.paint_one(&mut s, prev);
+        }
+        if changed {
+            self.paint_commit(&s);
+        }
+        self.paint_stroke = Some(s);
+    }
+
+    fn paint_commit(&mut self, s: &PaintStroke) {
+        self.push_project();
+        self.status = format!("painted {} clip(s) on track {}", s.placed, s.t + 1);
     }
 
     /// Pan the horizontal view so a timeline position is visible.
@@ -27093,6 +27279,7 @@ impl App {
                         bypass: false, // legacy fx list predates per-slot mute
                         sc_srcs: Vec::new(), // ... and per-slot SC feeds (v189)
                         sc_duck_amount: 0.0,
+                        sc_last_amount: 0.0,
                     })
                     .collect()
             };
@@ -29788,6 +29975,10 @@ impl App {
         // must also die on button-up, drag or no drag).
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.scrub_drag = false;
+            // v1252: the stroke's one undo step lands on the release frame.
+            if self.paint_stroke.take().is_some() {
+                self.history_observe(false, true);
+            }
             self.auto_click_pt = None; // v34 R13: consumed (or missed)
             self.drag_clip = None;
             self.clip_resize = None;
@@ -42741,6 +42932,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     && app.sep_drag.is_none()
                     && app.grid_menu_anchor.is_none()
                     && !app.scrub_drag
+                    && app.paint_stroke.is_none()
                     && app.os_drops.is_empty()
                     && egui::DragAndDrop::payload::<usize>(ui.ctx()).is_none();
                 // v247 (sweep finding #7): rebuild the per-frame membership set ONCE
@@ -43920,6 +44112,22 @@ fn track_block(
     }
 }
 
+/// v1252: one toolbar-Paint drag, locked to the lane it was pressed on.
+#[derive(Clone, Copy)]
+struct PaintStroke {
+    t: usize,
+    k: usize,
+    asset: u32,
+    len: u64,
+    /// Start of the first and last slot covered so far.
+    lo: u64,
+    hi: u64,
+    placed: usize,
+}
+
+/// Backstop against a tiny asset with snap off flooding the arrangement.
+const PAINT_STROKE_MAX: usize = 1024;
+
 /// v240: cfg(test) hook recording `(track, lane)` for every lane_row BODY
 /// that runs during a pass. Membership — not a counter — is what lets the
 /// pins prove the culled set is EXACTLY the lanes outside `App::grid_vis`
@@ -44005,7 +44213,11 @@ fn lane_row(
     // the automation manager (like double-clicking a MIDI clip region).
     // v64: the MIDI half of that promise is now real too — dbl-click a
     // MIDI clip and the piano roll opens/retargets on that clip's asset.
-    if resp.double_clicked() {
+    // v1252: an armed Paint tool owns unmodified primary gestures on lanes;
+    // Ctrl/Shift and RMB keep their usual meaning (the roll's rule).
+    let painting =
+        app.asset_paint && app.paint_asset().is_some() && ui.input(|i| i.modifiers.is_none());
+    if resp.double_clicked() && !painting {
         let pt = ui
             .input(|i| i.pointer.interact_pos())
             .unwrap_or(rect.center());
@@ -44445,7 +44657,9 @@ fn lane_row(
     // for "I didn't know clips could be trimmed / lanes dragged".
     if let Some(pt) = hover_pt {
         if rect.contains(pt) {
-            if let Some((ci, edge)) = edge_at(app, pt) {
+            if painting || app.paint_stroke.is_some() {
+                ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
+            } else if let Some((ci, edge)) = edge_at(app, pt) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 let (c, _) = &clips[ci];
                 let alen = app.asset_len(c.asset);
@@ -44634,13 +44848,27 @@ fn lane_row(
         && app.marquee.is_none()
         && app.marquee_pending.is_none()
         && app.auto_node.is_none()
-        && !app.scrub_drag;
+        && !app.scrub_drag
+        && app.paint_stroke.is_none();
     // v34 R13: PRIMARY only — is_pointer_button_down_on() fires for the
     // right button too, which armed a node grab and then blocked the
     // RMB-to-delete click behind the gesture guard.
     let primary_down_here = resp.is_pointer_button_down_on()
         && ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
-    if no_gesture && primary_down_here {
+    if app.paint_stroke.is_some_and(|s| s.t == t && s.k == k) {
+        if let Some(pt) = resp.interact_pointer_pos() {
+            let x = pt.x.clamp(rect.min.x, rect.max.x);
+            app.paint_extend(s_at(x0, x, sr, px));
+        }
+        ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
+    } else if no_gesture && primary_down_here && painting {
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            if let Some(pt) = resp.interact_pointer_pos().filter(|p| rect.contains(*p)) {
+                app.last_click_track = Some(t);
+                app.paint_begin(t, k, s_at(x0, pt.x, sr, px));
+            }
+        }
+    } else if no_gesture && primary_down_here {
         if let Some(pt) = resp.interact_pointer_pos() {
             if rect.contains(pt) {
                 app.last_click_track = Some(t);
@@ -53942,6 +54170,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.fx_window = Some(FX_MASTER);
         frame(&mut app, &ctx, vec![]);
@@ -68043,6 +68272,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
             stem: "LowPass".into(),
             params: vec![0.5, 0.5],
         }];
@@ -77355,6 +77585,7 @@ mod tests {
 
     include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1254_roll_toolbar_tests.rs");
+    include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
 
     // =========================================================================
@@ -86685,6 +86916,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.rebuild_fx(0);
@@ -88079,7 +88311,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true; // never spawn a live rescan thread in pins
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 }];
+            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 }];
         frame(&mut app, &ctx, vec![]);
         let r = painted_text_rect(&ctx, &mut app, "TS013CHAIN")
             .expect("the clipped name paints its prefix");
@@ -88114,7 +88346,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true;
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 }];
+            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 }];
         frame(&mut app, &ctx, vec![]);
         // headless_app's registry HAS space_echo: the row paints its DESC
         // name (loaded, live family) — ~90 px, never clipped.
@@ -93125,6 +93357,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.add_fx_script(0, "chorus");
         let id = v115_curve(&mut app, "v115prune", "fx:1:0", 0, 0);
@@ -111094,6 +111327,7 @@ mod tests {
                     bypass: false,
                     sc_srcs: 0,
                     sc_duck_amount: 0.0,
+                    sc_last_amount: 0.0,
                 });
             }
             let ctx = egui::Context::default();
@@ -111672,6 +111906,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         for _ in 0..3 {
@@ -123491,6 +123726,7 @@ mod tests {
             bypass: false,
             sc_srcs: 1u128 << 4,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let out = v338_frame(&mut app, &ctx, vec![]);
@@ -123720,6 +123956,7 @@ mod tests {
             bypass: false,
             sc_srcs: 1u128 << 4,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let painted: Vec<egui::Color32> =
@@ -123848,6 +124085,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 1u128 << 3,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             }];
             let _ = v338_frame(&mut app, &ctx, vec![]);
             let out = v338_frame(&mut app, &ctx, vec![]);
@@ -124009,6 +124247,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.rebuild_fx(0);
         app.fx_window = Some(0);
@@ -126845,6 +127084,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.rebuild_fx(b);
@@ -130542,6 +130782,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.side_wins.dock[3] = [1, edge, 0];

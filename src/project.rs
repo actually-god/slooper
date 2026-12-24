@@ -1346,6 +1346,7 @@ mod tests {
             bypass: false,
             sc_srcs: Vec::new(),
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         }];
         let txt2 = serde_json::to_string(&pr2).unwrap();
         let back2: Project = serde_json::from_str(&txt2).unwrap();

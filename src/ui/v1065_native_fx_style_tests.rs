@@ -179,7 +179,7 @@ fn v1065_native_fx_source_rides_kit_tokens() {
     for (needle, n) in [
         ("crate::kit::dialog_field(", 1),
         ("crate::kit::dialog_note(", 3),
-        ("crate::kit::chip(", 3),
+        ("crate::kit::chip(", 7), // v1234: four more call sites in the shared sidechain row
         ("crate::kit::TB_BTN_H", 2),
         ("crate::kit::CLIP_SLIDER_H", 1),
         ("slider_trailing_fill = true", 2),

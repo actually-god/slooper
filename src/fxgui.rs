@@ -1086,12 +1086,90 @@ const API_FNS: GuiApiV1 = GuiApiV1 {
 // The window itself
 // ---------------------------------------------------------------------------
 
+/// Source text comes from the host, which owns mixer routing. The last
+/// nonzero setting belongs to the slot, not to the editor window.
+pub(crate) struct SidechainRow<'a> {
+    pub source: &'a str,
+    pub last_amount: f32,
+}
+
+#[derive(Clone, Copy)]
+enum SidechainAmount {
+    Param(usize),
+    Duck,
+}
+
+impl SidechainAmount {
+    fn read(ed: &FxEditor) -> Option<(Self, f32, &'static str)> {
+        let label = match ed.stem.as_str() {
+            "compressor" | "limiter" | "multiband" | "vfilter" | "delay" => "ext sc",
+            "vocoder" => "modulator level",
+            _ => return ed.inst.sc_duck_amount().map(|v| (Self::Duck, v, "How far the key can push this effect toward dry")),
+        };
+        let k = ed.desc.params.iter().position(|p| p.label == label && p.min == 0.0 && p.max == 1.0)?;
+        let tip = if label == "ext sc" {
+            "How much the external key contributes to the detector"
+        } else {
+            "Level of the key feeding the vocoder's modulator"
+        };
+        Some((Self::Param(k), ed.inst.param(k), tip))
+    }
+}
+
+/// A new active amount and the value to remember for the next enable.
+pub(crate) struct SidechainEdit {
+    pub active: f32,
+    pub remember: f32,
+    pub duck: bool,
+}
+
+fn sidechain_row(ui: &mut Ui, ed: &mut FxEditor, row: SidechainRow<'_>) -> Option<SidechainEdit> {
+    let mut edit = None;
+    ui.horizontal(|ui| {
+        let Some((target, current, tip)) = SidechainAmount::read(ed) else {
+            ui.label(crate::kit::chip("Sidechain"))
+                .on_hover_text("This script owns its key behavior and does not expose a host amount");
+            ui.label(crate::kit::chip(row.source)).on_hover_text(row.source);
+            return;
+        };
+        let current = fx::normalize_sc_duck_amount(current);
+        let on = current > 0.0;
+        let restore = if on { current } else if row.last_amount > 0.0 { row.last_amount } else { 1.0 };
+        let toggle = ui.add(egui::Button::selectable(on, crate::kit::chip(if on { "Sidechain on" } else { "Sidechain off" })))
+            .on_hover_text(if on { "Turn off the key without clearing the mixer picks" } else { "Turn on the key at the remembered amount" });
+        let mut amount = current * 100.0;
+        let drag = ui.add(egui::DragValue::new(&mut amount).range(0.0..=100.0).speed(0.5)
+            .prefix("Amount ").suffix(" %").max_decimals(1))
+            .on_hover_text(format!("{tip}. Drag or click to enter a percentage; zero turns the key off."));
+        // Controls first: even a long list of sources cannot push them out
+        // of the default window. The existing horizontal scroll reaches
+        // the full list; the label's hover also spells it out.
+        ui.label(crate::kit::chip(row.source)).on_hover_text(format!("{} · choose sources in the mixer SC popup", row.source));
+        let next = if toggle.clicked() {
+            if on { 0.0 } else { restore }
+        } else if crate::ui::p_changed(&drag, current * 100.0, &mut amount) {
+            amount / 100.0
+        } else {
+            return;
+        };
+        if let SidechainAmount::Param(k) = target {
+            ed.inst.set_param(k, next);
+            ed.pending.push((k, next));
+        }
+        edit = Some(SidechainEdit {
+            active: next,
+            remember: if next > 0.0 { next } else { restore },
+            duck: matches!(target, SidechainAmount::Duck),
+        });
+    });
+    edit
+}
+
 /// Draw the editor BODY (preset strip + parameter surface). v36: the
-/// window chrome — floating or docked — belongs to the dock pass /
-/// owner in ui.rs; this draws the content and returns nothing. Param
-/// changes accumulate in `ed.pending` (and ride the live instance
-/// immediately); the caller persists them.
-pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
+/// window chrome — floating or docked — belongs to the dock pass / owner
+/// in ui.rs. Param changes accumulate in `ed.pending` (and ride the live
+/// instance immediately); the caller persists them and any host key edit.
+pub(crate) fn body(ui: &mut Ui, ed: &mut FxEditor, sc: Option<SidechainRow<'_>>) -> Option<SidechainEdit> {
     // A scripted canvas can animate; cap it at the app's active paint tier.
     // Plain auto rows do not request repaints (v461).
     if ed.custom.is_some() {
@@ -1116,6 +1194,7 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
     // Reserve the floating bar's gutter (the v596 se_body idiom) so the custom
     // canvas (`available_width - 8`) never sizes itself UNDER a vertical bar.
     let body_w = (ui.available_width() - crate::kit::SCROLLBAR_W).max(40.0);
+    let mut sidechain_edit = None;
     let out = crate::kit::floating_scroll(
         ui,
         |a| {
@@ -1126,6 +1205,9 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
             ui.set_max_width(body_w);
             let y0 = ui.cursor().min.y;
             preset_strip(ui, ed);
+            if let Some(sc) = sc {
+                sidechain_edit = sidechain_row(ui, ed, sc);
+            }
             ui.separator();
             if ed.is_custom() {
                 // v36: the canvas FOLLOWS THE WINDOW (both axes). The script
@@ -1158,6 +1240,7 @@ pub fn body(ui: &mut Ui, ed: &mut FxEditor) {
             (out.content_size, out.inner_rect.size()),
         )
     });
+    sidechain_edit
 }
 
 /// v1046: the preset strip's natural row width (398.5 px measured) plus the
@@ -1578,7 +1661,7 @@ mod v461_repaint_tests {
                     time: Some(k as f64 * 0.5),
                     ..Default::default()
                 };
-                let mut out = ctx.run_ui(raw, |ui| body(ui, &mut ed));
+                let mut out = ctx.run_ui(raw, |ui| { body(ui, &mut ed, None); });
                 out.textures_delta.clear();
                 let delay = out
                     .viewport_output
@@ -1647,7 +1730,7 @@ mod convolver_tests {
                 events,
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |ui| body(ui, ed));
+            let mut out = ctx.run_ui(raw, |ui| { body(ui, ed, None); });
             out.textures_delta.clear();
         };
         frame(&mut ed, vec![]);

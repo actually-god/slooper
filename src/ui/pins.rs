@@ -142,6 +142,7 @@
 #[path = "v1225_limiter_history_tests.rs"] mod v1225_limiter_history_pins;
 #[path = "v1226_convolver_visualizer_tests.rs"] mod v1226_convolver_visualizer_pins;
 #[path = "v1237_dock_corner_tests.rs"] mod v1237_dock_corner_pins;
+#[path = "v1234_native_fx_sidechain_tests.rs"] mod v1234_native_fx_sidechain_pins;
 #[path = "v1227_flanger_comb_tests.rs"] mod v1227_flanger_comb_pins;
 #[path = "v1231_enhancer_spectrum_tests.rs"] mod v1231_enhancer_spectrum_pins;
 #[path = "v1232_overdrive_transfer_tests.rs"] mod v1232_overdrive_transfer_pins;
