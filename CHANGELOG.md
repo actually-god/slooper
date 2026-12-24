@@ -114,6 +114,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   Right-click that row to show or hide its tools; the choice is saved apart
   from the main toolbar's.
 
+- **Piano roll: velocity curve is a toolbar icon.** The **vel curve** switch
+  moved from the roll's settings row to its icon row. Lit means curve mode, and
+  your saved choice carries over. Hiding the icon returns the velocity lane to
+  bars.
+
 - **More room for controls in smaller windows.** Settings, the asset rack,
   built-in synth editors, and hosted plugin parameter windows use fewer
   header rows; the mixer, sample editor, MIDI Bindings, and MIDI Monitor
