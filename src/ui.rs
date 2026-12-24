@@ -26783,6 +26783,7 @@ impl App {
                 vol: self.trk_vol[t],
                 h: self.trk_height.get(t).copied().unwrap_or(0.0).max(0.0),
                 color: self.trk_color.get(t).copied().flatten(),
+                name: self.arr.tracks[t].name.clone(), // v1282
                 gain: self.trk_gain[t],
                 pan: self.trk_pan[t],
                 on: self.backend.engine.track_on(t),
@@ -27233,6 +27234,8 @@ impl App {
                 self.track_poly[t] = pt.poly;
                 self.refresh_poly_voices(t);
             }
+            // v1282: the name is arrangement content, not a mixer setting.
+            arr.set_track_name(t, pt.name.as_deref().unwrap_or_default());
             while arr.tracks[t].lanes.len() < pt.lanes.len() {
                 arr.tracks[t].add_lane();
             }
@@ -77613,6 +77616,7 @@ mod tests {
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
+    include!("ui/v1282_track_name_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
