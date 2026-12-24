@@ -94,6 +94,7 @@ mod track_rename;
 mod fm_view;
 mod additive_view;
 mod grain_view;
+mod tri_view;
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
 /// they can be discarded after slot migration; never learn it as a shortcut.
@@ -24757,8 +24758,8 @@ impl App {
             .desc(&stem)
             .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
             .unwrap_or(false);
-        // v1284/v1302: a synth view adds to the control viewport instead of eating it.
-        let view_h = if matches!(stem.as_str(), "fm" | "additive" | "granular") { crate::kit::FM_BLOCK_H } else { 0.0 };
+        // v1284/v1302/v1304: a synth view adds to the control viewport instead of eating it.
+        let view_h = if matches!(stem.as_str(), "fm" | "additive" | "granular" | "tri_osc") { crate::kit::FM_BLOCK_H } else { 0.0 };
         let (open, _) = self.dyn_window(
             ui.ctx(),
             idx,
@@ -25025,11 +25026,12 @@ impl App {
             // `sampler_map_files_dropped`; this panel only paints the target.
             ui.separator();
         }
-        // v1284/v1302/v1303: per-synth view (FM, additive, granular), above the output plots.
+        // v1284/v1302/v1303/v1304: per-synth view (FM, additive, granular, tri_osc), above the output plots.
         match stem.as_str() {
             "fm" => fm_view::show(ui, &desc, &vals),
             "additive" => additive_view::show(ui, &desc, &vals),
             "granular" => grain_view::show(self, ui, &desc, &vals),
+            "tri_osc" => tri_view::show(ui, &desc, &vals),
             _ => {}
         }
         self.synth_output.show(ui, &self.backend.engine, t, &inst);
