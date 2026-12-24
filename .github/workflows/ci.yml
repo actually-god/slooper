@@ -14,7 +14,11 @@
 #   windows-cross   The gnullvm cross-check that gated every W-task locally
 #                   (llvm-mingw UCRT 20261104, same build as the dev host).
 #                   Catches Linux-side regressions that break Windows.
-#   windows-native  Real test execution on Windows: the #[cfg(windows)] pin
+#   windows-native  Build, port pins and release proof on Windows. With
+#                   windows-suite (the full lib suite in two shards) it
+#                   reports through windows-gate, which carries the required
+#                   check name.
+#                   Real test execution on Windows: the #[cfg(windows)] pin
 #                   set (W2/W3/W6/W7/W8) that cross-checks can never run,
 #                   plus the FULL lib suite — BLOCKING, and since v84 its
 #                   verdict comes from the guard-parsed local log (the
@@ -144,7 +148,7 @@ jobs:
           ! grep -qE '^warning: |^error' clippy-win.log
 
   windows-native:
-    name: Windows (MSVC build + port pins)
+    name: Windows build, port pins, release proof
     runs-on: windows-latest
     timeout-minutes: 120
     env:
@@ -153,7 +157,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: swatinem/rust-cache@v2
         with:
-          key: win-msvc
+          shared-key: win-msvc
       # The exe build is what the W7 probe pins re-exec (build.rs bakes
       # target/citest/slooper.exe as SLOOPER_EXE_PATH). Stage a copy FIRST:
       # `cargo test` rebuilds the bin as a libtest harness at the same path,
@@ -228,7 +232,39 @@ jobs:
           # rules out skip paths AND the filtered-out-vacuity at once.
           grep -q "evidence: painted" /c/clap-lane.log || { echo "::error::evidence line missing — pin skipped or never ran"; exit 1; }
           echo "CLAP-EVIDENCE-GREEN"
+
+  windows-suite:
+    name: Windows lib suite (shard ${{ matrix.shard }}/2)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      SLOOPER_NULL_AUDIO: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: swatinem/rust-cache@v2
+        with:
+          shared-key: win-msvc
+          # Restore only: windows-native saves this cache (repo cache is at its cap).
+          save-if: false
+      # The exe build is what the W7 probe pins re-exec (build.rs bakes
+      # target/citest/slooper.exe as SLOOPER_EXE_PATH). Stage a copy FIRST:
+      # `cargo test` rebuilds the bin as a libtest harness at the same path,
+      # and re-executing THAT with --slooper-probe dies on libtest's own
+      # option parser ("Unrecognized option"). SLOOPER_PROBE_EXE has top
+      # resolution priority, so the pins ride the staged app exe.
+      - name: Build exe (probe helper for W7/W6 pins)
+        run: cargo build --profile citest --locked
+      - name: Stage probe helper exe
+        run: Copy-Item target/citest/slooper.exe target/citest/slooper-probe.exe
+      - name: Compile lib tests
+        run: cargo test --profile citest --lib --no-run --locked
       - name: Full lib suite (BLOCKING — verdict = tee'd-log guard, v84)
+        # Sharded across two runners by scripts/ci-win-shard.sh (round-robin
+        # over the sorted test list; the guard runs once per chunk inside it).
         # --include-ignored: run the slow tier too (Linux splits it into a
         # second step for the dlopen-deadlock class; the Windows loader is
         # not affected, one monolithic run is proven green here).
@@ -243,4 +279,19 @@ jobs:
         shell: bash
         env:
           SLOOPER_PROBE_EXE: ${{ github.workspace }}\target\citest\slooper-probe.exe
-        run: bash scripts/ci-suite-guard.sh win-full-suite target/test-logs/ci-win-fullsuite.log cargo test --profile citest --lib --locked --no-fail-fast -- --include-ignored
+        run: bash scripts/ci-win-shard.sh ${{ matrix.shard }} 2
+
+  # Required check (branch protection and slooper-train match this exact name).
+  # always() plus explicit results: a skipped required check would count as green.
+  windows-gate:
+    name: Windows (MSVC build + port pins)
+    needs: [windows-native, windows-suite]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every Windows job to have succeeded
+        run: |
+          echo "native=${{ needs.windows-native.result }} suite=${{ needs.windows-suite.result }}"
+          test "${{ needs.windows-native.result }}" = success
+          test "${{ needs.windows-suite.result }}" = success
