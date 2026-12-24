@@ -42,6 +42,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   While Paint is on, dragging with the right button deletes every clip the
   pointer crosses, as one undo step (the assets stay in the rack).
 
+- **Track names in routing.** The Route list, the Route badge and its hover,
+  the patch-cable chooser, and themed cable and track labels show a track's
+  name. Long names are cut short where space is tight.
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start
   or end of a note: slooper measures each recording's edges and fades over

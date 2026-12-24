@@ -22,8 +22,8 @@
             ("fn route_row(", concat!("route_", "row_in(ui, app, t,")),
             ("fn route_row_in(", concat!("route_", "popup(&btn, app, t);")),
             ("fn route_row_in(", concat!("route_", "badge(ui, app, t,")),
-            ("fn route_badge(", concat!("route_", "destinations(app, t)")),
-            ("fn route_hover(", concat!("route_", "destinations(app, t)")),
+            ("fn route_badge(", concat!("route_", "destinations(app, t, ")),
+            ("fn route_hover(", concat!("route_", "destinations(app, t, ")),
         ] {
             assert_eq!(active(v86_fn_region(prod, caller)).matches(call).count(), 1,
                 "{caller} must use the shared {call} seam exactly once");

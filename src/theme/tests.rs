@@ -426,7 +426,7 @@ fn v1207_overlay_protected_rect_probe() {
             strip_jack: &[], column_jack: &[], mixer_view: Rect::NOTHING,
             master_meter: Rect::NOTHING, master_fader: Rect::NOTHING, params: &[],
         },
-        labels: None, protected, edge_slots: &[],
+        labels: None, tags: &[], protected, edge_slots: &[],
         mixer_win: None, master_win: None, params_win: None,
     });
     let empty = run(&[]);
@@ -872,7 +872,7 @@ fn v331_overlay_frame_budget() {
         doc: &doc,
         vm: &vm,
         geom,
-        labels: Some(&[]),
+        labels: Some(&[]), tags: &[],
         protected: &[],
         edge_slots: &[],
         mixer_win: None, master_win: None, params_win: None,
@@ -1925,7 +1925,7 @@ fn v338_analog_frame_budget() {
         doc: &doc,
         vm: &vm,
         geom,
-        labels: Some(&labels),
+        labels: Some(&labels), tags: &[],
         protected: &[],
         edge_slots: &[],
         mixer_win: None, master_win: None, params_win: None,
@@ -2054,7 +2054,7 @@ fn v358_cables_density_fallback_and_budget() {
             params: &[],
         };
         let labels: Vec<String> = Vec::new();
-        let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[], edge_slots: &[], mixer_win: None, master_win: None, params_win: None };
+        let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), tags: &[], protected: &[], edge_slots: &[], mixer_win: None, master_win: None, params_win: None };
         let _ = paint(&frame); // warm
         // v427/v433: best-of-N batches of 20 frames. A shared Windows runner
         // showed 2.001-2.054 ms on the single-batch mean (true cost sits near
@@ -2120,7 +2120,7 @@ fn v358_normalled_master_routes_draw_no_cable_and_drop_nothing() {
         master_meter: egui::Rect::NOTHING, master_fader: egui::Rect::NOTHING, params: &[],
     };
     let labels: Vec<String> = Vec::new();
-    let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), protected: &[], edge_slots: &[], mixer_win: None, master_win: None, params_win: None };
+    let frame = OverlayFrame { ctx: &ctx, doc: &doc, vm: &vm, geom, labels: Some(&labels), tags: &[], protected: &[], edge_slots: &[], mixer_win: None, master_win: None, params_win: None };
     let with_master = paint(&frame);
     // Control: the SAME frame with NO edges at all. The bare rig leaves
     // most per-track anchors (tapes, cheeks...) empty, so both runs carry
@@ -2138,7 +2138,7 @@ fn v358_normalled_master_routes_draw_no_cable_and_drop_nothing() {
             mixer_view: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1200.0, 700.0)),
             master_meter: egui::Rect::NOTHING, master_fader: egui::Rect::NOTHING, params: &[],
         },
-        labels: Some(&labels),
+        labels: Some(&labels), tags: &[],
         protected: &[],
         edge_slots: &[],
         mixer_win: None, master_win: None, params_win: None,
@@ -2190,7 +2190,7 @@ fn v355_paint_guarded_catches_injected_panic() {
         doc: &doc,
         vm: &vm,
         geom,
-        labels: None,
+        labels: None, tags: &[],
         protected: &[],
         edge_slots: &[],
         mixer_win: None, master_win: None, params_win: None,
@@ -2262,7 +2262,7 @@ fn v355_hook_policy_stands_down_only_inside_the_guard() {
             master_fader: egui::Rect::NOTHING,
             params: &[],
         },
-        labels: None,
+        labels: None, tags: &[],
         protected: &[],
         edge_slots: &[],
         mixer_win: None, master_win: None, params_win: None,
@@ -2417,6 +2417,10 @@ mod v383 {
     }
 
     pub fn paint_edges(rig: &Rig, edges: Vec<VmEdge>, slots: &[(u16, u16, String)], popups_open: bool) -> Painted {
+        paint_edges_tagged(rig, edges, &[], slots, popups_open)
+    }
+
+    pub fn paint_edges_tagged(rig: &Rig, edges: Vec<VmEdge>, tags: &[String], slots: &[(u16, u16, String)], popups_open: bool) -> Painted {
         let e = bundled_entries().into_iter().find(|e| e.id == "analog").expect("analog");
         let doc = e.theme.expect("valid").overlay.expect("overlay");
         let n = rig.tracks.len();
@@ -2447,7 +2451,7 @@ mod v383 {
                     master_meter: egui::Rect::NOTHING, master_fader: egui::Rect::NOTHING, params: &[],
                 };
                 let frame = OverlayFrame {
-                    ctx: ui.ctx(), doc: &doc, vm: &vm, geom, labels: Some(&labels),
+                    ctx: ui.ctx(), doc: &doc, vm: &vm, geom, labels: Some(&labels), tags,
                     protected: &[], edge_slots: slots, mixer_win: None, master_win: None, params_win: None,
                 };
                 stats = paint(&frame);
@@ -2589,6 +2593,43 @@ fn v383_cable_sag_and_plug_scale_with_the_jack_plate() {
         prev_r = r;
     }
     assert!(prev_bulge > 1.4 * first_bulge, "at 2x growth the loop is clearly larger: {first_bulge} -> {prev_bulge}");
+}
+
+/// v1291: a cable label spells each end with that track's short name (its
+/// default stays "T3").
+#[test]
+fn v1291_cable_labels_read_the_track_tags() {
+    use v383::*;
+    let rig = strip_rig(24, 60.0, 1.0);
+    let edges = vec![
+        VmEdge { src: 0, dst: 2, kind: EDGE_KIND_SC },
+        VmEdge { src: 4, dst: 6, kind: EDGE_KIND_ROUTE },
+    ];
+    let tags: Vec<String> = ["Bass", "T2", "Extreme\u{2026}"].map(String::from).to_vec();
+    let p = paint_edges_tagged(&rig, edges, &tags, &[], false);
+    let texts: Vec<String> = label_texts(&p).into_iter().map(|(t, _)| t).collect();
+    assert!(texts.iter().any(|t| t == "SC Bass -> Extreme\u{2026}"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "T5 -> T7"), "past the list reads as before: {texts:?}");
+}
+
+/// v1291: a `source: "anchor"` canvas label never runs past the surface it
+/// is anchored on; a short name and the default label paint whole.
+#[test]
+fn v1291_anchor_label_cuts_to_its_surface() {
+    let ctx = egui::Context::default();
+    let long = "Extremely long bass name for the drop";
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let p = ui.painter();
+        let g = |text: &str, w: f32| {
+            crate::theme::overlay::anchor_label(p, text, egui::FontId::proportional(10.0), egui::Color32::WHITE, w)
+        };
+        let cut = g(long, 60.0);
+        assert!(cut.elided && cut.size().x <= 60.0, "{:?}", cut.size());
+        assert!(!g(long, 600.0).elided, "a roomy surface shows the whole name");
+        assert!(!g("Bass", 60.0).elided);
+        assert!(!g("Track 16", 4.0).elided, "a default label is never cut");
+    });
+    out.textures_delta.clear();
 }
 
 /// v383 AC3 (labels): every cable carries a label naming its kind and
