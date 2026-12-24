@@ -247,6 +247,22 @@ pub(crate) const SAMPLE_FADE_DOT_R: f32 = 3.0;
 /// size. (Clip names stay 10 px, the ruler tempo tag reads `RULER_NUM_PX`.)
 pub(crate) const LANE_CAPTION_PX: f32 = 9.0;
 
+/// v1292: widest a user's track name paints in a menu or dialog label. Four
+/// times "Track 16", so the default labels never cut.
+pub(crate) const TRACK_MENU_NAME_W: f32 = 160.0;
+
+/// v1292: `name` cut to one `TRACK_MENU_NAME_W` line in `style`, with an
+/// ellipsis. A name that fits comes back unchanged.
+pub(crate) fn menu_name(ui: &Ui, name: &str, style: egui::TextStyle) -> String {
+    let galley = egui::WidgetText::from(name).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        TRACK_MENU_NAME_W,
+        style,
+    );
+    galley.rows.iter().flat_map(|r| r.row.glyphs.iter().map(|g| g.chr)).collect()
+}
+
 /// Bridge caption text (dark theme). Light mode resolves through `Kit`.
 pub(crate) const TEXT: Color32 = Color32::from_gray(170);
 pub(crate) const MUTED: Color32 = Color32::from_gray(110);
