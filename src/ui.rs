@@ -77749,6 +77749,7 @@ mod tests {
     include!("ui/v1283_track_rename_tests.rs");
     include!("ui/v1308_eq_fixed_slots_tests.rs");
     include!("ui/v1309_eq_overlap_tests.rs");
+    include!("ui/v1314_eq_scale_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes

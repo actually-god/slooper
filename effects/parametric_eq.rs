@@ -350,13 +350,15 @@ struct Gs {
     show_spec: bool,
     /// Band whose handle is being dragged (None = not dragging).
     drag: Option<usize>,
+    /// Pointer height at the grab; see the gain drag in `gui_draw`.
+    press_y: f32,
     /// Audio instance state, remembered from the first draw so `destroy`
     /// can drop the "editor open" flag.
     inst: Option<*mut core::ffi::c_void>,
 }
 
 extern "C" fn gui_create(_sample_rate: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(Gs { sel: 0, show_spec: true, drag: None, inst: None })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Gs { sel: 0, show_spec: true, drag: None, press_y: 0.0, inst: None })) as *mut core::ffi::c_void
 }
 
 extern "C" fn gui_destroy(gs: *mut core::ffi::c_void) {
@@ -372,24 +374,15 @@ extern "C" fn gui_destroy(gs: *mut core::ffi::c_void) {
 // ---- graph mapping helpers -------------------------------------------------
 const F_LO: f32 = 20.0f32;
 const F_HI: f32 = 20000.0f32;
-/// Top edge of the graph AND the hard ceiling for band gains: +30 dB.
+/// The gain axis is linear and symmetric: +30 dB on the top edge, 0 dB at
+/// mid-height, −30 dB on the bottom edge. Curve values and band gains beyond
+/// it (a gain can be stored down to −120 dB) draw on the nearest edge.
 const DB_TOP: f32 = 30.0f32;
-/// dB per decade on the LOG vertical axis: y = 1 − 10^((db−30)/96), so
-/// −∞ dB sits exactly at the bottom edge and 0 dB lands mid-graph (~51 %).
-/// v32: the gain ceiling moved from +6 to +30 dB, and the span widened to
-/// keep the musical range (+30..−24, 72 % of the height) legible while a
-/// log axis gives the deep cuts all the room below. A log axis means every
-/// real-world gain lives INSIDE the graph, so a node can never be dragged
-/// to a value the view cannot draw (the old bug: drag past the axis edge,
-/// the handle pins to the border but its true position — and hit-test —
-/// live outside, so the mouse can no longer reach it).
-const DB_SPAN: f32 = 96.0f32;
-/// Grid floor — the lowest LABELLED dB line (the axis itself keeps going
-/// to the −∞ bottom edge below it).
-const DB_GRID_BOT: f32 = -24.0f32;
-/// Gain floor = node drag floor, matching the "gain" param range. Effectively
-/// −∞ for the log axis: −120 dB (linear 1e-6) maps within 3 % of the bottom
-/// edge, so a node can be dragged the FULL height of the graph, −∞..+30 dB.
+const DB_LOW: f32 = -30.0f32;
+/// Gridline (and label) step: ±6, ±12 … ±30 around 0 dB.
+const DB_STEP: f32 = 6.0f32;
+/// Stored gain floor, matching the "gain" param range and knob. The graph
+/// itself stops at `DB_LOW`.
 const DB_BOT: f32 = -120.0f32;
 /// Half of the drawn 8 px handle: handle centres clamp by this margin so the
 /// node body always stays inside the graph window.
@@ -402,11 +395,10 @@ fn x2f(x: f32, w: f32) -> f32 {
     F_LO * (F_HI / F_LO).powf((x / w).clamp(0.0, 1.0))
 }
 fn db2y(db: f32, h: f32) -> f32 {
-    (1.0 - 10.0f32.powf((db - DB_TOP) / DB_SPAN)).clamp(0.0, 1.0) * h
+    ((DB_TOP - db) / (DB_TOP - DB_LOW)).clamp(0.0, 1.0) * h
 }
 fn y2db(y: f32, h: f32) -> f32 {
-    let u = (y / h.max(1.0)).clamp(0.0, 1.0);
-    DB_TOP + DB_SPAN * (1.0 - u).max(1e-9).log10()
+    DB_TOP - (y / h.max(1.0)).clamp(0.0, 1.0) * (DB_TOP - DB_LOW)
 }
 fn uses_gain(typ: i32) -> bool {
     matches!(typ, 1 | 2 | 3)
@@ -486,23 +478,18 @@ extern "C" fn gui_draw(
     // ---- graph backdrop + grid -------------------------------------------
     {
         (api.rect_filled)(c, gx, gy, gw, gph, 0.09, 0.10, 0.13, 1.0);
-        // horizontal dB lines every 6 dB on the LOG axis (+30 top edge,
-        // −∞ bottom edge — see DB_SPAN); 0 dB is drawn brighter.
-        let mut db = DB_GRID_BOT;
-        // v1309: a short graph squeezes the low lines; skip a label that
-        // would sit on the one below it.
-        let mut lab_y = f32::MAX;
+        // horizontal dB lines every DB_STEP from DB_LOW to DB_TOP, each one
+        // labelled; 0 dB is drawn brighter and names the unit.
+        let mut db = DB_LOW;
         while db <= DB_TOP + 0.1 {
             let y = gy + db2y(db, gph);
             let zero = db.abs() < 0.5;
             let col = if zero { (0.5, 0.5, 0.55) } else { (0.22, 0.24, 0.28) };
             (api.line)(c, gx, y, gx + gw, y, 1.0, col.0, col.1, col.2, 1.0);
-            if !zero && lab_y - y >= 11.0 {
-                lab_y = y;
-                let s = std::ffi::CString::new(format!("{:+.0}", db)).unwrap();
-                (api.text)(c, gx - 4.0, y, 9.0, 2, 0.55, 0.55, 0.6, 1.0, s.as_ptr());
-            }
-            db += 6.0;
+            let lab = if zero { "0 dB".to_string() } else { format!("{:+.0}", db) };
+            let s = std::ffi::CString::new(lab).unwrap();
+            (api.text)(c, gx - 4.0, y, 9.0, 2, 0.55, 0.55, 0.6, 1.0, s.as_ptr());
+            db += DB_STEP;
         }
         // Vertical frequency grid: minor ×2..×9 per decade, majors with
         // labels at 20, 50, 100, 200, 500, 1k, 2k, 5k, 10k, 20k — the full
@@ -594,12 +581,15 @@ extern "C" fn gui_draw(
             let post = std::ffi::CString::new("post EQ").unwrap();
             (api.text)(c, gx + 44.0, gy + 7.0, 9.0, 0, 1.00, 0.66, 0.25, 0.95, post.as_ptr());
         }
-        // Right-hand scale ticks for the analyser's own dB axis (0 dBFS at
-        // the TOP — full-height bars reach it — down to −90 at the bottom).
-        for (dbf, lab) in [(0.0f32, "0"), (-45.0, "-45"), (-90.0, "-90")] {
+        // Right-hand scale ticks for the analyser's own axis (0 dBFS at the
+        // TOP — full-height bars reach it — down to −90 at the bottom). The
+        // unit and the analyser colour set it apart from the gain labels.
+        // Each sits just above its level (0 dBFS just below the top edge),
+        // so the 0 dB gridline does not strike through "-45 dBFS".
+        for (dbf, lab) in [(0.0f32, "0 dBFS"), (-45.0, "-45 dBFS"), (-90.0, "-90 dBFS")] {
             let y = gy + ((-dbf) / 90.0) * gph;
-            let s = std::ffi::CString::new(lab.to_string()).unwrap();
-            { (api.text)(c, gx + gw - 16.0, (y - 4.0).max(gy + 1.0), 8.0, 1, 0.30, 0.85, 0.55, 0.8, s.as_ptr()) };
+            let s = std::ffi::CString::new(lab).unwrap();
+            (api.text)(c, gx + gw - 3.0, (y - 6.0).max(gy + 6.0), 8.0, 2, 0.30, 0.85, 0.55, 0.8, s.as_ptr());
         }
     }
 
@@ -688,6 +678,7 @@ extern "C" fn gui_draw(
             }
             if let Some(bi) = best {
                 gs.drag = Some(bi);
+                gs.press_y = my;
                 gs.sel = bi;
             }
         }
@@ -699,11 +690,15 @@ extern "C" fn gui_draw(
             sp(base + 1, nf);
             let typ = p[bi * 4] as i32;
             if matches!(typ, 1 | 2 | 3) {
-                // Bounded to the drawn axis: a node parked outside the
-                // graph looked pinned to the border but its hit-test lived
-                // off-canvas, so the mouse could never grab it again.
-                let g = y2db((my - gy).clamp(0.0, gph), gph).clamp(DB_BOT, DB_TOP);
-                sp(base + 2, (g * 4.0).round() / 4.0);
+                // A node on an edge is drawn short of its own gain: keep
+                // that gain until the pointer really moves, so a click
+                // only selects.
+                let own = (DB_TOP - p[bi * 4 + 2]) / (DB_TOP - DB_LOW) * gph;
+                if (own >= HR && own <= gph - HR) || (my - gs.press_y).abs() >= 3.0 {
+                    gs.press_y = f32::INFINITY;
+                    let g = y2db(my - gy, gph);
+                    sp(base + 2, (g * 4.0).round() / 4.0);
+                }
             } else if typ >= 4 {
                 let q = (16.0f32).powf((1.0 - (my - gy) / gph).clamp(0.0, 1.0) * 2.0 - 0.5) * 0.5;
                 sp(base + 3, q.clamp(0.1, 16.0));
