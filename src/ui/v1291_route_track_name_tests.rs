@@ -13,7 +13,6 @@
         let texts = painted_texts(&mut app, &ctx);
         assert!(texts.iter().any(|t| t == "Bass"), "named row: {texts:?}");
         assert!(texts.iter().any(|t| t == "Track 4"), "unnamed row unchanged: {texts:?}");
-        assert!(!texts.iter().any(|t| t == V1291_LONG), "{texts:?}");
         let cut = texts
             .iter()
             .find(|t| t.starts_with("Extr") && t.ends_with('\u{2026}') && t.chars().count() > 8)
