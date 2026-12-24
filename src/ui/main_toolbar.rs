@@ -24,6 +24,7 @@ struct Action<C: 'static = App> {
 const CLIP_COLOR: &str = "clip_color";
 const PAINT_NOTES: &str = "paint_notes";
 const PAINT: &str = "paint";
+const QUANTIZE_NOTES: &str = "quantize_notes";
 const VEL_CURVE: &str = "vel_curve";
 
 const ACTIONS: &[Action] = &[
@@ -323,7 +324,40 @@ const ACTIONS: &[Action] = &[
         },
         run: audition_selected,
     },
+    Action {
+        id: "quantize_clips",
+        label: "Quantize clips",
+        help: "Snap the selected clip starts to the nearest snap grid line. Lengths do not change.",
+        default_visible: false,
+        paint: paint_quantize_clips,
+        shortcut: |_| None,
+        disabled_reason: |app| {
+            if app.sel_clips.is_empty() {
+                Some("Select clips first.")
+            } else if !app.snap_on {
+                Some("Turn snap on first.")
+            } else if app.drag_clip.is_some() || app.clip_resize.is_some() {
+                Some("Finish the current clip drag first.")
+            } else {
+                None
+            }
+        },
+        run: App::quantize_clips,
+    },
 ];
+
+fn paint_quantize_clips(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Two grid lines, with a clip block sitting flush against the left one.
+    for x in [-6.0, 6.0] {
+        p.line_segment([at(x, -6.0), at(x, 6.0)], stroke);
+    }
+    let block = [at(-6.0, -2.5), at(2.0, -2.5), at(2.0, 2.5), at(-6.0, 2.5)];
+    for edge in block.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+}
 
 /// The piano roll's row. Note tools only: nothing that acts on arranger clips,
 /// and no roll tool in the arranger bar above.
@@ -336,6 +370,15 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     shortcut: |_| None,
     disabled_reason: |_| None,
     run: toggle_paint_notes,
+}, Action {
+    id: QUANTIZE_NOTES,
+    label: "Quantize notes",
+    help: "Snap every note onto the quantize grid",
+    default_visible: true,
+    paint: paint_quantize,
+    shortcut: |_| None,
+    disabled_reason: |_| None,
+    run: |_| {}, // Needs the app's grid: `roll_toolbar` runs it.
 }, Action {
     id: VEL_CURVE,
     label: "Velocity curve",
@@ -531,6 +574,22 @@ fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([edge[0], edge[1]], stroke);
     }
     p.line_segment([at(0.5, -3.5), at(3.5, -0.5)], stroke);
+}
+
+fn paint_quantize(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // The `paint_quantize_clips` family, for notes: two grid lines, with two
+    // note blocks sitting flush against the left one.
+    for x in [-6.0, 6.0] {
+        p.line_segment([at(x, -6.0), at(x, 6.0)], stroke);
+    }
+    for (top, right) in [(-4.0, 0.0), (1.0, 3.0)] {
+        let block = [at(-6.0, top), at(right, top), at(right, top + 3.0), at(-6.0, top + 3.0)];
+        for edge in block.windows(2) {
+            p.line_segment([edge[0], edge[1]], stroke);
+        }
+    }
 }
 
 /// A paint brush: handle up-right, bristle tip down-left.
@@ -879,7 +938,9 @@ pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
             strip(ui, roll, shown, ROLL_TOGGLES, |roll, action, response| {
                 if response.clicked() {
                     (action.run)(roll);
-                    if action.id == PAINT_NOTES {
+                    if action.id == QUANTIZE_NOTES {
+                        app.quantize_roll_notes(roll);
+                    } else if action.id == PAINT_NOTES {
                         app.status = if roll.toolbar_paint == Some(true) {
                             "Paint notes on: drag in the piano roll"
                         } else {
