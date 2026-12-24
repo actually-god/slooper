@@ -120,7 +120,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Piano roll: its own icon toolbar.** **Paint notes** moved from the main
   toolbar to a new icon row in the piano roll, docked or floating.
   Right-click that row to show or hide its tools; the choice is saved apart
-  from the main toolbar's.
+  from the main toolbar's. The roll's **quantize** text button is now the
+  **Quantize notes** icon on that row.
 
 - **Piano roll: velocity curve is a toolbar icon.** The **vel curve** switch
   moved from the roll's settings row to its icon row. Lit means curve mode, and
