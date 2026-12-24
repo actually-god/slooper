@@ -91,6 +91,7 @@ mod main_toolbar;
 mod paint_erase;
 mod instrument_output;
 mod track_rename;
+mod fm_view;
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
 /// they can be discarded after slot migration; never learn it as a shortcut.
@@ -25002,6 +25003,10 @@ impl App {
             // The drop dispatcher in `ui_root` passes OS files to
             // `sampler_map_files_dropped`; this panel only paints the target.
             ui.separator();
+        }
+        // v1284: FM draws its operator routing above the output plots.
+        if stem == "fm" {
+            fm_view::show(ui, &desc, &vals);
         }
         self.synth_output.show(ui, &self.backend.engine, t, &inst);
         for (k, pd) in desc.params.iter().enumerate() {
