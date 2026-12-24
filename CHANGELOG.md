@@ -105,6 +105,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The FM synth's sub now sounds an octave below the note.** It used to add a
+  buzzy tone at the note's own pitch, plus a DC offset. Projects that use
+  **fm** with **sub** above 0 (the default is 0.2) will sound different.
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Every effect with its sidechain on can pick its own sources.** The
