@@ -113,6 +113,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   of them, each from its own ticked sources, and STOP ends them together. A
   selected track with no source ticked is skipped and named in the status
   line.
+- **Automation records on every armed track.** Arming write automation on one
+  track no longer disarms the others, so one pass writes each track's own
+  lanes from the controls you move on it. The same holds for
+  `automation.record` over MCP.
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Every effect with its sidechain on can pick its own sources.** The
