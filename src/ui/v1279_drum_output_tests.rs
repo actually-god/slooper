@@ -88,9 +88,8 @@ fn v1279_drum_window_plots_the_hits_it_plays() {
     let idle = run(&mut app, &ctx, vec![]);
     let [wave, spec] = beds(&idle);
     assert!(wave.bottom() < spec.top(), "plots do not overlap");
-    let last_pad = app.kit(0).len() - 1;
-    let last_row = app.drum_probe.iter().find(|(p, s, _)| (*p, *s) == (last_pad, 0)).expect("pad grid").2;
-    assert!(last_row.bottom() <= wave.top(), "the plots sit below the whole pad grid: {last_row:?} {wave:?}");
+    let first_row = app.drum_probe.iter().find(|(p, s, _)| (*p, *s) == (0, 0)).expect("pad grid").2;
+    assert!(spec.bottom() <= first_row.top(), "the plots sit above the pad grid: {spec:?} {first_row:?}");
     assert_eq!(ink(&idle), (false, false), "a quiet window starts flat");
 
     // Pad audition button, then the step clock behind "play".

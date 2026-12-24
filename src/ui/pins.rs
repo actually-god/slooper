@@ -132,6 +132,7 @@
 #[path = "v1218_compressor_history_tests.rs"] mod v1218_compressor_history_pins;
 #[path = "v1239_crush_scope_tests.rs"] mod v1239_crush_scope_pins;
 #[path = "v1219_instrument_output_tests.rs"] mod v1219_instrument_output_pins;
+#[path = "v1279_drum_output_tests.rs"] mod v1279_drum_output_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;
 #[path = "v920_sub_custom_tests.rs"] mod v920_sub_custom_pins;
@@ -151,6 +152,6 @@
 #[path = "v1245_autopan_position_tests.rs"] mod v1245_autopan_position_pins;
 #[path = "v1246_waveshaper_signal_tests.rs"] mod v1246_waveshaper_signal_pins;
 #[path = "v1243_vocoder_envelope_tests.rs"] mod v1243_vocoder_envelope_pins;
+#[path = "v1248_native_instrument_scroll_tests.rs"] mod v1248_native_instrument_scroll_pins;
 #[path = "v1255_topbar_windows_menu_tests.rs"] mod v1255_topbar_windows_menu_pins;
 #[path = "v1276_sc_scope_tests.rs"] mod v1276_sc_scope_pins;
-#[path = "v1279_drum_output_tests.rs"] mod v1279_drum_output_pins;
