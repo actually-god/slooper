@@ -18,8 +18,10 @@ fn v1252_app(tag: &str) -> (App, egui::Context, usize, u64) {
     app.snap_on = true;
     app.snap_sub = SUBDIVISIONS.iter().position(|(_, n)| *n == "quarter note").expect("quarter row");
     app.main_toolbar_visibility.insert("paint".into(), true);
+    // `frame_keys` runs the shortcut pass, which observes undo history every
+    // frame as the live app does; the first one seeds the base.
     for _ in 0..3 {
-        frame(&mut app, &ctx, vec![]);
+        frame_keys(&mut app, &ctx, vec![]);
     }
     (app, ctx, a, sr)
 }
@@ -39,14 +41,14 @@ fn v1252_at(app: &App, t: usize, secs: f32) -> egui::Pos2 {
 /// Press, move through each point, release, then one idle frame.
 fn v1252_drag(app: &mut App, ctx: &egui::Context, t: usize, secs: &[f32]) -> egui::CursorIcon {
     let pts: Vec<egui::Pos2> = secs.iter().map(|s| v1252_at(app, t, *s)).collect();
-    frame(app, ctx, vec![moved(pts[0]), btn(pts[0], egui::PointerButton::Primary, true)]);
+    frame_keys(app, ctx, vec![moved(pts[0]), btn(pts[0], egui::PointerButton::Primary, true)]);
     for p in &pts[1..] {
-        frame(app, ctx, vec![moved(*p)]);
+        frame_keys(app, ctx, vec![moved(*p)]);
     }
     let last = *pts.last().unwrap();
     let cursor = v386_frame_cursor(app, ctx, vec![moved(last)]);
-    frame(app, ctx, vec![btn(last, egui::PointerButton::Primary, false)]);
-    frame(app, ctx, vec![]);
+    frame_keys(app, ctx, vec![btn(last, egui::PointerButton::Primary, false)]);
+    frame_keys(app, ctx, vec![]);
     cursor
 }
 
@@ -65,7 +67,9 @@ fn v1252_paint_drag_places_back_to_back_copies_as_one_undo_step() {
     let (mut app, ctx, a, sr) = v1252_app("v1252-drag");
     v1252_click_icon(&mut app, &ctx);
     assert!(app.asset_paint, "icon arms Paint");
+    let steps = app.hist.undo_len();
     let cursor = v1252_drag(&mut app, &ctx, 0, &[0.2, 0.9, 2.1, 3.4]);
+    assert_eq!(app.hist.undo_len(), steps + 1, "the whole stroke commits once");
     assert_eq!(cursor, ROLL_PAINT_CURSOR, "distinct paint cursor");
     assert_eq!(v1252_starts(&app, 0, sr), [0.0, 1.0, 2.0, 3.0]);
     assert!(app.arr.tracks[0].lanes[0].clips.iter().all(|c| c.asset == a as u32));
