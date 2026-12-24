@@ -41592,6 +41592,24 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // neighbour (the ghosted "Track 6" report).
     let strip_rect = ui.max_rect();
     ui.shrink_clip_rect(strip_rect);
+    // v1278 (card t_2d32e6f3): the WHOLE strip is the header hit area.
+    // Registered BEFORE the rows, so every control sits on top and keeps
+    // its own clicks; only blank pixels and plain text fall through.
+    // CLICK only (not focusable): no extra Tab stop per strip. It steps
+    // aside within egui's grab slop of the mixer's edge: a widget there
+    // would win presses meant for the dock divider beside it.
+    // It also stops short of the vertical scrollbar's band (last frame's
+    // rect): no widget may share pixels with that bar (v475).
+    let inner = app.mix_geom.mixer_view.shrink(ui.style().interaction.interact_radius);
+    let mut hit = strip_rect;
+    if app.mix_sb_rect.is_positive() {
+        hit.max.x = hit.max.x.min(app.mix_sb_rect.left());
+    }
+    let clear = ui
+        .input(|i| i.pointer.latest_pos())
+        .is_none_or(|p| inner.contains(p));
+    let blank = (clear && hit.is_positive())
+        .then(|| ui.interact(hit, ui.id().with("head_blank"), Sense::CLICK));
     let sel = app.is_track_sel(t);
     let rec = app.backend.engine.rec_state_of(t) == TR_REC;
     let on = app.backend.engine.track_on(t);
@@ -41720,6 +41738,11 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             );
             ui.painter().rect_filled(cr, 0.0, sw);
         }
+        // v1278: name button and blank strip answer as ONE header.
+        let head = match blank {
+            Some(blank) => head | blank,
+            None => head,
+        };
         if head.clicked() {
             let m = ui.input(|i| i.modifiers);
             app.select_track_click(t, m.command, m.shift);
@@ -42012,7 +42035,8 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // v307 (THEME-4): `mixer.strip_readout` folds this secondary counter
         // (the lane count is the arrangement's own lane rows).
         if let Some(readout) = readout {
-            ui.label(readout)
+            // v1278: not selectable, so clicks reach the header behind it.
+            ui.add(egui::Label::new(readout).selectable(false))
                 .on_hover_text(
                     "clips on this track / stacked lane count \u{b7} '+' adds a \
                      child lane, '-' removes the last one",
@@ -132268,6 +132292,7 @@ mod tests {
     // v680: transport keys (Space / Home / End) vs dialogs, roll focus, widget focus.
     include!("ui/v680_transport_keys_tests.rs");
     include!("ui/v760_window_keys_tests.rs");
+    include!("ui/v1278_track_header_menu_tests.rs");
 
     // ================= v1015 (card t_5ffccd31): 'Add template' joins the add row
     //
