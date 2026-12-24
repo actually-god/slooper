@@ -100880,7 +100880,7 @@ mod tests {
     fn v565_frame_of(rects: &[(egui::Rect, egui::Color32)], r: egui::Rect) -> egui::Rect {
         rects
             .iter()
-            .filter(|(q, f)| *f != egui::Color32::TRANSPARENT && q.contains(r.center()) && q.width() < 300.0)
+            .filter(|(q, f)| *f != egui::Color32::TRANSPARENT && q.contains_rect(r) && q.width() < 300.0)
             .map(|(q, _)| *q)
             .min_by(|x, y| x.area().total_cmp(&y.area()))
             .expect("a widget frame under the label")
