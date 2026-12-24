@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 9
+// slooper-synth-version: 10
 // fm.rs — two-operator FM with feedback and a sub sine.
 //
 // The classic two-operator FM world — bells, EPs, organs — lives in
@@ -49,6 +49,7 @@ struct Voice {
     pedal_held: bool,
     // carrier
     cph: f64,
+    sph: f64, // sub: its own phase, half the note's rate
     cenv: f64,
     releasing: bool,
     // modulator
@@ -74,7 +75,7 @@ struct Fm {
 impl Voice {
     const DEAD: Voice = Voice {
         alive: false, note: 0, held: false, pedal_held: false,
-        cph: 0.0, cenv: 0.0, releasing: false,
+        cph: 0.0, sph: 0.0, cenv: 0.0, releasing: false,
         mph: 0.0, menv: 0.0, mstage: MStage::Attack,
         fb: 0.0, lp: 0.0, vel: 0.0, press: 0.0, freq: 0.0, age: 0.0,
     };
@@ -290,8 +291,14 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             }
             let mut o = o0;
 
-            // Sub sine an octave below keeps bass patches anchored.
-            o += sub * (v.cph * 0.5).sin() * 0.8;
+            // Sub sine an octave below keeps bass patches anchored. It needs
+            // its own phase: halving the TAU-wrapped `cph` only ever spans
+            // half a cycle.
+            v.sph += TAU * f * 0.5 / sr;
+            if v.sph > TAU {
+                v.sph -= TAU;
+            }
+            o += sub * v.sph.sin() * 0.8;
 
             // Velocity-scaled output through a tilt one-pole.
             let raw = o * v.cenv * v.vel * (1.0 + 0.5 * v.press) * gain * 0.35;

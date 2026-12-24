@@ -746,6 +746,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("config.rs", "pub const SNAP_CUSTOM_CAP: usize = 32;", 1), // v391 (card t_d0a73f9f): cap on the shared custom snap-preset list — persistence bound (zero geometry), single home read by normalize_snap_presets + pinned in v391_normalize_dedupe_sort_cap; card comment on t_d0a73f9f
     ("arrange.rs", "const TRACK_NAME_MAX: usize = 64;", 1), // v1282 (card t_85e7efc6): stored track-name length cap in characters — persistence bound (zero geometry), single home read by Arrangement::set_track_name; card comment on t_85e7efc6
     ("arrange.rs", "const TRACK_TAG_MAX: usize = 8;", 1), // v1282 (card t_85e7efc6): compact track-label length in characters (text, not points), single home read by Arrangement::track_label; card comment on t_85e7efc6
+    ("arrange.rs", "const TRACK_PHRASE_MAX: usize = 24;", 1), // v1294 (card t_1c71cfa5): track-name length inside a status/hover sentence, in characters (text, not points), single home read by Arrangement::track_label; card comment on t_1c71cfa5
     ("sample_edit.rs", "const BEND_SHAPE_STEPS: usize = 512;", 1), // v1095 (card t_e234e528): pitch-bend rate-table resolution — DSP bound (zero geometry), single home read only by render_shaped_bend + pinned in v1095_bend_shape_*; card comment on t_e234e528
     ("tempo.rs", "pub const MAX_SECTIONS: usize = 64;", 1), // v407 (card t_f9fc30c5): cap on tempo-map sections — persistence/lookup bound (zero geometry), single home read by TempoMap edit fns + from_sections; pinned in v407_tempo_edit_ops_and_repair
     ("ui.rs", "const RACK_BADGE_RESERVE: f32 = 72.0;", 1), // v1032 (card t_60f958bf): name budget keeps kind badges clear; retained with leading labels in v1099; pinned by v1032_asset_rack_overlap_sweep
@@ -753,6 +754,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/mod.rs", "pub(crate) const EDO_VOICES: usize = 24;", 1), // v416 (card t_12453b40): NOT geometry - capacity of the per-track EDO voice table (hosted-note rotation bookkeeping), caught by the mechanical const scan; single home read only by EdoRes; pinned by v416_exhaustion_degrades_to_shared_channel_never_drops_a_note
     ("audio/mod.rs", "const EDO_RES_EPS: f32 = 1e-4;", 1), // v416 (card t_12453b40): NOT geometry - two EDO residuals closer than 0.01 cent are one pitch (may share a channel wheel); single home read only by EdoRes::pick_wire; pinned by v416_mono_and_in_tune_chords_stay_on_the_source_channel
     ("synth.rs", "pub const ENV_MAX_MS: f32 = 5000.0;", 1), // v442 (card t_64880107): NOT geometry - upper clamp (ms) of the per-recording sampler envelope times, caught by the mechanical const scan; single home read only by synth::env_params
+    ("ui/tri_view.rs", "const FULL: f64 = 3.2;", 1), // v1304 (card t_23daf7c3): NOT geometry - oscillator-mix level mapped to the top of the tri_osc trace bed (peak of any slider setting is below it); read only by tri_view::show, pinned by v1304_mix_trace_matches_the_rendered_oscillators
 ];
 
 
