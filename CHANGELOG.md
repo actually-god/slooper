@@ -108,6 +108,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Live input is heard through every selected track.** With several tracks
+  selected (Ctrl- or Shift-click), monitoring used to follow just one. Each
+  selected track now passes the input through its own gain, effects and pan.
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Every effect with its sidechain on can pick its own sources.** The
