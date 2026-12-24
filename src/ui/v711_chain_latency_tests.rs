@@ -85,6 +85,7 @@ fn v711_readout_present_for_plugin_absent_for_script_chain_same_row() {
         bypass: false,
         sc_srcs: 0,
         sc_duck_amount: 0.0,
+        sc_last_amount: 0.0,
     });
     open_chain(&mut script, &ctx);
     assert!(lat_label(&mut script, &ctx).is_none(), "script-only chain hides the readout");
