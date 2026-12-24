@@ -8,6 +8,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Quantize clips.** A new main-toolbar tool (right-click the toolbar to show
+  it) snaps the start of every selected clip to the nearest snap grid line.
+  Clip lengths stay as they are, and one Undo puts the clips back.
 - **Paint tool in the arranger toolbar.** Turn on **Paint** (right-click the
   toolbar to show its icon), select an asset in the rack, and drag along a lane
   to place copies back to back, snapped to the grid. A click places one copy,

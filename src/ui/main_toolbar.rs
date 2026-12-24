@@ -323,7 +323,40 @@ const ACTIONS: &[Action] = &[
         },
         run: audition_selected,
     },
+    Action {
+        id: "quantize_clips",
+        label: "Quantize clips",
+        help: "Snap the selected clip starts to the nearest snap grid line. Lengths do not change.",
+        default_visible: false,
+        paint: paint_quantize_clips,
+        shortcut: |_| None,
+        disabled_reason: |app| {
+            if app.sel_clips.is_empty() {
+                Some("Select clips first.")
+            } else if !app.snap_on {
+                Some("Turn snap on first.")
+            } else if app.drag_clip.is_some() || app.clip_resize.is_some() {
+                Some("Finish the current clip drag first.")
+            } else {
+                None
+            }
+        },
+        run: App::quantize_clips,
+    },
 ];
+
+fn paint_quantize_clips(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Two grid lines, with a clip block sitting flush against the left one.
+    for x in [-6.0, 6.0] {
+        p.line_segment([at(x, -6.0), at(x, 6.0)], stroke);
+    }
+    let block = [at(-6.0, -2.5), at(2.0, -2.5), at(2.0, 2.5), at(-6.0, 2.5)];
+    for edge in block.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+}
 
 /// The piano roll's row. Note tools only: nothing that acts on arranger clips,
 /// and no roll tool in the arranger bar above.
