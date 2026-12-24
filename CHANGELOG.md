@@ -21,6 +21,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **The granular synth shows its grain window.** The sample is drawn above the
   output plots with one grain of C4 on it, following the grain size, spray,
   pitch, scan speed and window shape sliders.
+- **tri_osc shows its oscillator mix.** One cycle of the main, detuned and
+  sub oscillators is drawn above the output plots, following the waveform,
+  sub and detune sliders.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.
