@@ -108,6 +108,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The FM synth's mod index now sets the modulation depth.** It used to be
+  scaled down by pitch and sample rate, so the modulator was barely audible.
+  **This changes how existing `fm` patches sound**, including the default
+  (index 3): they are much brighter. Lower **mod index** to get closer to the
+  old tone. The same patch now sounds the same at 44.1, 48 and 96 kHz, and
+  **sub** plays a sine an octave below the note.
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Every effect with its sidechain on can pick its own sources.** The
