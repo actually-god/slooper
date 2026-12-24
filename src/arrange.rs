@@ -225,12 +225,17 @@ pub enum LabelForm {
     Tag,
     /// The whole name, or "track 3" (mid-sentence).
     Prose,
+    /// Inside a status or hover sentence: the given prefix plus the number
+    /// ("track 3"), or the name cut so the rest of the sentence survives.
+    Phrase(&'static str),
 }
 
 /// Longest stored track name, in characters.
 const TRACK_NAME_MAX: usize = 64;
 /// Longest compact label, in characters (the cut's ellipsis included).
 const TRACK_TAG_MAX: usize = 8;
+/// Longest name inside a sentence, in characters (ellipsis included).
+const TRACK_PHRASE_MAX: usize = 24;
 
 impl Default for Track {
     fn default() -> Self {
@@ -472,13 +477,32 @@ impl Arrangement {
                 LabelForm::Full => format!("Track {}", t + 1),
                 LabelForm::Compact | LabelForm::Tag => format!("T{}", t + 1),
                 LabelForm::Prose => format!("track {}", t + 1),
+                LabelForm::Phrase(prefix) => format!("{prefix}{}", t + 1),
             });
         };
-        if form != LabelForm::Compact || name.chars().count() <= TRACK_TAG_MAX {
+        let max = match form {
+            LabelForm::Full | LabelForm::Tag | LabelForm::Prose => return Cow::Borrowed(name),
+            LabelForm::Compact => TRACK_TAG_MAX,
+            LabelForm::Phrase(_) => TRACK_PHRASE_MAX,
+        };
+        if name.chars().count() <= max {
             return Cow::Borrowed(name);
         }
-        let head: String = name.chars().take(TRACK_TAG_MAX - 1).collect();
+        let head: String = name.chars().take(max - 1).collect();
         Cow::Owned(format!("{}\u{2026}", head.trim_end()))
+    }
+
+    /// A track list in one sentence: "tracks 1, 3" while none of them is
+    /// named, otherwise their labels, "Bass, track 3".
+    pub fn tracks_phrase(&self, ts: &[usize]) -> String {
+        let named = ts.iter().any(|&t| self.tracks.get(t).is_some_and(|tr| tr.name.is_some()));
+        let (head, form) = if named {
+            ("", LabelForm::Phrase("track "))
+        } else {
+            ("tracks ", LabelForm::Phrase(""))
+        };
+        let list: Vec<_> = ts.iter().map(|&t| self.track_label(t, form)).collect();
+        format!("{head}{}", list.join(", "))
     }
 
     pub fn add_lane(&mut self, t: usize) -> usize {

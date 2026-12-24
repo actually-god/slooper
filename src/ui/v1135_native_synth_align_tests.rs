@@ -63,7 +63,7 @@ fn rail(shapes: &[ClippedShape], view: egui::Rect, y: f32, before: f32) -> egui:
 fn v1135_native_synth_presets_and_params_hold_their_columns() {
     let (mut app, ctx, idx) = rig("v1135-fm-params", Kind::Synth);
     let [_, _, w, h] = win_rect(&app, idx);
-    for (w, h) in [(w, h), (853.0, 600.0)] {
+    for (w, h) in [(w, h), (853.0, 600.0 + crate::kit::FM_BLOCK_H)] {
         let (shapes, view) = frames(&mut app, &ctx, idx, Kind::Synth, w, h);
         let mut starts = vec![];
         for (caption, field, tail) in [
@@ -105,7 +105,8 @@ fn v1135_kit_pad_controls_share_a_center_line() {
     for (i, sound) in ["kick-sound.wav", "snare-sound.wav", "hat-sound.wav"].into_iter().enumerate() {
         app.kit_mut(0)[i].asset_path = sound.into();
     }
-    for (w, h, count) in [(w, h, 2), (853.0, 600.0, 3)] {
+    // v1284: the FM diagram sits above the kit; same kit viewport.
+    for (w, h, count) in [(w, h, 2), (853.0, 600.0 + crate::kit::FM_BLOCK_H, 3)] {
         let (shapes, view) = frames(&mut app, &ctx, idx, Kind::Synth, w, h);
         let mut ys = vec![];
         let mut starts: Vec<Vec<f32>> = vec![];
