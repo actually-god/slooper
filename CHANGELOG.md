@@ -93,6 +93,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Every effect with its sidechain on can pick its own sources.** The
+  per-effect part of the mixer's **SC** popup and the cable chooser now lists
+  ducked effects, Delay and Vocoder. An effect with its sidechain off is no
+  longer listed; its saved picks are kept.
 - **Escape dismisses right-click menus and dialogs without moving the pointer.**
   One press dismisses one surface. The reserved F9 shortcut and an alternate
   mixer-layout binding also work while the piano roll has focus.

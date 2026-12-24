@@ -152,3 +152,4 @@
 #[path = "v1246_waveshaper_signal_tests.rs"] mod v1246_waveshaper_signal_pins;
 #[path = "v1243_vocoder_envelope_tests.rs"] mod v1243_vocoder_envelope_pins;
 #[path = "v1255_topbar_windows_menu_tests.rs"] mod v1255_topbar_windows_menu_pins;
+#[path = "v1276_sc_scope_tests.rs"] mod v1276_sc_scope_pins;
