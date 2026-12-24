@@ -409,6 +409,8 @@ pub(crate) const METER_HOLD: Color32 = Color32::from_rgb(130, 130, 138);
 pub(crate) const FM_VIEW_H: f32 = 76.0;
 /// v1302: the additive instrument's partial-level chart, in the same block.
 pub(crate) const PARTIAL_VIEW_H: f32 = FM_VIEW_H;
+/// v1303: the granular instrument's source waveform and grain window.
+pub(crate) const GRAIN_VIEW_H: f32 = FM_VIEW_H;
 /// Its equal-width bars: one slot per harmonic, a 2 px gap between them.
 pub(crate) const PARTIAL_BAR_PITCH: f32 = 10.0;
 pub(crate) const PARTIAL_BAR_W: f32 = 8.0;

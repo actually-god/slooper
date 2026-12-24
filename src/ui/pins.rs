@@ -135,6 +135,7 @@
 #[path = "v1279_drum_output_tests.rs"] mod v1279_drum_output_pins;
 #[path = "v1284_fm_routing_tests.rs"] mod v1284_fm_routing_pins;
 #[path = "v1302_additive_partials_tests.rs"] mod v1302_additive_partials_pins;
+#[path = "v1303_grain_window_tests.rs"] mod v1303_grain_window_pins;
 #[path = "v1220_transient_history_tests.rs"] mod v1220_transient_history_pins;
 #[path = "v1221_gater_visualizer_tests.rs"] mod v1221_gater_visualizer_pins;
 #[path = "v920_sub_custom_tests.rs"] mod v920_sub_custom_pins;
