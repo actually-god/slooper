@@ -40245,23 +40245,37 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     let footprints = app.mix_geom.protected.begin(ui);
     // v94 (sc-1): same selection language as the dock strips; the ACTIVE
     // member's text rides the kit accent (shared seam = no drift).
-    let mut txt = RichText::new(format!("Ch {}", t + 1)).strong();
+    // v1289 (card t_1754d1a1): a named track heads its column with the name;
+    // an unnamed one keeps "Ch N".
+    let name = app.arr.tracks[t].name.clone();
+    let label = match name {
+        Some(_) => app.arr.track_label(t, crate::arrange::LabelForm::Full).into_owned(),
+        None => format!("Ch {}", t + 1),
+    };
+    let mut txt = RichText::new(label).strong();
     if app.selected == t {
         txt = txt.color(crate::kit::Kit::of(ui.visuals()).accent);
     }
     // Header first (the color chip paints INSIDE it, v56-style: an
     // allocated chip row would shift every lower row in colored
     // columns and break the page-wide alignment).
-    let head = ui
-        .add_sized(
-            [MIX_COL_W - 4.0, 18.0],
-            egui::Button::selectable(sel, txt),
-        )
-        .on_hover_text(
-            "Channel strip: click selects \u{b7} Ctrl+click adds/removes \u{b7} \
-             Shift+click a range \u{b7} right-click for the track menu \
-             (color, templates)",
-        );
+    // Only a user's name truncates, and inside the colour chip (x 3..10) on
+    // both sides so the centred text never runs under it.
+    let pad_x = ui.spacing().button_padding.x;
+    let mut button = egui::Button::selectable(sel, txt);
+    if name.is_some() {
+        button = button.truncate();
+        ui.spacing_mut().button_padding.x = pad_x.max(12.0);
+    }
+    let head = ui.add_sized([MIX_COL_W - 4.0, 18.0], button);
+    ui.spacing_mut().button_padding.x = pad_x;
+    let hint = "Channel strip: click selects \u{b7} Ctrl+click adds/removes \u{b7} \
+                Shift+click a range \u{b7} right-click for the track menu \
+                (color, templates)";
+    let head = head.on_hover_text(match &name {
+        Some(full) => format!("{full}\n{hint}"),
+        None => hint.to_string(),
+    });
     let chip = app
         .trk_color
         .get(t)
@@ -132362,6 +132376,7 @@ mod tests {
     include!("ui/v760_window_keys_tests.rs");
     include!("ui/v1278_track_header_menu_tests.rs");
     include!("ui/v1281_column_header_menu_tests.rs");
+    include!("ui/v1289_mixer_names_tests.rs");
 
     // ================= v1015 (card t_5ffccd31): 'Add template' joins the add row
     //
