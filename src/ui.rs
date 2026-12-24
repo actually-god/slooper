@@ -1908,14 +1908,16 @@ const PICK_PARAM_H: f32 = 30.0;
 /// `&arr_alen(&self.assets, self.sample_rate)` even while the receiver
 /// `&mut self.arr` is borrowed (disjoint field captures only).
 /// v172: default asset/clip name for a plain recording:
-/// `[project]-[input device]-Track N`. Every non-empty component goes
+/// `[project]-[input device]-[track label]` ("Track N" unless the track is
+/// named; v1292 keeps 32 characters of it). Every non-empty component goes
 /// through `sanitize_name` (Windows-illegal characters fold to `-`), and
 /// components that sanitize away to nothing are skipped — so a missing
 /// project name or a punctuation-only device can never produce a
 /// `--Track 3` double separator or a leading dash.
-fn take_asset_name(proj: &str, device: Option<&str>, track: usize) -> String {
+fn take_asset_name(proj: &str, device: Option<&str>, track: &str) -> String {
     let mut segs: Vec<String> = Vec::new();
-    for raw in [Some(proj), device].into_iter().flatten() {
+    let track: String = track.chars().take(32).collect();
+    for raw in [Some(proj), device, Some(&track)].into_iter().flatten() {
         let raw = raw.trim();
         if raw.is_empty() {
             continue;
@@ -1928,8 +1930,18 @@ fn take_asset_name(proj: &str, device: Option<&str>, track: usize) -> String {
             segs.push(seg);
         }
     }
-    segs.push(format!("Track {}", track + 1));
-    segs.join("-")
+    let name = segs.join("-");
+    // A track name can leave nothing, or a Windows device name ("Aux").
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let device_name = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    match (name.is_empty(), device_name) {
+        (true, _) => "take".into(),
+        (_, true) => format!("take-{name}"),
+        _ => name,
+    }
 }
 
 fn arr_alen<'a>(assets: &'a [Asset], sr: u32) -> impl Fn(u32) -> u64 + 'a {
@@ -2309,7 +2321,14 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .clicked()
     {
         app.tpl_track = t;
-        app.tpl_name = format!("Track {}", t + 1);
+        // v1292: a name with no file-safe character could not be saved, so
+        // the box keeps the numbered default for it.
+        let name = app.arr.track_label(t, crate::arrange::LabelForm::Full);
+        app.tpl_name = if crate::presetbar::sanitize(&name).is_empty() {
+            format!("Track {}", t + 1)
+        } else {
+            name.into_owned()
+        };
         app.show_tpl = true;
         ui.close();
     }
@@ -26364,7 +26383,8 @@ impl App {
         let base = if preview {
             format!("preview-t{}-{}", track + 1, Self::fstamp())
         } else {
-            take_asset_name(&self.proj_name, device.as_deref(), track)
+            let label = self.arr.track_label(track, crate::arrange::LabelForm::Full);
+            take_asset_name(&self.proj_name, device.as_deref(), &label)
         };
         let mut name = base.clone();
         let mut path = PathBuf::new();
@@ -46079,7 +46099,19 @@ fn grid_context_menu(
                     if tt == t {
                         continue;
                     }
-                    ui.menu_button(format!("Track {}", tt + 1), |ui| {
+                    let name = app.arr.track_label(tt, crate::arrange::LabelForm::Full).into_owned();
+                    let short = crate::kit::menu_name(ui, &name, egui::TextStyle::Button);
+                    let cut = short != name;
+                    ui.menu_button(short, |ui| {
+                        // v1292: egui hides tooltips on a row that opens a
+                        // submenu, so a cut name is spelled out inside it.
+                        if cut {
+                            ui.scope(|ui| {
+                                ui.set_max_width(crate::kit::TRACK_MENU_NAME_W);
+                                ui.add(egui::Label::new(&name).wrap());
+                            });
+                            ui.separator();
+                        }
                         let nl = app.arr.tracks[tt].lanes.len();
                         for lane in 0..nl {
                             let name = if lane == 0 {
@@ -47138,12 +47170,16 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 app.export_whole = false;
                 app.export_tracks = false;
             }
-            if ui
-                .add(egui::RadioButton::new(
-                    !mode_sel && !mode_whole && !mode_tracks,
-                    format!("Track {} (selected)", app.selected + 1),
-                ))
-                .clicked()
+            let name = app.arr.track_label(app.selected, crate::arrange::LabelForm::Full);
+            let short = crate::kit::menu_name(ui, &name, egui::TextStyle::Button);
+            let mut radio = ui.add(egui::RadioButton::new(
+                !mode_sel && !mode_whole && !mode_tracks,
+                format!("{short} (selected)"),
+            ));
+            if short != *name {
+                radio = radio.on_hover_text(&*name);
+            }
+            if radio.clicked()
             {
                 app.export_sel = false;
                 app.export_whole = false;
@@ -49833,10 +49869,11 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
             if names.is_empty() {
                 ui.label("no saved templates yet");
             }
+            let name = app.arr.track_label(t, crate::arrange::LabelForm::Full);
+            let short = crate::kit::menu_name(ui, &name, egui::TextStyle::Small);
             ui.label(
                 crate::kit::dialog_note(format!(
-                    "Track {} - a template keeps the instrument, effects chain, mixer and clip color",
-                    t + 1
+                    "{short} - a template keeps the instrument, effects chain, mixer and clip color"
                 )),
             );
         });
@@ -49994,10 +50031,10 @@ impl App {
                 kind: "lane_rm",
                 title: "Remove child track?",
                 body: format!(
-                    "The last child track of Track {} holds {n} clip{}. \
+                    "The last child track of {} holds {n} clip{}. \
                      Removing it deletes those clips \u{2014} the child \
                      track\u{2019}s own layout is lost.",
-                    t + 1,
+                    self.arr.track_label(t, crate::arrange::LabelForm::Full),
                     if n == 1 { "" } else { "s" }
                 ),
                 note: Some(
@@ -69780,17 +69817,17 @@ mod tests {
     #[test]
     fn v172_take_asset_name_matrix() {
         assert_eq!(
-            take_asset_name("Live set", Some("Motif M2"), 2),
+            take_asset_name("Live set", Some("Motif M2"), "Track 3"),
             "Live set-Motif M2-Track 3"
         );
-        assert_eq!(take_asset_name("", None, 0), "Track 1");
-        assert_eq!(take_asset_name("  ", Some(":"), 0), "Track 1");
+        assert_eq!(take_asset_name("", None, "Track 1"), "Track 1");
+        assert_eq!(take_asset_name("  ", Some(":"), "Track 1"), "Track 1");
         assert_eq!(
-            take_asset_name("Mix: master", Some("a/b"), 0),
+            take_asset_name("Mix: master", Some("a/b"), "Track 1"),
             "Mix- master-a-b-Track 1"
         );
         assert_eq!(
-            take_asset_name("p", Some("Con: trol: one"), 4),
+            take_asset_name("p", Some("Con: trol: one"), "Track 5"),
             "p-Con- trol- one-Track 5"
         );
     }
@@ -77747,6 +77784,7 @@ mod tests {
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
+    include!("ui/v1292_menu_track_name_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
