@@ -3109,7 +3109,7 @@ fn paint_prim(
             };
             let fid = egui::FontId::proportional(*size);
             let galley = if *source == TextSource::Anchor {
-                anchor_label(&p, content, fid, col, ctx.anchor_w)
+                anchor_label(p, content, fid, col, ctx.anchor_w)
             } else {
                 p.layout_no_wrap(content.to_owned(), fid, col)
             };
