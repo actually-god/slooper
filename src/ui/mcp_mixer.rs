@@ -355,6 +355,16 @@ fn sc_dests(m: u128) -> Vec<u32> {
         .collect()
 }
 
+/// v1294: a destination list for the top-bar echo — the 0-based indices,
+/// or the labels once any destination is named.
+fn echo_dests(app: &App, dests: &[u32]) -> String {
+    if dests.iter().all(|&d| app.arr.tracks[d as usize].name.is_none()) {
+        return format!("{dests:?}");
+    }
+    let names: Vec<_> = dests.iter().map(|&d| app.trk_phrase(d as usize)).collect();
+    format!("[{}]", names.join(", "))
+}
+
 /// v197 (MIX-RT-2): route array -> (mask, master). Accepts "master", 255
 /// (the internal MASTER_DEST token) and 0-based track indices; the empty
 /// array is NOWHERE (v254 § 7: the never-empty law is revoked — `[]` is
@@ -520,7 +530,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 "pan" => app.set_trk_pan(t, v),
                 _ => unreachable!(),
             }
-            app.status = format!("MCP: track {} {control} = {v}", t + 1);
+            app.status = format!("MCP: {} {control} = {v}", app.trk_phrase(t));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         "color" => {
@@ -541,8 +551,8 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             };
             app.set_trk_color(t, col);
             app.status = format!(
-                "MCP: track {} color = {}",
-                t + 1,
+                "MCP: {} color = {}",
+                app.trk_phrase(t),
                 col.map(|i| CLIP_PALETTE_NAMES[i as usize].to_string())
                     .unwrap_or_else(|| "default".into())
             );
@@ -552,7 +562,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             let t = want_track(app, args)?;
             let m = sc_mask(app, t, value)?;
             app.set_sc_send_mask(t, m);
-            app.status = format!("MCP: track {} sidechain send -> {:?}", t + 1, sc_dests(m));
+            app.status = format!("MCP: {} sidechain send -> {}", app.trk_phrase(t), echo_dests(app, &sc_dests(m)));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         "route" => {
@@ -563,8 +573,8 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             app.set_track_route(t, m, master);
             let (rm, rt) = route_row_json(app, t);
             app.status = format!(
-                "MCP: track {} route -> {}{:?}",
-                t + 1,
+                "MCP: {} route -> {}{}",
+                app.trk_phrase(t),
                 if rm {
                     "master"
                 } else if rt.is_empty() {
@@ -572,7 +582,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 } else {
                     "(buses only)"
                 },
-                rt
+                echo_dests(app, &rt)
             );
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
@@ -586,7 +596,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // are engine-side). No save_config — solo rides the PROJECT
             // save (build_project reads the atomic), like the button.
             app.backend.engine.set_track_solo(t, want);
-            app.status = format!("MCP: track {} solo = {want}", t + 1);
+            app.status = format!("MCP: {} solo = {want}", app.trk_phrase(t));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         "mute" => {
@@ -600,7 +610,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // observable — the v215 solo lesson.
             app.note_auto(t, TARGET_TRACK_MUTE, if want { 1.0 } else { 0.0 });
             app.backend.engine.set_track_on(t, !want);
-            app.status = format!("MCP: track {} mute = {want}", t + 1);
+            app.status = format!("MCP: {} mute = {want}", app.trk_phrase(t));
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         // ── v403 (card t_e8cd1e20): the per-track whole-chain FX toggle ──
@@ -611,7 +621,7 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
             // like set_track_solo; the RT crossfades wet<->dry). No
             // save_config: it rides the PROJECT save (ProjTrack.chain_on).
             app.backend.engine.set_chain_enabled(t, want);
-            app.status = format!("MCP: track {} fx chain = {}", t + 1, if want { "on" } else { "off" });
+            app.status = format!("MCP: {} fx chain = {}", app.trk_phrase(t), if want { "on" } else { "off" });
             json!({"control": control, "track": t, "row": mixer_row(app, t)})
         }
         "arm" => {
@@ -647,9 +657,9 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 }
             } else {
                 app.status = if want {
-                    format!("MCP: track {} already recording", t + 1)
+                    format!("MCP: {} already recording", app.trk_phrase(t))
                 } else {
-                    format!("MCP: track {} not recording", t + 1)
+                    format!("MCP: {} not recording", app.trk_phrase(t))
                 };
             }
             let mut out =
@@ -1383,7 +1393,7 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
                 )));
             }
             app.sampler_set_asset(t, a);
-            app.status = format!("MCP: track {} sampler -> \u{201c}{asset_name}\u{201d}", t + 1);
+            app.status = format!("MCP: {} sampler -> \u{201c}{asset_name}\u{201d}", app.trk_phrase(t));
             out["slot0_asset"] = json!(app
                 .sampler_maps
                 .get(t)
@@ -1453,7 +1463,7 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
             }
             app.drum.ensure_rows(app.kit(t).len());
             app.save_config();
-            app.status = format!("MCP: drum kit track {} pad {} -> \u{201c}{asset_name}\u{201d}", t + 1, p + 1);
+            app.status = format!("MCP: drum kit {} pad {} -> \u{201c}{asset_name}\u{201d}", app.trk_phrase(t), p + 1);
             out["pad"] = json!(p);
             out["pad_asset_path"] = json!(app.kit(t)[p].asset_path.clone());
         }
@@ -1474,8 +1484,8 @@ fn assets_assign(app: &mut App, args: &Value) -> ToolResult {
             app.select_one((t, lane, li));
             app.push_project();
             app.status = format!(
-                "MCP: clip placed on track {} \u{b7} {}",
-                t + 1,
+                "MCP: clip placed on {} \u{b7} {}",
+                app.trk_phrase(t),
                 if lane == 0 { "track" } else { "child lane" }
             );
             out["lane"] = json!(lane);
