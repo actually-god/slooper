@@ -12,6 +12,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
   them in full), and Undo reverts a rename.
+- **Track names in menus and dialogs.** "Move to track", the track templates
+  window, the Export scope, the child-track removal question and new recordings'
+  default names use a track's own name. A long name is cut in the menu and
+  dialog; its "Move to track" submenu and the Export hover spell it out.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.
