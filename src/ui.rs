@@ -93,6 +93,7 @@ mod instrument_output;
 mod track_rename;
 mod fm_view;
 mod additive_view;
+mod grain_view;
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
 /// they can be discarded after slot migration; never learn it as a shortcut.
@@ -24741,7 +24742,7 @@ impl App {
             .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
             .unwrap_or(false);
         // v1284/v1302: a synth view adds to the control viewport instead of eating it.
-        let view_h = if matches!(stem.as_str(), "fm" | "additive") { crate::kit::FM_BLOCK_H } else { 0.0 };
+        let view_h = if matches!(stem.as_str(), "fm" | "additive" | "granular") { crate::kit::FM_BLOCK_H } else { 0.0 };
         let (open, _) = self.dyn_window(
             ui.ctx(),
             idx,
@@ -24750,7 +24751,7 @@ impl App {
             egui::Id::new(("synthwin", t)),
             |w| {
                 w.default_size(if is_sampler {
-                    egui::Vec2::from([SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H])
+                    egui::Vec2::from([SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H]) + egui::vec2(0.0, view_h)
                 } else {
                     // v180: width budget at SYNTH_WIN_DEF_W; v1284: taller with a view.
                     egui::Vec2::from([SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]) + egui::vec2(0.0, view_h)
@@ -25008,10 +25009,11 @@ impl App {
             // `sampler_map_files_dropped`; this panel only paints the target.
             ui.separator();
         }
-        // v1284/v1302: FM routing or additive partials, above the output plots.
+        // v1284/v1302/v1303: per-synth view (FM, additive, granular), above the output plots.
         match stem.as_str() {
             "fm" => fm_view::show(ui, &desc, &vals),
             "additive" => additive_view::show(ui, &desc, &vals),
+            "granular" => grain_view::show(self, ui, &desc, &vals),
             _ => {}
         }
         self.synth_output.show(ui, &self.backend.engine, t, &inst);
