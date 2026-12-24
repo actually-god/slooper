@@ -722,6 +722,13 @@ pub enum Evt {
     /// A non-error status message worth showing in the top bar (e.g. a
     /// finished export).
     Notice(String),
+    /// v1294: a top-bar message about one track. It reads `lead`, then the
+    /// track's label (the GUI owns the names), then `rest`.
+    TrackNotice {
+        lead: &'static str,
+        track: usize,
+        rest: String,
+    },
     Xrun,
     Error(String),
 }
@@ -3903,10 +3910,11 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx
     if engine.fan_live_of(i) {
         let at = engine.rec_at(i);
         if engine.fan_frames_of(i) == 0 {
-            let _ = tx.try_send(Evt::Notice(format!(
-                "track {}: empty take discarded",
-                i + 1
-            )));
+            let _ = tx.try_send(Evt::TrackNotice {
+                lead: "",
+                track: i,
+                rest: ": empty take discarded".into(),
+            });
             // v169: any live ghost for this track must vanish with it.
             let _ = tx.try_send(Evt::TakeDiscarded { track: i });
             return;
@@ -3939,10 +3947,11 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx
             // external device inputs only; hearing/capturing slooper's
             // mix is what the 'prev' source's engine-internal tap is for.
             if let Some(dev) = device.as_deref().filter(|d| session.is_self_output(d)) {
-                let _ = tx.try_send(Evt::Notice(format!(
-                    "track {}: own output {dev} not recorded — use the 'prev' source for preview takes",
-                    i + 1
-                )));
+                let _ = tx.try_send(Evt::TrackNotice {
+                    lead: "",
+                    track: i,
+                    rest: format!(": own output {dev} not recorded — use the 'prev' source for preview takes"),
+                });
                 continue;
             }
             // v199: a connected-but-unused port hands over a full-length
@@ -3952,10 +3961,11 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx
             // into child lanes and displaced the real take from lane 0.
             if !take_captured(&data) {
                 if let Some(dev) = &device {
-                    let _ = tx.try_send(Evt::Notice(format!(
-                        "track {}: {dev} captured nothing — silent take discarded",
-                        i + 1
-                    )));
+                    let _ = tx.try_send(Evt::TrackNotice {
+                        lead: "",
+                        track: i,
+                        rest: format!(": {dev} captured nothing — silent take discarded"),
+                    });
                 }
                 continue;
             }
@@ -3971,20 +3981,22 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx
         if !shipped {
             // Every slot silent: discard like an empty stop so the live
             // ghost dies instead of lingering with no clip behind it.
-            let _ = tx.try_send(Evt::Notice(format!(
-                "track {}: empty take discarded",
-                i + 1
-            )));
+            let _ = tx.try_send(Evt::TrackNotice {
+                lead: "",
+                track: i,
+                rest: ": empty take discarded".into(),
+            });
             let _ = tx.try_send(Evt::TakeDiscarded { track: i });
         }
         return;
     }
     let (at, data, preview) = engine.copy_take(i);
     if data.is_empty() || !take_captured(&data) {
-        let _ = tx.try_send(Evt::Notice(format!(
-            "track {}: empty take discarded",
-            i + 1
-        )));
+        let _ = tx.try_send(Evt::TrackNotice {
+            lead: "",
+            track: i,
+            rest: ": empty take discarded".into(),
+        });
         // v169: any live ghost for this track must vanish with it.
         let _ = tx.try_send(Evt::TakeDiscarded { track: i });
     } else {
@@ -4206,12 +4218,11 @@ fn manager_loop(
                     Some(samples) => {
                         match crate::audio_io::export(&path, sample_rate, &samples, fmt) {
                             Ok(()) => {
-                                let _ = evt_tx.send(Evt::Notice(format!(
-                                    "exported track {} ({} samples) → {}",
-                                    i + 1,
-                                    samples.len(),
-                                    path.display()
-                                )));
+                                let _ = evt_tx.send(Evt::TrackNotice {
+                                    lead: "exported ",
+                                    track: i,
+                                    rest: format!(" ({} samples) → {}", samples.len(), path.display()),
+                                });
                             }
                             Err(e) => {
                                 let _ = evt_tx.send(Evt::Error(format!("export: {e}")));
@@ -4219,10 +4230,11 @@ fn manager_loop(
                         }
                     }
                     None => {
-                        let _ = evt_tx.send(Evt::Error(format!(
-                            "export: track {} has no placed clips",
-                            i + 1
-                        )));
+                        let _ = evt_tx.send(Evt::TrackNotice {
+                            lead: "export: ",
+                            track: i,
+                            rest: " has no placed clips".into(),
+                        });
                     }
                 }
             }
@@ -10460,7 +10472,7 @@ mod tests {
         let mut discarded = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                Evt::Notice(ref m) if m.contains("empty take discarded") => notice = true,
+                Evt::TrackNotice { ref rest, .. } if rest.contains("empty take discarded") => notice = true,
                 Evt::TakeDiscarded { track: 2 } => discarded = true,
                 other => panic!("unexpected event {other:?}"),
             }
@@ -10628,8 +10640,8 @@ mod tests {
                     assert!(!preview, "skipped slot must not leak as a preview take");
                     got.push((device.unwrap_or_default(), data.to_vec()));
                 }
-                Evt::Notice(ref m)
-                    if m.contains("own output") && m.contains("slooper:out0") =>
+                Evt::TrackNotice { ref rest, .. }
+                    if rest.contains("own output") && rest.contains("slooper:out0") =>
                 {
                     echoed = true;
                 }
@@ -10677,8 +10689,8 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 Evt::Take { .. } => took = true,
-                Evt::Notice(ref m) if m.contains("own output") => echo = true,
-                Evt::Notice(ref m) if m.contains("empty take discarded") => discard = true,
+                Evt::TrackNotice { ref rest, .. } if rest.contains("own output") => echo = true,
+                Evt::TrackNotice { ref rest, .. } if rest.contains("empty take discarded") => discard = true,
                 Evt::TakeDiscarded { track: 0 } => ghost = true,
                 other => panic!("unexpected event {other:?}"),
             }
@@ -10744,7 +10756,7 @@ mod tests {
         let mut discarded = false;
         while let Ok(ev) = rx.try_recv() {
             match ev {
-                Evt::Notice(ref m) if m.contains("empty take discarded") => notice = true,
+                Evt::TrackNotice { ref rest, .. } if rest.contains("empty take discarded") => notice = true,
                 Evt::TakeDiscarded { track: 0 } => discarded = true,
                 other => panic!("no clip may ship from a silent take, got {other:?}"),
             }
@@ -10792,7 +10804,7 @@ mod tests {
                     assert!(!preview);
                     takes.push((device, data.to_vec()));
                 }
-                Evt::Notice(m) => notices.push(m),
+                Evt::TrackNotice { rest, .. } => notices.push(rest),
                 other => {
                     panic!("a silent slot must ship nothing at all, got {other:?}")
                 }
@@ -10834,7 +10846,7 @@ mod tests {
             match ev {
                 Evt::Take { .. } => panic!("a silent take must never place a clip"),
                 Evt::TakeDiscarded { track: 5 } => discarded = true,
-                Evt::Notice(_) => {}
+                Evt::TrackNotice { .. } => {}
                 other => panic!("unexpected {other:?}"),
             }
         }
@@ -10860,7 +10872,7 @@ mod tests {
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 Evt::Take { .. } => panic!("a silent legacy take must not ship"),
-                Evt::Notice(ref m) if m.contains("empty take discarded") => notice = true,
+                Evt::TrackNotice { ref rest, .. } if rest.contains("empty take discarded") => notice = true,
                 Evt::TakeDiscarded { track: 1 } => discarded = true,
                 other => panic!("unexpected {other:?}"),
             }

@@ -7269,4 +7269,62 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert!(prev < -30.0, "past-cutoff roll-off too shallow: {tail:?}");
         crate::tune::set(back.0, back.1);
     }
+
+    /// v1293 (card t_198b00cb): the FM sub is a real sine an octave below
+    /// the note. Reading it as `cph * 0.5` off the TAU-wrapped carrier phase
+    /// gave a half-wave at the NOTE frequency with a DC offset. The sub is
+    /// added after the feedback path and the output tilt is linear, so
+    /// `render(sub) - render(0)` is the sub alone.
+    #[test]
+    fn v1293_fm_sub_sounds_an_octave_below_without_dc() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let _g = V1055RefGuard::new();
+        let tune_back = crate::tune::get();
+        crate::tune::set(12, 60);
+        let reg = test_registry("v1293fm");
+        let inst = reg
+            .create_instance("fm", 48_000.0, &[])
+            .unwrap_or_else(|| panic!("fm instance — errors: {:?}", reg.errors()));
+        let desc = reg.desc("fm").unwrap().clone();
+        let mut defaults = [0.0f32; MAX_PARAMS];
+        for (k, pd) in desc.params.iter().enumerate() {
+            defaults[k] = pd.default;
+        }
+        assert!(defaults[8] > 0.0, "factory sub is on: {}", defaults[8]);
+        let sr = 48_000.0f64;
+        let render = |note: u8, sub: f32| -> Vec<f32> {
+            let mut p = defaults;
+            p[8] = sub;
+            inst.all_off();
+            inst.note_on(0, note, 127);
+            let mut out = vec![0.0f32; 24_000];
+            for blk in out.chunks_mut(1024) {
+                unsafe { inst.process_into(blk, &p) };
+            }
+            out
+        };
+        // 0.2 s..0.4 s holds a whole number of periods of every f and f/2 here.
+        let (a, b) = (9_600usize, 19_200usize);
+        for (note, f) in [(45u8, 110.0f64), (57, 220.0), (69, 440.0)] {
+            let dry = render(note, 0.0);
+            for sub in [defaults[8], 1.0] {
+                let only: Vec<f32> = render(note, sub).iter().zip(&dry).map(|(w, d)| w - d).collect();
+                // sub * 0.8 (sub level) * default gain 0.8 * 0.35 output trim.
+                let want = sub as f64 * 0.8 * defaults[0] as f64 * 0.35;
+                let amp = |hz: f64| 2.0 * v332_tone_power(&only, sr, a, b, hz).sqrt() / (b - a) as f64;
+                let (below, at_note) = (amp(f * 0.5), amp(f));
+                let dc = only[a..b].iter().map(|x| *x as f64).sum::<f64>() / (b - a) as f64;
+                assert!(
+                    (below - want).abs() < want * 0.05,
+                    "note {note} sub {sub}: {below:.4} at {} Hz, want {want:.4}",
+                    f * 0.5
+                );
+                assert!(at_note < want * 0.05, "note {note} sub {sub}: {at_note:.4} at the note itself");
+                assert!(dc.abs() < want * 0.01, "note {note} sub {sub}: DC offset {dc:.4}");
+            }
+        }
+        crate::tune::set(tune_back.0, tune_back.1);
+    }
 }
