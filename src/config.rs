@@ -375,6 +375,9 @@ pub enum ChainSave {
         /// Host wet-to-dry key amount (0–1). Old projects stay off.
         #[serde(default, skip_serializing_if = "sc_duck_off")]
         sc_duck_amount: f32,
+        /// Last nonzero sidechain amount, restored by the editor's toggle.
+        #[serde(default, skip_serializing_if = "sc_duck_off")]
+        sc_last_amount: f32,
     },
     /// In-process hosted plugin (VST2/VST3/CLAP).
     Vst {
@@ -1106,6 +1109,11 @@ pub struct Config {
     /// tool preferences.
     #[serde(default)]
     pub main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
+    /// Piano-roll toolbar icon visibility, keyed by the stable IDs of
+    /// `ui::main_toolbar::ROLL_ACTIONS`. Sparse like the arranger map above,
+    /// and stored apart from it.
+    #[serde(default)]
+    pub roll_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v268 (t_91a42416): pitch-curve DRAW mode — 0 = continuous (the
     /// smart-fit multi-point curve, the pre-v268 behaviour), 1 = simple
     /// (every stroke commits as ONE curve point: a single segment start
@@ -1517,6 +1525,7 @@ impl Default for Config {
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
             main_toolbar_visibility: Default::default(),
+            roll_toolbar_visibility: Default::default(),
             nb_draw_mode: 0,
             vel_edit_mode: 0,
             sample_header_tools: Vec::new(),
@@ -1831,6 +1840,7 @@ impl Config {
                                 // per-slot feed (track-level only).
                                 sc_srcs: Vec::new(),
                                 sc_duck_amount: 0.0,
+                                sc_last_amount: 0.0,
                                 stem: f.stem.clone(),
                                 params: f.params.clone(),
                             })
@@ -2624,6 +2634,7 @@ mod tests {
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
             main_toolbar_visibility: Default::default(),
+            roll_toolbar_visibility: Default::default(),
             dir_memo: Default::default(),
             n_tracks: 16,
             shortcuts: vec![Some("R".into()), None, Some("Space".into())],
@@ -3137,6 +3148,7 @@ mod tests {
             bypass: true,
             sc_srcs: Vec::new(),
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { bypass, .. } => assert!(bypass, "fx variant round-trips too"),
@@ -3196,6 +3208,7 @@ mod tests {
             bypass: false,
             sc_srcs: vec![0, 40],
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         };
         match serde_json::from_str::<ChainSave>(&serde_json::to_string(&f).unwrap()).unwrap() {
             ChainSave::Fx { sc_srcs, .. } => assert_eq!(sc_srcs, vec![0, 40], "fx variant too"),
