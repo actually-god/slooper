@@ -8,6 +8,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The drum machine shows its hits.** A waveform and spectrum above the pad
+  grid follow pad auditions and the pattern loop. Sample auditions play through
+  the same preview output, so they show there too.
 - **Quantize clips.** A new main-toolbar tool (right-click the toolbar to show
   it) snaps the start of every selected clip to the nearest snap grid line.
   Clip lengths stay as they are, and one Undo puts the clips back.
@@ -126,7 +129,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Changed
 
 - **The whole track header is clickable.** Right-click any blank part of a
-  track's header for its menu, or click it to select the track.
+  track's header for its menu, or click it to select the track. This works in
+  the arranger and on the mixer's columns.
 
 - **Window menu from the whole header bar.** Right-click any blank part of a
   docked, tabbed or floating window's header to dock, tab or close it, not just
