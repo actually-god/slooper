@@ -73,6 +73,7 @@ fn v680_dialogs_swallow_transport_keys() {
         ("track templates", |a| a.show_tpl = true, |a| a.show_tpl = false),
         ("export", |a| a.show_export = true, |a| a.show_export = false),
         ("rack rename", |a| a.rack_rename = Some(("x.wav".into(), "x".into(), false)), |a| a.rack_rename = None),
+        ("track rename", |a| a.track_rename = Some((0, "x".into(), false)), |a| a.track_rename = None),
         ("rack new folder", |a| a.rack_newsub = Some((0, "d".into())), |a| a.rack_newsub = None),
         ("set value", |a| a.value_dialog = Some((0, crate::automation::TARGET_TRACK_VOL.into(), "1".into())), |a| a.value_dialog = None),
         ("drum commit notice", |a| a.drum_commit_note = Some("empty".into()), |a| a.drum_commit_note = None),

@@ -90,6 +90,7 @@ mod design_audit;
 mod main_toolbar;
 mod paint_erase;
 mod instrument_output;
+mod track_rename;
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
 /// they can be discarded after slot migration; never learn it as a shortcut.
@@ -2167,6 +2168,15 @@ fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
 /// (v59 color + v61 templates) and the mix-page columns call this, so
 /// the two entry points cannot drift.
 fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    // v1283: first entry, so it is where a rename is looked for.
+    if ui
+        .button("Rename\u{2026}")
+        .on_hover_text("name this track (an empty name restores the number)")
+        .clicked()
+    {
+        app.open_track_rename(t);
+        ui.close();
+    }
     if track_color_submenu(ui, app, t) {
         ui.close();
     }
@@ -3472,6 +3482,8 @@ pub struct App {
     rack_tree_cache: Vec<RackDirCache>,
     /// v29: rename dialog: (asset file path, draft stem, focus-once).
     rack_rename: Option<(String, String, bool)>,
+    /// v1283: track rename dialog: (track, draft name, focus-once).
+    track_rename: Option<(usize, String, bool)>,
     /// v50 R1: per-asset "Edit sample" settings (sample-window style),
     /// keyed by asset file path, saved with the project.
     sample_edits: std::collections::BTreeMap<String, SampleEdit>,
@@ -4627,6 +4639,7 @@ impl App {
             rack_dirorder_gen: 1,
             rack_tree_cache: Vec::new(),
             rack_rename: None,
+            track_rename: None,
             sample_edits: Default::default(),
             se_source: Default::default(),
             smap_warm_bad: std::collections::HashSet::new(),
@@ -5778,6 +5791,7 @@ impl App {
         }
         if self.palette.is_some()
             || self.rack_rename.is_some()
+            || self.track_rename.is_some()
             || self.rack_newsub.is_some()
             || self.value_dialog.is_some()
         {
@@ -5830,6 +5844,7 @@ impl App {
             || self.show_tpl
             || self.show_export
             || self.rack_rename.is_some()
+            || self.track_rename.is_some()
             || self.rack_newsub.is_some()
             || self.value_dialog.is_some()
             || self.drum_commit_note.is_some()
@@ -9645,6 +9660,7 @@ impl App {
             || self.win_menu.is_some()
             || self.palette.is_some()
             || self.rack_rename.is_some()
+            || self.track_rename.is_some()
             || self.rack_newsub.is_some()
             || self.value_dialog.is_some()
             || ctx.input(|i| i.pointer.any_down())
@@ -30502,6 +30518,7 @@ impl App {
                 self.rack_rename = None;
             }
         }
+        self.track_rename_dialog(ui.ctx());
         // ---- v34 R15: create sub-folder ------------------------------
         if let Some((fi, mut draft)) = self.rack_newsub.clone() {
             let mut create = false;
@@ -41647,7 +41664,9 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // v94 (sc-1): member of the multi-selection paints selectable; the
     // ACTIVE member's text additionally rides the kit accent (theme-safe,
     // color-only = zero layout shift for the strip-alignment pins).
-    let mut txt = RichText::new(format!("Track {}", t + 1)).strong();
+    let name = app.arr.tracks[t].name.clone();
+    let label = app.arr.track_label(t, crate::arrange::LabelForm::Full);
+    let mut txt = RichText::new(label.into_owned()).strong();
     if app.selected == t {
         txt = txt.color(crate::kit::Kit::of(ui.visuals()).accent);
     }
@@ -41750,12 +41769,27 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             .copied()
             .flatten()
             .and_then(|i| CLIP_PALETTE.get(i as usize).copied());
+        // v1283: only a user's name truncates. "Track 16" fills the cell
+        // edge to edge and must keep painting whole.
+        let mut button = egui::Button::selectable(sel, txt);
+        if name.is_some() {
+            button = button.truncate();
+        }
+        let hint = "Click selects \u{b7} Ctrl+click adds/removes \u{b7} Shift+click a \
+                    range \u{b7} double-click renames \u{b7} right-click for the track \
+                    menu (color)";
         let head = ui
-            .add_sized([MIX_STRIP_NAME_W, row_h], egui::Button::selectable(sel, txt))
-            .on_hover_text(
-                "Click selects \u{b7} Ctrl+click adds/removes \u{b7} Shift+click a \
-                 range \u{b7} right-click for the track menu (color)",
-            );
+            .add_sized([MIX_STRIP_NAME_W, row_h], button)
+            .on_hover_text(match &name {
+                Some(full) => format!("{full}\n{hint}"),
+                None => hint.to_string(),
+            });
+        // v1283: the name button only (the blank strip does not rename). A
+        // recent nearby click can turn a double into a triple.
+        let m = ui.input(|i| i.modifiers);
+        if (head.double_clicked() || head.triple_clicked()) && !m.command && !m.shift {
+            app.open_track_rename(t);
+        }
         if let Some(sw) = chip {
             let hr = head.rect;
             // v475 (card t_3e12c3ce): the chip is an EDGE TAB inside the
@@ -77696,6 +77730,7 @@ mod tests {
     include!("ui/v1275_paint_sweep_delete_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
+    include!("ui/v1283_track_rename_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
