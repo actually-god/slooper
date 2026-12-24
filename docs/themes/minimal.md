@@ -86,6 +86,8 @@ numbers drift).
 | piano roll (config rows) | 32 / 62 | 30 / 62 |
 
 _v1254 (card t_45346c2d): the piano roll's icon row adds the Paint notes button and its vector pencil strokes; piano-roll built-in 31/58→32/62, minimal 30/56→30/62._
+| plugin editor | 28 / 3 | 22 / 3 |
+| piano roll (config rows) | 31 / 58 | 30 / 56 |
 
 _v1235: removing the Tools button changes the fixed-band paint census: the Minimal tied mixer shows 95 rather than 89 text controls, and the built-in piano-roll sample counts 31 rather than 32, including the underlying arranger paint. The Minimal census still shrinks on every surface._
 

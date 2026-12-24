@@ -38,7 +38,9 @@ impl DelayEditor {
             time: Some(test_time()),
             ..Default::default()
         };
-        self.ctx.run_ui(raw, |ui| self.app.ui_root(ui)).shapes
+        let mut out = self.ctx.run_ui(raw, |ui| self.app.ui_root(ui));
+        out.textures_delta.clear();
+        out.shapes
     }
 
     fn drag_time_left(&mut self) {
