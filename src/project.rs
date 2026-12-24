@@ -142,6 +142,10 @@ pub struct ProjTrack {
     /// built-in kind colors).
     #[serde(default)]
     pub color: Option<u8>,
+    /// v1282: the user's track name. Absent = unnamed (every older file);
+    /// an unnamed track writes no key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// v219 (CLIP-XF): curve applied to SAME-LANE clip overlaps on this
     /// track — the `xfcurve` transport id (0 linear, 1 sine, 2 cosine,
     /// 3 exp in, 4 exp out, 5 log, 255 = Custom named preset). serde
@@ -575,6 +579,7 @@ mod tests {
                 chain_on: true, // v402 field (fixture default)
                 poly: false,
                 color: None,
+                name: None,
                 clip_xf: 1,          // v219 field (fixture default: sine)
                 clip_xf_name: String::new(),
                 fx: vec![TrackFxSave {
@@ -889,6 +894,7 @@ mod tests {
                 poly: false,
                 h: 0.0,
                 color: Some(3),
+                name: None,
                 clip_xf: 1, // v219 field (fixture default: sine)
                 clip_xf_name: String::new(),
             }],

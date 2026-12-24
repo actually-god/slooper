@@ -18,6 +18,8 @@
 //! take an `alen` closure (asset id → asset length in samples) so this module
 //! stays decoupled from the asset store and is trivially unit-testable.
 
+use std::borrow::Cow;
+
 use crate::audio::MAX_LOOPS;
 use crate::quantize::round_up_to;
 
@@ -205,12 +207,32 @@ impl Lane {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub lanes: Vec<Lane>,
+    /// v1282: the user's name for this track; `None` shows the number.
+    /// It lives here so it travels with the track and with undo. Write it
+    /// through [`Arrangement::set_track_name`], read it through
+    /// [`Arrangement::track_label`].
+    pub name: Option<String>,
 }
+
+/// v1282: which spelling of a track's label a surface has room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelForm {
+    /// The whole name, or "Track 3".
+    Full,
+    /// The name cut to a few characters, or "T3".
+    Compact,
+}
+
+/// Longest stored track name, in characters.
+const TRACK_NAME_MAX: usize = 64;
+/// Longest compact label, in characters (the cut's ellipsis included).
+const TRACK_TAG_MAX: usize = 8;
 
 impl Default for Track {
     fn default() -> Self {
         Track {
             lanes: vec![Lane::default()],
+            name: None,
         }
     }
 }
@@ -416,9 +438,42 @@ impl Arrangement {
         }
     }
 
-    /// Remove every clip and child lane from a track (back to one empty lane).
+    /// Remove every clip and child lane from a track (back to one empty
+    /// lane). The track keeps its name.
     pub fn clear_track(&mut self, t: usize) {
-        self.tracks[t] = Track::default();
+        let name = self.tracks[t].name.take();
+        self.tracks[t] = Track {
+            name,
+            ..Track::default()
+        };
+    }
+
+    /// Name track `t`. Control characters and outer blanks are dropped and
+    /// the length is capped; a blank result restores the default label.
+    pub fn set_track_name(&mut self, t: usize, raw: &str) {
+        let Some(track) = self.tracks.get_mut(t) else {
+            return;
+        };
+        let clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+        let capped: String = clean.trim().chars().take(TRACK_NAME_MAX).collect();
+        let name = capped.trim_end();
+        track.name = (!name.is_empty()).then(|| name.to_string());
+    }
+
+    /// THE track label: every surface that names a track reads it here.
+    /// `t` is the 0-based track index.
+    pub fn track_label(&self, t: usize, form: LabelForm) -> Cow<'_, str> {
+        let Some(name) = self.tracks.get(t).and_then(|tr| tr.name.as_deref()) else {
+            return Cow::Owned(match form {
+                LabelForm::Full => format!("Track {}", t + 1),
+                LabelForm::Compact => format!("T{}", t + 1),
+            });
+        };
+        if form == LabelForm::Full || name.chars().count() <= TRACK_TAG_MAX {
+            return Cow::Borrowed(name);
+        }
+        let head: String = name.chars().take(TRACK_TAG_MAX - 1).collect();
+        Cow::Owned(format!("{}\u{2026}", head.trim_end()))
     }
 
     pub fn add_lane(&mut self, t: usize) -> usize {
