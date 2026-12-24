@@ -55,9 +55,10 @@ run live and in export.
    everything you record is written there as WAV (in its top sub-folder, or in
    a folder you mark with right-click → **use for recordings**), so one folder
    holds both your starting material and your growing take library.
-5. Live input **monitoring** rides the *selected* track's chain: its gain ×
-   volume × effects × pan shape the pass-through, so you hear exactly what
-   that track will do to your signal. Takes always capture the raw,
+5. Live input **monitoring** rides every *selected* track's chain: each
+   track's gain × volume × effects × pan shape its own copy of the
+   pass-through, so you hear exactly what those tracks will do to your
+   signal. Ctrl- or Shift-click selects more than one. Takes always capture the raw,
    unprocessed input. Switch the pass-through off entirely in the settings
    panel (**MONITORING → live input monitoring**, default on) — levels,
    recording and playback keep working.
