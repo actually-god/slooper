@@ -59,8 +59,7 @@
         let head = app.mix_geom.head[t];
         painted
             .into_iter()
-            .filter(|(r, _)| head.contains(r.center()))
-            .last()
+            .rfind(|(r, _)| head.contains(r.center()))
             .unwrap_or_else(|| panic!("a label in column {t}'s head {head:?}"))
     }
 
