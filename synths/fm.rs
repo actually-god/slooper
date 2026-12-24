@@ -1,5 +1,5 @@
 // ============================================================ slooper ==
-// slooper-synth-version: 9
+// slooper-synth-version: 10
 // fm.rs — two-operator FM with feedback and a sub sine.
 //
 // The classic two-operator FM world — bells, EPs, organs — lives in
@@ -12,7 +12,7 @@
 // Params:
 //   gain        — output trim
 //   ratio       — modulator:carrier frequency ratio (0.25..8)
-//   index       — modulation index at full envelope (0..12, in carrier Hz)
+//   index       — modulation index at full envelope (0..12, in radians)
 //   mod_attack  — seconds for the mod envelope to peak
 //   mod_decay   — seconds for the mod envelope to fall to sustain level
 //   mod_hold    — sustain fraction of the mod envelope while held (0..1)
@@ -49,6 +49,7 @@ struct Voice {
     pedal_held: bool,
     // carrier
     cph: f64,
+    sph: f64, // sub-sine phase (half the carrier's rate)
     cenv: f64,
     releasing: bool,
     // modulator
@@ -74,7 +75,7 @@ struct Fm {
 impl Voice {
     const DEAD: Voice = Voice {
         alive: false, note: 0, held: false, pedal_held: false,
-        cph: 0.0, cenv: 0.0, releasing: false,
+        cph: 0.0, sph: 0.0, cenv: 0.0, releasing: false,
         mph: 0.0, menv: 0.0, mstage: MStage::Attack,
         fb: 0.0, lp: 0.0, vel: 0.0, press: 0.0, freq: 0.0, age: 0.0,
     };
@@ -210,7 +211,11 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
         0.0
     };
     // Output tilt: one-pole mixing the raw sample with its lowpassed copy.
-    let tilt = 0.02 + 0.98 * bright;
+    // The per-sample constants below are voiced at 48 kHz; `step` rescales
+    // them so a patch sounds the same at every sample rate.
+    let step = 48_000.0 / sr;
+    let tilt = 1.0 - (1.0 - (0.02 + 0.98 * bright)).powf(step);
+    let k_off = (-k_mdec * 4.0).exp().min((0.9999f64).powf(step));
 
     let bend_ratio = (p.bend_st * (1.0 / 12.0)).exp2(); // v100: glide lane
     for k in 0..n {
@@ -249,13 +254,13 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
                     }
                 }
                 MStage::Off => {
-                    v.menv *= (-k_mdec * 4.0).exp().min(0.9999);
+                    v.menv *= k_off;
                 }
             }
 
             // --- carrier envelope (linear attack-ish, hold or decay) ---
             if !v.releasing {
-                v.cenv += (1.0 - v.cenv) * 0.004 + 0.002; // quick-ish rise
+                v.cenv += ((1.0 - v.cenv) * 0.004 + 0.002) * step; // quick-ish rise
                 if v.cenv > 1.0 {
                     v.cenv = 1.0;
                 }
@@ -277,10 +282,9 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             if v.mph > TAU {
                 v.mph -= TAU;
             }
-            // Modulation: frequency deviation (idx_hz) -> phase deviation
-            // radians is TAU * idx_hz / sr scaled by the mod sine.
-            let idx_hz = index as f64 * f * v.menv * (0.3 + 0.7 * v.vel);
-            let dev = TAU * idx_hz / sr;
+            // Peak phase deviation in radians = the modulation index, shaped
+            // by the mod envelope and velocity. No pitch or sample-rate term.
+            let dev = index * v.menv * (0.3 + 0.7 * v.vel);
             let phase = v.cph + dev * v.mph.sin() + TAU * fb * v.fb * 0.25;
             let o0 = phase.sin().clamp(-1.2, 1.2);
             v.fb = o0;
@@ -288,10 +292,14 @@ extern "C" fn process(s: *mut core::ffi::c_void, out: *mut f32, n: usize, params
             if v.cph > TAU {
                 v.cph -= TAU;
             }
+            v.sph += TAU * f * 0.5 / sr;
+            if v.sph > TAU {
+                v.sph -= TAU;
+            }
             let mut o = o0;
 
             // Sub sine an octave below keeps bass patches anchored.
-            o += sub * (v.cph * 0.5).sin() * 0.8;
+            o += sub * v.sph.sin() * 0.8;
 
             // Velocity-scaled output through a tilt one-pole.
             let raw = o * v.cenv * v.vel * (1.0 + 0.5 * v.press) * gain * 0.35;
