@@ -154,3 +154,4 @@
 #[path = "v1248_native_instrument_scroll_tests.rs"] mod v1248_native_instrument_scroll_pins;
 #[path = "v1255_topbar_windows_menu_tests.rs"] mod v1255_topbar_windows_menu_pins;
 #[path = "v1276_sc_scope_tests.rs"] mod v1276_sc_scope_pins;
+#[path = "v1280_drum_hits_tests.rs"] mod v1280_drum_hits_pins;
