@@ -41422,7 +41422,7 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
 
 
 /// v436: the per-effect scope of the strip SC popup — for every
-/// sidechain-capable slot of track `t`, a header plus one `sc_slot_row` per
+/// key-hearing slot (v1276) of track `t`, a header plus one `sc_slot_row` per
 /// source track (toggle / Shift-run language of the chain-row popup).
 fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let slots: Vec<(usize, String)> = app
@@ -41431,7 +41431,7 @@ fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .map(|rows| {
             rows.iter()
                 .enumerate()
-                .filter(|(_, r)| fx_row_sc_capable(app, r))
+                .filter(|&(k, r)| fx_row_sc_capable(app, t, k, r))
                 .map(|(k, _)| (k, app.fx_slot_name(t, k)))
                 .collect()
         })
@@ -47231,15 +47231,36 @@ fn chain_row_ident(ui: &egui::Ui, resp: &egui::Response, row: &ChainRow, label: 
     format!("{label}\n{path}\n")
 }
 
-/// v387 (card t_b470fb82, law 6): the ONE "this chain row can HEAR a
+/// v387 (card t_b470fb82, law 6): the ONE "this chain row HEARS a
 /// sidechain key" predicate — the mixer strip's per-effect SC scope
 /// (v436) and the cable-drag chooser's per-effect list read it, so a
-/// deaf slot is never advertised (v80 honesty doctrine: scripted slots
-/// with the ABI-v2 sidechain flag, and hosted plugins whose open entry
-/// exposes an SC input bus — v435 `StageEntry::has_sc_bus`).
-fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
+/// deaf slot is never advertised (v80 honesty doctrine). v1276: it follows
+/// the editor's sidechain row — `ext sc` above zero, the host duck above
+/// zero on a keyless script, the vocoder always (its modulator is the key),
+/// other key readers on the ABI-v2 flag, and hosted plugins whose open entry
+/// exposes an SC input bus (v435 `StageEntry::has_sc_bus`). Listing only:
+/// an unlisted slot keeps its stored picks.
+fn fx_row_sc_capable(app: &App, t: usize, k: usize, row: &ChainRow) -> bool {
     match row {
-        ChainRow::Script { stem, .. } => app.fx_registry.desc(stem).is_some_and(|d| d.sidechain),
+        ChainRow::Script { stem, params, sc_duck_amount, .. } => {
+            let Some(desc) = app.fx_registry.desc(stem) else {
+                return false;
+            };
+            if !app.fx_registry.has_native_key(stem) {
+                return *sc_duck_amount > 0.0;
+            }
+            let ext = crate::fxgui::takes_ext_sc(stem)
+                .then(|| desc.params.iter().position(|p| p.label == "ext sc"))
+                .flatten();
+            match ext {
+                // The live instance first: automation moves it, not the row.
+                Some(i) => {
+                    let live = app.fx_live.get(t).and_then(|v| v.get(k)).and_then(Option::as_ref);
+                    live.map_or_else(|| params.get(i).copied().unwrap_or(0.0), |f| f.param(i)) > 0.0
+                }
+                None => stem == "vocoder" || desc.sidechain,
+            }
+        }
         // v435: a hosted plugin is keyable exactly when its open entry
         // exposes a side-chain input bus (VST3 SideChain bus / CLAP
         // non-main port); VST2, SC-less plugins and still-loading rows
@@ -127129,6 +127150,10 @@ mod tests {
             });
         }
         app.rebuild_fx(b);
+        // v1276: the compressor is offered once its `ext sc` is on.
+        let comp = app.fx_live[b][2].clone().unwrap();
+        let k = comp.editor_desc().params.iter().position(|p| p.label == "ext sc").unwrap();
+        comp.set_param(k, 1.0);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -127457,9 +127482,9 @@ mod tests {
     #[test]
     fn v435_vst_row_capable_iff_open_entry_has_sc_bus() {
         let app = headless_app("v435cap");
-        assert!(fx_row_sc_capable(&app, &v435_row("keyed", Some(true))), "bus => capable");
-        assert!(!fx_row_sc_capable(&app, &v435_row("deaf", Some(false))), "no bus => deaf");
-        assert!(!fx_row_sc_capable(&app, &v435_row("loading", None)), "loading => deaf");
+        assert!(fx_row_sc_capable(&app, 0, 0, &v435_row("keyed", Some(true))), "bus => capable");
+        assert!(!fx_row_sc_capable(&app, 0, 0, &v435_row("deaf", Some(false))), "no bus => deaf");
+        assert!(!fx_row_sc_capable(&app, 0, 0, &v435_row("loading", None)), "loading => deaf");
         assert_eq!(chain_row_sc_pick(&v435_row("keyed", Some(true))), Some(0));
         assert_eq!(chain_row_sc_pick(&v435_row("deaf", Some(false))), None);
         done();
