@@ -1109,6 +1109,11 @@ pub struct Config {
     /// tool preferences.
     #[serde(default)]
     pub main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
+    /// Piano-roll toolbar icon visibility, keyed by the stable IDs of
+    /// `ui::main_toolbar::ROLL_ACTIONS`. Sparse like the arranger map above,
+    /// and stored apart from it.
+    #[serde(default)]
+    pub roll_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v268 (t_91a42416): pitch-curve DRAW mode — 0 = continuous (the
     /// smart-fit multi-point curve, the pre-v268 behaviour), 1 = simple
     /// (every stroke commits as ONE curve point: a single segment start
@@ -1520,6 +1525,7 @@ impl Default for Config {
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
             main_toolbar_visibility: Default::default(),
+            roll_toolbar_visibility: Default::default(),
             nb_draw_mode: 0,
             vel_edit_mode: 0,
             sample_header_tools: Vec::new(),
@@ -2628,6 +2634,7 @@ mod tests {
             roll_vel_step: default_roll_vel_step(),
             vel_lane_h: default_vel_lane_h(),
             main_toolbar_visibility: Default::default(),
+            roll_toolbar_visibility: Default::default(),
             dir_memo: Default::default(),
             n_tracks: 16,
             shortcuts: vec![Some("R".into()), None, Some("Space".into())],
