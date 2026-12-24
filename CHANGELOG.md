@@ -139,6 +139,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Track names in messages.** Top-bar messages and hover tips that mention a
+  renamed track now use its name. Long names are cut short. Unnamed tracks and
+  the Settings window keep the numbers.
 - **The whole track header is clickable.** Right-click any blank part of a
   track's header for its menu, or click it to select the track. This works in
   the arranger and on the mixer's columns.
