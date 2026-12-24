@@ -36061,7 +36061,13 @@ fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
     }
     match app.dyn_wins.get(idx.saturating_sub(4)).map(|w| &w.kind) {
         Some(DynKind::Chain(_) | DynKind::Synths(_)) => [240.0, 120.0],
-        Some(DynKind::Fx(_, _)) => [240.0, 140.0],
+        // v1309: a custom canvas with a floor keeps its window that large.
+        Some(DynKind::Fx(t, r)) => app
+            .fx_editor
+            .as_ref()
+            .filter(|e| (e.loop_i, e.slot) == (*t, *r))
+            .and_then(|e| e.min_canvas())
+            .map_or([240.0, 140.0], |m| [m.x + 26.0, m.y + 100.0]),
         Some(DynKind::Drums | DynKind::Synth(_)) => [80.0, NATIVE_SCROLL_WIN_MIN_H],
         _ => [80.0, 70.0],
     }
@@ -77742,6 +77748,7 @@ mod tests {
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
     include!("ui/v1308_eq_fixed_slots_tests.rs");
+    include!("ui/v1309_eq_overlap_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
