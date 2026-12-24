@@ -721,6 +721,8 @@ struct PianoRoll {
     focused: bool,
     /// Main-toolbar paint toggle; None while the roll body is not shown.
     toolbar_paint: Option<bool>,
+    /// The roll icon's copy of `App::vel_edit_mode`, synced every frame.
+    toolbar_vel_curve: bool,
     /// Full window frame (INCLUDING the title bar) from the last painted
     /// frame. `WindowResponse.response.rect` excludes the title bar, so
     /// anything that locates the title bar (tests, close logic) needs this.
@@ -2460,6 +2462,8 @@ pub enum ChainRow {
         sc_srcs: u128,
         /// Host duck amount (0–1), separate from native script parameters.
         sc_duck_amount: f32,
+        /// Last nonzero amount when the editor turns this key off.
+        sc_last_amount: f32,
     },
     /// Hosted plugin. `entry` is None until it is opened at the engine
     /// sample rate (startup/Ready) or until an async load started by
@@ -2509,12 +2513,14 @@ impl Clone for ChainRow {
                 bypass,
                 sc_srcs,
                 sc_duck_amount,
+                sc_last_amount,
             } => ChainRow::Script {
                 stem: stem.clone(),
                 params: params.clone(),
                 bypass: *bypass,
                 sc_srcs: *sc_srcs,
                 sc_duck_amount: *sc_duck_amount,
+                sc_last_amount: *sc_last_amount,
             },
             ChainRow::Vst {
                 path,
@@ -2627,12 +2633,14 @@ fn chain_row_to_save(row: &ChainRow) -> ChainSave {
             bypass,
             sc_srcs,
             sc_duck_amount,
+            sc_last_amount,
         } => ChainSave::Fx {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
             sc_srcs: crate::config::sc_srcs_from_mask(*sc_srcs),
             sc_duck_amount: *sc_duck_amount,
+            sc_last_amount: *sc_last_amount,
         },
         ChainRow::Vst {
             path,
@@ -2679,12 +2687,14 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
             bypass,
             sc_srcs,
             sc_duck_amount,
+            sc_last_amount,
         } => Some(ChainRow::Script {
             stem: stem.clone(),
             params: params.clone(),
             bypass: *bypass,
             sc_srcs: crate::config::sc_srcs_to_mask(sc_srcs),
             sc_duck_amount: fx::normalize_sc_duck_amount(*sc_duck_amount),
+            sc_last_amount: fx::normalize_sc_duck_amount(*sc_last_amount),
         }),
         ChainSave::Vst {
             path,
@@ -3270,6 +3280,9 @@ pub struct App {
     /// A press on empty grid owns the pointer until release: dragging it
     /// scrubs the global playhead (aligned with the lane grid exactly).
     scrub_drag: bool,
+    /// v1252: toolbar Paint mode (session-only), and the stroke in flight.
+    asset_paint: bool,
+    paint_stroke: Option<PaintStroke>,
     /// Horizontal view offset of the timeline in px (shared by the pinned
     /// ruler and every lane strip — the playhead stays one straight line).
     hscroll: f32,
@@ -4538,6 +4551,8 @@ impl App {
             px_per_sec: ZOOM_DEFAULT,
             drag_clip: None,
             scrub_drag: false,
+            asset_paint: false,
+            paint_stroke: None,
             hscroll: 0.0,
             grid_view_w: 900.0,
             vscroll: 0.0,
@@ -5144,7 +5159,8 @@ impl App {
         // frame — before any early return — so edits made while a modal /
         // learn mode / roll owns the keyboard are still recorded.
         let down = ctx.input(|i| i.pointer.any_down());
-        self.history_observe(down, false);
+        // v1252: a paint stroke is one undo step, so it commits only once ended.
+        self.history_observe(down || self.paint_stroke.is_some(), false);
         // v356 (card t_e816e1c2): an open STANDARD confirm dialog
         // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
         // etc. must not act on the tree behind a destructive question the
@@ -6773,6 +6789,7 @@ impl App {
                     bypass,
                     sc_srcs,
                     sc_duck_amount,
+                    ..
                 } => {
                     if slots.len() >= fx::MAX_FX_PER_TRACK {
                         continue; // scripted slots share the historic cap; plugins are uncapped
@@ -6967,6 +6984,7 @@ impl App {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
             self.rebuild_master_fx();
             self.fx_save_pending = true;
@@ -6985,6 +7003,7 @@ impl App {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         self.rebuild_fx(i);
         self.fx_save_pending = true;
@@ -8678,7 +8697,12 @@ impl App {
         } else {
             format!("{} \u{2014} track {}", ed.name, t + 1)
         };
-        let (hw, hh) = ed.size_hint();
+        let (hw, mut hh) = ed.size_hint();
+        // v1234: the host's sidechain row sits above a full custom canvas,
+        // so it must not eat into the height the script asked for.
+        if ed.is_custom() && matches!(self.fx_rows.get(t).and_then(|rows| rows.get(r)), Some(ChainRow::Script { .. })) {
+            hh += crate::kit::TB_BTN_H + ui.spacing().item_spacing.y;
+        }
         let idx = self.dyn_reg(DynKind::Fx(t, r), title.clone());
         // The scripted editor supplies its own content minimum; use that
         // rather than the generic clipped-body floor.
@@ -8706,11 +8730,27 @@ impl App {
         // borrow of `self.fx_editor` ends (the handlers take `&mut self`).
         let mut ctx_req: Option<(usize, String, f32)> = None;
         let mut dbl_req: Option<(usize, String, f32)> = None;
+        let sidechain = self.fx_rows.get(t).and_then(|rows| rows.get(r)).and_then(|row| {
+            let ChainRow::Script { sc_srcs, sc_last_amount, .. } = row else { return None };
+            // v189: each slot hears its own picks OR the track row, never
+            // the mixer's display union (which includes sibling slots).
+            let source = if *sc_srcs != 0 {
+                format!("own picks: {}", sc_src_text(*sc_srcs))
+            } else if self.sc_send[t] != 0 {
+                format!("track row: {}", sc_src_text(self.sc_send[t]))
+            } else {
+                "no source, pick in mixer SC".to_string()
+            };
+            Some((source, *sc_last_amount))
+        });
+        let mut sc_edit = None;
         if let Some(ed) = self.fx_editor.as_mut() {
             if ed.loop_i != t || ed.slot != r {
                 return;
             }
-            crate::fxgui::body(ui, ed);
+            sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, last_amount)| {
+                crate::fxgui::SidechainRow { source, last_amount: *last_amount }
+            }));
             // v272: the master bus carries NO automation targets in v272
             // (the value menu / Set-value dialog index the track tables);
             // master slots stay slider-only — an honest v272 limit. The
@@ -8753,6 +8793,18 @@ impl App {
                     self.fx_save_pending = true;
                 }
             }
+        }
+        if let Some(edit) = sc_edit.filter(|edit| !edit.duck || self.set_slot_sc_duck_amount(t, r, edit.active)) {
+            if let ChainRow::Script { sc_last_amount, .. } = &mut self.fx_rows[t][r] {
+                *sc_last_amount = edit.remember;
+            }
+            self.fx_save_pending = true;
+            let state = if edit.active == 0.0 {
+                "off".to_string()
+            } else {
+                format!("on ({})", fx::fmt_param_value(edit.active * 100.0, fx::SLOOPER_UNIT_PERCENT))
+            };
+            self.status = format!("track {} effect {}: sidechain {state}", t + 1, r + 1);
         }
         if let Some((loop_i, target, v)) = ctx_req {
             // v35 R7: right-click opens the same value mini-menu every
@@ -9551,6 +9603,11 @@ impl App {
         {
             return false;
         }
+        // v1252: an armed Paint tool is what Escape lets go of first.
+        if self.asset_paint {
+            self.set_asset_paint(false);
+            return true;
+        }
         match self.del_hover {
             Some(DelHover::RackAsset(_)) if self.sel_asset.is_some() => {
                 self.sel_asset = None;
@@ -9975,6 +10032,7 @@ impl App {
         self.auto_node = None;
         self.auto_press_pt = None;
         self.auto_click_pt = None;
+        self.paint_stroke = None;
     }
 
     fn delete_selection(&mut self) {
@@ -10540,6 +10598,136 @@ impl App {
             "placed \u{201c}{name}\u{201d} at the playhead \u{b7} track {}",
             t + 1
         );
+    }
+
+    /// v1252: the asset a Paint press would copy, with its timeline length.
+    /// Unlike Place asset this includes automation.
+    fn paint_asset(&self) -> Option<(u32, u64)> {
+        let k = self.sel_asset?;
+        let len = self.assets.get(k)?.timeline_len(self.sample_rate);
+        (len > 0).then_some((k as u32, len))
+    }
+
+    fn set_asset_paint(&mut self, on: bool) {
+        self.asset_paint = on;
+        self.paint_stroke = None;
+        self.status = if on {
+            "Paint on: drag along a lane to place copies \u{b7} Esc turns it off"
+        } else {
+            "Paint off"
+        }
+        .into();
+    }
+
+    /// v1252: the grid line at or after `pos` (`up`) or at or before it, in
+    /// the tempo section that holds `pos`. Snap off returns `pos`.
+    fn paint_line(&self, pos: u64, up: bool) -> u64 {
+        if !self.snap_on {
+            return pos;
+        }
+        let (base, next, unit) = match self.tempo_compiled() {
+            Some(m) => {
+                let (base, next) = m.section_bounds(m.section_at_sample(pos));
+                (base, next, m.unit_at(pos, self.snap_denom()))
+            }
+            None => (0, None, self.snap_unit()),
+        };
+        if !unit.is_finite() || unit < 1.0 {
+            return pos;
+        }
+        // Half a sample of slack: lines of a fractional unit are rounded.
+        let rel = (pos - base) as f64;
+        let i = if up {
+            ((rel - 0.5) / unit).ceil()
+        } else {
+            ((rel + 0.5) / unit).floor()
+        };
+        let line = base + (i.max(0.0) * unit).round() as u64;
+        match next {
+            Some(n) if up => line.min(n),
+            _ => line,
+        }
+    }
+
+    /// v1252: place one painted copy unless the lane is occupied there.
+    fn paint_one(&mut self, s: &mut PaintStroke, pos: u64) -> bool {
+        let alen = arr_alen(&self.assets, self.sample_rate);
+        let free = self
+            .arr
+            .tracks
+            .get(s.t)
+            .and_then(|tr| tr.lanes.get(s.k))
+            .is_some_and(|l| !l.occupied(pos, s.len, &alen));
+        if !free || s.placed >= PAINT_STROKE_MAX {
+            return false;
+        }
+        let clip = self.new_clip(s.asset, pos);
+        self.arr.insert(s.t, s.k, clip);
+        let id = (s.t, s.k, self.arr.tracks[s.t].lanes[s.k].clips.len() - 1);
+        self.sel_clips.push(id);
+        self.sel_anchor.get_or_insert(id);
+        s.placed += 1;
+        true
+    }
+
+    /// v1252: press on lane `(t, k)` - the first copy lands in the grid cell
+    /// under the pointer.
+    fn paint_begin(&mut self, t: usize, k: usize, at: u64) {
+        let Some((asset, len)) = self.paint_asset() else { return };
+        let pos = self.paint_line(at, false);
+        let mut s = PaintStroke { t, k, asset, len, lo: pos, hi: pos, placed: 0 };
+        self.sel_clips.clear();
+        self.sel_anchor = None;
+        // A clip ending mid-cell leaves free room under the pointer that the
+        // cell's own line would miss: take the next line instead.
+        let pointer_free = {
+            let alen = arr_alen(&self.assets, self.sample_rate);
+            self.arr.tracks[t].lanes.get(k).is_some_and(|l| !l.occupied(at, 1, &alen))
+        };
+        let mut placed = self.paint_one(&mut s, pos);
+        if !placed && pointer_free {
+            let up = self.paint_line(at, true);
+            (s.lo, s.hi) = (up, up);
+            placed = self.paint_one(&mut s, up);
+        }
+        if placed {
+            self.paint_commit(&s);
+        } else {
+            self.status = "Paint: no room for a copy here".into();
+        }
+        self.paint_stroke = Some(s);
+    }
+
+    /// v1252: grow the run of slots back to back until it covers `at`, in
+    /// either direction. Occupied slots are skipped, never stacked on.
+    fn paint_extend(&mut self, at: u64) {
+        let Some(mut s) = self.paint_stroke.take() else { return };
+        let mut changed = false;
+        for _ in 0..PAINT_STROKE_MAX {
+            let next = self.paint_line(s.hi.saturating_add(s.len), true);
+            if at < next || next <= s.hi {
+                break;
+            }
+            s.hi = next;
+            changed |= self.paint_one(&mut s, next);
+        }
+        for _ in 0..PAINT_STROKE_MAX {
+            if at >= s.lo || s.lo < s.len {
+                break;
+            }
+            let prev = self.paint_line(s.lo - s.len, false);
+            s.lo = prev;
+            changed |= self.paint_one(&mut s, prev);
+        }
+        if changed {
+            self.paint_commit(&s);
+        }
+        self.paint_stroke = Some(s);
+    }
+
+    fn paint_commit(&mut self, s: &PaintStroke) {
+        self.push_project();
+        self.status = format!("painted {} clip(s) on track {}", s.placed, s.t + 1);
     }
 
     /// Pan the horizontal view so a timeline position is visible.
@@ -19373,12 +19561,9 @@ impl App {
                     let mut to_default = false;
                     egui::ComboBox::from_id_salt("roll_track_pick")
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        // v382: 190 -> 122 px pays for the new `vel curve`
-                        // toggle further along this row (the row WAS the
-                        // window-width setter: any added widget widened the
-                        // window and shifted every roll layout pin). The
-                        // popup rows stay full-width; only the collapsed
-                        // label ellipsizes.
+                        // v382: kept narrow because this row sets the window
+                        // width; popup rows stay full-width, only the
+                        // collapsed label ellipsizes.
                         .width(122.0)
                         .selected_text(cur_label)
                         .show_ui(ui, |ui| {
@@ -19531,38 +19716,6 @@ impl App {
                             self.roll_vel_step
                         );
                     }
-                    // v1067 (card t_142eec18, UI sweep): MOVED to sit right after
-                    // the `N vel` wheel-step box so the two velocity controls
-                    // group and the draw-mode pair below stays a clean 2-way
-                    // choice (it read as a THIRD draw-mode option). Order only.
-                    // v382 (card t_5acd5b6c): the velocity-lane EDIT-MODE
-                    // toggle — same top config row + selectable family as
-                    // the draw-mode pair (law 3: flow layout, never a
-                    // canvas band, so it cannot overlap the lane at any
-                    // height). ONE widget, not a labelled pair: the toolbar
-                    // already fills the default window width, and a
-                    // 3-widget pair widened the window past the screen
-                    // (scrollbar off-screen, census pins red). Lit = curve;
-                    // the hover names the other entry. Persisted in Config
-                    // `vel_edit_mode`.
-                    {
-                        let active = self.vel_edit_mode == 1;
-                        let tip = if active {
-                            "velocity lane: CURVE mode \u{2014} drag across the lane to draw ONE freehand curve; on release every bar under the stroke snaps to it (each bar's top = the curve's height at the bar's horizontal MIDPOINT; only the selected notes when a selection exists). One undo step per stroke. Click to switch back to bars (drag one bar at a time)."
-                        } else {
-                            "velocity lane: BARS mode \u{2014} drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it); or hold Z while dragging in the lane."
-                        };
-                        if ui.selectable_label(active, "vel curve").on_hover_text(tip).clicked() {
-                            self.vel_edit_mode = u8::from(!active);
-                            self.save_config();
-                            self.status = if self.vel_edit_mode == 1 {
-                                "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it".to_string()
-                            } else {
-                                "velocity lane: bars \u{b7} drag a bar to set its velocity".to_string()
-                            };
-                        }
-                    }
-
                     // Keep the pitch draw-mode selector in the config flow above the
                     // canvas, not over the velocity lane (`v273_draw_mode_top_config_no_overlap`).
                     crate::kit::caption(ui, "draw mode:", false)
@@ -22565,6 +22718,7 @@ impl App {
                     canvas_rect: None,
                     new_vel: 100,
                     toolbar_paint: None,
+                    toolbar_vel_curve: false,
                     sel_notes: Vec::new(),
                     drag_notes: Vec::new(),
                     focused: true,
@@ -27123,6 +27277,7 @@ impl App {
                         bypass: false, // legacy fx list predates per-slot mute
                         sc_srcs: Vec::new(), // ... and per-slot SC feeds (v189)
                         sc_duck_amount: 0.0,
+                        sc_last_amount: 0.0,
                     })
                     .collect()
             };
@@ -29818,6 +29973,10 @@ impl App {
         // must also die on button-up, drag or no drag).
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.scrub_drag = false;
+            // v1252: the stroke's one undo step lands on the release frame.
+            if self.paint_stroke.take().is_some() {
+                self.history_observe(false, true);
+            }
             self.auto_click_pt = None; // v34 R13: consumed (or missed)
             self.drag_clip = None;
             self.clip_resize = None;
@@ -42771,6 +42930,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     && app.sep_drag.is_none()
                     && app.grid_menu_anchor.is_none()
                     && !app.scrub_drag
+                    && app.paint_stroke.is_none()
                     && app.os_drops.is_empty()
                     && egui::DragAndDrop::payload::<usize>(ui.ctx()).is_none();
                 // v247 (sweep finding #7): rebuild the per-frame membership set ONCE
@@ -43950,6 +44110,22 @@ fn track_block(
     }
 }
 
+/// v1252: one toolbar-Paint drag, locked to the lane it was pressed on.
+#[derive(Clone, Copy)]
+struct PaintStroke {
+    t: usize,
+    k: usize,
+    asset: u32,
+    len: u64,
+    /// Start of the first and last slot covered so far.
+    lo: u64,
+    hi: u64,
+    placed: usize,
+}
+
+/// Backstop against a tiny asset with snap off flooding the arrangement.
+const PAINT_STROKE_MAX: usize = 1024;
+
 /// v240: cfg(test) hook recording `(track, lane)` for every lane_row BODY
 /// that runs during a pass. Membership — not a counter — is what lets the
 /// pins prove the culled set is EXACTLY the lanes outside `App::grid_vis`
@@ -44035,7 +44211,11 @@ fn lane_row(
     // the automation manager (like double-clicking a MIDI clip region).
     // v64: the MIDI half of that promise is now real too — dbl-click a
     // MIDI clip and the piano roll opens/retargets on that clip's asset.
-    if resp.double_clicked() {
+    // v1252: an armed Paint tool owns unmodified primary gestures on lanes;
+    // Ctrl/Shift and RMB keep their usual meaning (the roll's rule).
+    let painting =
+        app.asset_paint && app.paint_asset().is_some() && ui.input(|i| i.modifiers.is_none());
+    if resp.double_clicked() && !painting {
         let pt = ui
             .input(|i| i.pointer.interact_pos())
             .unwrap_or(rect.center());
@@ -44475,7 +44655,9 @@ fn lane_row(
     // for "I didn't know clips could be trimmed / lanes dragged".
     if let Some(pt) = hover_pt {
         if rect.contains(pt) {
-            if let Some((ci, edge)) = edge_at(app, pt) {
+            if painting || app.paint_stroke.is_some() {
+                ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
+            } else if let Some((ci, edge)) = edge_at(app, pt) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 let (c, _) = &clips[ci];
                 let alen = app.asset_len(c.asset);
@@ -44664,13 +44846,27 @@ fn lane_row(
         && app.marquee.is_none()
         && app.marquee_pending.is_none()
         && app.auto_node.is_none()
-        && !app.scrub_drag;
+        && !app.scrub_drag
+        && app.paint_stroke.is_none();
     // v34 R13: PRIMARY only — is_pointer_button_down_on() fires for the
     // right button too, which armed a node grab and then blocked the
     // RMB-to-delete click behind the gesture guard.
     let primary_down_here = resp.is_pointer_button_down_on()
         && ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
-    if no_gesture && primary_down_here {
+    if app.paint_stroke.is_some_and(|s| s.t == t && s.k == k) {
+        if let Some(pt) = resp.interact_pointer_pos() {
+            let x = pt.x.clamp(rect.min.x, rect.max.x);
+            app.paint_extend(s_at(x0, x, sr, px));
+        }
+        ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
+    } else if no_gesture && primary_down_here && painting {
+        if ui.input(|i| i.pointer.primary_pressed()) {
+            if let Some(pt) = resp.interact_pointer_pos().filter(|p| rect.contains(*p)) {
+                app.last_click_track = Some(t);
+                app.paint_begin(t, k, s_at(x0, pt.x, sr, px));
+            }
+        }
+    } else if no_gesture && primary_down_here {
         if let Some(pt) = resp.interact_pointer_pos() {
             if rect.contains(pt) {
                 app.last_click_track = Some(t);
@@ -53965,6 +54161,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.fx_window = Some(FX_MASTER);
         frame(&mut app, &ctx, vec![]);
@@ -55646,7 +55843,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let c = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("canvas");
         click_pt(&mut app, &ctx, egui::pos2(c.max.x - 5.0, c.min.y + 12.0));
-        eprintln!("DIAG canvas {c:?} note {:?} vel {:?} flat {:?}", galley_at(&mut app,&ctx,"Z+drag a note"), galley_at(&mut app,&ctx,"vel curve"), galley_at(&mut app,&ctx,"simple"));
+        eprintln!("DIAG canvas {c:?} note {:?} flat {:?}", galley_at(&mut app,&ctx,"Z+drag a note"), galley_at(&mut app,&ctx,"simple"));
         assert!(
             app.piano_roll.as_ref().unwrap().vscroll_px > 0.0,
             "vertical scrollbar click scrolls the pitch view"
@@ -58536,6 +58733,7 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             toolbar_paint: None,
+            toolbar_vel_curve: false,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
@@ -58808,6 +59006,7 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             toolbar_paint: None,
+            toolbar_vel_curve: false,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: true,
@@ -68064,6 +68263,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
             stem: "LowPass".into(),
             params: vec![0.5, 0.5],
         }];
@@ -77376,6 +77576,8 @@ mod tests {
 
     include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1254_roll_toolbar_tests.rs");
+    include!("ui/v1252_arranger_paint_tests.rs");
+    include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
 
     // =========================================================================
@@ -86706,6 +86908,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.rebuild_fx(0);
@@ -88100,7 +88303,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true; // never spawn a live rescan thread in pins
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 }];
+            vec![ChainRow::Script { stem: long.into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 }];
         frame(&mut app, &ctx, vec![]);
         let r = painted_text_rect(&ctx, &mut app, "TS013CHAIN")
             .expect("the clipped name paints its prefix");
@@ -88135,7 +88338,7 @@ mod tests {
         app.fx_window = Some(0);
         app.vst_scanned = true;
         app.fx_rows[0] =
-            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 }];
+            vec![ChainRow::Script { stem: "space_echo".into(), params: vec![], bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 }];
         frame(&mut app, &ctx, vec![]);
         // headless_app's registry HAS space_echo: the row paints its DESC
         // name (loaded, live family) — ~90 px, never clipped.
@@ -93146,6 +93349,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.add_fx_script(0, "chorus");
         let id = v115_curve(&mut app, "v115prune", "fx:1:0", 0, 0);
@@ -97142,6 +97346,7 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             toolbar_paint: None,
+            toolbar_vel_curve: false,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
@@ -100544,9 +100749,9 @@ mod tests {
     fn v447_roll_zoom_pair_retired_twins_zoom() {
         let (mut app, ctx) = v166_open_roll("v447zoom");
         let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
-        // Toolbar ROW of the roll (the `vel curve` toggle is unique to it):
-        // no `-` and no `+` galley on that row.
-        let vc = galley_centers(&mut app, &ctx, "vel curve", false)
+        // Config row of the roll (the `N vel` box is unique to it): no `-` and
+        // no `+` galley on that row.
+        let vc = galley_centers(&mut app, &ctx, " vel", false)
             .into_iter()
             .find(|p| wr.contains(*p))
             .expect("roll toolbar row paints");
@@ -100554,7 +100759,7 @@ mod tests {
         for needle in ["\u{2212}", "+"] {
             let hits: Vec<_> = galley_centers(&mut app, &ctx, needle, false)
                 .into_iter()
-                // The zoom pair sat LEFT of the `vel` DragValue / `vel curve`.
+                // The zoom pair sat LEFT of the `vel` DragValue.
                 .filter(|p| wr.contains(*p) && (p.y - row_y).abs() < 6.0 && p.x < vc.x)
                 .collect();
             assert!(hits.is_empty(), "retired zoom button {needle:?} still paints: {hits:?}");
@@ -100595,7 +100800,7 @@ mod tests {
         let measure = |app: &mut App, ctx: &egui::Context| {
             let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
             let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas");
-            let vc = galley_centers(app, ctx, "vel curve", false)
+            let vc = galley_centers(app, ctx, " vel", false)
                 .into_iter()
                 .find(|p| wr.contains(*p))
                 .expect("toolbar row paints");
@@ -100900,7 +101105,7 @@ mod tests {
     fn v565_frame_of(rects: &[(egui::Rect, egui::Color32)], r: egui::Rect) -> egui::Rect {
         rects
             .iter()
-            .filter(|(q, f)| *f != egui::Color32::TRANSPARENT && q.contains(r.center()) && q.width() < 300.0)
+            .filter(|(q, f)| *f != egui::Color32::TRANSPARENT && q.contains_rect(r) && q.width() < 300.0)
             .map(|(q, _)| *q)
             .min_by(|x, y| x.area().total_cmp(&y.area()))
             .expect("a widget frame under the label")
@@ -111114,6 +111319,7 @@ mod tests {
                     bypass: false,
                     sc_srcs: 0,
                     sc_duck_amount: 0.0,
+                    sc_last_amount: 0.0,
                 });
             }
             let ctx = egui::Context::default();
@@ -111692,6 +111898,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         for _ in 0..3 {
@@ -123511,6 +123718,7 @@ mod tests {
             bypass: false,
             sc_srcs: 1u128 << 4,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let out = v338_frame(&mut app, &ctx, vec![]);
@@ -123740,6 +123948,7 @@ mod tests {
             bypass: false,
             sc_srcs: 1u128 << 4,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         }];
         let _ = v338_frame(&mut app, &ctx, vec![]);
         let painted: Vec<egui::Color32> =
@@ -123868,6 +124077,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 1u128 << 3,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             }];
             let _ = v338_frame(&mut app, &ctx, vec![]);
             let out = v338_frame(&mut app, &ctx, vec![]);
@@ -124029,6 +124239,7 @@ mod tests {
             bypass: false,
             sc_srcs: 0,
             sc_duck_amount: 0.0,
+            sc_last_amount: 0.0,
         });
         app.rebuild_fx(0);
         app.fx_window = Some(0);
@@ -126077,44 +126288,31 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
-    /// v1067 (card t_142eec18, UI sweep): the roll toolbar's `vel curve`
-    /// toggle sits RIGHT AFTER the `N vel` wheel-step box (the two velocity
-    /// controls group) and LEFT of the `draw mode:` caption, so the draw-mode
-    /// pair stays a clean 2-way choice ending the row before `preview`.
-    /// Drives the real roll through `ui_root`; click still toggles + echoes.
+    /// v1067 (card t_142eec18) RETARGETED by v1260: `vel curve` left this row,
+    /// so the `N vel` wheel-step box leads straight into the draw-mode pair.
     #[test]
-    fn v1067_vel_curve_sits_after_vel_step_before_draw_mode() {
+    fn v1067_vel_step_precedes_draw_mode() {
         let (mut app, ctx) = v166_open_roll("v1067order");
-        // The DragValue paints number + suffix as one galley ("5 vel" is
-        // not a text-exact hit); take the " vel" galley on the vel-curve row.
-        let vc = v382_exact(&mut app, &ctx, "vel curve").expect("vel curve paints");
+        let dm = v382_exact(&mut app, &ctx, "draw mode:").expect("draw mode caption paints");
+        // The DragValue paints number + suffix as one galley ("5 vel").
         let vel = galley_centers(&mut app, &ctx, " vel", false)
             .into_iter()
-            .find(|p| (p.y - vc.y).abs() < 4.0 && p.x < vc.x)
-            .expect("N vel DragValue paints left of vel curve");
-        let dm = v382_exact(&mut app, &ctx, "draw mode:").expect("draw mode caption paints");
+            .find(|p| (p.y - dm.y).abs() < 4.0 && p.x < dm.x)
+            .expect("N vel DragValue paints left of the draw modes");
         let cont = v382_exact(&mut app, &ctx, "continuous").expect("continuous paints");
         let simple = v382_exact(&mut app, &ctx, "simple").expect("simple paints");
         let prev = v382_exact(&mut app, &ctx, "preview").expect("preview paints");
         for (a, b, what) in [
-            (vel.x, vc.x, "vel DragValue < vel curve"),
-            (vc.x, dm.x, "vel curve < draw mode:"),
+            (vel.x, dm.x, "vel DragValue < draw mode:"),
             (dm.x, cont.x, "draw mode: < continuous"),
             (cont.x, simple.x, "continuous < simple"),
             (simple.x, prev.x, "simple < preview"),
         ] {
             assert!(a < b, "{what}: {a} !< {b}");
         }
-        for p in [vc, dm, cont, simple, prev] {
+        for p in [dm, cont, simple, prev] {
             assert!((p.y - vel.y).abs() < 4.0, "one toolbar row: {p:?} vs {vel:?}");
         }
-        // Behavior unchanged: click toggles + echoes + rides the Config.
-        assert_eq!(app.vel_edit_mode, 0);
-        frame(&mut app, &ctx, vec![moved(vc)]);
-        frame(&mut app, &ctx, vec![btn(vc, egui::PointerButton::Primary, true)]);
-        frame(&mut app, &ctx, vec![btn(vc, egui::PointerButton::Primary, false)]);
-        assert_eq!(app.vel_edit_mode, 1, "click selects curve (status {})", app.status);
-        assert!(app.status.starts_with("velocity lane: curve"), "echo: {}", app.status);
     }
 
     /// Center of the LAST painted galley whose text is EXACTLY `needle`
@@ -126667,31 +126865,31 @@ mod tests {
     fn v382_mode_toggle_lives_in_top_row_persists_and_never_overlaps_lane() {
         let mut app = headless_app("v382toggle");
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let c = v52_roll_rig(&mut app, &ctx);
         let grid_x0 = c.min.x + 58.0;
         let bot = c.max.y - 10.0;
+        let icon = |app: &mut App, ctx: &egui::Context| {
+            v1120_roll_icon(app, ctx, "Velocity curve").expect("curve toggle paints").0
+        };
         for h in [12.0f32, 30.0, 60.0, 240.0] {
             app.vel_lane_h = h;
             frame(&mut app, &ctx, vec![]);
             let lane_top = bot - h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
             let lane = egui::Rect::from_min_max(egui::pos2(grid_x0, lane_top - TRACK_SEP_HIT), egui::pos2(c.max.x - 10.0, bot));
-            {
-                let r = v382_exact(&mut app, &ctx, "vel curve")
-                    .map(|p| egui::Rect::from_center_size(p, egui::vec2(6.0, 10.0)))
-                    .unwrap_or_else(|| panic!("vel curve painted at lane height {h}"));
-                assert!(r.max.y <= c.min.y + 0.5, "'vel curve' {r:?} sits in the TOP row (canvas top {})", c.min.y);
-                assert!(!r.intersects(lane), "'vel curve' overlaps the lane/seam at {h}");
-            }
+            let r = icon(&mut app, &ctx);
+            assert!(r.max.y <= c.min.y + 0.5, "toggle {r:?} sits above the canvas (top {})", c.min.y);
+            assert!(!r.intersects(lane), "toggle overlaps the lane/seam at {h}");
         }
         app.vel_lane_h = 30.0;
         frame(&mut app, &ctx, vec![]);
-        let cr = v382_exact(&mut app, &ctx, "vel curve").expect("curve toggle");
+        let cr = icon(&mut app, &ctx).center();
         click_pt(&mut app, &ctx, cr);
         assert_eq!(app.vel_edit_mode, 1, "click selects curve (status {})", app.status);
         assert!(app.status.contains("velocity lane: curve"), "echo: {}", app.status);
         let snap = app.config_snapshot();
         assert_eq!(snap.vel_edit_mode, 1, "mode rides the Config snapshot");
-        let br = v382_exact(&mut app, &ctx, "vel curve").expect("toggle again");
+        let br = icon(&mut app, &ctx).center();
         click_pt(&mut app, &ctx, br);
         assert_eq!(app.vel_edit_mode, 0, "toggle back (status {})", app.status);
     }
@@ -126715,7 +126913,7 @@ mod tests {
     #[test]
     fn v382_docs_hint_and_changelog_name_the_mode() {
         let usage = include_str!("../docs/USAGE.md");
-        assert!(usage.contains("**vel curve**"), "USAGE roll section names the selector");
+        assert!(usage.contains("Velocity curve draw"), "USAGE roll section names the mode");
         let log = include_str!("../CHANGELOG.md");
         let unrel = &log[log.find("## [Unreleased]").unwrap()..];
         let unrel = &unrel[..unrel[3..].find("\n## [").map(|i| i + 3).unwrap_or(unrel.len())];
@@ -126878,6 +127076,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.rebuild_fx(b);
@@ -130575,6 +130774,7 @@ mod tests {
                 bypass: false,
                 sc_srcs: 0,
                 sc_duck_amount: 0.0,
+                sc_last_amount: 0.0,
             });
         }
         app.side_wins.dock[3] = [1, edge, 0];
