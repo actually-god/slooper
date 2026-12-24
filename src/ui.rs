@@ -14600,21 +14600,40 @@ impl App {
     /// v29 R5: audition a pad impulse at velocity (scaled copy — the
     /// preview engine has no gain parameter, and impulses are short).
     fn audition_impulse(&mut self, k: usize, vel: u8) {
-        if self.sample_rate == 0 || vel == 0 {
+        self.audition_impulses(&[(k, vel)]);
+    }
+
+    /// v1280: the preview engine plays ONE voice, so pads that fire on the
+    /// same step go out as one summed buffer. The last pad tags the voice.
+    fn audition_impulses(&mut self, hits: &[(usize, u8)]) {
+        if self.sample_rate == 0 {
             return;
         }
-        let Some(a) = self.assets.get(k) else {
+        let audible: Vec<(usize, f32, Arc<[f32]>)> = hits
+            .iter()
+            .filter_map(|&(k, vel)| {
+                let a = self.assets.get(k)?;
+                if vel == 0 || a.is_auto() || a.is_midi() {
+                    return None;
+                }
+                Some((k, (vel as f32 / 127.0).powi(2), a.data.clone()))
+            })
+            .collect();
+        let Some(&(k, ..)) = audible.last() else {
             return;
         };
-        if a.is_auto() || a.is_midi() {
-            return;
-        }
-        let g = (vel as f32 / 127.0).powi(2);
-        let data: Arc<[f32]> = if g >= 0.995 {
-            a.data.clone()
-        } else {
-            let v: Vec<f32> = a.data.iter().map(|s| *s * g).collect();
-            Arc::from(v.into_boxed_slice())
+        let data: Arc<[f32]> = match &audible[..] {
+            [(_, g, d)] if *g >= 0.995 => d.clone(),
+            _ => {
+                let len = audible.iter().map(|(_, _, d)| d.len()).max().unwrap_or(0);
+                let mut mix = vec![0.0f32; len];
+                for (_, g, d) in &audible {
+                    for (m, s) in mix.iter_mut().zip(d.iter()) {
+                        *m += *s * *g;
+                    }
+                }
+                Arc::from(mix)
+            }
         };
         self.backend.cmd(Cmd::PreviewPlay {
             id: k as u32,
@@ -16258,9 +16277,7 @@ impl App {
                     }
                 })
                 .collect();
-            for (k, v) in fired {
-                self.audition_impulse(k, v);
-            }
+            self.audition_impulses(&fired);
         }
         // The window's scroll area moves the entire grid with its header
         // and footer, including step columns wider than the viewport.
