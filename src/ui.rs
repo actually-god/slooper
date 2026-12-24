@@ -5958,6 +5958,42 @@ impl App {
         }
     }
 
+    /// v1253: snap each selected clip's START to the nearest line of the snap
+    /// grid (the clip-drag seam, `snap_to`). Lengths and trims are untouched.
+    fn quantize_clips(&mut self) {
+        if self.sel_clips.is_empty()
+            || !self.snap_on
+            || self.drag_clip.is_some()
+            || self.clip_resize.is_some()
+        {
+            return;
+        }
+        let mut n = 0usize;
+        for (t, k, c) in self.sel_clips.clone() {
+            let pos = self
+                .arr
+                .tracks
+                .get(t)
+                .and_then(|tr| tr.lanes.get(k))
+                .and_then(|l| l.clips.get(c))
+                .map(|cl| cl.pos);
+            if let Some(pos) = pos {
+                let line = self.snap_to(pos);
+                if line != pos {
+                    self.arr.move_clip(t, k, c, line);
+                    n += 1;
+                }
+            }
+        }
+        let name = self.snap_label();
+        if n == 0 {
+            self.status = format!("quantize: already on the {name} grid");
+            return;
+        }
+        self.push_project();
+        self.status = format!("quantized {n} clip(s) \u{b7} {name}");
+    }
+
     /// v363: piano-roll nudge — Left/Right move the selected notes to the
     /// next/previous GRID line of the snap step (Shift = a beat)
     /// earlier/later, Up/Down one semitone
@@ -132149,6 +132185,7 @@ mod tests {
     include!("ui/v1129_toolbar_unsolo_all_tests.rs");
     include!("ui/v1126_toolbar_select_all_tracks_tests.rs");
     include!("ui/v1131_toolbar_place_asset_tests.rs");
+    include!("ui/v1253_clip_quantize_tests.rs");
     include!("ui/v1127_toolbar_audition_tests.rs");
 
     // v1107: Clip color icon in the arranger toolbar (card t_12f86809).
