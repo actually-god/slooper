@@ -114,6 +114,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   (index 3): they are much brighter. Lower **mod index** to get closer to the
   old tone. The same patch now sounds the same at 44.1, 48 and 96 kHz, and
   **sub** plays a sine an octave below the note.
+- **Moving a file in the rack keeps the "moved" status.** If the rack's
+  background refresh was still running, it could replace that line with
+  "rack updated".
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Every effect with its sidechain on can pick its own sources.** The
