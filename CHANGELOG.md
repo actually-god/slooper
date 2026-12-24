@@ -14,8 +14,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   them in full), and Undo reverts a rename.
 - **Editor window titles show track names.** A renamed track keeps its name in
   the piano roll track picker, the synth, sampler, drum, FX chain, plugin and
-  automation windows, the export dialog and the window lists. Long names are
-  cut with `…`; unnamed tracks and Settings still show numbers.
+  automation windows and the window lists. Long names are cut with `…`;
+  unnamed tracks and Settings still show numbers.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.

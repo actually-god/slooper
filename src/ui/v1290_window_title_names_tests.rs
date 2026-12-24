@@ -139,16 +139,12 @@ fn v1290_automation_picker_names_its_track_without_widening_the_strip() {
 }
 
 #[test]
-fn v1290_roll_picker_export_and_native_identity_use_the_name() {
+fn v1290_roll_picker_and_native_identity_use_the_name() {
     let (mut app, ctx) = v1290_app("v1290roll");
     assert_eq!(app.roll_track_label(2), "track 3 \u{b7} default (piano)");
     app.arr.set_track_name(2, "Pads");
     assert_eq!(app.roll_track_label(2), "Pads \u{b7} default (piano)");
     assert_eq!(app.preview_set_label(&[2]), "Pads \u{b7} default (piano)");
-
-    app.selected = 2;
-    app.show_export = true;
-    assert!(v1290_shows(&mut app, &ctx, "Pads (selected)"));
 
     assert_eq!(
         editor_window_title(&app.arr, GuiTarget::Synth(2), "wolf"),
