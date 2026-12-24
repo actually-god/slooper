@@ -44915,6 +44915,26 @@ fn lane_row(
         && !app.scrub_drag
         && app.paint_stroke.is_none()
         && app.paint_erase.is_none();
+    // v1311: Shift+right button sweep-deletes from the press, Paint off or on.
+    // The press comes from the events: a tap can release in the same frame.
+    if shift_tool && no_gesture && (resp.is_pointer_button_down_on() || resp.secondary_clicked()) {
+        let press = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    pos,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(pt) = press.filter(|p| rect.contains(*p)) {
+            egui::Popup::close_all(ui.ctx());
+            app.grid_menu_anchor = None;
+            app.paint_erase = Some(paint_erase::PaintErase::shift(pt));
+        }
+    }
     // v1275: an armed Paint tool also owns the unmodified right DRAG (sweep
     // delete); it needs no picked asset. A plain click still opens the menu.
     if app.asset_paint
@@ -45267,10 +45287,12 @@ fn lane_row(
     // node) inserts a node at the pointer; RMB on a node deletes it;
     // the wheel over a node bends its curvature (and is consumed so the
     // scroll area never scrolls instead).
+    let shift_erase = app.paint_erase.is_some_and(|s| s.owns_click());
     if app.auto_node.is_none()
         && app.drag_clip.is_none()
         && app.clip_resize.is_none()
         && app.marquee.is_none()
+        && !shift_erase
     {
         if let Some(hp) = hover_pt {
             for (ci, (c, _)) in clips.iter().enumerate() {
@@ -45359,7 +45381,7 @@ fn lane_row(
     // v20 R4: freeze WHERE the right-press landed (per lane) the moment it
     // happens; the menu content stays anchored to that point while the
     // overlay tracks the pointer. Cleared when no menu is open anymore.
-    if resp.secondary_clicked() {
+    if resp.secondary_clicked() && !shift_erase {
         // The PRESS point (not where the pointer sits at release): this is
         // the spot the menu content must stay anchored to.
         let press = ui
@@ -45387,9 +45409,11 @@ fn lane_row(
     {
         app.grid_menu_anchor = None;
     }
-    resp.clone().context_menu(|ui| {
-        grid_context_menu(ui, app, t, k, &clips, rect, x0, sr, px);
-    });
+    if !shift_erase {
+        resp.clone().context_menu(|ui| {
+            grid_context_menu(ui, app, t, k, &clips, rect, x0, sr, px);
+        });
+    }
 }
 
 /// v105 (pb-3, spec docs/SAMPLER-PITCH.md § 4): Ramer–Douglas–Peucker
@@ -77680,6 +77704,7 @@ mod tests {
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
+    include!("ui/v1311_shift_erase_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
