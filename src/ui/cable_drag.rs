@@ -98,19 +98,19 @@ fn roles(from: usize, from_out: bool, to: usize) -> (usize, usize) {
     }
 }
 
-fn hint(from: usize, from_out: bool, over: Option<usize>) -> String {
+fn hint(app: &App, from: usize, from_out: bool, over: Option<usize>) -> String {
     match over {
         Some(to) => {
             let (s, r) = roles(from, from_out, to);
             format!(
-                "patch: T{} OUT > T{} IN \u{b7} release to choose Route or Sidechain \u{b7} Esc cancels",
-                s + 1,
-                r + 1
+                "patch: {} OUT > {} IN \u{b7} release to choose Route or Sidechain \u{b7} Esc cancels",
+                app.trk_tag(s),
+                app.trk_tag(r)
             )
         }
         None => format!(
-            "patch: drag T{} {} onto another track \u{b7} Esc cancels",
-            from + 1,
+            "patch: drag {} {} onto another track \u{b7} Esc cancels",
+            app.trk_tag(from),
             if from_out { "OUT" } else { "IN" }
         ),
     }
@@ -197,7 +197,7 @@ pub(super) fn cable_drag_pass(ui: &mut egui::Ui, app: &mut App, columns: bool) {
             app.status = "patch: cancelled \u{b7} nothing changed".to_string();
         } else if down {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-            let h = hint(d.from, d.from_out, over);
+            let h = hint(app, d.from, d.from_out, over);
             if app.status != h {
                 app.status = h; // one line, rewritten only when it changes
             }
@@ -213,9 +213,9 @@ pub(super) fn cable_drag_pass(ui: &mut egui::Ui, app: &mut App, columns: bool) {
                     let (snd, rcv) = roles(d.from, d.from_out, to);
                     app.cable_choose = Some(Choose { snd, rcv, at, frame: now });
                     app.status = format!(
-                        "patch: T{} OUT > T{} IN \u{b7} pick Route or Sidechain",
-                        snd + 1,
-                        rcv + 1
+                        "patch: {} OUT > {} IN \u{b7} pick Route or Sidechain",
+                        app.trk_tag(snd),
+                        app.trk_tag(rcv)
                     );
                 }
                 _ => {
