@@ -718,6 +718,15 @@ extern "C" fn gui_draw(
         (api.text_width)(c, sz, cs.as_ptr())
     };
     let bw = 46.0f32;
+    // v1308: a slot whose label changes (band, type, on/off) is as wide as
+    // its WIDEST label, and gain keeps its slot when the type has no gain,
+    // so no setting moves a control.
+    let lp_w = 16.0 + tw(11.0, "B1 lp on").max(tw(11.0, "B1 lp off"));
+    let hp_w = 16.0 + tw(11.0, "B6 hp on").max(tw(11.0, "B6 hp off"));
+    let band_w = (1..=NBANDS).fold(0.0f32, |m, n| m.max(tw(12.0, &format!("B{}: ", n))))
+        + TYPE_NAMES.iter().fold(0.0f32, |m, n| m.max(tw(12.0, n)));
+    let type_w = 16.0
+        + TYPE_SHORT.iter().fold(0.0f32, |m, n| m.max(tw(11.0, &format!("type > {}", n))));
     {
         let x0 = 8.0f32;
         for bi in 0..NBANDS {
@@ -758,17 +767,15 @@ extern "C" fn gui_draw(
         let b6 = (NBANDS - 1) as u32 * 4;
         let lp_on = gp(0) as i32 == 4;
         let lab = format!("B1 lp {}", if lp_on { "on" } else { "off" });
-        let lw = 16.0 + tw(11.0, &lab);
         let s = std::ffi::CString::new(lab).unwrap();
-        if (api.button)(c, cx, sy, lw, s.as_ptr()) != 0 {
+        if (api.button)(c, cx, sy, lp_w, s.as_ptr()) != 0 {
             sp(0, if lp_on { BAND_DEFS[0][0] } else { 4.0 });
         }
-        cx += lw + 10.0;
+        cx += lp_w + 10.0;
         let hp_on = gp(b6) as i32 == 5;
         let lab = format!("B6 hp {}", if hp_on { "on" } else { "off" });
-        let hw = 16.0 + tw(11.0, &lab);
         let s = std::ffi::CString::new(lab).unwrap();
-        if (api.button)(c, cx, sy, hw, s.as_ptr()) != 0 {
+        if (api.button)(c, cx, sy, hp_w, s.as_ptr()) != 0 {
             sp(b6, if hp_on { BAND_DEFS[NBANDS - 1][0] } else { 5.0 });
         }
 
@@ -780,14 +787,13 @@ extern "C" fn gui_draw(
         let band_lab = format!("B{}: {}", sel + 1, TYPE_NAMES[typ.clamp(0, 7) as usize]);
         let s = std::ffi::CString::new(band_lab.clone()).unwrap();
         (api.text)(c, 10.0, y2 + 10.0, 12.0, 0, 0.85, 0.85, 0.9, 1.0, s.as_ptr());
-        let mut cx2 = 10.0 + tw(12.0, &band_lab) + 16.0;
+        let mut cx2 = 10.0 + band_w + 16.0;
         let lab = format!("type > {}", TYPE_SHORT[typ.clamp(0, 7) as usize]);
-        let lw = 16.0 + tw(11.0, &lab);
         let s = std::ffi::CString::new(lab).unwrap();
-        if (api.button)(c, cx2, y2, lw, s.as_ptr()) != 0 {
+        if (api.button)(c, cx2, y2, type_w, s.as_ptr()) != 0 {
             sp(base as u32, ((typ + 1) % 8) as f32);
         }
-        cx2 += lw + 12.0;
+        cx2 += type_w + 12.0;
         let mut on = if typ == 0 { 0.0f32 } else { 1.0f32 };
         let s = std::ffi::CString::new("on").unwrap();
         if (api.checkbox)(c, cx2, y2, s.as_ptr(), &mut on) != 0 {
@@ -808,8 +814,13 @@ extern "C" fn gui_draw(
             if (api.knob)(c, cx2, ky, 44.0, s.as_ptr(), &mut v, DB_BOT, DB_TOP, 1.0) != 0 {
                 sp(base as u32 + 2, v);
             }
-            cx2 += 60.0;
+        } else {
+            // v1308: this type has no gain; say so where the caption sits.
+            // Grid-label grey (5:1 on the dark window fill).
+            let s = std::ffi::CString::new("gain —").unwrap();
+            (api.text)(c, cx2 + 22.0, ky + 58.0, 10.0, 1, 0.55, 0.55, 0.6, 1.0, s.as_ptr());
         }
+        cx2 += 60.0;
         let mut v = p[base + 3];
         let s = std::ffi::CString::new(format!("Q {:.2}", v)).unwrap();
         if (api.knob)(c, cx2, ky, 44.0, s.as_ptr(), &mut v, 0.1, 16.0, 0.0) != 0 {
