@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use eframe::Frame;
 use egui::{Color32, RichText, Sense, Slider};
 
-use crate::arrange::{Arrangement, Clip};
+use crate::arrange::{Arrangement, Clip, LabelForm};
 use crate::assets::{Asset, RackFile, RackFolder};
 use crate::audio::{
     Backend, Cmd, Evt, FxSlot, OutSel, PortInfo, SynthHandle, TrackFx, GAIN_UNITY_MIDI, MAX_LOOPS,
@@ -8797,22 +8797,24 @@ impl App {
             let ChainRow::Script { sc_srcs, sc_last_amount, .. } = row else { return None };
             // v189: each slot hears its own picks OR the track row, never
             // the mixer's display union (which includes sibling slots).
-            let source = if *sc_srcs != 0 {
-                format!("own picks: {}", sc_src_text(*sc_srcs))
-            } else if self.sc_send[t] != 0 {
-                format!("track row: {}", sc_src_text(self.sc_send[t]))
-            } else {
-                "no source, pick in mixer SC".to_string()
+            let list = |form| {
+                if *sc_srcs != 0 {
+                    format!("own picks: {}", sc_src_text(self, *sc_srcs, form))
+                } else if self.sc_send[t] != 0 {
+                    format!("track row: {}", sc_src_text(self, self.sc_send[t], form))
+                } else {
+                    "no source, pick in mixer SC".to_string()
+                }
             };
-            Some((source, *sc_last_amount))
+            Some((list(LabelForm::Compact), list(LabelForm::Tag), *sc_last_amount))
         });
         let mut sc_edit = None;
         if let Some(ed) = self.fx_editor.as_mut() {
             if ed.loop_i != t || ed.slot != r {
                 return;
             }
-            sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, last_amount)| {
-                crate::fxgui::SidechainRow { source, last_amount: *last_amount }
+            sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, full, last_amount)| {
+                crate::fxgui::SidechainRow { source, full, last_amount: *last_amount }
             }));
             // v272: the master bus carries NO automation targets in v272
             // (the value menu / Set-value dialog index the track tables);
@@ -41145,17 +41147,24 @@ const ID_BADGE_OVERFLOW: char = '…';
 
 fn id_badge_galley(ui: &egui::Ui, text: String) -> Arc<egui::Galley> {
     let color = crate::kit::Kit::of(ui.visuals()).accent;
-    let rich = |text: &str| RichText::new(text).small().strong().color(color);
     let mut job = egui::text::LayoutJob::default();
-    let prefix = text.strip_suffix(ID_BADGE_OVERFLOW).unwrap_or(&text);
-    if !prefix.is_empty() {
-        rich(prefix).family(egui::FontFamily::Monospace)
-            .append_to(&mut job, ui.style(), egui::TextStyle::Small.into(), egui::Align::Center);
-    }
+    let mut add = |run: &str, mono: bool| {
+        let mut rich = RichText::new(run).small().strong().color(color);
+        if mono {
+            rich = rich.family(egui::FontFamily::Monospace);
+        }
+        rich.append_to(&mut job, ui.style(), egui::TextStyle::Small.into(), egui::Align::Center);
+    };
     // The bundled mono stack lacks U+2026; keep the IDs mono but paint
-    // the cue in the proportional stack covered by the glyph pin.
-    if prefix.len() != text.len() {
-        rich(&text[prefix.len()..]).append_to(&mut job, ui.style(), egui::TextStyle::Small.into(), egui::Align::Center);
+    // every cue (the list's, and a cut track name's) in the proportional
+    // stack covered by the glyph pin.
+    for (i, run) in text.split(ID_BADGE_OVERFLOW).enumerate() {
+        if i > 0 {
+            add("\u{2026}", false);
+        }
+        if !run.is_empty() {
+            add(run, true);
+        }
     }
     ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
@@ -41344,10 +41353,18 @@ fn route_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32, trailing: f3
 // The mixer strip and column share the sidechain popup. Routing is
 // independent: a route never implies a key (docs/MIXER-ROUTING.md § 9–10).
 
-/// v204: "T2 + T4" for a source mask (self bit never stored — the seams
-/// clear it; the `T{r}` receiver is NOT part of the string).
-fn sc_src_text(m: u128) -> String {
-    mixer_track_ids(m).collect::<Vec<_>>().join(" + ")
+/// v1292: one label per source bit of a key mask, ascending, from the
+/// shared track lookup.
+fn sc_ids(app: &App, m: u128, form: LabelForm) -> impl Iterator<Item = String> + '_ {
+    (0..MAX_LOOPS)
+        .filter(move |s| m & (1u128 << s) != 0)
+        .map(move |s| app.arr.track_label(s, form).into_owned())
+}
+
+/// v204: "T2 + T4" (or the tracks' names) for a source mask (self bit never
+/// stored — the seams clear it; the receiver is NOT part of the string).
+fn sc_src_text(app: &App, m: u128, form: LabelForm) -> String {
+    sc_ids(app, m, form).collect::<Vec<_>>().join(" + ")
 }
 
 /// The slots with their own active mask. `chain_row_sc_pick` excludes hosted
@@ -41376,8 +41393,8 @@ fn sc_listened(app: &App, t: usize) -> u128 {
     sc_slot_picks(app, t).fold(app.sc_send.get(t).copied().unwrap_or(0), |mask, (_, pick)| mask | pick)
 }
 
-fn sc_badge(ui: &egui::Ui, mask: u128, width: f32) -> Option<egui::WidgetText> {
-    (mask != 0).then(|| fit_id_badge(ui, mixer_track_ids(mask), width).into())
+fn sc_badge(ui: &egui::Ui, app: &App, mask: u128, width: f32) -> Option<egui::WidgetText> {
+    (mask != 0).then(|| fit_id_badge(ui, sc_ids(app, mask, LabelForm::Compact), width).into())
 }
 
 /// v204: the full key state as hover text (the at-a-glance law's full
@@ -41387,19 +41404,19 @@ fn sc_hover(app: &App, t: usize) -> String {
     let slots = sc_slot_listeners(app, t);
     if m == 0 && slots.is_empty() {
         return format!(
-            "sidechain: nothing keys track {} yet \u{b7} click to pick source tracks",
-            t + 1
+            "sidechain: nothing keys {} yet \u{b7} click to pick source tracks",
+            app.arr.track_label(t, LabelForm::Prose)
         );
     }
     let mut s = String::new();
     if m != 0 {
-        s.push_str(&format!("keyed by {}", sc_src_text(m)));
+        s.push_str(&format!("keyed by {}", sc_src_text(app, m, LabelForm::Tag)));
     }
     for (name, sm) in &slots {
         if !s.is_empty() {
             s.push_str(" \u{b7} ");
         }
-        s.push_str(&format!("\"{name}\" listens to {}", sc_src_text(*sm)));
+        s.push_str(&format!("\"{name}\" listens to {}", sc_src_text(app, *sm, LabelForm::Tag)));
     }
     format!("sidechain: {s} \u{b7} click to edit")
 }
@@ -41415,7 +41432,8 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if s == t {
             continue; // a track cannot key itself
         }
-        sc_track_row(ui, app, t, s, &format!("Track {}", s + 1), 86.0);
+        let label = app.arr.track_label(s, LabelForm::Full).into_owned();
+        sc_track_row(ui, app, t, s, &label, 86.0);
     }
     // v436 (ruling 2026-12-14, one SC surface): per-effect key scopes live
     // here too — one `sc_slot_row` group per sidechain-capable slot, the
@@ -41427,8 +41445,8 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
             if ui
                 .small_button("none")
                 .on_hover_text(format!(
-                    "remove every sidechain key of T{}",
-                    t + 1
+                    "remove every sidechain key of {}",
+                    app.arr.track_label(t, LabelForm::Tag)
                 ))
                 .clicked()
             {
@@ -41438,10 +41456,7 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 ui.close();
             }
             // v179: human list (was `{:?}` debug output).
-            let names: Vec<String> = (0..MAX_LOOPS)
-                .filter(|s| m & (1u128 << s) != 0)
-                .map(|s| format!("T{}", s + 1))
-                .collect();
+            let names: Vec<String> = sc_ids(app, m, LabelForm::Compact).collect();
             ui.label(RichText::new(format!("keyed by {}", names.join(", "))).weak().small());
         });
     }
@@ -41472,7 +41487,11 @@ fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
         );
         for s in 0..app.n_tracks.min(MAX_LOOPS) {
             if s != t {
-                sc_slot_row(ui, app, t, k, s, &format!("Track {}", s + 1));
+                // v1292: cut to the track rows' 86 px name column, so a long
+                // name never widens the popup (the hover spells it out).
+                let full = app.arr.track_label(s, LabelForm::Full);
+                let label = fit_title(ui.ctx(), &full, 86.0, egui::TextStyle::Button);
+                sc_slot_row(ui, app, t, k, s, &label);
             }
         }
         // v441: the reset moved here with the retired chain-row popup.
@@ -41481,8 +41500,8 @@ fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
             && ui
                 .small_button("track row")
                 .on_hover_text(format!(
-                    "stop listening on its own \u{b7} \"{name}\" follows track {}'s sidechain row again",
-                    t + 1
+                    "stop listening on its own \u{b7} \"{name}\" follows {}'s sidechain row again",
+                    app.arr.track_label(t, LabelForm::Prose)
                 ))
                 .clicked()
         {
@@ -41501,23 +41520,19 @@ fn sc_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, s: usize, label: &st
         return false; // a track cannot key itself
     }
     let on = app.sc_send[t] & (1u128 << s) != 0;
+    let (src, dst) = (
+        app.arr.track_label(s, LabelForm::Tag).into_owned(),
+        app.arr.track_label(t, LabelForm::Tag).into_owned(),
+    );
     let hover = if on {
-        format!(
-            "sidechain: T{} keys T{} \u{b7} click to remove the route",
-            s + 1,
-            t + 1
-        )
+        format!("sidechain: {src} keys {dst} \u{b7} click to remove the route")
     } else {
-        format!(
-            "click to route T{}'s audio as a sidechain key for T{}",
-            s + 1,
-            t + 1
-        )
+        format!("click to route {src}'s audio as a sidechain key for {dst}")
     };
     let mut r = None;
     ui.horizontal(|ui| {
         let resp = ui
-            .add_sized([w, 18.0], egui::Button::selectable(on, label.to_string()))
+            .add_sized([w, 18.0], egui::Button::selectable(on, label.to_string()).truncate())
             .on_hover_text(hover);
         if resp.clicked() {
             let sh = ui.input(|i| i.modifiers.shift);
@@ -41539,8 +41554,8 @@ fn sc_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, s: usize, label: &st
                 })
                 .inner
                 .on_hover_text(format!(
-                    "level of track {}'s key in this chain's sidechain row \u{2014} {:.0} %\ndrag or use arrow keys; independent of the sender's own fader",
-                    s + 1,
+                    "level of {}'s key in this chain's sidechain row \u{2014} {:.0} %\ndrag or use arrow keys; independent of the sender's own fader",
+                    app.arr.track_label(s, LabelForm::Prose),
                     g * 100.0
                 ));
             let mut echo_now = false;
@@ -41603,7 +41618,7 @@ fn sc_row_in(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32, trailing: f32) 
     // that still draw after the badge on the strip's tail row.
     let visible = ui.clip_rect().right() - ui.next_widget_position().x;
     let width = ui.available_width().min(visible) - trailing;
-    if let Some(badge) = sc_badge(ui, sc_listened(app, t), width) {
+    if let Some(badge) = sc_badge(ui, app, sc_listened(app, t), width) {
         ui.add(egui::Label::new(badge).selectable(false))
             .on_hover_ui(|ui| hover(ui, app));
     }
@@ -41621,16 +41636,11 @@ fn sc_slot_row(ui: &mut egui::Ui, app: &mut App, t: usize, k: usize, s: usize, l
         return false;
     };
     let on = cur & (1u128 << s) != 0;
+    let src = app.arr.track_label(s, LabelForm::Full);
     let hover = if on {
-        format!(
-            "sidechain listen: Track {} \u{b7} currently ON \u{b7} click toggles",
-            s + 1
-        )
+        format!("sidechain listen: {src} \u{b7} currently ON \u{b7} click toggles")
     } else {
-        format!(
-            "sidechain listen: Track {} \u{b7} click toggles \u{b7} Shift+click turns a run on",
-            s + 1
-        )
+        format!("sidechain listen: {src} \u{b7} click toggles \u{b7} Shift+click turns a run on")
     };
     if ui
         .selectable_label(on, label.to_string())
@@ -42055,7 +42065,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if app.trk_route[t] != 0 {
             trailing = MIX_STRIP_SC_W + gap + tail;
             let mask = sc_listened(app, t);
-            if let Some(mut first) = mixer_track_ids(mask).next() {
+            if let Some(mut first) = sc_ids(app, mask, LabelForm::Compact).next() {
                 if mask.count_ones() > 1 {
                     first.push(ID_BADGE_OVERFLOW);
                 }
@@ -91445,7 +91455,7 @@ mod tests {
         let src = include_str!("ui.rs").replace("\r\n", "\n");
         let cut = src.find("\nmod tests").expect("mod tests at column 0");
         let prod = &src[..cut];
-        let needle = "level of track {}'s key in this chain's sidechain row";
+        let needle = "level of {}'s key in this chain's sidechain row";
         assert_eq!(
             prod.matches(needle).count(),
             1,
@@ -102969,12 +102979,12 @@ mod tests {
             ("no longer keys T", 1),
             ("type an exact value in", 1),
             ("keyboard binding for this action", 1),
-            ("as a sidechain key for T", 1),
+            ("as a sidechain key for {dst}", 1),
             ("click to remove the route", 1),
             ("edits live in this window only", 1),
             ("drives {} from", 1),
             ("bound target: {cur}", 1),
-            ("remove every sidechain key of T", 1),
+            ("remove every sidechain key of {}", 1),
             ("param preset \\u{201c}{name}\\u{201d} applied", 1),
             ("automation: node #{} added @", 1),
             ("automation: node #{} moved to", 1),
@@ -106097,6 +106107,7 @@ mod tests {
 
     include!("ui/v1094_route_badge_tests.rs");
     include!("ui/v1100_sc_badge_tests.rs");
+    include!("ui/v1292_sc_track_name_tests.rs");
 
     // ============ v254 (ROUTE-NOWHERE, card t_a990da43) =================
     // § 7 amendment: the empty destination set ("None") is legal. The
@@ -107760,10 +107771,10 @@ mod tests {
             None => srcs,
         };
         for needle in [
-            "remove every sidechain key of T",
-            "level of track {}'s key in this chain's sidechain row",
-            "sidechain: T{} keys T{} \\u{b7} click to remove the route",
-            "click to route T{}'s audio as a sidechain key for T{}",
+            "remove every sidechain key of {}",
+            "level of {}'s key in this chain's sidechain row",
+            "sidechain: {src} keys {dst} \\u{b7} click to remove the route",
+            "click to route {src}'s audio as a sidechain key for {dst}",
             "sidechain: {} now keys T{}",
             "sidechain: {} no longer keys T{}",
             "sidechain: T{} no longer keyed by anything",
