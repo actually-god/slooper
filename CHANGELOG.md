@@ -24,6 +24,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   occupied spots are skipped, one drag is one undo step, and Esc turns it off.
   While Paint is on, dragging with the right button deletes every clip the
   pointer crosses, as one undo step (the assets stay in the rack).
+- **Shift paint in the arranger.** With a rack asset selected, hold Shift and
+  drag along a lane to place copies without turning Paint on. This replaces
+  Shift+click range selection of clips; Ctrl+click still selects several.
 
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start

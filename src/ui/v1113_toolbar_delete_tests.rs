@@ -72,7 +72,7 @@ fn v1113_toolbar_delete_is_selection_only_and_undoable() {
 
     // The first placement of the same asset is unselected and is the last
     // clip hovered before the toolbar press. Only the other two may go.
-    app.select_range(vec![(0, 0, 1), (0, 0, 2)]);
+    app.sel_clips = vec![(0, 0, 1), (0, 0, 2)];
     let name = app.assets[clips[0].asset as usize].name.clone();
     let clip_label = label_center(&mut app, &ctx, &name).expect("first clip label");
     frame(&mut app, &ctx, vec![moved(clip_label)]);
