@@ -3525,9 +3525,12 @@ pub struct App {
     /// (piano-roll "preview through track" — a SET since sc-2: previewing
     /// a multi-selection finally sounds the keying partner, which is how
     /// sidechain ducking becomes audible in preview). Empty = the default
-    /// synth script. A multi-selection pushes itself here via the v94
-    /// click seam; the piano-roll picker edits it with toggle rows.
+    /// synth script. This is the picker's persisted set; a multi-selection
+    /// overrides it without rewriting it (see [`App::preview_route`]).
     preview_tracks: Vec<usize>,
+    /// v1307: the picker was used since the last selection change, so it
+    /// outranks a multi-selection.
+    preview_picked: bool,
     /// Piano-roll note clipboard (Ctrl+C/V while the roll has focus).
     roll_clip: Option<Vec<crate::midipat::Note>>,
     /// v630 (card t_1b939db9): the automation manager's NODE clipboard —
@@ -4656,6 +4659,7 @@ impl App {
             preview_enabled: cfg.preview_on,
             preview_secs: cfg.preview_secs.max(0.0).to_string(),
             preview_tracks: preview_set_from_cfg(&cfg),
+            preview_picked: false,
             roll_clip: None,
             auto_clip: None,
             snap_on: cfg.snap_on,
@@ -9646,6 +9650,7 @@ impl App {
             return;
         }
         self.track_sel = (0..n).collect();
+        self.preview_picked = false;
         // `selected` is already < n_tracks (App invariant) and a member.
         self.status = format!("selected all {n} track(s)");
     }
@@ -9764,6 +9769,7 @@ impl App {
         self.track_sel = vec![t];
         self.track_sel_anchor = t;
         self.last_click_track = Some(t);
+        self.preview_picked = false;
     }
 
     /// v94 (sc-1): the ONE handler for track-row clicks — the mixer dock
@@ -9821,16 +9827,8 @@ impl App {
             self.select_track_plain(t);
             self.status = format!("track {} selected", t + 1);
         }
-        // v96 (sc-2): a MULTI-selection IS the preview route — the user
-        // story ("sidechain appears not to work in preview") is select
-        // source+target, hit preview, HEAR the duck. A single selection
-        // deliberately leaves the picker's set alone (decades-old
-        // single-track behavior, acceptance A2). Runtime-only: no
-        // save_config here — selection churn must not spam the file,
-        // and the picker stays the persisted authority.
-        if self.track_sel.len() >= 2 {
-            self.preview_tracks = self.track_sel.clone();
-        }
+        // v1307: the new selection drives previews again.
+        self.preview_picked = false;
     }
 
     /// v94: keep the set invariant when `n_tracks` changes (Settings seam)
@@ -11571,6 +11569,7 @@ impl App {
             "preview_tracks" => {
                 self.preview_tracks = preview_set_from_cfg(cfg);
                 self.preview_tracks.retain(|&t| t < self.n_tracks);
+                self.preview_picked = true;
             }
             "snap_on" => self.snap_on = cfg.snap_on,
             "auto_snap_on" => self.auto_snap_on = cfg.auto_snap_on,
@@ -18343,6 +18342,10 @@ impl App {
     /// The owning surface releases it: `roll_pass` on button-up or
     /// `sampler_map_inline` after the key-up tail.
     fn roll_key_hold(&mut self, note: u8) {
+        self.roll_key_hold_on(note, self.preview_route());
+    }
+
+    fn roll_key_hold_on(&mut self, note: u8, route: Vec<usize>) {
         if self.roll_hold == Some(note) {
             return; // same pitch already held
         }
@@ -18357,7 +18360,6 @@ impl App {
         }
         self.roll_hold = Some(note);
         let ev: Vec<crate::audio::MidiEv> = vec![(0, 3, 0, note, 100)];
-        let route = self.preview_route();
         if !route.is_empty() {
             // v96 (sc-2): held note on EVERY routed track — each through
             // its own headless copy, so source and target sustain together.
@@ -18402,13 +18404,18 @@ impl App {
         }
     }
 
-    /// v96 (sc-2): the live preview routing set — entries are clamped on
-    /// every track-count change, re-filtered here anyway so a stale
-    /// persisted index can only ever fall back to the default piano,
-    /// never route an audition onto a phantom track.
+    /// The live preview routing set: a selection of 2+ tracks (so a
+    /// sidechain pair sounds together), else the picker's set; the picker
+    /// also wins when used after the selection was made. Entries are
+    /// filtered so a stale persisted index can only ever fall back to the
+    /// default piano, never route an audition onto a phantom track.
     fn preview_route(&self) -> Vec<usize> {
-        self.preview_tracks
-            .iter()
+        let set = if self.track_sel.len() >= 2 && !self.preview_picked {
+            &self.track_sel
+        } else {
+            &self.preview_tracks
+        };
+        set.iter()
             .copied()
             .filter(|&t| t < self.n_tracks)
             .collect()
@@ -19661,6 +19668,11 @@ impl App {
                                 }
                             }
                         });
+                    if to_default || toggle.is_some() {
+                        // v1307: edit what the popup shows as ticked.
+                        self.preview_tracks = route;
+                        self.preview_picked = true;
+                    }
                     if to_default {
                         self.preview_tracks.clear();
                         self.save_config();
@@ -22959,11 +22971,18 @@ impl App {
             return;
         }
         self.smap_hold = Some(note);
-        // v96: faithful port of the old single-route force — a sampler-map
-        // key auditions through THAT sampler's track; the set collapses to
-        // it (the map being clicked belongs to that one track).
-        self.preview_tracks = vec![t];
-        self.roll_key_hold(note);
+        // A sampler-map key always sounds THAT sampler's track, joined by
+        // the preview route when 2+ tracks are selected (v1307).
+        let mut route = if self.track_sel.len() >= 2 {
+            self.preview_route()
+        } else {
+            Vec::new()
+        };
+        if !route.contains(&t) {
+            route.push(t);
+            route.sort_unstable();
+        }
+        self.roll_key_hold_on(note, route);
     }
 
     /// v56 R3: end a hold gesture, but let the note ring for a short tail
@@ -91968,7 +91987,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.track_sel, vec![0, 2]);
         assert_eq!(
-            app.preview_tracks, vec![0, 2],
+            app.preview_route(), vec![0, 2],
             "multi-selection routes the preview to the whole set"
         );
         // And PREVIEW actually fans out — one voice per member track.
@@ -132100,6 +132119,7 @@ mod tests {
 
     // v670: Ctrl+A / Escape select matrix.
     include!("ui/v670_select_keys_tests.rs");
+    include!("ui/v1307_preview_selection_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
