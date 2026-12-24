@@ -815,9 +815,10 @@ new asset:
   configuration. The lane's height is user geometry: drag the seam at its
   top edge (the resize handle) to give the velocity bars more — or less —
   room; the height persists with your settings.
-- **Velocity curve draw** — the roll's top row carries a **vel curve**
-  toggle (lit = curve mode, unlit = bars; saved with your settings; hover names
-  the other entry). In **curve** mode, drag across the lane to draw ONE freehand curve (a gold polyline while
+- **Velocity curve draw** — the piano roll's icon row carries a **Velocity
+  curve** toggle (lit = curve mode, unlit = bars; saved with your settings;
+  hover says which mode is on). Right-click the row to hide the icon; hiding it
+  returns the lane to bars. In **curve** mode, drag across the lane to draw ONE freehand curve (a gold polyline while
   you drag); on release every bar under the stroke snaps to it — each bar's
   value is the curve's height at the bar's horizontal **midpoint**
   (start + length/2), interpolated between your drawn samples, rounded and
@@ -835,10 +836,10 @@ new asset:
   headless voice, it never starts the transport, never feeds the track's
   live synth, and goes silent the moment you release (or stop the
   playback preview) — no stuck notes, ever.
-- The toolbar carries **quantize** (snap every note start onto the NEAREST
-  quantize grid line — ties round up — and each length to the nearest step,
-  never below one step), **preview** (reads **STOP** while auditioning),
-  **clear**, and **save**. The pattern has no length control — it ends at
+- The roll's icon row carries **Quantize notes** (snap every note start onto
+  the NEAREST quantize grid line — ties round up — and each length to the
+  nearest step, never below one step). The controls row below it carries
+  **preview** (reads **STOP** while auditioning), **clear**, and **save**. The pattern has no length control — it ends at
   the last note's tail. The status shows `notes · seconds · bpm` — the tempo
   **is** the metronome's; change the bpm up top and the roll follows.
 - **Same-pitch notes never overlap** (a `.mid` file cannot hold two
