@@ -125,6 +125,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The whole track header is clickable.** Right-click any blank part of a
+  track's header for its menu, or click it to select the track.
+
 - **Window menu from the whole header bar.** Right-click any blank part of a
   docked, tabbed or floating window's header to dock, tab or close it, not just
   the title. Dragging and double-click work from the same area; the header's
