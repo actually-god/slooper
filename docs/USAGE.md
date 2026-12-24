@@ -684,7 +684,10 @@ its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
 
 The preview path is the same: piano-roll and rack auditions of MIDI go
 through the *picked track's* synth + chain, so what you audition is what
-mixes.
+mixes. With two or more tracks selected, those previews (and piano keys) play
+through all of them; the piano roll's **preview:** list shows which, and a pick
+made there holds until you change the selection. Audio samples and drum pads
+still audition straight at the master output.
 
 **Mono / poly synth mode** — the strip's `mono` / `poly` toggle decides how
 a track's lanes use its instrument. **Monophonic** (default, historic):

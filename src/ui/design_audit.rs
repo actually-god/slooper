@@ -552,7 +552,6 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const LANE_H: f32 = 48.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("ui.rs", "const LANE_MIN_H: f32 = 36.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("meter.rs", "const LUFS_OFFSET: f64 = -0.691;", 1), // non-UI file meter.rs: ABI/plumbing const
-    ("audio/mod.rs", "const MAX_AUD_VOICES: usize = 12;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("assets.rs", "const MAX_DEPTH: usize = 4;", 1), // non-UI file assets.rs: ABI/plumbing const
     ("audio/mod.rs", "const MIDI_QUIET_BLOCKS: u32 = 6;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("audio/mod.rs", "const MIDI_SILENCE_FLOOR: f32 = 1e-4;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
