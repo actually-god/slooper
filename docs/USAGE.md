@@ -599,7 +599,10 @@ editable in the [piano roll](#piano-roll), notes visible on the clip.
 ## Instruments & synths
 
 Each track plays its MIDI clips through its own **synth binding** (the
-`♪ …` combo on the strip):
+`♪ …` combo on the strip). A MIDI keyboard plays every **selected** track's
+instrument at once (Ctrl- or Shift-click selects more than one), plus any track
+armed with **MREC**. A release, sustain pedal or wheel returning to rest follows
+its key to the tracks it started on, even if you change the selection first:
 
 - **default (piano)** — a bundled **recorded grand piano**: a multisample
   instrument (loop-aware zones across the full keyboard, real hammer and
