@@ -2271,6 +2271,121 @@ mod tests {
         crate::tune::set(tune_back.0, tune_back.1);
     }
 
+    /// v1301 (card t_16666bbb): 0.4 s of one fm note at velocity 127 with a
+    /// flat mod envelope (instant attack, hold 1), then the
+    /// amplitude of each of `freqs` over 0.1..0.4 s (Hann-windowed DFT).
+    fn v1301_fm_amps(
+        reg: &Registry,
+        sr: f64,
+        note: u8,
+        index: f32,
+        [feedback, sub, bright]: [f32; 3],
+        freqs: &[f64],
+    ) -> Vec<f64> {
+        let inst = reg
+            .create_instance("fm", sr, &[])
+            .unwrap_or_else(|| panic!("fm instance — errors: {:?}", reg.errors()));
+        let mut p = [0.0f32; MAX_PARAMS];
+        // gain, ratio, index, mod a/d/hold, car decay, feedback, sub, bright
+        p[..10].copy_from_slice(&[1.0, 2.0, index, 0.0, 1.0, 1.0, 0.0, feedback, sub, bright]);
+        inst.note_on(0, note, 127);
+        let mut out = vec![0.0f32; (0.4 * sr) as usize];
+        for blk in out.chunks_mut(1024) {
+            unsafe { inst.process_into(blk, &p) };
+        }
+        let x = &out[(0.1 * sr) as usize..];
+        freqs
+            .iter()
+            .map(|f| {
+                let (mut re, mut im, mut ws) = (0.0f64, 0.0f64, 0.0f64);
+                for (i, s) in x.iter().enumerate() {
+                    let t = i as f64 / (x.len() - 1) as f64;
+                    let w = 0.5 - 0.5 * (std::f64::consts::TAU * t).cos();
+                    let a = std::f64::consts::TAU * f * i as f64 / sr;
+                    re += *s as f64 * w * a.cos();
+                    im += *s as f64 * w * a.sin();
+                    ws += w;
+                }
+                2.0 * re.hypot(im) / ws
+            })
+            .collect()
+    }
+
+    /// Bessel J_n(x) by its power series (converges fast for x <= 12).
+    fn v1301_bessel(n: u32, x: f64) -> f64 {
+        let mut term = (1..=n).fold(1.0, |t, k| t * x / 2.0 / k as f64);
+        let mut sum = term;
+        for k in 1..40u32 {
+            term *= -(x * x / 4.0) / (k as f64 * (k + n) as f64);
+            sum += term;
+        }
+        sum
+    }
+
+    #[test]
+    fn v1301_fm_index_is_a_modulation_index() {
+        if !crate::fx::rustc_available() {
+            return; // no compiler on this machine: nothing to exercise (W3 rule)
+        }
+        let reg = test_registry("v1301idx");
+        for sr in [44_100.0, 48_000.0, 96_000.0] {
+            for (note, f) in [(45u8, 110.0), (57, 220.0), (69, 440.0)] {
+                for index in [1.0f32, 3.0] {
+                    // Ratio 2: line k sits at (2k+1)f and the reflected
+                    // negative sideband folds onto it.
+                    let freqs: Vec<f64> = (0..5).map(|k| (2 * k + 1) as f64 * f).collect();
+                    let got = v1301_fm_amps(&reg, sr, note, index, [0.0, 0.0, 1.0], &freqs);
+                    for (k, got) in got.iter().enumerate() {
+                        let k = k as u32;
+                        let sign = if k.is_multiple_of(2) { 1.0 } else { -1.0 };
+                        let want = 0.35
+                            * (v1301_bessel(k, index as f64)
+                                + sign * v1301_bessel(k + 1, index as f64))
+                            .abs();
+                        assert!(
+                            (got - want).abs() < 0.003,
+                            "sr {sr} f {f} index {index}: line {}f = {got:.4}, want {want:.4}",
+                            2 * k + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v1301_fm_dark_patch_same_spectrum_across_rates() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = test_registry("v1301dark");
+        let freqs: Vec<f64> = (0..8).map(|k| (2 * k + 1) as f64 * 220.0).collect();
+        let at = |sr| v1301_fm_amps(&reg, sr, 57, 3.0, [0.2, 0.0, 0.0], &freqs);
+        let base = at(48_000.0);
+        let peak = base.iter().cloned().fold(0.0, f64::max);
+        assert!(peak > 0.02, "dark patch must sound, peak {peak}");
+        for sr in [44_100.0, 96_000.0] {
+            for (k, (got, want)) in at(sr).iter().zip(&base).enumerate() {
+                assert!(
+                    (got - want).abs() < 0.03 * peak,
+                    "sr {sr}: line {}f = {got:.4}, 48 kHz {want:.4}",
+                    2 * k + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v1301_fm_sub_sounds_an_octave_below() {
+        if !crate::fx::rustc_available() {
+            return;
+        }
+        let reg = test_registry("v1301sub");
+        let got = v1301_fm_amps(&reg, 48_000.0, 57, 0.0, [0.0, 1.0, 1.0], &[110.0, 220.0]);
+        assert!((got[0] - 0.28).abs() < 0.003, "sub at 110 Hz = {:.4}", got[0]);
+        assert!((got[1] - 0.35).abs() < 0.003, "carrier at 220 Hz = {:.4}", got[1]);
+    }
+
     /// v404 (card t_e2e79ccf): one piano note rendered to 0.30 s.
     fn v404_piano_render(inst: &Arc<Instance>, p: &[f32; MAX_PARAMS], note: u8) -> Vec<f32> {
         inst.all_off();
