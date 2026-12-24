@@ -105,7 +105,7 @@
             ("fn mixer_strip(", "sc_row_in(ui, app, t,"),
             ("fn sc_row(", "sc_row_in(ui, app, t,"),
             ("fn sc_row_in(", "sc_popup(&btn, app, t);"),
-            ("fn sc_row_in(", "sc_badge(ui, sc_listened(app, t), width)"),
+            ("fn sc_row_in(", "sc_badge(ui, app, sc_listened(app, t), width)"),
             ("fn sc_hover(", "sc_slot_listeners(app, t)"),
             ("fn sc_slot_listeners(", "sc_slot_picks(app, t)"),
             ("fn sc_listened(", "sc_slot_picks(app, t)"),
