@@ -469,6 +469,12 @@ on the clip). Three buttons then act on the selected asset:
   instead of hard-summing: right-click the track head → **Clip crossfade**
   picks the curve (linear, sine — the default — cosine, exp in, exp out,
   log, or one of your sampler crossfade presets). Nothing is ever replaced.
+- **Paint copies**: right-click the arranger toolbar, enable **Paint** in the
+  checklist, select a rack asset and click the brush icon. Press on a lane
+  and drag: copies land back to back along that lane, spaced by the asset
+  length rounded up to the snap grid (snap off: exactly the asset length). A
+  single click places one. Occupied places are skipped, never stacked, and one
+  drag is **one undo step**. **Esc** or the icon turns it off.
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
   selection; **Shift + click** extends to a same-lane run; **Ctrl + A**
   selects every clip. A group drags sideways as one unit. **Delete**
