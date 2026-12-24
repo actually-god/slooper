@@ -1140,10 +1140,10 @@ impl EditorWindow {
     /// that owns it.
     pub fn retitle(&mut self, title: &str) {
         self.identity = title.to_string();
-        let (xid, closed) = (self.xid.clone(), self.closed.clone());
+        let (hwnd, closed) = (self.hwnd.clone(), self.closed.clone());
         let t = utf16(&super::identity_title(title));
         crate::vsthost::post(move || {
-            let win = xid.load(Ordering::SeqCst);
+            let win = hwnd.load(Ordering::SeqCst);
             if win != 0 && !closed.load(Ordering::SeqCst) {
                 unsafe {
                     let _ = SetWindowTextW(HWND(win as *mut _), PCWSTR(t.as_ptr()));
