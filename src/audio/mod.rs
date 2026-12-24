@@ -13228,7 +13228,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 
     /// The RT-harness proc body with an explicit input mask (single home;
     /// `v117_proc` is the mask_in = 0 — no input side — case).
-    fn v281_proc(e: &Arc<Engine>, mask_in: u64) -> Proc {
+    pub(super) fn v281_proc(e: &Arc<Engine>, mask_in: u64) -> Proc {
         let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
         let tx = EvtTx(h);
         new_proc(
@@ -20459,5 +20459,55 @@ mod v1305_tests {
         let mut p = super::tests::v117_proc(&e);
         super::tests::v117_run_blocks(&mut p, 64, 64);
         assert!(!e.fan_live_of(0));
+    }
+
+    struct LiveIn {
+        inp: Vec<f32>,
+        out: Vec<f32>,
+    }
+    impl crate::backend::BlockIo for LiveIn {
+        fn in_buf(&self, slot: usize) -> *const f32 {
+            if slot == 0 {
+                self.inp.as_ptr()
+            } else {
+                std::ptr::null()
+            }
+        }
+        fn out_buf(&self, slot: usize) -> *mut f32 {
+            if slot == 0 {
+                self.out.as_ptr() as *mut f32
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+    }
+
+    /// Two tracks armed together each get their own take through the real RT
+    /// per-device capture, and one stop ends both at the same length.
+    #[test]
+    fn v1305_two_tracks_each_ship_the_live_input() {
+        let e = Engine::new();
+        e.set_sample_rate(48_000);
+        assert!(drain_cmd_events(&e, Cmd::SetRecord { tracks: vec![0, 2], on: true }).is_empty());
+        let mut p = super::tests::v281_proc(&e, 1);
+        let io = LiveIn {
+            inp: vec![0.5; 256],
+            out: vec![0.0; 256],
+        };
+        let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
+        for _ in 0..4 {
+            p.process_block(256, &mut evs, &io);
+        }
+        let takes: Vec<(usize, usize, bool)> =
+            drain_cmd_events(&e, Cmd::SetRecord { tracks: vec![0, 2], on: false })
+                .iter()
+                .filter_map(|v| match v {
+                    Evt::Take { track, data, .. } => {
+                        Some((*track, data.len(), data.iter().all(|&x| x == 0.5)))
+                    }
+                    _ => None,
+                })
+                .collect();
+        assert_eq!(takes, [(0, 1024, true), (2, 1024, true)]);
     }
 }
