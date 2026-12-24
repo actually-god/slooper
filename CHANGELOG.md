@@ -108,6 +108,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Record arms every selected track.** With several tracks selected, the REC
+  button on any of them (and the *record (selected)* MIDI binding) records all
+  of them, each from its own ticked sources, and STOP ends them together. A
+  selected track with no source ticked is skipped and named in the status
+  line.
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Every effect with its sidechain on can pick its own sources.** The
