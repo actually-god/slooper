@@ -98,6 +98,8 @@ pub const LIVE: &[&str] = &[
     // v1114 (card t_0bd59dcb): arranger toolbar icon visibility (stable action
     // ID -> bool) - pure UI scoping read every frame, live is correct.
     "main_toolbar_visibility",
+    // The piano roll's own toolbar icon visibility; same live read.
+    "roll_toolbar_visibility",
     // v268 (card t_91a42416): pitch-curve draw mode (0=continuous,
     // 1=simple) — pure UI gate read at the next stroke commit, live is
     // correct.

@@ -2892,6 +2892,8 @@ pub struct App {
     show_mixer: bool,
     /// Arranger toolbar visibility overrides, keyed by stable action ID.
     main_toolbar_visibility: std::collections::BTreeMap<String, bool>,
+    /// The piano roll's own toolbar choices, kept apart from the arranger's.
+    roll_toolbar_visibility: std::collections::BTreeMap<String, bool>,
     /// v52 R5: while true (default), a LEFT/RIGHT-docked mixer mirrors the
     /// main GUI's track heights + scroll. Off: strips keep a uniform height,
     /// start below the header row and own their scroll even when docked.
@@ -4385,6 +4387,7 @@ impl App {
             show_rack: cfg.show_rack,
             show_mixer: cfg.show_mixer,
             main_toolbar_visibility: main_toolbar::sanitize(&cfg.main_toolbar_visibility),
+            roll_toolbar_visibility: main_toolbar::sanitize_roll(&cfg.roll_toolbar_visibility),
             mixer_follow_tracks: cfg.mixer_follow_tracks,
             spectrum_line: cfg.spectrum_line,
             spec_peak_hold: cfg.spec_peak_hold,
@@ -11227,6 +11230,7 @@ impl App {
             // v271: exact user geometry survives reload (t_66272336 lesson).
             vel_lane_h: self.vel_lane_h,
             main_toolbar_visibility: main_toolbar::sanitize(&self.main_toolbar_visibility),
+            roll_toolbar_visibility: main_toolbar::sanitize_roll(&self.roll_toolbar_visibility),
             nb_draw_mode: self.nb_draw_mode,
             vel_edit_mode: self.vel_edit_mode,
             sample_header_tools: self.sample_header_tools.iter().cloned().collect(),
@@ -11462,6 +11466,9 @@ impl App {
             // v1114: stable-ID map; unknown IDs dropped by the sanitizer.
             "main_toolbar_visibility" => {
                 self.main_toolbar_visibility = main_toolbar::sanitize(&cfg.main_toolbar_visibility)
+            }
+            "roll_toolbar_visibility" => {
+                self.roll_toolbar_visibility = main_toolbar::sanitize_roll(&cfg.roll_toolbar_visibility)
             }
             // v268: pitch-curve draw mode (0 continuous / 1 simple).
             "nb_draw_mode" => self.nb_draw_mode = cfg.nb_draw_mode,
@@ -19477,6 +19484,7 @@ impl App {
                 .map(|p| p.c.unwrap_or(0.0))
         });
         let mut nb_picked: Option<(&'static str, f32)> = None;
+        main_toolbar::roll_toolbar(ui, self, roll);
         ui.horizontal(|ui| {
                     // DAW-style routing: pick the TRACK whose instrument AND
                     // mixer chain previews this pattern.
@@ -29992,9 +30000,8 @@ impl App {
         if self.piano_roll.is_some() {
             self.piano_roll_window(ui);
         }
-        // The toolbar is between the docked and floating passes. An
-        // unpainted roll (collapsed or in a background tab) cannot retain
-        // its mode; the next body paint makes it available but unarmed.
+        // An unpainted roll (collapsed or in a background tab) cannot retain
+        // its paint mode; the next body paint brings it back unarmed.
         if !self.roll_painted
             && self.piano_roll.as_mut().and_then(|roll| roll.toolbar_paint.take()) == Some(true)
         {
@@ -30921,200 +30928,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // so two windows can be toggled in one visit.
                     egui::Popup::menu(&wresp)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .show(|ui| {
-                            // v47 R3: the palette is the keyboard path to
-                            // everything in this menu (and every settings
-                            // category) — offer it right where people look.
-                            if ui
-                                .button("search commands (Ctrl+K)\u{2026}")
-                                .on_hover_text("one box: windows, layouts, settings categories.")
-                                .clicked()
-                            {
-                                app.palette = Some((String::new(), 0));
-                                app.palette_armed = false;
-                                ui.close();
-                            }
-                            if ui
-                                .checkbox(&mut app.show_rack, "asset rack")
-                                .on_hover_text("The asset browser / import panel.")
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                            if ui
-                                .checkbox(&mut app.show_mixer, "mixer dock")
-                                .on_hover_text("Per-track mixer strips (grid-aligned).")
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                            // v52 R5: mixer dependent/independent of the main
-                            // GUI's tracks (uniform strip height + own scroll).
-                            // v253: rides the ONE seam with the header toggle.
-                            let mut follow_on = app.mixer_follow_tracks;
-                            if ui
-                                .checkbox(&mut follow_on, "mixer follows tracks")
-                                .on_hover_text(
-                                    "On (default): while docked left/right the mixer \
-                                     mirrors the main GUI's track heights and scroll. \
-                                     Off: strips keep a uniform height, start below \
-                                     the header and scroll on their own — the \
-                                     mixer becomes its own view.",
-                                )
-                                .changed()
-                            {
-                                app.set_mixer_follow_tracks(follow_on);
-                            }
-                            if ui
-                                .checkbox(&mut app.show_binds, "MIDI bindings")
-                                .on_hover_text(
-                                    "MIDI bindings window: map controller notes / \
-                                     CCs to transport, record and knob actions.",
-                                )
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                            if ui
-                                .checkbox(&mut app.show_midi, "MIDI monitor")
-                                .on_hover_text(
-                                    "MIDI monitor window: live log of every event \
-                                     arriving on slooper:midi_in.",
-                                )
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                            if ui
-                                .checkbox(&mut app.show_master, "master out")
-                                .on_hover_text("Master meters + LUFS + spectrum panel.")
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                            if ui
-                                .checkbox(&mut app.show_drums, "drum machine")
-                                .on_hover_text("Pattern builder (pads + velocity grid).")
-                                .changed()
-                            {
-                                app.save_config();
-                            }
-                            // v47 R3 C4: the OPEN-WINDOWS roster — every dynamic
-                            // window (plugin params, FX editor, chain, synth,
-                            // roll, automation, …) shows here with a live tick,
-                            // so a window that wandered off is findable by name.
-                            // v450 (card t_bee6c863): MASTER OUT / DRUM MACHINE already
-                            // own the static "master out" / "drum machine" checkboxes
-                            // above (same show_master / show_drums fields) — the roster
-                            // skips them so each window has ONE row in this popup.
-                            let roster: Vec<usize> = (4..win_count(app))
-                                .filter(|&i| {
-                                    !matches!(app.dyn_wins[i - 4].kind, DynKind::Drums | DynKind::Master)
-                                        // v1083 (card t_d703de12): a CLOSED row with no
-                                        // reopen route is a dead unchecked box — hide it;
-                                        // open rows keep their close checkbox.
-                                        && !win_unreachable(app, i)
-                                })
-                                .collect();
-                            if !roster.is_empty() {
-                                ui.separator();
-                                for i in roster {
-                                    let mut v = win_visible(app, i);
-                                    let t = win_title(app, i);
-                                    let cb = ui.checkbox(&mut v, t).on_hover_text(
-                                        "uncheck to close it; re-check re-opens the \
-                                 generic windows (plugin editors reopen via \
-                                 their own command)",
-                                    );
-                                    if cb.changed() {
-                                        set_visible(app, i, v);
-                                        app.save_config();
-                                    }
-                                }
-                            }
-                            ui.separator();
-                            // v47 R2: layout templates — capture this exact view,
-                            // switch back with one click (view templates).
-                            ui.label(RichText::new("layout templates").weak());
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut app.layout_name)
-                                        .hint_text("new layout name\u{2026}")
-                                        .desired_width(150.0),
-                                );
-                                if ui
-                                    .button("capture")
-                                    .on_hover_text(
-                                        "Save every window's placement, size, tab \
-                                 group and visibility under this name.",
-                                    )
-                                    .clicked()
-                                {
-                                    let name = if app.layout_name.trim().is_empty() {
-                                        format!("layout {}", app.win_layouts.len() + 1)
-                                    } else {
-                                        app.layout_name.clone()
-                                    };
-                                    capture_win_layout(app, name);
-                                    app.layout_name.clear();
-                                    ui.close();
-                                }
-                            });
-                            for n in 0..app.win_layouts.len() {
-                                let name = app.win_layouts[n].name.clone();
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .button(&name)
-                                        .on_hover_text("Apply this layout now")
-                                        .clicked()
-                                    {
-                                        apply_win_layout(app, &name);
-                                        ui.close();
-                                    }
-                                    if ui
-                                        .small_button("x")
-                                        .on_hover_text("Delete this layout")
-                                        .clicked()
-                                    {
-                                        app.win_layouts.remove(n);
-                                        app.save_config();
-                                        app.status = format!(
-                                            "window layout \u{201c}{name}\u{201d} deleted"
-                                        );
-                                    }
-                                });
-                            }
-                            ui.separator();
-                            if ui
-                                .button("dock all windows")
-                                .on_hover_text(
-                                    "Snap every floating window back into dock slots.",
-                                )
-                                .clicked()
-                            {
-                                dock_all_windows(app);
-                                ui.close();
-                            }
-                            if ui
-                                .button("float all windows")
-                                .on_hover_text("Undock every docked window into free windows.")
-                                .clicked()
-                            {
-                                float_all_windows(app);
-                                ui.close();
-                            }
-                            if ui
-                                .button("reset window layout")
-                                .on_hover_text(
-                                    "Restore the stock arrangement: slots, sizes and \
-                             un-collapsed headers — as after a fresh install.",
-                                )
-                                .clicked()
-                            {
-                                reset_window_layout(app);
-                                ui.close();
-                            }
-                        });
+                        .show(|ui| windows_menu_body(ui, app));
                     // v182 (TS-026): the More… hub carries what the narrow
                     // tiers folded away — grid controls always (fold tier),
                     // view buttons too (compact tier). Same render fns as
@@ -31248,6 +31062,12 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
             for corner in 0..CORNER_MEET.len() {
                 corner_toggle(ui, app, corner);
             }
+            ui.separator();
+            // v1255 (card t_83ffa4e3): the Windows entries ride the SAME
+            // renderer as the Windows button popup (law 6) — one body, no
+            // duplicated rows. The CloseOnClickOutside behavior above also
+            // keeps the layout-name box focusable inside this menu.
+            windows_menu_body(ui, app);
         });
 }
 
@@ -31380,6 +31200,205 @@ fn view_buttons(ui: &mut egui::Ui, app: &mut App) {
         .clicked()
     {
         app.show_export = true;
+    }
+}
+
+/// v1255 (card t_83ffa4e3): the Windows menu body — ONE renderer (law 6)
+/// shared by the Windows button popup and the top-bar secondary-click menu.
+/// The rows keep their v47/v1242 behavior verbatim; the caller owns the close
+/// behavior (CloseOnClickOutside keeps the layout-name box focusable).
+fn windows_menu_body(ui: &mut egui::Ui, app: &mut App) {
+    // v47 R3: the palette is the keyboard path to
+    // everything in this menu (and every settings
+    // category) — offer it right where people look.
+    if ui
+        .button("search commands (Ctrl+K)\u{2026}")
+        .on_hover_text("one box: windows, layouts, settings categories.")
+        .clicked()
+    {
+        app.palette = Some((String::new(), 0));
+        app.palette_armed = false;
+        ui.close();
+    }
+    if ui
+        .checkbox(&mut app.show_rack, "asset rack")
+        .on_hover_text("The asset browser / import panel.")
+        .changed()
+    {
+        app.save_config();
+    }
+    if ui
+        .checkbox(&mut app.show_mixer, "mixer dock")
+        .on_hover_text("Per-track mixer strips (grid-aligned).")
+        .changed()
+    {
+        app.save_config();
+    }
+    // v52 R5: mixer dependent/independent of the main
+    // GUI's tracks (uniform strip height + own scroll).
+    // v253: rides the ONE seam with the header toggle.
+    let mut follow_on = app.mixer_follow_tracks;
+    if ui
+        .checkbox(&mut follow_on, "mixer follows tracks")
+        .on_hover_text(
+            "On (default): while docked left/right the mixer \
+             mirrors the main GUI's track heights and scroll. \
+             Off: strips keep a uniform height, start below \
+             the header and scroll on their own — the \
+             mixer becomes its own view.",
+        )
+        .changed()
+    {
+        app.set_mixer_follow_tracks(follow_on);
+    }
+    if ui
+        .checkbox(&mut app.show_binds, "MIDI bindings")
+        .on_hover_text(
+            "MIDI bindings window: map controller notes / \
+             CCs to transport, record and knob actions.",
+        )
+        .changed()
+    {
+        app.save_config();
+    }
+    if ui
+        .checkbox(&mut app.show_midi, "MIDI monitor")
+        .on_hover_text(
+            "MIDI monitor window: live log of every event \
+             arriving on slooper:midi_in.",
+        )
+        .changed()
+    {
+        app.save_config();
+    }
+    if ui
+        .checkbox(&mut app.show_master, "master out")
+        .on_hover_text("Master meters + LUFS + spectrum panel.")
+        .changed()
+    {
+        app.save_config();
+    }
+    if ui
+        .checkbox(&mut app.show_drums, "drum machine")
+        .on_hover_text("Pattern builder (pads + velocity grid).")
+        .changed()
+    {
+        app.save_config();
+    }
+    // v47 R3 C4: the OPEN-WINDOWS roster — every dynamic
+    // window (plugin params, FX editor, chain, synth,
+    // roll, automation, …) shows here with a live tick,
+    // so a window that wandered off is findable by name.
+    // v450 (card t_bee6c863): MASTER OUT / DRUM MACHINE already
+    // own the static "master out" / "drum machine" checkboxes
+    // above (same show_master / show_drums fields) — the roster
+    // skips them so each window has ONE row in this popup.
+    let roster: Vec<usize> = (4..win_count(app))
+        .filter(|&i| {
+            !matches!(app.dyn_wins[i - 4].kind, DynKind::Drums | DynKind::Master)
+                // v1083 (card t_d703de12): a CLOSED row with no
+                // reopen route is a dead unchecked box — hide it;
+                // open rows keep their close checkbox.
+                && !win_unreachable(app, i)
+        })
+        .collect();
+    if !roster.is_empty() {
+        ui.separator();
+        for i in roster {
+            let mut v = win_visible(app, i);
+            let t = win_title(app, i);
+            let cb = ui.checkbox(&mut v, t).on_hover_text(
+                "uncheck to close it; re-check re-opens the \
+         generic windows (plugin editors reopen via \
+         their own command)",
+            );
+            if cb.changed() {
+                set_visible(app, i, v);
+                app.save_config();
+            }
+        }
+    }
+    ui.separator();
+    // v47 R2: layout templates — capture this exact view,
+    // switch back with one click (view templates).
+    ui.label(RichText::new("layout templates").weak());
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut app.layout_name)
+                .hint_text("new layout name\u{2026}")
+                .desired_width(150.0),
+        );
+        if ui
+            .button("capture")
+            .on_hover_text(
+                "Save every window's placement, size, tab \
+         group and visibility under this name.",
+            )
+            .clicked()
+        {
+            let name = if app.layout_name.trim().is_empty() {
+                format!("layout {}", app.win_layouts.len() + 1)
+            } else {
+                app.layout_name.clone()
+            };
+            capture_win_layout(app, name);
+            app.layout_name.clear();
+            ui.close();
+        }
+    });
+    for n in 0..app.win_layouts.len() {
+        let name = app.win_layouts[n].name.clone();
+        ui.horizontal(|ui| {
+            if ui
+                .button(&name)
+                .on_hover_text("Apply this layout now")
+                .clicked()
+            {
+                apply_win_layout(app, &name);
+                ui.close();
+            }
+            if ui
+                .small_button("x")
+                .on_hover_text("Delete this layout")
+                .clicked()
+            {
+                app.win_layouts.remove(n);
+                app.save_config();
+                app.status = format!(
+                    "window layout \u{201c}{name}\u{201d} deleted"
+                );
+            }
+        });
+    }
+    ui.separator();
+    if ui
+        .button("dock all windows")
+        .on_hover_text(
+            "Snap every floating window back into dock slots.",
+        )
+        .clicked()
+    {
+        dock_all_windows(app);
+        ui.close();
+    }
+    if ui
+        .button("float all windows")
+        .on_hover_text("Undock every docked window into free windows.")
+        .clicked()
+    {
+        float_all_windows(app);
+        ui.close();
+    }
+    if ui
+        .button("reset window layout")
+        .on_hover_text(
+            "Restore the stock arrangement: slots, sizes and \
+     un-collapsed headers — as after a fresh install.",
+        )
+        .clicked()
+    {
+        reset_window_layout(app);
+        ui.close();
     }
 }
 
@@ -77548,6 +77567,7 @@ mod tests {
     }
 
     include!("ui/v1120_toolbar_paint_tests.rs");
+    include!("ui/v1254_roll_toolbar_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
 
     // =========================================================================
@@ -100797,7 +100817,10 @@ mod tests {
         assert!(t0.x < wr2.max.x - 2.0, "glide controls stay inside the window");
         let hdr_glide = cv2.min.y - wr2.min.y;
         assert!((hdr_glide - hdr_none).abs() < 1.5, "selecting a glide never grows the header");
-        assert!(hdr_none <= 70.0, "roll header regrew: {hdr_none}px");
+        // v1254: the roll's icon toolbar adds exactly one button row.
+        let sp = ctx.global_style().spacing.clone();
+        let cap = 70.0 + sp.interact_size.y + sp.item_spacing.y;
+        assert!(hdr_none <= cap, "roll header regrew: {hdr_none}px");
     }
 
     /// v582 (card t_0346d1f4, UI sweep roll-align) probe: one painted frame of the
@@ -101170,9 +101193,10 @@ mod tests {
         let from = texts.iter().rposition(|t| t.0.contains("Piano roll")).unwrap_or(0);
         let t = &texts[from..];
         // The roll's bar numbers: bare digits painted at the ruler band top.
+        let top = app.piano_roll.as_ref().unwrap().canvas_rect.expect("roll canvas").min.y;
         let nums: Vec<_> = t
             .iter()
-            .filter(|x| x.0.chars().all(|c| c.is_ascii_digit()) && !x.0.is_empty() && x.1.min.y < 160.0 && x.1.min.y > 120.0)
+            .filter(|x| x.0.chars().all(|c| c.is_ascii_digit()) && !x.0.is_empty() && x.1.min.y >= top - 2.0 && x.1.min.y < top + 28.0)
             .collect();
         assert!(!nums.is_empty(), "roll ruler numbers paint: {t:?}");
         for n in &nums {
