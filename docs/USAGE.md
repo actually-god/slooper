@@ -469,6 +469,12 @@ on the clip). Three buttons then act on the selected asset:
   instead of hard-summing: right-click the track head → **Clip crossfade**
   picks the curve (linear, sine — the default — cosine, exp in, exp out,
   log, or one of your sampler crossfade presets). Nothing is ever replaced.
+- **Paint copies**: right-click the arranger toolbar, enable **Paint** in the
+  checklist, select a rack asset and click the brush icon. Press on a lane
+  and drag: copies land back to back along that lane, spaced by the asset
+  length rounded up to the snap grid (snap off: exactly the asset length). A
+  single click places one. Occupied places are skipped, never stacked, and one
+  drag is **one undo step**. **Esc** or the icon turns it off.
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
   selection; **Shift + click** extends to a same-lane run; **Ctrl + A**
   selects every clip. A group drags sideways as one unit. **Delete**
@@ -777,10 +783,11 @@ new asset:
   Delete removes. Note placement follows the grid-toolbar **snap** setting
   (off = any sample).
 - **Paint a line of notes** — hold **Shift** and drag with the left button,
-  or right-click the arranger toolbar, enable **Paint notes** in the
-  checklist, and click its pencil icon while the piano roll is open. With
-  the pencil active, drag without Shift. Click it again to return to normal
-  drawing; hiding it also turns the mode off. In either case, the row is
+  or click the **Paint notes** pencil on the piano roll's own toolbar, the
+  icon row above its controls (right-click that row to show or hide its
+  tools). With the pencil active, drag without Shift. Click it again to
+  return to normal drawing; hiding it also turns the mode off. In either
+  case, the row is
   locked to the one you pressed on, and one note lands on every snap step
   the pointer travels across (each note is one step long, at the
   roll's **vel** setting; with snap off the step is a sixteenth). Steps that

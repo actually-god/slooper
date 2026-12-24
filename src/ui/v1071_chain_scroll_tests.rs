@@ -65,7 +65,7 @@ fn wheel(p: egui::Pos2, d: egui::Vec2) -> Vec<egui::Event> {
 fn chain_rows() -> Vec<ChainRow> {
     ["reverb", "delay", "compressor", "eq", "chorus", "tremolo", "limiter"]
         .iter()
-        .map(|s| ChainRow::Script { stem: (*s).into(), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0 })
+        .map(|s| ChainRow::Script { stem: (*s).into(), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0 })
         .collect()
 }
 
@@ -259,7 +259,7 @@ fn v1249_chain_scroll_case(tag: &str, width: f32, height: f32) {
     app.fx_window = Some(0);
     let slot_count = 44;
     app.fx_rows[0] = (0..slot_count).map(|i| ChainRow::Script {
-        stem: slot_name(i), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0,
+        stem: slot_name(i), params: Vec::new(), bypass: false, sc_srcs: 0, sc_duck_amount: 0.0, sc_last_amount: 0.0,
     }).collect();
     frame(&mut app, &ctx, vec![]);
     let at = app.dyn_wins.iter().position(|d| d.kind == DynKind::Chain(0)).expect("chain registered");
