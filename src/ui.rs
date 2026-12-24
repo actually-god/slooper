@@ -3600,6 +3600,8 @@ pub struct App {
     /// Track whose synth sliders window is open.
     synth_win: Option<usize>,
     synth_output: instrument_output::InstrumentOutput,
+    /// v1279: the drum machine window's output plots (preview voice).
+    drum_output: instrument_output::InstrumentOutput,
     /// v18: files dropped from the OS file manager into the window,
     /// drained from raw input at the top of every frame (routing lives in
     /// `ui_root`): sampler window (while open it owns drops, as ever) →
@@ -4671,6 +4673,7 @@ impl App {
             track_poly: vec![false; MAX_LOOPS],
             synth_win: None,
             synth_output: Default::default(),
+            drum_output: Default::default(),
             os_drops: Vec::new(),
             synth_pick: None,
             vst_editors: std::collections::HashMap::new(),
@@ -16253,6 +16256,8 @@ impl App {
                 commit_now = true;
             }
         });
+        // v1279: hits show between the config row and the pad grid.
+        self.drum_output.show_preview(ui, &self.backend.engine);
         // Step clock: while playing, the pattern runs off the
         // transport position; fired steps audition their hits.
         let step_s = self
@@ -30111,6 +30116,7 @@ impl App {
             }
         });
         self.synth_output.select(&self.backend.engine, synth_output_owner);
+        self.drum_output.settle_preview(&self.backend.engine);
         // v64: the roll keep-focus flag lives exactly one frame — whatever
         // pass order a click took this frame, no stale suppression may
         // reach the user's NEXT click.
@@ -101848,13 +101854,14 @@ mod tests {
         let r0 = app.dyn_wins[i].rect;
         // Corner-drag the window down to ~160 px — far below the 8-row stack.
         let c = egui::pos2(r0[0] + r0[2] - 1.5, r0[1] + r0[3] - 1.5);
-        let to = egui::pos2(c.x, r0[1] + 160.0);
+        // v1279: the output plots sit above the grid; same grid viewport.
+        let to = egui::pos2(c.x, r0[1] + 160.0 + crate::kit::OUTPUT_PLOTS_H);
         drag_steps(&mut app, &ctx, c, to);
         for _ in 0..6 {
             frame(&mut app, &ctx, vec![]);
         }
         let wr = app.dyn_wins[i].rect;
-        assert!(wr[3] < 260.0, "window actually shrank: {wr:?}");
+        assert!(wr[3] < 260.0 + crate::kit::OUTPUT_PLOTS_H, "window actually shrank: {wr:?}");
         // BOTTOM pad row exists but sits BELOW the window floor.
         let perc = app
             .drum_probe
@@ -101919,7 +101926,7 @@ mod tests {
         let i = app.dyn_wins.iter().position(|w| w.kind == DynKind::Drums).unwrap();
         let [x, y, w, h] = app.dyn_wins[i].rect;
         let corner = egui::pos2(x + w - 1.5, y + h - 1.5);
-        drag_steps(&mut app, &ctx, corner, egui::pos2(corner.x, y + 160.0));
+        drag_steps(&mut app, &ctx, corner, egui::pos2(corner.x, y + 160.0 + crate::kit::OUTPUT_PLOTS_H)); // v1279: plots sit above the grid
         for _ in 0..6 {
             frame(&mut app, &ctx, vec![]);
         }

@@ -1473,6 +1473,8 @@ pub struct Engine {
     /// Jack rate, published once at connect (drives tick math + samplers).
     sample_rate: AtomicU32,
     synth_output: synth_output::SynthOutput,
+    /// v1279: the drum window's tap on the asset-preview voice.
+    preview_output: synth_output::SynthOutput,
 
     // ---- metronome ---------------------------------------------------------
     /// Metronome: 0 = off, 1 = on; tempo (BPM); clicks per beat; beats per
@@ -1690,6 +1692,7 @@ impl Engine {
             vst_held: std::sync::Mutex::new(Vec::new()),
             sample_rate: AtomicU32::new(0),
             synth_output: synth_output::SynthOutput::new(),
+            preview_output: synth_output::SynthOutput::new(),
             count_in_req: AtomicU32::new(0),
             count_in_left: AtomicU64::new(0),
             metro_on: AtomicU8::new(0),
@@ -2819,6 +2822,23 @@ impl Engine {
     }
 
     // ---- asset preview -----------------------------------------------------------
+
+    /// v1279: open or close the tap on the preview voice (drum hits and
+    /// sample auditions), mono, before the pan law and the master bus.
+    /// Call from the GUI thread only, alongside `drain_preview_output`.
+    pub fn set_preview_output(&self, on: bool) {
+        self.preview_output.select(on.then_some(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_output_on(&self) -> bool {
+        self.preview_output.target().is_some()
+    }
+
+    /// Copy up to `max_frames` preview samples; 0 while the tap is closed.
+    pub fn drain_preview_output(&self, out: &mut Vec<f32>, max_frames: usize) -> usize {
+        self.preview_output.drain(0, out, max_frames)
+    }
 
     /// Start a SINGLE preview voice (v40): a new audition REPLACES
     /// whatever was playing — the v0.10 additive pool stacked up to 12
@@ -6729,6 +6749,8 @@ struct Proc {
     /// bumps so surviving voices never restart when a new one joins.
     preview_curs: Vec<(u64, usize)>,
     preview_live: bool,
+    /// v1279: this block's preview samples while `preview_output` is open.
+    preview_tap: Vec<f32>,
     /// Reusable per-block clip window list (taken out of self during the
     /// block so the sample loop can call `&mut self` effect code freely).
     clip_buf: Vec<ClipEntry>,
@@ -7059,6 +7081,7 @@ fn new_proc(
         preview_cache_gen: engine.preview_gen(),
         preview_curs: Vec::new(),
         preview_live: false,
+        preview_tap: Vec::with_capacity(8192),
         clip_buf: Vec::new(),
         xf_table: engine.xf_table(),
         xf_table_gen: engine.xf_table_gen(),
@@ -8454,6 +8477,10 @@ impl Proc {
             // never follow it.
             && seek.is_none()
         {
+            // v1279: an open drum plot still needs a clock to fall silent.
+            if let Some((request, _)) = self.engine.preview_output.target() {
+                self.engine.preview_output.publish(request, &[], n);
+            }
             return; // nothing connected, nothing playing: idle
         }
 
@@ -9308,6 +9335,13 @@ impl Proc {
         mix_l.resize(n, 0.0);
         mix_r.clear();
         mix_r.resize(n, 0.0);
+        // v1279: sized only while the drum window listens.
+        let preview_request = self.engine.preview_output.target();
+        let mut preview_tap = std::mem::take(&mut self.preview_tap);
+        preview_tap.clear();
+        if preview_request.is_some() {
+            preview_tap.resize(n, 0.0);
+        }
         vst_tmp.clear();
         vst_tmp.resize(n, 0.0);
         byp_dry.clear();
@@ -9682,6 +9716,9 @@ impl Proc {
                     let buf = &self.preview[k].2;
                     if *idx < buf.len() {
                         pvc += buf[*idx] * F1S2;
+                        if let Some(tap) = preview_tap.get_mut(i) {
+                            *tap += buf[*idx];
+                        }
                         *idx += 1;
                         any = true;
                     }
@@ -9756,6 +9793,11 @@ impl Proc {
                 pos_now += 1;
             }
         }
+
+        if let Some((request, _)) = preview_request {
+            self.engine.preview_output.publish(request, &preview_tap, n);
+        }
+        self.preview_tap = preview_tap;
 
         // Plugin chains: run the held-back track sums (pre-pan) and the
         // monitor tap through their full chains block-wise, folding each
