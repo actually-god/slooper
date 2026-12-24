@@ -184,10 +184,12 @@ fn v1292_take_names_use_the_track_name_and_stay_file_safe() {
 
     // The recording path itself reads the track's label.
     let mut app = headless_app("v1292take");
-    app.arr.set_track_name(0, "Kick");
+    // Not "Kick": the fixture holds kick.wav, and a case-insensitive file
+    // system would number the take "Kick-2".
+    app.arr.set_track_name(0, "Vox");
     app.proj_name.clear();
     let data: std::sync::Arc<[f32]> = vec![0.0f32; 2048].into();
     app.take_pipeline(0, 0, data, false, None);
     let names: Vec<String> = app.assets.iter().map(|a| a.name.clone()).collect();
-    assert!(names.iter().any(|n| n == "Kick"), "{names:?}");
+    assert!(names.iter().any(|n| n == "Vox"), "{names:?}");
 }
