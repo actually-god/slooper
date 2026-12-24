@@ -139,10 +139,23 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
+- **Parametric EQ controls no longer overlap.** Knob captions, graph labels and
+  the pointer's frequency readout each keep their own space, and the window
+  stops shrinking before controls would be cut off.
+- **Parametric EQ controls stay put.** Changing a node's type, switching bands
+  or changing values no longer shifts the buttons and knobs. A filter type
+  without gain leaves its gain slot empty, marked "gain —".
+- **Parametric EQ gain scale is even and labeled.** The graph now runs from
+  +30 to −30 dB in equal steps with 0 dB in the middle, every gridline is
+  labeled, and the analyser's right-hand scale reads in dBFS. Gains below
+  −30 dB are kept and draw on the bottom edge.
 - **Every effect with its sidechain on can pick its own sources.** The
   per-effect part of the mixer's **SC** popup and the cable chooser now lists
   ducked effects, Delay and Vocoder. An effect with its sidechain off is no
   longer listed; its saved picks are kept.
+- **Live input is heard through every selected track.** With several tracks
+  selected (Ctrl- or Shift-click), monitoring used to follow just one. Each
+  selected track now passes the input through its own gain, effects and pan.
 - **Escape dismisses right-click menus and dialogs without moving the pointer.**
   One press dismisses one surface. The reserved F9 shortcut and an alternate
   mixer-layout binding also work while the piano roll has focus.
