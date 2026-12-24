@@ -334,14 +334,15 @@ track-level row and independent of mixer routing (docs/MIXER-ROUTING.md
   pre-v207 path bit-exact: **compressor / limiter / multiband** (all
   detectors) duck on the chosen sources, **vfilter** becomes a keyed
   wah (its follower rides the row), and **delay** ducks its wet tail on
-  it. vocoder and sidechain_comp consumed the row already. Per-effect
-  picker visibility follows the loader's EXACT-v2 flag: the three
-  dynamics + wah — plus hosted plugins whose open entry exposes an SC
-  bus (v435) — are listed in the mixer's per-effect scope (strip `SC`
-  popup + cable chooser); the v3-shape scripts (delay, vocoder,
-  space_echo…) receive the key row through `process_st`'s `sc` argument
-  but surface no per-effect picker yet (their masks stay inert —
-  default-feed behavior unchanged).
+  it. vocoder and sidechain_comp consumed the row already.
+* **Who the mixer scope lists (v1276).** The strip `SC` popup and the
+  cable chooser list a scripted effect while it hears a key: `ext sc`
+  above zero (compressor, limiter, multiband, vfilter, delay), the host
+  duck above zero (keyless scripts), always for the vocoder, and on the
+  loader's EXACT-v2 flag for other key readers (sidechain_comp,
+  third-party). Hosted plugins are listed when their open entry exposes an
+  SC bus (v435). Turning a key off unlists the effect and keeps its stored
+  picks; the strip badge and hover still name them.
 
 **Hosted plugins (v435).** A hosted VST3/CLAP row whose OPEN entry
 exposes a side-chain input bus (`StageEntry::has_sc_bus`: VST3 activated
