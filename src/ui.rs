@@ -88,6 +88,7 @@ mod cable_drag;
 mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
+mod paint_erase;
 mod instrument_output;
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
@@ -3281,6 +3282,7 @@ pub struct App {
     /// v1252: toolbar Paint mode (session-only), and the stroke in flight.
     asset_paint: bool,
     paint_stroke: Option<PaintStroke>,
+    paint_erase: Option<paint_erase::PaintErase>,
     /// Horizontal view offset of the timeline in px (shared by the pinned
     /// ruler and every lane strip — the playhead stays one straight line).
     hscroll: f32,
@@ -4551,6 +4553,7 @@ impl App {
             scrub_drag: false,
             asset_paint: false,
             paint_stroke: None,
+            paint_erase: None,
             hscroll: 0.0,
             grid_view_w: 900.0,
             vscroll: 0.0,
@@ -5157,8 +5160,10 @@ impl App {
         // frame — before any early return — so edits made while a modal /
         // learn mode / roll owns the keyboard are still recorded.
         let down = ctx.input(|i| i.pointer.any_down());
-        // v1252: a paint stroke is one undo step, so it commits only once ended.
-        self.history_observe(down || self.paint_stroke.is_some(), false);
+        // v1252: a paint stroke is one undo step, so it commits only once ended
+        // (v1275: so is a sweep delete).
+        let stroke = self.paint_stroke.is_some() || self.paint_erase.is_some();
+        self.history_observe(down || stroke, false);
         // v356 (card t_e816e1c2): an open STANDARD confirm dialog
         // (kit::confirm) is modal for the KEYBOARD — Space / Delete / Ctrl+S
         // etc. must not act on the tree behind a destructive question the
@@ -10031,6 +10036,7 @@ impl App {
         self.auto_press_pt = None;
         self.auto_click_pt = None;
         self.paint_stroke = None;
+        self.paint_erase = None;
     }
 
     fn delete_selection(&mut self) {
@@ -10609,8 +10615,9 @@ impl App {
     fn set_asset_paint(&mut self, on: bool) {
         self.asset_paint = on;
         self.paint_stroke = None;
+        self.paint_erase = None;
         self.status = if on {
-            "Paint on: drag along a lane to place copies \u{b7} Esc turns it off"
+            "Paint on: drag places copies \u{b7} right-drag deletes \u{b7} Esc turns it off"
         } else {
             "Paint off"
         }
@@ -42965,6 +42972,7 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                     && app.grid_menu_anchor.is_none()
                     && !app.scrub_drag
                     && app.paint_stroke.is_none()
+                    && app.paint_erase.is_none()
                     && app.os_drops.is_empty()
                     && egui::DragAndDrop::payload::<usize>(ui.ctx()).is_none();
                 // v247 (sweep finding #7): rebuild the per-frame membership set ONCE
@@ -42980,6 +42988,9 @@ fn central_panels(ui: &mut egui::Ui, app: &mut App) {
                 }
                 ui.spacing_mut().item_spacing.y = sp;
             });
+        // v1275: every lane rect of this pass is known, so a sweep can
+        // cross tracks.
+        paint_erase::pass(ui.ctx(), app);
         // The mixer panel mirrors this offset so strips stay aligned.
         app.vscroll = out.state.offset.y;
         app.grid_scroll_id = Some(out.id);
@@ -44881,7 +44892,22 @@ fn lane_row(
         && app.marquee_pending.is_none()
         && app.auto_node.is_none()
         && !app.scrub_drag
-        && app.paint_stroke.is_none();
+        && app.paint_stroke.is_none()
+        && app.paint_erase.is_none();
+    // v1275: an armed Paint tool also owns the unmodified right DRAG (sweep
+    // delete); it needs no picked asset. A plain click still opens the menu.
+    if app.asset_paint
+        && no_gesture
+        && resp.is_pointer_button_down_on()
+        && ui.input(|i| {
+            i.modifiers.is_none() && i.pointer.button_pressed(egui::PointerButton::Secondary)
+        })
+    {
+        // The press point: a fast flick has already left it by this frame.
+        if let Some(pt) = ui.input(|i| i.pointer.press_origin()).filter(|p| rect.contains(*p)) {
+            app.paint_erase = Some(paint_erase::PaintErase::new(pt));
+        }
+    }
     // v34 R13: PRIMARY only — is_pointer_button_down_on() fires for the
     // right button too, which armed a node grab and then blocked the
     // RMB-to-delete click behind the gesture guard.
@@ -77616,6 +77642,7 @@ mod tests {
     include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1254_roll_toolbar_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
+    include!("ui/v1275_paint_sweep_delete_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
