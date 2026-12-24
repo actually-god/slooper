@@ -15,6 +15,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   toolbar to show its icon), select an asset in the rack, and drag along a lane
   to place copies back to back, snapped to the grid. A click places one copy,
   occupied spots are skipped, one drag is one undo step, and Esc turns it off.
+  While Paint is on, dragging with the right button deletes every clip the
+  pointer crosses, as one undo step (the assets stay in the rack).
 
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start
