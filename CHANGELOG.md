@@ -103,6 +103,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Exports and bounces through a look-ahead plugin now line up with the dry track.** slooper reads each hosted plugin's reported latency (VST2, VST3 and CLAP) and the offline renders (export, stems, selection, clip and preview bounces, instrument bounces) shift the plugin's output back by that amount, so a limiter or linear-phase EQ no longer lands late. The MCP `chain.list` now shows each slot's `latency_samples`. Live monitoring and playback are not compensated yet.
 
 - **On Windows, the Routing Graph window now lists every device Windows reports.** Playback and capture endpoints (with channel counts) and MIDI inputs and outputs are listed in four groups, with "none reported" for an empty group. Wires between devices cannot be observed under WASAPI, so none are drawn, and the window says so. The list is read only while the window is open.
+- **Track names in sidechain.** The mixer's SC badge, popup rows and hovers,
+  and the effect editor's key readout show a track's custom name. Long names
+  are cut short; hovers spell them out.
 
 ### Fixed
 
