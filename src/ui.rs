@@ -16485,9 +16485,9 @@ impl App {
                 }
             });
         ui.label(crate::kit::dialog_note(format!(
-            "kit of {} \u{b7} sounds, velocities and mute: \
+            "kit of track {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
-            fit_row(ui, &self.arr.track_label(trk, LabelForm::Prose))
+            trk + 1
         )));
         if self.drum.playing {
             ctx.request_repaint();

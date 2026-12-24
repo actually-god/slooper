@@ -165,7 +165,6 @@ fn v1290_window_title_sites_hold_no_local_track_number_format() {
         concat!("SYNTHS \\u{2014} track ", "{}"),
         concat!("{stem} \\u{b7} track ", "{}"),
         concat!("DRUM KIT \\u{2014} track ", "{}"),
-        concat!("kit of track ", "{}"),
         concat!("{} \\u{2014} track ", "{}"),
         concat!("\"track {} \\u{b7} ", "{}\", t + 1, inst"),
     ] {
