@@ -47212,10 +47212,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             if ui
                 .add(egui::RadioButton::new(
                     !mode_sel && !mode_whole && !mode_tracks,
-                    format!(
-                        "{} (selected)",
-                        fit_row(ui, &app.arr.track_label(app.selected, LabelForm::Full))
-                    ),
+                    format!("Track {} (selected)", app.selected + 1),
                 ))
                 .clicked()
             {
