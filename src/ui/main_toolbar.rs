@@ -23,6 +23,7 @@ struct Action<C: 'static = App> {
 
 const CLIP_COLOR: &str = "clip_color";
 const PAINT_NOTES: &str = "paint_notes";
+const QUANTIZE_NOTES: &str = "quantize_notes";
 
 const ACTIONS: &[Action] = &[
     Action {
@@ -321,6 +322,15 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     shortcut: |_| None,
     disabled_reason: |_| None,
     run: toggle_paint_notes,
+}, Action {
+    id: QUANTIZE_NOTES,
+    label: "Quantize notes",
+    help: "Snap every note onto the quantize grid",
+    default_visible: true,
+    paint: paint_quantize,
+    shortcut: |_| None,
+    disabled_reason: |_| None,
+    run: |_| {}, // Needs the app's grid: `roll_toolbar` runs it.
 }];
 
 const ROLL_TOGGLES: &[Toggle<PianoRoll>] = &[Toggle {
@@ -498,6 +508,21 @@ fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
         p.line_segment([edge[0], edge[1]], stroke);
     }
     p.line_segment([at(0.5, -3.5), at(3.5, -0.5)], stroke);
+}
+
+fn paint_quantize(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| pos2(c.x + x, c.y + y);
+    // Two grid lines, each with a note block starting exactly on it.
+    for x in [-6.0, 0.0] {
+        p.line_segment([at(x, -6.0), at(x, 6.0)], stroke);
+    }
+    for (x, y) in [(-6.0, -4.0), (0.0, 1.0)] {
+        let block = [at(x, y), at(x + 4.5, y), at(x + 4.5, y + 3.0), at(x, y + 3.0)];
+        for edge in block.windows(2) {
+            p.line_segment([edge[0], edge[1]], stroke);
+        }
+    }
 }
 
 fn toggle_paint_notes(roll: &mut PianoRoll) {
@@ -800,7 +825,9 @@ pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
             strip(ui, roll, shown, ROLL_TOGGLES, |roll, action, response| {
                 if response.clicked() {
                     (action.run)(roll);
-                    if action.id == PAINT_NOTES {
+                    if action.id == QUANTIZE_NOTES {
+                        app.quantize_roll_notes(roll);
+                    } else if action.id == PAINT_NOTES {
                         app.status = if roll.toolbar_paint == Some(true) {
                             "Paint notes on: drag in the piano roll"
                         } else {

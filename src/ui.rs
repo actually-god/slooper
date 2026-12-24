@@ -19300,6 +19300,15 @@ impl App {
         publish_scroll_extent(ui.ctx(), ROLL_SCROLL_EXTENT, &out);
     }
 
+    /// The roll toolbar's **Quantize notes** icon.
+    fn quantize_roll_notes(&mut self, roll: &mut PianoRoll) {
+        let step = quantize::denom_step_f(PPQ as u32, self.q_denom());
+        let n = roll.pat.notes.len();
+        roll.pat.quantize_fractional_grid(step);
+        roll.changed = true;
+        self.status = format!("quantized {n} note(s) to {}", self.q_label());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn roll_body(
         &mut self,
@@ -19438,17 +19447,6 @@ impl App {
                         } else {
                             "metronome OFF".into()
                         };
-                    }
-                    if ui
-                        .button("quantize")
-                        .on_hover_text("Snap every note onto the quantize grid")
-                        .clicked()
-                    {
-                        let step = quantize::denom_step_f(PPQ as u32, self.q_denom());
-                        let n = roll.pat.notes.len();
-                        roll.pat.quantize_fractional_grid(step);
-                        roll.changed = true;
-                        self.status = format!("quantized {n} note(s) to {}", self.q_label());
                     }
                     // v59 (backlog S6): the roll's OWN snap switch — the
                     // SAME app state as the grid header's (the metro
@@ -53046,12 +53044,7 @@ mod tests {
         frame(&mut app, &ctx, vec![moved(g), btn_btn(g, false)]);
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 1);
-        // galley_at_LAST: the MAIN header paints a "quantize" label too
-        // (it draws first), and the near-fullscreen roll window covers it
-        // — a first-match lookup would click into the void.
-        let q = galley_at_last(&mut app, &ctx, "quantize")
-            .expect("quantize button")
-            .center();
+        let q = v1256_quantize_icon(&mut app, &ctx).center();
         frame(&mut app, &ctx, vec![moved(q), btn_btn(q, true)]);
         frame(&mut app, &ctx, vec![btn_btn(q, false)]);
         assert!(app.status.contains("quantized"), "{}", app.status);
@@ -53105,9 +53098,7 @@ mod tests {
                 });
             }
         }
-        let q = galley_at_last(&mut app, &ctx, "quantize")
-            .expect("quantize button")
-            .center();
+        let q = v1256_quantize_icon(&mut app, &ctx).center();
         frame(&mut app, &ctx, vec![moved(q), btn_btn(q, true)]);
         frame(&mut app, &ctx, vec![btn_btn(q, false)]);
         assert!(
@@ -53144,7 +53135,7 @@ mod tests {
                 ch: 0, note: 60, vel: 100, press: 0, start: 130, len: 100, bend: None,
             });
         }
-        let q = galley_at_last(&mut app, &ctx, "quantize").expect("quantize button").center();
+        let q = v1256_quantize_icon(&mut app, &ctx).center();
         frame(&mut app, &ctx, vec![moved(q), btn_btn(q, true)]);
         frame(&mut app, &ctx, vec![btn_btn(q, false)]);
         let n = app.piano_roll.as_ref().unwrap().pat.notes[0];
@@ -53174,7 +53165,7 @@ mod tests {
             .map(|(i, &(start, len, _, _))| crate::midipat::Note {
                 ch: 0, note: 60 + i as u8, vel: 100, press: 0, start, len, bend: None,
             }).collect();
-        let q = galley_at_last(&mut app, &ctx, "quantize").expect("quantize button").center();
+        let q = v1256_quantize_icon(&mut app, &ctx).center();
         click_pt(&mut app, &ctx, q);
         assert_eq!(app.status, "quantized 5 note(s) to 1/7");
         let pat = &app.piano_roll.as_ref().unwrap().pat;
@@ -77385,6 +77376,7 @@ mod tests {
 
     include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1254_roll_toolbar_tests.rs");
+    include!("ui/v1256_roll_quantize_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
@@ -100710,7 +100702,7 @@ mod tests {
                 .iter()
                 .filter(|t| t.1.center().y > wr.min.y + 30.0 && t.1.center().y < cv.min.y && !t.0.is_empty() && t.3 < 17.0)
                 .collect();
-            let q = row.iter().find(|t| t.0 == "quantize").expect("quantize paints");
+            let q = row.iter().find(|t| t.0 == "clear").expect("clear paints");
             eprintln!("v582 DIAG {tag} toolbar ref baseline {:.2}", q.2);
             let mut n = 0;
             for t in &row {
@@ -100933,11 +100925,11 @@ mod tests {
         let body = find("snap");
         assert_eq!(body.2, 13.0, "reference body size");
         let combo_h = v565_frame_of(&rects, find("sixteenth note").1).height();
-        for w in ["quantize", "clear", "save", "preview", "preview:"] {
+        for w in ["clear", "save", "preview", "preview:"] {
             let g = find(w);
             assert_eq!(g.2, body.2, "{w:?} font size {} must be the body size {}", g.2, body.2);
         }
-        for w in ["quantize", "clear", "save", "preview"] {
+        for w in ["clear", "save", "preview"] {
             let h = v565_frame_of(&rects, find(w).1).height();
             assert_eq!(h, combo_h, "{w:?} button row {h} must equal the combo/selectable row {combo_h}");
         }
