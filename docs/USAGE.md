@@ -360,6 +360,7 @@ under modifiers.
 | Arrangement timeline | Ctrl/Cmd | wheel | time zoom |
 | Arrangement timeline | Shift | wheel | horizontal pan |
 | Arrangement lane | Shift | drag | paint copies of the selected asset — pencil cell cursor |
+| Arrangement lane | Shift + right button | click or drag | delete clips — delete (not-allowed) cursor |
 | Piano roll canvas | Ctrl/Cmd | wheel | time zoom |
 | Piano roll canvas | Alt | wheel | row zoom |
 | Piano roll canvas | Shift | drag | paint a line of notes — pencil cell cursor |
@@ -487,6 +488,10 @@ on the clip). Three buttons then act on the selected asset:
   the pointer crosses is removed, on any lane, and the whole drag is **one
   undo step**. The assets stay in the rack, and no asset needs to be selected.
   A right click without a drag still opens the clip menu.
+- **Shift delete**: with Paint on or off, hold **Shift** and right-click a clip
+  to delete it, or right-drag to delete every clip you cross, as **one undo
+  step**. No menu opens and the assets stay in the rack. The cursor shows a
+  not-allowed sign. Let go of Shift mid-drag to pause.
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
   selection; **Ctrl + A** selects every clip. A group drags sideways as one unit. **Delete**
   removes all selected placements; the assets stay in the rack.

@@ -1,5 +1,6 @@
 //! v1275: right-drag sweep delete on the arranger while Paint is on - the
-//! lane twin of the piano roll's Shift+RMB sweep. Asset files stay.
+//! lane twin of the piano roll's Shift+RMB sweep. v1311: holding Shift is
+//! the same sweep without arming Paint. Asset files stay.
 
 use super::*;
 
@@ -12,11 +13,23 @@ pub(super) struct PaintErase {
     /// press is still a click and opens the clip menu.
     live: bool,
     removed: usize,
+    /// Armed with Shift held: live from the press, so it is never a click.
+    shift: bool,
 }
 
 impl PaintErase {
     pub(super) fn new(at: egui::Pos2) -> Self {
-        Self { from: at, prev: at, live: false, removed: 0 }
+        Self { from: at, prev: at, live: false, removed: 0, shift: false }
+    }
+
+    pub(super) fn shift(at: egui::Pos2) -> Self {
+        Self { live: true, shift: true, ..Self::new(at) }
+    }
+
+    /// The lane keeps its own right-click actions (menu, automation node
+    /// removal) off a Shift gesture.
+    pub(super) fn owns_click(&self) -> bool {
+        self.shift
     }
 }
 
@@ -51,7 +64,9 @@ fn crossed(app: &App, a: egui::Pos2, b: egui::Pos2) -> Vec<ClipId> {
 pub(super) fn pass(ctx: &egui::Context, app: &mut App) {
     // Taken out for the delete: `delete_clips` cancels every grid gesture.
     let Some(mut s) = app.paint_erase.take() else { return };
-    let (at, down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.secondary_down()));
+    let (at, down, shift) = ctx.input(|i| {
+        (i.pointer.latest_pos(), i.pointer.secondary_down(), i.modifiers.shift)
+    });
     if let Some(at) = at {
         let slop = ctx.options(|o| o.input_options.max_click_dist);
         if !s.live && at.distance(s.from) > slop {
@@ -61,8 +76,11 @@ pub(super) fn pass(ctx: &egui::Context, app: &mut App) {
             app.grid_menu_anchor = None;
         }
         if s.live {
+            // The roll's v860 rule: Shift up pauses a Shift sweep, and
+            // `prev` still follows so resuming does not back-fill.
+            let lifted = s.shift && !shift && !app.asset_paint;
             // Nothing is removed from under a floating window.
-            if !over_side_window(app, at) {
+            if !lifted && !over_side_window(app, at) {
                 let ids = crossed(app, s.prev, at);
                 if !ids.is_empty() {
                     s.removed += app.delete_clips(&ids);
