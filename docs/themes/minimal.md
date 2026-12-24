@@ -83,9 +83,13 @@ numbers drift).
 | arrangement + topbar | 26 / 7 | 15 / 5 |
 | mixer | 98 / 18 | 95 / 18 |
 | plugin editor | 28 / 3 | 22 / 3 |
-| piano roll (config rows) | 32 / 62 | 30 / 62 |
+| piano roll (config rows) | 30 / 77 | 28 / 77 |
+
+_v1256 (card t_5f574bb6): the roll's quantize text button became the Quantize notes icon (one text control fewer, its vector strokes added); piano-roll built-in 31/69→30/77, minimal 29/69→28/77._
 
 _v1254 (card t_45346c2d): the piano roll's icon row adds the Paint notes button and its vector pencil strokes; piano-roll built-in 31/58→32/62, minimal 30/56→30/62._
+
+_v1260 (card t_ce7e3db6): the `vel curve` text toggle becomes a vector icon on the icon row (one text control fewer, seven strokes more); piano-roll built-in 32/62→31/69, minimal 30/62→29/69._
 
 _v1235: removing the Tools button changes the fixed-band paint census: the Minimal tied mixer shows 95 rather than 89 text controls, and the built-in piano-roll sample counts 31 rather than 32, including the underlying arranger paint. The Minimal census still shrinks on every surface._
 
