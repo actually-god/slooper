@@ -513,15 +513,13 @@ fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
 fn paint_quantize(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     let at = |x, y| pos2(c.x + x, c.y + y);
-    // Two grid lines, each with a note block starting exactly on it.
-    for x in [-6.0, 0.0] {
-        p.line_segment([at(x, -6.0), at(x, 6.0)], stroke);
+    // A ticked grid ruler with two note blocks sitting exactly on its ticks.
+    p.line_segment([at(-6.0, -5.0), at(6.0, -5.0)], stroke);
+    for x in [-6.0, 0.0, 6.0] {
+        p.line_segment([at(x, -7.0), at(x, -3.0)], stroke);
     }
-    for (x, y) in [(-6.0, -4.0), (0.0, 1.0)] {
-        let block = [at(x, y), at(x + 4.5, y), at(x + 4.5, y + 3.0), at(x, y + 3.0)];
-        for edge in block.windows(2) {
-            p.line_segment([edge[0], edge[1]], stroke);
-        }
+    for (x, y) in [(-6.0, -1.0), (0.0, 3.0)] {
+        p.rect_filled(Rect::from_min_max(at(x, y), at(x + 6.0, y + 3.0)), 0.0, stroke.color);
     }
 }
 
