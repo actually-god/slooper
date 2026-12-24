@@ -427,10 +427,12 @@ pub(crate) const FM_VIEW_H: f32 = 76.0;
 pub(crate) const PARTIAL_VIEW_H: f32 = FM_VIEW_H;
 /// v1303: the granular instrument's source waveform and grain window.
 pub(crate) const GRAIN_VIEW_H: f32 = FM_VIEW_H;
+/// v1304: tri_osc's oscillator-mix trace, in the same block.
+pub(crate) const TRI_VIEW_H: f32 = FM_VIEW_H;
 /// Its equal-width bars: one slot per harmonic, a 2 px gap between them.
 pub(crate) const PARTIAL_BAR_PITCH: f32 = 10.0;
 pub(crate) const PARTIAL_BAR_W: f32 = 8.0;
-/// Extra default height for a window with either view: the view plus its caption.
+/// Extra default height for a window with one of these views: the view plus its caption.
 pub(crate) const FM_BLOCK_H: f32 = FM_VIEW_H + 24.0;
 /// Compact output plots in the native instrument's scroll body.
 pub(crate) const OUTPUT_WAVE_H: f32 = 28.0;
