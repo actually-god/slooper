@@ -2976,6 +2976,9 @@ pub struct App {
     carry_was_docked: bool,
     dock_rects: Vec<[f32; 4]>,
     dock_collapsed: Vec<bool>,
+    /// v1277: the button cluster each docked header painted last frame, as
+    /// `(window, rect)`. [`header_bar_hit`] leaves these to the buttons.
+    head_btn_rects: Vec<(usize, egui::Rect)>,
     /// v35 R5: dynamic windows (plugin params, FX chain, synth, drums,
     /// piano roll, automation manager). Index = 4 + position; they dock,
     /// stack, re-order and float exactly like the four primary panels.
@@ -4432,6 +4435,7 @@ impl App {
             carry_was_docked: false,
             dock_rects: vec![[0.0; 4]; 4],
             dock_collapsed: vec![false; 4],
+            head_btn_rects: Vec::new(),
             dyn_wins: Vec::new(),
             dock_just_floated: None,
             float_rect_req: Vec::new(),
@@ -15392,13 +15396,8 @@ impl App {
         self.show_drums = open;
     }
 
-    /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the DRUM MACHINE
-    /// body (toolbar row + step grid + footer note) rides ONE shared
-    /// `kit::floating_scroll` (law 6, the v1071/v1073 idiom): below its roomy
-    /// size the toolbar's trailing buttons and footer would otherwise clip
-    /// with no bar (the grid itself already scrolls, v178). Bars paint ONLY
-    /// on overflow; the inner grid area keeps its bounded scroll. Float
-    /// window AND docked panel share this entry.
+    /// One shared body scroll for the toolbar, grid and footer in both
+    /// placements. The step columns can still overflow horizontally.
     fn drum_win_scrolled(&mut self, ui: &mut egui::Ui) {
         if !ui.available_size().is_finite() {
             return self.drum_win_body(ui);
@@ -16270,22 +16269,12 @@ impl App {
                 self.audition_impulse(k, v);
             }
         }
-        // v178 (TS-023): the grid SCROLLS. This body paints inside
-        // body_clipped, so before v178 a shrunk window (or the full
-        // 16-pad kit, or a wide subdivision) silently lost rows at the
-        // floor and columns at the right — the exact v89 sampler-map
-        // class. Vertical is bounded against the offered height (floored
-        // so tiny frames still show a strip of pads, the v44 kit-list
-        // rule). The chrome is shared with the outer scroll (v1236).
-        let grid_h = (ui.available_height() - 42.0).max(88.0);
-        crate::kit::floating_scroll(
-            ui,
-            |a| a.id_salt("drumgrid").max_height(grid_h).auto_shrink([false, true]),
-            |ui| {
-                egui::Grid::new("drum_grid")
-                    .num_columns(self.drum.steps + 3)
-                    .spacing([2.0, 3.0])
-                    .show(ui, |ui| {
+        // The window's scroll area moves the entire grid with its header
+        // and footer, including step columns wider than the viewport.
+        egui::Grid::new("drum_grid")
+            .num_columns(self.drum.steps + 3)
+            .spacing([2.0, 3.0])
+            .show(ui, |ui| {
                 for (p, pad) in pads.iter().enumerate() {
                     // v178 (TS-023): 52 px of monospace silently loses a
                     // long pad name — a clipped row hovers its identity
@@ -16439,9 +16428,7 @@ impl App {
                     }
                     ui.end_row();
                 }
-                    });
-            },
-        );
+            });
         ui.label(crate::kit::dialog_note(format!(
             "kit of track {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
@@ -23726,7 +23713,7 @@ impl App {
         // forced (0,0)-(1,1) nodes land identical). Rename reads the
         // same box instead of owning a TextEdit inside the close-on-click
         // popup (the v47/v50e focus-death class); menu buttons self-close.
-        // Keep the chips above the key-map ScrollArea; rename and delete use
+        // Keep the chips above the key map; rename and delete use
         // their secondary-click menus (`v196_xf_preset_rename_follows_selection`
         // and `v196_xf_preset_delete_falls_back_to_linear`).
         enum XfPresetAct {
@@ -23884,10 +23871,12 @@ impl App {
                 }
             }
         }
-        // v89 reachability stays; v1236 replaces the solid chrome (UX intake item 6).
-        crate::kit::floating_scroll(ui, |a| a.auto_shrink([false, false]), |ui| {
-            self.smap_body(ui, t, col_w);
-        });
+        // The window body scrolls the full key map. Keep Delete scoped to
+        // the map itself, not the instrument and crossfade controls above it.
+        let map = ui.scope(|ui| self.smap_body(ui, t, col_w));
+        if ui.rect_contains_pointer(map.response.interact_rect) {
+            self.del_hover = Some(DelHover::SmapLane(t));
+        }
     }
 
     /// v373: the audio-asset picker snapshot, memoised behind
@@ -23960,11 +23949,6 @@ impl App {
         // Resolve the slot paths against the rack before painting missing
         // markers, including on the first frame after restore.
         self.warm_sampler_map(t);
-        // v600: the map window is the Delete-key target for its SELECTED
-        // lane while the pointer rests on it.
-        if ui.rect_contains_pointer(ui.max_rect()) {
-            self.del_hover = Some(DelHover::SmapLane(t));
-        }
         let roll_w = SMAP_ROLL_W;
         // v178 (TS-023): sampler-map data palette, named and homed next to
         // its painter (kit.rs module doc: data palettes live with their
@@ -24708,7 +24692,7 @@ impl App {
             format!("\u{266a} {stem} \u{b7} track {}", t + 1),
         );
         // Give new sampler windows a wider default for the inline key map;
-        // the map scrolls independently of the window size.
+        // the body scrollbar keeps the full map within reach.
         let is_sampler = self
             .synth_registry
             .desc(&stem)
@@ -24737,15 +24721,9 @@ impl App {
         }
     }
 
-    /// v1093 (card t_4c63c928, UI sweep native-synth-scroll): the synth /
-    /// sampler window body (`synth_sliders_body`: preset bar, sliders, sampler
-    /// picker + drop zone + key map, drum-kit chrome) rides ONE shared
-    /// `kit::floating_scroll` (law 6, the v1071 chain / v1073 rack idiom): when
-    /// the window shrinks, the tail stays reachable with a solid bar only on
-    /// overflowing axes. The width is fenced by the bar's allocated width.
-    /// The inner areas (kit pad list, sampler key map) keep their own bounded
-    /// scrolls. An unbounded region paints straight through (`body_clipped`).
-    /// Floating window AND docked panel share this entry (`dyn_body`).
+    /// One shared body scroll for the synth parameters and pad list or
+    /// sampler key map, whether floating or docked. A wide key map can
+    /// still overflow horizontally.
     fn synth_sliders_scrolled(&mut self, ui: &mut egui::Ui, t: usize) {
         if !ui.available_size().is_finite() {
             return self.synth_sliders_body(ui, t);
@@ -25112,246 +25090,214 @@ impl App {
         let mut kit_changed = false;
         let mut remove_pad: Option<usize> = None;
         self.kit_drop_rects.retain(|(tt, _, _)| *tt != t);
-        // Bound the scrollable pad list independently of the toolbar.
-        // v1106 (card t_e64e83c3): the list's height may NOT exceed the room
-        // the body actually offers. `available_height()` here is the leftover
-        // after the ~326 pt of kit chrome above (56 pt at the 500x430
-        // default; 0 once the chrome overflows the body at the minimum
-        // window), and egui's DEFAULT `min_scrolled_size` (64 pt) was
-        // flooring the inner viewport ABOVE that room: at the default a
-        // 64-pt viewport in a 56-pt slot overran the body's lower edge (the
-        // last row's `100` readout clipped at the body edge), and at the
-        // minimum window a 64-pt viewport in the 40-pt body viewport left
-        // the list's top in a dead zone the v1093 outer scroll could never
-        // bring into view. Cap the slot at the offered room, pin
-        // `min_scrolled_height` to the same bound so the inner viewport can
-        // never exceed it, and keep a one-row floor (KIT_LIST_MIN_H) so a
-        // starved body still leaves a scrollable list — the v1093 outer
-        // scroll owns the tail. The roomy cap (avail−150, floor 88) and the
-        // unbounded auto-size branch are unchanged.
-        let avail_h = ui.available_height();
-        let pad_list_h = (avail_h - 150.0).max(88.0).min(avail_h).max(KIT_LIST_MIN_H);
-        let kitlist_out = crate::kit::floating_scroll(ui, |a| a.hscroll(false)
-            .id_salt(("kitlist", t))
-            .max_height(pad_list_h)
-            .min_scrolled_height(pad_list_h)
-            .auto_shrink([false, true]), |ui| {
-                for p in 0..kit.len() {
-                    let rowr = ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut kit[p].name)
-                                    .desired_width(56.0),
-                            )
-                            // v178 (TS-023): the box is the pad's rename
-                            // field — say so (and where the name shows up).
-                            .on_hover_text(
-                                "pad name \u{b7} rename here (shows in the \
-                                 DRUMS window row and the audition echo)",
-                            )
-                            .changed()
-                        {
-                            kit_changed = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(crate::kit::chip("\u{266a}"))
-                                    .min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)),
-                            )
-                            .on_hover_text("Audition this pad")
-                            .clicked()
-                        {
-                            let k = self
-                                .assets
-                                .iter()
-                                .position(|a| a.path.to_string_lossy() == kit[p].asset_path);
-                            if let Some(k) = k {
-                                let v = kit[p].vel.max(1);
-                                self.audition_impulse(k, v);
-                            }
-                        }
-                        let cur_path = kit[p].asset_path.clone();
-                        // v129: separator-safe stem label (was a slash-only
-                        // rsplit — full path on Windows scans, card t_b47cb577).
-                        let label = sample_stem_label(&cur_path);
-                        // v178 (TS-023): a long stem in the 110-px combo
-                        // must hover the FULL sound name (v87 law). v252
-                        // (TS-013 GAP): egui 0.36's ComboBox defaults to
-                        // EXTEND — a long stem EXPANDED the button (a
-                        // 491-px galley pushed this row's trailing
-                        // controls out of the clip) and the wrap-enabled
-                        // label probe could never see it. The combo now
-                        // gets an HONEST 110-px cell + `.truncate()` (one
-                        // line + '…'), and the probe measures the VERY
-                        // slot the combo truncates against: cell minus
-                        // the button margin and the arrow chrome (the
-                        // combo's own wrap_width terms, measured in diag:
-                        // 110 − 2×4 − 4 − 14 = 84.0 px at default
-                        // spacing). The hover rides the statement chain
-                        // so the v173 combo-owner rule sees it.
-                        let sp = &ui.style().spacing;
-                        let combo_w = 110.0;
-                        let slot_w = (combo_w
-                            - 2.0 * sp.button_padding.x
-                            - sp.icon_spacing
-                            - sp.icon_width)
-                            .max(24.0);
-                        let lbl_clipped = crate::kit::label_clipped(
-                            ui,
-                            &label,
-                            slot_w,
-                            egui::TextStyle::Button,
-                            None,
-                        );
-                        let kit_hover = if lbl_clipped {
-                            format!(
-                                "sound \u{201c}{label}\u{201d} \u{b7} click to change it"
-                            )
-                        } else {
-                            "change this pad's sound (click for the sample list)"
-                                .to_string()
-                        };
-                        // A zero-height cell starts at the row centre and
-                        // drops this picker (and the controls to its right).
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(combo_w, INSTR_ROW_H),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                egui::ComboBox::from_id_salt(format!("kit_asset_{t}_{p}"))
-                                    .selected_text(label.clone())
-                                    .width(combo_w)
-                                    .truncate()
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(cur_path.is_empty(), "(silent)")
-                                            .on_hover_text("unassign the sample (pad stays silent)")
-                                            .clicked()
-                                        {
-                                            kit[p].asset_path.clear();
-                                            kit[p].asset = None;
-                                            kit_changed = true;
-                                            // v178 (TS-023): "silent" is only one
-                                            // combo label — name the pad it hit.
-                                            self.status = format!(
-                                                "drum kit: pad {} \u{b7} silent (sample unassigned)",
-                                                p + 1
-                                            );
-                                        }
-                                        for (path, nm) in &audio_rows {
-                                            if ui
-                                                .selectable_label(&cur_path == path, nm.as_str())
-                                                .on_hover_text("assign this sample to the pad")
-                                                .clicked()
-                                            {
-                                                kit[p].asset_path = path.clone();
-                                                kit[p].asset = None;
-                                                kit_changed = true;
-                                                // v178 (TS-023): the combo picks up
-                                                // the new label, but a pick on row
-                                                // 12 read from row 2 shows nothing —
-                                                // the echo names pad and sample.
-                                                self.status = format!(
-                                                    "drum kit: pad {} \u{b7} sample \u{201c}{nm}\u{201d}",
-                                                    p + 1
-                                                );
-                                            }
-                                        }
-                                    })
-                                    .response
-                                    .on_hover_text(kit_hover);
-                            },
-                        );
-
-                        let before_v = kit[p].vel;
-                        let rv = ui
-                            .add_sized(
-                                [crate::kit::KIT_VELOCITY_W, crate::kit::CLIP_SLIDER_H],
-                                crate::kit::filled_slider(&mut kit[p].vel, 1..=127),
-                            )
-                            .on_hover_text("Default paint velocity");
-                        if p_changed(&rv, before_v, &mut kit[p].vel) {
-                            kit_changed = true;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(crate::kit::chip(if kit[p].muted { "m" } else { "\u{00b7}" }))
-                                    .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
-                            )
-                            .on_hover_text("Mute pad")
-                            .clicked()
-                        {
-                            kit[p].muted = !kit[p].muted;
-                            kit_changed = true;
-                            // v178 (TS-023): a ·→m flip on one row of up to
-                            // 16 is easy to miss — echo which pad changed.
-                            self.status = format!(
-                                "drum kit: pad {} {} \u{b7} {}",
-                                p + 1,
-                                if kit[p].muted { "muted" } else { "unmuted" },
-                                kit[p].name
-                            );
-                        }
-                        if ui
-                            .add_enabled(
-                                kit.len() > 1,
-                                egui::Button::new(crate::kit::chip("\u{00d7}"))
-                                    .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
-                            )
-                            .on_hover_text("Remove this pad")
-                            .on_disabled_hover_text("the kit must keep at least one pad")
-                            .clicked()
-                        {
-                            remove_pad = Some(p);
-                        }
-                    });
-                    // v34 R5: every pad row is a drop target. IN-APP drags
-                    // (rack rows carry the asset-index payload) land here
-                    // directly; OS files are hit-tested centrally against
-                    // the rect registered just below.
-                    self.kit_drop_rects.push((t, p, rowr.response.rect));
-                    // v220 (DND-SWEEP): destination-only for BOTH arms.
-                    // The retired code bordered EVERY pad while any drag
-                    // flew (the v209 rack bug class), with no way to tell
-                    // an inner-app move from an OS file drag. One hover
-                    // interact drives paint AND the release handler, so
-                    // both arms' paint == landing by construction: the
-                    // inner-app gate is this response's pointer containment
-                    // (= its own dnd_release gate) and the OS gate matches
-                    // the frame-end landing hit-test, which resolves
-                    // pointer.hover_pos() against these very rects.
-                    let padz = rowr.response.interact(egui::Sense::hover());
-                    if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
-                        && padz.contains_pointer()
-                    {
-                        crate::kit::dnd_destination(ui.painter(), rowr.response.rect);
-                    } else if crate::kit::dnd_os_armed(ui.ctx()) && padz.contains_pointer() {
-                        crate::kit::dnd_destination_os(ui.painter(), rowr.response.rect);
-                    }
-                    if let Some(a) = padz
-                        .dnd_release_payload::<usize>()
-                        .map(|a| *a)
-                    {
-                        if let Some(path) = self
-                            .assets
-                            .get(a)
-                            .map(|as_| as_.path.to_string_lossy().into_owned())
-                        {
-                            kit[p].asset_path = path;
-                            kit[p].asset = None;
-                            kit_changed = true;
-                            self.status = format!("drum kit: pad {} <- dropped asset", p + 1);
-                        }
+        // Pad rows extend the body rather than opening a second viewport.
+        for p in 0..kit.len() {
+            let rowr = ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut kit[p].name)
+                            .desired_width(56.0),
+                    )
+                    // v178 (TS-023): the box is the pad's rename
+                    // field — say so (and where the name shows up).
+                    .on_hover_text(
+                        "pad name \u{b7} rename here (shows in the \
+                         DRUMS window row and the audition echo)",
+                    )
+                    .changed()
+                {
+                    kit_changed = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(crate::kit::chip("\u{266a}"))
+                            .min_size(egui::vec2(INSTR_PLAY_W, INSTR_ROW_H)),
+                    )
+                    .on_hover_text("Audition this pad")
+                    .clicked()
+                {
+                    let k = self
+                        .assets
+                        .iter()
+                        .position(|a| a.path.to_string_lossy() == kit[p].asset_path);
+                    if let Some(k) = k {
+                        let v = kit[p].vel.max(1);
+                        self.audition_impulse(k, v);
                     }
                 }
+                let cur_path = kit[p].asset_path.clone();
+                // v129: separator-safe stem label (was a slash-only
+                // rsplit — full path on Windows scans, card t_b47cb577).
+                let label = sample_stem_label(&cur_path);
+                // v178 (TS-023): a long stem in the 110-px combo
+                // must hover the FULL sound name (v87 law). v252
+                // (TS-013 GAP): egui 0.36's ComboBox defaults to
+                // EXTEND — a long stem EXPANDED the button (a
+                // 491-px galley pushed this row's trailing
+                // controls out of the clip) and the wrap-enabled
+                // label probe could never see it. The combo now
+                // gets an HONEST 110-px cell + `.truncate()` (one
+                // line + '…'), and the probe measures the VERY
+                // slot the combo truncates against: cell minus
+                // the button margin and the arrow chrome (the
+                // combo's own wrap_width terms, measured in diag:
+                // 110 − 2×4 − 4 − 14 = 84.0 px at default
+                // spacing). The hover rides the statement chain
+                // so the v173 combo-owner rule sees it.
+                let sp = &ui.style().spacing;
+                let combo_w = 110.0;
+                let slot_w = (combo_w
+                    - 2.0 * sp.button_padding.x
+                    - sp.icon_spacing
+                    - sp.icon_width)
+                    .max(24.0);
+                let lbl_clipped = crate::kit::label_clipped(
+                    ui,
+                    &label,
+                    slot_w,
+                    egui::TextStyle::Button,
+                    None,
+                );
+                let kit_hover = if lbl_clipped {
+                    format!(
+                        "sound \u{201c}{label}\u{201d} \u{b7} click to change it"
+                    )
+                } else {
+                    "change this pad's sound (click for the sample list)"
+                        .to_string()
+                };
+                // A zero-height cell starts at the row centre and
+                // drops this picker (and the controls to its right).
+                ui.allocate_ui_with_layout(
+                    egui::vec2(combo_w, INSTR_ROW_H),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        egui::ComboBox::from_id_salt(format!("kit_asset_{t}_{p}"))
+                            .selected_text(label.clone())
+                            .width(combo_w)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(cur_path.is_empty(), "(silent)")
+                                    .on_hover_text("unassign the sample (pad stays silent)")
+                                    .clicked()
+                                {
+                                    kit[p].asset_path.clear();
+                                    kit[p].asset = None;
+                                    kit_changed = true;
+                                    // v178 (TS-023): "silent" is only one
+                                    // combo label — name the pad it hit.
+                                    self.status = format!(
+                                        "drum kit: pad {} \u{b7} silent (sample unassigned)",
+                                        p + 1
+                                    );
+                                }
+                                for (path, nm) in &audio_rows {
+                                    if ui
+                                        .selectable_label(&cur_path == path, nm.as_str())
+                                        .on_hover_text("assign this sample to the pad")
+                                        .clicked()
+                                    {
+                                        kit[p].asset_path = path.clone();
+                                        kit[p].asset = None;
+                                        kit_changed = true;
+                                        // v178 (TS-023): the combo picks up
+                                        // the new label, but a pick on row
+                                        // 12 read from row 2 shows nothing —
+                                        // the echo names pad and sample.
+                                        self.status = format!(
+                                            "drum kit: pad {} \u{b7} sample \u{201c}{nm}\u{201d}",
+                                            p + 1
+                                        );
+                                    }
+                                }
+                            })
+                            .response
+                            .on_hover_text(kit_hover);
+                    },
+                );
+
+                let before_v = kit[p].vel;
+                let rv = ui
+                    .add_sized(
+                        [crate::kit::KIT_VELOCITY_W, crate::kit::CLIP_SLIDER_H],
+                        crate::kit::filled_slider(&mut kit[p].vel, 1..=127),
+                    )
+                    .on_hover_text("Default paint velocity");
+                if p_changed(&rv, before_v, &mut kit[p].vel) {
+                    kit_changed = true;
+                }
+                if ui
+                    .add(
+                        egui::Button::new(crate::kit::chip(if kit[p].muted { "m" } else { "\u{00b7}" }))
+                            .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
+                    )
+                    .on_hover_text("Mute pad")
+                    .clicked()
+                {
+                    kit[p].muted = !kit[p].muted;
+                    kit_changed = true;
+                    // v178 (TS-023): a ·→m flip on one row of up to
+                    // 16 is easy to miss — echo which pad changed.
+                    self.status = format!(
+                        "drum kit: pad {} {} \u{b7} {}",
+                        p + 1,
+                        if kit[p].muted { "muted" } else { "unmuted" },
+                        kit[p].name
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        kit.len() > 1,
+                        egui::Button::new(crate::kit::chip("\u{00d7}"))
+                            .min_size(egui::vec2(INSTR_KILL_W, INSTR_ROW_H)),
+                    )
+                    .on_hover_text("Remove this pad")
+                    .on_disabled_hover_text("the kit must keep at least one pad")
+                    .clicked()
+                {
+                    remove_pad = Some(p);
+                }
             });
-        // v1106: publish the kit pad-list's (content, viewport) extent + scroll
-        // offset for the v1106 pins (the v1093 SYNTH_SCROLL_EXTENT idiom).
-        publish_scroll_extent(ui.ctx(), KITLIST_SCROLL_EXTENT, &kitlist_out);
-        // v1106: also publish the ROOM the list was offered (available height
-        // at its layout position, after the kit chrome) for the v1106
-        // structural pin's no-overflow assertion.
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new((KITLIST_SCROLL_EXTENT, "room")), avail_h));
+            // v34 R5: every pad row is a drop target. IN-APP drags
+            // (rack rows carry the asset-index payload) land here
+            // directly; OS files are hit-tested centrally against
+            // the rect registered just below.
+            self.kit_drop_rects.push((t, p, rowr.response.interact_rect));
+            // v220 (DND-SWEEP): destination-only for BOTH arms.
+            // The retired code bordered EVERY pad while any drag
+            // flew (the v209 rack bug class), with no way to tell
+            // an inner-app move from an OS file drag. One hover
+            // interact drives paint AND the release handler, so
+            // both arms' paint == landing by construction: the
+            // inner-app gate is this response's pointer containment
+            // (= its own dnd_release gate) and the OS gate matches
+            // the frame-end landing hit-test, which resolves
+            // pointer.hover_pos() against these very rects.
+            let padz = rowr.response.interact(egui::Sense::hover());
+            if egui::DragAndDrop::has_payload_of_type::<usize>(ui.ctx())
+                && padz.contains_pointer()
+            {
+                crate::kit::dnd_destination(ui.painter(), rowr.response.rect);
+            } else if crate::kit::dnd_os_armed(ui.ctx()) && padz.contains_pointer() {
+                crate::kit::dnd_destination_os(ui.painter(), rowr.response.rect);
+            }
+            if let Some(a) = padz
+                .dnd_release_payload::<usize>()
+                .map(|a| *a)
+            {
+                if let Some(path) = self
+                    .assets
+                    .get(a)
+                    .map(|as_| as_.path.to_string_lossy().into_owned())
+                {
+                    kit[p].asset_path = path;
+                    kit[p].asset = None;
+                    kit_changed = true;
+                    self.status = format!("drum kit: pad {} <- dropped asset", p + 1);
+                }
+            }
+        }
         // Apply the staged click after painting the list, as before.
         if add_pad && kit.len() < DRUM_MAX_PADS {
             kit.push(DrumPad {
@@ -32777,36 +32723,44 @@ fn dock_carry_armed(travel_px: f32, held_s: f64) -> bool {
     travel_px > DOCK_CARRY_ARM_PX || held_s >= DOCK_CARRY_ARM_S
 }
 
-/// v321 (card t_0e25f705): the part of window `idx`'s header (`r` = its
-/// docked/floating rect) a press may GRAB for a carry — the title band
-/// minus every header-hosted interactable: the x / – / float group (egui's
-/// collapse+close for floats, the v44 dock button) and, for the mixer
-/// (idx 3), the v277 link chip. ONE helper so a new header control is
-/// carved out in exactly one place; the double-click/menu hit-test shares
-/// the same subtractions through `header_hit`.
-fn header_grab_rect(idx: usize, r: &[f32; 4]) -> egui::Rect {
-    let mut head = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], WIN_HEAD_H));
-    head.max.x -= WIN_BTN_STRIP + WIN_DOCK_BTN_W + 6.0; // buttons
-    // v277 (card t_e780ec9c): the mixer's link toggle rides the header
-    // strip — a press on it must never grab the window (the tap-vs-drag
-    // law, BOTH placements).
-    if idx == 3 {
-        head.max.x -= MIX_LINK_CHIP_W + 6.0;
+/// v1277 (card t_cabe3f85): is `p` on the blank header bar of window `idx`
+/// (`r` = its docked/floating rect)? The WHOLE bar answers the carry, the
+/// floating slot menu and double-click; only the header's own buttons are
+/// carved out (v277 tap law). ONE home for `header_hit` and the carry press.
+fn header_bar_hit(
+    app: &App,
+    ctx: &egui::Context,
+    idx: usize,
+    r: &[f32; 4],
+    p: egui::Pos2,
+) -> bool {
+    let docked = is_docked(app, idx);
+    // egui's floating title bar is the heading row plus the window frame
+    // margins, taller than the docked head.
+    let style = ctx.global_style();
+    let frame = egui::Frame::window(&style).total_margin();
+    let font = egui::TextStyle::Heading.resolve(&style);
+    let row = ctx.fonts_mut(|f| f.row_height(&font));
+    let h = if docked { WIN_HEAD_H } else { row + frame.sum().y };
+    let bar = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], h));
+    if !bar.contains(p) {
+        return false;
     }
-    head
-}
-
-/// v455 (card t_aeba5266): `header_grab_rect` plus the mixer's v455
-/// scroll-mode chip carve-out — while the chip rides the DOCKED header
-/// (`mix_scroll_in_head`) a press on it must never grab the window
-/// either (the v277 tap-vs-drag law). ONE app-aware home for the two
-/// production consumers (`header_hit`, the carry press).
-fn header_grab_rect_app(app: &App, idx: usize, r: &[f32; 4]) -> egui::Rect {
-    let mut head = header_grab_rect(idx, r);
-    if idx == 3 && is_docked(app, 3) && mix_scroll_in_head(app, r[2]) {
-        head.max.x -= MIX_SCROLL_CHIP_W + 6.0;
+    if docked {
+        return !app.head_btn_rects.iter().any(|(m, b)| *m == idx && b.contains(p));
     }
-    head
+    // egui's collapse triangle and close button sit at the two ends; the
+    // dock button and the mixer's link chip are painted over the bar.
+    // The embedded-editor chrome has no collapse triangle. `close` runs to the
+    // edge so a resize press there never also arms a carry.
+    let embed = idx >= 4
+        && matches!(app.dyn_wins[idx - 4].kind, DynKind::Vst(_) | DynKind::VstFx(_, _));
+    let left = bar.min.x + frame.left;
+    let collapse = !embed && p.x >= left && p.x < left + row;
+    let close = p.x >= bar.max.x - frame.right - row;
+    let dock = win_dock_btn_rect(r).expand(2.0).contains(p);
+    let chip = idx == 3 && win_link_chip_rect(r).expand(2.0).contains(p);
+    !(collapse || close || dock || chip)
 }
 
 /// Height of the main-GUI header (`top_bar`); docked strips and the v43
@@ -33247,30 +33201,13 @@ const CHAIN_SCROLL_EXTENT: &str = "chain_scroll_extent";
 /// v1093 (card t_4c63c928): ctx temp-data keys of the native SYNTH/SAMPLER body
 /// and DRUM MACHINE body scroll extents (content, viewport), read by the v1093 pin.
 const SYNTH_SCROLL_EXTENT: &str = "synth_scroll_extent";
-/// v1106 (card t_e64e83c3): ctx temp-data key of the synth-window DRUM KIT pad
-/// list's (content, viewport) extent + offset, read by the v1106 pins.
-const KITLIST_SCROLL_EXTENT: &str = "kitlist_scroll_extent";
 /// v1093: the native instrument scroll viewports' own floor. egui's default
 /// `min_scrolled_size` (64 px) can force the viewport outside the offered
 /// rect, leaving the tail unreachable. The lower viewport limit is 16 pt.
 const NATIVE_SCROLL_MIN: f32 = 16.0;
 /// Native instrument floats need space below the title for one control row
-/// and the full solid horizontal bar. At the generic 70 pt floor the
-/// horizontal bar was clipped to 2 of its 6 pt; 88 leaves a 30 pt viewport.
+/// and the horizontal scrollbar gutter, without clipping either.
 const NATIVE_SCROLL_WIN_MIN_H: f32 = 88.0;
-/// v1106 (card t_e64e83c3): the synth-window DRUM KIT pad list's floor — ONE
-/// pad row plus slack. egui's default `min_scrolled_size` (64 pt) can force
-/// the inner viewport ABOVE the room the body offers, overrunning the synth
-/// body's edge (dead zone). The list is capped at the offered room, but a
-/// starved body must still leave a scrollable list (the v1093 outer scroll
-/// owns the tail). The floor is one measured pad row (30.2 pt: kit content
-/// 241.5 / 8 pads) + slack: at the inner scroll's range end the content tail
-/// aligns with the viewport bottom, so the LAST row's `100` galley (~15 pt)
-/// only fits fully when the viewport is >= one row tall — 30 pt failed that
-/// by 0.2 pt (pin-proven). 38 pt keeps the galley inside with float margin
-/// AND stays under the 40 pt minimum-window body viewport, so the slot never
-/// overruns the outer scroll's viewport (no dead zone at any window size).
-const KIT_LIST_MIN_H: f32 = 38.0;
 const DRUM_SCROLL_EXTENT: &str = "drum_scroll_extent";
 /// v1073/v1236: extent of the asset rack’s single scroll viewport.
 const RACK_SCROLL_EXTENT: &str = "rack_scroll_extent";
@@ -34598,14 +34535,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             if !gesture_layer_owns(ctx, app, idx, pt) {
                 continue;
             }
-            // v321 (card t_0e25f705): ONE carve-out home — the same
-            // `header_grab_rect` the carry press uses (v277 history: the
-            // float buttons and the mixer's link chip are never stealable
-            // for the carry / slot menu / double-click→float; a quick
-            // double-click on x / – / float must act on the BUTTON, not
-            // toggle the window). `floats_only` keeps its older meaning.
-            let head = header_grab_rect_app(app, idx, &r);
-            if head.contains(pt) {
+            if header_bar_hit(app, ctx, idx, &r, pt) {
                 return Some(idx);
             }
         }
@@ -34746,7 +34676,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 if !gesture_layer_owns(ui.ctx(), app, idx, press_pos) {
                     continue;
                 }
-                if header_grab_rect_app(app, idx, &r).contains(press_pos) {
+                if header_bar_hit(app, ui.ctx(), idx, &r, press_pos) {
                     app.drag_pending = Some((idx, [press_pos.x - r[0], press_pos.y - r[1]], now));
                     app.drag_pos = [r[0], r[1]];
                     app.drag_press_pt = [press_pos.x, press_pos.y];
@@ -35139,9 +35069,18 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // v98: the docked rect write-back MOVED to `remember_dock_size` (the
     // draw sites measure the panel's OUTER rect there). Everything below
     // the header row is chrome/paint; geometry persistence lives there.
+    // v1277 (card t_cabe3f85): the whole header bar, frame margins included,
+    // takes the slot menu. Registered BEFORE the row so every header widget
+    // stays on top of it and keeps its own click.
+    let bar = ui.interact(
+        egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), r.min.y..=r.min.y + WIN_HEAD_H),
+        ui.id().with(("dock_head_bar", idx)),
+        egui::Sense::click(),
+    );
     ui.horizontal(|ui| {
         // v44 R1: fold the header itself — the title gives way first, then
         // the window buttons clip only at truly degenerate widths.
+        let mut title = None;
         if r.width() > 90.0 {
             // v47 R1: tab group? The header row IS the tab strip: one tab
             // per member — click switches the shown body, dragging a tab
@@ -35188,27 +35127,29 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 let avail = r.width()
                     - titlebar_band_w(ui, idx, idx == 3 && mix_scroll_in_head(app, r.width()))
                     - ui.spacing().item_spacing.x;
-                let title =
-                    ui.label(RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Body)).strong());
-                // v175 (TS-021 R7): lone titles explain themselves like the tab
-                // group's tabs already do — hover identity + the slot-menu pointer.
-                title
-                    .clone()
-                    .on_hover_text(format!(
-                        "{} \u{b7} right-click for dock/tab/close \u{b7} drag to re-dock \u{b7} \
-                         double-click or the \u{201c}float\u{201d} button take it out",
-                        win_title(app, idx)
-                    ));
-                // v30-batch-2: one-stop dock menu on the header title — every
-                // window can be re-slotted (or floated out) without a precise
-                // drag; the drag-to-edge gesture stays as the quick path.
-                title.context_menu(|ui| {
-                    let mut done = false;
-                    window_slot_menu(ui, app, idx, &mut done);
-                });
+                title = Some(ui.label(
+                    RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Body))
+                        .strong(),
+                ));
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // v175 (TS-021 R7) + v30-batch-2: the title and the blank bar are ONE
+        // target: one hover identity, one dock/tab/close menu (in a tab group
+        // the blank bar speaks for the shown tab).
+        let head = match title {
+            Some(t) => bar.union(t),
+            None => bar,
+        };
+        head.clone().on_hover_text(format!(
+            "{} \u{b7} right-click for dock/tab/close \u{b7} drag to re-dock \u{b7} \
+             double-click or the \u{201c}float\u{201d} button take it out",
+            win_title(app, idx)
+        ));
+        head.context_menu(|ui| {
+            let mut done = false;
+            window_slot_menu(ui, app, idx, &mut done);
+        });
+        let buttons = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("x")
                 .on_hover_text("Close this window")
@@ -35254,6 +35195,7 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 }
             }
         });
+        app.head_btn_rects.push((idx, buttons.response.rect));
     });
     if !app.dock_collapsed[idx] {
         ui.separator();
@@ -36210,6 +36152,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     // v47 R1: tab strips hit-test through `tab_rects`, refreshed every
     // frame the dock draws (cleared first so a stale tab can never steal).
     app.tab_rects.clear();
+    app.head_btn_rects.clear();
     // v299 (DOCK-CORNERS): reservation order is corner-aware — an edge
     // reserved FIRST owns the corners where it meets a later edge (its
     // strip spans the full band; the later one is inset there). The stock
@@ -39820,7 +39763,7 @@ impl Default for MixGeom {
 /// scroll-mode toggle — the wider of its two labels, formerly a literal
 /// inside `mix_scroll_mode_toggle`. ONE home read by the toggle's
 /// add_sized, `mix_scroll_in_head`'s width gate, the header-grab carve
-/// (`header_grab_rect_app`) and the title-yield band (`titlebar_band_w`).
+/// (`titlebar_band_w`).
 const MIX_SCROLL_CHIP_W: f32 = 118.0;
 
 /// v455 (card t_aeba5266): the width a DOCKED mixer header needs before the
@@ -41431,7 +41374,7 @@ fn sc_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
 
 
 /// v436: the per-effect scope of the strip SC popup — for every
-/// sidechain-capable slot of track `t`, a header plus one `sc_slot_row` per
+/// key-hearing slot (v1276) of track `t`, a header plus one `sc_slot_row` per
 /// source track (toggle / Shift-run language of the chain-row popup).
 fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let slots: Vec<(usize, String)> = app
@@ -41440,7 +41383,7 @@ fn sc_effect_scopes(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .map(|rows| {
             rows.iter()
                 .enumerate()
-                .filter(|(_, r)| fx_row_sc_capable(app, r))
+                .filter(|&(k, r)| fx_row_sc_capable(app, t, k, r))
                 .map(|(k, _)| (k, app.fx_slot_name(t, k)))
                 .collect()
         })
@@ -47259,15 +47202,36 @@ fn chain_row_ident(ui: &egui::Ui, resp: &egui::Response, row: &ChainRow, label: 
     format!("{label}\n{path}\n")
 }
 
-/// v387 (card t_b470fb82, law 6): the ONE "this chain row can HEAR a
+/// v387 (card t_b470fb82, law 6): the ONE "this chain row HEARS a
 /// sidechain key" predicate — the mixer strip's per-effect SC scope
 /// (v436) and the cable-drag chooser's per-effect list read it, so a
-/// deaf slot is never advertised (v80 honesty doctrine: scripted slots
-/// with the ABI-v2 sidechain flag, and hosted plugins whose open entry
-/// exposes an SC input bus — v435 `StageEntry::has_sc_bus`).
-fn fx_row_sc_capable(app: &App, row: &ChainRow) -> bool {
+/// deaf slot is never advertised (v80 honesty doctrine). v1276: it follows
+/// the editor's sidechain row — `ext sc` above zero, the host duck above
+/// zero on a keyless script, the vocoder always (its modulator is the key),
+/// other key readers on the ABI-v2 flag, and hosted plugins whose open entry
+/// exposes an SC input bus (v435 `StageEntry::has_sc_bus`). Listing only:
+/// an unlisted slot keeps its stored picks.
+fn fx_row_sc_capable(app: &App, t: usize, k: usize, row: &ChainRow) -> bool {
     match row {
-        ChainRow::Script { stem, .. } => app.fx_registry.desc(stem).is_some_and(|d| d.sidechain),
+        ChainRow::Script { stem, params, sc_duck_amount, .. } => {
+            let Some(desc) = app.fx_registry.desc(stem) else {
+                return false;
+            };
+            if !app.fx_registry.has_native_key(stem) {
+                return *sc_duck_amount > 0.0;
+            }
+            let ext = crate::fxgui::takes_ext_sc(stem)
+                .then(|| desc.params.iter().position(|p| p.label == "ext sc"))
+                .flatten();
+            match ext {
+                // The live instance first: automation moves it, not the row.
+                Some(i) => {
+                    let live = app.fx_live.get(t).and_then(|v| v.get(k)).and_then(Option::as_ref);
+                    live.map_or_else(|| params.get(i).copied().unwrap_or(0.0), |f| f.param(i)) > 0.0
+                }
+                None => stem == "vocoder" || desc.sidechain,
+            }
+        }
         // v435: a hosted plugin is keyable exactly when its open entry
         // exposes a side-chain input bus (VST3 SideChain bus / CLAP
         // non-main port); VST2, SC-less plugins and still-loading rows
@@ -55084,14 +55048,30 @@ mod tests {
             }
             let ft = std::time::Instant::now();
             frame(app, ctx, vec![]);
+            let painted = ft.elapsed();
             logic_tick(app);
-            worst = worst.max(ft.elapsed());
+            let total = ft.elapsed();
+            worst = worst.max(total);
+            if total >= std::time::Duration::from_millis(100) {
+                eprintln!(
+                    "v270 slow frame at {:?}: paint {painted:?}, logic {:?}",
+                    t0.elapsed(),
+                    total - painted
+                );
+            }
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
     }
 
+    /// Longest GUI-lane stretch the v270 pins accept while the fixture is
+    /// loading: the add/rebuild call, or one frame+logic pass. A GUI lane
+    /// that waits on the load stalls for the fixture's 600 ms; a shared CI
+    /// runner has stalled a healthy pass past 100 ms on all three attempts
+    /// (up to 280 ms, PR #1069), so the limit sits between the two.
+    const V270_GUI_STALL_LIMIT: std::time::Duration = std::time::Duration::from_millis(400);
+
     /// The v270 add/restore pins retry only wall-clock threshold misses.
-    /// A one-shot 150 ms delay is absorbed, while a delay on every attempt
+    /// A one-shot delay over the limit is absorbed, while one on every attempt
     /// fails all three (b25bee00 / t_934360c3). A synchronous open that
     /// hits the fixture's 600 ms delay fails every attempt. Row-shape and
     /// landing assertions are not retried.
@@ -55123,7 +55103,7 @@ mod tests {
     /// was the reported freeze: Evt::Ready -> rebuild_fx ran the blocking
     /// `open_pid` ON the GUI lane (CLAP: the whole handshake under
     /// clap_call), seconds of dead app per plugin. The law: rebuild_fx
-    /// returns in <100 ms, the row shows the loading state, and the entry
+    /// returns without waiting, the row shows the loading state, and the entry
     /// lands via poll_vst_opens with the frame loop never stalling.
     #[test]
     fn v270_restore_row_loads_async_clap() {
@@ -55152,7 +55132,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.rebuild_fx(0);
         let dt = t0.elapsed();
-        if dt >= std::time::Duration::from_millis(100) {
+        if dt >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow row — \
@@ -55183,7 +55163,7 @@ mod tests {
             },
         );
         assert!(landed, "the async restore load must land via poll_vst_opens");
-        if worst >= std::time::Duration::from_millis(100) {
+        if worst >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
@@ -55230,7 +55210,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.rebuild_fx(0);
         let dt = t0.elapsed();
-        if dt >= std::time::Duration::from_millis(100) {
+        if dt >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow VST3 row — \
@@ -55261,7 +55241,7 @@ mod tests {
             },
         );
         assert!(landed, "the async restore load must land via poll_vst_opens");
-        if worst >= std::time::Duration::from_millis(100) {
+        if worst >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
@@ -55300,7 +55280,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.add_fx_plugin(0, &e);
         let dt = t0.elapsed();
-        if dt >= std::time::Duration::from_millis(100) {
+        if dt >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!("add_fx_plugin blocked the GUI lane for {dt:?}"));
         }
@@ -55331,7 +55311,7 @@ mod tests {
             },
         );
         assert!(landed, "the add must land via poll_vst_opens + wake::ping");
-        if worst >= std::time::Duration::from_millis(100) {
+        if worst >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
@@ -66699,7 +66679,7 @@ mod tests {
         );
         let cover = egui::Rect::from_min_size(egui::pos2(br[0], br[1]), egui::vec2(br[2], br[3]));
         assert!(
-            header_grab_rect(0, &ar).contains(hp),
+            header_bar_hit(&app, &ctx, 0, &ar, hp),
             "the point is on the hidden window's header grab band"
         );
         assert!(
@@ -66799,7 +66779,7 @@ mod tests {
         let r2 = win_rect(&app, 0);
         let hp2 = egui::pos2(r2[0] + 40.0, r2[1] + 13.0);
         assert!(
-            header_grab_rect(0, &r2).contains(hp2),
+            header_bar_hit(&app, &ctx, 0, &r2, hp2),
             "control geometry: the point is on the exposed header"
         );
         frame(&mut app, &ctx, vec![moved(hp2)]);
@@ -77642,6 +77622,7 @@ mod tests {
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
+    include!("ui/v1277_header_menu_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
@@ -90139,198 +90120,64 @@ mod tests {
     /// v89 reachability with the floating bars (2026-12-22 UX intake, item 6).
     /// Scan the thin filled tracks after revealing them with a pointer move.
     /// animation_time is zeroed FIRST (egui 0.36 fades Areas; card rule).
-    fn v89_scroll_chrome(
-        app: &mut App,
-        ctx: &egui::Context,
-    ) -> (Vec<egui::Rect>, Vec<egui::Rect>) {
-        ctx.global_style_mut(|s| s.animation_time = 0.0);
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let mut vbars: Vec<egui::Rect> = Vec::new();
-        let mut hbars: Vec<egui::Rect> = Vec::new();
-        for cs in &out.shapes {
-            if let egui::epaint::Shape::Rect(rs) = &cs.shape {
-                let (w, h) = (rs.rect.width(), rs.rect.height());
-                if rs.fill.a() == 0 || rs.rect.is_negative() {
-                    continue;
-                }
-                let width = crate::kit::SCROLLBAR_IDLE_W..=crate::kit::SCROLLBAR_W;
-                if width.contains(&w) && h >= 60.0 {
-                    vbars.push(rs.rect);
-                } else if width.contains(&h) && w >= 60.0 {
-                    hbars.push(rs.rect);
-                }
-            }
-        }
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
-        (vbars, hbars)
+    // v1248: v89's reachability contract now rides the whole sampler body,
+    // not a nested viewport. Look up the painted thumb at that body's edge.
+    fn v89_sampler_view(ctx: &egui::Context) -> egui::Rect {
+        use super::v1093_native_synth_scroll_pins::{probe, Kind};
+        let (_, size) = ctx.data(|d| d.get_temp::<(egui::Vec2, egui::Vec2)>(egui::Id::new(SYNTH_SCROLL_EXTENT)))
+            .expect("sampler viewport published");
+        egui::Rect::from_center_size(probe(ctx, Kind::Sampler).0, size)
     }
 
-    /// v89 pin: overflow shows the vertical bar AND wheel-scroll moves the
-    /// lanes; fitting content shows no bar and the wheel does nothing.
     #[test]
     fn v89_sampler_map_overflow_wheel_and_bar_scroll() {
+        use super::v1093_native_synth_scroll_pins::{painted_thumb, run};
         let (mut app, ctx) = v89_open_map_app("v89-wheel");
-        // Scrollbar chrome fades in via animate_bool_responsive — which
-        // FOLLOWS animation_time — so kill it up front, not just at scan
-        // frames: every frame after this paints the bar at full width.
-        ctx.global_style_mut(|s| s.animation_time = 0.0);
-        // -- FIT phase: 3 slots -> no vertical bar, wheel is inert.
-        v89_set_slots(&mut app, 3);
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let (_, _, lx0, ly0, _) = app.smap_probe.expect("map painted");
-        // lane pitch, measured on the FITTING map: the keyboard row is the
-        // direct sibling of the n lane rows in smap_body's vertical layout,
-        // so ky - ly0 = n * pitch exactly (reused for scrolled clicks).
-        let (_, ky, _, _, _) = app.smap_probe.expect("map painted");
-        let pitch = (ky - ly0) / 3.0;
-        assert!(
-            (20.0..=40.0).contains(&pitch),
-            "lane pitch sane, measured {pitch}"
-        );
-        frame(&mut app, &ctx, vec![moved(egui::pos2(lx0 + 400.0, ly0 + 40.0))]);
-        let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
-        let fit_vbars: Vec<egui::Rect> =
-            vb.into_iter().filter(|v| hb.iter().any(|h| (h.max.x - v.max.x).abs() < 16.0 && h.width() >= 300.0)).collect();
-        assert!(
-            fit_vbars.is_empty(),
-            "fitting map must show NO vertical bar: {fit_vbars:?}"
-        );
-        // wheel over the map while it fits: content must not move.
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![moved(egui::pos2(lx0 + 400.0, ly0 + 40.0))]);
-        }
-        frame(
-            &mut app,
-            &ctx,
-            vec![egui::Event::MouseWheel {
+        for (slots, overflow) in [(3, false), (30, true)] {
+            v89_set_slots(&mut app, slots);
+            for _ in 0..4 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let (_, _, _, before, _) = app.smap_probe.expect("map painted");
+            let view = v89_sampler_view(&ctx);
+            let hover = egui::pos2(view.center().x, (before + 15.0).min(view.bottom() - 3.0));
+            let shapes = run(&mut app, &ctx, vec![moved(hover)]);
+            assert_eq!(painted_thumb(&shapes, view, 1).is_some(), overflow);
+            assert!(painted_thumb(&shapes, view, 0).is_some(), "full MIDI width still scrolls");
+            frame(&mut app, &ctx, vec![egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -400.0),
                 phase: egui::TouchPhase::Move,
                 modifiers: Default::default(),
-            }],
-        );
-        for _ in 0..20 {
-            frame(&mut app, &ctx, vec![]);
+            }]);
+            for _ in 0..25 {
+                frame(&mut app, &ctx, vec![]);
+            }
+            let (_, _, _, after, _) = app.smap_probe.expect("scrolled map painted");
+            if overflow {
+                assert!(before - after >= 150.0, "wheel must scroll lanes up: {before} -> {after}");
+            } else {
+                assert!((before - after).abs() < 1.0, "fitting lanes must not scroll: {before} -> {after}");
+            }
         }
-        let (_, _, _, ly_fit, _) = app.smap_probe.expect("map painted");
-        assert!(
-            (ly_fit - ly0).abs() < 1.0,
-            "fitting map must not scroll: ly {ly0} -> {ly_fit}"
-        );
-        // -- OVERFLOW phase: 30 slots -> the vertical bar appears.
-        v89_set_slots(&mut app, 30);
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let (_, _, lx, ly, _) = app.smap_probe.expect("map painted");
-        frame(&mut app, &ctx, vec![moved(egui::pos2(lx + 400.0, ly + 40.0))]);
-        let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
-        let h = hb
-            .iter()
-            .filter(|h| h.width() >= 300.0)
-            .max_by_key(|h| (h.width() * 10.0) as i64)
-            .expect("horizontal bar exists (roll wider than viewport)");
-        let paired: Vec<egui::Rect> = vb
-            .into_iter()
-            // A shared, at most 10 px gutter separates the axes at the corner.
-            .filter(|v| (h.max.x - v.max.x).abs() < 16.0)
-            .collect();
-        assert!(
-            !paired.is_empty(),
-            "overflowing map must paint a vertical scrollbar meeting the \
-             horizontal bar's right corner (h={h:?})"
-        );
-        // -- wheel scrolls the lane stack through the viewport.
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![moved(egui::pos2(lx0 + 400.0, ly + 40.0))]);
-        }
-        for _ in 0..2 {
-            frame(
-                &mut app,
-                &ctx,
-                vec![egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -400.0),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: Default::default(),
-                }],
-            );
-        }
-        for _ in 0..25 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let (_, _, _, ly_after, _) = app.smap_probe.expect("map painted");
-        assert!(
-            ly - ly_after >= 150.0,
-            "wheel over the map must scroll the lanes up: ly {ly} -> {ly_after}"
-        );
     }
 
-    /// v89 pin: dragging the scrollbar thumb moves the lane stack.
     #[test]
     fn v89_sampler_map_bar_drag_scrolls() {
+        use super::v1093_native_synth_scroll_pins::{drag_thumb, painted_thumb, run};
         let (mut app, ctx) = v89_open_map_app("v89-bardrag");
-        ctx.global_style_mut(|s| s.animation_time = 0.0);
         v89_set_slots(&mut app, 30);
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
         }
-        let (_, _, lx, ly, _) = app.smap_probe.expect("map painted");
-        frame(&mut app, &ctx, vec![moved(egui::pos2(lx + 400.0, ly + 40.0))]);
-        let (vb, hb) = v89_scroll_chrome(&mut app, &ctx);
-        let h = hb
-            .iter()
-            .filter(|h| h.width() >= 300.0)
-            .max_by_key(|h| (h.width() * 10.0) as i64)
-            .expect("horizontal bar");
-        let bar = *vb
-            .iter()
-            .filter(|v| (h.max.x - v.max.x).abs() < 16.0)
-            .max_by_key(|v| (v.height() * 10.0) as i64)
-            .expect("vertical bar present");
-        // Grab near the top of the bar (thumb sits at the top at offset 0)
-        // and drag DOWN -> content moves UP -> lane-origin y decreases.
-        let grab = egui::pos2(bar.center().x, bar.min.y + 12.0);
-        frame(&mut app, &ctx, vec![moved(grab)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(grab, egui::PointerButton::Primary, true)],
-        );
-        for step in 1..=6 {
-            let p = egui::pos2(grab.x, grab.y + (step as f32) * 55.0);
-            frame(&mut app, &ctx, vec![moved(p)]);
-        }
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(
-                egui::pos2(grab.x, grab.y + 330.0),
-                egui::PointerButton::Primary,
-                false,
-            )],
-        );
-        for _ in 0..25 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let (_, _, _, ly_after, _) = app.smap_probe.expect("map painted");
-        let _ = lx;
-        assert!(
-            ly - ly_after >= 100.0,
-            "dragging the vertical bar down must scroll the lanes: {ly} -> {ly_after}"
-        );
+        let (_, _, _, before, _) = app.smap_probe.expect("map painted");
+        let view = v89_sampler_view(&ctx);
+        let shapes = run(&mut app, &ctx, vec![moved(view.center())]);
+        let from = painted_thumb(&shapes, view, 1).expect("vertical thumb").center();
+        drag_thumb(&mut app, &ctx, from, egui::pos2(from.x, view.bottom() + 12.0));
+        frame(&mut app, &ctx, vec![]);
+        let (_, _, _, after, _) = app.smap_probe.expect("map painted after drag");
+        assert!(before - after >= 100.0, "drag must scroll lanes up: {before} -> {after}");
     }
 
     /// v89 pin: with the map overflowing AND scrolled, a lane click still
@@ -115540,10 +115387,9 @@ mod tests {
             .first()
             .copied()
             .expect("chip paints");
-        let gr = header_grab_rect_app(&app, 3, &app.dock_rects[3]);
         assert!(
-            !gr.contains(g),
-            "the chip is carved out of the header grab band: {gr:?} vs {g:?}"
+            !header_bar_hit(&app, &ctx, 3, &app.dock_rects[3], g),
+            "the chip is carved out of the header bar: {g:?}"
         );
         click_pt(&mut app, &ctx, g);
         for _ in 0..2 {
@@ -115582,9 +115428,9 @@ mod tests {
             "the title-repeating caption stays retired"
         );
         assert_eq!(
-            prod.matches(concat!("header_grab_rect_app", "(app, idx, &r)")).count(),
+            prod.matches(concat!("header_bar", "_hit(app, ")).count(),
             2,
-            "header_hit + carry press share the app-aware carve"
+            "header_hit + carry press share the one header-bar predicate"
         );
     }
 
@@ -127143,6 +126989,10 @@ mod tests {
             });
         }
         app.rebuild_fx(b);
+        // v1276: the compressor is offered once its `ext sc` is on.
+        let comp = app.fx_live[b][2].clone().unwrap();
+        let k = comp.editor_desc().params.iter().position(|p| p.label == "ext sc").unwrap();
+        comp.set_param(k, 1.0);
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -127471,9 +127321,9 @@ mod tests {
     #[test]
     fn v435_vst_row_capable_iff_open_entry_has_sc_bus() {
         let app = headless_app("v435cap");
-        assert!(fx_row_sc_capable(&app, &v435_row("keyed", Some(true))), "bus => capable");
-        assert!(!fx_row_sc_capable(&app, &v435_row("deaf", Some(false))), "no bus => deaf");
-        assert!(!fx_row_sc_capable(&app, &v435_row("loading", None)), "loading => deaf");
+        assert!(fx_row_sc_capable(&app, 0, 0, &v435_row("keyed", Some(true))), "bus => capable");
+        assert!(!fx_row_sc_capable(&app, 0, 0, &v435_row("deaf", Some(false))), "no bus => deaf");
+        assert!(!fx_row_sc_capable(&app, 0, 0, &v435_row("loading", None)), "loading => deaf");
         assert_eq!(chain_row_sc_pick(&v435_row("keyed", Some(true))), Some(0));
         assert_eq!(chain_row_sc_pick(&v435_row("deaf", Some(false))), None);
         done();
