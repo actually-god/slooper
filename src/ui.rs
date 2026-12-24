@@ -2975,6 +2975,9 @@ pub struct App {
     carry_was_docked: bool,
     dock_rects: Vec<[f32; 4]>,
     dock_collapsed: Vec<bool>,
+    /// v1277: the button cluster each docked header painted last frame, as
+    /// `(window, rect)`. [`header_bar_hit`] leaves these to the buttons.
+    head_btn_rects: Vec<(usize, egui::Rect)>,
     /// v35 R5: dynamic windows (plugin params, FX chain, synth, drums,
     /// piano roll, automation manager). Index = 4 + position; they dock,
     /// stack, re-order and float exactly like the four primary panels.
@@ -4430,6 +4433,7 @@ impl App {
             carry_was_docked: false,
             dock_rects: vec![[0.0; 4]; 4],
             dock_collapsed: vec![false; 4],
+            head_btn_rects: Vec::new(),
             dyn_wins: Vec::new(),
             dock_just_floated: None,
             float_rect_req: Vec::new(),
@@ -32712,36 +32716,44 @@ fn dock_carry_armed(travel_px: f32, held_s: f64) -> bool {
     travel_px > DOCK_CARRY_ARM_PX || held_s >= DOCK_CARRY_ARM_S
 }
 
-/// v321 (card t_0e25f705): the part of window `idx`'s header (`r` = its
-/// docked/floating rect) a press may GRAB for a carry — the title band
-/// minus every header-hosted interactable: the x / – / float group (egui's
-/// collapse+close for floats, the v44 dock button) and, for the mixer
-/// (idx 3), the v277 link chip. ONE helper so a new header control is
-/// carved out in exactly one place; the double-click/menu hit-test shares
-/// the same subtractions through `header_hit`.
-fn header_grab_rect(idx: usize, r: &[f32; 4]) -> egui::Rect {
-    let mut head = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], WIN_HEAD_H));
-    head.max.x -= WIN_BTN_STRIP + WIN_DOCK_BTN_W + 6.0; // buttons
-    // v277 (card t_e780ec9c): the mixer's link toggle rides the header
-    // strip — a press on it must never grab the window (the tap-vs-drag
-    // law, BOTH placements).
-    if idx == 3 {
-        head.max.x -= MIX_LINK_CHIP_W + 6.0;
+/// v1277 (card t_cabe3f85): is `p` on the blank header bar of window `idx`
+/// (`r` = its docked/floating rect)? The WHOLE bar answers the carry, the
+/// floating slot menu and double-click; only the header's own buttons are
+/// carved out (v277 tap law). ONE home for `header_hit` and the carry press.
+fn header_bar_hit(
+    app: &App,
+    ctx: &egui::Context,
+    idx: usize,
+    r: &[f32; 4],
+    p: egui::Pos2,
+) -> bool {
+    let docked = is_docked(app, idx);
+    // egui's floating title bar is the heading row plus the window frame
+    // margins, taller than the docked head.
+    let style = ctx.global_style();
+    let frame = egui::Frame::window(&style).total_margin();
+    let font = egui::TextStyle::Heading.resolve(&style);
+    let row = ctx.fonts_mut(|f| f.row_height(&font));
+    let h = if docked { WIN_HEAD_H } else { row + frame.sum().y };
+    let bar = egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], h));
+    if !bar.contains(p) {
+        return false;
     }
-    head
-}
-
-/// v455 (card t_aeba5266): `header_grab_rect` plus the mixer's v455
-/// scroll-mode chip carve-out — while the chip rides the DOCKED header
-/// (`mix_scroll_in_head`) a press on it must never grab the window
-/// either (the v277 tap-vs-drag law). ONE app-aware home for the two
-/// production consumers (`header_hit`, the carry press).
-fn header_grab_rect_app(app: &App, idx: usize, r: &[f32; 4]) -> egui::Rect {
-    let mut head = header_grab_rect(idx, r);
-    if idx == 3 && is_docked(app, 3) && mix_scroll_in_head(app, r[2]) {
-        head.max.x -= MIX_SCROLL_CHIP_W + 6.0;
+    if docked {
+        return !app.head_btn_rects.iter().any(|(m, b)| *m == idx && b.contains(p));
     }
-    head
+    // egui's collapse triangle and close button sit at the two ends; the
+    // dock button and the mixer's link chip are painted over the bar.
+    // The embedded-editor chrome has no collapse triangle. `close` runs to the
+    // edge so a resize press there never also arms a carry.
+    let embed = idx >= 4
+        && matches!(app.dyn_wins[idx - 4].kind, DynKind::Vst(_) | DynKind::VstFx(_, _));
+    let left = bar.min.x + frame.left;
+    let collapse = !embed && p.x >= left && p.x < left + row;
+    let close = p.x >= bar.max.x - frame.right - row;
+    let dock = win_dock_btn_rect(r).expand(2.0).contains(p);
+    let chip = idx == 3 && win_link_chip_rect(r).expand(2.0).contains(p);
+    !(collapse || close || dock || chip)
 }
 
 /// Height of the main-GUI header (`top_bar`); docked strips and the v43
@@ -34516,14 +34528,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
             if !gesture_layer_owns(ctx, app, idx, pt) {
                 continue;
             }
-            // v321 (card t_0e25f705): ONE carve-out home — the same
-            // `header_grab_rect` the carry press uses (v277 history: the
-            // float buttons and the mixer's link chip are never stealable
-            // for the carry / slot menu / double-click→float; a quick
-            // double-click on x / – / float must act on the BUTTON, not
-            // toggle the window). `floats_only` keeps its older meaning.
-            let head = header_grab_rect_app(app, idx, &r);
-            if head.contains(pt) {
+            if header_bar_hit(app, ctx, idx, &r, pt) {
                 return Some(idx);
             }
         }
@@ -34664,7 +34669,7 @@ fn free_drag_pass(ui: &mut egui::Ui, app: &mut App) {
                 if !gesture_layer_owns(ui.ctx(), app, idx, press_pos) {
                     continue;
                 }
-                if header_grab_rect_app(app, idx, &r).contains(press_pos) {
+                if header_bar_hit(app, ui.ctx(), idx, &r, press_pos) {
                     app.drag_pending = Some((idx, [press_pos.x - r[0], press_pos.y - r[1]], now));
                     app.drag_pos = [r[0], r[1]];
                     app.drag_press_pt = [press_pos.x, press_pos.y];
@@ -35057,9 +35062,18 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
     // v98: the docked rect write-back MOVED to `remember_dock_size` (the
     // draw sites measure the panel's OUTER rect there). Everything below
     // the header row is chrome/paint; geometry persistence lives there.
+    // v1277 (card t_cabe3f85): the whole header bar, frame margins included,
+    // takes the slot menu. Registered BEFORE the row so every header widget
+    // stays on top of it and keeps its own click.
+    let bar = ui.interact(
+        egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), r.min.y..=r.min.y + WIN_HEAD_H),
+        ui.id().with(("dock_head_bar", idx)),
+        egui::Sense::click(),
+    );
     ui.horizontal(|ui| {
         // v44 R1: fold the header itself — the title gives way first, then
         // the window buttons clip only at truly degenerate widths.
+        let mut title = None;
         if r.width() > 90.0 {
             // v47 R1: tab group? The header row IS the tab strip: one tab
             // per member — click switches the shown body, dragging a tab
@@ -35106,27 +35120,29 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 let avail = r.width()
                     - titlebar_band_w(ui, idx, idx == 3 && mix_scroll_in_head(app, r.width()))
                     - ui.spacing().item_spacing.x;
-                let title =
-                    ui.label(RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Body)).strong());
-                // v175 (TS-021 R7): lone titles explain themselves like the tab
-                // group's tabs already do — hover identity + the slot-menu pointer.
-                title
-                    .clone()
-                    .on_hover_text(format!(
-                        "{} \u{b7} right-click for dock/tab/close \u{b7} drag to re-dock \u{b7} \
-                         double-click or the \u{201c}float\u{201d} button take it out",
-                        win_title(app, idx)
-                    ));
-                // v30-batch-2: one-stop dock menu on the header title — every
-                // window can be re-slotted (or floated out) without a precise
-                // drag; the drag-to-edge gesture stays as the quick path.
-                title.context_menu(|ui| {
-                    let mut done = false;
-                    window_slot_menu(ui, app, idx, &mut done);
-                });
+                title = Some(ui.label(
+                    RichText::new(fit_title(ui.ctx(), &win_title(app, idx), avail, egui::TextStyle::Body))
+                        .strong(),
+                ));
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // v175 (TS-021 R7) + v30-batch-2: the title and the blank bar are ONE
+        // target: one hover identity, one dock/tab/close menu (in a tab group
+        // the blank bar speaks for the shown tab).
+        let head = match title {
+            Some(t) => bar.union(t),
+            None => bar,
+        };
+        head.clone().on_hover_text(format!(
+            "{} \u{b7} right-click for dock/tab/close \u{b7} drag to re-dock \u{b7} \
+             double-click or the \u{201c}float\u{201d} button take it out",
+            win_title(app, idx)
+        ));
+        head.context_menu(|ui| {
+            let mut done = false;
+            window_slot_menu(ui, app, idx, &mut done);
+        });
+        let buttons = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("x")
                 .on_hover_text("Close this window")
@@ -35172,6 +35188,7 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                 }
             }
         });
+        app.head_btn_rects.push((idx, buttons.response.rect));
     });
     if !app.dock_collapsed[idx] {
         ui.separator();
@@ -36128,6 +36145,7 @@ fn side_frames(ui: &mut egui::Ui, app: &mut App) {
     // v47 R1: tab strips hit-test through `tab_rects`, refreshed every
     // frame the dock draws (cleared first so a stale tab can never steal).
     app.tab_rects.clear();
+    app.head_btn_rects.clear();
     // v299 (DOCK-CORNERS): reservation order is corner-aware — an edge
     // reserved FIRST owns the corners where it meets a later edge (its
     // strip spans the full band; the later one is inset there). The stock
@@ -39738,7 +39756,7 @@ impl Default for MixGeom {
 /// scroll-mode toggle — the wider of its two labels, formerly a literal
 /// inside `mix_scroll_mode_toggle`. ONE home read by the toggle's
 /// add_sized, `mix_scroll_in_head`'s width gate, the header-grab carve
-/// (`header_grab_rect_app`) and the title-yield band (`titlebar_band_w`).
+/// (`titlebar_band_w`).
 const MIX_SCROLL_CHIP_W: f32 = 118.0;
 
 /// v455 (card t_aeba5266): the width a DOCKED mixer header needs before the
@@ -66635,7 +66653,7 @@ mod tests {
         );
         let cover = egui::Rect::from_min_size(egui::pos2(br[0], br[1]), egui::vec2(br[2], br[3]));
         assert!(
-            header_grab_rect(0, &ar).contains(hp),
+            header_bar_hit(&app, &ctx, 0, &ar, hp),
             "the point is on the hidden window's header grab band"
         );
         assert!(
@@ -66735,7 +66753,7 @@ mod tests {
         let r2 = win_rect(&app, 0);
         let hp2 = egui::pos2(r2[0] + 40.0, r2[1] + 13.0);
         assert!(
-            header_grab_rect(0, &r2).contains(hp2),
+            header_bar_hit(&app, &ctx, 0, &r2, hp2),
             "control geometry: the point is on the exposed header"
         );
         frame(&mut app, &ctx, vec![moved(hp2)]);
@@ -77577,6 +77595,7 @@ mod tests {
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
+    include!("ui/v1277_header_menu_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
@@ -115341,10 +115360,9 @@ mod tests {
             .first()
             .copied()
             .expect("chip paints");
-        let gr = header_grab_rect_app(&app, 3, &app.dock_rects[3]);
         assert!(
-            !gr.contains(g),
-            "the chip is carved out of the header grab band: {gr:?} vs {g:?}"
+            !header_bar_hit(&app, &ctx, 3, &app.dock_rects[3], g),
+            "the chip is carved out of the header bar: {g:?}"
         );
         click_pt(&mut app, &ctx, g);
         for _ in 0..2 {
@@ -115383,9 +115401,9 @@ mod tests {
             "the title-repeating caption stays retired"
         );
         assert_eq!(
-            prod.matches(concat!("header_grab_rect_app", "(app, idx, &r)")).count(),
+            prod.matches(concat!("header_bar", "_hit(app, ")).count(),
             2,
-            "header_hit + carry press share the app-aware carve"
+            "header_hit + carry press share the one header-bar predicate"
         );
     }
 
