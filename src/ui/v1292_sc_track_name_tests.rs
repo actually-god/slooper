@@ -18,13 +18,15 @@
         let band = app.mix_geom.column[0];
         assert_eq!(v1100_sc_badge_texts(&mut app, &ctx, band), ["Kick"]);
         v204_open_sc(&mut app, &ctx, 0);
-        // Track-level row, the per-effect row and the footer list.
+        // Badge, the column 2 header (v1289), track row and per-effect row.
         let kicks = galleys_all(&mut app, &ctx, "Kick");
-        assert_eq!(kicks.len(), 3, "badge, track row, effect row: {kicks:?}");
+        assert_eq!(kicks.len(), 4, "badge, header, track row, effect row: {kicks:?}");
+        let head = app.mix_geom.column[1];
+        assert!(head.contains(kicks[1]), "column 2 header {head:?}: {kicks:?}");
         assert!(galley_at_last(&mut app, &ctx, "keyed by Kick").is_some());
         assert!(galley_at_last(&mut app, &ctx, "Track 2").is_none(), "no numbered twin");
         assert!(galley_at_last(&mut app, &ctx, "Track 4").is_some(), "unnamed rows keep numbers");
-        click_pt(&mut app, &ctx, kicks[2]);
+        click_pt(&mut app, &ctx, kicks[3]);
         assert!(app.status.starts_with("sc \"Sidechain Compressor\""), "{}", app.status);
     }
 
