@@ -447,7 +447,8 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
         }
         DynKind::Chain(t) => {
             app.fx_window = Some(t);
-            commit(app, format!("FX chain opened for track {}", t + 1));
+            let echo = format!("FX chain opened for {}", app.trk_phrase(t));
+            commit(app, echo);
         }
         DynKind::Synth(t) => {
             // v285 (card t_48258de1): the slider window exists only for a
@@ -481,11 +482,13 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
                 )));
             }
             app.synth_win = Some(t);
-            commit(app, format!("synth editor opened for track {}", t + 1));
+            let echo = format!("synth editor opened for {}", app.trk_phrase(t));
+            commit(app, echo);
         }
         DynKind::Synths(t) => {
             app.synth_pick = Some(t);
-            commit(app, format!("synth browser opened for track {}", t + 1));
+            let echo = format!("synth browser opened for {}", app.trk_phrase(t));
+            commit(app, echo);
         }
         DynKind::Roll => {
             let asset = match args.get("asset") {
@@ -545,10 +548,8 @@ fn open(app: &mut App, args: &Value) -> ToolResult {
                 )));
             }
             app.open_fx_editor(t, r);
-            commit(
-                app,
-                format!("FX editor opened — track {} row {}", t + 1, r + 1),
-            );
+            let echo = format!("FX editor opened — {} row {}", app.trk_phrase(t), r + 1);
+            commit(app, echo);
         }
         DynKind::Vst(t) => return open_editor_guard(app, id, DynKind::Vst(t)),
         DynKind::VstFx(t, r) => return open_editor_guard(app, id, DynKind::VstFx(t, r)),

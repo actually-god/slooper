@@ -1427,7 +1427,7 @@ fn e2e_export_writes_file() {
     });
     let got = wait_for(
         &b,
-        |e| matches!(e, Evt::Notice(m) if m.contains("exported")),
+        |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
         Duration::from_secs(5),
     );
     assert!(got.is_some(), "no export Notice for a track with clips");
@@ -1466,7 +1466,7 @@ fn e2e_export_writes_file() {
     });
     let got_r = wait_for(
         &b,
-        |e| matches!(e, Evt::Notice(m) if m.contains("exported")),
+        |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
         Duration::from_secs(5),
     );
     assert!(got_r.is_some(), "no Notice exporting while rolling");
@@ -1505,7 +1505,7 @@ fn e2e_export_writes_file() {
     });
     let err = wait_for(
         &b,
-        |e| matches!(e, Evt::Error(m) if m.contains("no placed clips")),
+        |e| matches!(e, Evt::TrackNotice { rest, .. } if rest.contains("no placed clips")),
         Duration::from_secs(2),
     );
     assert!(
@@ -1709,7 +1709,7 @@ fn e2e_vst_insert_export() {
         });
         let got = wait_for(
             &b,
-            |e| matches!(e, Evt::Notice(m) if m.contains("exported")),
+            |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
             Duration::from_secs(5),
         );
         assert!(got.is_some(), "no export Notice ({name})");
