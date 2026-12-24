@@ -140,7 +140,7 @@ fn v1290_automation_picker_names_its_track_without_widening_the_strip() {
 
 #[test]
 fn v1290_roll_picker_and_native_identity_use_the_name() {
-    let (mut app, ctx) = v1290_app("v1290roll");
+    let (mut app, _ctx) = v1290_app("v1290roll");
     assert_eq!(app.roll_track_label(2), "track 3 \u{b7} default (piano)");
     app.arr.set_track_name(2, "Pads");
     assert_eq!(app.roll_track_label(2), "Pads \u{b7} default (piano)");
