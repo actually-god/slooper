@@ -805,9 +805,10 @@ new asset:
   configuration. The lane's height is user geometry: drag the seam at its
   top edge (the resize handle) to give the velocity bars more — or less —
   room; the height persists with your settings.
-- **Velocity curve draw** — the roll's top row carries a **vel curve**
-  toggle (lit = curve mode, unlit = bars; saved with your settings; hover names
-  the other entry). In **curve** mode, drag across the lane to draw ONE freehand curve (a gold polyline while
+- **Velocity curve draw** — the piano roll's icon row carries a **Velocity
+  curve** toggle (lit = curve mode, unlit = bars; saved with your settings;
+  hover says which mode is on). Right-click the row to hide the icon; hiding it
+  returns the lane to bars. In **curve** mode, drag across the lane to draw ONE freehand curve (a gold polyline while
   you drag); on release every bar under the stroke snaps to it — each bar's
   value is the curve's height at the bar's horizontal **midpoint**
   (start + length/2), interpolated between your drawn samples, rounded and

@@ -721,6 +721,8 @@ struct PianoRoll {
     focused: bool,
     /// Main-toolbar paint toggle; None while the roll body is not shown.
     toolbar_paint: Option<bool>,
+    /// The roll icon's copy of `App::vel_edit_mode`, synced every frame.
+    toolbar_vel_curve: bool,
     /// Full window frame (INCLUDING the title bar) from the last painted
     /// frame. `WindowResponse.response.rect` excludes the title bar, so
     /// anything that locates the title bar (tests, close logic) needs this.
@@ -19364,12 +19366,9 @@ impl App {
                     let mut to_default = false;
                     egui::ComboBox::from_id_salt("roll_track_pick")
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        // v382: 190 -> 122 px pays for the new `vel curve`
-                        // toggle further along this row (the row WAS the
-                        // window-width setter: any added widget widened the
-                        // window and shifted every roll layout pin). The
-                        // popup rows stay full-width; only the collapsed
-                        // label ellipsizes.
+                        // v382: kept narrow because this row sets the window
+                        // width; popup rows stay full-width, only the
+                        // collapsed label ellipsizes.
                         .width(122.0)
                         .selected_text(cur_label)
                         .show_ui(ui, |ui| {
@@ -19533,38 +19532,6 @@ impl App {
                             self.roll_vel_step
                         );
                     }
-                    // v1067 (card t_142eec18, UI sweep): MOVED to sit right after
-                    // the `N vel` wheel-step box so the two velocity controls
-                    // group and the draw-mode pair below stays a clean 2-way
-                    // choice (it read as a THIRD draw-mode option). Order only.
-                    // v382 (card t_5acd5b6c): the velocity-lane EDIT-MODE
-                    // toggle — same top config row + selectable family as
-                    // the draw-mode pair (law 3: flow layout, never a
-                    // canvas band, so it cannot overlap the lane at any
-                    // height). ONE widget, not a labelled pair: the toolbar
-                    // already fills the default window width, and a
-                    // 3-widget pair widened the window past the screen
-                    // (scrollbar off-screen, census pins red). Lit = curve;
-                    // the hover names the other entry. Persisted in Config
-                    // `vel_edit_mode`.
-                    {
-                        let active = self.vel_edit_mode == 1;
-                        let tip = if active {
-                            "velocity lane: CURVE mode \u{2014} drag across the lane to draw ONE freehand curve; on release every bar under the stroke snaps to it (each bar's top = the curve's height at the bar's horizontal MIDPOINT; only the selected notes when a selection exists). One undo step per stroke. Click to switch back to bars (drag one bar at a time)."
-                        } else {
-                            "velocity lane: BARS mode \u{2014} drag a bar to set its velocity. Click for curve mode (draw one freehand curve and every bar under it snaps to it); or hold Z while dragging in the lane."
-                        };
-                        if ui.selectable_label(active, "vel curve").on_hover_text(tip).clicked() {
-                            self.vel_edit_mode = u8::from(!active);
-                            self.save_config();
-                            self.status = if self.vel_edit_mode == 1 {
-                                "velocity lane: curve \u{b7} drag across the lane \u{b7} every bar under the stroke snaps to it".to_string()
-                            } else {
-                                "velocity lane: bars \u{b7} drag a bar to set its velocity".to_string()
-                            };
-                        }
-                    }
-
                     // Keep the pitch draw-mode selector in the config flow above the
                     // canvas, not over the velocity lane (`v273_draw_mode_top_config_no_overlap`).
                     crate::kit::caption(ui, "draw mode:", false)
@@ -22567,6 +22534,7 @@ impl App {
                     canvas_rect: None,
                     new_vel: 100,
                     toolbar_paint: None,
+                    toolbar_vel_curve: false,
                     sel_notes: Vec::new(),
                     drag_notes: Vec::new(),
                     focused: true,
@@ -55655,7 +55623,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let c = painted_rect(&mut app, &ctx, (22, 22, 26)).expect("canvas");
         click_pt(&mut app, &ctx, egui::pos2(c.max.x - 5.0, c.min.y + 12.0));
-        eprintln!("DIAG canvas {c:?} note {:?} vel {:?} flat {:?}", galley_at(&mut app,&ctx,"Z+drag a note"), galley_at(&mut app,&ctx,"vel curve"), galley_at(&mut app,&ctx,"simple"));
+        eprintln!("DIAG canvas {c:?} note {:?} flat {:?}", galley_at(&mut app,&ctx,"Z+drag a note"), galley_at(&mut app,&ctx,"simple"));
         assert!(
             app.piano_roll.as_ref().unwrap().vscroll_px > 0.0,
             "vertical scrollbar click scrolls the pitch view"
@@ -58545,6 +58513,7 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             toolbar_paint: None,
+            toolbar_vel_curve: false,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
@@ -58817,6 +58786,7 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             toolbar_paint: None,
+            toolbar_vel_curve: false,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: true,
@@ -77385,6 +77355,7 @@ mod tests {
 
     include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1254_roll_toolbar_tests.rs");
+    include!("ui/v1260_roll_vel_curve_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
@@ -97150,6 +97121,7 @@ mod tests {
             canvas_rect: None,
             new_vel: 100,
             toolbar_paint: None,
+            toolbar_vel_curve: false,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
@@ -100552,9 +100524,9 @@ mod tests {
     fn v447_roll_zoom_pair_retired_twins_zoom() {
         let (mut app, ctx) = v166_open_roll("v447zoom");
         let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
-        // Toolbar ROW of the roll (the `vel curve` toggle is unique to it):
-        // no `-` and no `+` galley on that row.
-        let vc = galley_centers(&mut app, &ctx, "vel curve", false)
+        // Config row of the roll (the `N vel` box is unique to it): no `-` and
+        // no `+` galley on that row.
+        let vc = galley_centers(&mut app, &ctx, " vel", false)
             .into_iter()
             .find(|p| wr.contains(*p))
             .expect("roll toolbar row paints");
@@ -100562,7 +100534,7 @@ mod tests {
         for needle in ["\u{2212}", "+"] {
             let hits: Vec<_> = galley_centers(&mut app, &ctx, needle, false)
                 .into_iter()
-                // The zoom pair sat LEFT of the `vel` DragValue / `vel curve`.
+                // The zoom pair sat LEFT of the `vel` DragValue.
                 .filter(|p| wr.contains(*p) && (p.y - row_y).abs() < 6.0 && p.x < vc.x)
                 .collect();
             assert!(hits.is_empty(), "retired zoom button {needle:?} still paints: {hits:?}");
@@ -100603,7 +100575,7 @@ mod tests {
         let measure = |app: &mut App, ctx: &egui::Context| {
             let wr = app.piano_roll.as_ref().unwrap().win_rect.expect("roll open");
             let cv = app.piano_roll.as_ref().unwrap().canvas_rect.expect("canvas");
-            let vc = galley_centers(app, ctx, "vel curve", false)
+            let vc = galley_centers(app, ctx, " vel", false)
                 .into_iter()
                 .find(|p| wr.contains(*p))
                 .expect("toolbar row paints");
@@ -126085,44 +126057,31 @@ mod tests {
         frame(app, ctx, vec![]);
     }
 
-    /// v1067 (card t_142eec18, UI sweep): the roll toolbar's `vel curve`
-    /// toggle sits RIGHT AFTER the `N vel` wheel-step box (the two velocity
-    /// controls group) and LEFT of the `draw mode:` caption, so the draw-mode
-    /// pair stays a clean 2-way choice ending the row before `preview`.
-    /// Drives the real roll through `ui_root`; click still toggles + echoes.
+    /// v1067 (card t_142eec18) RETARGETED by v1260: `vel curve` left this row,
+    /// so the `N vel` wheel-step box leads straight into the draw-mode pair.
     #[test]
-    fn v1067_vel_curve_sits_after_vel_step_before_draw_mode() {
+    fn v1067_vel_step_precedes_draw_mode() {
         let (mut app, ctx) = v166_open_roll("v1067order");
-        // The DragValue paints number + suffix as one galley ("5 vel" is
-        // not a text-exact hit); take the " vel" galley on the vel-curve row.
-        let vc = v382_exact(&mut app, &ctx, "vel curve").expect("vel curve paints");
+        let dm = v382_exact(&mut app, &ctx, "draw mode:").expect("draw mode caption paints");
+        // The DragValue paints number + suffix as one galley ("5 vel").
         let vel = galley_centers(&mut app, &ctx, " vel", false)
             .into_iter()
-            .find(|p| (p.y - vc.y).abs() < 4.0 && p.x < vc.x)
-            .expect("N vel DragValue paints left of vel curve");
-        let dm = v382_exact(&mut app, &ctx, "draw mode:").expect("draw mode caption paints");
+            .find(|p| (p.y - dm.y).abs() < 4.0 && p.x < dm.x)
+            .expect("N vel DragValue paints left of the draw modes");
         let cont = v382_exact(&mut app, &ctx, "continuous").expect("continuous paints");
         let simple = v382_exact(&mut app, &ctx, "simple").expect("simple paints");
         let prev = v382_exact(&mut app, &ctx, "preview").expect("preview paints");
         for (a, b, what) in [
-            (vel.x, vc.x, "vel DragValue < vel curve"),
-            (vc.x, dm.x, "vel curve < draw mode:"),
+            (vel.x, dm.x, "vel DragValue < draw mode:"),
             (dm.x, cont.x, "draw mode: < continuous"),
             (cont.x, simple.x, "continuous < simple"),
             (simple.x, prev.x, "simple < preview"),
         ] {
             assert!(a < b, "{what}: {a} !< {b}");
         }
-        for p in [vc, dm, cont, simple, prev] {
+        for p in [dm, cont, simple, prev] {
             assert!((p.y - vel.y).abs() < 4.0, "one toolbar row: {p:?} vs {vel:?}");
         }
-        // Behavior unchanged: click toggles + echoes + rides the Config.
-        assert_eq!(app.vel_edit_mode, 0);
-        frame(&mut app, &ctx, vec![moved(vc)]);
-        frame(&mut app, &ctx, vec![btn(vc, egui::PointerButton::Primary, true)]);
-        frame(&mut app, &ctx, vec![btn(vc, egui::PointerButton::Primary, false)]);
-        assert_eq!(app.vel_edit_mode, 1, "click selects curve (status {})", app.status);
-        assert!(app.status.starts_with("velocity lane: curve"), "echo: {}", app.status);
     }
 
     /// Center of the LAST painted galley whose text is EXACTLY `needle`
@@ -126675,31 +126634,31 @@ mod tests {
     fn v382_mode_toggle_lives_in_top_row_persists_and_never_overlaps_lane() {
         let mut app = headless_app("v382toggle");
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let c = v52_roll_rig(&mut app, &ctx);
         let grid_x0 = c.min.x + 58.0;
         let bot = c.max.y - 10.0;
+        let icon = |app: &mut App, ctx: &egui::Context| {
+            v1120_roll_icon(app, ctx, "Velocity curve").expect("curve toggle paints").0
+        };
         for h in [12.0f32, 30.0, 60.0, 240.0] {
             app.vel_lane_h = h;
             frame(&mut app, &ctx, vec![]);
             let lane_top = bot - h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
             let lane = egui::Rect::from_min_max(egui::pos2(grid_x0, lane_top - TRACK_SEP_HIT), egui::pos2(c.max.x - 10.0, bot));
-            {
-                let r = v382_exact(&mut app, &ctx, "vel curve")
-                    .map(|p| egui::Rect::from_center_size(p, egui::vec2(6.0, 10.0)))
-                    .unwrap_or_else(|| panic!("vel curve painted at lane height {h}"));
-                assert!(r.max.y <= c.min.y + 0.5, "'vel curve' {r:?} sits in the TOP row (canvas top {})", c.min.y);
-                assert!(!r.intersects(lane), "'vel curve' overlaps the lane/seam at {h}");
-            }
+            let r = icon(&mut app, &ctx);
+            assert!(r.max.y <= c.min.y + 0.5, "toggle {r:?} sits above the canvas (top {})", c.min.y);
+            assert!(!r.intersects(lane), "toggle overlaps the lane/seam at {h}");
         }
         app.vel_lane_h = 30.0;
         frame(&mut app, &ctx, vec![]);
-        let cr = v382_exact(&mut app, &ctx, "vel curve").expect("curve toggle");
+        let cr = icon(&mut app, &ctx).center();
         click_pt(&mut app, &ctx, cr);
         assert_eq!(app.vel_edit_mode, 1, "click selects curve (status {})", app.status);
         assert!(app.status.contains("velocity lane: curve"), "echo: {}", app.status);
         let snap = app.config_snapshot();
         assert_eq!(snap.vel_edit_mode, 1, "mode rides the Config snapshot");
-        let br = v382_exact(&mut app, &ctx, "vel curve").expect("toggle again");
+        let br = icon(&mut app, &ctx).center();
         click_pt(&mut app, &ctx, br);
         assert_eq!(app.vel_edit_mode, 0, "toggle back (status {})", app.status);
     }
@@ -126723,7 +126682,7 @@ mod tests {
     #[test]
     fn v382_docs_hint_and_changelog_name_the_mode() {
         let usage = include_str!("../docs/USAGE.md");
-        assert!(usage.contains("**vel curve**"), "USAGE roll section names the selector");
+        assert!(usage.contains("Velocity curve draw"), "USAGE roll section names the mode");
         let log = include_str!("../CHANGELOG.md");
         let unrel = &log[log.find("## [Unreleased]").unwrap()..];
         let unrel = &unrel[..unrel[3..].find("\n## [").map(|i| i + 3).unwrap_or(unrel.len())];
