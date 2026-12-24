@@ -12,6 +12,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
   them in full), and Undo reverts a rename.
+- **The FM synth shows its operator routing.** A diagram above the output plots
+  shows the modulator ratio, mod index, feedback and sub level as you move the
+  sliders. A part set to zero is greyed out.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.

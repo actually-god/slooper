@@ -405,6 +405,10 @@ pub(crate) const METER_YELLOW: Color32 = Color32::from_rgb(224, 204, 70);
 pub(crate) const METER_HOT: Color32 = Color32::from_rgb(232, 84, 60);
 pub(crate) const METER_TRACK: Color32 = Color32::from_rgb(20, 20, 24);
 pub(crate) const METER_HOLD: Color32 = Color32::from_rgb(130, 130, 138);
+/// v1284: the FM instrument's operator-routing diagram, above the output plots.
+pub(crate) const FM_VIEW_H: f32 = 76.0;
+/// Extra default height for the FM window: the diagram plus its caption.
+pub(crate) const FM_BLOCK_H: f32 = FM_VIEW_H + 24.0;
 /// Compact output plots in the native instrument's scroll body.
 pub(crate) const OUTPUT_WAVE_H: f32 = 28.0;
 pub(crate) const OUTPUT_SPECTRUM_H: f32 = 60.0;
