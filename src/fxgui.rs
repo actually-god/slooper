@@ -148,6 +148,13 @@ impl FxEditor {
         }
     }
 
+    /// v1309: the smallest canvas a stock full-custom GUI can lay its
+    /// controls out in without overlap. The float window stops shrinking
+    /// there; a smaller dock scrolls to the rest.
+    pub(crate) fn min_canvas(&self) -> Option<Vec2> {
+        (self.stem == "parametric_eq").then(|| Vec2::new(660.0, 280.0))
+    }
+
     fn visualizer_height(canvas: &Custom) -> f32 {
         canvas.gui.size_hint().1.min(520.0)
     }
@@ -1223,12 +1230,13 @@ pub(crate) fn body(ui: &mut Ui, ed: &mut FxEditor, sc: Option<SidechainRow<'_>>)
                 // resizable window is all a well-behaved custom GUI ever needed;
                 // the hint height is only the opening floor.
                 let hh = ed.size_hint().1;
+                let floor = ed.min_canvas().unwrap_or(Vec2::new(220.0, 80.0));
                 let h = if view_h.is_finite() {
-                    (view_h - (ui.cursor().min.y - y0) - 2.0).clamp(80.0, 4000.0)
+                    (view_h - (ui.cursor().min.y - y0) - 2.0).clamp(floor.y, 4000.0)
                 } else {
-                    hh.clamp(80.0, 4000.0)
+                    hh.clamp(floor.y, 4000.0)
                 };
-                let w = (ui.available_width() - 8.0).max(220.0);
+                let w = (ui.available_width() - 8.0).max(floor.x);
                 canvas_ui(ui, ed, Vec2::new(w, h));
             } else {
                 if let Some(canvas) = &ed.custom {
