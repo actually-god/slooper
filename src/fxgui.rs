@@ -1093,6 +1093,12 @@ pub(crate) struct SidechainRow<'a> {
     pub last_amount: f32,
 }
 
+/// The native effects whose `ext sc` slider IS their sidechain on/off —
+/// shared by the editor row and the mixer's per-effect scope (v1276).
+pub(crate) fn takes_ext_sc(stem: &str) -> bool {
+    matches!(stem, "compressor" | "limiter" | "multiband" | "vfilter" | "delay")
+}
+
 #[derive(Clone, Copy)]
 enum SidechainAmount {
     Param(usize),
@@ -1102,7 +1108,7 @@ enum SidechainAmount {
 impl SidechainAmount {
     fn read(ed: &FxEditor) -> Option<(Self, f32, &'static str)> {
         let label = match ed.stem.as_str() {
-            "compressor" | "limiter" | "multiband" | "vfilter" | "delay" => "ext sc",
+            s if takes_ext_sc(s) => "ext sc",
             "vocoder" => "modulator level",
             _ => return ed.inst.sc_duck_amount().map(|v| (Self::Duck, v, "How far the key can push this effect toward dry")),
         };
