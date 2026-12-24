@@ -24737,6 +24737,8 @@ impl App {
             .desc(&stem)
             .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
             .unwrap_or(false);
+        // v1284: the FM diagram adds to the control viewport instead of eating it.
+        let fm_h = if stem == "fm" { crate::kit::FM_BLOCK_H } else { 0.0 };
         let (open, _) = self.dyn_window(
             ui.ctx(),
             idx,
@@ -24745,11 +24747,10 @@ impl App {
             egui::Id::new(("synthwin", t)),
             |w| {
                 w.default_size(if is_sampler {
-                    [SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H]
+                    egui::Vec2::from([SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H])
                 } else {
-                    // v180 (card t_bd658af5): was 420 — clipped the kit rows'
-                    // tail; the budget math lives at SYNTH_WIN_DEF_W.
-                    [SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]
+                    // v180: width budget at SYNTH_WIN_DEF_W; v1284: FM is taller.
+                    egui::Vec2::from([SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]) + egui::vec2(0.0, fm_h)
                 })
             },
             true,
