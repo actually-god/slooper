@@ -77801,13 +77801,13 @@ mod tests {
     include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1254_roll_toolbar_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
+    include!("ui/v1308_eq_fixed_slots_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
-    include!("ui/v1308_eq_fixed_slots_tests.rs");
     include!("ui/v1292_menu_track_name_tests.rs");
 
     // =========================================================================
