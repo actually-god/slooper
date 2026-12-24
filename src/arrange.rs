@@ -221,6 +221,10 @@ pub enum LabelForm {
     Full,
     /// The name cut to a few characters, or "T3".
     Compact,
+    /// The whole name, or "T3".
+    Tag,
+    /// The whole name, or "track 3" (mid-sentence).
+    Prose,
 }
 
 /// Longest stored track name, in characters.
@@ -466,10 +470,11 @@ impl Arrangement {
         let Some(name) = self.tracks.get(t).and_then(|tr| tr.name.as_deref()) else {
             return Cow::Owned(match form {
                 LabelForm::Full => format!("Track {}", t + 1),
-                LabelForm::Compact => format!("T{}", t + 1),
+                LabelForm::Compact | LabelForm::Tag => format!("T{}", t + 1),
+                LabelForm::Prose => format!("track {}", t + 1),
             });
         };
-        if form == LabelForm::Full || name.chars().count() <= TRACK_TAG_MAX {
+        if form != LabelForm::Compact || name.chars().count() <= TRACK_TAG_MAX {
             return Cow::Borrowed(name);
         }
         let head: String = name.chars().take(TRACK_TAG_MAX - 1).collect();

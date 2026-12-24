@@ -284,8 +284,10 @@ fn chooser_items(ui: &mut egui::Ui, app: &mut App, snd: usize, rcv: usize) -> bo
         })
         .unwrap_or_default();
     if slots.is_empty() {
+        let full = app.arr.track_label(rcv, crate::arrange::LabelForm::Full);
+        let name = super::fit_title(ui.ctx(), &full, 150.0, egui::TextStyle::Small);
         ui.label(
-            RichText::new(format!("no effects with sidechain on in Track {}", rcv + 1))
+            RichText::new(format!("no effects with sidechain on in {name}"))
                 .weak()
                 .small(),
         );
