@@ -24,7 +24,9 @@ impl crate::backend::BlockIo for V1306Io {
     }
 }
 
-const V1306_N: usize = 256;
+fn v1306_n() -> usize {
+    256
+}
 
 fn v1306_proc(e: &Arc<Engine>) -> Proc {
     let (h, _rx) = std::sync::mpsc::sync_channel::<Evt>(64);
@@ -44,15 +46,15 @@ fn v1306_proc(e: &Arc<Engine>) -> Proc {
 
 fn v1306_io() -> V1306Io {
     V1306Io {
-        inp: vec![1.0; V1306_N],
-        l: vec![0.0; V1306_N],
-        r: vec![0.0; V1306_N],
+        inp: vec![1.0; v1306_n()],
+        l: vec![0.0; v1306_n()],
+        r: vec![0.0; v1306_n()],
     }
 }
 
 fn v1306_run(p: &mut Proc, io: &V1306Io) {
     let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
-    p.process_block(V1306_N, &mut evs, io);
+    p.process_block(v1306_n(), &mut evs, io);
 }
 
 /// Distinct gain and pan on tracks 0, 1, 2 and 100 (100 lives in the
@@ -212,7 +214,7 @@ fn v1306_monitor_deselect_fades_out_without_click() {
         (v1306_set(&[0, 1]), single, both, "join"),
         (v1306_set(&[0]), both, single, "leave"),
     ] {
-        let mut prev = io.l[V1306_N - 1];
+        let mut prev = io.l[v1306_n() - 1];
         e.set_selection(0, mask);
         v1306_run(&mut p, &io);
         assert!(
@@ -221,7 +223,7 @@ fn v1306_monitor_deselect_fades_out_without_click() {
             io.l[0],
             from.0
         );
-        let step = (to.0 - from.0).abs() / V1306_N as f32 * 1.5;
+        let step = (to.0 - from.0).abs() / v1306_n() as f32 * 1.5;
         for (i, &v) in io.l.iter().enumerate() {
             assert!((v - prev).abs() <= step, "{what}: click at {i}: {prev} -> {v}");
             prev = v;
@@ -274,12 +276,12 @@ fn v1306_monitor_multi_selection_alloc_free() {
     let io = v1306_io();
     let mut evs: Vec<(u32, Vec<u8>)> = Vec::new();
     for _ in 0..4 {
-        p.process_block(V1306_N, &mut evs, &io);
+        p.process_block(v1306_n(), &mut evs, &io);
     }
     let n = crate::testing_alloc::allocs_during(|| {
         for k in 0..64 {
             e.set_selection(0, if k % 2 == 0 { u128::MAX } else { 0 });
-            p.process_block(V1306_N, &mut evs, &io);
+            p.process_block(v1306_n(), &mut evs, &io);
         }
     });
     assert_eq!(n, 0, "monitoring the selection allocated {n} time(s)");
