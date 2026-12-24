@@ -697,6 +697,30 @@ mod tests {
         }
     }
 
+    /// The Windows lib suite runs in two shards behind one gate job that keeps
+    /// the required-check name (branch protection + slooper-train match it). The
+    /// gate must run always() and demand success: a skipped required check
+    /// counts as passing. Shards keep the v84 guard around every chunk.
+    #[test]
+    fn v1300_windows_suite_shards_report_through_required_gate() {
+        let wf = w11_repo_file(".github/workflows/ci.yml");
+        let gate = &wf[wf.find("  windows-gate:\n").expect("windows-gate anchor")..];
+        for needle in [
+            "name: Windows (MSVC build + port pins)",
+            "needs: [windows-native, windows-suite]",
+            "if: ${{ always() }}",
+            "needs.windows-native.result }}\" = success",
+            "needs.windows-suite.result }}\" = success",
+        ] {
+            assert!(gate.contains(needle), "windows-gate lost `{needle}`");
+        }
+        assert!(wf.contains("shard: [1, 2]"), "two shards");
+        assert!(wf.contains("run: bash scripts/ci-win-shard.sh ${{ matrix.shard }} 2"));
+        let sh = w11_repo_file("scripts/ci-win-shard.sh");
+        assert!(sh.contains("bash scripts/ci-suite-guard.sh"), "every chunk is guard-judged");
+        assert!(sh.contains("--include-ignored --exact"), "slow tier stays in");
+    }
+
     /// v840 (code sweep, card t_7e332940): the e2e comment that said
     /// "no shipped build reads [the igraph registry] until IGRAPH-2 lands"
     /// was STALE — IGRAPH-2 landed and both the JACK idle tick and the
