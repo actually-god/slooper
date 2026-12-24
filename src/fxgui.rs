@@ -1089,6 +1089,8 @@ const API_FNS: GuiApiV1 = GuiApiV1 {
 /// Source text comes from the host, which owns mixer routing. The last
 /// nonzero setting belongs to the slot, not to the editor window.
 pub(crate) struct SidechainRow<'a> {
+    /// `source` with track names spelled out, for the hover.
+    pub full: &'a str,
     pub source: &'a str,
     pub last_amount: f32,
 }
@@ -1135,7 +1137,7 @@ fn sidechain_row(ui: &mut Ui, ed: &mut FxEditor, row: SidechainRow<'_>) -> Optio
         let Some((target, current, tip)) = SidechainAmount::read(ed) else {
             ui.label(crate::kit::chip("Sidechain"))
                 .on_hover_text("This script owns its key behavior and does not expose a host amount");
-            ui.label(crate::kit::chip(row.source)).on_hover_text(row.source);
+            ui.label(crate::kit::chip(row.source)).on_hover_text(row.full);
             return;
         };
         let current = fx::normalize_sc_duck_amount(current);
@@ -1150,7 +1152,7 @@ fn sidechain_row(ui: &mut Ui, ed: &mut FxEditor, row: SidechainRow<'_>) -> Optio
         // Controls first: even a long list of sources cannot push them out
         // of the default window. The existing horizontal scroll reaches
         // the full list; the label's hover also spells it out.
-        ui.label(crate::kit::chip(row.source)).on_hover_text(format!("{} · choose sources in the mixer SC popup", row.source));
+        ui.label(crate::kit::chip(row.source)).on_hover_text(format!("{} · choose sources in the mixer SC popup", row.full));
         let next = if toggle.clicked() {
             if on { 0.0 } else { restore }
         } else if crate::ui::p_changed(&drag, current * 100.0, &mut amount) {
