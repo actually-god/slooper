@@ -40138,6 +40138,21 @@ fn mix_page(ui: &mut egui::Ui, app: &mut App) {
     app.mix_geom.protected.record(ui, footprints);
 }
 
+/// The blank pixels of a mixer track header (`hit`: a dock strip or a mix-page
+/// column) as one click target. Register it BEFORE the rows, so every control
+/// sits on top and keeps its own clicks; only blank pixels and plain text fall
+/// through. CLICK only (not focusable): no extra Tab stop per track. It steps
+/// aside within egui's grab slop of the mixer `view`'s edge: a widget there
+/// would win presses meant for the dock divider beside it.
+fn mixer_head_blank(ui: &mut egui::Ui, view: egui::Rect, hit: egui::Rect) -> Option<egui::Response> {
+    let inner = view.shrink(ui.style().interaction.interact_radius);
+    let clear = ui
+        .input(|i| i.pointer.latest_pos())
+        .is_none_or(|p| inner.contains(p));
+    (clear && hit.is_positive())
+        .then(|| ui.interact(hit, ui.id().with("head_blank"), Sense::CLICK))
+}
+
 /// Place a column caption or readout on the tray's x axis. This child is
 /// outside the row flow: only the reserved band contributes to layout.
 fn mix_tray_label(ui: &mut egui::Ui, cell: egui::Rect, x: f32, text: RichText) {
@@ -40163,6 +40178,17 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             ui.painter().rect_filled(head_rect, 0.0, plate);
         }
     }
+    // v1281 (card t_a16e9023): the WHOLE column is the header hit area, like
+    // the dock strip. It stops short of both page scrollbars (last frame's
+    // rects) for the v475 reason.
+    let mut hit = rect;
+    if app.mix_page_vsb_rect.is_positive() {
+        hit.max.x = hit.max.x.min(app.mix_page_vsb_rect.left());
+    }
+    if app.mix_page_hsb_rect.is_positive() {
+        hit.max.y = hit.max.y.min(app.mix_page_hsb_rect.top());
+    }
+    let blank = mixer_head_blank(ui, app.mix_geom.mixer_view, hit);
     let sel = app.is_track_sel(t);
     let rec = app.backend.engine.rec_state_of(t) == TR_REC;
     let on = app.backend.engine.track_on(t);
@@ -40196,12 +40222,18 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         let cr = egui::Rect::from_min_size(head.rect.min + egui::vec2(3.0, 5.5), egui::vec2(7.0, 7.0));
         ui.painter().rect_filled(cr, 0.0, sw);
     }
-    if head.clicked() {
+    // v1281: name button and blank column answer as ONE header. `head` itself
+    // stays the button (its rect is the pin geometry below).
+    let header = match blank {
+        Some(blank) => head.clone() | blank,
+        None => head.clone(),
+    };
+    if header.clicked() {
         let m = ui.input(|i| i.modifiers);
         app.select_track_click(t, m.command, m.shift);
     }
     // v68: IDENTICAL menu to the dock strip (shared helper).
-    head.context_menu(|ui| track_head_menu(ui, app, t));
+    header.context_menu(|ui| track_head_menu(ui, app, t));
     // Record + mute — same labels, commands and hovers as the strip.
     let any_rec = rec || app.midi_rec[t].armed || app.auto_rec[t].armed;
     let rec_lbl = if any_rec { "STOP" } else { "REC" };
@@ -41569,23 +41601,13 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     let strip_rect = ui.max_rect();
     ui.shrink_clip_rect(strip_rect);
     // v1278 (card t_2d32e6f3): the WHOLE strip is the header hit area.
-    // Registered BEFORE the rows, so every control sits on top and keeps
-    // its own clicks; only blank pixels and plain text fall through.
-    // CLICK only (not focusable): no extra Tab stop per strip. It steps
-    // aside within egui's grab slop of the mixer's edge: a widget there
-    // would win presses meant for the dock divider beside it.
-    // It also stops short of the vertical scrollbar's band (last frame's
-    // rect): no widget may share pixels with that bar (v475).
-    let inner = app.mix_geom.mixer_view.shrink(ui.style().interaction.interact_radius);
+    // It stops short of the vertical scrollbar's band (last frame's rect):
+    // no widget may share pixels with that bar (v475).
     let mut hit = strip_rect;
     if app.mix_sb_rect.is_positive() {
         hit.max.x = hit.max.x.min(app.mix_sb_rect.left());
     }
-    let clear = ui
-        .input(|i| i.pointer.latest_pos())
-        .is_none_or(|p| inner.contains(p));
-    let blank = (clear && hit.is_positive())
-        .then(|| ui.interact(hit, ui.id().with("head_blank"), Sense::CLICK));
+    let blank = mixer_head_blank(ui, app.mix_geom.mixer_view, hit);
     let sel = app.is_track_sel(t);
     let rec = app.backend.engine.rec_state_of(t) == TR_REC;
     let on = app.backend.engine.track_on(t);
@@ -132249,6 +132271,7 @@ mod tests {
     include!("ui/v680_transport_keys_tests.rs");
     include!("ui/v760_window_keys_tests.rs");
     include!("ui/v1278_track_header_menu_tests.rs");
+    include!("ui/v1281_column_header_menu_tests.rs");
 
     // ================= v1015 (card t_5ffccd31): 'Add template' joins the add row
     //
