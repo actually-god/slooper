@@ -108,6 +108,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Previews play through every selected track.** Piano keys, sampler-map keys,
+  MIDI assets and the piano roll's preview now follow the whole track selection,
+  including Ctrl+A and more than 12 tracks. Going back to one track no longer
+  leaves previews on the old selection, and a sampler key no longer replaces the
+  preview route you picked.
+
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Every effect with its sidechain on can pick its own sources.** The

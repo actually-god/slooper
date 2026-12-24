@@ -2941,7 +2941,8 @@ impl Engine {
     /// how press-and-hold works). Works with the transport stopped and
     /// while the track's play flag is off.
     pub fn play_audition(&self, track: usize, ev: Arc<[MidiEv]>, inst: Option<Arc<SynthHandle>>) {
-        const MAX_AUD_VOICES: usize = 12;
+        // One voice per routed track, and every track can be routed.
+        const MAX_AUD_VOICES: usize = MAX_LOOPS;
         if ev.is_empty() {
             return;
         }
