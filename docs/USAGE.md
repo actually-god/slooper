@@ -74,7 +74,7 @@ run live and in export.
 | **Bottom** | MIDI monitor (every event on `slooper:midi_in`) |
 
 Open **Master out** or **Drum machine** from the top bar's **Windows** menu.
-Below its pad grid the drum machine plots a waveform and spectrum of the hits
+Above its pad grid the drum machine plots a waveform and spectrum of the hits
 as they play. They read the preview output before the master bus, so sample
 auditions show there too.
 If the grid toolbar is too wide, drag its own horizontal scrollbar, just
