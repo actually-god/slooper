@@ -298,7 +298,7 @@ const ACTIONS: &[Action] = &[
     Action {
         id: PAINT,
         label: "Paint",
-        help: "Drag along an arranger lane to place copies of the selected rack asset back to back. Esc turns it off.",
+        help: "Drag along an arranger lane to place copies of the selected rack asset back to back. Right-drag deletes the clips you cross. Esc turns it off.",
         // Opt-in like the other extra tools.
         default_visible: false,
         paint: paint_brush,
@@ -445,7 +445,7 @@ const TOGGLES: &[Toggle] = &[
     Toggle {
         id: PAINT,
         active: |app| app.asset_paint,
-        active_help: "Paint is on. Drag along a lane to place copies, or click (or Esc) to turn off.",
+        active_help: "Paint is on. Drag along a lane to place copies, right-drag to delete clips, or click (or Esc) to turn off.",
     },
     Toggle {
         id: "rack",

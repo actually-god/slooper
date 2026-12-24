@@ -475,6 +475,10 @@ on the clip). Three buttons then act on the selected asset:
   length rounded up to the snap grid (snap off: exactly the asset length). A
   single click places one. Occupied places are skipped, never stacked, and one
   drag is **one undo step**. **Esc** or the icon turns it off.
+- **Sweep delete**: with Paint on, hold the right button and drag: every clip
+  the pointer crosses is removed, on any lane, and the whole drag is **one
+  undo step**. The assets stay in the rack, and no asset needs to be selected.
+  A right click without a drag still opens the clip menu.
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
   selection; **Shift + click** extends to a same-lane run; **Ctrl + A**
   selects every clip. A group drags sideways as one unit. **Delete**
