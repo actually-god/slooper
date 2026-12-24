@@ -54740,14 +54740,30 @@ mod tests {
             }
             let ft = std::time::Instant::now();
             frame(app, ctx, vec![]);
+            let painted = ft.elapsed();
             logic_tick(app);
-            worst = worst.max(ft.elapsed());
+            let total = ft.elapsed();
+            worst = worst.max(total);
+            if total >= std::time::Duration::from_millis(100) {
+                eprintln!(
+                    "v270 slow frame at {:?}: paint {painted:?}, logic {:?}",
+                    t0.elapsed(),
+                    total - painted
+                );
+            }
             std::thread::sleep(std::time::Duration::from_millis(16));
         }
     }
 
+    /// Longest GUI-lane stretch the v270 pins accept while the fixture is
+    /// loading: the add/rebuild call, or one frame+logic pass. A GUI lane
+    /// that waits on the load stalls for the fixture's 600 ms; a shared CI
+    /// runner has stalled a healthy pass past 100 ms on all three attempts
+    /// (up to 280 ms, PR #1069), so the limit sits between the two.
+    const V270_GUI_STALL_LIMIT: std::time::Duration = std::time::Duration::from_millis(400);
+
     /// The v270 add/restore pins retry only wall-clock threshold misses.
-    /// A one-shot 150 ms delay is absorbed, while a delay on every attempt
+    /// A one-shot delay over the limit is absorbed, while one on every attempt
     /// fails all three (b25bee00 / t_934360c3). A synchronous open that
     /// hits the fixture's 600 ms delay fails every attempt. Row-shape and
     /// landing assertions are not retried.
@@ -54779,7 +54795,7 @@ mod tests {
     /// was the reported freeze: Evt::Ready -> rebuild_fx ran the blocking
     /// `open_pid` ON the GUI lane (CLAP: the whole handshake under
     /// clap_call), seconds of dead app per plugin. The law: rebuild_fx
-    /// returns in <100 ms, the row shows the loading state, and the entry
+    /// returns without waiting, the row shows the loading state, and the entry
     /// lands via poll_vst_opens with the frame loop never stalling.
     #[test]
     fn v270_restore_row_loads_async_clap() {
@@ -54808,7 +54824,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.rebuild_fx(0);
         let dt = t0.elapsed();
-        if dt >= std::time::Duration::from_millis(100) {
+        if dt >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow row — \
@@ -54839,7 +54855,7 @@ mod tests {
             },
         );
         assert!(landed, "the async restore load must land via poll_vst_opens");
-        if worst >= std::time::Duration::from_millis(100) {
+        if worst >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
@@ -54886,7 +54902,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.rebuild_fx(0);
         let dt = t0.elapsed();
-        if dt >= std::time::Duration::from_millis(100) {
+        if dt >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "rebuild_fx blocked the GUI lane for {dt:?} on a restored slow VST3 row — \
@@ -54917,7 +54933,7 @@ mod tests {
             },
         );
         assert!(landed, "the async restore load must land via poll_vst_opens");
-        if worst >= std::time::Duration::from_millis(100) {
+        if worst >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
@@ -54956,7 +54972,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         app.add_fx_plugin(0, &e);
         let dt = t0.elapsed();
-        if dt >= std::time::Duration::from_millis(100) {
+        if dt >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!("add_fx_plugin blocked the GUI lane for {dt:?}"));
         }
@@ -54987,7 +55003,7 @@ mod tests {
             },
         );
         assert!(landed, "the add must land via poll_vst_opens + wake::ping");
-        if worst >= std::time::Duration::from_millis(100) {
+        if worst >= V270_GUI_STALL_LIMIT {
             std::env::remove_var("SLOOPER_V270_DELAY_MS");
             return Err(format!(
                 "the frame loop stalled for {worst:?} during the load — the GUI lane was blocked"
