@@ -11,6 +11,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Quantize clips.** A new main-toolbar tool (right-click the toolbar to show
   it) snaps the start of every selected clip to the nearest snap grid line.
   Clip lengths stay as they are, and one Undo puts the clips back.
+- **Paint tool in the arranger toolbar.** Turn on **Paint** (right-click the
+  toolbar to show its icon), select an asset in the rack, and drag along a lane
+  to place copies back to back, snapped to the grid. A click places one copy,
+  occupied spots are skipped, one drag is one undo step, and Esc turns it off.
 
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start
@@ -112,6 +116,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Letting go of Shift mid-stroke now pauses the piano-roll Paint and Sweep tools.** Previously, lifting Shift to steer around notes during a Shift+right-drag sweep deleted every note the pointer had crossed once Shift was pressed again, and a Shift+drag paint back-filled the whole gap. Now the stroke resumes from where the pointer is when Shift goes back down.
 
 ### Changed
+
+- **Piano roll: its own icon toolbar.** **Paint notes** moved from the main
+  toolbar to a new icon row in the piano roll, docked or floating.
+  Right-click that row to show or hide its tools; the choice is saved apart
+  from the main toolbar's.
 
 - **More room for controls in smaller windows.** Settings, the asset rack,
   built-in synth editors, and hosted plugin parameter windows use fewer
