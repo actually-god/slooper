@@ -13904,13 +13904,17 @@ impl App {
     }
 
     /// v0.11 R5: capture one control move for an armed write-automation
-    /// take. Global (`master.*`) controls record into the first armed
-    /// track; track controls into their own track's armed recorder. The
-    /// first control moved claims the take; moving a different control
-    /// afterwards is refused (one asset = one target).
+    /// take. Track controls record into their own track's armed recorder.
+    /// A global (`master.*`) control stays with the recorder that already
+    /// holds it, else goes to the first armed one (v1312: several can be
+    /// armed, and arming another mid-pass must not split the curve).
     fn note_auto(&mut self, i: usize, target: &str, v: f32) {
         let ti = if target.starts_with("master.") {
-            self.auto_rec.iter().position(|r| r.armed)
+            let holds = |r: &AutoRecState| r.caps.iter().any(|c| c.target == target);
+            self.auto_rec
+                .iter()
+                .position(|r| r.armed && holds(r))
+                .or_else(|| self.auto_rec.iter().position(|r| r.armed))
         } else if self.auto_rec.get(i).is_some_and(|r| r.armed) {
             Some(i)
         } else {
@@ -14008,9 +14012,7 @@ impl App {
         if self.auto_rec[i].armed {
             self.commit_auto_rec(i);
         } else {
-            for r in self.auto_rec.iter_mut() {
-                r.armed = false;
-            }
+            // v1312: recorders are per track, like the audio and MIDI takes.
             self.auto_rec[i] = AutoRecState {
                 armed: true,
                 start: self.backend.engine.pos(),
