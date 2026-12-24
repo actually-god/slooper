@@ -569,9 +569,10 @@ pub enum Cmd {
     SetMasterEffects {
         chain: TrackFx,
     },
-    /// The GUI selection moved to track `i` (0-based). Input monitoring
-    /// follows the selected track: its gain, volume, effect chain and pan
-    /// shape the live pass-through.
+    /// Select track `i` (0-based) ALONE. Input monitoring follows the
+    /// selection: each member's gain, volume, effect chain and pan shape
+    /// the live pass-through. The GUI publishes a multi-selection through
+    /// [`Engine::set_selection`].
     SetSelected(usize),
     /// Latency compensation: every fresh take discards its first `ms`
     /// milliseconds of input, trimming the silence gap between pressing the
@@ -1375,10 +1376,14 @@ pub struct Engine {
     /// GUI-selected track (0-based). Live input monitoring rides this
     /// track's gain x volume, effect chain and pan (see `Proc::process`).
     selected: AtomicU8,
+    /// v1306: the WHOLE track selection (bit t = track t), low and high
+    /// words. Live input monitoring rides every member; `selected` stays
+    /// the one active track.
+    selection: [AtomicU64; 2],
     /// Live input monitoring master switch (Settings checkbox; default on).
     /// Off mutes the pass-through only — levels, recording and playback
     /// are untouched. The RT mix gates on this atomic INLINE in
-    /// `Proc::process` (`if !monitor_on { mon_amp = 0.0 }`); `monitor_amp`
+    /// `Proc::process` (the per-track monitor gain targets 0); `monitor_amp`
     /// below is the test-facing mirror of that rule, not the gate itself.
     monitor_on: AtomicBool,
     /// v32: live MIDI input feeds the synthesizers (Settings checkbox;
@@ -1664,6 +1669,7 @@ impl Engine {
             route_master: core::array::from_fn(|_| AtomicU8::new(1)),
             route_gen: AtomicU64::new(0),
             selected: AtomicU8::new(0),
+            selection: [AtomicU64::new(1), AtomicU64::new(0)],
             monitor_on: AtomicBool::new(true),
             midi_live: AtomicBool::new(true),
             midi_rec_arm: core::array::from_fn(|_| AtomicBool::new(false)),
@@ -2085,6 +2091,20 @@ impl Engine {
         )
     }
 
+    /// v1306: publish the track selection. `active` is always a member, so
+    /// an empty `set` means just the active track.
+    pub fn set_selection(&self, active: usize, set: u128) {
+        let active = active.min(MAX_LOOPS - 1);
+        let set = set | (1u128 << active);
+        self.selection[0].store(set as u64, Ordering::Relaxed);
+        self.selection[1].store((set >> 64) as u64, Ordering::Relaxed);
+        self.selected.store(active as u8, Ordering::Relaxed);
+    }
+    /// v1306: every selected track, bit t = track t.
+    pub fn selection_mask(&self) -> u128 {
+        u128::from(self.selection[0].load(Ordering::Relaxed))
+            | (u128::from(self.selection[1].load(Ordering::Relaxed)) << 64)
+    }
     /// Live input monitoring master switch (Settings checkbox).
     pub fn set_monitor_on(&self, on: bool) {
         self.monitor_on.store(on, Ordering::Relaxed);
@@ -4286,11 +4306,7 @@ fn manager_loop(
             Ok(Cmd::SetMasterEffects { chain }) => {
                 engine.set_master_fx(chain);
             }
-            Ok(Cmd::SetSelected(i)) => {
-                engine
-                    .selected
-                    .store(i.min(MAX_LOOPS - 1) as u8, Ordering::Relaxed);
-            }
+            Ok(Cmd::SetSelected(i)) => engine.set_selection(i, 0),
             Ok(Cmd::SetLatency { ms }) => {
                 let ms = ms.clamp(0.0, 1000.0);
                 engine.latency.store(
@@ -7008,7 +7024,9 @@ struct Proc {
     chain_env: [f32; MAX_LOOPS],
     /// v402: dry copy scratch for the block-wise chain crossfade.
     byp_dry: Vec<f32>,
-    mon_env: f32,
+    /// v1306: per-track monitor input gain, and last block's selection.
+    mon_env: [f32; MAX_LOOPS],
+    mon_mask: u128,
     g_env: f32,
 }
 
@@ -7205,7 +7223,8 @@ fn new_proc(
         amp_env: [1.0; MAX_LOOPS],
         chain_env: [1.0; MAX_LOOPS],
         byp_dry: Vec::new(),
-        mon_env: 1.0,
+        mon_env: [1.0; MAX_LOOPS],
+        mon_mask: engine.selection_mask(),
         g_env: 1.0,
     }
 }
@@ -7905,6 +7924,22 @@ struct MixLists {
     n_acc: usize,
 }
 
+/// v1306: one track's place in this block's live-input monitor walk.
+#[derive(Clone, Copy, Default)]
+struct MonTrack {
+    t: usize,
+    /// Input gain at the block head and its per-sample step.
+    gain: f32,
+    gain_step: f32,
+    /// Output membership fade (0 -> 1 joining, 1 -> 0 leaving).
+    fade: f32,
+    fade_step: f32,
+    /// Plugin chain: runs block-wise after the sample loop.
+    vst: bool,
+    /// Last pre-pan chain output: keeps a ringing tail driven.
+    pre: (f32, f32),
+}
+
 fn build_mix_lists(
     entry_mask: u128,
     has_midi: bool,
@@ -8317,19 +8352,40 @@ impl Proc {
             audible[t] = transport && self.engine.track_on(t);
         }
 
-        // Input monitoring follows the selected track: its gain x volume,
-        // effect chain and pan shape the live pass-through (takes capture
-        // the raw, unprocessed `src_in`).
-        let sel = (self.engine.selected.load(Ordering::Relaxed) as usize).min(MAX_LOOPS - 1);
-        let (mut mon_amp, mon_l, mon_r) = (amp[sel], pgl[sel], pgr[sel]);
-        if !self.engine.monitor_on.load(Ordering::Relaxed) {
-            mon_amp = 0.0; // Settings → live input monitoring off
+        // Input monitoring follows the track SELECTION (v1306): each
+        // member's gain x volume, effect chain and pan shape its own copy
+        // of the live pass-through (takes capture the raw, unprocessed
+        // `src_in`). The gain ramps like every other multiplier (v32 R7).
+        // Joining or leaving fades the track's whole OUTPUT over one block,
+        // so a tail still ringing in its chain cannot click.
+        let selection = self.engine.selection_mask();
+        let monitor_on = self.engine.monitor_on.load(Ordering::Relaxed);
+        let mut mon_list = [MonTrack::default(); MAX_LOOPS];
+        let mut n_mon = 0usize;
+        let mut rest = selection | self.mon_mask;
+        while rest != 0 {
+            let t = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let was = self.mon_mask & (1u128 << t) != 0;
+            let is = selection & (1u128 << t) != 0;
+            // Settings → live input monitoring off targets silence.
+            let target = if monitor_on { amp[t] } else { 0.0 };
+            let from = if was { self.mon_env[t] } else { target };
+            let to = if is { target } else { from };
+            self.mon_env[t] = to;
+            let fade = if was { 1.0 } else { 0.0 };
+            let fade_to = if is { 1.0 } else { 0.0 };
+            mon_list[n_mon] = MonTrack {
+                t,
+                gain: from,
+                gain_step: (to - from) * inv_n,
+                fade,
+                fade_step: (fade_to - fade) * inv_n,
+                ..MonTrack::default()
+            };
+            n_mon += 1;
         }
-        // v32 R7: the monitor gain ramps like every other multiplier
-        // (selecting another track / toggling monitor must not click).
-        let mon_a = self.mon_env;
-        let mon_s = (mon_amp - mon_a) * inv_n;
-        self.mon_env = mon_amp;
+        self.mon_mask = selection;
 
         // Compact list of recording tracks: the sample loop iterates only
         // these instead of all MAX_LOOPS slots per sample.
@@ -9107,8 +9163,11 @@ impl Proc {
         for t in 0..MAX_LOOPS {
             vst_mask[t] = audible[t] && !chain_skip[t] && self.fx_cache[t].has_vst();
         }
-        let sel_vst = audible[sel] && !chain_skip[sel] && self.fx_cache[sel].has_vst();
-        let has_vst = vst_mask.iter().any(|v| *v) || sel_vst;
+        for m in &mut mon_list[..n_mon] {
+            m.vst = audible[m.t] && !chain_skip[m.t] && self.fx_cache[m.t].has_vst();
+        }
+        let mon_vst = mon_list[..n_mon].iter().any(|m| m.vst);
+        let has_vst = vst_mask.iter().any(|v| *v) || mon_vst;
 
         // ---- v186 (MIX-RT-1): routing graph block setup -------------------
         // Re-materialize ONLY when a route write bumped the generation: a
@@ -9383,7 +9442,7 @@ impl Proc {
                 }
             }
         }
-        if sel_vst {
+        if mon_vst {
             mon_buf.clear();
             mon_buf.resize(n, 0.0);
             mon_buf2.clear();
@@ -9415,7 +9474,6 @@ impl Proc {
             0
         };
         let mut peak_val: u32 = 0;
-        let mut mon_pre = (0.0f32, 0.0f32);
         let mut pos_now = self.pos;
         for i in 0..n {
             // Output buffer writes beyond `block_n` (the clip tail of a
@@ -9757,49 +9815,53 @@ impl Proc {
                 0.0
             };
 
-            // Live input rides the selected track's chain/trim/pan; the click
-            // always sits dead centre. At unity trim and centre pan the L/R
-            // pair still sums to the historical unity mono mix.
-            // The monitored chain still runs every sample (tails decay);
-            // with a VST insert on the monitored track its output is held
-            // back for the plugin instead of feeding the mix directly.
+            // Live input rides each selected track's chain/trim/pan; the
+            // click always sits dead centre. At unity trim and centre pan
+            // the L/R pair still sums to the historical unity mono mix.
+            // A monitored chain still runs every sample (tails decay); a
+            // track with a VST insert is held back for the block-wise pass
+            // below instead of feeding the mix directly.
             let mut mon = (0.0f32, 0.0f32);
-            let mon_i = mon_a + mon_s * i as f32;
-            if sel_vst {
-                if monitor_live {
-                    mon_buf[i] = src_in * mon_i;
-                    mon_buf2[i] = src_in * mon_i;
-                }
-            } else if monitor_live
-                && (src_in != 0.0 || mon_pre.0 * mon_pre.0 + mon_pre.1 * mon_pre.1 > 1e-12)
-            {
-                // Runs only while input is present or the monitor's own
-                // tail still rings; otherwise the playback path stays the
-                // ONLY writer to the chain's script instances.
-                // v189: monitor mixes keep the documented sc-silence law —
-                // empty srows = per-slot rows also read 0.0.
-                let dry = src_in * mon_i;
-                mon = if chain_skip[sel] {
-                    (dry, dry)
-                } else {
-                    let w = self.fx_mix(sel, dry, 0.0, i, &[]);
-                    if ce_s[sel] == 0.0 && ce_a[sel] == 1.0 {
-                        w
-                    } else {
-                        let e = ce_a[sel] + ce_s[sel] * i as f32;
-                        (dry + (w.0 - dry) * e, dry + (w.1 - dry) * e)
+            if monitor_live {
+                for m in &mut mon_list[..n_mon] {
+                    if m.vst {
+                        continue;
                     }
-                };
+                    // Runs only while input is present or the monitor's own
+                    // tail still rings; otherwise the playback path stays the
+                    // ONLY writer to the chain's script instances.
+                    if src_in == 0.0 && m.pre.0 * m.pre.0 + m.pre.1 * m.pre.1 <= 1e-12 {
+                        m.pre = (0.0, 0.0);
+                        continue;
+                    }
+                    let t = m.t;
+                    // v189: monitor mixes keep the documented sc-silence
+                    // law — empty srows = per-slot rows also read 0.0.
+                    let dry = src_in * (m.gain + m.gain_step * i as f32);
+                    m.pre = if chain_skip[t] {
+                        (dry, dry)
+                    } else {
+                        let w = self.fx_mix(t, dry, 0.0, i, &[]);
+                        if ce_s[t] == 0.0 && ce_a[t] == 1.0 {
+                            w
+                        } else {
+                            let e = ce_a[t] + ce_s[t] * i as f32;
+                            (dry + (w.0 - dry) * e, dry + (w.1 - dry) * e)
+                        }
+                    };
+                    let fade = m.fade + m.fade_step * i as f32;
+                    mon.0 += m.pre.0 * pgl[t] * fade;
+                    mon.1 += m.pre.1 * pgr[t] * fade;
+                }
             }
-            mon_pre = mon;
             let clickc = click * F1S2;
             // Pre-master, pre-gain mix; ports get written post-loop (once any
             // VST inserts have run). The output mix is NEVER delayed: what
             // the user hears stays exactly on the timeline grid (latency
             // compensation only trims the start of a fresh take — see
             // `Engine::rec_sample`).
-            mix_l[i] = mon.0 * mon_l + clickc + play_l + pvc + pvca;
-            mix_r[i] = mon.1 * mon_r + clickc + play_r + pvc + pvca;
+            mix_l[i] = mon.0 + clickc + play_l + pvc + pvca;
+            mix_r[i] = mon.1 + clickc + play_r + pvc + pvca;
 
             // Advance the transport clock (only while running).
             if live && advance {
@@ -9869,26 +9931,37 @@ impl Proc {
                     }
                 }
             }
-            if sel_vst && monitor_live {
+            // v1306: plugin monitor chains run one after another through
+            // the same two buffers, so a bigger selection needs no more.
+            for m in mon_list[..n_mon].iter().filter(|m| m.vst && monitor_live) {
+                let t = m.t;
+                for i in 0..n {
+                    // SAFETY: the cycle's input buffers, `n` frames each.
+                    let src: f32 = ins.iter().map(|b| unsafe { *b.add(i) }).sum();
+                    let v = src * (m.gain + m.gain_step * i as f32);
+                    mon_buf[i] = v;
+                    mon_buf2[i] = v;
+                }
                 let (buf, buf2, tmp) = (&mut mon_buf, &mut mon_buf2, &mut vst_tmp);
                 // v189: monitor chains keep the documented sc-silence
                 // law — empty srows = per-slot rows also read 0.0.
-                let ramping = !(ce_s[sel] == 0.0 && ce_a[sel] == 1.0);
+                let ramping = !(ce_s[t] == 0.0 && ce_a[t] == 1.0);
                 if ramping {
                     byp_dry[..n].copy_from_slice(&buf[..n]);
                 }
-                self.run_chain_block(sel, buf, buf2, tmp, &sc_empty, &[]);
+                self.run_chain_block(t, buf, buf2, tmp, &sc_empty, &[]);
                 if ramping {
                     for i in 0..n {
-                        let e = ce_a[sel] + ce_s[sel] * i as f32;
+                        let e = ce_a[t] + ce_s[t] * i as f32;
                         let d = byp_dry[i];
                         buf[i] = d + (buf[i] - d) * e;
                         buf2[i] = d + (buf2[i] - d) * e;
                     }
                 }
                 for i in 0..n {
-                    mix_l[i] += buf[i] * mon_l;
-                    mix_r[i] += buf2[i] * mon_r;
+                    let fade = m.fade + m.fade_step * i as f32;
+                    mix_l[i] += buf[i] * pgl[t] * fade;
+                    mix_r[i] += buf2[i] * pgr[t] * fade;
                 }
             }
         }
@@ -15751,6 +15824,8 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             + tail.matches(concat!("        new_", "proc(\n")).count();
         assert_eq!(calls, 2, "RT-harness proc construction sites");
     }
+
+    include!("v1306_monitor_selection_tests.rs");
 }
 
 #[cfg(test)]
@@ -17408,7 +17483,7 @@ mod w12g_tests {
     /// default mutual-delegation can never recurse here.
     #[derive(Default)]
     pub(super) struct V261Probe {
-        got: std::sync::Mutex<Vec<Vec<f32>>>,
+        pub(in crate::audio) got: std::sync::Mutex<Vec<Vec<f32>>>,
     }
     impl crate::vsthost::StageEntry for V261Probe {
         fn name(&self) -> &str {

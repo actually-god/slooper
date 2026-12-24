@@ -3178,9 +3178,6 @@ pub struct App {
     /// `t * MAX_LOOPS + s` (linear amplitude). Mirrors the engine `sc_recv`
     /// atomics; only non-unity entries persist (sparse config save).
     sc_recv_gain: [f32; MAX_LOOPS * MAX_LOOPS],
-    /// Last track selection propagated to the audio engine (input
-    /// monitoring follows the selected track's chain/gain/pan).
-    sel_sent: usize,
     levels_dirty: bool,
 
     // --- DAW state ---
@@ -4530,7 +4527,6 @@ impl App {
             cable_drag: None,
             cable_choose: None,
             sc_recv_gain,
-            sel_sent: usize::MAX,
             levels_dirty: false,
             // v68: mix-page session state (see the `mixer_view` field).
             mix_geom: MixGeom::default(),
@@ -30006,10 +30002,9 @@ impl App {
             }
         }
 
-        if self.sel_sent != self.selected {
-            self.sel_sent = self.selected;
-            self.backend.cmd(Cmd::SetSelected(self.selected));
-        }
+        // v1306: the engine monitors the WHOLE selection (atomic stores).
+        let set = self.track_sel.iter().fold(0u128, |m, &t| m | (1u128 << t));
+        self.backend.engine.set_selection(self.selected, set);
 
         // Flush level / chain edits to the config once the pointer is up:
         // sliders fire per pixel and knobs per message.
@@ -48827,7 +48822,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             if ui
                 .checkbox(&mut app.monitor_enabled, "live input monitoring")
                 .on_hover_text(
-                    "When on (default), the live input rides the SELECTED track's \
+                    "When on (default), the live input rides every SELECTED track's \
                      chain: gain × volume × effects × pan. Turn off to silence the \
                      input without touching any level — recording, playback and the \
                      meter are unaffected.",

@@ -140,6 +140,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   per-effect part of the mixer's **SC** popup and the cable chooser now lists
   ducked effects, Delay and Vocoder. An effect with its sidechain off is no
   longer listed; its saved picks are kept.
+- **Live input is heard through every selected track.** With several tracks
+  selected (Ctrl- or Shift-click), monitoring used to follow just one. Each
+  selected track now passes the input through its own gain, effects and pan.
 - **Escape dismisses right-click menus and dialogs without moving the pointer.**
   One press dismisses one surface. The reserved F9 shortcut and an alternate
   mixer-layout binding also work while the piano roll has focus.
