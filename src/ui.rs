@@ -123748,14 +123748,14 @@ mod tests {
         }
         // (2) a click ON the cable midpoint mutates nothing.
         let (sc0, rt0, rm0) = (app.sc_send, app.trk_route, app.trk_route_master);
-        let status0 = app.status.clone();
         let mid = cables[0].pts[cables[0].pts.len() / 2];
         frame(&mut app, &ctx, vec![moved(mid)]);
         frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, true)]);
         frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, false)]);
         assert_eq!((sc0, rt0, rm0), (app.sc_send, app.trk_route, app.trk_route_master),
             "clicking a cable changes NO routing state (decoration, not an editor)");
-        assert_eq!(status0, app.status, "and echoes nothing");
+        // v1281: it passes THROUGH to the blank column under it, which selects.
+        assert_eq!(app.status, "track 2 selected", "the click reaches the column");
 
         // (3) the Route button under the overlay still opens its popup via
         // the REAL widget; the cable layer then yields for that frame set.
