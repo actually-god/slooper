@@ -41160,17 +41160,6 @@ fn route_destinations(app: &App, t: usize, form: LabelForm) -> impl Iterator<Ite
     app.trk_route_master[t].then(|| "Master".to_string()).into_iter().chain(tracks)
 }
 
-fn mixer_track_ids(mut mask: u128) -> impl Iterator<Item = String> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let d = mask.trailing_zeros();
-        mask &= mask - 1;
-        Some(format!("T{}", d + 1))
-    })
-}
-
 const ID_BADGE_OVERFLOW: char = '…';
 
 fn id_badge_galley(ui: &egui::Ui, text: String) -> Arc<egui::Galley> {
