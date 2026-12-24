@@ -121,6 +121,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **The whole track header is clickable.** Right-click any blank part of a
+  track's header for its menu, or click it to select the track.
 - **Piano roll: its own icon toolbar.** **Paint notes** moved from the main
   toolbar to a new icon row in the piano roll, docked or floating.
   Right-click that row to show or hide its tools; the choice is saved apart
