@@ -1216,16 +1216,16 @@ mod seam_tests {
             "all three decorate fns (VST2 + VST3 + CLAP) must raise the front"
         );
         // v259: declaration + 3 decorate sites + the XEmbed _XEMBED_INFO
-        // write = 5.
+        // write = 5; v1290 adds the rename retitle = 6.
         assert_eq!(
             x.matches("XChangeProperty").count(),
-            5,
+            6,
             "FFI declaration + all three decorate sites publish _NET_WM_NAME"
         );
         assert_eq!(
             x.matches("c\"_NET_WM_NAME\"").count(),
-            3,
-            "all three decorates carry the UTF-8 identity title"
+            4,
+            "all three decorates and the retitle carry the UTF-8 identity title"
         );
         let w = code_lines(&twin_path("win32"));
         // 3 decorate raises + the CLAP req_show re-raise (v259) = 4.

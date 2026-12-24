@@ -2395,10 +2395,13 @@ pub enum GuiTarget {
 /// window title, and every status echo about a window (opened / failed /
 /// refused / closed) uses it as its subject — the same plugin bound to two
 /// tracks must never answer with two anonymous windows.
-fn editor_window_title(target: GuiTarget, name: &str) -> String {
+fn editor_window_title(arr: &Arrangement, target: GuiTarget, name: &str) -> String {
     match target {
-        GuiTarget::Synth(t) => format!("{name} \u{2014} track {}", t + 1),
-        GuiTarget::Chain(t, r) => format!("{name} \u{2014} track {} fx {}", t + 1, r + 1),
+        GuiTarget::Synth(t) => format!("{name} \u{2014} {}", arr.track_label(t, LabelForm::Prose)),
+        GuiTarget::Chain(t, r) => {
+            let track = arr.track_label(t, LabelForm::Prose);
+            format!("{name} \u{2014} {track} fx {}", r + 1)
+        }
     }
 }
 
@@ -7330,7 +7333,7 @@ impl App {
             crate::vstedit::open_editor(
                 &h,
                 &pth,
-                &editor_window_title(target, entry.name()),
+                &editor_window_title(&self.arr, target, entry.name()),
                 cells,
                 n,
             )
@@ -7342,12 +7345,12 @@ impl App {
             // a refused handshake still falls back honestly upstream.
             entry.open_clap_editor(
                 self.sample_rate.max(48_000),
-                &editor_window_title(target, entry.name()),
+                &editor_window_title(&self.arr, target, entry.name()),
             )
         } else {
             entry.open_vst3_editor(
                 self.sample_rate.max(48_000),
-                &editor_window_title(target, entry.name()),
+                &editor_window_title(&self.arr, target, entry.name()),
             )
         };
         if parent.is_some() {
@@ -7520,7 +7523,7 @@ impl App {
                 }
                 self.status = format!(
                     "{}: plugin window opened",
-                    editor_window_title(target, entry.name())
+                    editor_window_title(&self.arr, target, entry.name())
                 );
             }
             // v85: the failure echo must name WHO failed and WHY — the old
@@ -7528,7 +7531,7 @@ impl App {
             // clicked Edit on two plugins could never tell which died.
             Err(err) => self.status = format!(
                 "{}: plugin window failed to open \u{2014} {err}",
-                editor_window_title(target, entry.name())
+                editor_window_title(&self.arr, target, entry.name())
             ),
         }
     }
@@ -8758,7 +8761,7 @@ impl App {
         let title = if t == FX_MASTER {
             format!("{} \u{2014} MASTER", ed.name)
         } else {
-            format!("{} \u{2014} track {}", ed.name, t + 1)
+            format!("{} \u{2014} {}", ed.name, self.arr.track_label(t, LabelForm::Prose))
         };
         let (hw, mut hh) = ed.size_hint();
         // v1234: the host's sidechain row sits above a full custom canvas,
@@ -15090,8 +15093,8 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "track {} \u{b7} bpm {} \u{b7} click the control this curve should drive",
-                        track + 1,
+                        "{} \u{b7} bpm {} \u{b7} click the control this curve should drive",
+                        self.arr.track_label(track, LabelForm::Prose),
                         self.metro_bpm
                     ))
                     .weak()
@@ -15116,11 +15119,20 @@ impl App {
                                         ui.set_width(PICK_STRIP_W);
                                         ui
                                             .horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!("T{}", t + 1))
-                                                        .strong()
-                                                        .small(),
-                                                );
+                                                // v1290: a name yields to the
+                                                // marker, never widens the strip.
+                                                let marker = if sel {
+                                                    7.0 + ui.spacing().item_spacing.x
+                                                } else {
+                                                    0.0
+                                                };
+                                                ui.scope(|ui| {
+                                                    ui.set_max_width(PICK_STRIP_W - marker);
+                                                    let tag = self.arr.track_label(t, LabelForm::Compact);
+                                                    let tag = RichText::new(tag.into_owned()).strong().small();
+                                                    ui.add(egui::Label::new(tag).truncate())
+                                                        .on_hover_text(self.arr.track_label(t, LabelForm::Full).into_owned());
+                                                });
                                                 if sel {
                                                     // v256 (glyph-honesty): the selection marker was
                                                     // a `◀` label - the font stack paints it as
@@ -16187,11 +16199,14 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("track");
             egui::ComboBox::from_id_salt("drum_track")
-                .selected_text(format!("T{}", self.drum.track + 1))
+                .selected_text(self.arr.track_label(self.drum.track, LabelForm::Compact).into_owned())
                 .show_ui(ui, |ui| {
                     for t in 0..self.n_tracks {
                         if ui
-                            .selectable_label(self.drum.track == t, format!("Track {}", t + 1))
+                            .selectable_label(
+                                self.drum.track == t,
+                                fit_row(ui, &self.arr.track_label(t, LabelForm::Full)),
+                            )
                             .on_hover_text("edit this track's drum kit")
                             .clicked()
                         {
@@ -16470,9 +16485,9 @@ impl App {
                 }
             });
         ui.label(crate::kit::dialog_note(format!(
-            "kit of track {} \u{b7} sounds, velocities and mute: \
+            "kit of {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
-            trk + 1
+            fit_row(ui, &self.arr.track_label(trk, LabelForm::Prose))
         )));
         if self.drum.playing {
             ctx.request_repaint();
@@ -18544,7 +18559,7 @@ impl App {
                 .unwrap_or_else(|| "script synth".into()),
             None => "default (piano)".into(),
         };
-        format!("track {} \u{b7} {}", t + 1, inst)
+        format!("{} \u{b7} {}", self.arr.track_label(t, LabelForm::Prose), inst)
     }
 
     /// Render the default-piano preview from tick zero. Its render budget
@@ -19652,7 +19667,7 @@ impl App {
                                 if ui
                                     .selectable_label(
                                         route.contains(&t),
-                                        self.roll_track_label(t),
+                                        fit_row(ui, &self.roll_track_label(t)),
                                     )
                                     .on_hover_text("Toggle this track in/out of the preview route — its CURRENT instrument AND its effects chain")
                                     .clicked()
@@ -24727,10 +24742,8 @@ impl App {
             self.synth_win = None;
             return;
         };
-        let idx = self.dyn_reg(
-            DynKind::Synth(t),
-            format!("\u{266a} {stem} \u{b7} track {}", t + 1),
-        );
+        let title = synth_title(&self.arr, t, &stem);
+        let idx = self.dyn_reg(DynKind::Synth(t), title.clone());
         // Give new sampler windows a wider default for the inline key map;
         // the body scrollbar keeps the full map within reach.
         let is_sampler = self
@@ -24742,7 +24755,7 @@ impl App {
             ui.ctx(),
             idx,
             true,
-            format!("\u{266a} {stem} \u{b7} track {}", t + 1),
+            title,
             egui::Id::new(("synthwin", t)),
             |w| {
                 w.default_size(if is_sampler {
@@ -25050,7 +25063,11 @@ impl App {
         // The pattern builder ("Drums") fires THESE pads. The kit is
         // per track, so every synth can carry a different drum patch.
         ui.separator();
-        ui.label(crate::kit::section_title(format!("DRUM KIT \u{2014} track {}", t + 1)));
+        let kit_of = self.arr.track_label(t, LabelForm::Prose);
+        ui.add(
+            egui::Label::new(crate::kit::section_title(format!("DRUM KIT \u{2014} {kit_of}")))
+                .truncate(),
+        );
         ui.label(crate::kit::dialog_note(
             "One sound per pad (from the asset rack); the Drums window \
              paints the pattern. Up to 16 pads \u{b7} this kit belongs to \
@@ -25508,6 +25525,26 @@ impl App {
 
     /// Remove closed or failed editors and handles whose plugin path no
     /// longer matches the current track or chain row.
+    /// v1290: a native plugin window already open follows a rename (or its
+    /// undo). Waits for first paint, so the open-time title cannot land late.
+    fn retitle_plugin_windows(&mut self) {
+        let synths = self.vst_editors.keys().map(|&t| GuiTarget::Synth(t));
+        let chains = self.fx_vst_editors.keys().map(|&(t, r)| GuiTarget::Chain(t, r));
+        for target in synths.chain(chains).collect::<Vec<_>>() {
+            let Some(entry) = self.target_entry(target) else {
+                continue;
+            };
+            let title = editor_window_title(&self.arr, target, entry.name());
+            let w = match target {
+                GuiTarget::Synth(t) => self.vst_editors.get_mut(&t),
+                GuiTarget::Chain(t, r) => self.fx_vst_editors.get_mut(&(t, r)),
+            };
+            if let Some(w) = w.filter(|w| w.painted() && w.identity() != title) {
+                w.retitle(&title);
+            }
+        }
+    }
+
     fn reap_vst_editors(&mut self) {
         let mut closed: Vec<usize> = Vec::new();
         // v85: WHO refused to draw — the echo must name every dead editor
@@ -28880,6 +28917,7 @@ impl eframe::App for App {
         // Reap closed, failed or stale hosted editors before releasing the
         // held plugin instances below.
         self.reap_vst_editors();
+        self.retitle_plugin_windows();
         // W8b: Windows embed mode — draw the chrome of every embedded
         // plugin editor and mirror its rect into the child HWND. Early
         // return on Linux (`embed_requested()` is false there).
@@ -31351,7 +31389,7 @@ fn windows_menu_body(ui: &mut egui::Ui, app: &mut App) {
         ui.separator();
         for i in roster {
             let mut v = win_visible(app, i);
-            let t = win_title(app, i);
+            let t = fit_row(ui, &win_title(app, i));
             let cb = ui.checkbox(&mut v, t).on_hover_text(
                 "uncheck to close it; re-check re-opens the \
          generic windows (plugin editors reopen via \
@@ -33114,7 +33152,47 @@ fn win_title(app: &App, idx: usize) -> String {
         1 => "MIDI BINDINGS".into(),
         2 => "MIDI MONITOR".into(),
         3 => "MIXER".into(),
-        _ => app.dyn_wins[idx - 4].title.clone(),
+        _ => {
+            let w = &app.dyn_wins[idx - 4];
+            track_win_title(app, w.kind).unwrap_or_else(|| w.title.clone())
+        }
+    }
+}
+
+/// v1290: a picker or menu row that carries a track name, cut by the shared
+/// title truncator so a long name cannot stretch the popup.
+fn fit_row(ui: &egui::Ui, full: &str) -> String {
+    let avail = ui.spacing().combo_width * 3.0;
+    fit_title(ui.ctx(), full, avail, egui::TextStyle::Button)
+}
+
+fn chain_title(arr: &Arrangement, t: usize) -> String {
+    if t == FX_MASTER {
+        "MIXER CHAIN — MASTER".into()
+    } else {
+        format!("MIXER CHAIN — {}", arr.track_label(t, LabelForm::Prose))
+    }
+}
+
+fn synth_title(arr: &Arrangement, t: usize, stem: &str) -> String {
+    format!("\u{266a} {stem} \u{b7} {}", arr.track_label(t, LabelForm::Prose))
+}
+
+fn synths_title(arr: &Arrangement, t: usize) -> String {
+    format!("SYNTHS \u{2014} {}", arr.track_label(t, LabelForm::Prose))
+}
+
+/// v1290: the titles of windows that stay listed while closed are built from
+/// the live track name, never the string stored at their last paint.
+fn track_win_title(app: &App, kind: DynKind) -> Option<String> {
+    match kind {
+        DynKind::Chain(t) => Some(chain_title(&app.arr, t)),
+        DynKind::Synths(t) => Some(synths_title(&app.arr, t)),
+        DynKind::Synth(t) => {
+            let stem = app.track_synth.get(t)?.as_deref()?;
+            Some(synth_title(&app.arr, t, stem))
+        }
+        _ => None,
     }
 }
 
@@ -35290,7 +35368,7 @@ fn window_slot_menu(ui: &mut egui::Ui, app: &mut App, idx: usize, done: &mut boo
         ui.separator();
         for h in hosts {
             if ui
-                .button(format!("tab with: {}", win_title(app, h)))
+                .button(fit_row(ui, &format!("tab with: {}", win_title(app, h))))
                 .on_hover_text("Share that window's slot as a tab group")
                 .clicked()
             {
@@ -35568,6 +35646,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                     for (n, (label, hint, _)) in rows.iter().enumerate() {
                         let row = ui.add(
                             egui::Button::selectable(n == nsel, format!("{label}  \u{b7}  {hint}"))
+                                .truncate()
                                 .min_size(egui::vec2(ui.available_width(), 0.0)),
                         );
                         if row.clicked() {
@@ -42329,15 +42408,13 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
 fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // v35: the SYNTHS picker joins the dock system — registry slot, one
     // shared body, floating chrome (with carry tracking) owned here.
-    let idx = app.dyn_reg(
-        DynKind::Synths(t),
-        format!("SYNTHS \u{2014} track {}", t + 1),
-    );
+    let title = synths_title(&app.arr, t);
+    let idx = app.dyn_reg(DynKind::Synths(t), title.clone());
     let (open, _) = app.dyn_window(
         ui.ctx(),
         idx,
         true,
-        RichText::new(format!("SYNTHS \u{2014} track {}", t + 1)).strong(),
+        RichText::new(title).strong(),
         egui::Id::new(("dynwin-synthpick", t)),
         // Leave room for the single scrollbar gutter without wrapping the
         // caption's scan note on the first open. Saved sizes still win.
@@ -47135,7 +47212,7 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             if ui
                 .add(egui::RadioButton::new(
                     !mode_sel && !mode_whole && !mode_tracks,
-                    format!("Track {} (selected)", app.selected + 1),
+                    fit_row(ui, &format!("{} (selected)", app.arr.track_label(app.selected, LabelForm::Full))),
                 ))
                 .clicked()
             {
@@ -47277,11 +47354,7 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
     // v35 R5: the chain window is a first-class DOCKABLE: registry slot,
     // one shared body, floating only when not held by a dock edge.
     // v272: FX_MASTER titles the window as the MASTER bus.
-    let title = if loop_i == FX_MASTER {
-        "MIXER CHAIN — MASTER".to_string()
-    } else {
-        format!("MIXER CHAIN — track {}", loop_i + 1)
-    };
+    let title = chain_title(&app.arr, loop_i);
     let idx = app.dyn_reg(DynKind::Chain(loop_i), title.clone());
     let (open, _) = app.dyn_window(
         ui.ctx(),
@@ -77741,6 +77814,7 @@ mod tests {
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
+    include!("ui/v1290_window_title_names_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
@@ -87879,21 +87953,22 @@ mod tests {
     /// house style of the script-FX chrome title (`{name} — track N`).
     #[test]
     fn v85_editor_title_identities_target() {
+        let arr = Arrangement::new();
         assert_eq!(
-            editor_window_title(GuiTarget::Synth(2), "wolf"),
+            editor_window_title(&arr, GuiTarget::Synth(2), "wolf"),
             "wolf \u{2014} track 3"
         );
         assert_eq!(
-            editor_window_title(GuiTarget::Chain(0, 1), "delay"),
+            editor_window_title(&arr, GuiTarget::Chain(0, 1), "delay"),
             "delay \u{2014} track 1 fx 2"
         );
         // The same plugin on two slots never collapses to one label.
         assert_ne!(
-            editor_window_title(GuiTarget::Synth(0), "dly"),
-            editor_window_title(GuiTarget::Synth(1), "dly")
+            editor_window_title(&arr, GuiTarget::Synth(0), "dly"),
+            editor_window_title(&arr, GuiTarget::Synth(1), "dly")
         );
         // And never the dead pre-v0.2 wording.
-        assert!(!editor_window_title(GuiTarget::Synth(0), "x").contains("loop"));
+        assert!(!editor_window_title(&arr, GuiTarget::Synth(0), "x").contains("loop"));
     }
 
     /// R1+R2+R3 wiring: both generations compose the identity through
@@ -87908,11 +87983,11 @@ mod tests {
             None => srcs,
         };
         // Helper wiring: 5 call sites (VST2 open, VST3 open, CLAP open
-        // (v259), ok echo, err echo) — a lower bound so a regex drift
+        // (v259), ok echo, err echo, v1290 retitle) — exact, so a drift
         // can't vacuate this.
         assert_eq!(
-            prod.matches("editor_window_title(target, entry.name())").count(),
-            5,
+            prod.matches("editor_window_title(&self.arr, target, entry.name())").count(),
+            6, // v1290: + the rename retitle
             "identity must be composed in exactly the open/echo sites"
         );
         // Echoes (positive polarity).
