@@ -8,6 +8,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Track names.** Double-click a track's name in the arranger header, or pick
+  **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
+  brings back "Track N". Long names are cut short in the header (hover to read
+  them in full), and Undo reverts a rename.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.
