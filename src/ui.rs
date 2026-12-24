@@ -41628,8 +41628,14 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // v1278 (card t_2d32e6f3): the WHOLE strip is the header hit area.
     // Registered BEFORE the rows, so every control sits on top and keeps
     // its own clicks; only blank pixels and plain text fall through.
-    // CLICK only (not focusable): no extra Tab stop per strip.
-    let blank = ui.interact(strip_rect, ui.id().with("head_blank"), Sense::CLICK);
+    // CLICK only (not focusable): no extra Tab stop per strip. It steps
+    // aside within egui's grab slop of the mixer's edge: a widget there
+    // would win presses meant for the dock divider beside it.
+    let inner = app.mix_geom.mixer_view.shrink(ui.style().interaction.interact_radius);
+    let blank = ui
+        .input(|i| i.pointer.latest_pos())
+        .is_none_or(|p| inner.contains(p))
+        .then(|| ui.interact(strip_rect, ui.id().with("head_blank"), Sense::CLICK));
     let sel = app.is_track_sel(t);
     let rec = app.backend.engine.rec_state_of(t) == TR_REC;
     let on = app.backend.engine.track_on(t);
@@ -41759,7 +41765,10 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             ui.painter().rect_filled(cr, 0.0, sw);
         }
         // v1278: name button and blank strip answer as ONE header.
-        let head = head | blank;
+        let head = match blank {
+            Some(blank) => head | blank,
+            None => head,
+        };
         if head.clicked() {
             let m = ui.input(|i| i.modifiers);
             app.select_track_click(t, m.command, m.shift);
