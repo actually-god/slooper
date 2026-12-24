@@ -44,8 +44,8 @@
         let readout = galley_at(app, ctx, "0c/2L").expect("readout painted").center();
         assert!(s.contains(readout), "readout on track 2: {readout:?} in {s:?}");
         vec![
-            egui::pos2(s.left() + 2.0, s.bottom() - 2.0),
-            egui::pos2(s.left() + 150.0, s.bottom() - 2.0),
+            egui::pos2(s.left() + 8.0, s.bottom() - 8.0),
+            egui::pos2(s.left() + 150.0, s.bottom() - 8.0),
             egui::pos2(s.left() + 150.0, s.center().y + 60.0),
             readout,
         ]
