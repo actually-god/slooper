@@ -109,6 +109,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Piano roll: its own icon toolbar.** **Paint notes** moved from the main
+  toolbar to a new icon row in the piano roll, docked or floating.
+  Right-click that row to show or hide its tools; the choice is saved apart
+  from the main toolbar's.
+
 - **More room for controls in smaller windows.** Settings, the asset rack,
   built-in synth editors, and hosted plugin parameter windows use fewer
   header rows; the mixer, sample editor, MIDI Bindings, and MIDI Monitor
