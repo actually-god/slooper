@@ -69,6 +69,23 @@ fn v1290_long_name_does_not_resize_the_floating_windows() {
 }
 
 #[test]
+fn v1290_long_name_on_the_preview_route_does_not_resize_the_roll() {
+    let (mut app, ctx) = v1290_app("v1290rollsize");
+    app.roll_open_or_retarget(None);
+    app.preview_tracks = vec![1];
+    let size = |app: &mut App, ctx: &egui::Context| {
+        for _ in 0..6 {
+            frame(app, ctx, vec![]);
+        }
+        let w = app.dyn_wins.iter().find(|w| w.kind == DynKind::Roll).expect("roll");
+        [w.rect[2], w.rect[3]]
+    };
+    let before = size(&mut app, &ctx);
+    app.arr.set_track_name(1, &"Very long name ".repeat(4));
+    assert_eq!(size(&mut app, &ctx), before);
+}
+
+#[test]
 fn v1290_synth_window_title_shows_the_name() {
     let (mut app, ctx) = v1290_app("v1290synth");
     app.arr.set_track_name(0, "Keys");
@@ -90,11 +107,13 @@ fn v1290_drum_picker_shows_the_compact_name_and_lists_full_names() {
     let rows = painted_texts(&mut app, &ctx);
     assert!(rows.iter().any(|t| t == "Percussion"), "{rows:?}");
     assert!(rows.iter().any(|t| t == "Track 2"), "unnamed row unchanged: {rows:?}");
-    let long = rows
-        .iter()
-        .find(|t| t.starts_with("Lead Vocal"))
-        .unwrap_or_else(|| panic!("long row missing: {rows:?}"));
-    assert!(long.ends_with('\u{2026}'), "long row must be cut: {long}");
+    // The arranger header's galley keeps the whole string, so look for the
+    // popup's own cut row.
+    assert!(
+        rows.iter()
+            .any(|t| t.starts_with("Lead Vocal") && t.ends_with('\u{2026}')),
+        "long row must be cut: {rows:?}"
+    );
 }
 
 #[test]

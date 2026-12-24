@@ -33162,7 +33162,7 @@ fn win_title(app: &App, idx: usize) -> String {
 /// v1290: a picker or menu row that carries a track name, cut by the shared
 /// title truncator so a long name cannot stretch the popup.
 fn fit_row(ui: &egui::Ui, full: &str) -> String {
-    let avail = ui.spacing().combo_width * 3.0;
+    let avail = ui.spacing().combo_width * 2.5;
     fit_title(ui.ctx(), full, avail, egui::TextStyle::Button)
 }
 
@@ -47212,7 +47212,10 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
             if ui
                 .add(egui::RadioButton::new(
                     !mode_sel && !mode_whole && !mode_tracks,
-                    fit_row(ui, &format!("{} (selected)", app.arr.track_label(app.selected, LabelForm::Full))),
+                    format!(
+                        "{} (selected)",
+                        fit_row(ui, &app.arr.track_label(app.selected, LabelForm::Full))
+                    ),
                 ))
                 .clicked()
             {
