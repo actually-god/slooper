@@ -897,8 +897,8 @@ fn plugin_preset_load(app: &mut App, args: &Value) -> ToolResult {
                 .map_err(ToolError::invalid)?;
             let tgt = Target::Fx { track, row };
             let (_s, metas, values) = target_read(app, &tgt)?;
-            let echo = format!("MCP: fx preset \"{}\" loaded on track {} row {} ({applied} params)",
-                fx::sanitize_preset_name(raw), track + 1, row);
+            let echo = format!("MCP: fx preset \"{}\" loaded on {} row {} ({applied} params)",
+                fx::sanitize_preset_name(raw), app.trk_phrase(track), row);
             app.status = echo.clone();
             Ok(json!({"storage": "fx-user", "name": fx::sanitize_preset_name(raw),
                       "applied": applied, "observed": params_json(&tgt, &stem, &metas, &values),
@@ -915,7 +915,7 @@ fn plugin_preset_load(app: &mut App, args: &Value) -> ToolResult {
             app.mcp05_synth_preset_load(track, &name);
             let tgt = Target::Synth { track };
             let (_s, metas, values) = target_read(app, &tgt)?;
-            let echo = format!("MCP: synth preset {name} loaded on track {}", track + 1);
+            let echo = format!("MCP: synth preset {name} loaded on {}", app.trk_phrase(track));
             app.status = echo.clone();
             Ok(json!({"storage": "synth", "name": name,
                       "observed": params_json(&tgt, &stem, &metas, &values), "status": echo}))
@@ -933,7 +933,7 @@ fn plugin_preset_load(app: &mut App, args: &Value) -> ToolResult {
             if !st.contains("loaded") {
                 return Err(ToolError::invalid(format!("preset load failed ({st})")));
             }
-            let echo = format!("MCP: sampler map preset {name} loaded on track {}", track + 1);
+            let echo = format!("MCP: sampler map preset {name} loaded on {}", app.trk_phrase(track));
             app.status = echo.clone();
             Ok(json!({"storage": "sampler-map", "name": name,
                       "observed": smap_json(app, track), "status": echo}))
@@ -1009,7 +1009,7 @@ fn sampler_map_set(app: &mut App, args: &Value) -> ToolResult {
         return Err(ToolError::invalid("nothing to do — pass slot{asset_id|path,root,vel} or mode"));
     }
     app.mcp05_sampler_map_commit(t, map);
-    let echo = format!("MCP: sampler map track {} — {what} applied", t + 1);
+    let echo = format!("MCP: sampler map {} — {what} applied", app.trk_phrase(t));
     app.status = echo.clone();
     let mut ack = smap_json(app, t);
     ack["status"] = json!(echo);
@@ -1029,7 +1029,7 @@ fn sampler_layers_add(app: &mut App, args: &Value) -> ToolResult {
     map.slots.push(SamplerSlotSave { asset: path, root: root as u8, vel });
     let slot = map.slots.len() - 1;
     app.mcp05_sampler_map_commit(t, map);
-    let echo = format!("MCP: sampler layer slot {slot} (root {root}, vel {vel}) added on track {}", t + 1);
+    let echo = format!("MCP: sampler layer slot {slot} (root {root}, vel {vel}) added on {}", app.trk_phrase(t));
     app.status = echo.clone();
     let mut ack = smap_json(app, t);
     ack["added_slot"] = json!(slot);
@@ -1052,7 +1052,7 @@ fn sampler_layers_remove(app: &mut App, args: &Value) -> ToolResult {
     }
     map.slots.remove(slot);
     app.mcp05_sampler_map_commit(t, map);
-    let echo = format!("MCP: sampler slot {slot} removed on track {}", t + 1);
+    let echo = format!("MCP: sampler slot {slot} removed on {}", app.trk_phrase(t));
     app.status = echo.clone();
     let mut ack = smap_json(app, t);
     ack["removed_slot"] = json!(slot);
@@ -1101,7 +1101,7 @@ fn drum_pad_set(app: &mut App, args: &Value) -> ToolResult {
     if !app.mcp05_pad_set(t, pad, name.as_deref(), path.as_deref(), vel, muted) {
         return Err(ToolError::out_of_range(format!("pad {pad} went out of range mid-write")));
     }
-    let echo = format!("MCP: track {} pad {} updated ({} pads in kit)", t + 1, pad, kit.len());
+    let echo = format!("MCP: {} pad {} updated ({} pads in kit)", app.trk_phrase(t), pad, kit.len());
     app.status = echo.clone();
     let mut ack = kit_json(app, t);
     ack["pad"] = json!(pad);
@@ -1147,7 +1147,7 @@ fn drum_preset_load(app: &mut App, args: &Value) -> ToolResult {
     if !st.starts_with("drum kit preset loaded") {
         return Err(ToolError::invalid(format!("kit preset load failed ({st})")));
     }
-    let echo = format!("MCP: drum kit {name} loaded on track {}", t + 1);
+    let echo = format!("MCP: drum kit {name} loaded on {}", app.trk_phrase(t));
     app.status = echo.clone();
     let mut ack = kit_json(app, t);
     ack["preset"] = json!(name);

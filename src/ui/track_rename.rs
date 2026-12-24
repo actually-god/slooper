@@ -19,7 +19,7 @@ impl App {
             return;
         };
         self.track_rename = Some((t, track.name.clone().unwrap_or_default(), true));
-        self.status = format!("rename track {}: Enter applies, Esc cancels", t + 1);
+        self.status = format!("rename {}: Enter applies, Esc cancels", self.trk_phrase(t));
     }
 
     pub(super) fn track_rename_dialog(&mut self, ctx: &egui::Context) {
@@ -68,7 +68,7 @@ impl App {
             };
         } else if cancel || !open {
             self.track_rename = None;
-            self.status = format!("rename cancelled: {default} unchanged");
+            self.status = format!("rename cancelled: {} unchanged", self.arr.track_label(t, crate::arrange::LabelForm::Phrase("Track ")));
         } else {
             self.track_rename = Some((t, draft, false));
         }
