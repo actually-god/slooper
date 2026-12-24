@@ -20,6 +20,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   window, the Export scope, the child-track removal question and new recordings'
   default names use a track's own name. A long name is cut in the menu and
   dialog; its "Move to track" submenu and the Export hover spell it out.
+- **The additive synth shows its partial levels.** A bar chart above the output
+  plots shows the level of each harmonic a new note starts with, following the
+  partials, tilt, odd, morph and formant sliders.
+- **The granular synth shows its grain window.** The sample is drawn above the
+  output plots with one grain of C4 on it, following the grain size, spray,
+  pitch, scan speed and window shape sliders.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.
