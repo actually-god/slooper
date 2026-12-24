@@ -3595,6 +3595,8 @@ pub struct App {
     /// Track whose synth sliders window is open.
     synth_win: Option<usize>,
     synth_output: instrument_output::InstrumentOutput,
+    /// v1279: the drum machine window's output plots (preview voice).
+    drum_output: instrument_output::InstrumentOutput,
     /// v18: files dropped from the OS file manager into the window,
     /// drained from raw input at the top of every frame (routing lives in
     /// `ui_root`): sampler window (while open it owns drops, as ever) →
@@ -4087,6 +4089,8 @@ const SYNTH_WIN_DEF_W: f32 = 500.0;
 const SYNTH_WIN_DEF_H: f32 = 430.0 + crate::kit::OUTPUT_PLOTS_H;
 /// Sampler window default width (v52 R2: inline key map C2..C6 roll).
 const SAMPLER_WIN_DEF_W: f32 = 1150.0;
+/// v1279: the drum machine's old 420 px default plus its output plots.
+const DRUM_WIN_DEF_H: f32 = 420.0 + crate::kit::OUTPUT_PLOTS_H;
 /// The sampler keeps its v52 R2 control viewport as well.
 const SAMPLER_WIN_DEF_H: f32 = 520.0 + crate::kit::OUTPUT_PLOTS_H;
 
@@ -4664,6 +4668,7 @@ impl App {
             track_poly: vec![false; MAX_LOOPS],
             synth_win: None,
             synth_output: Default::default(),
+            drum_output: Default::default(),
             os_drops: Vec::new(),
             synth_pick: None,
             vst_editors: std::collections::HashMap::new(),
@@ -15378,7 +15383,7 @@ impl App {
             self.show_drums,
             "drum machine",
             egui::Id::new("drum_machine_window"),
-            |w| w.resizable(true).default_width(760.0),
+            |w| w.resizable(true).default_width(760.0).default_height(DRUM_WIN_DEF_H),
             true,
             |app, ui| app.drum_win_scrolled(ui),
         );
@@ -16270,7 +16275,8 @@ impl App {
         // class. Vertical is bounded against the offered height (floored
         // so tiny frames still show a strip of pads, the v44 kit-list
         // rule). The chrome is shared with the outer scroll (v1236).
-        let grid_h = (ui.available_height() - 42.0).max(88.0);
+        // v1279: 42 is the footer note; the output plots sit below it.
+        let grid_h = (ui.available_height() - 42.0 - crate::kit::OUTPUT_PLOTS_H).max(88.0);
         crate::kit::floating_scroll(
             ui,
             |a| a.id_salt("drumgrid").max_height(grid_h).auto_shrink([false, true]),
@@ -16440,6 +16446,8 @@ impl App {
                      this track's SYNTHS window (drum kit)",
             trk + 1
         )));
+        // v1279: hits show under the grid and its note; neither moves.
+        self.drum_output.show_preview(ui, &self.backend.engine);
         if self.drum.playing {
             ctx.request_repaint();
         }
@@ -30141,6 +30149,7 @@ impl App {
             }
         });
         self.synth_output.select(&self.backend.engine, synth_output_owner);
+        self.drum_output.settle_preview(&self.backend.engine);
         // v64: the roll keep-focus flag lives exactly one frame — whatever
         // pass order a click took this frame, no stale suppression may
         // reach the user's NEXT click.

@@ -8,6 +8,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **The drum machine shows its hits.** A waveform and spectrum below the pad
+  grid follow pad auditions and the pattern loop. Sample auditions play through
+  the same preview output, so they show there too.
 - **Quantize clips.** A new main-toolbar tool (right-click the toolbar to show
   it) snaps the start of every selected clip to the nearest snap grid line.
   Clip lengths stay as they are, and one Undo puts the clips back.
