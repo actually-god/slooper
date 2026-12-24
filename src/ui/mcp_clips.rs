@@ -508,7 +508,7 @@ fn clips_move(app: &mut App, args: &Value) -> ToolResult {
         app.cancel_grid_gestures();
         app.sel_clips.clear();
         app.sel_anchor = None;
-        did.push(format!("to track {} lane {}", dest_t + 1, nl + 1));
+        did.push(format!("to {} lane {}", app.trk_phrase(dest_t), nl + 1));
     }
     app.push_project();
     app.status = format!("MCP: clip moved \u{2014} {}", did.join(" \u{b7} "));
