@@ -467,6 +467,14 @@ pub enum Cmd {
     ToggleRecord {
         i: usize,
     },
+    /// v1305: start or stop takes on several tracks at once. SET semantics:
+    /// a stop never re-arms a take that already ended on its own (a preview
+    /// take ends with the transport), and all stopped takes end on the same
+    /// block.
+    SetRecord {
+        tracks: Vec<usize>,
+        on: bool,
+    },
     /// Set / toggle a track's play/stop: while the transport runs, a *stopped*
     /// track contributes nothing (its clips stay on the timeline untouched).
     SetTrackOn {
@@ -1061,6 +1069,10 @@ pub struct Backend {
     /// (under SLOOPER_NULL_AUDIO the manager thread is gone, so
     /// `engine.transport_on()` never moves and cannot prove a Space fired).
     pub transport_cmds: Arc<AtomicU64>,
+    /// v1305: the `Cmd::SetRecord`s sent through `cmd`, so headless pins can
+    /// replay them through the real manager loop.
+    #[cfg(test)]
+    pub(crate) record_cmds: std::sync::Mutex<Vec<(Vec<usize>, bool)>>,
     /// v251: a live clone of the backend's event sender (its events go
     /// nowhere new — same channel) so tests/CI can hand off a probe event
     /// through the real ping seam.
@@ -1127,6 +1139,8 @@ impl Backend {
             engine,
             set_project_pushes,
             transport_cmds,
+            #[cfg(test)]
+            record_cmds: Default::default(),
             evt_wake,
             thread: Some(thread),
         }
@@ -1141,6 +1155,10 @@ impl Backend {
         }
         if matches!(c, Cmd::PlayAll | Cmd::StopAll) {
             self.transport_cmds.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        if let Cmd::SetRecord { tracks, on } = &c {
+            self.record_cmds.lock().unwrap().push((tracks.clone(), *on));
         }
         let _ = self.cmd_tx.send(c);
     }
@@ -3960,7 +3978,7 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx
                 continue;
             }
             shipped = true;
-            let _ = tx.try_send(Evt::Take {
+            let _ = tx.send(Evt::Take {
                 track: i,
                 at,
                 data,
@@ -3988,7 +4006,7 @@ fn ship_take(engine: &Engine, i: usize, session: &dyn ManagerBackend, tx: &EvtTx
         // v169: any live ghost for this track must vanish with it.
         let _ = tx.try_send(Evt::TakeDiscarded { track: i });
     } else {
-        let _ = tx.try_send(Evt::Take {
+        let _ = tx.send(Evt::Take {
             track: i,
             at,
             data,
@@ -4042,6 +4060,41 @@ fn toggle_record(
         // through already-published pointers).
         engine.ensure_dev_bufs();
         engine.start_rec(i);
+    }
+}
+
+/// v1305: [`Cmd::SetRecord`]. Every stopped take goes idle BEFORE the one
+/// quiesce sleep: stopping them one `ship_take` at a time would let the later
+/// ones keep capturing.
+fn set_record(
+    engine: &Engine,
+    tracks: &[usize],
+    on: bool,
+    session: &dyn ManagerBackend,
+    tx: &EvtTx,
+) {
+    let pick: Vec<usize> = tracks
+        .iter()
+        .copied()
+        .filter(|&i| i < MAX_LOOPS && (engine.rec_state_of(i) == TR_REC) != on)
+        .collect();
+    if on {
+        for i in pick {
+            toggle_record(engine, i, session, tx);
+        }
+        return;
+    }
+    if pick.is_empty() {
+        return;
+    }
+    for &i in &pick {
+        engine.rec_state[i].store(TR_IDLE, Ordering::Relaxed);
+    }
+    // Quiesce, then drop any capacity flag (the `ship_take` order).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    for i in pick {
+        engine.clear_take_pending(i);
+        ship_take(engine, i, session, tx);
     }
 }
 
@@ -4150,6 +4203,9 @@ fn manager_loop(
             }
             Ok(Cmd::ToggleRecord { i }) => {
                 toggle_record(engine, i.min(MAX_LOOPS - 1), &*session, evt_tx);
+            }
+            Ok(Cmd::SetRecord { tracks, on }) => {
+                set_record(engine, &tracks, on, &*session, evt_tx);
             }
             Ok(Cmd::SetTrackOn { i, on }) => {
                 engine.set_track_on(i.min(MAX_LOOPS - 1), on);
@@ -8348,6 +8404,9 @@ impl Proc {
             if s == TR_REC {
                 if self.engine.rec_is_preview(t) {
                     pv_mask |= 1u128 << t;
+                    // v1305: a preview take ships the per-track buffer even
+                    // after a fan take ran on this track.
+                    self.engine.fan_live[t].store(false, Ordering::Relaxed);
                 } else {
                     rec_tracks[nrec] = t as u8;
                     nrec += 1;
@@ -15756,6 +15815,17 @@ pub(crate) fn drain_project_cmd(engine: &Arc<Engine>, cmd: Cmd) {
     );
 }
 
+#[cfg(test)]
+// v1305: run one command through the real manager loop, returning its events.
+pub(crate) fn drain_cmd_events(engine: &Arc<Engine>, cmd: Cmd) -> Vec<Evt> {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (evt_tx, evt_rx) = mpsc::sync_channel(256);
+    cmd_tx.send(cmd).unwrap();
+    cmd_tx.send(Cmd::Quit).unwrap();
+    manager_loop(&cmd_rx, &EvtTx(evt_tx), engine, engine.sample_rate(), &mut NullSession);
+    evt_rx.try_iter().collect()
+}
+
 /// WINDOWS-PORT W4 contract pins: the RT core (`Proc::process_block`) must
 /// stay backend-neutral, the jack shim must stay ~pure plumbing, and the
 /// seam (`crate::backend::BlockIo`) must stay wired. These are source-text
@@ -20353,5 +20423,41 @@ mod v790_tests {
         }
         let cc = super::w4_tests::extract_fn(src, "fn collect_clips(");
         assert!(cc.contains(concat!("clip_read", "_segments(")), "collect_clips reads through the segments");
+    }
+}
+
+// ---- v1305 (card t_8d4bff80): takes on several tracks at once ---------------
+#[cfg(test)]
+mod v1305_tests {
+    use super::*;
+
+    /// A take that already ended (a preview take ends with the transport,
+    /// before the queued stop arrives) must not be re-armed by the stop.
+    #[test]
+    fn v1305_stop_never_rearms_a_finished_take() {
+        let e = Engine::new();
+        e.start_rec(0);
+        for _ in 0..64 {
+            e.rec_sample(0, 0.5);
+        }
+        let stop = Cmd::SetRecord { tracks: vec![0, 1], on: false };
+        let evs = drain_cmd_events(&e, stop);
+        assert_eq!(e.rec_state_of(0), TR_IDLE);
+        assert_eq!(e.rec_state_of(1), TR_IDLE, "idle track stays idle");
+        let takes = evs.iter().filter(|v| matches!(v, Evt::Take { .. })).count();
+        assert_eq!(takes, 1);
+    }
+
+    /// A preview arm leaves the per-device path, so its take ships the track
+    /// bus buffer and not an earlier audio take's device audio.
+    #[test]
+    fn v1305_preview_arm_after_an_audio_take_leaves_the_fan_path() {
+        let e = Engine::new();
+        e.fan_live[0].store(true, Ordering::Relaxed);
+        e.set_rec_preview(0, true);
+        e.start_rec(0);
+        let mut p = super::tests::v117_proc(&e);
+        super::tests::v117_run_blocks(&mut p, 64, 64);
+        assert!(!e.fan_live_of(0));
     }
 }

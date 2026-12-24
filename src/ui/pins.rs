@@ -156,3 +156,4 @@
 #[path = "v1255_topbar_windows_menu_tests.rs"] mod v1255_topbar_windows_menu_pins;
 #[path = "v1276_sc_scope_tests.rs"] mod v1276_sc_scope_pins;
 #[path = "v1280_drum_hits_tests.rs"] mod v1280_drum_hits_pins;
+#[path = "v1305_multi_record_tests.rs"] mod v1305_multi_record_pins;
