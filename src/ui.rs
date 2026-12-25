@@ -2418,10 +2418,13 @@ pub enum GuiTarget {
 /// window title, and every status echo about a window (opened / failed /
 /// refused / closed) uses it as its subject — the same plugin bound to two
 /// tracks must never answer with two anonymous windows.
-fn editor_window_title(target: GuiTarget, name: &str) -> String {
+fn editor_window_title(arr: &Arrangement, target: GuiTarget, name: &str) -> String {
     match target {
-        GuiTarget::Synth(t) => format!("{name} \u{2014} track {}", t + 1),
-        GuiTarget::Chain(t, r) => format!("{name} \u{2014} track {} fx {}", t + 1, r + 1),
+        GuiTarget::Synth(t) => format!("{name} \u{2014} {}", arr.track_label(t, LabelForm::Prose)),
+        GuiTarget::Chain(t, r) => {
+            let track = arr.track_label(t, LabelForm::Prose);
+            format!("{name} \u{2014} {track} fx {}", r + 1)
+        }
     }
 }
 
@@ -3445,7 +3448,7 @@ pub struct App {
 
     // --- asset rack ---
     rack: Vec<RackFolder>,
-    /// v1321: the open rack search box (Ctrl+F); `None` = closed. Session
+    /// v1370: the open rack search box (Ctrl+F); `None` = closed. Session
     /// view state, never persisted.
     rack_search: Option<RackSearch>,
     /// v28: sub-folder groups the user collapsed in the rack, keyed
@@ -3827,6 +3830,8 @@ pub struct App {
     /// consumed at the top of `ui_root`). A focused roll that was NOT painted
     /// (docked + collapsed, tab-hidden) must hand the keyboard back.
     roll_painted: bool,
+    /// v1320: the tool whose surface holds the pointer this frame.
+    tool_cursor: Option<crate::kit::ToolCursor>,
     /// v0.15: bindings picked as automation-manager record sources
     /// (action slot + bind). While the manager is open these are MUTED in
     /// the main window; with REC armed their raw values draw the curve.
@@ -4793,6 +4798,7 @@ impl App {
             auto_edit: None,
             auto_canvas_rect: None,
             roll_painted: false,
+            tool_cursor: None,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
             value_menu: None,
@@ -5251,7 +5257,7 @@ impl App {
             self.toggle_palette();
         }
 
-        // v1321: Ctrl/Cmd+F — the rack search. Like Ctrl+K it runs before the
+        // v1370: Ctrl/Cmd+F — the rack search. Like Ctrl+K it runs before the
         // text-focus guard; dialogs and learn modes keep their keys. The
         // bare-binding scan below skips Ctrl presses (v210), so a slot bound
         // to plain F never fires with it.
@@ -5448,8 +5454,15 @@ impl App {
                 && self.value_menu.is_none()
                 && self.win_menu.is_none()
             {
-                if let Some(r) = self.piano_roll.as_mut() {
-                    if matches!(r.gesture, RollGesture::None)
+                // v1320: an armed roll tool is what Escape lets go of first
+                // (the arranger Paint rule), one per press.
+                let idle = self.piano_roll.as_ref()
+                    .is_some_and(|r| matches!(r.gesture, RollGesture::None));
+                if idle && self.escape_roll_tool() {
+                } else if idle && self.asset_paint {
+                    self.set_asset_paint(false);
+                } else if let Some(r) = self.piano_roll.as_mut() {
+                    if idle
                         && (!r.sel_notes.is_empty() || r.sel_bend.is_some() || r.sel_nb_pt.is_some())
                     {
                         let n = r.sel_notes.len();
@@ -5877,7 +5890,7 @@ impl App {
             self.auto_pick_open = false;
             return true;
         }
-        // v1321: only a search box that is on screen takes the Escape.
+        // v1370: only a search box that is on screen takes the Escape.
         if self.rack_search.as_ref().is_some_and(|s| s.live) {
             self.close_rack_search();
             return true;
@@ -5885,7 +5898,7 @@ impl App {
         false
     }
 
-    /// v1321: the ONE opener of the rack search (Ctrl+F and the rack's own
+    /// v1370: the ONE opener of the rack search (Ctrl+F and the rack's own
     /// button): show the rack, bring it forward, focus the box.
     fn open_rack_search(&mut self, ctx: &egui::Context) {
         let was_hidden = !self.show_rack;
@@ -5906,7 +5919,7 @@ impl App {
         self.status = "rack search \u{b7} type to filter, Esc closes".into();
     }
 
-    /// v1321: Esc and the box's own close button.
+    /// v1370: Esc and the box's own close button.
     fn close_rack_search(&mut self) {
         if self.rack_search.take().is_some() {
             self.status = "rack search closed".into();
@@ -7411,7 +7424,7 @@ impl App {
             crate::vstedit::open_editor(
                 &h,
                 &pth,
-                &editor_window_title(target, entry.name()),
+                &editor_window_title(&self.arr, target, entry.name()),
                 cells,
                 n,
             )
@@ -7423,12 +7436,12 @@ impl App {
             // a refused handshake still falls back honestly upstream.
             entry.open_clap_editor(
                 self.sample_rate.max(48_000),
-                &editor_window_title(target, entry.name()),
+                &editor_window_title(&self.arr, target, entry.name()),
             )
         } else {
             entry.open_vst3_editor(
                 self.sample_rate.max(48_000),
-                &editor_window_title(target, entry.name()),
+                &editor_window_title(&self.arr, target, entry.name()),
             )
         };
         if parent.is_some() {
@@ -7601,7 +7614,7 @@ impl App {
                 }
                 self.status = format!(
                     "{}: plugin window opened",
-                    editor_window_title(target, entry.name())
+                    editor_window_title(&self.arr, target, entry.name())
                 );
             }
             // v85: the failure echo must name WHO failed and WHY — the old
@@ -7609,7 +7622,7 @@ impl App {
             // clicked Edit on two plugins could never tell which died.
             Err(err) => self.status = format!(
                 "{}: plugin window failed to open \u{2014} {err}",
-                editor_window_title(target, entry.name())
+                editor_window_title(&self.arr, target, entry.name())
             ),
         }
     }
@@ -8839,7 +8852,7 @@ impl App {
         let title = if t == FX_MASTER {
             format!("{} \u{2014} MASTER", ed.name)
         } else {
-            format!("{} \u{2014} track {}", ed.name, t + 1)
+            format!("{} \u{2014} {}", ed.name, self.arr.track_label(t, LabelForm::Prose))
         };
         let (hw, mut hh) = ed.size_hint();
         // v1234: the host's sidechain row sits above a full custom canvas,
@@ -9754,6 +9767,17 @@ impl App {
         // v1252: an armed Paint tool is what Escape lets go of first.
         if self.asset_paint {
             self.set_asset_paint(false);
+            return true;
+        }
+        // v1320: so are the roll's tools, with the pointer on an unfocused roll.
+        let on_roll = ctx.pointer_hover_pos().is_some_and(|p| {
+            // `toolbar_paint` is None while the roll body is not on screen,
+            // when `canvas_rect` still holds where it last painted.
+            let roll = self.piano_roll.as_ref().filter(|r| r.toolbar_paint.is_some());
+            let canvas = roll.and_then(|r| r.canvas_rect);
+            canvas.is_some_and(|r| r.contains(p))
+        });
+        if on_roll && self.escape_roll_tool() {
             return true;
         }
         match self.del_hover {
@@ -10692,6 +10716,23 @@ impl App {
         let k = self.sel_asset?;
         let len = self.assets.get(k)?.timeline_len(self.sample_rate);
         (len > 0).then_some((k as u32, len))
+    }
+
+    /// v1320: Escape turns off one armed roll tool, Paint notes first.
+    fn escape_roll_tool(&mut self) -> bool {
+        let curve = self.vel_edit_mode == 1;
+        let Some(r) = self.piano_roll.as_mut() else {
+            return false;
+        };
+        if r.toolbar_paint == Some(true) {
+            r.toolbar_paint = Some(false);
+            self.status = "Paint notes off".into();
+        } else if curve {
+            main_toolbar::commit_vel_curve(self, false);
+        } else {
+            return false;
+        }
+        true
     }
 
     fn set_asset_paint(&mut self, on: bool) {
@@ -13936,13 +13977,17 @@ impl App {
     }
 
     /// v0.11 R5: capture one control move for an armed write-automation
-    /// take. Global (`master.*`) controls record into the first armed
-    /// track; track controls into their own track's armed recorder. The
-    /// first control moved claims the take; moving a different control
-    /// afterwards is refused (one asset = one target).
+    /// take. Track controls record into their own track's armed recorder.
+    /// A global (`master.*`) control stays with the recorder that already
+    /// holds it, else goes to the first armed one (v1312: several can be
+    /// armed, and arming another mid-pass must not split the curve).
     fn note_auto(&mut self, i: usize, target: &str, v: f32) {
         let ti = if target.starts_with("master.") {
-            self.auto_rec.iter().position(|r| r.armed)
+            let holds = |r: &AutoRecState| r.caps.iter().any(|c| c.target == target);
+            self.auto_rec
+                .iter()
+                .position(|r| r.armed && holds(r))
+                .or_else(|| self.auto_rec.iter().position(|r| r.armed))
         } else if self.auto_rec.get(i).is_some_and(|r| r.armed) {
             Some(i)
         } else {
@@ -14040,9 +14085,7 @@ impl App {
         if self.auto_rec[i].armed {
             self.commit_auto_rec(i);
         } else {
-            for r in self.auto_rec.iter_mut() {
-                r.armed = false;
-            }
+            // v1312: recorders are per track, like the audio and MIDI takes.
             self.auto_rec[i] = AutoRecState {
                 armed: true,
                 start: self.backend.engine.pos(),
@@ -15122,8 +15165,8 @@ impl App {
             .show(ui.ctx(), |ui| {
                 ui.label(
                     RichText::new(format!(
-                        "track {} \u{b7} bpm {} \u{b7} click the control this curve should drive",
-                        track + 1,
+                        "{} \u{b7} bpm {} \u{b7} click the control this curve should drive",
+                        self.arr.track_label(track, LabelForm::Prose),
                         self.metro_bpm
                     ))
                     .weak()
@@ -15148,11 +15191,20 @@ impl App {
                                         ui.set_width(PICK_STRIP_W);
                                         ui
                                             .horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!("T{}", t + 1))
-                                                        .strong()
-                                                        .small(),
-                                                );
+                                                // v1290: a name yields to the
+                                                // marker, never widens the strip.
+                                                let marker = if sel {
+                                                    7.0 + ui.spacing().item_spacing.x
+                                                } else {
+                                                    0.0
+                                                };
+                                                ui.scope(|ui| {
+                                                    ui.set_max_width(PICK_STRIP_W - marker);
+                                                    let tag = self.arr.track_label(t, LabelForm::Compact);
+                                                    let tag = RichText::new(tag.into_owned()).strong().small();
+                                                    ui.add(egui::Label::new(tag).truncate())
+                                                        .on_hover_text(self.arr.track_label(t, LabelForm::Full).into_owned());
+                                                });
                                                 if sel {
                                                     // v256 (glyph-honesty): the selection marker was
                                                     // a `◀` label - the font stack paints it as
@@ -16219,11 +16271,14 @@ impl App {
         ui.horizontal(|ui| {
             ui.label("track");
             egui::ComboBox::from_id_salt("drum_track")
-                .selected_text(format!("T{}", self.drum.track + 1))
+                .selected_text(self.arr.track_label(self.drum.track, LabelForm::Compact).into_owned())
                 .show_ui(ui, |ui| {
                     for t in 0..self.n_tracks {
                         if ui
-                            .selectable_label(self.drum.track == t, format!("Track {}", t + 1))
+                            .selectable_label(
+                                self.drum.track == t,
+                                fit_row(ui, &self.arr.track_label(t, LabelForm::Full)),
+                            )
                             .on_hover_text("edit this track's drum kit")
                             .clicked()
                         {
@@ -17982,17 +18037,25 @@ impl App {
     /// transport (the pattern clock is the transport); disarming bounces
     /// what was captured into an asset + clip, like an audio take.
     fn toggle_midi_rec(&mut self, i: usize) {
+        self.toggle_midi_rec_at(i, self.backend.engine.pos());
+    }
+
+    /// v1321: [`Self::toggle_midi_rec`] at playhead position `at` (the take's
+    /// start, or its stop). A record pass over several tracks reads it ONCE:
+    /// the transport rolls on while each take commits, and per-track reads
+    /// gave one performance a different window on every track.
+    fn toggle_midi_rec_at(&mut self, i: usize, at: u64) {
         if self.sample_rate == 0 {
             self.status = "MIDI rec: wait for the audio engine".into();
             return;
         }
         let armed = &mut self.midi_rec[i];
         if armed.armed {
-            self.commit_midi_rec(i);
+            self.commit_midi_rec(i, at);
         } else {
             *armed = MidiRecState {
                 armed: true,
-                start: self.backend.engine.pos(),
+                start: at,
                 evs: Vec::new(),
             };
             // v32: the live feed must cover armed tracks (the player hears
@@ -18117,7 +18180,7 @@ impl App {
 
     /// Bounce an armed track: build the pattern, save it to the primary
     /// rack folder, add the asset and place a clip at the take position.
-    fn commit_midi_rec(&mut self, t: usize) {
+    fn commit_midi_rec(&mut self, t: usize, stop: u64) {
         let state = std::mem::take(&mut self.midi_rec[t]);
         // v32: arming is over — drop this track from the RT live-feed set
         // (BEFORE the empty-take early return, so no path leaves it stuck).
@@ -18185,7 +18248,7 @@ impl App {
         // Notes still held at stop ring to the END OF THE TAKE (the stop
         // position), v37: before, a held note only rang to its last event,
         // so an in-progress hold collapsed at commit.
-        let stop_pos = self.backend.engine.pos().max(start + 1);
+        let stop_pos = stop.max(start + 1);
         let end_tick = tick(&pat, end.max(stop_pos));
         for ((ch, note), (s, vel, press)) in open {
             let st = tick(&pat, s);
@@ -18584,7 +18647,7 @@ impl App {
                 .unwrap_or_else(|| "script synth".into()),
             None => "default (piano)".into(),
         };
-        format!("track {} \u{b7} {}", t + 1, inst)
+        format!("{} \u{b7} {}", self.arr.track_label(t, LabelForm::Prose), inst)
     }
 
     /// Render the default-piano preview from tick zero. Its render budget
@@ -19692,7 +19755,7 @@ impl App {
                                 if ui
                                     .selectable_label(
                                         route.contains(&t),
-                                        self.roll_track_label(t),
+                                        fit_row(ui, &self.roll_track_label(t)),
                                     )
                                     .on_hover_text("Toggle this track in/out of the preview route — its CURRENT instrument AND its effects chain")
                                     .clicked()
@@ -21164,7 +21227,12 @@ impl App {
                     return Some(egui::CursorIcon::Crosshair);
                 }
                 RollGesture::NbPt { .. } => return Some(egui::CursorIcon::Grabbing),
+                RollGesture::VelCurve => return Some(egui::CursorIcon::Crosshair),
                 _ => {}
+            }
+            // v1320: a window or menu over the canvas keeps its own cursor.
+            if !wheel_layer_owns(ui.ctx(), ui.layer_id(), Some(hp)) {
+                return None;
             }
             if shift_tool && rmb_down && rmb_surface(hp) {
                 // Secondary sweeps even over a dot or with Z held.
@@ -22429,6 +22497,14 @@ impl App {
         }
         if let Some(ic) = hover_icon {
             ui.ctx().set_cursor_icon(ic);
+            if ic == ROLL_PAINT_CURSOR {
+                self.tool_cursor = Some(crate::kit::ToolCursor::RollPaint);
+            } else if ic == egui::CursorIcon::Crosshair
+                && (matches!(roll.gesture, RollGesture::VelCurve)
+                    || vel_curve_now && hover.is_some_and(in_vel))
+            {
+                self.tool_cursor = Some(crate::kit::ToolCursor::VelCurve);
+            }
         }
         // v55 (S2): decide the RMB menu's target NOW — the geometry
         // closures used here borrow what the scrollbar/zoom widgets below
@@ -24779,10 +24855,8 @@ impl App {
             self.synth_win = None;
             return;
         };
-        let idx = self.dyn_reg(
-            DynKind::Synth(t),
-            format!("\u{266a} {stem} \u{b7} track {}", t + 1),
-        );
+        let title = synth_title(&self.arr, t, &stem);
+        let idx = self.dyn_reg(DynKind::Synth(t), title.clone());
         // Give new sampler windows a wider default for the inline key map;
         // the body scrollbar keeps the full map within reach.
         let is_sampler = self
@@ -24796,7 +24870,7 @@ impl App {
             ui.ctx(),
             idx,
             true,
-            format!("\u{266a} {stem} \u{b7} track {}", t + 1),
+            title,
             egui::Id::new(("synthwin", t)),
             |w| {
                 w.default_size(if is_sampler {
@@ -25111,7 +25185,11 @@ impl App {
         // The pattern builder ("Drums") fires THESE pads. The kit is
         // per track, so every synth can carry a different drum patch.
         ui.separator();
-        ui.label(crate::kit::section_title(format!("DRUM KIT \u{2014} track {}", t + 1)));
+        let kit_of = self.arr.track_label(t, LabelForm::Prose);
+        ui.add(
+            egui::Label::new(crate::kit::section_title(format!("DRUM KIT \u{2014} {kit_of}")))
+                .truncate(),
+        );
         ui.label(crate::kit::dialog_note(
             "One sound per pad (from the asset rack); the Drums window \
              paints the pattern. Up to 16 pads \u{b7} this kit belongs to \
@@ -25569,6 +25647,26 @@ impl App {
 
     /// Remove closed or failed editors and handles whose plugin path no
     /// longer matches the current track or chain row.
+    /// v1290: a native plugin window already open follows a rename (or its
+    /// undo). Waits for first paint, so the open-time title cannot land late.
+    fn retitle_plugin_windows(&mut self) {
+        let synths = self.vst_editors.keys().map(|&t| GuiTarget::Synth(t));
+        let chains = self.fx_vst_editors.keys().map(|&(t, r)| GuiTarget::Chain(t, r));
+        for target in synths.chain(chains).collect::<Vec<_>>() {
+            let Some(entry) = self.target_entry(target) else {
+                continue;
+            };
+            let title = editor_window_title(&self.arr, target, entry.name());
+            let w = match target {
+                GuiTarget::Synth(t) => self.vst_editors.get_mut(&t),
+                GuiTarget::Chain(t, r) => self.fx_vst_editors.get_mut(&(t, r)),
+            };
+            if let Some(w) = w.filter(|w| w.painted() && w.identity() != title) {
+                w.retitle(&title);
+            }
+        }
+    }
+
     fn reap_vst_editors(&mut self) {
         let mut closed: Vec<usize> = Vec::new();
         // v85: WHO refused to draw — the echo must name every dead editor
@@ -26234,9 +26332,10 @@ impl App {
         if !on {
             // An armed MIDI take ends with the transport (audio takes
             // stop for the same reason).
+            let at = self.backend.engine.pos();
             for t in 0..self.n_tracks {
                 if self.midi_rec[t].armed {
-                    self.commit_midi_rec(t);
+                    self.commit_midi_rec(t, at);
                 }
             }
         }
@@ -26331,11 +26430,12 @@ impl App {
             .copied()
             .filter(|&t| rec_group_member_active(self, t))
             .collect();
+        let at = self.backend.engine.pos();
         for &t in tracks {
             // v42: STOP ends a loop for good (armed + live flags).
             self.backend.engine.set_rec_loop(t, false);
             if self.midi_rec.get(t).is_some_and(|m| m.armed) {
-                self.toggle_midi_rec(t);
+                self.toggle_midi_rec_at(t, at);
             }
             if self.auto_rec.get(t).is_some_and(|a| a.armed) {
                 self.toggle_auto_rec(t);
@@ -26430,9 +26530,10 @@ impl App {
                 on: true,
             });
         }
+        let at = self.backend.engine.pos();
         for &t in &armed {
             if self.rec_src[t].midi {
-                self.toggle_midi_rec(t);
+                self.toggle_midi_rec_at(t, at);
             }
             if self.rec_src[t].auto {
                 self.toggle_auto_rec(t);
@@ -29050,6 +29151,7 @@ impl eframe::App for App {
         // Reap closed, failed or stale hosted editors before releasing the
         // held plugin instances below.
         self.reap_vst_editors();
+        self.retitle_plugin_windows();
         // W8b: Windows embed mode — draw the chrome of every embedded
         // plugin editor and mirror its rect into the child HWND. Early
         // return on Linux (`embed_requested()` is false there).
@@ -29801,7 +29903,7 @@ impl App {
             }
         }
         self.roll_painted = false;
-        // v1321: same law for the rack search box and its Escape claim.
+        // v1370: same law for the rack search box and its Escape claim.
         if let Some(s) = self.rack_search.as_mut() {
             s.live = false;
         }
@@ -30301,6 +30403,7 @@ impl App {
         // v334 (card t_d06cda58): the modifier-cursor hint — ONE arbiter,
         // after every window has painted; existing owners keep their claim.
         Self::modifier_cursor_pass(self, ui.ctx());
+        self.tool_cursor_pass(ui.ctx());
         // The native instrument owner is now settled for both docked and
         // floating windows, including any close action in this frame.
         let synth_output_owner = self.synth_win.and_then(|t| {
@@ -30392,6 +30495,22 @@ impl App {
         let claimed = ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default;
         if !claimed {
             ctx.set_cursor_icon(icon);
+        }
+    }
+
+    /// v1320: give the claiming tool its own pointer. Runs after every window,
+    /// so a resize bar, text field or scrollbar that took the cursor later in
+    /// the frame keeps it.
+    fn tool_cursor_pass(&mut self, ctx: &egui::Context) {
+        let Some(tool) = self.tool_cursor.take() else {
+            return;
+        };
+        let stock = match tool {
+            crate::kit::ToolCursor::VelCurve => egui::CursorIcon::Crosshair,
+            _ => ROLL_PAINT_CURSOR,
+        };
+        if ctx.output(|o| o.cursor_icon) == stock {
+            ctx.set_cursor_image(Some(tool.image()));
         }
     }
 
@@ -31543,7 +31662,7 @@ fn windows_menu_body(ui: &mut egui::Ui, app: &mut App) {
         ui.separator();
         for i in roster {
             let mut v = win_visible(app, i);
-            let t = win_title(app, i);
+            let t = fit_row(ui, &win_title(app, i));
             let cb = ui.checkbox(&mut v, t).on_hover_text(
                 "uncheck to close it; re-check re-opens the \
          generic windows (plugin editors reopen via \
@@ -33310,7 +33429,47 @@ fn win_title(app: &App, idx: usize) -> String {
         1 => "MIDI BINDINGS".into(),
         2 => "MIDI MONITOR".into(),
         3 => "MIXER".into(),
-        _ => app.dyn_wins[idx - 4].title.clone(),
+        _ => {
+            let w = &app.dyn_wins[idx - 4];
+            track_win_title(app, w.kind).unwrap_or_else(|| w.title.clone())
+        }
+    }
+}
+
+/// v1290: a picker or menu row that carries a track name, cut by the shared
+/// title truncator so a long name cannot stretch the popup.
+fn fit_row(ui: &egui::Ui, full: &str) -> String {
+    let avail = ui.spacing().combo_width * 2.5;
+    fit_title(ui.ctx(), full, avail, egui::TextStyle::Button)
+}
+
+fn chain_title(arr: &Arrangement, t: usize) -> String {
+    if t == FX_MASTER {
+        "MIXER CHAIN — MASTER".into()
+    } else {
+        format!("MIXER CHAIN — {}", arr.track_label(t, LabelForm::Prose))
+    }
+}
+
+fn synth_title(arr: &Arrangement, t: usize, stem: &str) -> String {
+    format!("\u{266a} {stem} \u{b7} {}", arr.track_label(t, LabelForm::Prose))
+}
+
+fn synths_title(arr: &Arrangement, t: usize) -> String {
+    format!("SYNTHS \u{2014} {}", arr.track_label(t, LabelForm::Prose))
+}
+
+/// v1290: the titles of windows that stay listed while closed are built from
+/// the live track name, never the string stored at their last paint.
+fn track_win_title(app: &App, kind: DynKind) -> Option<String> {
+    match kind {
+        DynKind::Chain(t) => Some(chain_title(&app.arr, t)),
+        DynKind::Synths(t) => Some(synths_title(&app.arr, t)),
+        DynKind::Synth(t) => {
+            let stem = app.track_synth.get(t)?.as_deref()?;
+            Some(synth_title(&app.arr, t, stem))
+        }
+        _ => None,
     }
 }
 
@@ -35486,7 +35645,7 @@ fn window_slot_menu(ui: &mut egui::Ui, app: &mut App, idx: usize, done: &mut boo
         ui.separator();
         for h in hosts {
             if ui
-                .button(format!("tab with: {}", win_title(app, h)))
+                .button(fit_row(ui, &format!("tab with: {}", win_title(app, h))))
                 .on_hover_text("Share that window's slot as a tab group")
                 .clicked()
             {
@@ -35764,6 +35923,7 @@ fn palette_pass(ui: &mut egui::Ui, app: &mut App) {
                     for (n, (label, hint, _)) in rows.iter().enumerate() {
                         let row = ui.add(
                             egui::Button::selectable(n == nsel, format!("{label}  \u{b7}  {hint}"))
+                                .truncate()
                                 .min_size(egui::vec2(ui.available_width(), 0.0)),
                         );
                         if row.clicked() {
@@ -37323,7 +37483,7 @@ fn rack_dir_tree(dirs: &[String]) -> Vec<(String, Vec<String>)> {
     out
 }
 
-/// v1321: the open rack search box.
+/// v1370: the open rack search box.
 #[derive(Default)]
 struct RackSearch {
     query: String,
@@ -37335,7 +37495,7 @@ struct RackSearch {
     live: bool,
 }
 
-/// v1321: the rack search test. Every space-separated word of the lowercased
+/// v1370: the rack search test. Every space-separated word of the lowercased
 /// query must appear in `sub/folder/name`; an empty query matches all.
 fn rack_search_hit(q: &str, name: &str, dir: &str) -> bool {
     if q.is_empty() {
@@ -37345,7 +37505,7 @@ fn rack_search_hit(q: &str, name: &str, dir: &str) -> bool {
     q.split_whitespace().all(|w| hay.contains(w))
 }
 
-/// v1321: a project asset's sub-folder, when its file sits under a rack
+/// v1370: a project asset's sub-folder, when its file sits under a rack
 /// folder ("" otherwise) — the same "a/b" form rack rows carry.
 fn rack_sub_of(rack: &[RackFolder], path: &Path) -> String {
     rack.iter()
@@ -37387,7 +37547,7 @@ struct RackDirCache {
     path: String,
     files_gen: u64,
     order_gen: u64,
-    /// v1321: the search query the model was built from ("" = unfiltered).
+    /// v1370: the search query the model was built from ("" = unfiltered).
     query: String,
     /// Sub-folder keys in DISPLAY order (the `dirs_in_order` result the
     /// pre-v237 frame rebuilt per folder, per frame).
@@ -37960,7 +38120,7 @@ pub(crate) static RACK_ROWS_CULLED: std::sync::atomic::AtomicU64 =
 /// project rows, folder tree and asset actions share the same viewport;
 /// there is no nested list to catch the wheel or paint over its rows.
 fn rack_win_scrolled(ui: &mut egui::Ui, app: &mut App) {
-    // v1321: the search box is PINNED above the rack's one scroll owner, so
+    // v1370: the search box is PINNED above the rack's one scroll owner, so
     // it stays in view while the results scroll. A new query starts at top.
     let retyped = rack_search_row(ui, app);
     if !ui.available_size().is_finite() {
@@ -37981,7 +38141,7 @@ fn rack_win_scrolled(ui: &mut egui::Ui, app: &mut App) {
     publish_scroll_extent(ui.ctx(), RACK_SCROLL_EXTENT, &out);
 }
 
-/// v1321: the rack's search row (caption + box + close), painted only while
+/// v1370: the rack's search row (caption + box + close), painted only while
 /// the search is open. True when the query changed this frame.
 fn rack_search_row(ui: &mut egui::Ui, app: &mut App) -> bool {
     let Some(search) = app.rack_search.as_mut() else {
@@ -38033,7 +38193,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
             app.del_hover = Some(DelHover::RackAsset(k));
         }
     }
-    // v1321: the live query, lowercased; "" = not searching.
+    // v1370: the live query, lowercased; "" = not searching.
     let query = app
         .rack_search
         .as_ref()
@@ -38047,6 +38207,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     // panels WRAPPING instead of clipping the trailing buttons (v30/v32
     // horizontal-row law). Actions, labels and hovers are unchanged.
     ui.horizontal_wrapped(|ui| {
+        // v1370: a tighter gap keeps the magnifier on this row at the
+        // default width, also with the longer "group: folder".
+        ui.spacing_mut().item_spacing.x = 4.0;
         if ui
             .button("+ folder")
             .on_hover_text("Add an audio folder to the rack")
@@ -38123,10 +38286,17 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     app.rack_group_by_dir = !app.rack_group_by_dir;
                     app.save_config();
                 }
-                if ui
-                    .small_button("search")
-                    .on_hover_text("Search the rack by name or sub-folder (Ctrl+F)")
-                    .clicked()
+                // v1370: an icon, so the toolbar stays one row (v1041).
+                if crate::kit::square_icon_toggle(
+                    ui,
+                    "Search the rack",
+                    app.rack_search.is_some(),
+                    |ui| {
+                        ui.label("Search the rack by name or sub-folder (Ctrl+F)");
+                    },
+                    crate::kit::paint_search_glyph,
+                )
+                .clicked()
                 {
                     let ctx = ui.ctx().clone();
                     app.open_rack_search(&ctx);
@@ -38206,7 +38376,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         })
         .collect();
     let n_extra = extra.len();
-    // v1321: rows the query leaves on screen, for the status echo.
+    // v1370: rows the query leaves on screen, for the status echo.
     let mut hits = n_extra;
     ui.label(
         RichText::new(format!(
@@ -38450,7 +38620,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 || c.order_gen != app.rack_dirorder_gen
                                 || c.query != query
                         });
-                        // v1321: search narrows THIS frame's file list, so
+                        // v1370: search narrows THIS frame's file list, so
                         // the tree, counts and sections below follow it.
                         let mut files = files;
                         let unfiltered = searching.then(|| {
@@ -38520,7 +38690,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                               fold_dir: String|
                              -> bool {
                                 let key = format!("{path}\u{1}{key_tail}");
-                                // v1321: a search opens every group with a
+                                // v1370: a search opens every group with a
                                 // hit, without touching the saved setup.
                                 let open = searching || !app.rack_collapsed.contains(&key);
                                 // v76 R4a: child headers START indented
@@ -39064,7 +39234,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                         }
                     }
 
-                    // v1321: every new query says what it left on screen.
+                    // v1370: every new query says what it left on screen.
                     if let Some(s) = app.rack_search.as_mut() {
                         if std::mem::take(&mut s.retyped) {
                             app.status = if !searching {
@@ -42684,15 +42854,13 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
 fn synth_pick_window(ui: &mut egui::Ui, app: &mut App, t: usize) {
     // v35: the SYNTHS picker joins the dock system — registry slot, one
     // shared body, floating chrome (with carry tracking) owned here.
-    let idx = app.dyn_reg(
-        DynKind::Synths(t),
-        format!("SYNTHS \u{2014} track {}", t + 1),
-    );
+    let title = synths_title(&app.arr, t);
+    let idx = app.dyn_reg(DynKind::Synths(t), title.clone());
     let (open, _) = app.dyn_window(
         ui.ctx(),
         idx,
         true,
-        RichText::new(format!("SYNTHS \u{2014} track {}", t + 1)).strong(),
+        RichText::new(title).strong(),
         egui::Id::new(("dynwin-synthpick", t)),
         // Leave room for the single scrollbar gutter without wrapping the
         // caption's scan note on the first open. Saved sizes still win.
@@ -45121,6 +45289,7 @@ fn lane_row(
         if rect.contains(pt) {
             if painting || app.paint_stroke.is_some() {
                 ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
+                app.tool_cursor = Some(crate::kit::ToolCursor::ArrangerPaint);
             } else if let Some((ci, edge)) = edge_at(app, pt) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 let (c, _) = &clips[ci];
@@ -45359,6 +45528,7 @@ fn lane_row(
             app.paint_extend(s_at(x0, x, sr, px), lay);
         }
         ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
+        app.tool_cursor = Some(crate::kit::ToolCursor::ArrangerPaint);
     } else if no_gesture && primary_down_here && painting {
         if ui.input(|i| i.pointer.primary_pressed()) {
             if let Some(pt) = resp.interact_pointer_pos().filter(|p| rect.contains(*p)) {
@@ -47666,11 +47836,7 @@ fn effects_window(ui: &mut egui::Ui, app: &mut App) {
     // v35 R5: the chain window is a first-class DOCKABLE: registry slot,
     // one shared body, floating only when not held by a dock edge.
     // v272: FX_MASTER titles the window as the MASTER bus.
-    let title = if loop_i == FX_MASTER {
-        "MIXER CHAIN — MASTER".to_string()
-    } else {
-        format!("MIXER CHAIN — track {}", loop_i + 1)
-    };
+    let title = chain_title(&app.arr, loop_i);
     let idx = app.dyn_reg(DynKind::Chain(loop_i), title.clone());
     let (open, _) = app.dyn_window(
         ui.ctx(),
@@ -78119,9 +78285,11 @@ mod tests {
     include!("ui/v1275_paint_sweep_delete_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
     include!("ui/v1311_shift_erase_tests.rs");
+    include!("ui/v1320_tool_cursor_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
+    include!("ui/v1290_window_title_names_tests.rs");
     include!("ui/v1291_route_track_name_tests.rs");
     include!("ui/v1292_menu_track_name_tests.rs");
     include!("ui/v1308_eq_fixed_slots_tests.rs");
@@ -88265,21 +88433,22 @@ mod tests {
     /// house style of the script-FX chrome title (`{name} — track N`).
     #[test]
     fn v85_editor_title_identities_target() {
+        let arr = Arrangement::new();
         assert_eq!(
-            editor_window_title(GuiTarget::Synth(2), "wolf"),
+            editor_window_title(&arr, GuiTarget::Synth(2), "wolf"),
             "wolf \u{2014} track 3"
         );
         assert_eq!(
-            editor_window_title(GuiTarget::Chain(0, 1), "delay"),
+            editor_window_title(&arr, GuiTarget::Chain(0, 1), "delay"),
             "delay \u{2014} track 1 fx 2"
         );
         // The same plugin on two slots never collapses to one label.
         assert_ne!(
-            editor_window_title(GuiTarget::Synth(0), "dly"),
-            editor_window_title(GuiTarget::Synth(1), "dly")
+            editor_window_title(&arr, GuiTarget::Synth(0), "dly"),
+            editor_window_title(&arr, GuiTarget::Synth(1), "dly")
         );
         // And never the dead pre-v0.2 wording.
-        assert!(!editor_window_title(GuiTarget::Synth(0), "x").contains("loop"));
+        assert!(!editor_window_title(&arr, GuiTarget::Synth(0), "x").contains("loop"));
     }
 
     /// R1+R2+R3 wiring: both generations compose the identity through
@@ -88294,11 +88463,11 @@ mod tests {
             None => srcs,
         };
         // Helper wiring: 5 call sites (VST2 open, VST3 open, CLAP open
-        // (v259), ok echo, err echo) — a lower bound so a regex drift
+        // (v259), ok echo, err echo, v1290 retitle) — exact, so a drift
         // can't vacuate this.
         assert_eq!(
-            prod.matches("editor_window_title(target, entry.name())").count(),
-            5,
+            prod.matches("editor_window_title(&self.arr, target, entry.name())").count(),
+            6, // v1290: + the rename retitle
             "identity must be composed in exactly the open/echo sites"
         );
         // Echoes (positive polarity).

@@ -8,9 +8,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
-- **Asset rack search.** `Ctrl+F`, or **search** at the top of the rack, filters
-  the rows by name or sub-folder as you type. Matches inside collapsed folders
+- **Asset rack search.** `Ctrl+F`, or the magnifier at the top of the rack,
+  filters the rows by name or sub-folder as you type. Matches inside collapsed folders
   show, and `Esc` clears and closes the box.
+- **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
+  a pencil and Velocity curve a crosshair with a curve, matching their toolbar
+  icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
+  Paint notes and Velocity curve.
 - **Track names.** Double-click a track's name in the arranger header, or pick
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
@@ -32,6 +36,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **tri_osc shows its oscillator mix.** One cycle of the main, detuned and
   sub oscillators is drawn above the output plots, following the waveform,
   sub and detune sliders.
+- **Editor window titles show track names.** A renamed track keeps its name in
+  the piano roll track picker, the synth, sampler, drum, FX chain, plugin and
+  automation windows and the window lists. Long names are cut with `…`;
+  unnamed tracks and Settings still show numbers.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.
@@ -150,6 +158,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   of them, each from its own ticked sources, and STOP ends them together. A
   selected track with no source ticked is skipped and named in the status
   line.
+- **MIDI takes recorded on several tracks match.** Every track now starts and
+  stops its take at the same playhead position, so one performance gives the
+  same notes on each. Before, the positions drifted while the transport ran.
 - **The FM synth's sub now sounds an octave below the note.** It used to add a
   buzzy tone at the note's own pitch, plus a DC offset. Projects that use
   **fm** with **sub** above 0 (the default is 0.2) will sound different.
@@ -158,7 +169,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   including Ctrl+A and more than 12 tracks. Going back to one track no longer
   leaves previews on the old selection, and a sampler key no longer replaces the
   preview route you picked.
-
+- **Automation records on every armed track.** Arming write automation on one
+  track no longer disarms the others, so one pass writes each track's own
+  lanes from the controls you move on it. The same holds for
+  `automation.record` over MCP.
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Parametric EQ controls no longer overlap.** Knob captions, graph labels and
