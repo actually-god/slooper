@@ -9716,7 +9716,10 @@ impl App {
         }
         // v1320: so are the roll's tools, with the pointer on an unfocused roll.
         let on_roll = ctx.pointer_hover_pos().is_some_and(|p| {
-            let canvas = self.piano_roll.as_ref().and_then(|r| r.canvas_rect);
+            // `toolbar_paint` is None while the roll body is not on screen,
+            // when `canvas_rect` still holds where it last painted.
+            let roll = self.piano_roll.as_ref().filter(|r| r.toolbar_paint.is_some());
+            let canvas = roll.and_then(|r| r.canvas_rect);
             canvas.is_some_and(|r| r.contains(p))
         });
         if on_roll && self.escape_roll_tool() {
