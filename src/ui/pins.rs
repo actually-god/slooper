@@ -166,3 +166,4 @@
 #[path = "v1305_multi_record_tests.rs"] mod v1305_multi_record_pins;
 #[path = "v1312_multi_auto_rec_tests.rs"] mod v1312_multi_auto_rec_pins;
 #[path = "v1350_bar1_marker_tests.rs"] mod v1350_bar1_marker_pins;
+#[path = "v1340_timepos_tests.rs"] mod v1340_timepos_pins;

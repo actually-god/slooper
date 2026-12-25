@@ -185,9 +185,7 @@ fn transport_row(app: &App) -> Value {
     let e = &app.backend.engine;
     let sr = app.sample_rate;
     let pos = e.pos();
-    let beat_len = crate::quantize::beat_samples(sr, app.bpm()).max(1.0);
-    let total_beats = pos as f64 / beat_len;
-    let num = app.beats().max(1) as f64;
+    let (bar, beat) = super::transport_bar_beat(app, pos);
     let (ls, le) = app.loop_region_eff();
     let armed: Vec<usize> = (0..app.n_tracks.min(MAX_LOOPS))
         .filter(|&t| {
@@ -202,8 +200,8 @@ fn transport_row(app: &App) -> Value {
         "armed_tracks": armed,
         "position": pos,
         "seconds": if sr > 0 { pos as f64 / sr as f64 } else { 0.0 },
-        "bar": (total_beats / num).floor() as u64 + 1,
-        "beat": (total_beats % num).floor() as u64 + 1,
+        "bar": bar,
+        "beat": beat,
         "project_len": e.proj_len(),
         "loop": {"on": app.loop_tl, "start": ls, "end": le},
         "bpm": app.metro_bpm_parsed(),
@@ -313,7 +311,7 @@ fn transport_set(app: &mut App, args: &Value) -> ToolResult {
     } else if let Some(s) = pos_secs {
         Some((s * app.sample_rate as f64).round() as u64)
     } else {
-        bar.map(|b| (b - 1).saturating_mul(app.bar_samples()))
+        bar.map(|b| super::transport_bar_start(app, b))
     };
     if let Some(p) = target {
         app.backend.engine.seek_to(p);
