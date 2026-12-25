@@ -4697,11 +4697,12 @@ fn render_sync(map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats
         let (mb, bq, pq) = m.sync_at(pos0.max(0) as u64);
         return crate::fx::SyncInfoV1::block_at(pos0, true, mb, bq, sr.max(1) as f64, pq);
     }
+    let den = map.map_or(4, crate::tempo::CompiledMap::lone_den);
     crate::fx::SyncInfoV1::block(
         pos0,
         true,
         bpm as f64,
-        beats.max(1) as f64,
+        beats.max(1) as f64 * 4.0 / den as f64,
         sr.max(1) as f64,
     )
 }
@@ -4719,7 +4720,7 @@ fn offline_host_tp(engine: &Engine, sr: u32, pos0: i64) -> crate::vsthost::HostT
 fn render_host_transport(
     map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats: u32, pos: i64,
 ) -> crate::vsthost::HostTransport {
-    let map = map.filter(|m| m.len() > 1 && m.sample_rate() == sr);
+    let map = map.filter(|m| m.sample_rate() == sr);
     crate::vsthost::HostTransport::live(&render_sync(map, sr, bpm, beats, pos), map, beats)
 }
 
@@ -7537,7 +7538,9 @@ impl Proc {
                 crate::fx::SyncInfoV1::block_at(p0 as i64, playing, mb, bq, self.sr.max(1) as f64, pq)
             }
             None => {
-                crate::fx::SyncInfoV1::block(p0 as i64, playing, bpm, bpb, self.sr.max(1) as f64)
+                let den = self.tempo_cache.as_deref().map_or(4, crate::tempo::CompiledMap::lone_den);
+                let bar_q = bpb * 4.0 / den as f64;
+                crate::fx::SyncInfoV1::block(p0 as i64, playing, bpm, bar_q, self.sr.max(1) as f64)
             }
         }
     }
@@ -8178,6 +8181,17 @@ impl Proc {
         }
     }
 
+    /// v420: pick up a newly published tempo map (try_lock: never blocks).
+    fn refresh_tempo_cache(&mut self) {
+        let tg = self.engine.tempo_gen();
+        if tg != self.tempo_cache_gen {
+            if let Ok(m) = self.engine.tempo.try_lock() {
+                self.tempo_cache = m.clone();
+                self.tempo_cache_gen = tg;
+            }
+        }
+    }
+
     /// v439: transport rose - turn a pending count-in request into a lead-in
     /// on the grid (tempo + meter) of the section the playhead sits in.
     fn cin_begin(&mut self) {
@@ -8185,6 +8199,8 @@ impl Proc {
         if bars == 0 {
             return;
         }
+        // v1380: this runs before the block's own cache refresh.
+        self.refresh_tempo_cache();
         let lead = crate::tempo::metro::MetroGrid::lead_in_for(
             self.tempo_cache.as_deref(),
             self.sr,
@@ -8384,13 +8400,7 @@ impl Proc {
                 self.poly_cache_gen = pg;
             }
         }
-        let tg = self.engine.tempo_gen();
-        if tg != self.tempo_cache_gen {
-            if let Ok(m) = self.engine.tempo.try_lock() {
-                self.tempo_cache = m.clone();
-                self.tempo_cache_gen = tg;
-            }
-        }
+        self.refresh_tempo_cache();
         let mg = self.engine.midi_gen();
         if mg != self.midi_cache_gen {
             if let Ok(m) = self.engine.midi.try_lock() {
@@ -9269,6 +9279,12 @@ impl Proc {
         self.prev_transport = transport;
         self.prev_metro = metro_on;
         let metro_base = self.metro_clock;
+        // v1380: a wider grid (tempo, beat value) numbers this position below
+        // the last click: re-anchor, or the click is silent until it catches up.
+        let at = if advance { self.pos as f64 } else { metro_base };
+        if metro_grid.key_at(at) < self.metro_idx {
+            self.metro_idx = metro_grid.anchor_before(at);
+        }
         let metro_dur = (self.sr / 40).max(2); // 25 ms click
         let metro_decay = self.sr as f32 * 0.012;
 
@@ -19812,6 +19828,71 @@ mod v439_tests {
         assert_eq!(take[0], 192_001.0, "take's first sample = the downbeat frame");
         assert_eq!(take[after - 1], (192_000 + after) as f32);
         assert!(take.windows(2).all(|w| w[1] == w[0] + 1.0), "contiguous, no gap");
+    }
+
+    /// v1380: a lone section of `num`/`den` published to the engine.
+    fn lone(e: &Engine, bpm: u32, num: u32, den: u32) {
+        let mut m = crate::tempo::TempoMap::single(bpm, num, 1);
+        m.set(0, bpm, num, den, 1).unwrap();
+        e.set_tempo_map(Some(Arc::new(m.compile(SR))));
+        e.metro_bpm.store(bpm, Ordering::Relaxed);
+        e.metro_num.store(num, Ordering::Relaxed);
+        e.metro_sub.store(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn v1380_lone_section_beat_value_sets_the_click_and_bar_accent() {
+        let (e, mut p, _rx) = rig();
+        lone(&e, 120, 3, 8);
+        e.metro_on.store(1, Ordering::Relaxed);
+        e.set_transport(true);
+        let on = onsets(&run(&mut p, 7 * BEAT / 2, 640, &no_midi));
+        assert_eq!(on.len(), 7, "an eighth is half a quarter: {on:?}");
+        for (k, (at, _)) in on.iter().enumerate() {
+            assert!((k * BEAT / 2..=k * BEAT / 2 + 2).contains(at), "click {k} at {at}");
+        }
+        assert!(on[0].1 > on[1].1 * 1.2 && on[3].1 > on[4].1 * 1.2, "accent every 3: {on:?}");
+    }
+
+    /// A wider grid numbers the same playhead lower: the click must carry on
+    /// from there, whether the beat value or the tempo widened it.
+    #[test]
+    fn v1380_widening_the_click_mid_play_keeps_it_ticking() {
+        for (bpm, den) in [(120, 4), (60, 8), (60, 4)] {
+            let (e, mut p, _rx) = rig();
+            lone(&e, 120, 4, 8);
+            e.metro_on.store(1, Ordering::Relaxed);
+            e.set_transport(true);
+            let played = 20 * BEAT;
+            run(&mut p, played, 640, &no_midi);
+            lone(&e, bpm, 4, den);
+            let beat = BEAT * 120 / bpm as usize * 4 / den as usize;
+            let out = run_from(&mut p, played, 3 * beat, 640, &no_midi);
+            let on = onsets(&out);
+            assert_eq!(on.len(), 3, "{bpm} bpm 1/{den}: {on:?}");
+        }
+    }
+
+    #[test]
+    fn v1380_count_in_sync_and_plugin_transport_use_the_beat_value() {
+        let (e, mut p, _rx) = rig();
+        lone(&e, 120, 3, 8);
+        arm_audio_take(&e);
+        e.request_count_in(1);
+        e.set_transport(true);
+        let out = run(&mut p, 2 * BEAT, 640, &no_midi);
+        let on = onsets(&out[..3 * BEAT / 2]);
+        assert_eq!(on.len(), 3, "three eighths of lead-in: {on:?}");
+        assert_eq!(e.pos(), (BEAT / 2) as u64, "the take starts after one 3/8 bar");
+
+        let at = 4 * BEAT as i64; // four quarters = 2 bars of 3/8 plus two eighths
+        for tp in [offline_host_tp(&e, SR, at), p.host_tp_for(&p.sync_for(at as u64, true))] {
+            assert_eq!((tp.num, tp.den, tp.bar_number), (3, 8, 2));
+            assert!((tp.bar_start_q - 3.0).abs() < 1e-9, "bar edge {}", tp.bar_start_q);
+            assert!((tp.pos_q - 4.0).abs() < 1e-9);
+        }
+        assert_eq!(offline_sync(&e, SR, at).beats_per_bar, 1.5);
+        assert_eq!(p.sync_for(at as u64, true).beats_per_bar, 1.5);
     }
 
     #[test]
