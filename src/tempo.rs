@@ -184,6 +184,12 @@ impl TempoMap {
         self.sections.is_empty()
     }
 
+    /// v1380: one quarter-beat section, i.e. nothing the bpm / beat boxes
+    /// cannot say: no compiled map, no saved `tempo` sections.
+    pub fn is_plain(&self) -> bool {
+        self.sections.len() == 1 && self.sections[0].den == 4
+    }
+
     #[cfg(test)]
     /// Index of the section containing measure `bar` (0-based).
     pub fn index_at_bar(&self, bar: u32) -> usize {
@@ -541,6 +547,20 @@ impl CompiledMap {
         }
     }
 
+    /// v1340: the first sample [`Self::bar_beat`] reads as 0-based `bar`
+    /// (the inverse of the read-out, on the ruler's exact bar line).
+    pub fn bar_start(&self, bar: u32) -> u64 {
+        let k = self
+            .secs
+            .partition_point(|c| c.start_bar <= bar)
+            .saturating_sub(1);
+        let c = &self.secs[k];
+        let bar_len = c.num as f64 * c.beat_q * c.spq_grid;
+        let s = (c.start_s_f + bar.saturating_sub(c.start_bar) as f64 * bar_len).ceil() as u64;
+        // Float error can leave `ceil` a hair short of the line.
+        s + u64::from(self.bar_beat(s).bar < bar)
+    }
+
     // ---- integer-bar law ------------------------------------------------
 
     #[cfg(test)]
@@ -711,6 +731,16 @@ impl CompiledMap {
             k += 1;
         }
         out
+    }
+
+    /// v1380: the beat unit the engine's one-tempo paths add to their bpm /
+    /// beats atomics: a lone section's denominator (4 for a multi-section
+    /// map, whose paths read [`Self::meter_of`]).
+    pub fn lone_den(&self) -> u32 {
+        match self.secs.as_slice() {
+            [only] => only.den,
+            _ => 4,
+        }
     }
 
     /// `(num, den, sub)` of section `k` (what a click/accent grid needs).

@@ -940,6 +940,8 @@ struct ProjSnap {
     /// v424: the tempo-map sections AFTER section 0 (section 0 is the
     /// metronome boxes, exactly as before — box edits stay out of history).
     tempo_rest: Vec<crate::tempo::TempoSection>,
+    /// v1380: section 0's beat value (no box holds it, so history must).
+    tempo_den: u32,
 }
 
 /// v377: the Ctrl/Cmd+key history combo in this frame's events, read from
@@ -6297,6 +6299,7 @@ impl App {
         let sr = self.sample_rate.max(1);
         let bpm = self.bpm();
         let beat_s = quantize::beat_samples(sr, bpm);
+        let beat_s = beat_s * self.beat_q();
         let Some(ed) = self.auto_edit.as_ref() else {
             return;
         };
@@ -6378,6 +6381,7 @@ impl App {
         let bpm = self.bpm();
         let bar_s = self.bar_samples() as f64;
         let beat_s = quantize::beat_samples(sr, bpm);
+        let beat_s = beat_s * self.beat_q();
         let Some(ed) = self.auto_edit.as_mut() else {
             return;
         };
@@ -6457,6 +6461,7 @@ impl App {
                     || b.short_keys != self.short_keys
                     || b.chain_on != self.chain_on_all()
                     || b.tempo_rest.as_slice() != &self.tempo.sections()[1..]
+                    || b.tempo_den != self.tempo.sections()[0].den
             }
         }
     }
@@ -6470,6 +6475,7 @@ impl App {
             short_keys: self.short_keys,
             chain_on: self.chain_on_all(),
             tempo_rest: self.tempo.sections()[1..].to_vec(),
+            tempo_den: self.tempo.sections()[0].den,
         }
     }
 
@@ -6519,9 +6525,11 @@ impl App {
         for (t, on) in s.chain_on.iter().enumerate().take(MAX_LOOPS) {
             self.backend.engine.set_chain_enabled(t, *on);
         }
-        // v424: the snapshot carries sections 1.. only; section 0 stays
-        // whatever the boxes say right now.
-        let mut secs = vec![self.tempo_now().sections()[0]];
+        // v424: the snapshot carries sections 1.. and section 0's beat value
+        // (v1380); its bpm / beats stay whatever the boxes say right now.
+        let mut first = self.tempo_now().sections()[0];
+        first.den = s.tempo_den;
+        let mut secs = vec![first];
         secs.extend(s.tempo_rest);
         self.tempo = crate::tempo::TempoMap::from_sections(secs, self.tempo.sections()[0]);
         self.publish_tempo();
@@ -9093,9 +9101,14 @@ impl App {
     /// One measure of the metronome grid, in engine samples: the timeline's
     /// bar length and the project's quantization unit.
     fn bar_samples(&self) -> u64 {
-        (quantize::beat_samples(self.sample_rate, self.bpm()) * self.beats() as f64)
+        (quantize::beat_samples(self.sample_rate, self.bpm()) * self.beat_q() * self.beats() as f64)
             .round()
             .max(1.0) as u64
+    }
+
+    /// v1380: quarters per beat of section 0, the constant grid's beat.
+    fn beat_q(&self) -> f64 {
+        4.0 / self.tempo.sections()[0].den as f64
     }
 
     fn q_unit(&self) -> f64 {
@@ -10965,10 +10978,10 @@ impl App {
     }
 
     /// v422: the compiled map for the grid painters / snap — `None` while
-    /// the map has ONE section (callers then run their legacy code path
-    /// untouched) or the audio rate is not known yet.
+    /// the map is plain (one quarter-beat section; callers then run their
+    /// legacy code path untouched) or the audio rate is not known yet.
     fn tempo_compiled(&self) -> Option<Arc<crate::tempo::CompiledMap>> {
-        if self.tempo.len() < 2 || self.sample_rate == 0 {
+        if self.tempo.is_plain() || self.sample_rate == 0 {
             return None;
         }
         let now = self.tempo_now();
@@ -11005,7 +11018,7 @@ impl App {
         };
     }
 
-    /// v422: publish the compiled map (None for one section) to the engine.
+    /// v422: publish the compiled map (None while plain) to the engine.
     fn publish_tempo(&self) {
         self.backend
             .engine
@@ -16753,6 +16766,7 @@ impl App {
         let bpm = self.bpm();
         let beats = self.beats() as f64;
         let beat_s = quantize::beat_samples(self.sample_rate.max(1), bpm).max(1.0);
+        let beat_s = beat_s * self.beat_q();
         let bar_s = (beat_s * beats).max(1.0);
         let targets = auto_targets(self, track);
         let mut action: u8 = 0; // 1=save new, 2=overwrite
@@ -31930,15 +31944,37 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// v1340: the 1-based `(bar, beat)` of timeline sample `pos`, read from the
+/// time sections (the ruler's own compiled map) once there are two or more;
+/// one section keeps the global-grid maths.
+fn transport_bar_beat(app: &App, pos: u64) -> (u64, u64) {
+    if let Some(map) = app.tempo_compiled() {
+        let bb = map.bar_beat(pos);
+        return (u64::from(bb.bar) + 1, u64::from(bb.beat) + 1);
+    }
+    let total_beats = pos as f64 / quantize::beat_samples(app.sample_rate, app.bpm()).max(1.0);
+    let num = app.beats() as f64;
+    (
+        (total_beats / num).floor() as u64 + 1,
+        (total_beats % num).floor() as u64 + 1,
+    )
+}
+
+/// v1340: the sample where 1-based `bar` starts, the seek inverse of
+/// [`transport_bar_beat`].
+fn transport_bar_start(app: &App, bar: u64) -> u64 {
+    let bar0 = bar.saturating_sub(1);
+    if let Some(map) = app.tempo_compiled() {
+        return map.bar_start(u32::try_from(bar0).unwrap_or(u32::MAX));
+    }
+    bar0.saturating_mul(app.bar_samples())
+}
+
 /// Playhead position as `bar.beat` + `m:ss.t`.
 fn pos_label(app: &App) -> String {
     let sr = app.sample_rate.max(1) as f64;
     let pos = app.backend.engine.pos();
-    let beats = quantize::beat_samples(app.sample_rate, app.bpm());
-    let total_beats = pos as f64 / beats;
-    let num = app.beats() as f64;
-    let bar = (total_beats / num).floor() as u64 + 1;
-    let beat = (total_beats % num).floor() as u64 + 1;
+    let (bar, beat) = transport_bar_beat(app, pos);
     let t = pos as f64 / sr;
     format!("{}.{}  {}:{:04.1}", bar, beat, (t / 60.0) as u64, t % 60.0)
 }
@@ -44525,7 +44561,7 @@ fn tempo_markers(
             sec.num,
             sec.den,
             if k == 0 {
-                "Click to edit its tempo / beats; it always stays at bar 1."
+                "Click to edit its tempo / time signature; it always stays at bar 1."
             } else {
                 "Click to edit its tempo / time signature or remove it."
             }
@@ -44566,10 +44602,6 @@ fn tempo_markers(
                         );
                     commit = b.lost_focus() || n.lost_focus();
                 });
-                // Section 1 has no remove; its beat-unit row is its own card.
-                if k == 0 {
-                    return;
-                }
                 ui.horizontal(|ui| {
                     ui.label("beat =");
                     for d in [2u32, 4, 8, 16] {
@@ -44585,7 +44617,8 @@ fn tempo_markers(
                         }
                     }
                 });
-                if ui
+                // Section 1 is permanent: no remove.
+                if k > 0 && ui
                     .button("remove section")
                     .on_hover_text(
                         "Delete this time section: the previous section runs on through \

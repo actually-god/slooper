@@ -8,15 +8,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Application icon.** A wireframe sloop replaces the plain slate square, with
+  a simplified version at small Windows sizes.
+- **Bar 1 time section marker.** Every project shows the tempo and time
+  signature at bar 1 on the ruler. Click it to edit the tempo, beats and beat
+  value (1/2, 1/4, 1/8 or 1/16); it cannot be removed. The beat value sets the
+  grid, metronome and count-in, and is saved with the project.
 - **Asset rack search.** `Ctrl+F`, or the magnifier at the top of the rack,
   filters the rows by name or sub-folder as you type. Matches inside collapsed folders
   show, and `Esc` clears and closes the box.
 - **Asset rack type filters.** Four ticks at the top of the rack (audio, MIDI,
   automation, project) hide that type of row, also while searching. Project covers
   the project assets section and the saved projects. All are on at startup.
-- **Bar 1 time section marker.** Every project shows the tempo and time
-  signature at bar 1 on the ruler. Click it to edit the tempo and beats; it
-  cannot be removed.
 - **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
   a pencil and Velocity curve a crosshair with a curve, matching their toolbar
   icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
@@ -151,11 +154,18 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The bar.beat position follows time sections.** After a section with its own
+  tempo or time signature, the top-bar readout kept counting in the first
+  section's grid and disagreed with the ruler. MCP `transport.get` and the
+  `bar` seek of `transport.set` follow the sections too.
 - **The FM synth's mod index now sets the modulation depth.** It used to be
   scaled down by pitch and sample rate, so the modulator was barely audible.
   **This changes how existing `fm` patches sound**, including the default
   (index 3): they are much brighter. Lower **mod index** to get closer to the
   old tone. The same patch now sounds the same at 44.1, 48 and 96 kHz.
+- **The metronome keeps clicking when its spacing widens mid-play.** Lowering
+  the tempo or choosing a longer beat value used to silence it until the
+  playhead caught up.
 - **Moving a file in the rack keeps the "moved" status.** If the rack's
   background refresh was still running, it could replace that line with
   "rack updated".

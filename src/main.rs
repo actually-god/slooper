@@ -17,9 +17,10 @@
 // no-op for non-Windows targets).
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-/// Bundled application icon. assets/icon.png is STILL a flat-colour
-/// rounded square (measured 2026-12-15: 5 distinct pixel values, no glyph) —
-/// the real artwork is card t_b7f1c68b; replace the file, not this seam.
+/// Bundled application icon. assets/icon.png is the maintainer's Manim
+/// artwork (card t_b7f1c68b, 2026-12-24): a 256px wireframe sloop in
+/// #4FD1C5 on #102133; assets/icon.ico carries the 7-size Windows pack
+/// (simplified art below 64px). Replace the FILES, not this seam.
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 fn main() -> eframe::Result {
     // v42: release now compiles panic = "unwind" because the plugin FFI
