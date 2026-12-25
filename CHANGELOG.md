@@ -207,7 +207,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   is labeled, the steps are equal and the analyser's right-hand scale reads in
   dBFS. **-** and **+** under the band name step the graph through ±6, ±12, ±30
   (the default), +30 to −60 and +30 to −120 dB, with the range shown between
-  them. Dragging a node sets the gain on the range in view. Zooming changes no
+  them; `Ctrl`/`Cmd` + wheel over the graph takes the same steps. Dragging a node sets the gain on the range in view. Zooming changes no
   setting and is not saved, and gains beyond the view draw on its edge.
 - **Every effect with its sidechain on can pick its own sources.** The
   per-effect part of the mixer's **SC** popup and the cable chooser now lists
