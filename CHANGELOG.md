@@ -48,6 +48,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   drag along a lane to place copies without turning Paint on. This replaces
   Shift+click range selection of clips; Ctrl+click still selects several.
 
+- **Track names in routing.** The Route list, the Route badge and its hover,
+  the patch-cable chooser, and themed cable and track labels show a track's
+  name. Long names are cut short where space is tight.
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start
   or end of a note: slooper measures each recording's edges and fades over
