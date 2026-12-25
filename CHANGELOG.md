@@ -17,6 +17,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Asset rack search.** `Ctrl+F`, or the magnifier at the top of the rack,
   filters the rows by name or sub-folder as you type. Matches inside collapsed folders
   show, and `Esc` clears and closes the box.
+- **Asset rack type filters.** Four ticks at the top of the rack (audio, MIDI,
+  automation, project) hide that type of row, also while searching. Project covers
+  the project assets section and the saved projects. All are on at startup.
 - **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
   a pencil and Velocity curve a crosshair with a curve, matching their toolbar
   icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
