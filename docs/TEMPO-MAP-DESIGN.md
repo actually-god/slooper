@@ -24,7 +24,7 @@ User asks (2026-12-14, verbatim):
 | D2 | A section carries `bpm` (u32 20..=300, **quarter-note** BPM), `num` (1..=16), `den` (1,2,4,8,16), `sub` (click subdivision, today's `ProjMetro.sub`). Tempo ramps are out of scope (stepped sections only). |
 | D3 | ONE conversion seam, new module `src/tempo.rs`: a `TempoMap` compiled per sample rate into an `Arc<CompiledMap>` (immutable, binary-searchable, RT-safe, no allocation on lookup). The scattered `beat_samples` / `unit_samples*` / `Pattern::spb` call sites migrate to it (§ 4). |
 | D4 | **A one-section map is bit-identical to today.** The seam keeps BOTH legacy float formulas and BOTH legacy grid laws verbatim for section 0 (§ 3.3). A pin sweeps bpm 20..=300 × sr {44100, 48000, 96000}. |
-| D5 | Project JSON: a new optional `tempo` object, written **only when the map has >1 section**; `metro` stays and always mirrors section 0. Single-section files are byte-identical to today's. A multi-section file is stamped `version: 4` so an older build refuses it instead of silently dropping sections (§ 5). |
+| D5 | Project JSON: a new optional `tempo` object, written **only when the map has >1 section or a non-quarter beat**; `metro` stays and always mirrors section 0. Single-section files are byte-identical to today's. A multi-section file is stamped `version: 4` so an older build refuses it instead of silently dropping sections (§ 5). |
 | D6 | **PRESERVE TIME = today's behavior** (clip keeps its wall-clock footprint and content speed; a map edit never moves it). **PRESERVE RHYTHM = clip keeps its beat position and beat length** (footprint and content warp with the map). |
 | D7 | **READING CHECK — scope of the toggle:** stored **per clip** (`Clip.follow`), with ONE **project default** that the visible toggle sets and new clips inherit. Legacy/untagged clips load as `Time`. (Rejected: project-wide only — cannot mix drums that follow the grid with a vocal that must not; per-clip only — no single obvious toggle. Project-wide-only is a strict subset: if you want it, drop the clip-menu item, the stored form is unchanged. Q1.) |
 | D8 | Audio preserve-rhythm **does not need a new dependency or code-exec**: the in-tree pure-Rust WSOLA (`sample_edit::wsola`) does it as an off-RT **bake**. Quality is the open question, not feasibility (§ 7). The card is NOT blocked. |
@@ -200,9 +200,9 @@ axis / playhead (C12–C14).
 ## 5. Project JSON and back-compat
 
 ```jsonc
-// today (unchanged for single-section projects, byte-identical):
+// today (unchanged for one quarter-beat section, byte-identical):
 "metro": { "bpm": 120, "num": 4, "sub": 3 },
-// added ONLY when sections.len() > 1:
+// added ONLY when sections.len() > 1, or section 0 has den != 4 (v1380):
 "tempo": { "sections": [
   { "start_bar": 0,  "bpm": 120, "num": 4, "den": 4, "sub": 3 },
   { "start_bar": 16, "bpm": 90,  "num": 6, "den": 8, "sub": 3 } ],
@@ -218,10 +218,13 @@ axis / playhead (C12–C14).
   skip_serializing_if = "Option::is_none")]`; there is no
   `deny_unknown_fields` anywhere (grep-verified), so an old build parses a new
   file without error — and would SILENTLY drop the sections on re-save.
-  Therefore: `Project::file_version()` = 4 iff the map has >1 section, else
+  Therefore: `Project::file_version()` = 4 iff sections are saved, else
   3 (E2/E3 — the existing `version > VERSION` guard then refuses a
   multi-section file in an old build with a clear message). `VERSION`
-  becomes 4; single-section saves keep writing 3.
+  becomes 4; single-section quarter-beat saves keep writing 3.
+* v1380: a lone section with `den != 4` is saved, stamped 4 and compiled like
+  a multi-section map (grid, snap, roll). The engine keeps its one-tempo
+  path for it and only scales the beat by `4/den` (`CompiledMap::lone_den`).
 * `ProjClip` gains `follow` (`#[serde(default)]` → `Time`) in tm-toggle-model;
   the project-level `follow_default` lives inside `tempo` (so it too is
   absent for single-section files).

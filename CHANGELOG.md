@@ -9,8 +9,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Added
 
 - **Bar 1 time section marker.** Every project shows the tempo and time
-  signature at bar 1 on the ruler. Click it to edit the tempo and beats; it
-  cannot be removed.
+  signature at bar 1 on the ruler. Click it to edit the tempo, beats and beat
+  value (1/2, 1/4, 1/8 or 1/16); it cannot be removed. The beat value sets the
+  grid, metronome and count-in, and is saved with the project.
 - **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
   a pencil and Velocity curve a crosshair with a curve, matching their toolbar
   icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
@@ -145,6 +146,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The metronome keeps clicking when its spacing widens mid-play.** Lowering
+  the tempo or choosing a longer beat value used to silence it until the
+  playhead caught up.
 - **The FM synth's mod index now sets the modulation depth.** It used to be
   scaled down by pitch and sample rate, so the modulator was barely audible.
   **This changes how existing `fm` patches sound**, including the default
