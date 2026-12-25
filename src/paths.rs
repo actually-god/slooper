@@ -94,7 +94,7 @@ fn env_path(var: &str) -> Option<PathBuf> {
 /// The user's home folder: `HOME` on Unix; `USERPROFILE` (then `HOME`) on
 /// Windows; `.` when nothing is set (matches the pre-W2 fallbacks —
 /// relative paths are preferable to panicking in a headless test).
-fn home_dir() -> PathBuf {
+pub(crate) fn home_dir() -> PathBuf {
     #[cfg(windows)]
     {
         env_path("USERPROFILE")
