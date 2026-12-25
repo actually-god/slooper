@@ -557,6 +557,25 @@ mod tests {
         assert_eq!(sizes, vec![16, 24, 32, 48, 64, 128, 256], "ico size set mismatch");
     }
 
+    /// v1410 (card t_1ced094a): the hicolor PNGs the Linux packages install
+    /// are the maintainer's exports, simplified up to 48px and detailed
+    /// above. The ico carries those same seven PNGs byte for byte, so each
+    /// file must equal its ico payload.
+    #[test]
+    fn v1410_hicolor_icons_match_the_ico_exports() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ico = std::fs::read(root.join("assets/icon.ico")).expect("assets/icon.ico");
+        let le32 = |at: usize| u32::from_le_bytes(ico[at..at + 4].try_into().unwrap()) as usize;
+        for i in 0..7 {
+            let entry = 6 + i * 16;
+            let size = if ico[entry] == 0 { 256 } else { u32::from(ico[entry]) };
+            let payload = &ico[le32(entry + 12)..le32(entry + 12) + le32(entry + 8)];
+            let path = root.join(format!("assets/icons/hicolor/{size}x{size}/apps/slooper.png"));
+            let png = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(png == payload, "{size}px hicolor icon differs from the ico export");
+        }
+    }
+
     #[test]
     fn w11_build_rs_embeds_icon_for_target_windows_only() {
         let src = w11_repo_file("build.rs");

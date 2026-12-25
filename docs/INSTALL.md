@@ -52,7 +52,8 @@ tar --zstd -xf slooper-<version>-linux-x86_64.tar.zst
 sudo cp -a slooper-<version>-linux-x86_64/usr /   # binary + desktop entry + icon
 # uninstall again:
 sudo rm /usr/bin/slooper /usr/share/applications/slooper.desktop \
-        /usr/share/pixmaps/slooper.png
+        /usr/share/pixmaps/slooper.png \
+        /usr/share/icons/hicolor/*/apps/slooper.png
 ```
 
 Per-distro runtime packages (see the contract below; Arch users: the
@@ -140,8 +141,7 @@ To get the application-menu entry and icon as well (system-wide install):
 ```sh
 sudo install -Dm755 target/release/slooper /usr/bin/slooper
 sudo install -Dm644 slooper.desktop /usr/share/applications/slooper.desktop
-sudo install -Dm644 assets/icon.png \
-  /usr/share/icons/hicolor/256x256/apps/slooper.png
+sudo cp -r assets/icons/hicolor /usr/share/icons/
 ```
 
 ## Audio server setup

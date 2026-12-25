@@ -85,6 +85,10 @@ dpkg-deb --root-owner-group -Zzstd -b "$ROOT" "$OUT" >/dev/null
 # and never silently rewrites the version we computed
 test "$(dpkg-deb -f "$OUT" Version)" = "$DEBVER"
 test "$(dpkg-deb -f "$OUT" Package)" = "slooper"
+listing="$(dpkg-deb -c "$OUT")"
+for s in 16 24 32 48 64 128 256; do
+  grep -q "usr/share/icons/hicolor/${s}x$s/apps/slooper.png$" <<<"$listing" || { echo "FATAL: deb payload missing the ${s}px icon" >&2; exit 4; }
+done
 # license-disclosure assert (t_2d1da517): read the built payload, not the
 # staging command's exit code — a deb without the GPL-2 docs is a
 # compliance defect, not a cosmetic miss.
