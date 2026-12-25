@@ -8,6 +8,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
+  a pencil and Velocity curve a crosshair with a curve, matching their toolbar
+  icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
+  Paint notes and Velocity curve.
 - **Track names.** Double-click a track's name in the arranger header, or pick
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
@@ -151,6 +155,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   of them, each from its own ticked sources, and STOP ends them together. A
   selected track with no source ticked is skipped and named in the status
   line.
+- **MIDI takes recorded on several tracks match.** Every track now starts and
+  stops its take at the same playhead position, so one performance gives the
+  same notes on each. Before, the positions drifted while the transport ran.
 - **The FM synth's sub now sounds an octave below the note.** It used to add a
   buzzy tone at the note's own pitch, plus a DC offset. Projects that use
   **fm** with **sub** above 0 (the default is 0.2) will sound different.

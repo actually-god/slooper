@@ -3827,6 +3827,8 @@ pub struct App {
     /// consumed at the top of `ui_root`). A focused roll that was NOT painted
     /// (docked + collapsed, tab-hidden) must hand the keyboard back.
     roll_painted: bool,
+    /// v1320: the tool whose surface holds the pointer this frame.
+    tool_cursor: Option<crate::kit::ToolCursor>,
     /// v0.15: bindings picked as automation-manager record sources
     /// (action slot + bind). While the manager is open these are MUTED in
     /// the main window; with REC armed their raw values draw the curve.
@@ -4792,6 +4794,7 @@ impl App {
             auto_edit: None,
             auto_canvas_rect: None,
             roll_painted: false,
+            tool_cursor: None,
             auto_mgr_rec: Vec::new(),
             auto_pick_open: false,
             value_menu: None,
@@ -5432,8 +5435,15 @@ impl App {
                 && self.value_menu.is_none()
                 && self.win_menu.is_none()
             {
-                if let Some(r) = self.piano_roll.as_mut() {
-                    if matches!(r.gesture, RollGesture::None)
+                // v1320: an armed roll tool is what Escape lets go of first
+                // (the arranger Paint rule), one per press.
+                let idle = self.piano_roll.as_ref()
+                    .is_some_and(|r| matches!(r.gesture, RollGesture::None));
+                if idle && self.escape_roll_tool() {
+                } else if idle && self.asset_paint {
+                    self.set_asset_paint(false);
+                } else if let Some(r) = self.piano_roll.as_mut() {
+                    if idle
                         && (!r.sel_notes.is_empty() || r.sel_bend.is_some() || r.sel_nb_pt.is_some())
                     {
                         let n = r.sel_notes.len();
@@ -9707,6 +9717,17 @@ impl App {
             self.set_asset_paint(false);
             return true;
         }
+        // v1320: so are the roll's tools, with the pointer on an unfocused roll.
+        let on_roll = ctx.pointer_hover_pos().is_some_and(|p| {
+            // `toolbar_paint` is None while the roll body is not on screen,
+            // when `canvas_rect` still holds where it last painted.
+            let roll = self.piano_roll.as_ref().filter(|r| r.toolbar_paint.is_some());
+            let canvas = roll.and_then(|r| r.canvas_rect);
+            canvas.is_some_and(|r| r.contains(p))
+        });
+        if on_roll && self.escape_roll_tool() {
+            return true;
+        }
         match self.del_hover {
             Some(DelHover::RackAsset(_)) if self.sel_asset.is_some() => {
                 self.sel_asset = None;
@@ -10643,6 +10664,23 @@ impl App {
         let k = self.sel_asset?;
         let len = self.assets.get(k)?.timeline_len(self.sample_rate);
         (len > 0).then_some((k as u32, len))
+    }
+
+    /// v1320: Escape turns off one armed roll tool, Paint notes first.
+    fn escape_roll_tool(&mut self) -> bool {
+        let curve = self.vel_edit_mode == 1;
+        let Some(r) = self.piano_roll.as_mut() else {
+            return false;
+        };
+        if r.toolbar_paint == Some(true) {
+            r.toolbar_paint = Some(false);
+            self.status = "Paint notes off".into();
+        } else if curve {
+            main_toolbar::commit_vel_curve(self, false);
+        } else {
+            return false;
+        }
+        true
     }
 
     fn set_asset_paint(&mut self, on: bool) {
@@ -17947,17 +17985,25 @@ impl App {
     /// transport (the pattern clock is the transport); disarming bounces
     /// what was captured into an asset + clip, like an audio take.
     fn toggle_midi_rec(&mut self, i: usize) {
+        self.toggle_midi_rec_at(i, self.backend.engine.pos());
+    }
+
+    /// v1321: [`Self::toggle_midi_rec`] at playhead position `at` (the take's
+    /// start, or its stop). A record pass over several tracks reads it ONCE:
+    /// the transport rolls on while each take commits, and per-track reads
+    /// gave one performance a different window on every track.
+    fn toggle_midi_rec_at(&mut self, i: usize, at: u64) {
         if self.sample_rate == 0 {
             self.status = "MIDI rec: wait for the audio engine".into();
             return;
         }
         let armed = &mut self.midi_rec[i];
         if armed.armed {
-            self.commit_midi_rec(i);
+            self.commit_midi_rec(i, at);
         } else {
             *armed = MidiRecState {
                 armed: true,
-                start: self.backend.engine.pos(),
+                start: at,
                 evs: Vec::new(),
             };
             // v32: the live feed must cover armed tracks (the player hears
@@ -18082,7 +18128,7 @@ impl App {
 
     /// Bounce an armed track: build the pattern, save it to the primary
     /// rack folder, add the asset and place a clip at the take position.
-    fn commit_midi_rec(&mut self, t: usize) {
+    fn commit_midi_rec(&mut self, t: usize, stop: u64) {
         let state = std::mem::take(&mut self.midi_rec[t]);
         // v32: arming is over — drop this track from the RT live-feed set
         // (BEFORE the empty-take early return, so no path leaves it stuck).
@@ -18150,7 +18196,7 @@ impl App {
         // Notes still held at stop ring to the END OF THE TAKE (the stop
         // position), v37: before, a held note only rang to its last event,
         // so an in-progress hold collapsed at commit.
-        let stop_pos = self.backend.engine.pos().max(start + 1);
+        let stop_pos = stop.max(start + 1);
         let end_tick = tick(&pat, end.max(stop_pos));
         for ((ch, note), (s, vel, press)) in open {
             let st = tick(&pat, s);
@@ -21129,7 +21175,12 @@ impl App {
                     return Some(egui::CursorIcon::Crosshair);
                 }
                 RollGesture::NbPt { .. } => return Some(egui::CursorIcon::Grabbing),
+                RollGesture::VelCurve => return Some(egui::CursorIcon::Crosshair),
                 _ => {}
+            }
+            // v1320: a window or menu over the canvas keeps its own cursor.
+            if !wheel_layer_owns(ui.ctx(), ui.layer_id(), Some(hp)) {
+                return None;
             }
             if shift_tool && rmb_down && rmb_surface(hp) {
                 // Secondary sweeps even over a dot or with Z held.
@@ -22394,6 +22445,14 @@ impl App {
         }
         if let Some(ic) = hover_icon {
             ui.ctx().set_cursor_icon(ic);
+            if ic == ROLL_PAINT_CURSOR {
+                self.tool_cursor = Some(crate::kit::ToolCursor::RollPaint);
+            } else if ic == egui::CursorIcon::Crosshair
+                && (matches!(roll.gesture, RollGesture::VelCurve)
+                    || vel_curve_now && hover.is_some_and(in_vel))
+            {
+                self.tool_cursor = Some(crate::kit::ToolCursor::VelCurve);
+            }
         }
         // v55 (S2): decide the RMB menu's target NOW — the geometry
         // closures used here borrow what the scrollbar/zoom widgets below
@@ -26221,9 +26280,10 @@ impl App {
         if !on {
             // An armed MIDI take ends with the transport (audio takes
             // stop for the same reason).
+            let at = self.backend.engine.pos();
             for t in 0..self.n_tracks {
                 if self.midi_rec[t].armed {
-                    self.commit_midi_rec(t);
+                    self.commit_midi_rec(t, at);
                 }
             }
         }
@@ -26318,11 +26378,12 @@ impl App {
             .copied()
             .filter(|&t| rec_group_member_active(self, t))
             .collect();
+        let at = self.backend.engine.pos();
         for &t in tracks {
             // v42: STOP ends a loop for good (armed + live flags).
             self.backend.engine.set_rec_loop(t, false);
             if self.midi_rec.get(t).is_some_and(|m| m.armed) {
-                self.toggle_midi_rec(t);
+                self.toggle_midi_rec_at(t, at);
             }
             if self.auto_rec.get(t).is_some_and(|a| a.armed) {
                 self.toggle_auto_rec(t);
@@ -26417,9 +26478,10 @@ impl App {
                 on: true,
             });
         }
+        let at = self.backend.engine.pos();
         for &t in &armed {
             if self.rec_src[t].midi {
-                self.toggle_midi_rec(t);
+                self.toggle_midi_rec_at(t, at);
             }
             if self.rec_src[t].auto {
                 self.toggle_auto_rec(t);
@@ -30285,6 +30347,7 @@ impl App {
         // v334 (card t_d06cda58): the modifier-cursor hint — ONE arbiter,
         // after every window has painted; existing owners keep their claim.
         Self::modifier_cursor_pass(self, ui.ctx());
+        self.tool_cursor_pass(ui.ctx());
         // The native instrument owner is now settled for both docked and
         // floating windows, including any close action in this frame.
         let synth_output_owner = self.synth_win.and_then(|t| {
@@ -30376,6 +30439,22 @@ impl App {
         let claimed = ctx.output(|o| o.cursor_icon) != egui::CursorIcon::Default;
         if !claimed {
             ctx.set_cursor_icon(icon);
+        }
+    }
+
+    /// v1320: give the claiming tool its own pointer. Runs after every window,
+    /// so a resize bar, text field or scrollbar that took the cursor later in
+    /// the frame keeps it.
+    fn tool_cursor_pass(&mut self, ctx: &egui::Context) {
+        let Some(tool) = self.tool_cursor.take() else {
+            return;
+        };
+        let stock = match tool {
+            crate::kit::ToolCursor::VelCurve => egui::CursorIcon::Crosshair,
+            _ => ROLL_PAINT_CURSOR,
+        };
+        if ctx.output(|o| o.cursor_icon) == stock {
+            ctx.set_cursor_image(Some(tool.image()));
         }
     }
 
@@ -44999,6 +45078,7 @@ fn lane_row(
         if rect.contains(pt) {
             if painting || app.paint_stroke.is_some() {
                 ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
+                app.tool_cursor = Some(crate::kit::ToolCursor::ArrangerPaint);
             } else if let Some((ci, edge)) = edge_at(app, pt) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 let (c, _) = &clips[ci];
@@ -45237,6 +45317,7 @@ fn lane_row(
             app.paint_extend(s_at(x0, x, sr, px), lay);
         }
         ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
+        app.tool_cursor = Some(crate::kit::ToolCursor::ArrangerPaint);
     } else if no_gesture && primary_down_here && painting {
         if ui.input(|i| i.pointer.primary_pressed()) {
             if let Some(pt) = resp.interact_pointer_pos().filter(|p| rect.contains(*p)) {
@@ -77993,6 +78074,7 @@ mod tests {
     include!("ui/v1275_paint_sweep_delete_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
     include!("ui/v1311_shift_erase_tests.rs");
+    include!("ui/v1320_tool_cursor_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
