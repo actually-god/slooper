@@ -170,9 +170,10 @@ fn v1290_window_title_sites_hold_no_local_track_number_format() {
     ] {
         assert!(!prod.contains(needle), "local track format is back: {needle}");
     }
-    // Settings keeps numbers (the user's exclusion).
-    assert!(prod.contains(concat!(
-        "self.theme_labels = (0..n_lab).map(|t| format!(\"Track ",
-        "{}\", t + 1))"
-    )));
+    // Settings keeps numbers (the user's exclusion). The theme canvas labels
+    // are not Settings: v1291 gives them the track names.
+    let from = prod.find("fn settings_panel(").expect("settings_panel");
+    let to = prod.find("fn settings_sect(").expect("settings_sect");
+    assert!(!prod[from..to].contains("track_label("), "Settings reads track names");
+    assert_eq!(crate::midi::MidiAction::RecLoop(2).label(), "track 3: record");
 }
