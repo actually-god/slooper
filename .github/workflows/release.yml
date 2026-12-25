@@ -121,6 +121,10 @@ jobs:
           cp target/release/slooper "$P/usr/bin/slooper"
           cp slooper.desktop "$P/usr/share/applications/slooper.desktop"
           cp assets/icon.png "$P/usr/share/pixmaps/slooper.png"
+          # Every hicolor size: simplified art up to 48px, detailed above.
+          # The staged tree feeds the tar, the deb and the rpm.
+          mkdir -p "$P/usr/share/icons"
+          cp -r assets/icons/hicolor "$P/usr/share/icons/"
           # GPL-2 compliance (t_2d1da517): the embedded piano blob derives
           # from the GPL-2 TimGM6mb soundfont, so every medium must carry
           # the notice + full license text on-media, not just in the repo.

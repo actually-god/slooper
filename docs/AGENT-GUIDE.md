@@ -355,6 +355,8 @@ examples/       live dev probes run via `cargo run --example <name>`.
                                   every file in the dir (header, tool names)
 tests/e2e.rs    end-to-end tests that drive a LIVE JACK server
 tests/packaging.sh  packaging regression test (needs a PKGBUILD; see below)
+assets/icons/   hicolor PNGs, 16-256px, installed by the Linux packages
+                (simplified art up to 48px)
 assets/icon.png 256x256 app icon (artist-made — see the README
                 human header)
 assets/edo-fonts/24edo-standard/  v336 bundled 24-EDO notation pack:
