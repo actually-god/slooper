@@ -324,7 +324,8 @@ impl Project {
     }
 
     /// v407: store `map` — `metro` mirrors section 0, `tempo` is written only
-    /// for >1 section, and `version` follows [`Self::file_version`].
+    /// for >1 section or (v1380) a non-quarter beat, and `version` follows
+    /// [`Self::file_version`].
     pub fn set_tempo_map(&mut self, map: &crate::tempo::TempoMap) {
         let s0 = map.sections()[0];
         self.metro = ProjMetro {
@@ -334,7 +335,7 @@ impl Project {
         };
         let follow_default = self.follow_default();
         self.tempo = Self::pack_tempo(
-            if map.len() > 1 { map.sections().to_vec() } else { Vec::new() },
+            if map.is_plain() { Vec::new() } else { map.sections().to_vec() },
             follow_default,
         );
         self.version = self.file_version();
@@ -347,7 +348,7 @@ impl Project {
         sections: Vec<crate::tempo::TempoSection>,
         follow_default: crate::tempo::Follow,
     ) -> Option<ProjTempo> {
-        (sections.len() > 1 || !follow_default.is_time()).then_some(ProjTempo {
+        (!sections.is_empty() || !follow_default.is_time()).then_some(ProjTempo {
             sections,
             follow_default,
         })
@@ -367,19 +368,19 @@ impl Project {
         self.tempo = Self::pack_tempo(secs, f);
     }
 
-    /// v407: the version a save must stamp — 4 iff the map has more than one
-    /// section (or, v422, any non-default follow mode), else the unchanged [`BASE_VERSION`].
+    /// v407: the version a save must stamp — 4 iff sections are saved (or,
+    /// v422, any non-default follow mode), else the unchanged [`BASE_VERSION`].
     pub fn file_version(&self) -> u32 {
         // v422: a non-default follow mode (project default or any clip) is
         // new state an older build would silently drop on re-save, so it
         // stamps 4 too; an all-`Time` single-section project stays 3.
-        let multi = matches!(&self.tempo, Some(t) if t.sections.len() > 1);
+        let sections = matches!(&self.tempo, Some(t) if !t.sections.is_empty());
         let follows = !self.follow_default().is_time()
             || self
                 .tracks
                 .iter()
                 .any(|t| t.lanes.iter().flatten().any(|c| !c.follow.is_time()));
-        if multi || follows {
+        if sections || follows {
             VERSION
         } else {
             BASE_VERSION

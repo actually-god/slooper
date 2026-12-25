@@ -28,6 +28,8 @@ pub struct MetroGrid<'a> {
     /// Legacy clicks-per-beat and beats-per-bar (the engine atomics).
     sub: u32,
     num: u32,
+    /// v1380: quarters per legacy beat (`4/den` of a lone section).
+    beat_q: f64,
 }
 
 /// v439 (card t_7474aac2): the COUNT-IN lead-in grid — `bars` bars of
@@ -111,6 +113,7 @@ impl<'a> MetroGrid<'a> {
             bpm: Some(bpm.clamp(20, 300)),
             sub: sub.clamp(1, 16),
             num: num.clamp(1, 16),
+            beat_q: 1.0,
         }
     }
 
@@ -134,8 +137,12 @@ impl<'a> MetroGrid<'a> {
                 bpm: auto_bpm.map(|b| b.clamp(20, 300)),
                 sub: 1,
                 num: 1,
+                beat_q: 1.0,
             },
-            _ => Self::legacy(sr, auto_bpm.unwrap_or(atomic_bpm), sub, num),
+            _ => MetroGrid {
+                beat_q: 4.0 / map.map_or(4, CompiledMap::lone_den) as f64,
+                ..Self::legacy(sr, auto_bpm.unwrap_or(atomic_bpm), sub, num)
+            },
         }
     }
 
@@ -159,6 +166,7 @@ impl<'a> MetroGrid<'a> {
     /// Legacy spacing, kept as the verbatim pre-map expression.
     fn legacy_sub_len(&self) -> f64 {
         (60.0 * self.sr as f64 / self.bpm.unwrap_or(120).max(1) as f64) / self.sub as f64
+            * self.beat_q
     }
 
     /// Grid key of the click that covers timeline position `p` (the latest
@@ -251,7 +259,7 @@ impl<'a> MetroGrid<'a> {
     pub(crate) fn lead_in(&self, p: u64, bars: u32) -> LeadIn {
         let (beat, num) = match self.map {
             None => (
-                60.0 * self.sr as f64 / self.bpm.unwrap_or(120).max(1) as f64,
+                60.0 * self.sr as f64 / self.bpm.unwrap_or(120).max(1) as f64 * self.beat_q,
                 self.num,
             ),
             Some(m) => {

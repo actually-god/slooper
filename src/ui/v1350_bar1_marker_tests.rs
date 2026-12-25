@@ -83,7 +83,6 @@ fn v1350_bar_one_popover_edits_boxes_and_has_no_remove() {
     open_bar_one(&mut app, &ctx, "120 4/4");
     assert!(last(&mut app, &ctx, "time section 1 \u{b7} bar 1").is_some(), "editor open");
     assert!(last(&mut app, &ctx, "remove section").is_none(), "section 1 stays");
-    assert!(last(&mut app, &ctx, "1/8").is_none(), "no beat-unit row yet");
 
     retype(&mut app, &ctx, "120", "90");
     assert_eq!(app.metro_bpm, "90", "bpm box follows: {}", app.status);
