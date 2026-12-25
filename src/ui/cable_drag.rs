@@ -17,6 +17,7 @@
 //! dragged. The normalled track -> master route stays on the Route popup.
 
 use super::*;
+use crate::arrange::LabelForm;
 
 /// A cable being dragged: the pressed track + which half of its plate was
 /// pressed (OUT = the sender side). `frame` = the last frame a mixer body
@@ -166,8 +167,8 @@ pub(super) fn cable_drag_pass(ui: &mut egui::Ui, app: &mut App, columns: bool) {
                 )
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_hover_text(format!(
-                    "patch cable: drag from T{} {} to another track, then choose Route or Sidechain",
-                    t + 1,
+                    "patch cable: drag from {} {} to another track, then choose Route or Sidechain",
+                    app.arr.track_label(t, LabelForm::Tag),
                     if out { "OUT (sender)" } else { "IN (receiver)" }
                 ));
             if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -263,11 +264,13 @@ pub(super) fn cable_drag_pass(ui: &mut egui::Ui, app: &mut App, columns: bool) {
 /// was clicked (an existing edge shows checked and removes on click).
 fn chooser_items(ui: &mut egui::Ui, app: &mut App, snd: usize, rcv: usize) -> bool {
     let mut picked = false;
-    ui.label(
-        RichText::new(format!("patch T{} OUT > T{} IN", snd + 1, rcv + 1))
-            .weak()
-            .small(),
+    // v1291: short spellings, so a long name never widens the chooser.
+    let (out, into) = (
+        app.arr.track_label(snd, LabelForm::Compact),
+        app.arr.track_label(rcv, LabelForm::Compact),
     );
+    ui.label(RichText::new(format!("patch {out} OUT > {into} IN")).weak().small());
+
     picked |= route_track_row(ui, app, snd, rcv, "Route (audio)");
     ui.separator();
     ui.label(RichText::new("Sidechain").weak().small());
