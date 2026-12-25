@@ -1017,8 +1017,8 @@ click its volume fader in the picker.
   pinned above the tracks) or on any lane's empty grid to scrub — the
   movement area spans every track's grid in aligned columns; the whole view
   follows. The red line + position readout
-  (`bar.beat` in project time signature) always show where you are, running
-  or not.
+  (`bar.beat`, following the project's time sections) always show where you
+  are, running or not.
 - **Looping** (grid toolbar): the **loop** toggle plus a mode dropdown,
   greyed while looping is off:
 
