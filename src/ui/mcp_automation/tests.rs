@@ -245,9 +245,9 @@ fn v293_automation_record_set_semantics() {
     assert_eq!((again["changed"].clone(), again["armed"].clone()), (json!(false), json!(true)), "{again}");
     assert!(app.auto_rec[2].armed, "still armed");
     assert_eq!(app.assets.len(), n0, "no bounce happened");
-    // Arming another track moves the single recorder (GUI law: one armed take).
+    // v1312: every track has its own recorder, the GUI's rule.
     structured(&mut app, "automation.record", json!({"track": 4, "armed": true}));
-    assert!(app.auto_rec[4].armed && !app.auto_rec[2].armed, "arming track 4 disarms track 2");
+    assert!(app.auto_rec[4].armed && app.auto_rec[2].armed, "arming track 4 keeps track 2");
     // Bad inputs.
     assert_eq!(is_error(&mut app, "automation.record", json!({"track": 99, "armed": true}))["error"], json!("out_of_range"));
     assert_eq!(is_error(&mut app, "automation.record", json!({"track": 0}))["error"], json!("invalid_params"));
