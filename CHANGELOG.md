@@ -8,6 +8,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
+  a pencil and Velocity curve a crosshair with a curve, matching their toolbar
+  icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
+  Paint notes and Velocity curve.
 - **Track names.** Double-click a track's name in the arranger header, or pick
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
