@@ -146,14 +146,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
-- **The metronome keeps clicking when its spacing widens mid-play.** Lowering
-  the tempo or choosing a longer beat value used to silence it until the
-  playhead caught up.
 - **The FM synth's mod index now sets the modulation depth.** It used to be
   scaled down by pitch and sample rate, so the modulator was barely audible.
   **This changes how existing `fm` patches sound**, including the default
   (index 3): they are much brighter. Lower **mod index** to get closer to the
   old tone. The same patch now sounds the same at 44.1, 48 and 96 kHz.
+- **The metronome keeps clicking when its spacing widens mid-play.** Lowering
+  the tempo or choosing a longer beat value used to silence it until the
+  playhead caught up.
 - **Moving a file in the rack keeps the "moved" status.** If the rack's
   background refresh was still running, it could replace that line with
   "rack updated".
