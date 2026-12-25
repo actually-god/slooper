@@ -161,5 +161,6 @@
 #[path = "v1306_monitor_selection_tests.rs"] mod v1306_monitor_selection_pins;
 #[path = "v1276_sc_scope_tests.rs"] mod v1276_sc_scope_pins;
 #[path = "v1280_drum_hits_tests.rs"] mod v1280_drum_hits_pins;
+#[path = "v1315_rack_write_echo_tests.rs"] mod v1315_rack_write_echo_pins;
 #[path = "v1305_multi_record_tests.rs"] mod v1305_multi_record_pins;
 #[path = "v1312_multi_auto_rec_tests.rs"] mod v1312_multi_auto_rec_pins;

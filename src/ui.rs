@@ -3206,6 +3206,10 @@ pub struct App {
     /// v910: cached "Track N" overlay label copies, rebuilt only when the
     /// track count changes (was rebuilt every frame).
     theme_labels: Vec<String>,
+    /// v1291: the cable labels' short spellings, and the names both label
+    /// lists were built from (a rename, undo or load rebuilds them).
+    theme_tags: Vec<String>,
+    theme_names: Vec<Option<String>>,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
     /// below) vs. park at the project end.
     loop_tl: bool,
@@ -4537,6 +4541,8 @@ impl App {
             n_tracks: cfg.n_tracks.clamp(1, MAX_LOOPS),
             theme_vm_builds: 0,
             theme_labels: Vec::new(),
+            theme_tags: Vec::new(),
+            theme_names: Vec::new(),
             loop_tl: cfg.loop_tl,
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
@@ -13124,7 +13130,9 @@ impl App {
     /// afterwards. Any explicit landing echo is inherited by the
     /// replacement job (`v288_write_supersedes_inflight_scan`); without
     /// one, the write's own status line (set by the SITE, right after the
-    /// write) stands and the re-index lands silently.
+    /// write) stands and the re-index lands silently. The live tick's quiet
+    /// `Live` echo is not explicit: inherited, it would report the app's own
+    /// write as "rack updated" (`v1315_file_move_status_survives_queued_live_scan`).
     fn rack_reindex_after_write(&mut self, only: Option<usize>) {
         let range = match only {
             Some(fi) => fi..(fi + 1).min(self.rack.len()),
@@ -13139,7 +13147,7 @@ impl App {
             let mut echo = RackIndexEcho::None;
             self.rack_index_jobs.retain(|j| {
                 let hit = j.path == path && j.kind == crate::assets::IndexKind::Scan;
-                if hit && !matches!(j.echo, RackIndexEcho::None) {
+                if hit && !matches!(j.echo, RackIndexEcho::None | RackIndexEcho::Live) {
                     echo = j.echo.clone();
                 }
                 !hit
@@ -30786,9 +30794,7 @@ impl App {
             let empty = crate::theme::overlay::OverlayVm::default();
             let vm = built.as_ref().unwrap_or(&empty);
             let n_lab = self.n_tracks.min(crate::audio::MAX_LOOPS);
-            if self.theme_labels.len() != n_lab {
-                self.theme_labels = (0..n_lab).map(|t| format!("Track {}", t + 1)).collect();
-            }
+            self.refresh_theme_labels(n_lab);
             let labels = &self.theme_labels;
             // v383: the per-effect SC cables' label copies — (src, dst,
             // effect name) per listening slot, the SAME `sc_slot_listeners`
@@ -30826,6 +30832,7 @@ impl App {
                     params: &vm.params,
                 },
                 labels: Some(labels),
+                tags: &self.theme_tags,
                 edge_slots: &edge_slots,
                 // v421: the mixer's own float window layer (see `covering_window_rects`).
                 mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
@@ -30835,6 +30842,26 @@ impl App {
             });
             let _ = stats;
         }
+    }
+}
+
+impl App {
+    /// v1291: the theme's track label copies, rebuilt only when the track
+    /// count or a name changed (v910: no per-frame allocation).
+    fn refresh_theme_labels(&mut self, n: usize) {
+        let name = |arr: &Arrangement, t: usize| arr.tracks.get(t).and_then(|tr| tr.name.clone());
+        if self.theme_names.len() == n
+            && (0..n).all(|t| {
+                self.theme_names[t].as_deref()
+                    == self.arr.tracks.get(t).and_then(|tr| tr.name.as_deref())
+            })
+        {
+            return;
+        }
+        self.theme_names = (0..n).map(|t| name(&self.arr, t)).collect();
+        let labels = |form| (0..n).map(|t| self.arr.track_label(t, form).into_owned()).collect();
+        self.theme_labels = labels(LabelForm::Full);
+        self.theme_tags = labels(LabelForm::Compact);
     }
 }
 
@@ -41305,20 +41332,12 @@ fn route_closes_cycle(app: &App, s: usize, d: usize) -> bool {
 
 /// One ordered destination list for the badge and hover. Tracks outside
 /// the visible track count still have stored routes and keep their IDs.
-fn route_destinations(app: &App, t: usize) -> impl Iterator<Item = String> {
-    app.trk_route_master[t].then(|| "Master".to_string()).into_iter()
-        .chain(mixer_track_ids(app.trk_route[t]))
-}
-
-fn mixer_track_ids(mut mask: u128) -> impl Iterator<Item = String> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let d = mask.trailing_zeros();
-        mask &= mask - 1;
-        Some(format!("T{}", d + 1))
-    })
+fn route_destinations(app: &App, t: usize, form: LabelForm) -> impl Iterator<Item = String> + '_ {
+    let mask = app.trk_route[t];
+    let tracks = (0..MAX_LOOPS)
+        .filter(move |d| mask & (1u128 << d) != 0)
+        .map(move |d| app.arr.track_label(d, form).into_owned());
+    app.trk_route_master[t].then(|| "Master".to_string()).into_iter().chain(tracks)
 }
 
 const ID_BADGE_OVERFLOW: char = '…';
@@ -41384,7 +41403,7 @@ fn route_badge(ui: &egui::Ui, app: &App, t: usize, width: f32) -> Option<egui::W
     if app.trk_route[t] == 0 {
         return Some(id_badge_galley(ui, "None".to_string()).into());
     }
-    Some(fit_id_badge(ui, route_destinations(app, t), width).into())
+    Some(fit_id_badge(ui, route_destinations(app, t, LabelForm::Compact), width).into())
 }
 
 /// v197 (MIX-RT-2): full destinations + the existing edit guidance.
@@ -41392,7 +41411,7 @@ fn route_hover(app: &App, t: usize) -> String {
     let where_ = match (app.trk_route_master[t], app.trk_route[t]) {
         (true, 0) => "master only (default)".to_string(),
         (false, 0) => "nowhere yet".to_string(),
-        _ => route_destinations(app, t).collect::<Vec<_>>().join(", "),
+        _ => route_destinations(app, t, LabelForm::Tag).collect::<Vec<_>>().join(", "),
     };
     format!(
         "route: sends to {where_} \u{b7} click to edit \u{b7} click toggles \
@@ -41439,7 +41458,11 @@ fn route_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if d == t {
             continue; // a track never routes to itself (§ 6.1)
         }
-        route_track_row(ui, app, t, d, &format!("Track {}", d + 1));
+        // v1291: cut to the sidechain popup's name column, so a long name
+        // never widens the list (the row's hover spells it out).
+        let full = app.arr.track_label(d, LabelForm::Full);
+        let label = fit_title(ui.ctx(), &full, 86.0, egui::TextStyle::Button);
+        route_track_row(ui, app, t, d, &label);
     }
 }
 
@@ -41453,25 +41476,23 @@ fn route_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, d: usize, label: 
     }
     let on = app.trk_route[t] & (1u128 << d) != 0;
     let cyc = route_closes_cycle(app, t, d);
+    let name = app.arr.track_label(d, LabelForm::Full);
     let hover = if cyc {
+        let mid = app.arr.track_label(d, LabelForm::Prose);
         format!(
-            "disabled: would create a cycle with track {} \u{b7} \
-             track {} already feeds this one (directly or through \
-             another bus)",
-            d + 1,
-            d + 1
+            "disabled: would create a cycle with {mid} \u{b7} \
+             {mid} already feeds this one (directly or through \
+             another bus)"
         )
     } else if on {
         format!(
-            "destination: Track {} \u{b7} currently ON \u{b7} click \
-             toggles \u{b7} Shift+click turns a run on",
-            d + 1
+            "destination: {name} \u{b7} currently ON \u{b7} click \
+             toggles \u{b7} Shift+click turns a run on"
         )
     } else {
         format!(
-            "destination: Track {} \u{b7} click toggles \u{b7} \
-             Shift+click turns a run on",
-            d + 1
+            "destination: {name} \u{b7} click toggles \u{b7} \
+             Shift+click turns a run on"
         )
     };
     let inner = ui.add_enabled_ui(!cyc, |ui| {
@@ -63737,6 +63758,7 @@ mod tests {
                 anchor_k: [1.0, 1.0],
                 anchor_kc: [1.0, 1.0],
                 anchor_track: None,
+                anchor_w: 0.0,
                 seam: Some(sv),
             };
             match skin.chrome.as_ref().expect("plate has chrome") {
@@ -63786,6 +63808,7 @@ mod tests {
                 anchor_k: [1.0, 1.0],
                 anchor_kc: [1.0, 1.0],
                 anchor_track: None,
+                anchor_w: 0.0,
                 seam: Some(sv),
             };
             match crate::theme::overlay::eval_ex(ex, &ctxb).expect("tone evaluates") {
@@ -77936,6 +77959,7 @@ mod tests {
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
+    include!("ui/v1291_route_track_name_tests.rs");
     include!("ui/v1292_menu_track_name_tests.rs");
     include!("ui/v1308_eq_fixed_slots_tests.rs");
     include!("ui/v1309_eq_overlap_tests.rs");
@@ -106026,7 +106050,7 @@ mod tests {
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
         let rp = v86_fn_region(prod, "fn route_track_row(");
         assert!(
-            rp.contains("would create a cycle with track {}"),
+            rp.contains("would create a cycle with {mid}"),
             "the disabled entry must explain itself (§ 6.2 tooltip law)"
         );
         assert!(rp.contains("add_enabled_ui(!cyc"), "cycle candidates are DISABLED, never hidden");
@@ -129751,6 +129775,7 @@ mod tests {
                         vm: &vm,
                         geom,
                         labels: None,
+                        tags: &[],
                         protected: &[],
                         edge_slots: &[],
                         mixer_win: None, master_win: None, params_win: None,
