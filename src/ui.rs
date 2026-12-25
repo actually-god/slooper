@@ -31869,15 +31869,37 @@ fn grid_boxes(ui: &mut egui::Ui, app: &mut App) {
     }
 }
 
+/// v1340: the 1-based `(bar, beat)` of timeline sample `pos`, read from the
+/// time sections (the ruler's own compiled map) once there are two or more;
+/// one section keeps the global-grid maths.
+fn transport_bar_beat(app: &App, pos: u64) -> (u64, u64) {
+    if let Some(map) = app.tempo_compiled() {
+        let bb = map.bar_beat(pos);
+        return (u64::from(bb.bar) + 1, u64::from(bb.beat) + 1);
+    }
+    let total_beats = pos as f64 / quantize::beat_samples(app.sample_rate, app.bpm()).max(1.0);
+    let num = app.beats() as f64;
+    (
+        (total_beats / num).floor() as u64 + 1,
+        (total_beats % num).floor() as u64 + 1,
+    )
+}
+
+/// v1340: the sample where 1-based `bar` starts, the seek inverse of
+/// [`transport_bar_beat`].
+fn transport_bar_start(app: &App, bar: u64) -> u64 {
+    let bar0 = bar.saturating_sub(1);
+    if let Some(map) = app.tempo_compiled() {
+        return map.bar_start(u32::try_from(bar0).unwrap_or(u32::MAX));
+    }
+    bar0.saturating_mul(app.bar_samples())
+}
+
 /// Playhead position as `bar.beat` + `m:ss.t`.
 fn pos_label(app: &App) -> String {
     let sr = app.sample_rate.max(1) as f64;
     let pos = app.backend.engine.pos();
-    let beats = quantize::beat_samples(app.sample_rate, app.bpm());
-    let total_beats = pos as f64 / beats;
-    let num = app.beats() as f64;
-    let bar = (total_beats / num).floor() as u64 + 1;
-    let beat = (total_beats % num).floor() as u64 + 1;
+    let (bar, beat) = transport_bar_beat(app, pos);
     let t = pos as f64 / sr;
     format!("{}.{}  {}:{:04.1}", bar, beat, (t / 60.0) as u64, t % 60.0)
 }
