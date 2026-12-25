@@ -206,6 +206,14 @@ fn v1320_escape_reaches_tools_whatever_has_focus() {
     v1320_esc(&mut app, &ctx);
     assert_eq!(app.piano_roll.as_ref().unwrap().toolbar_paint, Some(false), "{}", app.status);
 
+    // A roll that is not on screen keeps its velocity preference.
+    app.vel_edit_mode = 1;
+    let roll = app.piano_roll.as_mut().unwrap();
+    roll.toolbar_paint = None;
+    v1320_esc(&mut app, &ctx);
+    assert_eq!(app.vel_edit_mode, 1, "stale canvas rect: {}", app.status);
+    app.vel_edit_mode = 0;
+
     app.set_asset_paint(true);
     app.piano_roll.as_mut().unwrap().focused = true;
     v1320_esc(&mut app, &ctx);
