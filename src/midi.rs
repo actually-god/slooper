@@ -577,6 +577,20 @@ impl MidiAction {
         Self::ALL.iter().position(|x| *x == a).unwrap_or(0)
     }
 
+    /// [`Self::label`] for the status line: a named track reads by name.
+    /// The settings table keeps [`Self::label`] and its numbers.
+    pub fn status_label(self, arr: &crate::arrange::Arrangement) -> String {
+        let track = |i: usize| arr.track_label(i, crate::arrange::LabelForm::Phrase("track "));
+        match self {
+            MidiAction::Select(i) => format!("select {}", track(i)),
+            MidiAction::RecLoop(i) => format!("{}: record", track(i)),
+            MidiAction::ClearLoop(i) => format!("{}: clear", track(i)),
+            MidiAction::PlayLoop(i) => format!("{}: play / stop", track(i)),
+            MidiAction::MidiRec(i) => format!("{}: MIDI record", track(i)),
+            other => other.label(),
+        }
+    }
+
     /// Short label for the settings UI.
     pub fn label(self) -> String {
         match self {

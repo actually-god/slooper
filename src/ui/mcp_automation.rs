@@ -450,7 +450,7 @@ fn automation_write(app: &mut App, args: &Value) -> ToolResult {
                 .position(|a| a.id == id && a.automation.is_some())
                 .filter(|_| app.assets.len() == n0 + 1)
                 .ok_or_else(|| ToolError::invalid("the new asset did not land in the table"))?;
-            app.status = format!("MCP: automation asset {id} placed on track {} lane {}", track + 1, lane + 1);
+            app.status = format!("MCP: automation asset {id} placed on {} lane {}", app.trk_phrase(track), lane + 1);
             (k, app.status.clone())
         }
         (None, None) => unreachable!("create is Some whenever over is None"),
@@ -475,8 +475,8 @@ fn automation_record(app: &mut App, args: &Value) -> ToolResult {
     let armed = app.auto_rec[t].armed;
     if want == armed {
         app.status = format!(
-            "MCP: track {} automation recorder already {}",
-            t + 1,
+            "MCP: {} automation recorder already {}",
+            app.trk_phrase(t),
             if armed { "armed" } else { "idle" }
         );
         return Ok(json!({

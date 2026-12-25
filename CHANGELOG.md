@@ -12,6 +12,23 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
   them in full), and Undo reverts a rename.
+  Mixer column headers show the name too (an unnamed column still reads "Ch N").
+- **The FM synth shows its operator routing.** A diagram above the output plots
+  shows the modulator ratio, mod index, feedback and sub level as you move the
+  sliders. A part set to zero is greyed out.
+- **Track names in menus and dialogs.** "Move to track", the track templates
+  window, the Export scope, the child-track removal question and new recordings'
+  default names use a track's own name. A long name is cut in the menu and
+  dialog; its "Move to track" submenu and the Export hover spell it out.
+- **The additive synth shows its partial levels.** A bar chart above the output
+  plots shows the level of each harmonic a new note starts with, following the
+  partials, tilt, odd, morph and formant sliders.
+- **The granular synth shows its grain window.** The sample is drawn above the
+  output plots with one grain of C4 on it, following the grain size, spray,
+  pitch, scan speed and window shape sliders.
+- **tri_osc shows its oscillator mix.** One cycle of the main, detuned and
+  sub oscillators is drawn above the output plots, following the waveform,
+  sub and detune sliders.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.
@@ -108,8 +125,27 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The FM synth's sub now sounds an octave below the note.** It used to add a
+  buzzy tone at the note's own pitch, plus a DC offset. Projects that use
+  **fm** with **sub** above 0 (the default is 0.2) will sound different.
+- **Previews play through every selected track.** Piano keys, sampler-map keys,
+  MIDI assets and the piano roll's preview now follow the whole track selection,
+  including Ctrl+A and more than 12 tracks. Going back to one track no longer
+  leaves previews on the old selection, and a sampler key no longer replaces the
+  preview route you picked.
+
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
+- **Parametric EQ controls no longer overlap.** Knob captions, graph labels and
+  the pointer's frequency readout each keep their own space, and the window
+  stops shrinking before controls would be cut off.
+- **Parametric EQ controls stay put.** Changing a node's type, switching bands
+  or changing values no longer shifts the buttons and knobs. A filter type
+  without gain leaves its gain slot empty, marked "gain —".
+- **Parametric EQ gain scale is even and labeled.** The graph now runs from
+  +30 to −30 dB in equal steps with 0 dB in the middle, every gridline is
+  labeled, and the analyser's right-hand scale reads in dBFS. Gains below
+  −30 dB are kept and draw on the bottom edge.
 - **Every effect with its sidechain on can pick its own sources.** The
   per-effect part of the mixer's **SC** popup and the cable chooser now lists
   ducked effects, Delay and Vocoder. An effect with its sidechain off is no
@@ -141,6 +177,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Changed
 
+- **Track names in messages.** Top-bar messages and hover tips that mention a
+  renamed track now use its name. Long names are cut short. Unnamed tracks and
+  the Settings window keep the numbers.
 - **The whole track header is clickable.** Right-click any blank part of a
   track's header for its menu, or click it to select the track. This works in
   the arranger and on the mixer's columns.
