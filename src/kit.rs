@@ -1475,6 +1475,9 @@ const AIM_STROKES: IconStrokes = &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0
 /// Side of the square cursor bitmap (the Windows cursor size).
 const CURSOR_SIDE: usize = 32;
 
+/// One drawing of a cursor: its strokes, where their centre lands, the scale.
+type CursorLayer = (IconStrokes, (f32, f32), f32);
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ToolCursor {
     ArrangerPaint,
@@ -1491,8 +1494,7 @@ impl ToolCursor {
     }
 
     fn draw(self) -> egui::CustomCursorImage {
-        // Each layer: strokes, where their centre lands, and the scale.
-        let (layers, hotspot): (&[(IconStrokes, (f32, f32), f32)], [u16; 2]) = match self {
+        let (layers, hotspot): (&[CursorLayer], [u16; 2]) = match self {
             Self::ArrangerPaint => (&[(BRUSH_STROKES, (14.0, 17.0), 1.8)], [3, 28]),
             Self::RollPaint => (&[(PENCIL_STROKES, (13.0, 18.0), 2.0)], [3, 28]),
             Self::VelCurve => (
