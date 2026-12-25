@@ -74,6 +74,9 @@ pub struct FxEditor {
     pub ctx_menu: Option<(usize, f32, egui::Pos2)>,
     /// v20 R3: double-click on a bound slider/knob — (param, current).
     pub dbl_set: Option<(usize, f32)>,
+    /// v1430: the script used this frame's wheel. The UI layer takes it and
+    /// drains egui's smoothed remainder over the following frames.
+    pub wheel_claimed: bool,
     // --- user presets (files in `<fx_dir>/user presets/`, see fx.rs) ---
     fx_dir: PathBuf,
     /// Preset names owned by this stem, refreshed on open/save/delete.
@@ -121,6 +124,7 @@ impl FxEditor {
             pending: Vec::new(),
             ctx_menu: None,
             dbl_set: None,
+            wheel_claimed: false,
             fx_dir,
             preset_list,
             preset_sel: None,
@@ -191,6 +195,8 @@ struct Bridge<'a> {
     /// unlabeled or unknown labels request nothing).
     ctx_out: &'a mut Option<(usize, f32, Pos2)>,
     dbl_out: &'a mut Option<(usize, f32)>,
+    /// v1430: set by `use_wheel` during this draw call.
+    wheel_used: bool,
 }
 
 /// Label -> param index (see `Bridge::param_by_label`). v550: the decorated
@@ -1069,10 +1075,35 @@ extern "C" fn tr_set_param(ctx: *mut c_void, k: u32, v: f32) {
     }
 }
 
+extern "C" fn tr_use_wheel(ctx: *mut c_void) {
+    // SAFETY: `ctx` is the Bridge `canvas_ui` built for this draw call.
+    unsafe { (*ctx.cast::<Bridge>()).wheel_used = true };
+}
+
+/// v1430: this frame's vertical wheel movement in notches, and Ctrl/Cmd.
+fn wheel_input(ui: &Ui) -> (f32, bool) {
+    let points_per_notch = ui.ctx().options(|o| o.input_options.line_scroll_speed);
+    ui.input(|i| {
+        let mut notches = 0.0;
+        let mut ctrl = i.modifiers.ctrl || i.modifiers.command;
+        for e in &i.events {
+            if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
+                ctrl |= modifiers.ctrl || modifiers.command;
+                notches += match unit {
+                    egui::MouseWheelUnit::Point => delta.y / points_per_notch,
+                    _ => delta.y,
+                };
+            }
+        }
+        (notches, ctrl)
+    })
+}
+
 /// The vtable every frame hands the effect (all trampolines are stateless;
 /// `ctx` and `n_params` are filled per frame).
 const API_FNS: GuiApiV1 = GuiApiV1 {
-    abi: fx::GUI_ABI_VERSION,
+    abi: fx::SLOOPER_GUI_HOST_WHEEL,
+    use_wheel: tr_use_wheel,
     ctx: core::ptr::null_mut(),
     line: tr_line,
     polyline: tr_polyline,
@@ -1475,6 +1506,13 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         .0
         .map(|p| (p.x - rect.min.x, p.y - rect.min.y))
         .unwrap_or((0.0, 0.0));
+    // v1430: the wheel follows the layer under the pointer, so a window
+    // stacked over the canvas keeps it (the v385 rule).
+    let wheel_here = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| {
+        ui.clip_rect().intersect(rect).contains(p)
+            && ui.ctx().layer_id_at(p) == Some(ui.layer_id())
+    });
+    let (wheel, ctrl) = if wheel_here { wheel_input(ui) } else { (0.0, false) };
     let frame = GuiFrameV1 {
         width: rect.width(),
         height: rect.height(),
@@ -1488,6 +1526,8 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         dt,
         frame: ed.frame_no,
         sample_rate: ed.inst.sample_rate(),
+        wheel,
+        ctrl: ctrl as u32,
     };
 
     // v1046: the script draws into a CHILD ui fenced to the canvas rect —
@@ -1510,6 +1550,7 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
         pending: &mut ed.pending,
         ctx_out: &mut ed.ctx_menu,
         dbl_out: &mut ed.dbl_set,
+        wheel_used: false,
     };
     let mut api = API_FNS;
     api.n_params = ed.inst.n_params() as u32;
@@ -1519,6 +1560,14 @@ fn canvas_ui(ui: &mut Ui, ed: &mut FxEditor, size: Vec2) {
             .gui
             .draw(custom.gs, ed.inst.state_ptr(), &frame, &api)
     };
+    // A used wheel stops here: the enclosing scroll body reads it after this.
+    if bridge.wheel_used && wheel != 0.0 {
+        ui.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, egui::Event::MouseWheel { .. }));
+            i.smooth_scroll_delta = Vec2::ZERO;
+        });
+        ed.wheel_claimed = true;
+    }
 }
 
 /// The default editor: label | slider | value, one row per param.
@@ -1930,4 +1979,41 @@ mod v550_tests {
 #[cfg(test)]
 mod v1215_level_history_canvas_tests {
     include!("fx/v1215_level_history_canvas_tests.inc");
+}
+
+#[cfg(test)]
+mod v1430_old_host_tests {
+    use super::*;
+
+    extern "C" fn must_not_run(_ctx: *mut c_void) {
+        panic!("an old host has no use_wheel entry");
+    }
+
+    /// A script built against the new header, run by a host that predates it,
+    /// must not reach for the appended fields.
+    #[test]
+    fn v1430_wheel_helpers_stay_off_an_older_host() {
+        let frame = GuiFrameV1 {
+            width: 1.0,
+            height: 1.0,
+            mouse_x: 0.0,
+            mouse_y: 0.0,
+            mouse_inside: 0,
+            mouse_down: 0,
+            mouse_pressed: 0,
+            mouse_released: 0,
+            time: 0.0,
+            dt: 0.0,
+            frame: 1,
+            sample_rate: 48_000.0,
+            wheel: 1.0,
+            ctrl: 1,
+        };
+        let mut api = API_FNS;
+        assert_eq!(unsafe { fx::gui_wheel(&frame, &api) }, (1.0, true));
+        api.abi = fx::GUI_ABI_VERSION;
+        api.use_wheel = must_not_run;
+        assert_eq!(unsafe { fx::gui_wheel(&frame, &api) }, (0.0, false));
+        unsafe { fx::gui_use_wheel(&api) };
+    }
 }

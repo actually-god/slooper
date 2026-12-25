@@ -8918,6 +8918,9 @@ impl App {
             sc_edit = crate::fxgui::body(ui, ed, sidechain.as_ref().map(|(source, full, last_amount)| {
                 crate::fxgui::SidechainRow { source, full, last_amount: *last_amount }
             }));
+            // v1430: a script that used the wheel shares the drum step's tail
+            // drain, or egui's smoothed remainder scrolls the window.
+            self.drum_wheel_claimed |= std::mem::take(&mut ed.wheel_claimed);
             // v272: the master bus carries NO automation targets in v272
             // (the value menu / Set-value dialog index the track tables);
             // master slots stay slider-only — an honest v272 limit. The
@@ -106712,6 +106715,7 @@ mod tests {
     }
 
     include!("ui/v1094_route_badge_tests.rs");
+    include!("ui/v1430_fx_wheel_tests.rs");
     include!("ui/v1100_sc_badge_tests.rs");
     include!("ui/v1292_sc_track_name_tests.rs");
 

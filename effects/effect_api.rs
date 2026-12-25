@@ -461,6 +461,12 @@ pub struct EffectInfoV4 {
 /// Child-GUI ABI version (independent of the audio ABI above).
 pub const SLOOPER_EFFECT_GUI_ABI: u32 = 1;
 
+/// Host revision passed in [`GuiApiV1::abi`] from which the mouse wheel
+/// reaches child GUIs. Older hosts pass 1, and their frame and api structs
+/// end before the wheel fields: use [`gui_wheel`] and [`gui_use_wheel`],
+/// which check this, instead of touching those fields directly.
+pub const SLOOPER_GUI_HOST_WHEEL: u32 = 2;
+
 /// Everything one `draw` call knows about the current frame. Plain data.
 #[repr(C)]
 pub struct GuiFrameV1 {
@@ -484,6 +490,35 @@ pub struct GuiFrameV1 {
     pub frame: u64,
     /// Audio engine sample rate in Hz (0.0 until the backend is up).
     pub sample_rate: f64,
+    // ---- appended: host revision >= SLOOPER_GUI_HOST_WHEEL only ----
+    /// Vertical wheel movement this frame in notches, positive = wheel up
+    /// (touchpads report fractions). 0.0 unless the pointer is on the canvas.
+    pub wheel: f32,
+    /// 1 while Ctrl (Cmd) is held with the pointer on the canvas.
+    pub ctrl: u32,
+}
+
+/// `(wheel notches, Ctrl held)` for this frame; `(0.0, false)` on a host
+/// that does not deliver the wheel.
+///
+/// # Safety
+/// `frame` and `api` must be the pointers this `draw` call received.
+pub unsafe fn gui_wheel(frame: *const GuiFrameV1, api: *const GuiApiV1) -> (f32, bool) {
+    if (*api).abi < SLOOPER_GUI_HOST_WHEEL {
+        return (0.0, false);
+    }
+    ((*frame).wheel, (*frame).ctrl != 0)
+}
+
+/// Tell the host this frame's wheel movement was used, so the editor window
+/// does not also scroll with it. Does nothing on an older host.
+///
+/// # Safety
+/// `api` must be the pointer this `draw` call received.
+pub unsafe fn gui_use_wheel(api: *const GuiApiV1) {
+    if (*api).abi >= SLOOPER_GUI_HOST_WHEEL {
+        ((*api).use_wheel)((*api).ctx);
+    }
 }
 
 /// Immediate-mode canvas + param access. Every function takes the `ctx`
@@ -493,7 +528,8 @@ pub struct GuiFrameV1 {
 /// in both the light and dark app themes, so author colors for a dark ground.
 #[repr(C)]
 pub struct GuiApiV1 {
-    /// Must be [`SLOOPER_EFFECT_GUI_ABI`] (checked for you).
+    /// Host GUI revision: [`SLOOPER_EFFECT_GUI_ABI`] or later (only ever
+    /// grows by appending; see [`SLOOPER_GUI_HOST_WHEEL`]).
     pub abi: u32,
     /// Per-frame context token. Pass it as the first argument of EVERY
     /// call below: `(api.line)(api.ctx, …)`. Valid only during `draw`.
@@ -577,6 +613,9 @@ pub struct GuiApiV1 {
     pub set_param: extern "C" fn(ctx: *mut core::ffi::c_void, k: u32, v: f32),
     /// How many params this effect has.
     pub n_params: u32,
+    // ---- appended: host revision >= SLOOPER_GUI_HOST_WHEEL only ----
+    /// Claim this frame's wheel movement; call through [`gui_use_wheel`].
+    pub use_wheel: extern "C" fn(ctx: *mut core::ffi::c_void),
 }
 
 /// The optional editor window, as a C-ABI vtable. Like `EffectInfoV1`:
@@ -621,6 +660,11 @@ const _: () = assert!(core::mem::offset_of!(EffectInfoV4, set_sync)
     == core::mem::offset_of!(EffectInfoV4, stereo) + 8);
 const _: () = assert!(core::mem::offset_of!(EffectInfoV4, param_meta)
     == core::mem::offset_of!(EffectInfoV4, set_sync) + 8);
+// The wheel fields sit past everything a script built before them reads.
+const _: () = assert!(core::mem::offset_of!(GuiFrameV1, wheel)
+    == core::mem::offset_of!(GuiFrameV1, sample_rate) + 8);
+const _: () = assert!(core::mem::offset_of!(GuiApiV1, use_wheel)
+    > core::mem::offset_of!(GuiApiV1, n_params));
 
 // The description blocks live in read-only statics and are only ever shared
 // one way (effect -> loader); nothing in Rust mutates them after the library
