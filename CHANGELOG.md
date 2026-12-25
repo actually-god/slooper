@@ -128,6 +128,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Record arms every selected track.** With several tracks selected, the REC
+  button on any of them (and the *record (selected)* MIDI binding) records all
+  of them, each from its own ticked sources, and STOP ends them together. A
+  selected track with no source ticked is skipped and named in the status
+  line.
 - **The FM synth's sub now sounds an octave below the note.** It used to add a
   buzzy tone at the note's own pitch, plus a DC offset. Projects that use
   **fm** with **sub** above 0 (the default is 0.2) will sound different.

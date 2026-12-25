@@ -26263,86 +26263,189 @@ impl App {
         e.set_transport(true);
     }
 
-    fn toggle_record(&mut self, i: usize) {
+    /// v1305: does a record press on track `i` act on the whole track
+    /// selection? Only a member of a multi-selection does.
+    fn rec_acts_on_selection(&self, i: usize) -> bool {
+        self.track_sel.len() > 1 && self.track_sel.contains(&i)
+    }
+
+    /// v1305: would a record press on track `i` stop? (Its button label.)
+    fn rec_scope_active(&self, i: usize) -> bool {
+        if self.rec_acts_on_selection(i) {
+            self.track_sel.iter().any(|&t| rec_group_member_active(self, t))
+        } else {
+            rec_group_member_active(self, i)
+        }
+    }
+
+    /// v1305: track names for the multi-track record echoes.
+    fn rec_names(&self, ts: &[usize]) -> String {
+        ts.iter()
+            .map(|&t| self.arr.track_label(t, crate::arrange::LabelForm::Prose))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// v29: the track's ONE record button. Stop wins over start: if any
+    /// source is running, all stop. Otherwise every ticked source (audio
+    /// take / MIDI take / write automation) arms at once. v1305: on a member
+    /// of a multi-selection both halves act on every selected track.
+    fn toggle_record_all(&mut self, i: usize) {
+        let scope = if self.rec_acts_on_selection(i) {
+            self.track_sel.clone()
+        } else {
+            vec![i]
+        };
+        if self.rec_scope_active(i) {
+            self.record_stop(&scope);
+        } else {
+            self.record_start(&scope);
+        }
+    }
+
+    /// v1305: the record toggle for track `i` alone, whatever is selected (the
+    /// per-track MIDI binding and the MCP arm name one track).
+    fn toggle_record_track(&mut self, i: usize) {
+        if rec_group_member_active(self, i) {
+            self.record_stop(&[i]);
+        } else {
+            self.record_start(&[i]);
+        }
+    }
+
+    /// Stop every running recorder on `tracks`.
+    fn record_stop(&mut self, tracks: &[usize]) {
+        let stopped: Vec<usize> = tracks
+            .iter()
+            .copied()
+            .filter(|&t| rec_group_member_active(self, t))
+            .collect();
+        for &t in tracks {
+            // v42: STOP ends a loop for good (armed + live flags).
+            self.backend.engine.set_rec_loop(t, false);
+            if self.midi_rec.get(t).is_some_and(|m| m.armed) {
+                self.toggle_midi_rec(t);
+            }
+            if self.auto_rec.get(t).is_some_and(|a| a.armed) {
+                self.toggle_auto_rec(t);
+            }
+        }
+        // The engine owns the record state; the GUI asks and mirrors events.
+        self.backend.cmd(Cmd::SetRecord {
+            tracks: tracks.to_vec(),
+            on: false,
+        });
+        // v203: record stop ENDS the pass — playback must not keep rolling
+        // after the record button bounced (user contract, symmetric with the
+        // arm half below where recording means playback). Direct atomic
+        // poke, like start_transport_now.
+        self.backend.engine.set_transport(false);
+        if let [t] = stopped[..] {
+            self.status = format!("{}: recording stopped", self.trk_phrase(t));
+        } else {
+            self.status = format!("{}: recording stopped", self.rec_names(&stopped));
+        }
+    }
+
+    /// Arm every ticked source on each of `tracks`; a track with none ticked
+    /// is skipped and named.
+    fn record_start(&mut self, tracks: &[usize]) {
+        let (armed, skipped): (Vec<usize>, Vec<usize>) = tracks
+            .iter()
+            .copied()
+            .filter(|&t| t < self.rec_src.len())
+            .partition(|&t| {
+                let s = self.rec_src[t];
+                s.audio || s.preview || s.midi || s.auto
+            });
+        if armed.is_empty() {
+            let who = match skipped[..] {
+                [t] => self.trk_phrase(t).into_owned(),
+                _ => self.rec_names(&skipped),
+            };
+            self.status = format!("{who}: tick a source (aud / prev / mid / auto) first");
+            return;
+        }
         if self.sample_rate == 0 {
             self.status = "record: wait for the audio engine".into();
             return;
         }
-        // The engine owns the record state (and auto-stops at buffer
-        // capacity); the GUI just toggles and mirrors events.
-        self.backend.cmd(Cmd::ToggleRecord { i });
-    }
-
-    /// v29: the track's ONE record button. Stop wins over start: if any
-    /// source is running on this track, all stop. Otherwise every ticked
-    /// source (audio take / MIDI take / write automation) arms at once.
-    fn toggle_record_all(&mut self, i: usize) {
-        let rec = self.backend.engine.rec_state_of(i) == TR_REC;
-        let midi = self.midi_rec.get(i).is_some_and(|m| m.armed);
-        let auto = self.auto_rec.get(i).is_some_and(|a| a.armed);
-        if rec || midi || auto {
-            if rec {
-                // v42: STOP ends a loop for good (armed + live flags).
-                self.backend.engine.set_rec_loop(i, false);
-                self.toggle_record(i);
-            }
-            if midi {
-                self.toggle_midi_rec(i);
-            }
-            if auto {
-                self.toggle_auto_rec(i);
-            }
-            // v203: record stop ENDS the pass — playback must not keep
-            // rolling after the record button bounced (user contract,
-            // symmetric with the arm half below where recording means
-            // playback). Direct atomic poke, like start_transport_now.
-            self.backend.engine.set_transport(false);
-            self.status = format!("{}: recording stopped", self.trk_phrase(i));
-            return;
-        }
-        let src = match self.rec_src.get(i) {
-            Some(s) => *s,
-            None => return,
-        };
-        if !src.audio && !src.preview && !src.midi && !src.auto {
-            self.status = format!(
-                "{}: tick a source (aud / prev / mid / auto) first",
-                self.trk_phrase(i)
-            );
-            return;
-        }
         // v169: recording means playback — the transport starts right now
-        // from the current position (both guards above unchanged). The echo
-        // goes first so the arm paths' own messages ('a' wins / LOOP hint)
-        // still get the last word.
+        // from the current position. The echo goes first so the arm paths'
+        // own messages ('a' wins / LOOP hint) still get the last word.
         self.start_transport_now();
-        self.status = format!("{}: recording…", self.trk_phrase(i));
-        // v42 "p": the preview take rides the SAME take buffer as the audio
-        // take — arm it via the engine's preview flag (snapshotted by
-        // start_rec). 'a' wins if both are ticked; the clash is announced.
-        if src.preview && src.audio {
-            self.status = format!("{}: 'a' wins over 'p' — untick 'a' to preview", self.trk_phrase(i));
+        if let [t] = armed[..] {
+            self.status = format!("{}: recording…", self.trk_phrase(t));
         }
-        // v411/v423: the global top-bar toggle is the ONLY loop switch, and only
-        // for tracks that record audio (a MIDI/auto-only arm stays untouched).
-        let want_loop = self.loop_rec_all && src.audio;
-        if src.preview && !src.audio && !want_loop {
-            self.backend.engine.set_rec_preview(i, true);
-            self.toggle_record(i);
-        } else if src.audio || want_loop {
-            // v42 "l": a loop take IS an audio take + the loop flag; the
-            // RT commits one take per pass while the timeline wraps.
-            self.backend.engine.set_rec_loop(i, want_loop);
-            self.toggle_record(i);
-            if want_loop && !self.backend.engine.loop_tl() {
-                self.status = format!("{}: loop record needs the LOOP button on", self.trk_phrase(i));
+        let mut takes = Vec::new();
+        let mut a_over_p = Vec::new();
+        let mut needs_loop = false;
+        for &t in &armed {
+            let src = self.rec_src[t];
+            // v42 "p": the preview take rides the SAME take buffer as the
+            // audio take — arm it via the engine's preview flag (snapshotted
+            // by start_rec). 'a' wins if both are ticked; announced.
+            if src.preview && src.audio {
+                self.status = format!(
+                    "{}: 'a' wins over 'p' — untick 'a' to preview",
+                    self.trk_phrase(t)
+                );
+                a_over_p.push(t);
+            }
+            // v411/v423: the global top-bar toggle is the ONLY loop switch,
+            // and only for tracks that record audio (a MIDI/auto-only arm
+            // stays untouched).
+            let want_loop = self.loop_rec_all && src.audio;
+            if src.preview && !src.audio && !want_loop {
+                self.backend.engine.set_rec_preview(t, true);
+                takes.push(t);
+            } else if src.audio || want_loop {
+                // v42 "l": a loop take IS an audio take + the loop flag; the
+                // RT commits one take per pass while the timeline wraps.
+                self.backend.engine.set_rec_loop(t, want_loop);
+                takes.push(t);
+                if want_loop && !self.backend.engine.loop_tl() {
+                    self.status = format!(
+                        "{}: loop record needs the LOOP button on",
+                        self.trk_phrase(t)
+                    );
+                    needs_loop = true;
+                }
             }
         }
-        if src.midi {
-            self.toggle_midi_rec(i);
+        if !takes.is_empty() {
+            self.backend.cmd(Cmd::SetRecord {
+                tracks: takes,
+                on: true,
+            });
         }
-        if src.auto {
-            self.toggle_auto_rec(i);
+        for &t in &armed {
+            if self.rec_src[t].midi {
+                self.toggle_midi_rec(t);
+            }
+            if self.rec_src[t].auto {
+                self.toggle_auto_rec(t);
+            }
+        }
+        // v1305: one echo for the whole selection, not the last track's.
+        if tracks.len() > 1 {
+            let mut echo = format!("{}: recording…", self.rec_names(&armed));
+            if !skipped.is_empty() {
+                echo.push_str(&format!(
+                    " \u{b7} skipped {} (no source ticked)",
+                    self.rec_names(&skipped)
+                ));
+            }
+            if !a_over_p.is_empty() {
+                echo.push_str(&format!(
+                    " \u{b7} 'a' wins over 'p' on {}",
+                    self.rec_names(&a_over_p)
+                ));
+            }
+            if needs_loop {
+                echo.push_str(" \u{b7} loop record needs the LOOP button on");
+            }
+            self.status = echo;
         }
     }
 
@@ -28167,7 +28270,7 @@ impl App {
             MidiAction::ClearSelected => self.clear_track(self.selected),
             MidiAction::PlaySelected => self.backend.cmd(Cmd::ToggleTrackOn { i: self.selected }),
             MidiAction::Export => self.show_export = true,
-            MidiAction::RecLoop(i) => self.toggle_record_all(i),
+            MidiAction::RecLoop(i) => self.toggle_record_track(i),
             MidiAction::ClearLoop(i) => self.clear_track(i),
             MidiAction::PlayLoop(i) => self.backend.cmd(Cmd::ToggleTrackOn { i }),
             MidiAction::Metronome => {
@@ -31568,14 +31671,18 @@ fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
                  track head menu: 'REC group (selection)'",
             );
         if g_resp.clicked() {
-            for &j in mem.iter() {
-                // Stop pass: only bounce the members that ARE
-                // recording; an idle member must not get armed
-                // by a STOP click.
-                if any_rec && !rec_group_member_active(app, j) {
-                    continue;
-                }
-                app.toggle_record_all(j);
+            // The members only, whatever the track selection holds. Stop
+            // bounces just the members that ARE recording; an idle member
+            // must not get armed by a STOP click.
+            if any_rec {
+                let live: Vec<usize> = mem
+                    .iter()
+                    .copied()
+                    .filter(|&j| rec_group_member_active(app, j))
+                    .collect();
+                app.record_stop(&live);
+            } else {
+                app.record_start(&mem);
             }
             app.status = format!(
                 "record group: {} track(s) {}",
@@ -40322,7 +40429,6 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     }
     let blank = mixer_head_blank(ui, app.mix_geom.mixer_view, hit);
     let sel = app.is_track_sel(t);
-    let rec = app.backend.engine.rec_state_of(t) == TR_REC;
     let on = app.backend.engine.track_on(t);
     let footprints = app.mix_geom.protected.begin(ui);
     // v94 (sc-1): same selection language as the dock strips; the ACTIVE
@@ -40381,7 +40487,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     // v68: IDENTICAL menu to the dock strip (shared helper).
     header.context_menu(|ui| track_head_menu(ui, app, t));
     // Record + mute — same labels, commands and hovers as the strip.
-    let any_rec = rec || app.midi_rec[t].armed || app.auto_rec[t].armed;
+    let any_rec = app.rec_scope_active(t);
     let rec_lbl = if any_rec { "STOP" } else { "REC" };
     ui.horizontal(|ui| {
         // All responses are consumed INSIDE this closure: egui 0.36
@@ -40402,7 +40508,8 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track \u{b7} choose sources in \
                  the Mixer dock strip. Stop bounces the takes to assets + \
-                 clips at the playhead.",
+                 clips at the playhead. On a selected track, records every \
+                 selected track.",
             );
         if rec_resp.clicked() {
             app.toggle_record_all(t);
@@ -41757,7 +41864,6 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
     }
     let blank = mixer_head_blank(ui, app.mix_geom.mixer_view, hit);
     let sel = app.is_track_sel(t);
-    let rec = app.backend.engine.rec_state_of(t) == TR_REC;
     let on = app.backend.engine.track_on(t);
     // v94 (sc-1): member of the multi-selection paints selectable; the
     // ACTIVE member's text additionally rides the kit accent (theme-safe,
@@ -41918,7 +42024,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         head.context_menu(|ui| track_head_menu(ui, app, t));
         // REC arms the selected recording sources on this track; STOP
         // bounces those takes together.
-        let any_rec = rec || app.midi_rec[t].armed || app.auto_rec[t].armed;
+        let any_rec = app.rec_scope_active(t);
         let rec_lbl = if any_rec { "STOP" } else { "REC" };
         // v32: label-swapping buttons hold a RESERVED slot (the wider of
         // their two labels) — a control that grows when its text changes
@@ -41937,7 +42043,8 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             .on_hover_text(
                 "Record: arms every ticked source (audio take, MIDI take, \
                  write automation) on this track at once; stop bounces the \
-                 takes to assets + clips at the playhead",
+                 takes to assets + clips at the playhead \u{b7} on a \
+                 selected track, records every selected track",
             );
         if rec_resp.clicked() {
             app.toggle_record_all(t);
@@ -67944,7 +68051,7 @@ mod tests {
     /// Centers of every painted text galley matching `want` (exact or
     /// contains) in paint (= layout) order, in a TALL viewport (v25 cull
     /// trap) with the pointer parked off all rows (hover-text trap).
-    fn galley_centers(
+    pub(super) fn galley_centers(
         app: &mut App,
         ctx: &egui::Context,
         want: &str,
@@ -99577,7 +99684,7 @@ mod tests {
                     "{}: pan {}",
                 ],
             ),
-            ("fn toggle_record_all(", &["recording\u{2026}"]),
+            ("fn record_start(", &["recording\u{2026}"]),
             (
                 "fn strip_synth_row(",
                 &["name cut by the strip edge"],
