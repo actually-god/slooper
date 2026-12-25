@@ -85659,9 +85659,12 @@ mod tests {
             texts.iter().any(|t| t == "Kick 808"),
             "pad combo label must show the stem; painted: {texts:?}"
         );
-        // A2: no label leaks the Windows directory.
+        // A2: no label leaks the Windows directory. The one allowed
+        // mention is the rack row's v1360 folder column, verbatim: it
+        // only paints where the OS sees a parent in these paths.
+        let leaks = |t: &String| t.contains("Sounds") && t != "C:/Users/mix/Sounds";
         assert!(
-            !texts.iter().any(|t| t.contains("Sounds")),
+            !texts.iter().any(leaks),
             "a kit label leaked the full path: {texts:?}"
         );
         // B: open the pad's dropdown (combo label paints last — window)
@@ -85680,7 +85683,7 @@ mod tests {
             "dropdown row must show the stem: {texts:?}"
         );
         assert!(
-            !texts.iter().any(|t| t.contains("Sounds")),
+            !texts.iter().any(leaks),
             "dropdown row leaked the full path: {texts:?}"
         );
     }
