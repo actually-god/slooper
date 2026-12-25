@@ -8,6 +8,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Asset rack search.** `Ctrl+F`, or **search** at the top of the rack, filters
+  the rows by name or sub-folder as you type. Matches inside collapsed folders
+  show, and `Esc` clears and closes the box.
 - **Track names.** Double-click a track's name in the arranger header, or pick
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
