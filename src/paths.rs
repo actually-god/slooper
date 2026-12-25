@@ -499,6 +499,64 @@ mod tests {
         assert!(sizes.contains(&16), "ico lacks the 16px entry: {sizes:?}");
     }
 
+    /// v1400 (card t_b7f1c68b): the shipped icon.png is the maintainer's
+    /// Manim artwork — a wireframe sloop — NOT the flat placeholder it
+    /// replaced (that one measured 5 distinct pixel values, 2026-12-15).
+    /// Decoded-pixel proof: antialiased teal-on-navy lines give hundreds
+    /// of distinct RGBA values; a flat-fill regression trips the floor.
+    #[test]
+    fn v1400_icon_png_is_art_not_flat_fill() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.png");
+        let bytes = std::fs::read(&path).expect("assets/icon.png must exist");
+        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .unwrap_or_else(|e| panic!("assets/icon.png is not a decodable PNG: {e}"));
+        assert_eq!(
+            (img.width(), img.height()),
+            (256, 256),
+            "assets/icon.png must be the 256px export (tests/packaging.sh pins this size)"
+        );
+        let rgba = img.to_rgba8();
+        let distinct: std::collections::HashSet<[u8; 4]> = rgba.pixels().map(|p| p.0).collect();
+        assert!(
+            distinct.len() >= 100,
+            "assets/icon.png has {} distinct pixel values — a flat fill \
+             (placeholder = 5), not the sloop artwork",
+            distinct.len()
+        );
+    }
+
+    /// v1400 (card t_b7f1c68b): the Windows ico ships the full 7-size pack
+    /// (16/24/32/48/64/128/256) — the simplified art below 64px keeps the
+    /// wireframe legible at taskbar scale. Directory parse only; the PNG
+    /// payloads need no decoding for the size contract.
+    #[test]
+    fn v1400_icon_ico_holds_all_seven_sizes() {
+        let raw = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.ico"))
+            .expect("assets/icon.ico must exist");
+        assert_eq!((&raw[0..4]), &[0, 0, 1, 0], "not an ICO (magic/type)");
+        let count = u16::from_le_bytes([raw[4], raw[5]]) as usize;
+        assert_eq!(count, 7, "ico must hold exactly 7 images, found {count}");
+        let mut sizes: Vec<u32> = Vec::new();
+        for i in 0..count {
+            let e = 6 + i * 16;
+            let w = if raw[e] == 0 { 256 } else { raw[e] as u32 };
+            let h = if raw[e + 1] == 0 { 256 } else { raw[e + 1] as u32 };
+            assert_eq!(w, h, "ico entry {i} not square ({w}x{h})");
+            let bytes_in_res =
+                u32::from_le_bytes([raw[e + 8], raw[e + 9], raw[e + 10], raw[e + 11]]) as usize;
+            let offset =
+                u32::from_le_bytes([raw[e + 12], raw[e + 13], raw[e + 14], raw[e + 15]]) as usize;
+            assert!(
+                offset + bytes_in_res <= raw.len(),
+                "ico entry {i} payload runs past EOF"
+            );
+            assert!(bytes_in_res >= 100, "ico entry {i} payload too small to be an image");
+            sizes.push(w);
+        }
+        sizes.sort_unstable();
+        assert_eq!(sizes, vec![16, 24, 32, 48, 64, 128, 256], "ico size set mismatch");
+    }
+
     #[test]
     fn w11_build_rs_embeds_icon_for_target_windows_only() {
         let src = w11_repo_file("build.rs");
