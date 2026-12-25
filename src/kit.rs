@@ -1440,6 +1440,97 @@ pub(crate) fn dnd_destination_os(painter: &Painter, rect: Rect) {
 }
 
 // ---------------------------------------------------------------------------
+// v1320 (card t_59548fe7): tool cursors. One home for the glyph strokes, so a
+// selected tool's pointer is the same drawing as its toolbar icon. Bitmaps,
+// because the stock set cannot do it: Windows shows the plain arrow for
+// `Cell`, and no stock shape is left free for the velocity curve.
+// ---------------------------------------------------------------------------
+
+/// Polylines of one icon, around its centre, in icon points.
+pub(crate) type IconStrokes = &'static [&'static [(f32, f32)]];
+
+/// Brush (arranger Paint): handle up-right, bristle tip down-left.
+pub(crate) const BRUSH_STROKES: IconStrokes = &[
+    &[(6.0, -6.0), (0.5, -0.5)],
+    &[(-1.5, -1.5), (1.5, 1.5), (-1.5, 4.5), (-6.0, 6.0), (-4.5, 1.5), (-1.5, -1.5)],
+];
+
+/// Pencil (roll Paint notes), point down-left.
+pub(crate) const PENCIL_STROKES: IconStrokes = &[
+    &[(-5.0, 5.0), (-4.0, 1.0), (2.5, -5.5), (5.5, -2.5), (-1.0, 4.0), (-5.0, 5.0)],
+    &[(0.5, -3.5), (3.5, -0.5)],
+];
+
+/// Three velocity bars under one freehand stroke (Velocity curve).
+pub(crate) const VEL_CURVE_STROKES: IconStrokes = &[
+    &[(-4.0, 6.0), (-4.0, 1.0)],
+    &[(0.0, 6.0), (0.0, -1.0)],
+    &[(4.0, 6.0), (4.0, 1.0)],
+    &[(-6.0, -1.0), (-3.0, -4.0), (0.0, -5.0), (3.0, -4.0), (6.0, -1.0)],
+];
+
+/// The curve pointer's aiming cross (the hotspot is its centre).
+const AIM_STROKES: IconStrokes = &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]];
+
+/// Side of the square cursor bitmap (the Windows cursor size).
+const CURSOR_SIDE: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ToolCursor {
+    ArrangerPaint,
+    RollPaint,
+    VelCurve,
+}
+
+impl ToolCursor {
+    /// The bitmap, built once: the integration dedupes on the `Arc` pointer.
+    pub(crate) fn image(self) -> egui::CustomCursorImage {
+        static IMAGES: [std::sync::OnceLock<egui::CustomCursorImage>; 3] =
+            [const { std::sync::OnceLock::new() }; 3];
+        IMAGES[self as usize].get_or_init(|| self.draw()).clone()
+    }
+
+    fn draw(self) -> egui::CustomCursorImage {
+        // Each layer: strokes, where their centre lands, and the scale.
+        let (layers, hotspot): (&[(IconStrokes, (f32, f32), f32)], [u16; 2]) = match self {
+            Self::ArrangerPaint => (&[(BRUSH_STROKES, (14.0, 17.0), 1.8)], [3, 28]),
+            Self::RollPaint => (&[(PENCIL_STROKES, (13.0, 18.0), 2.0)], [3, 28]),
+            Self::VelCurve => (
+                &[(AIM_STROKES, (8.0, 8.0), 1.2), (VEL_CURVE_STROKES, (20.5, 20.5), 1.4)],
+                [8, 8],
+            ),
+        };
+        let mut segments = Vec::new();
+        for &(strokes, (cx, cy), k) in layers {
+            let at = |(x, y): (f32, f32)| egui::pos2(cx + x * k, cy + y * k);
+            for line in strokes {
+                segments.extend(line.windows(2).map(|e| (at(e[0]), at(e[1]))));
+            }
+        }
+        // White ink inside a black rim reads on any surface and either theme.
+        let mut rgba = Vec::with_capacity(CURSOR_SIDE * CURSOR_SIDE * 4);
+        for y in 0..CURSOR_SIDE {
+            for x in 0..CURSOR_SIDE {
+                let p = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
+                let d = segments.iter().fold(f32::MAX, |d, &(a, b)| {
+                    let ab = b - a;
+                    let t = ((p - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0);
+                    d.min(p.distance(a + ab * t))
+                });
+                let ink = ((1.5 - d).clamp(0.0, 1.0) * 255.0) as u8;
+                let alpha = ((2.8 - d).clamp(0.0, 1.0) * 255.0) as u8;
+                rgba.extend_from_slice(&[ink, ink, ink, alpha]);
+            }
+        }
+        egui::CustomCursorImage {
+            rgba: rgba.into(),
+            size: [CURSOR_SIDE as u16; 2],
+            hotspot,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // v334 (card t_d06cda58): modifier-key cursor registry — the ONE mapping home.
 //
 // The user ask: "modifier keys which actually do something in the window the

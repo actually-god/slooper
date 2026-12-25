@@ -813,8 +813,8 @@ new asset:
   roll's **vel** setting; with snap off the step is a sixteenth). Steps that
   already hold a same-pitch note are skipped, and dragging back over your own
   stroke adds nothing. Each new note sounds as it lands, and the whole stroke
-  is **one undo step**. The cursor turns into a pencil cell while Shift is
-  held. This replaces the old Shift-click range select — **Ctrl/Cmd** is the
+  is **one undo step**. The cursor turns into a pencil while the tool is on
+  (icon or Shift), and `Esc` in the focused roll turns the icon off. This replaces the old Shift-click range select — **Ctrl/Cmd** is the
   only select modifier now.
 - **Sweep-delete** — hold **Shift** and drag with the **right** button: every
   note the pointer crosses is deleted (the stroke is checked along the whole
@@ -834,7 +834,8 @@ new asset:
 - **Velocity curve draw** — the piano roll's icon row carries a **Velocity
   curve** toggle (lit = curve mode, unlit = bars; saved with your settings;
   hover says which mode is on). Right-click the row to hide the icon; hiding it
-  returns the lane to bars. In **curve** mode, drag across the lane to draw ONE freehand curve (a gold polyline while
+  or press `Esc` in the focused roll, to return the lane to bars. In **curve**
+  mode the pointer carries the icon's bars and curve; drag across the lane to draw ONE freehand curve (a gold polyline while
   you drag); on release every bar under the stroke snaps to it — each bar's
   value is the curve's height at the bar's horizontal **midpoint**
   (start + length/2), interpolated between your drawn samples, rounded and
@@ -1247,7 +1248,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl` + `Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl` + `Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
-| `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (the focused piano roll clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
+| `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off Paint notes, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
 | `Ctrl+C` | copy the selection (or the selected rack asset) |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` with the pointer on the **automation curve canvas** | copy / cut / paste the selected **node** (paste lands at the pointer; the last node never leaves via cut). They never touch the grid clips behind the window |
