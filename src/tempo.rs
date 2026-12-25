@@ -541,6 +541,20 @@ impl CompiledMap {
         }
     }
 
+    /// v1340: the first sample [`Self::bar_beat`] reads as 0-based `bar`
+    /// (the inverse of the read-out, on the ruler's exact bar line).
+    pub fn bar_start(&self, bar: u32) -> u64 {
+        let k = self
+            .secs
+            .partition_point(|c| c.start_bar <= bar)
+            .saturating_sub(1);
+        let c = &self.secs[k];
+        let bar_len = c.num as f64 * c.beat_q * c.spq_grid;
+        let s = (c.start_s_f + bar.saturating_sub(c.start_bar) as f64 * bar_len).ceil() as u64;
+        // Float error can leave `ceil` a hair short of the line.
+        s + u64::from(self.bar_beat(s).bar < bar)
+    }
+
     // ---- integer-bar law ------------------------------------------------
 
     #[cfg(test)]
