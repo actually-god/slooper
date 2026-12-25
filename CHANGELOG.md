@@ -8,6 +8,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Application icon.** A wireframe sloop replaces the plain slate square, with
+  a simplified version at small Windows sizes.
 - **Bar 1 time section marker.** Every project shows the tempo and time
   signature at bar 1 on the ruler. Click it to edit the tempo and beats; it
   cannot be removed.
