@@ -4272,14 +4272,52 @@ fn echo_smap_full() -> String {
 }
 const AUTO_SEG_ECHO: &str = "automation: segment into node #";
 
+mod startup;
+pub use startup::Startup;
+
+/// The sole pre-App rack scan (v225). Runs on the startup worker for
+/// native launches, synchronously for programmatic construction.
+fn boot_rack(cfg: &Config) -> Vec<RackFolder> {
+    // Bundled 808 pack: seed it into the app data dir. v28: the default
+    // rack folder is the SAMPLES ROOT (the pack's parent), so every pack
+    // installed under it shows up as its own sub-folder group, takes
+    // record into the primary folder root, and every 808 voice is still
+    // one drag away (under "808").
+    crate::samples808::seed_pack();
+    // v81 (TS-010): the pack sounds pre-armed as the "808-Kit" drum-kit
+    // preset — content-diff seeded into data_dir()/drum-kits (a drifted
+    // user copy is kept as .bak, never silently discarded).
+    crate::samples808::seed_stock_kit();
+    let mut rack: Vec<RackFolder> = cfg
+        .rack_folders
+        .iter()
+        .map(|p| RackFolder::new(p.clone()))
+        .collect();
+    if rack.is_empty() {
+        rack.push(RackFolder::new(
+            crate::samples808::samples_root()
+                .to_string_lossy()
+                .into_owned(),
+        ));
+    }
+    for f in rack.iter_mut() {
+        f.rescan();
+    }
+    rack
+}
+
 impl App {
     pub fn new(backend: Backend) -> Self {
+        Self::from_prepared(backend, startup::Prepared::load())
+    }
+
+    fn from_prepared(backend: Backend, boot: startup::Prepared) -> Self {
+        let startup::Prepared { mut cfg, rack, fx_dir, effects, synth_dir, synths } = boot;
         // v34 R10: export-status channel for the off-thread render.
         let (__se_tx, __se_rx) = std::sync::mpsc::channel();
         // v322 (card t_f69fcfb4): Enable-action result channel (off-thread
         // pactl, same idiom as the export worker).
         let (__io_tx, __io_rx) = std::sync::mpsc::channel();
-        let mut cfg = Config::load();
         // v164 (card t_0c73850c): publish the saved EDO tuning into the
         // live atomic before anything can read it — the engine feeds, the
         // script host callback and the Settings widgets all read this ONE
@@ -4311,16 +4349,8 @@ impl App {
         crate::tune::set_pack_bindings(cfg.edo_packs.clone());
         let edo_pack_note = edo_scan.errors.join("; ");
         let edo_pack_infos = edo_scan.packs;
-        // Effects framework: open (creating/seeding when needed) the folder
-        // and compile+load every script; chains rebuild once the engine
-        // sample rate is known (Evt::Ready).
-        let fx_dir = fx::prepare_effects_dir(if cfg.fx_dir.trim().is_empty() {
-            None
-        } else {
-            Some(cfg.fx_dir.trim())
-        });
         let mut fx_registry = fx::Registry::open(fx_dir.clone());
-        fx_registry.rescan();
+        fx_registry.install(effects);
         // Mixer chain rows from the saved config (scripts materialize at
         // rebuild; plugins open later, once the engine sample rate is known).
         let chain_cfg = cfg.chain();
@@ -4384,31 +4414,6 @@ impl App {
         } else {
             Some((cfg.ports_in.clone(), saved_outs))
         };
-        // Bundled 808 pack: seed it into the app data dir. v28: the default
-        // rack folder is the SAMPLES ROOT (the pack's parent), so every pack
-        // installed under it shows up as its own sub-folder group, takes
-        // record into the primary folder root, and every 808 voice is still
-        // one drag away (under "808").
-        crate::samples808::seed_pack();
-        // v81 (TS-010): the pack sounds pre-armed as the "808-Kit" drum-kit
-        // preset — content-diff seeded into data_dir()/drum-kits (a drifted
-        // user copy is kept as .bak, never silently discarded).
-        crate::samples808::seed_stock_kit();
-        let mut rack: Vec<RackFolder> = cfg
-            .rack_folders
-            .iter()
-            .map(|p| RackFolder::new(p.clone()))
-            .collect();
-        if rack.is_empty() {
-            rack.push(RackFolder::new(
-                crate::samples808::samples_root()
-                    .to_string_lossy()
-                    .into_owned(),
-            ));
-        }
-        for f in rack.iter_mut() {
-            f.rescan();
-        }
         let sub_idx = |v: u32| SUBDIVISIONS.iter().position(|(c, _)| *c == v).unwrap_or(3);
         // v391 (custom snap fractions 2/4): the shared preset list is
         // normalized ONCE here (the stored law), and every saved custom
@@ -4416,7 +4421,7 @@ impl App {
         // member (deleted, hand-edited, out of range) falls back to the
         // built-in row instead of dangling.
         let snap_presets = normalize_snap_presets(&cfg.snap_custom_presets);
-        let synth_registry = synth::Registry::open(synth::default_dir());
+        let synth_registry = synth::Registry::from_prepared(synth_dir, synths);
         let mut track_synth: Vec<Option<String>> = Vec::with_capacity(MAX_LOOPS);
         let mut track_synth_params: Vec<Vec<f32>> = Vec::with_capacity(MAX_LOOPS);
         let mut track_synth_inst: Vec<Option<Arc<SynthHandle>>> = Vec::with_capacity(MAX_LOOPS);

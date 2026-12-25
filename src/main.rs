@@ -160,7 +160,7 @@ fn main() -> eframe::Result {
     let out = eframe::run_native(
         "slooper",
         options,
-        Box::new(move |_cc| Ok(Box::new(slooper::ui::App::new(backend)))),
+        Box::new(move |_cc| Ok(Box::new(slooper::ui::Startup::new(backend)))),
     );
     #[cfg(unix)]
     slooper::hush_vendor_exit_trap();
