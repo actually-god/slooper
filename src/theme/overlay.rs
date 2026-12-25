@@ -1701,6 +1701,8 @@ pub struct BindCtx<'a> {
     /// The FIRST anchor's resolved track (the `source: "anchor"` text
     /// label copy rides it; None = no track surface this iteration).
     pub anchor_track: Option<u16>,
+    /// v1291: that surface's width, the room a track's name has.
+    pub anchor_w: f32,
     /// Skin-seam context (None for overlay elements).
     pub seam: Option<SeamVars>,
 }
@@ -2227,6 +2229,9 @@ pub struct OverlayFrame<'a> {
     /// Paint-time label copies for `source: "anchor"` text (track surfaces
     /// only); None = those prims drop (row-18 shape).
     pub labels: Option<&'a [String]>,
+    /// v1291: the short spelling of each track (its name cut short, or
+    /// "T3") for the cable labels; an absent entry reads "T3".
+    pub tags: &'a [String],
     /// Visible base text/control footprints to exclude from L2 paint.
     /// The resolver's protected-name check (row 19) is independent.
     pub protected: &'a [Rect],
@@ -2543,6 +2548,25 @@ fn flush_edge_labels(frame: &OverlayFrame, stats: &mut PaintStats) {
     }
 }
 
+/// v1291: a track label cut with "…" to the surface it is anchored on. The
+/// longest default label always fits, so only a user's name is ever cut.
+pub(super) fn anchor_label(
+    p: &egui::Painter,
+    text: &str,
+    fid: egui::FontId,
+    color: Color32,
+    surface_w: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let longest = format!("Track {}", crate::audio::MAX_LOOPS);
+    let floor = p.layout_no_wrap(longest, fid.clone(), color).size().x;
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(fid, color),
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(surface_w.max(floor));
+    p.layout_job(job)
+}
+
 /// v383: label plate padding (pt) and the minimum gap kept between two
 /// placed labels' plates.
 const LABEL_PAD_X: f32 = 4.0;
@@ -2564,10 +2588,14 @@ fn edge_is_hot(vm: &OverlayVm, src: u16, dst: u16) -> bool {
     end_hot(src) || end_hot(dst)
 }
 
-/// v383: the cable's label text. Track ids read 1-based (T3 = track 3 —
-/// the same numbering the SC / Route popups and status echoes use).
+/// v383: the cable's label text. v1291: each end reads as the popups and
+/// badges spell it (the track's short name, else 1-based "T3").
 fn edge_label_text(frame: &OverlayFrame, src: u16, dst: u16, kind: u8) -> Option<String> {
-    let ends = format!("T{} -> T{}", src as u32 + 1, dst as u32 + 1);
+    let end = |t: u16| match frame.tags.get(usize::from(t)) {
+        Some(tag) => std::borrow::Cow::Borrowed(tag.as_str()),
+        None => std::borrow::Cow::Owned(format!("T{}", u32::from(t) + 1)),
+    };
+    let ends = format!("{} -> {}", end(src), end(dst));
     match kind {
         EDGE_KIND_SC => Some(format!("SC {ends}")),
         EDGE_KIND_ROUTE => Some(ends),
@@ -2658,6 +2686,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             anchor_k: [1.0, 1.0],
             anchor_kc: [1.0, 1.0],
             anchor_track: None,
+            anchor_w: 0.0,
             seam: None,
         };
         // when (visibility)
@@ -2728,6 +2757,7 @@ fn paint_element(frame: &OverlayFrame, el: &Element, stats: &mut PaintStats) {
             }
             if i == 0 {
                 ctx.anchor_track = track;
+                ctx.anchor_w = r.width();
             }
             if n_rects < 2 {
                 rects_a[n_rects] = r;
@@ -3078,7 +3108,11 @@ fn paint_prim(
                 }
             };
             let fid = egui::FontId::proportional(*size);
-            let galley = p.layout_no_wrap(content.to_owned(), fid, col);
+            let galley = if *source == TextSource::Anchor {
+                anchor_label(p, content, fid, col, ctx.anchor_w)
+            } else {
+                p.layout_no_wrap(content.to_owned(), fid, col)
+            };
             // v383: align + plate apply to literal/anchor text too (the
             // default TopLeft / no plate is the v331 paint, byte-equal).
             let origin = Pos2::new(px as f32, py as f32);
@@ -3463,6 +3497,7 @@ pub fn skin_paint(
         anchor_k: [1.0, 1.0],
         anchor_kc: [1.0, 1.0],
         anchor_track: None,
+        anchor_w: 0.0,
         seam: Some(sv),
     };
     let mut p = ctx.layer_painter(host.layer);
@@ -3558,6 +3593,7 @@ pub fn skin_paint(
             vm: &empty,
             geom,
             labels: None,
+            tags: &[],
             protected: &[],
             edge_slots: &[],
             mixer_win: None, master_win: None, params_win: None,

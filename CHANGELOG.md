@@ -46,6 +46,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   While Paint is on, dragging with the right button deletes every clip the
   pointer crosses, as one undo step (the assets stay in the rack).
 
+- **Track names in routing.** The Route list, the Route badge and its hover,
+  the patch-cable chooser, and themed cable and track labels show a track's
+  name. Long names are cut short where space is tight.
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start
   or end of a note: slooper measures each recording's edges and fades over
@@ -132,12 +135,31 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **The FM synth's sub now sounds an octave below the note.** It used to add a
   buzzy tone at the note's own pitch, plus a DC offset. Projects that use
   **fm** with **sub** above 0 (the default is 0.2) will sound different.
+- **Previews play through every selected track.** Piano keys, sampler-map keys,
+  MIDI assets and the piano roll's preview now follow the whole track selection,
+  including Ctrl+A and more than 12 tracks. Going back to one track no longer
+  leaves previews on the old selection, and a sampler key no longer replaces the
+  preview route you picked.
+
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
+- **Parametric EQ controls no longer overlap.** Knob captions, graph labels and
+  the pointer's frequency readout each keep their own space, and the window
+  stops shrinking before controls would be cut off.
+- **Parametric EQ controls stay put.** Changing a node's type, switching bands
+  or changing values no longer shifts the buttons and knobs. A filter type
+  without gain leaves its gain slot empty, marked "gain —".
+- **Parametric EQ gain scale is even and labeled.** The graph now runs from
+  +30 to −30 dB in equal steps with 0 dB in the middle, every gridline is
+  labeled, and the analyser's right-hand scale reads in dBFS. Gains below
+  −30 dB are kept and draw on the bottom edge.
 - **Every effect with its sidechain on can pick its own sources.** The
   per-effect part of the mixer's **SC** popup and the cable chooser now lists
   ducked effects, Delay and Vocoder. An effect with its sidechain off is no
   longer listed; its saved picks are kept.
+- **Live input is heard through every selected track.** With several tracks
+  selected (Ctrl- or Shift-click), monitoring used to follow just one. Each
+  selected track now passes the input through its own gain, effects and pan.
 - **Escape dismisses right-click menus and dialogs without moving the pointer.**
   One press dismisses one surface. The reserved F9 shortcut and an alternate
   mixer-layout binding also work while the piano roll has focus.
