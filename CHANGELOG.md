@@ -145,6 +145,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The bar.beat position follows time sections.** After a section with its own
+  tempo or time signature, the top-bar readout kept counting in the first
+  section's grid and disagreed with the ruler. MCP `transport.get` and the
+  `bar` seek of `transport.set` follow the sections too.
 - **The FM synth's mod index now sets the modulation depth.** It used to be
   scaled down by pitch and sample rate, so the modulator was barely audible.
   **This changes how existing `fm` patches sound**, including the default
