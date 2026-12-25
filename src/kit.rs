@@ -826,6 +826,15 @@ pub(crate) fn square_icon_toggle(
     response
 }
 
+/// v1370: the magnifier glyph for [`square_icon_toggle`] (the default fonts
+/// have none).
+pub(crate) fn paint_search_glyph(p: &Painter, r: Rect, s: Stroke) {
+    let u = r.height() / 18.0;
+    let c = r.center() - egui::vec2(1.5, 1.5) * u;
+    p.circle_stroke(c, 4.0 * u, s);
+    p.line_segment([c + egui::vec2(2.8, 2.8) * u, c + egui::vec2(6.5, 6.5) * u], s);
+}
+
 /// v317 (card t_ec6abdf8): theme-resolve a fixed dark-tuned TONE so it
 /// clears law 8's 3:1 floor on a LIGHT surface. Dark visuals return `tone`
 /// UNCHANGED (law 9: the dark palette is byte-identical, including its known

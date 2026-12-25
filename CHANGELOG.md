@@ -12,6 +12,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   signature at bar 1 on the ruler. Click it to edit the tempo, beats and beat
   value (1/2, 1/4, 1/8 or 1/16); it cannot be removed. The beat value sets the
   grid, metronome and count-in, and is saved with the project.
+- **Asset rack search.** `Ctrl+F`, or the magnifier at the top of the rack,
+  filters the rows by name or sub-folder as you type. Matches inside collapsed folders
+  show, and `Esc` clears and closes the box.
 - **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
   a pencil and Velocity curve a crosshair with a curve, matching their toolbar
   icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
