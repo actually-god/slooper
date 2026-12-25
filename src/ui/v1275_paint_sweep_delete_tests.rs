@@ -79,19 +79,20 @@ fn v1275_right_click_without_drag_keeps_the_clip_menu() {
 }
 
 #[test]
-fn v1275_right_drag_with_paint_off_or_a_modifier_removes_nothing() {
+fn v1275_right_drag_with_paint_off_or_alt_removes_nothing() {
     let (mut app, ctx, sr) = v1275_app("v1275-off");
     let path = [v1252_at(&app, 0, 1.0), v1252_at(&app, 0, 3.4)];
     v1275_right_drag(&mut app, &ctx, &path);
     assert_eq!(v1252_starts(&app, 0, sr), [0.0, 1.5, 3.0], "Paint off");
     v1252_click_icon(&mut app, &ctx);
-    let shift = egui::Modifiers::SHIFT;
+    // Shift is its own sweep since v1311.
+    let alt = egui::Modifiers::ALT;
     let mut raw_press = btn(path[0], egui::PointerButton::Secondary, true);
     if let egui::Event::PointerButton { modifiers, .. } = &mut raw_press {
-        *modifiers = shift;
+        *modifiers = alt;
     }
-    frame_keys(&mut app, &ctx, vec![egui::Event::ModifiersChanged(shift), moved(path[0]), raw_press]);
+    frame_keys(&mut app, &ctx, vec![egui::Event::ModifiersChanged(alt), moved(path[0]), raw_press]);
     frame_keys(&mut app, &ctx, vec![moved(path[1])]);
     frame_keys(&mut app, &ctx, vec![btn(path[1], egui::PointerButton::Secondary, false)]);
-    assert_eq!(v1252_starts(&app, 0, sr), [0.0, 1.5, 3.0], "Shift held");
+    assert_eq!(v1252_starts(&app, 0, sr), [0.0, 1.5, 3.0], "Alt held");
 }

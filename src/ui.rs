@@ -9764,13 +9764,6 @@ impl App {
         self.sel_anchor = Some(id);
     }
 
-    /// Shift+click result: replace with the given range (sorted).
-    fn select_range(&mut self, ids: Vec<(usize, usize, usize)>) {
-        let mut ids = ids;
-        ids.sort();
-        self.sel_clips = ids;
-    }
-
     /// v94 (sc-1): is track `t` in the multi-track selection?
     fn is_track_sel(&self, t: usize) -> bool {
         self.track_sel.contains(&t)
@@ -9960,52 +9953,6 @@ impl App {
             if left.len() == 1 { "leaves" } else { "leave" },
             self.rec_group.len()
         );
-    }
-
-    /// v34 R18: the shift+click RUN anchored at `sel_anchor` and landing
-    /// on clip `hit` (whose start is `hit_pos`): every clip of the anchor's
-    /// TRACK whose span overlaps the [anchor..hit] window — across child
-    /// lanes, not just the clicked lane (the old code collapsed the run
-    /// whenever a child lane entered the click, which read as "shift+click
-    /// doesn't multi-select"). An anchor on another track extends the
-    /// existing selection with the hit clip instead of jumping.
-    fn lane_run_ids(&self, t: usize, hit: (usize, usize, usize)) -> Vec<(usize, usize, usize)> {
-        let anchor = match self.sel_anchor {
-            Some(a) => a,
-            None => return vec![hit],
-        };
-        if anchor.0 != t {
-            let mut ids = self.sel_clips.clone();
-            if !ids.contains(&hit) {
-                ids.push(hit);
-            }
-            ids.sort();
-            return ids;
-        }
-        let clip_at = |id: (usize, usize, usize)| -> Option<(u64, u64)> {
-            let c = self.arr.tracks[id.0].lanes.get(id.1)?.clips.get(id.2)?;
-            Some((c.pos, c.end(self.asset_len(c.asset))))
-        };
-        let (Some((ap, _)), Some((hp, _))) = (clip_at(anchor), clip_at(hit)) else {
-            return vec![hit];
-        };
-        let (lo, hi) = (ap.min(hp), ap.max(hp));
-        let mut ids: Vec<(usize, usize, usize)> = self.arr.tracks[t]
-            .lanes
-            .iter()
-            .enumerate()
-            .flat_map(|(kk, lane)| lane.clips.iter().enumerate().map(move |(ci, _c)| (kk, ci)))
-            .filter(|(kk, ci)| {
-                let c = &self.arr.tracks[t].lanes[*kk].clips[*ci];
-                c.pos <= hi && c.end(self.asset_len(c.asset)) >= lo
-            })
-            .map(|(kk, ci)| (t, kk, ci))
-            .collect();
-        if !ids.contains(&hit) {
-            ids.push(hit);
-        }
-        ids.sort();
-        ids
     }
 
     /// v291 (MCP clips.trim): the edge-resize math of the grid's drag gesture,
@@ -10788,7 +10735,9 @@ impl App {
 
     /// v1252: grow the run of slots back to back until it covers `at`, in
     /// either direction. Occupied slots are skipped, never stacked on.
-    fn paint_extend(&mut self, at: u64) {
+    /// v1310: with `lay` false (Shift is up) nothing is placed and the run
+    /// moves with the pointer, so resuming does not back-fill the gap.
+    fn paint_extend(&mut self, at: u64, lay: bool) {
         let Some(mut s) = self.paint_stroke.take() else { return };
         let mut changed = false;
         for _ in 0..PAINT_STROKE_MAX {
@@ -10797,7 +10746,11 @@ impl App {
                 break;
             }
             s.hi = next;
-            changed |= self.paint_one(&mut s, next);
+            if lay {
+                changed |= self.paint_one(&mut s, next);
+            } else {
+                s.lo = next;
+            }
         }
         for _ in 0..PAINT_STROKE_MAX {
             if at >= s.lo || s.lo < s.len {
@@ -10805,7 +10758,11 @@ impl App {
             }
             let prev = self.paint_line(s.lo - s.len, false);
             s.lo = prev;
-            changed |= self.paint_one(&mut s, prev);
+            if lay {
+                changed |= self.paint_one(&mut s, prev);
+            } else {
+                s.hi = prev;
+            }
         }
         if changed {
             self.paint_commit(&s);
@@ -44515,9 +44472,12 @@ fn lane_row(
     // v64: the MIDI half of that promise is now real too — dbl-click a
     // MIDI clip and the piano roll opens/retargets on that clip's asset.
     // v1252: an armed Paint tool owns unmodified primary gestures on lanes;
-    // Ctrl/Shift and RMB keep their usual meaning (the roll's rule).
+    // v1310: holding Shift is the same tool without arming it (the roll's
+    // rule). Ctrl/Alt and RMB keep their usual meaning.
+    let mods = ui.input(|i| i.modifiers);
+    let shift_tool = mods.shift && !mods.command && !mods.alt;
     let painting =
-        app.asset_paint && app.paint_asset().is_some() && ui.input(|i| i.modifiers.is_none());
+        (shift_tool || (app.asset_paint && mods.is_none())) && app.paint_asset().is_some();
     if resp.double_clicked() && !painting {
         let pt = ui
             .input(|i| i.pointer.interact_pos())
@@ -45152,6 +45112,26 @@ fn lane_row(
         && !app.scrub_drag
         && app.paint_stroke.is_none()
         && app.paint_erase.is_none();
+    // v1311: Shift+right button sweep-deletes from the press, Paint off or on.
+    // The press comes from the events: a tap can release in the same frame.
+    if shift_tool && no_gesture && (resp.is_pointer_button_down_on() || resp.secondary_clicked()) {
+        let press = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton {
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    pos,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(pt) = press.filter(|p| rect.contains(*p)) {
+            egui::Popup::close_all(ui.ctx());
+            app.grid_menu_anchor = None;
+            app.paint_erase = Some(paint_erase::PaintErase::shift(pt));
+        }
+    }
     // v1275: an armed Paint tool also owns the unmodified right DRAG (sweep
     // delete); it needs no picked asset. A plain click still opens the menu.
     if app.asset_paint
@@ -45174,7 +45154,8 @@ fn lane_row(
     if app.paint_stroke.is_some_and(|s| s.t == t && s.k == k) {
         if let Some(pt) = resp.interact_pointer_pos() {
             let x = pt.x.clamp(rect.min.x, rect.max.x);
-            app.paint_extend(s_at(x0, x, sr, px));
+            let lay = app.asset_paint || ui.input(|i| i.modifiers.shift);
+            app.paint_extend(s_at(x0, x, sr, px), lay);
         }
         ui.ctx().set_cursor_icon(ROLL_PAINT_CURSOR);
     } else if no_gesture && primary_down_here && painting {
@@ -45188,7 +45169,6 @@ fn lane_row(
         if let Some(pt) = resp.interact_pointer_pos() {
             if rect.contains(pt) {
                 app.last_click_track = Some(t);
-                let mods = ui.input(|i| i.modifiers);
                 let pos = s_at(x0, pt.x, sr, px);
                 // v34 R13: a NODE DOT beats every clip gesture — the dot
                 // is what the user sees under the pointer, even when it
@@ -45223,8 +45203,6 @@ fn lane_row(
                     let id = (t, k, ci);
                     if mods.command {
                         app.select_toggle(id);
-                    } else if mods.shift && app.sel_anchor.is_some() {
-                        app.select_range(app.lane_run_ids(t, id));
                     } else if !app.is_sel(id) {
                         app.select_one(id);
                     }
@@ -45249,13 +45227,6 @@ fn lane_row(
                             {
                                 if mods.command {
                                     app.select_toggle(id);
-                                } else if mods.shift && app.sel_anchor.is_some() {
-                                    // Shift+press: the run from the anchor clip
-                                    // to this one, inclusive — v34 R18: across
-                                    // the track's child lanes too, not just the
-                                    // clicked lane.
-                                    let ids = app.lane_run_ids(t, id);
-                                    app.select_range(ids);
                                 } else if !app.is_sel(id) {
                                     app.select_one(id);
                                 }
@@ -45513,10 +45484,12 @@ fn lane_row(
     // node) inserts a node at the pointer; RMB on a node deletes it;
     // the wheel over a node bends its curvature (and is consumed so the
     // scroll area never scrolls instead).
+    let shift_erase = app.paint_erase.is_some_and(|s| s.owns_click());
     if app.auto_node.is_none()
         && app.drag_clip.is_none()
         && app.clip_resize.is_none()
         && app.marquee.is_none()
+        && !shift_erase
     {
         if let Some(hp) = hover_pt {
             for (ci, (c, _)) in clips.iter().enumerate() {
@@ -45605,7 +45578,7 @@ fn lane_row(
     // v20 R4: freeze WHERE the right-press landed (per lane) the moment it
     // happens; the menu content stays anchored to that point while the
     // overlay tracks the pointer. Cleared when no menu is open anymore.
-    if resp.secondary_clicked() {
+    if resp.secondary_clicked() && !shift_erase {
         // The PRESS point (not where the pointer sits at release): this is
         // the spot the menu content must stay anchored to.
         let press = ui
@@ -45633,9 +45606,11 @@ fn lane_row(
     {
         app.grid_menu_anchor = None;
     }
-    resp.clone().context_menu(|ui| {
-        grid_context_menu(ui, app, t, k, &clips, rect, x0, sr, px);
-    });
+    if !shift_erase {
+        resp.clone().context_menu(|ui| {
+            grid_context_menu(ui, app, t, k, &clips, rect, x0, sr, px);
+        });
+    }
 }
 
 /// v105 (pb-3, spec docs/SAMPLER-PITCH.md § 4): Ramer–Douglas–Peucker
@@ -48973,7 +48948,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             if ui
                 .checkbox(&mut app.midi_live, "live MIDI input to synths")
                 .on_hover_text(
-                    "When on (default), your MIDI keyboard plays the SELECTED track's \
+                    "When on (default), your MIDI keyboard plays every SELECTED track's \
                      synth live — with the transport stopped too — and any track armed \
                      for MIDI recording monitors while you play. Messages bound to a \
                      control (binding/value bind) stay pure control traffic and never \
@@ -56767,13 +56742,12 @@ mod tests {
         assert!(app.sel_clips.len() == 1, "ctrl+click again toggles it out");
         click_mod(&mut app, &ctx, rects[2].center(), egui::Modifiers::COMMAND);
 
-        // AC8.2 shift+click selects the same-lane run from the anchor.
+        // AC8.2 v1310 CONTRACT CHANGE: Shift+click no longer range-selects.
+        // Shift paints, and an occupied spot takes no copy.
+        let before = app.arr.tracks[0].lanes[0].clips.clone();
         click_mod(&mut app, &ctx, rects[0].center(), egui::Modifiers::SHIFT);
-        assert_eq!(
-            app.sel_clips.len(),
-            3,
-            "shift+click extends to the whole run"
-        );
+        assert!(app.sel_clips.is_empty(), "no run select: {:?}", app.sel_clips);
+        assert_eq!(app.arr.tracks[0].lanes[0].clips, before);
 
         // AC8.3 dragging a box on the empty lane area selects every clip
         // it intersects.
@@ -72105,9 +72079,8 @@ mod tests {
         assert!(app.sel_clips.contains(&(0, 0, 1)), "clicked clip stays in");
     }
 
-    /// v34 R18: the shift+click run spans the track's CHILD lanes too —
-    /// the old code collapsed the whole run to one clip the moment the
-    /// clicked clip lived on a different lane.
+    /// v1310 (was v34 R18's run select): Shift+click on a child-lane clip
+    /// does not extend a run from the anchor.
     #[test]
     fn v34_shift_click_run_spans_child_lanes() {
         let mut app = headless_app("v34shiftrun");
@@ -72157,17 +72130,11 @@ mod tests {
         assert_eq!(app.sel_clips, vec![(0, 0, 0)], "anchor set");
         // Shift+click the child-lane clip sitting at 120 k.
         click_mod(&mut app, &ctx, hit.center(), egui::Modifiers::SHIFT);
-        let want: std::collections::BTreeSet<(usize, usize, usize)> =
-            [(0, 0, 0), (0, 0, 1), (0, 0, 2), (0, 1, 0)]
-                .into_iter()
-                .collect();
-        let got: std::collections::BTreeSet<(usize, usize, usize)> =
-            app.sel_clips.iter().copied().collect();
-        assert_eq!(got, want, "run spans lanes: {:?}", app.sel_clips);
+        assert!(app.sel_clips.is_empty(), "no run select: {:?}", app.sel_clips);
     }
 
-    /// v34 R18: shift+click anchored on ANOTHER track extends the
-    /// selection instead of wiping it.
+    /// v1310 (was v34 R18): Shift+click on another track no longer extends
+    /// the selection (Ctrl+click does).
     #[test]
     fn v34_shift_click_across_tracks_extends() {
         let mut app = headless_app("v34shifttrk");
@@ -72204,12 +72171,7 @@ mod tests {
         assert_eq!(app.sel_clips, vec![(0, 0, 0)]);
         let hit = rects[1].center();
         click_mod(&mut app, &ctx, hit, egui::Modifiers::SHIFT);
-        assert_eq!(
-            app.sel_clips.len(),
-            2,
-            "shift+click on another track ADDS (never wipes): {:?}",
-            app.sel_clips
-        );
+        assert!(app.sel_clips.is_empty(), "no extend: {:?}", app.sel_clips);
     }
 
     /// v34 R17: the clip menu moves to an EXPLICIT lane of the target
@@ -77954,6 +77916,8 @@ mod tests {
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
+    include!("ui/v1310_shift_paint_tests.rs");
+    include!("ui/v1311_shift_erase_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");

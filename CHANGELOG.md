@@ -41,6 +41,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   occupied spots are skipped, one drag is one undo step, and Esc turns it off.
   While Paint is on, dragging with the right button deletes every clip the
   pointer crosses, as one undo step (the assets stay in the rack).
+- **Shift delete in the arranger.** Hold Shift and right-click a clip to delete
+  it, or right-drag to delete every clip you cross as one undo step. It works
+  with Paint on or off and keeps the assets in the rack.
+- **Shift paint in the arranger.** With a rack asset selected, hold Shift and
+  drag along a lane to place copies without turning Paint on. This replaces
+  Shift+click range selection of clips; Ctrl+click still selects several.
 
 - **Track names in routing.** The Route list, the Route badge and its hover,
   the patch-cable chooser, and themed cable and track labels show a track's
@@ -169,6 +175,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Live input is heard through every selected track.** With several tracks
   selected (Ctrl- or Shift-click), monitoring used to follow just one. Each
   selected track now passes the input through its own gain, effects and pan.
+- **A MIDI keyboard plays every selected track.** With several tracks selected,
+  live notes used to reach just one. Releases, pedals and the wheel follow a held
+  key to the tracks it started on, so changing the selection leaves no hung notes.
 - **Escape dismisses right-click menus and dialogs without moving the pointer.**
   One press dismisses one surface. The reserved F9 shortcut and an alternate
   mixer-layout binding also work while the piano roll has focus.
