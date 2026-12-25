@@ -3178,9 +3178,6 @@ pub struct App {
     /// `t * MAX_LOOPS + s` (linear amplitude). Mirrors the engine `sc_recv`
     /// atomics; only non-unity entries persist (sparse config save).
     sc_recv_gain: [f32; MAX_LOOPS * MAX_LOOPS],
-    /// Last track selection propagated to the audio engine (input
-    /// monitoring follows the selected track's chain/gain/pan).
-    sel_sent: usize,
     levels_dirty: bool,
 
     // --- DAW state ---
@@ -3209,6 +3206,10 @@ pub struct App {
     /// v910: cached "Track N" overlay label copies, rebuilt only when the
     /// track count changes (was rebuilt every frame).
     theme_labels: Vec<String>,
+    /// v1291: the cable labels' short spellings, and the names both label
+    /// lists were built from (a rename, undo or load rebuilds them).
+    theme_tags: Vec<String>,
+    theme_names: Vec<Option<String>>,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
     /// below) vs. park at the project end.
     loop_tl: bool,
@@ -3548,9 +3549,12 @@ pub struct App {
     /// (piano-roll "preview through track" — a SET since sc-2: previewing
     /// a multi-selection finally sounds the keying partner, which is how
     /// sidechain ducking becomes audible in preview). Empty = the default
-    /// synth script. A multi-selection pushes itself here via the v94
-    /// click seam; the piano-roll picker edits it with toggle rows.
+    /// synth script. This is the picker's persisted set; a multi-selection
+    /// overrides it without rewriting it (see [`App::preview_route`]).
     preview_tracks: Vec<usize>,
+    /// v1307: the picker was used since the last selection change, so it
+    /// outranks a multi-selection.
+    preview_picked: bool,
     /// Piano-roll note clipboard (Ctrl+C/V while the roll has focus).
     roll_clip: Option<Vec<crate::midipat::Note>>,
     /// v630 (card t_1b939db9): the automation manager's NODE clipboard —
@@ -4527,7 +4531,6 @@ impl App {
             cable_drag: None,
             cable_choose: None,
             sc_recv_gain,
-            sel_sent: usize::MAX,
             levels_dirty: false,
             // v68: mix-page session state (see the `mixer_view` field).
             mix_geom: MixGeom::default(),
@@ -4538,6 +4541,8 @@ impl App {
             n_tracks: cfg.n_tracks.clamp(1, MAX_LOOPS),
             theme_vm_builds: 0,
             theme_labels: Vec::new(),
+            theme_tags: Vec::new(),
+            theme_names: Vec::new(),
             loop_tl: cfg.loop_tl,
             loop_mode: cfg.loop_mode.min(2),
             loop_area: (cfg.loop_area_start, cfg.loop_area_end),
@@ -4679,6 +4684,7 @@ impl App {
             preview_enabled: cfg.preview_on,
             preview_secs: cfg.preview_secs.max(0.0).to_string(),
             preview_tracks: preview_set_from_cfg(&cfg),
+            preview_picked: false,
             roll_clip: None,
             auto_clip: None,
             snap_on: cfg.snap_on,
@@ -9669,6 +9675,7 @@ impl App {
             return;
         }
         self.track_sel = (0..n).collect();
+        self.preview_picked = false;
         // `selected` is already < n_tracks (App invariant) and a member.
         self.status = format!("selected all {n} track(s)");
     }
@@ -9789,6 +9796,7 @@ impl App {
         self.track_sel = vec![t];
         self.track_sel_anchor = t;
         self.last_click_track = Some(t);
+        self.preview_picked = false;
     }
 
     /// v94 (sc-1): the ONE handler for track-row clicks — the mixer dock
@@ -9852,16 +9860,8 @@ impl App {
             self.select_track_plain(t);
             self.status = format!("{} selected", self.trk_phrase(t));
         }
-        // v96 (sc-2): a MULTI-selection IS the preview route — the user
-        // story ("sidechain appears not to work in preview") is select
-        // source+target, hit preview, HEAR the duck. A single selection
-        // deliberately leaves the picker's set alone (decades-old
-        // single-track behavior, acceptance A2). Runtime-only: no
-        // save_config here — selection churn must not spam the file,
-        // and the picker stays the persisted authority.
-        if self.track_sel.len() >= 2 {
-            self.preview_tracks = self.track_sel.clone();
-        }
+        // v1307: the new selection drives previews again.
+        self.preview_picked = false;
     }
 
     /// v94: keep the set invariant when `n_tracks` changes (Settings seam)
@@ -11591,6 +11591,7 @@ impl App {
             "preview_tracks" => {
                 self.preview_tracks = preview_set_from_cfg(cfg);
                 self.preview_tracks.retain(|&t| t < self.n_tracks);
+                self.preview_picked = true;
             }
             "snap_on" => self.snap_on = cfg.snap_on,
             "auto_snap_on" => self.auto_snap_on = cfg.auto_snap_on,
@@ -18363,6 +18364,10 @@ impl App {
     /// The owning surface releases it: `roll_pass` on button-up or
     /// `sampler_map_inline` after the key-up tail.
     fn roll_key_hold(&mut self, note: u8) {
+        self.roll_key_hold_on(note, self.preview_route());
+    }
+
+    fn roll_key_hold_on(&mut self, note: u8, route: Vec<usize>) {
         if self.roll_hold == Some(note) {
             return; // same pitch already held
         }
@@ -18377,7 +18382,6 @@ impl App {
         }
         self.roll_hold = Some(note);
         let ev: Vec<crate::audio::MidiEv> = vec![(0, 3, 0, note, 100)];
-        let route = self.preview_route();
         if !route.is_empty() {
             // v96 (sc-2): held note on EVERY routed track — each through
             // its own headless copy, so source and target sustain together.
@@ -18422,13 +18426,18 @@ impl App {
         }
     }
 
-    /// v96 (sc-2): the live preview routing set — entries are clamped on
-    /// every track-count change, re-filtered here anyway so a stale
-    /// persisted index can only ever fall back to the default piano,
-    /// never route an audition onto a phantom track.
+    /// The live preview routing set: a selection of 2+ tracks (so a
+    /// sidechain pair sounds together), else the picker's set; the picker
+    /// also wins when used after the selection was made. Entries are
+    /// filtered so a stale persisted index can only ever fall back to the
+    /// default piano, never route an audition onto a phantom track.
     fn preview_route(&self) -> Vec<usize> {
-        self.preview_tracks
-            .iter()
+        let set = if self.track_sel.len() >= 2 && !self.preview_picked {
+            &self.track_sel
+        } else {
+            &self.preview_tracks
+        };
+        set.iter()
             .copied()
             .filter(|&t| t < self.n_tracks)
             .collect()
@@ -19681,6 +19690,11 @@ impl App {
                                 }
                             }
                         });
+                    if to_default || toggle.is_some() {
+                        // v1307: edit what the popup shows as ticked.
+                        self.preview_tracks = route;
+                        self.preview_picked = true;
+                    }
                     if to_default {
                         self.preview_tracks.clear();
                         self.save_config();
@@ -22979,11 +22993,18 @@ impl App {
             return;
         }
         self.smap_hold = Some(note);
-        // v96: faithful port of the old single-route force — a sampler-map
-        // key auditions through THAT sampler's track; the set collapses to
-        // it (the map being clicked belongs to that one track).
-        self.preview_tracks = vec![t];
-        self.roll_key_hold(note);
+        // A sampler-map key always sounds THAT sampler's track, joined by
+        // the preview route when 2+ tracks are selected (v1307).
+        let mut route = if self.track_sel.len() >= 2 {
+            self.preview_route()
+        } else {
+            Vec::new()
+        };
+        if !route.contains(&t) {
+            route.push(t);
+            route.sort_unstable();
+        }
+        self.roll_key_hold_on(note, route);
     }
 
     /// v56 R3: end a hold gesture, but let the note ring for a short tail
@@ -29987,10 +30008,9 @@ impl App {
             }
         }
 
-        if self.sel_sent != self.selected {
-            self.sel_sent = self.selected;
-            self.backend.cmd(Cmd::SetSelected(self.selected));
-        }
+        // v1306: the engine monitors the WHOLE selection (atomic stores).
+        let set = self.track_sel.iter().fold(0u128, |m, &t| m | (1u128 << t));
+        self.backend.engine.set_selection(self.selected, set);
 
         // Flush level / chain edits to the config once the pointer is up:
         // sliders fire per pixel and knobs per message.
@@ -30667,9 +30687,7 @@ impl App {
             let empty = crate::theme::overlay::OverlayVm::default();
             let vm = built.as_ref().unwrap_or(&empty);
             let n_lab = self.n_tracks.min(crate::audio::MAX_LOOPS);
-            if self.theme_labels.len() != n_lab {
-                self.theme_labels = (0..n_lab).map(|t| format!("Track {}", t + 1)).collect();
-            }
+            self.refresh_theme_labels(n_lab);
             let labels = &self.theme_labels;
             // v383: the per-effect SC cables' label copies — (src, dst,
             // effect name) per listening slot, the SAME `sc_slot_listeners`
@@ -30707,6 +30725,7 @@ impl App {
                     params: &vm.params,
                 },
                 labels: Some(labels),
+                tags: &self.theme_tags,
                 edge_slots: &edge_slots,
                 // v421: the mixer's own float window layer (see `covering_window_rects`).
                 mixer_win: Some(egui::Id::new(("sidewin", 3u8))),
@@ -30716,6 +30735,26 @@ impl App {
             });
             let _ = stats;
         }
+    }
+}
+
+impl App {
+    /// v1291: the theme's track label copies, rebuilt only when the track
+    /// count or a name changed (v910: no per-frame allocation).
+    fn refresh_theme_labels(&mut self, n: usize) {
+        let name = |arr: &Arrangement, t: usize| arr.tracks.get(t).and_then(|tr| tr.name.clone());
+        if self.theme_names.len() == n
+            && (0..n).all(|t| {
+                self.theme_names[t].as_deref()
+                    == self.arr.tracks.get(t).and_then(|tr| tr.name.as_deref())
+            })
+        {
+            return;
+        }
+        self.theme_names = (0..n).map(|t| name(&self.arr, t)).collect();
+        let labels = |form| (0..n).map(|t| self.arr.track_label(t, form).into_owned()).collect();
+        self.theme_labels = labels(LabelForm::Full);
+        self.theme_tags = labels(LabelForm::Compact);
     }
 }
 
@@ -36096,7 +36135,13 @@ fn win_min_size(app: &App, idx: usize) -> [f32; 2] {
     }
     match app.dyn_wins.get(idx.saturating_sub(4)).map(|w| &w.kind) {
         Some(DynKind::Chain(_) | DynKind::Synths(_)) => [240.0, 120.0],
-        Some(DynKind::Fx(_, _)) => [240.0, 140.0],
+        // v1309: a custom canvas with a floor keeps its window that large.
+        Some(DynKind::Fx(t, r)) => app
+            .fx_editor
+            .as_ref()
+            .filter(|e| (e.loop_i, e.slot) == (*t, *r))
+            .and_then(|e| e.min_canvas())
+            .map_or([240.0, 140.0], |m| [m.x + 26.0, m.y + 100.0]),
         Some(DynKind::Drums | DynKind::Synth(_)) => [80.0, NATIVE_SCROLL_WIN_MIN_H],
         _ => [80.0, 70.0],
     }
@@ -41176,20 +41221,12 @@ fn route_closes_cycle(app: &App, s: usize, d: usize) -> bool {
 
 /// One ordered destination list for the badge and hover. Tracks outside
 /// the visible track count still have stored routes and keep their IDs.
-fn route_destinations(app: &App, t: usize) -> impl Iterator<Item = String> {
-    app.trk_route_master[t].then(|| "Master".to_string()).into_iter()
-        .chain(mixer_track_ids(app.trk_route[t]))
-}
-
-fn mixer_track_ids(mut mask: u128) -> impl Iterator<Item = String> {
-    std::iter::from_fn(move || {
-        if mask == 0 {
-            return None;
-        }
-        let d = mask.trailing_zeros();
-        mask &= mask - 1;
-        Some(format!("T{}", d + 1))
-    })
+fn route_destinations(app: &App, t: usize, form: LabelForm) -> impl Iterator<Item = String> + '_ {
+    let mask = app.trk_route[t];
+    let tracks = (0..MAX_LOOPS)
+        .filter(move |d| mask & (1u128 << d) != 0)
+        .map(move |d| app.arr.track_label(d, form).into_owned());
+    app.trk_route_master[t].then(|| "Master".to_string()).into_iter().chain(tracks)
 }
 
 const ID_BADGE_OVERFLOW: char = '…';
@@ -41255,7 +41292,7 @@ fn route_badge(ui: &egui::Ui, app: &App, t: usize, width: f32) -> Option<egui::W
     if app.trk_route[t] == 0 {
         return Some(id_badge_galley(ui, "None".to_string()).into());
     }
-    Some(fit_id_badge(ui, route_destinations(app, t), width).into())
+    Some(fit_id_badge(ui, route_destinations(app, t, LabelForm::Compact), width).into())
 }
 
 /// v197 (MIX-RT-2): full destinations + the existing edit guidance.
@@ -41263,7 +41300,7 @@ fn route_hover(app: &App, t: usize) -> String {
     let where_ = match (app.trk_route_master[t], app.trk_route[t]) {
         (true, 0) => "master only (default)".to_string(),
         (false, 0) => "nowhere yet".to_string(),
-        _ => route_destinations(app, t).collect::<Vec<_>>().join(", "),
+        _ => route_destinations(app, t, LabelForm::Tag).collect::<Vec<_>>().join(", "),
     };
     format!(
         "route: sends to {where_} \u{b7} click to edit \u{b7} click toggles \
@@ -41310,7 +41347,11 @@ fn route_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
         if d == t {
             continue; // a track never routes to itself (§ 6.1)
         }
-        route_track_row(ui, app, t, d, &format!("Track {}", d + 1));
+        // v1291: cut to the sidechain popup's name column, so a long name
+        // never widens the list (the row's hover spells it out).
+        let full = app.arr.track_label(d, LabelForm::Full);
+        let label = fit_title(ui.ctx(), &full, 86.0, egui::TextStyle::Button);
+        route_track_row(ui, app, t, d, &label);
     }
 }
 
@@ -41324,25 +41365,23 @@ fn route_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, d: usize, label: 
     }
     let on = app.trk_route[t] & (1u128 << d) != 0;
     let cyc = route_closes_cycle(app, t, d);
+    let name = app.arr.track_label(d, LabelForm::Full);
     let hover = if cyc {
+        let mid = app.arr.track_label(d, LabelForm::Prose);
         format!(
-            "disabled: would create a cycle with track {} \u{b7} \
-             track {} already feeds this one (directly or through \
-             another bus)",
-            d + 1,
-            d + 1
+            "disabled: would create a cycle with {mid} \u{b7} \
+             {mid} already feeds this one (directly or through \
+             another bus)"
         )
     } else if on {
         format!(
-            "destination: Track {} \u{b7} currently ON \u{b7} click \
-             toggles \u{b7} Shift+click turns a run on",
-            d + 1
+            "destination: {name} \u{b7} currently ON \u{b7} click \
+             toggles \u{b7} Shift+click turns a run on"
         )
     } else {
         format!(
-            "destination: Track {} \u{b7} click toggles \u{b7} \
-             Shift+click turns a run on",
-            d + 1
+            "destination: {name} \u{b7} click toggles \u{b7} \
+             Shift+click turns a run on"
         )
     };
     let inner = ui.add_enabled_ui(!cyc, |ui| {
@@ -48808,7 +48847,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             if ui
                 .checkbox(&mut app.monitor_enabled, "live input monitoring")
                 .on_hover_text(
-                    "When on (default), the live input rides the SELECTED track's \
+                    "When on (default), the live input rides every SELECTED track's \
                      chain: gain × volume × effects × pan. Turn off to silence the \
                      input without touching any level — recording, playback and the \
                      meter are unaffected.",
@@ -63608,6 +63647,7 @@ mod tests {
                 anchor_k: [1.0, 1.0],
                 anchor_kc: [1.0, 1.0],
                 anchor_track: None,
+                anchor_w: 0.0,
                 seam: Some(sv),
             };
             match skin.chrome.as_ref().expect("plate has chrome") {
@@ -63657,6 +63697,7 @@ mod tests {
                 anchor_k: [1.0, 1.0],
                 anchor_kc: [1.0, 1.0],
                 anchor_track: None,
+                anchor_w: 0.0,
                 seam: Some(sv),
             };
             match crate::theme::overlay::eval_ex(ex, &ctxb).expect("tone evaluates") {
@@ -77801,14 +77842,17 @@ mod tests {
     include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1254_roll_toolbar_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
-    include!("ui/v1308_eq_fixed_slots_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
+    include!("ui/v1291_route_track_name_tests.rs");
     include!("ui/v1292_menu_track_name_tests.rs");
+    include!("ui/v1308_eq_fixed_slots_tests.rs");
+    include!("ui/v1309_eq_overlap_tests.rs");
+    include!("ui/v1314_eq_scale_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
@@ -92036,7 +92080,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.track_sel, vec![0, 2]);
         assert_eq!(
-            app.preview_tracks, vec![0, 2],
+            app.preview_route(), vec![0, 2],
             "multi-selection routes the preview to the whole set"
         );
         // And PREVIEW actually fans out — one voice per member track.
@@ -105895,7 +105939,7 @@ mod tests {
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
         let rp = v86_fn_region(prod, "fn route_track_row(");
         assert!(
-            rp.contains("would create a cycle with track {}"),
+            rp.contains("would create a cycle with {mid}"),
             "the disabled entry must explain itself (§ 6.2 tooltip law)"
         );
         assert!(rp.contains("add_enabled_ui(!cyc"), "cycle candidates are DISABLED, never hidden");
@@ -129620,6 +129664,7 @@ mod tests {
                         vm: &vm,
                         geom,
                         labels: None,
+                        tags: &[],
                         protected: &[],
                         edge_slots: &[],
                         mixer_win: None, master_win: None, params_win: None,
@@ -132168,6 +132213,7 @@ mod tests {
 
     // v670: Ctrl+A / Escape select matrix.
     include!("ui/v670_select_keys_tests.rs");
+    include!("ui/v1307_preview_selection_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
