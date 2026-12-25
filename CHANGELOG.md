@@ -175,6 +175,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Live input is heard through every selected track.** With several tracks
   selected (Ctrl- or Shift-click), monitoring used to follow just one. Each
   selected track now passes the input through its own gain, effects and pan.
+- **A MIDI keyboard plays every selected track.** With several tracks selected,
+  live notes used to reach just one. Releases, pedals and the wheel follow a held
+  key to the tracks it started on, so changing the selection leaves no hung notes.
 - **Escape dismisses right-click menus and dialogs without moving the pointer.**
   One press dismisses one surface. The reserved F9 shortcut and an alternate
   mixer-layout binding also work while the piano roll has focus.

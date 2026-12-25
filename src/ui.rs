@@ -48948,7 +48948,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             if ui
                 .checkbox(&mut app.midi_live, "live MIDI input to synths")
                 .on_hover_text(
-                    "When on (default), your MIDI keyboard plays the SELECTED track's \
+                    "When on (default), your MIDI keyboard plays every SELECTED track's \
                      synth live — with the transport stopped too — and any track armed \
                      for MIDI recording monitors while you play. Messages bound to a \
                      control (binding/value bind) stay pure control traffic and never \
