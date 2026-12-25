@@ -393,11 +393,11 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
 const ROLL_TOGGLES: &[Toggle<PianoRoll>] = &[Toggle {
     id: PAINT_NOTES,
     active: |roll| roll.toolbar_paint == Some(true),
-    active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click to turn off.",
+    active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click (or Esc) to turn off.",
 }, Toggle {
     id: VEL_CURVE,
     active: |roll| roll.toolbar_vel_curve,
-    active_help: "Velocity lane is in curve mode: drag across the lane to draw one freehand curve; on release every bar under the stroke snaps to its height at the bar's midpoint (only selected notes when a selection exists). One undo step per stroke. Click to return to bars.",
+    active_help: "Velocity lane is in curve mode: drag across the lane to draw one freehand curve; on release every bar under the stroke snaps to its height at the bar's midpoint (only selected notes when a selection exists). One undo step per stroke. Click (or Esc) to return to bars.",
 }];
 
 fn audition_target(app: &App) -> Option<(usize, &super::Asset)> {
@@ -567,13 +567,17 @@ fn paint_delete(p: &Painter, r: Rect, stroke: Stroke) {
 }
 
 fn paint_pencil(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_strokes(p, r, stroke, crate::kit::PENCIL_STROKES);
+}
+
+/// An icon whose strokes the tool cursor draws too (`kit::ToolCursor`).
+fn paint_strokes(p: &Painter, r: Rect, stroke: Stroke, lines: crate::kit::IconStrokes) {
     let c = r.center();
-    let at = |x, y| pos2(c.x + x, c.y + y);
-    let outline = [at(-5.0, 5.0), at(-4.0, 1.0), at(2.5, -5.5), at(5.5, -2.5), at(-1.0, 4.0), at(-5.0, 5.0)];
-    for edge in outline.windows(2) {
-        p.line_segment([edge[0], edge[1]], stroke);
+    for line in lines {
+        for edge in line.windows(2) {
+            p.line_segment([c + edge[0].into(), c + edge[1].into()], stroke);
+        }
     }
-    p.line_segment([at(0.5, -3.5), at(3.5, -0.5)], stroke);
 }
 
 fn paint_quantize(p: &Painter, r: Rect, stroke: Stroke) {
@@ -594,13 +598,7 @@ fn paint_quantize(p: &Painter, r: Rect, stroke: Stroke) {
 
 /// A paint brush: handle up-right, bristle tip down-left.
 fn paint_brush(p: &Painter, r: Rect, stroke: Stroke) {
-    let c = r.center();
-    let at = |x, y| pos2(c.x + x, c.y + y);
-    p.line_segment([at(6.0, -6.0), at(0.5, -0.5)], stroke);
-    let tip = [at(-1.5, -1.5), at(1.5, 1.5), at(-1.5, 4.5), at(-6.0, 6.0), at(-4.5, 1.5), at(-1.5, -1.5)];
-    for edge in tip.windows(2) {
-        p.line_segment([edge[0], edge[1]], stroke);
-    }
+    paint_strokes(p, r, stroke, crate::kit::BRUSH_STROKES);
 }
 
 fn toggle_paint_notes(roll: &mut PianoRoll) {
@@ -611,19 +609,11 @@ fn toggle_paint_notes(roll: &mut PianoRoll) {
 
 /// Three velocity bars under one freehand stroke.
 fn paint_vel_curve(p: &Painter, r: Rect, stroke: Stroke) {
-    let c = r.center();
-    let at = |x, y| pos2(c.x + x, c.y + y);
-    for (x, top) in [(-4.0, 1.0), (0.0, -1.0), (4.0, 1.0)] {
-        p.line_segment([at(x, 6.0), at(x, top)], stroke);
-    }
-    let curve = [at(-6.0, -1.0), at(-3.0, -4.0), at(0.0, -5.0), at(3.0, -4.0), at(6.0, -1.0)];
-    for edge in curve.windows(2) {
-        p.line_segment([edge[0], edge[1]], stroke);
-    }
+    paint_strokes(p, r, stroke, crate::kit::VEL_CURVE_STROKES);
 }
 
 /// Velocity curve is a saved preference; the roll only mirrors it for its icon.
-fn commit_vel_curve(app: &mut App, on: bool) {
+pub(super) fn commit_vel_curve(app: &mut App, on: bool) {
     app.vel_edit_mode = u8::from(on);
     app.save_config();
     app.status = if on {

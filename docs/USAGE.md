@@ -604,6 +604,8 @@ take. Press again (or stop the transport) and the take is written as a
 **`.mid` asset** into the recordings folder and placed as a clip at the
 playhead, exactly like an audio take — playable by the track's synth,
 editable in the [piano roll](#piano-roll), notes visible on the clip.
+With several tracks selected and **mid** ticked on each, one REC press records
+the same performance on every one of them.
 
 ## Instruments & synths
 
@@ -816,8 +818,8 @@ new asset:
   roll's **vel** setting; with snap off the step is a sixteenth). Steps that
   already hold a same-pitch note are skipped, and dragging back over your own
   stroke adds nothing. Each new note sounds as it lands, and the whole stroke
-  is **one undo step**. The cursor turns into a pencil cell while Shift is
-  held. This replaces the old Shift-click range select — **Ctrl/Cmd** is the
+  is **one undo step**. The cursor turns into a pencil while the tool is on
+  (icon or Shift), and `Esc` in the focused roll turns the icon off. This replaces the old Shift-click range select — **Ctrl/Cmd** is the
   only select modifier now.
 - **Sweep-delete** — hold **Shift** and drag with the **right** button: every
   note the pointer crosses is deleted (the stroke is checked along the whole
@@ -837,7 +839,8 @@ new asset:
 - **Velocity curve draw** — the piano roll's icon row carries a **Velocity
   curve** toggle (lit = curve mode, unlit = bars; saved with your settings;
   hover says which mode is on). Right-click the row to hide the icon; hiding it
-  returns the lane to bars. In **curve** mode, drag across the lane to draw ONE freehand curve (a gold polyline while
+  or press `Esc` in the focused roll, to return the lane to bars. In **curve**
+  mode the pointer carries the icon's bars and curve; drag across the lane to draw ONE freehand curve (a gold polyline while
   you drag); on release every bar under the stroke snaps to it — each bar's
   value is the curve's height at the bar's horizontal **midpoint**
   (start + length/2), interpolated between your drawn samples, rounded and
@@ -1250,14 +1253,14 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl` + `Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl` + `Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
-| `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (the focused piano roll clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
+| `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off Paint notes, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
 | `Ctrl+C` | copy the selection (or the selected rack asset) |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` with the pointer on the **automation curve canvas** | copy / cut / paste the selected **node** (paste lands at the pointer; the last node never leaves via cut). They never touch the grid clips behind the window |
 | `Ctrl+D` | duplicate the selection at the playhead (piano roll: the selected notes, placed right after the selection; automation canvas: the selected node, one snap unit later) |
 | `Ctrl+M` | merge the selected clips (one kind) into one new asset |
 | `Ctrl+K` | command palette — one box for every window, layout, settings category and command |
-| `Ctrl+F` | search the asset rack (also the rack's **search** button): shows the rack and filters its rows by name or sub-folder as you type, opening collapsed groups that match. `Esc` clears and closes |
+| `Ctrl+F` | search the asset rack (also the rack's magnifier button): shows the rack and filters its rows by name or sub-folder as you type, opening collapsed groups that match. `Esc` clears and closes |
 | `S` | split the selected clip(s) at the playhead (a rebindable slot row now — this is its default) |
 | `F9` | flip the mixer window between its strip and column layouts ([mixer layouts](#the-mixer-layouts-f9)) — the grid is never touched (fixed alias; the flip also has a rebindable binding row) |
 | `ArrowLeft` / `ArrowRight` | nudge the selection one snap unit earlier / later — selected grid clips (snap off = one sample), the focused piano roll's notes, or the automation curve's selected node while the pointer is over the canvas; **Shift** = one bar (a beat in the roll). Holding the key repeats; the group clamps together at the start (rebindable: *nudge …* rows under editing) |

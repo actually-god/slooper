@@ -75,6 +75,10 @@ fn click_text(app: &mut App, ctx: &egui::Context, want: &str) {
         .unwrap_or_else(|| panic!("'{want}' not painted: {all:?}"))
         .1
         .center();
+    click_at(app, ctx, p);
+}
+
+fn click_at(app: &mut App, ctx: &egui::Context, p: egui::Pos2) {
     let button = |pressed| egui::Event::PointerButton {
         pos: p,
         button: egui::PointerButton::Primary,
@@ -84,6 +88,50 @@ fn click_text(app: &mut App, ctx: &egui::Context, want: &str) {
     frame_keys(app, ctx, vec![egui::Event::PointerMoved(p), button(true)]);
     frame_keys(app, ctx, vec![button(false)]);
     frame_keys(app, ctx, vec![]);
+}
+
+/// Centre of the magnifier: the glyph circle right of the group toggle.
+fn magnifier(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 853.0),
+        )),
+        time: Some(super::tests::test_time()),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+    let shapes = std::mem::take(&mut out.shapes);
+    out.textures_delta.clear();
+    let group = shapes
+        .iter()
+        .find_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Text(t) if t.galley.text().starts_with("group: ") => {
+                Some(t.galley.rect.translate(t.pos.to_vec2()))
+            }
+            _ => None,
+        })
+        .expect("rack toolbar painted");
+    let found: Vec<egui::Pos2> = shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            egui::epaint::Shape::Circle(c)
+                if (c.center.y - group.center().y).abs() < 8.0
+                    && c.center.x > group.max.x
+                    && c.center.x < group.max.x + 40.0 =>
+            {
+                Some(c.center)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one magnifier on the toolbar row: {found:?}");
+    found[0]
+}
+
+fn click_search(app: &mut App, ctx: &egui::Context) {
+    let p = magnifier(app, ctx);
+    click_at(app, ctx, p);
 }
 
 fn type_text(app: &mut App, ctx: &egui::Context, s: &str) {
@@ -119,8 +167,8 @@ fn rig(tag: &str) -> (App, egui::Context) {
 }
 
 #[test]
-fn v1321_ctrl_f_opens_focuses_and_filters() {
-    let (mut app, ctx) = rig("v1321key");
+fn v1370_ctrl_f_opens_focuses_and_filters() {
+    let (mut app, ctx) = rig("v1370key");
     let saved = app.rack_collapsed.clone();
     app.show_rack = false;
     app.short_keys[MidiAction::idx(MidiAction::ToggleLoop)] = Some(egui::Key::F);
@@ -151,9 +199,9 @@ fn v1321_ctrl_f_opens_focuses_and_filters() {
 }
 
 #[test]
-fn v1321_rack_button_opens_and_filters_project_assets() {
-    let (mut app, ctx) = rig("v1321btn");
-    click_text(&mut app, &ctx, "search");
+fn v1370_rack_button_opens_and_filters_project_assets() {
+    let (mut app, ctx) = rig("v1370btn");
+    click_search(&mut app, &ctx);
     assert!(app.rack_search.is_some(), "the rack button opens the box");
     assert!(ctx.text_edit_focused());
 
@@ -167,7 +215,7 @@ fn v1321_rack_button_opens_and_filters_project_assets() {
     assert_eq!(count(&mut app, &ctx, "thud"), 1);
 
     // Reopening starts empty, and a miss says so.
-    click_text(&mut app, &ctx, "search");
+    click_search(&mut app, &ctx);
     assert_eq!(app.rack_search.as_ref().unwrap().query, "");
     type_text(&mut app, &ctx, "zzz");
     assert!(app.status.contains("no match"), "{}", app.status);
@@ -176,8 +224,8 @@ fn v1321_rack_button_opens_and_filters_project_assets() {
 
 /// A search box that is not on screen leaves Escape to the next owner.
 #[test]
-fn v1321_hidden_search_does_not_take_escape() {
-    let (mut app, ctx) = rig("v1321esc");
+fn v1370_hidden_search_does_not_take_escape() {
+    let (mut app, ctx) = rig("v1370esc");
     key(&mut app, &ctx, egui::Key::F, egui::Modifiers::COMMAND);
     app.show_rack = false;
     frame_keys(&mut app, &ctx, vec![]);
@@ -188,8 +236,8 @@ fn v1321_hidden_search_does_not_take_escape() {
 
 /// A floating rack takes the box and the keyboard the same way as a docked one.
 #[test]
-fn v1321_ctrl_f_focuses_a_floating_rack() {
-    let (mut app, ctx) = rig("v1321float");
+fn v1370_ctrl_f_focuses_a_floating_rack() {
+    let (mut app, ctx) = rig("v1370float");
     let docked = is_docked(&app, 0);
     if docked {
         float_out(&mut app, 0);
@@ -205,4 +253,15 @@ fn v1321_ctrl_f_focuses_a_floating_rack() {
     type_text(&mut app, &ctx, "thud");
     assert_eq!(app.rack_search.as_ref().unwrap().query, "thud");
     assert_eq!(count(&mut app, &ctx, "horn"), 0);
+}
+
+/// Both toggle labels leave room for the magnifier on the one toolbar row.
+#[test]
+fn v1370_magnifier_shares_the_toolbar_row_in_both_group_modes() {
+    let (mut app, ctx) = rig("v1370row");
+    for by_dir in [false, true] {
+        app.rack_group_by_dir = by_dir;
+        shot(&mut app, &ctx);
+        magnifier(&mut app, &ctx);
+    }
 }
