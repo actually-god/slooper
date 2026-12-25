@@ -109685,6 +109685,9 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        // v1350: the ruler's time-section line shares the dash stroke and tone,
+        // and the ruler is never a drop destination.
+        let ruler = app.ruler_rect;
         let dest: Vec<egui::Rect> = out
             .shapes
             .iter()
@@ -109706,7 +109709,8 @@ mod tests {
                 egui::epaint::Shape::LineSegment { points, stroke }
                     if (stroke.width - crate::kit::DND_DEST_STROKE).abs() < 0.01
                         && stroke.color == crate::kit::ACCENT
-                        && bounds.contains(points[0].lerp(points[1], 0.5)) =>
+                        && bounds.contains(points[0].lerp(points[1], 0.5))
+                        && !ruler.is_some_and(|r| r.contains(points[0].lerp(points[1], 0.5))) =>
                 {
                     Some(points[0].lerp(points[1], 0.5))
                 }

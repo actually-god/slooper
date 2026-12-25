@@ -83,7 +83,9 @@ numbers drift).
 | arrangement + topbar | 26 / 7 | 15 / 5 |
 | mixer | 98 / 18 | 95 / 18 |
 | plugin editor | 28 / 3 | 22 / 3 |
-| piano roll (config rows) | 30 / 77 | 28 / 77 |
+| piano roll (config rows) | 31 / 78 | 29 / 78 |
+
+_v1350 (card t_2b339fde): the ruler behind the roll now paints section 1's time marker (one tag, one line); piano-roll built-in 30/77→31/78, minimal 28/77→29/78._
 
 _v1256 (card t_5f574bb6): the roll's quantize text button became the Quantize notes icon (one text control fewer, its vector strokes added); piano-roll built-in 31/69→30/77, minimal 29/69→28/77._
 
