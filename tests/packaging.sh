@@ -67,6 +67,11 @@ grep -q "^Icon=slooper$" slooper.desktop \
 # --- 6. icon ------------------------------------------------------------------
 file assets/icon.png | grep -q "PNG image data, 256 x 256" \
   || err "assets/icon.png must be a 256x256 PNG (placeholder or final artwork)"
+icon_sizes="16 24 32 48 64 128 256"
+for s in $icon_sizes; do
+  file "assets/icons/hicolor/${s}x$s/apps/slooper.png" | grep -q "PNG image data, $s x $s" \
+    || err "assets/icons/hicolor/${s}x$s/apps/slooper.png must be a ${s}x$s PNG"
+done
 
 # --- 7. dependency resolvability (the `makepkg -si` failure class) ----------
 # A dep is OK if it is satisfied by an installed package (by name or via its
@@ -139,8 +144,10 @@ if [ "${1:-}" = "--full" ]; then
       || err "package missing usr/bin/slooper"
     tar -tf "$pkg" | grep -q "usr/share/applications/slooper.desktop$" \
       || err "package missing desktop entry"
-    tar -tf "$pkg" | grep -q "usr/share/icons/hicolor/256x256/apps/slooper.png$" \
-      || err "package missing icon (must install as slooper.png)"
+    for s in $icon_sizes; do
+      tar -tf "$pkg" | grep -q "usr/share/icons/hicolor/${s}x$s/apps/slooper.png$" \
+        || err "package missing the ${s}px icon (must install as slooper.png)"
+    done
     if grep -q 'reference to \$srcdir' "$tmp/proj/build.log"; then
       err "build log contains a \$srcdir path leak"
     fi

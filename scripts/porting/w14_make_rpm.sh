@@ -47,6 +47,11 @@ mkdir -p "$ROOT"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} "$SRC/usr/bin" "$SRC/usr/share
 cp -a "$PKG/usr/bin/slooper"               "$SRC/usr/bin/"
 cp -a "$PKG/usr/share/applications/slooper.desktop" "$SRC/usr/share/applications/"
 cp -a "$PKG/usr/share/pixmaps/slooper.png" "$SRC/usr/share/pixmaps/"
+ICON_SIZES="16 24 32 48 64 128 256"
+for s in $ICON_SIZES; do
+  install -Dm644 "$PKG/usr/share/icons/hicolor/${s}x$s/apps/slooper.png" \
+    "$SRC/usr/share/icons/hicolor/${s}x$s/apps/slooper.png"
+done
 tar -C "$SRC" -czf "$SRC/slooper-$RPMVER-usr.tar.gz" usr
 # License docs ride as separate sources (t_2d1da517): the embedded piano
 # blob derives from the GPL-2 TimGM6mb soundfont, so the rpm must ship
@@ -111,6 +116,10 @@ install -d %{buildroot}/usr/bin %{buildroot}/usr/share/applications %{buildroot}
 install -m 755 usr/bin/slooper                   %{buildroot}/usr/bin/
 install -m 644 usr/share/applications/slooper.desktop %{buildroot}/usr/share/applications/
 install -m 644 usr/share/pixmaps/slooper.png      %{buildroot}/usr/share/pixmaps/
+for s in $ICON_SIZES; do
+  install -Dm644 usr/share/icons/hicolor/\${s}x\$s/apps/slooper.png \\
+    %{buildroot}/usr/share/icons/hicolor/\${s}x\$s/apps/slooper.png
+done
 # t_2d1da517: GPL-2 notice + text must travel on-media with the binary
 # v336: the OFL text for the bundled 24-EDO font subset rides along
 install -d %{buildroot}%{_docdir}/slooper
@@ -131,6 +140,7 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 /usr/bin/slooper
 /usr/share/applications/slooper.desktop
 /usr/share/pixmaps/slooper.png
+/usr/share/icons/hicolor/*/apps/slooper.png
 %doc %{_docdir}/slooper/LICENSE
 %doc %{_docdir}/slooper/LICENSE-GPL-2.0.txt
 %doc %{_docdir}/slooper/THIRD-PARTY-NOTICES.md
@@ -151,6 +161,10 @@ BUILT="$(find "$ROOT/RPMS" -name 'slooper-*.x86_64.rpm' | head -1)"
 # payload actually contains the binary (verify the artifact, not the build)
 test "$(rpm -qp --qf '%{NAME}-%{VERSION}' "$BUILT")" = "slooper-$RPMVER"
 rpm -qpl "$BUILT" | grep -qx '/usr/bin/slooper' || { echo "FATAL: rpm payload missing /usr/bin/slooper" >&2; exit 4; }
+listing="$(rpm -qpl "$BUILT")"
+for s in $ICON_SIZES; do
+  grep -qx "/usr/share/icons/hicolor/${s}x$s/apps/slooper.png" <<<"$listing" || { echo "FATAL: rpm payload missing the ${s}px icon" >&2; exit 4; }
+done
 # t_2d1da517 license-disclosure assert: read the built payload
 rpm -qpl "$BUILT" | grep -q '/usr/share/doc/slooper/LICENSE-GPL-2.0.txt' || { echo "FATAL: rpm payload missing LICENSE-GPL-2.0.txt" >&2; exit 5; }
 rpm -qpl "$BUILT" | grep -q '/usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' || { echo "FATAL: rpm payload missing THIRD-PARTY-NOTICES.md" >&2; exit 5; }
