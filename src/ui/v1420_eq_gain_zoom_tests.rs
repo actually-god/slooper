@@ -261,3 +261,4 @@ fn v1420_eq_zoom_controls_overlap_nothing_and_move_nothing() {
         }
     }
 }
+include!("v1440_eq_wheel_zoom_tests.rs");
