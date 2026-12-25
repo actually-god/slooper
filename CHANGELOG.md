@@ -8,6 +8,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Bar 1 time section marker.** Every project shows the tempo and time
+  signature at bar 1 on the ruler. Click it to edit the tempo and beats; it
+  cannot be removed.
 - **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
   a pencil and Velocity curve a crosshair with a curve, matching their toolbar
   icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
