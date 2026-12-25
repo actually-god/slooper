@@ -159,7 +159,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   including Ctrl+A and more than 12 tracks. Going back to one track no longer
   leaves previews on the old selection, and a sampler key no longer replaces the
   preview route you picked.
-
+- **Automation records on every armed track.** Arming write automation on one
+  track no longer disarms the others, so one pass writes each track's own
+  lanes from the controls you move on it. The same holds for
+  `automation.record` over MCP.
 - **Drum pads on the same step now sound together.** The drum machine used to
   play only the last pad of a step.
 - **Parametric EQ controls no longer overlap.** Knob captions, graph labels and
