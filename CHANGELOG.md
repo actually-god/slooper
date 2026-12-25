@@ -128,6 +128,19 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The FM synth's mod index now sets the modulation depth.** It used to be
+  scaled down by pitch and sample rate, so the modulator was barely audible.
+  **This changes how existing `fm` patches sound**, including the default
+  (index 3): they are much brighter. Lower **mod index** to get closer to the
+  old tone. The same patch now sounds the same at 44.1, 48 and 96 kHz.
+- **Moving a file in the rack keeps the "moved" status.** If the rack's
+  background refresh was still running, it could replace that line with
+  "rack updated".
+- **Record arms every selected track.** With several tracks selected, the REC
+  button on any of them (and the *record (selected)* MIDI binding) records all
+  of them, each from its own ticked sources, and STOP ends them together. A
+  selected track with no source ticked is skipped and named in the status
+  line.
 - **The FM synth's sub now sounds an octave below the note.** It used to add a
   buzzy tone at the note's own pitch, plus a DC offset. Projects that use
   **fm** with **sub** above 0 (the default is 0.2) will sound different.
