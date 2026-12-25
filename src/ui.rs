@@ -13130,7 +13130,9 @@ impl App {
     /// afterwards. Any explicit landing echo is inherited by the
     /// replacement job (`v288_write_supersedes_inflight_scan`); without
     /// one, the write's own status line (set by the SITE, right after the
-    /// write) stands and the re-index lands silently.
+    /// write) stands and the re-index lands silently. The live tick's quiet
+    /// `Live` echo is not explicit: inherited, it would report the app's own
+    /// write as "rack updated" (`v1315_file_move_status_survives_queued_live_scan`).
     fn rack_reindex_after_write(&mut self, only: Option<usize>) {
         let range = match only {
             Some(fi) => fi..(fi + 1).min(self.rack.len()),
@@ -13145,7 +13147,7 @@ impl App {
             let mut echo = RackIndexEcho::None;
             self.rack_index_jobs.retain(|j| {
                 let hit = j.path == path && j.kind == crate::assets::IndexKind::Scan;
-                if hit && !matches!(j.echo, RackIndexEcho::None) {
+                if hit && !matches!(j.echo, RackIndexEcho::None | RackIndexEcho::Live) {
                     echo = j.echo.clone();
                 }
                 !hit
