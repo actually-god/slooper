@@ -1033,14 +1033,23 @@ pub struct Registry {
 unsafe impl Send for Registry {}
 unsafe impl Sync for Registry {}
 
+/// v1450: the script scan, before loading any dynamic libraries.
+pub(crate) struct Prepared {
+    build: PathBuf,
+    planned: Vec<(String, PathBuf, PathBuf)>,
+    rejected: Vec<(String, String)>,
+    done: HashMap<usize, Result<(), String>>,
+}
+
 impl Registry {
     pub fn open(dir: PathBuf) -> Self {
-        seed_folder(&dir);
-        let mut r = Registry {
-            dir,
-            items: Vec::new(),
-        };
-        r.rescan();
+        let scan = Self::prepare(&dir);
+        Self::from_prepared(dir, scan)
+    }
+
+    pub(crate) fn from_prepared(dir: PathBuf, scan: Prepared) -> Self {
+        let mut r = Registry { dir, items: Vec::new() };
+        r.install(scan);
         r
     }
 
@@ -1097,12 +1106,16 @@ impl Registry {
     /// Recompile what changed and reload. Never panics on bad scripts —
     /// rejections land in `error` for the GUI.
     pub fn rescan(&mut self) {
-        seed_folder(&self.dir);
+        self.install(Self::prepare(&self.dir));
+    }
+
+    /// Compile without loading any code; startup can do this behind the intro.
+    pub(crate) fn prepare(dir: &Path) -> Prepared {
+        seed_folder(dir);
         let build = cache_dir();
-        let mut out = Vec::new();
-        let mut ok: HashMap<String, SynthEntry> = HashMap::new();
+        let mut rejected = Vec::new();
         let mut files: Vec<PathBuf> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
             for f in rd.flatten().map(|e| e.path()) {
                 let is_script = f.extension().and_then(|e| e.to_str()) == Some("rs")
                     && f.file_name().map(|n| n != "synth_api.rs").unwrap_or(false);
@@ -1125,7 +1138,7 @@ impl Registry {
                 .unwrap_or_default();
             match stamped_artifact(&build, &stem, &src) {
                 Ok(lib) => planned.push((stem, src, lib)),
-                Err(e) => out.push(rejected_synth(&stem, e)),
+                Err(e) => rejected.push((stem, e)),
             }
         }
         let mut jobs: Vec<usize> = Vec::new();
@@ -1138,7 +1151,13 @@ impl Registry {
             let (_, src, lib) = &planned[i];
             compile_synth(src, lib)
         });
-        let mut done: HashMap<usize, Result<(), String>> = jobs.into_iter().zip(built).collect();
+        Prepared { build, planned, rejected, done: jobs.into_iter().zip(built).collect() }
+    }
+
+    fn install(&mut self, scan: Prepared) {
+        let Prepared { build, planned, rejected, mut done } = scan;
+        let mut out: Vec<_> = rejected.into_iter().map(|(stem, err)| rejected_synth(&stem, err)).collect();
+        let mut ok: HashMap<String, SynthEntry> = HashMap::new();
         for (i, (stem, src, lib)) in planned.into_iter().enumerate() {
             let entry = match done.remove(&i) {
                 Some(r) => match r {

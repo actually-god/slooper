@@ -754,7 +754,22 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/mod.rs", "const EDO_RES_EPS: f32 = 1e-4;", 1), // v416 (card t_12453b40): NOT geometry - two EDO residuals closer than 0.01 cent are one pitch (may share a channel wheel); single home read only by EdoRes::pick_wire; pinned by v416_mono_and_in_tune_chords_stay_on_the_source_channel
     ("synth.rs", "pub const ENV_MAX_MS: f32 = 5000.0;", 1), // v442 (card t_64880107): NOT geometry - upper clamp (ms) of the per-recording sampler envelope times, caught by the mechanical const scan; single home read only by synth::env_params
     ("ui/tri_view.rs", "const FULL: f64 = 3.2;", 1), // v1304 (card t_23daf7c3): NOT geometry - oscillator-mix level mapped to the top of the tri_osc trace bed (peak of any slider setting is below it); read only by tri_view::show, pinned by v1304_mix_trace_matches_the_rendered_oscillators
+    ("intro.rs", "const INTRO_END: f32 = 3.1;", 1), // v1450 (card t_bd76de3b): NOT geometry - art timing: last line arrival (s), frozen from the user's Manim intro (slooper-intro/script.py END)
+    ("intro.rs", "const INTRO_HOLD: f32 = 0.6;", 1), // v1450: NOT geometry - art timing: hold on the final frame (script.py HOLD)
+    ("intro.rs", "const INTRO_FADE_IN: f32 = 0.4;", 1), // v1450: NOT geometry - art timing: per-line fade-in while moving (script.py FADE_IN)
+    ("intro.rs", "const INTRO_STUB: f32 = 2.6;", 1), // v1450: art geometry - spawn stub length in manim scene units (script.py STUB), read only by intro::window_points
+    ("intro.rs", "const INTRO_FRAME_UNITS: f32 = 8.0;", 1), // v1450: art geometry - the manim scene frame edge the artwork is authored in (script.py FRAME)
+    ("intro.rs", "const INTRO_STROKE: f32 = 0.01;", 1), // v1450: art geometry - Manim Cairo stroke multiplier in scene units
+    ("intro.rs", "const INTRO_SAMPLES: usize = 140;", 1), // v1450: render density - samples per flight window (script.py Flight.window)
 ];
+
+// kit.rs is deliberately outside COLOR_BASE. Freeze the two source-art
+// colours explicitly: themes must not recolour the maintainer's animation.
+#[test]
+fn v1450_intro_palette_matches_the_supplied_art() {
+    assert_eq!(crate::kit::INTRO_BG.to_array(), [16, 33, 51, 255]);
+    assert_eq!(crate::kit::INTRO_LINE.to_array(), [79, 209, 197, 255]);
+}
 
 
 #[test]
