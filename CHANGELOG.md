@@ -200,10 +200,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Parametric EQ controls stay put.** Changing a node's type, switching bands
   or changing values no longer shifts the buttons and knobs. A filter type
   without gain leaves its gain slot empty, marked "gain —".
-- **Parametric EQ gain scale is even and labeled.** The graph now runs from
-  +30 to −30 dB in equal steps with 0 dB in the middle, every gridline is
-  labeled, and the analyser's right-hand scale reads in dBFS. Gains below
-  −30 dB are kept and draw on the bottom edge.
+- **Parametric EQ gain scale is even, labeled and zoomable.** Every gridline
+  is labeled, the steps are equal and the analyser's right-hand scale reads in
+  dBFS. **-** and **+** under the band name step the graph through ±6, ±12, ±30
+  (the default), +30 to −60 and +30 to −120 dB, with the range shown between
+  them. Dragging a node sets the gain on the range in view. Zooming changes no
+  setting and is not saved, and gains beyond the view draw on its edge.
 - **Every effect with its sidechain on can pick its own sources.** The
   per-effect part of the mixer's **SC** popup and the cable chooser now lists
   ducked effects, Delay and Vocoder. An effect with its sidechain off is no
