@@ -372,6 +372,89 @@ pub fn live_event_kind(bytes: &[u8]) -> Option<(u8, u8, u8, u8)> {
     }
 }
 
+/// One staged live MIDI message: `(offset, kind, ch, d1, d2, tracks)`, where
+/// bit t of `tracks` means track t's instrument plays it.
+type LiveEv = (usize, u8, u8, u8, u8, u128);
+
+/// v1313: the tracks each held key, pedal and wheel was delivered to, so its
+/// release reaches the SAME instruments after the selection or the MIDI arming
+/// has changed (a note-off sent elsewhere is a hung note).
+struct LiveRoutes {
+    /// Tracks holding each `[channel][note]`.
+    key: [[u128; 128]; 16],
+    /// Tracks each `[channel]` control was moved away from rest on: sustain,
+    /// sostenuto, pitch wheel, channel pressure.
+    ctl: [[u128; 4]; 16],
+    dirty: bool,
+}
+
+impl LiveRoutes {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            key: [[0; 128]; 16],
+            ctl: [[0; 4]; 16],
+            dirty: false,
+        })
+    }
+
+    fn clear(&mut self) {
+        if self.dirty {
+            self.key = [[0; 128]; 16];
+            self.ctl = [[0; 4]; 16];
+            self.dirty = false;
+        }
+    }
+
+    /// The tracks one message plays. `now` is the current live target set
+    /// (selected + MIDI-rec armed); `held` counts the keys down per track.
+    fn route(
+        &mut self,
+        (kind, ch, d1, d2): (u8, u8, u8, u8),
+        now: u128,
+        held: &mut [i32; MAX_LOOPS],
+    ) -> u128 {
+        let (c, n) = (usize::from(ch & 0x0F), usize::from(d1 & 0x7F));
+        self.dirty = true;
+        let (slot, engaged) = match kind {
+            3 => {
+                let mut new = now & !self.key[c][n];
+                while new != 0 {
+                    held[new.trailing_zeros() as usize] += 1;
+                    new &= new - 1;
+                }
+                self.key[c][n] |= now;
+                return now;
+            }
+            0 => {
+                let down = core::mem::take(&mut self.key[c][n]);
+                let mut m = down;
+                while m != 0 {
+                    let t = m.trailing_zeros() as usize;
+                    held[t] = (held[t] - 1).max(0);
+                    m &= m - 1;
+                }
+                return if down == 0 { now } else { down };
+            }
+            // Poly aftertouch belongs to the key it presses.
+            4 => {
+                let down = self.key[c][n];
+                return if down == 0 { now } else { down };
+            }
+            1 if d1 == 64 => (0, d2 >= 64),
+            1 if d1 == 66 => (1, d2 >= 64),
+            5 => (2, (d1, d2) != (0, 64)),
+            2 => (3, d2 > 0),
+            _ => return now,
+        };
+        if engaged {
+            self.ctl[c][slot] |= now;
+            now
+        } else {
+            now | core::mem::take(&mut self.ctl[c][slot])
+        }
+    }
+}
+
 /// A selected output port paired with its stereo routing: bit 0 = left
 /// bus, bit 1 = right bus (3 = mono downmix, the default).
 pub type OutSel = (String, u8);
@@ -5760,7 +5843,7 @@ fn stage_track_events(
     // v167: per-asset-index curve tick windows (from `Pattern::curve_regions`,
     // rebuilt by the RT on midi_gen) — lane events inside them are skipped.
     midi_regions: &[Vec<(u32, u32)>],
-    live_ev: &[(usize, u8, u8, u8, u8)],
+    live_ev: &[LiveEv],
     live: bool,
     pattern_run: bool,
     p0: u64,
@@ -5880,14 +5963,17 @@ fn stage_track_events(
         }
     }
     // v32 live feed: this track's synth also plays what the player is
-    // physically sending RIGHT NOW (selected + MIDI-rec-armed tracks;
-    // bound messages were filtered at the port). v33: when the track
+    // physically sending RIGHT NOW (selected + MIDI-rec-armed tracks, or
+    // the ones a release has to follow; bound messages were filtered at the
+    // port). v33: when the track
     // shares its synth handle, the owner stages this once per INSTANCE —
     // the exact duplicates that used to land here per sharing track are
     // what pushed voice-stealing plugins into dropping held notes.
     if live && !live_ev.is_empty() {
-        for &(off, k, ch, d1, d2) in live_ev.iter() {
-            ev.push((off.min(block_n), k, ch, d1, d2));
+        for &(off, k, ch, d1, d2, to) in live_ev.iter() {
+            if (to >> t) & 1 != 0 {
+                ev.push((off.min(block_n), k, ch, d1, d2));
+            }
         }
     }
 }
@@ -5903,19 +5989,14 @@ impl Proc {
     /// whose tail has not decayed yet) keeps ADVANCING its synth even on
     /// event-free blocks: the sound lives inside the instrument, and
     /// pausing the synth between events turned every sustained note into a
-    /// one-block blip. v32: `live_mask` tracks additionally receive the
-    /// raw messages the player is physically sending this block (selected
-    /// track + MIDI-rec armed; bound messages were already filtered) — the
+    /// one-block blip. v32: tracks named by a staged live message also
+    /// receive what the player is physically sending this block (v1313:
+    /// every selected + MIDI-rec armed track; bound messages were already
+    /// filtered) — the
     /// live feed works with the transport STOPPED, which is exactly when
     /// auditioning a patch happens. Returns whether any track produced
     /// sound.
-    fn render_midi_block(
-        &mut self,
-        p0: u64,
-        block_n: usize,
-        live_mask: u128,
-        live_on: bool,
-    ) -> bool {
+    fn render_midi_block(&mut self, p0: u64, block_n: usize, live_on: bool) -> bool {
         // v38 R1: the audition pool was replaced/stopped — tracks holding
         // staged-but-never-off audition notes must die NOW, exactly like
         // the live-key cleanup below (never dropped silently: a ringing
@@ -6220,14 +6301,13 @@ impl Proc {
             // the live feed runs regardless of transport) — and exactly
             // once per instance.
             for t2 in (0..MAX_LOOPS).filter(|x| owner[*x] == t as u8) {
-                let live_t = live_on && ((live_mask >> t2) & 1) != 0;
                 stage_track_events(
                     t2,
                     &arr,
                     midi_cache,
                     curve_regions,
                     live_ev,
-                    live_t,
+                    live_on,
                     pattern_run,
                     p0,
                     span_end,
@@ -6400,7 +6480,6 @@ impl Proc {
             }
             let n_cp = copies.len().min(32);
             let n_lanes = arr.tracks[t].lanes.len();
-            let live_t = live_on && ((live_mask >> t) & 1) != 0;
             let holding = (live_on && live_notes[t] > 0) || aud_held[t] > 0;
             let always = copies
                 .iter()
@@ -6442,7 +6521,7 @@ impl Proc {
                     }
                 }
                 if ci == 0 {
-                    if live_t {
+                    if live_on {
                         stage_track_events(
                             t, &arr, midi_cache, curve_regions, live_ev, true, false, p0,
                             span_end, block_n, sr,
@@ -7017,7 +7096,9 @@ struct Proc {
     /// `(block offset, kind, ch, d1, d2)` in the pattern event encoding.
     /// Cleared at block entry by the port reader; capacity is reserved at
     /// init, the 1024/block cap silently drops pathological floods only.
-    live_ev: Vec<(usize, u8, u8, u8, u8)>,
+    live_ev: Vec<LiveEv>,
+    /// v1313: where each held key / pedal / wheel went.
+    live_routes: Box<LiveRoutes>,
     /// v32 live MIDI: physically held keys per track (note-on counted when
     /// a message is staged, note-off decrements). While > 0 the synth must
     /// keep advancing event-free blocks — a held key is a ringing key.
@@ -7253,6 +7334,7 @@ fn new_proc(
         // pushes into `live_ev` on the FIRST message the app ever sees.
         live_ev: Vec::with_capacity(64),
         live_notes: [0i32; MAX_LOOPS],
+        live_routes: LiveRoutes::new(),
         // v38 R1: audition voices start empty; the engine's snapshot is
         // taken on the first generation bump like every other table.
         aud: Vec::new(),
@@ -8143,7 +8225,7 @@ impl Proc {
 
         // --- v32 live MIDI feed state for this block ----------------------
         // The bound-message snapshot refreshes like every other table
-        // (try_lock + generation). The target set is the selected track —
+        // (try_lock + generation). The target set is every SELECTED track —
         // the same rule the audio monitor follows — PLUS every track
         // armed for MIDI recording: the player must hear the take they are
         // laying down. Raw messages stay on the UI channel regardless:
@@ -8158,13 +8240,14 @@ impl Proc {
         let midi_live_on = self.engine.midi_live();
         let mut live_mask: u128 = 0;
         if midi_live_on {
-            let sel = (self.engine.selected.load(Ordering::Relaxed) as usize).min(MAX_LOOPS - 1);
-            live_mask |= 1u128 << sel;
+            live_mask = self.engine.selection_mask();
             for t in 0..MAX_LOOPS {
                 if self.engine.midi_rec_arm(t) {
                     live_mask |= 1u128 << t;
                 }
             }
+        } else {
+            self.live_routes.clear();
         }
         // v33: live messages staged but NOT rendered last cycle (idle
         // early-return, zero-length block, gate flipped off between
@@ -8194,19 +8277,11 @@ impl Proc {
             if live_mask != 0 {
                 if let Some((kind, ch, d1, d2)) = live_event_kind(&bytes) {
                     if (kind < 4 || mpe_on) && !self.bound_cache.claims(kind, ch, d1) {
+                        let msg = (kind, ch, d1, d2);
+                        let to = self.live_routes.route(msg, live_mask, &mut self.live_notes);
                         if self.live_ev.len() < 1024 {
                             let off = (etime) as usize;
-                            self.live_ev.push((off.min(off_cap), kind, ch, d1, d2));
-                        }
-                        let mut m = live_mask;
-                        while m != 0 {
-                            let t = m.trailing_zeros() as usize;
-                            m &= m - 1;
-                            match kind {
-                                3 => self.live_notes[t] += 1,
-                                0 => self.live_notes[t] = (self.live_notes[t] - 1).max(0),
-                                _ => {}
-                            }
+                            self.live_ev.push((off.min(off_cap), kind, ch, d1, d2, to));
                         }
                     }
                 }
@@ -8944,7 +9019,7 @@ impl Proc {
         // while its tail decays; aud_on stays true until the pool drains,
         // then the roll's stop button flips back on the next UI frame.
         self.host_tp_instr = self.host_tp_for(&self.sync_for(p0, transport));
-        let has_midi = self.render_midi_block(p0, block_n, live_mask, midi_live_on);
+        let has_midi = self.render_midi_block(p0, block_n, midi_live_on);
         // Observe the final per-track synth sum (including poly voices and
         // track audition) before clips, gain, routing or effects can touch it.
         if let Some((request, t)) = self.engine.synth_output.target() {
@@ -11975,7 +12050,7 @@ mod tests {
         arr.insert(0, 0, Clip::new(0, 0));
         let cache: Vec<Option<std::sync::Arc<Pattern>>> = vec![Some(std::sync::Arc::new(pat))];
         // The keyboard holds C4 — staged ONCE into live_ev by the port.
-        let live_ev = vec![(5usize, 3u8, 0u8, 60u8, 100u8)];
+        let live_ev = vec![(5usize, 3u8, 0u8, 60u8, 100u8, 0b11u128)];
 
         // Owner staging pass: track 0 (its own clip + live) and track 1
         // (no clip, live) share this instance.
@@ -12002,7 +12077,7 @@ mod tests {
 
         // A live note held past the block must survive while `live` is
         // staged, and the ring keeps the engine advancing to its off.
-        let held = vec![(9usize, 3u8, 2u8, 70u8, 90u8)];
+        let held = vec![(9usize, 3u8, 2u8, 70u8, 90u8, 1u128 << 4)];
         let mut ev = Vec::new();
         stage_track_events(
             4, &arr, &cache, &[], &held, true, false, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
@@ -15885,6 +15960,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     }
 
     include!("v1306_monitor_selection_tests.rs");
+    include!("v1313_midi_selection_tests.rs");
 }
 
 #[cfg(test)]
