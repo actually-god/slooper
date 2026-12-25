@@ -3775,7 +3775,7 @@ pub struct App {
     /// as (pad, step, rect); tests drive real clicks without color
     /// archaeology (same pattern as `smap_probe`). Written every painted frame.
     drum_probe: Vec<(usize, usize, egui::Rect)>,
-    /// A step claimed the last wheel input; egui may still emit its smoothed tail.
+    /// A drum step or effect canvas claimed the last wheel; drain egui's smoothed tail.
     drum_wheel_claimed: bool,
     /// v365 (card t_7cc00c74): the Delete/Backspace target the POINTER is
     /// over, registered by the paint of the surface that owns it (bound-

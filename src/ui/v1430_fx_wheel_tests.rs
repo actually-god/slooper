@@ -18,14 +18,13 @@ static PARAMS: [EffectParamV1; {params}] = [
 static DESC: EffectInfoV1 = EffectInfoV1 {{
     abi: SLOOPER_EFFECT_ABI, name: c"Wheel probe".as_ptr(), author: core::ptr::null(),
     description: core::ptr::null(), n_params: {params}, params: PARAMS.as_ptr(),
-    create, destroy, set_param, process,
+    create, destroy, process,
 }};
 extern "C" fn create(_sr: f64) -> *mut core::ffi::c_void {{ 8 as *mut core::ffi::c_void }}
 extern "C" fn destroy(_s: *mut core::ffi::c_void) {{}}
-extern "C" fn set_param(_s: *mut core::ffi::c_void, _k: u32, _v: f32) {{}}
-extern "C" fn process(_s: *mut core::ffi::c_void, x: f32) -> f32 {{ x }}
+extern "C" fn process(_s: *mut core::ffi::c_void, x: f32, _p: *const f32) -> f32 {{ x }}
 #[no_mangle]
-pub extern "C" fn slooper_effect() -> *const EffectInfoV1 {{ &DESC }}
+pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 {{ &DESC }}
 extern "C" fn gcreate(_sr: f64) -> *mut core::ffi::c_void {{ 8 as *mut core::ffi::c_void }}
 extern "C" fn gdraw(_g: *mut core::ffi::c_void, _s: *mut core::ffi::c_void,
     f: *const GuiFrameV1, a: *const GuiApiV1) {{
@@ -182,10 +181,10 @@ pub extern "C" fn {entry}() -> *const EffectGuiV1 {{ &GUI }}
             let before = (app.px_per_sec, app.hscroll);
             let at = v1430_canvas(&mut app, &ctx);
             v1430_wheel(&mut app, &ctx, at, 1.0, true);
+            assert_eq!(v1430_seen(&app), (1.0, 1.0, 1.0), "docked={docked}: the script saw Ctrl+wheel");
             for _ in 0..10 {
                 frame(&mut app, &ctx, vec![]);
             }
-            assert_eq!(v1430_seen(&app).2, 1.0, "docked={docked}: the script saw Ctrl+wheel");
             assert_eq!((app.px_per_sec, app.hscroll), before, "docked={docked}: no leak");
         }
     }
