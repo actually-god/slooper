@@ -728,6 +728,19 @@ impl EditorWindow {
     pub fn identity(&self) -> &str {
         &self.identity
     }
+    /// v1290: rename the open window (a track rename). The write runs on the
+    /// GUI thread, which owns every editor window.
+    pub fn retitle(&mut self, title: &str) {
+        self.identity = title.to_string();
+        let (xid, closed) = (self.xid.clone(), self.closed.clone());
+        let full = super::identity_title(title);
+        crate::vsthost::post(move || {
+            let win = xid.load(Ordering::SeqCst) as XWindow;
+            if win != 0 && !closed.load(Ordering::SeqCst) {
+                unsafe { write_title(win, &full) };
+            }
+        });
+    }
     /// True once the editor has retired (user closed the window, the
     /// plugin refused to open, or [`Self::close`] completed).
     pub fn is_closed(&self) -> bool {
@@ -838,6 +851,22 @@ pub fn open_editor(
         state: shared.state.clone(),
         params: shared.params.clone(),
     })
+}
+
+/// v1290: the decorate title pair on a short-lived connection of its own.
+unsafe fn write_title(win: XWindow, title_full: &str) {
+    let d = XOpenDisplay(std::ptr::null());
+    if d.is_null() {
+        return;
+    }
+    if let Ok(cname) = CString::new(title_full) {
+        XStoreName(d, win, cname.as_ptr());
+    }
+    let net_wm_name = XInternAtom(d, c"_NET_WM_NAME".as_ptr(), 0);
+    let utf8_string = XInternAtom(d, c"UTF8_STRING".as_ptr(), 0);
+    let tb = title_full.as_bytes();
+    XChangeProperty(d, win, net_wm_name, utf8_string, 8, 0, tb.as_ptr(), tb.len() as c_int);
+    XCloseDisplay(d);
 }
 
 // ---------------------------------------------------------------- registry
@@ -4054,6 +4083,36 @@ mod tests {
         };
         XCloseDisplay(d);
         out
+    }
+
+    /// v1290 (card t_40590180): renaming a track renames an editor window
+    /// that is already open, on the handle and where the WM reads it.
+    #[test]
+    fn v1290_retitle_renames_the_open_editor() {
+        let Some(mut w) = v16_editor("v1290 \u{2014} track 1") else {
+            return;
+        };
+        for _ in 0..200 {
+            if w.painted() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(w.painted(), "editor never painted");
+        let tag = "v1290 \u{2014} Bass";
+        w.retitle(tag);
+        assert_eq!(w.identity(), tag);
+        let want = format!("slooper \u{2014} {tag}");
+        let mut got = None;
+        for _ in 0..40 {
+            got = unsafe { prop_text(w.xid(), "_NET_WM_NAME", "UTF8_STRING") };
+            if got.as_deref() == Some(want.as_str()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(got.as_deref(), Some(want.as_str()));
+        w.close();
     }
 
     /// v85 (SMOKE, R1+R3): a real editor container must carry its

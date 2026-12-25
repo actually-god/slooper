@@ -38,7 +38,9 @@ fn v1083_windows_popup_hides_unreachable_closed_rows_keeps_live_close() {
         );
     }
     assert!(
-        galley_at_last(&mut app, &ctx, "ZZCHAINCLOSED").is_some(),
+        // v1290: a chain row's title follows the live track name, not the
+        // string it registered with.
+        galley_at_last(&mut app, &ctx, "MIXER CHAIN — track 1").is_some(),
         "a closed but reopenable row stays listed"
     );
     // The live row still lists and its checkbox still closes the window.

@@ -1136,6 +1136,21 @@ impl EditorWindow {
     pub fn identity(&self) -> &str {
         &self.identity
     }
+    /// v1290: rename the open window (a track rename), on the GUI thread
+    /// that owns it.
+    pub fn retitle(&mut self, title: &str) {
+        self.identity = title.to_string();
+        let (hwnd, closed) = (self.hwnd.clone(), self.closed.clone());
+        let t = utf16(&super::identity_title(title));
+        crate::vsthost::post(move || {
+            let win = hwnd.load(Ordering::SeqCst);
+            if win != 0 && !closed.load(Ordering::SeqCst) {
+                unsafe {
+                    let _ = SetWindowTextW(HWND(win as *mut _), PCWSTR(t.as_ptr()));
+                }
+            }
+        });
+    }
     /// True once the editor has retired.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
