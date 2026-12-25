@@ -350,15 +350,19 @@ struct Gs {
     show_spec: bool,
     /// Band whose handle is being dragged (None = not dragging).
     drag: Option<usize>,
-    /// Pointer height at the grab; see the gain drag in `gui_draw`.
+    /// Pointer position at the grab; see the node drag in `gui_draw`.
+    press_x: f32,
     press_y: f32,
+    /// Gain-axis zoom step (index into `VIEWS`). Window state only: never
+    /// saved, so every window opens on `VIEW_DEF`.
+    view: usize,
     /// Audio instance state, remembered from the first draw so `destroy`
     /// can drop the "editor open" flag.
     inst: Option<*mut core::ffi::c_void>,
 }
 
 extern "C" fn gui_create(_sample_rate: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(Gs { sel: 0, show_spec: true, drag: None, press_y: 0.0, inst: None })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Gs { sel: 0, show_spec: true, drag: None, press_x: 0.0, press_y: 0.0, view: VIEW_DEF, inst: None })) as *mut core::ffi::c_void
 }
 
 extern "C" fn gui_destroy(gs: *mut core::ffi::c_void) {
@@ -374,16 +378,22 @@ extern "C" fn gui_destroy(gs: *mut core::ffi::c_void) {
 // ---- graph mapping helpers -------------------------------------------------
 const F_LO: f32 = 20.0f32;
 const F_HI: f32 = 20000.0f32;
-/// The gain axis is linear and symmetric: +30 dB on the top edge, 0 dB at
-/// mid-height, −30 dB on the bottom edge. Curve values and band gains beyond
-/// it (a gain can be stored down to −120 dB) draw on the nearest edge.
+/// Highest and lowest storable gain, matching the "gain" params and knob.
 const DB_TOP: f32 = 30.0f32;
-const DB_LOW: f32 = -30.0f32;
-/// Gridline (and label) step: ±6, ±12 … ±30 around 0 dB.
-const DB_STEP: f32 = 6.0f32;
-/// Stored gain floor, matching the "gain" param range and knob. The graph
-/// itself stops at `DB_LOW`.
 const DB_BOT: f32 = -120.0f32;
+/// Gain-axis zoom steps, closest first: (top edge, bottom edge, gridline
+/// step) in dB. Every axis is linear, has a gridline on 0 dB and on both
+/// edges, and the widest one reaches the whole stored range. Curve values
+/// and band gains beyond the view draw on the nearest edge.
+const VIEWS: [(f32, f32, f32); 5] = [
+    (6.0, -6.0, 2.0),
+    (12.0, -12.0, 3.0),
+    (30.0, -30.0, 6.0),
+    (DB_TOP, -60.0, 15.0),
+    (DB_TOP, DB_BOT, 30.0),
+];
+/// The view a window opens on: ±30 dB.
+const VIEW_DEF: usize = 2;
 /// Half of the drawn 8 px handle: handle centres clamp by this margin so the
 /// node body always stays inside the graph window.
 const HR: f32 = 4.0f32;
@@ -394,11 +404,13 @@ fn f2x(f: f32, w: f32) -> f32 {
 fn x2f(x: f32, w: f32) -> f32 {
     F_LO * (F_HI / F_LO).powf((x / w).clamp(0.0, 1.0))
 }
-fn db2y(db: f32, h: f32) -> f32 {
-    ((DB_TOP - db) / (DB_TOP - DB_LOW)).clamp(0.0, 1.0) * h
+fn db2y(db: f32, h: f32, view: usize) -> f32 {
+    let (top, low, _) = VIEWS[view];
+    ((top - db) / (top - low)).clamp(0.0, 1.0) * h
 }
-fn y2db(y: f32, h: f32) -> f32 {
-    DB_TOP - (y / h.max(1.0)).clamp(0.0, 1.0) * (DB_TOP - DB_LOW)
+fn y2db(y: f32, h: f32, view: usize) -> f32 {
+    let (top, low, _) = VIEWS[view];
+    top - (y / h.max(1.0)).clamp(0.0, 1.0) * (top - low)
 }
 fn uses_gain(typ: i32) -> bool {
     matches!(typ, 1 | 2 | 3)
@@ -410,15 +422,23 @@ fn uses_gain(typ: i32) -> bool {
 /// were painted far away from anywhere they could be grabbed: dragging
 /// B1 visibly shoved every handle around ("random frequencies affected")
 /// and B2..B6 looked dead.
-fn handle_pt(bi: usize, p: &[f32; 32], gx: f32, gy: f32, gw: f32, gph: f32) -> (f32, f32) {
+fn handle_pt(
+    bi: usize,
+    p: &[f32; 32],
+    gx: f32,
+    gy: f32,
+    gw: f32,
+    gph: f32,
+    view: usize,
+) -> (f32, f32) {
     let base = bi * 4;
     let (hx, hy) = (
         (gx + f2x(p[base + 1], gw)).clamp(gx + HR, gx + gw - HR),
         if uses_gain(p[base] as i32) {
-            gy + db2y(p[base + 2], gph)
+            gy + db2y(p[base + 2], gph, view)
         } else {
             // filter-only bands sit ON the 0 dB line (the graph's neutral row)
-            gy + db2y(0.0, gph)
+            gy + db2y(0.0, gph, view)
         },
     );
     (hx, hy.clamp(gy + HR, gy + gph - HR))
@@ -466,6 +486,9 @@ extern "C" fn gui_draw(
     let gy = 8.0f32;
     let gw = (w - gx - 10.0).max(80.0);
 
+    // One view for the whole frame; a zoom click below shows next frame.
+    let view = gs.view.min(VIEWS.len() - 1);
+
     // Param snapshot.
     let np = api.n_params.max(NPARAMS as u32).min(32);
     let gp = |k: u32| (api.get_param)(c, k);
@@ -478,18 +501,19 @@ extern "C" fn gui_draw(
     // ---- graph backdrop + grid -------------------------------------------
     {
         (api.rect_filled)(c, gx, gy, gw, gph, 0.09, 0.10, 0.13, 1.0);
-        // horizontal dB lines every DB_STEP from DB_LOW to DB_TOP, each one
-        // labelled; 0 dB is drawn brighter and names the unit.
-        let mut db = DB_LOW;
-        while db <= DB_TOP + 0.1 {
-            let y = gy + db2y(db, gph);
+        // horizontal dB lines at the view's step, bottom edge to top edge,
+        // each one labelled; 0 dB is drawn brighter and names the unit.
+        let (top, low, step) = VIEWS[view];
+        let mut db = low;
+        while db <= top + 0.1 {
+            let y = gy + db2y(db, gph, view);
             let zero = db.abs() < 0.5;
             let col = if zero { (0.5, 0.5, 0.55) } else { (0.22, 0.24, 0.28) };
             (api.line)(c, gx, y, gx + gw, y, 1.0, col.0, col.1, col.2, 1.0);
             let lab = if zero { "0 dB".to_string() } else { format!("{:+.0}", db) };
             let s = std::ffi::CString::new(lab).unwrap();
             (api.text)(c, gx - 4.0, y, 9.0, 2, 0.55, 0.55, 0.6, 1.0, s.as_ptr());
-            db += DB_STEP;
+            db += step;
         }
         // Vertical frequency grid: minor ×2..×9 per decade, majors with
         // labels at 20, 50, 100, 200, 500, 1k, 2k, 5k, 10k, 20k — the full
@@ -622,7 +646,7 @@ extern "C" fn gui_draw(
             let mag = (1.0 - mix) + mix * mag;
             let db = 20.0 * mag.max(1e-6).log10() + 20.0 * outg.max(1e-6).log10();
             let x = gx + (i as f32 / (CURVE_PTS - 1) as f32) * gw;
-            let y = gy + db2y(db as f32, gph);
+            let y = gy + db2y(db as f32, gph, view);
             pts.push(x);
             pts.push(y);
         }
@@ -635,7 +659,7 @@ extern "C" fn gui_draw(
             if p[base] as i32 == 0 {
                 continue;
             }
-            let (hx, hy) = handle_pt(bi, &p, gx, gy, gw, gph);
+            let (hx, hy) = handle_pt(bi, &p, gx, gy, gw, gph, view);
             let sel = gs.sel == bi;
             let (r, g, bcol) = if sel { (1.0, 0.75, 0.30) } else { (0.45, 0.62, 0.85) };
             {
@@ -669,7 +693,7 @@ extern "C" fn gui_draw(
                 if p[bi * 4] as i32 == 0 {
                     continue;
                 }
-                let (hx, hy) = handle_pt(bi, &p, gx, gy, gw, gph);
+                let (hx, hy) = handle_pt(bi, &p, gx, gy, gw, gph, view);
                 let d = ((hx - mx).abs()).max((hy - my).abs());
                 if d < bestd {
                     bestd = d;
@@ -678,6 +702,7 @@ extern "C" fn gui_draw(
             }
             if let Some(bi) = best {
                 gs.drag = Some(bi);
+                gs.press_x = mx;
                 gs.press_y = my;
                 gs.sel = bi;
             }
@@ -686,17 +711,24 @@ extern "C" fn gui_draw(
     if let Some(bi) = gs.drag {
         if fr.mouse_down != 0 {
             let base = (bi * 4) as u32;
-            let nf = x2f((mx - gx).clamp(0.0, gw), gw);
-            sp(base + 1, nf);
             let typ = p[bi * 4] as i32;
-            if matches!(typ, 1 | 2 | 3) {
-                // A node on an edge is drawn short of its own gain: keep
-                // that gain until the pointer really moves, so a click
-                // only selects.
-                let own = (DB_TOP - p[bi * 4 + 2]) / (DB_TOP - DB_LOW) * gph;
-                if (own >= HR && own <= gph - HR) || (my - gs.press_y).abs() >= 3.0 {
+            // A node on an edge or outside the view is drawn short of its
+            // own gain: write nothing until the pointer really moves, so a
+            // click only selects.
+            let (top, low, _) = VIEWS[view];
+            let own = (top - p[bi * 4 + 2]) / (top - low) * gph;
+            let short = uses_gain(typ) && !(own >= HR && own <= gph - HR);
+            let moved_y = (my - gs.press_y).abs() >= 3.0;
+            if !short || moved_y || (mx - gs.press_x).abs() >= 3.0 {
+                gs.press_x = f32::INFINITY;
+                let nf = x2f((mx - gx).clamp(0.0, gw), gw);
+                sp(base + 1, nf);
+            }
+            if uses_gain(typ) {
+                // A sideways drag leaves an off-view gain alone.
+                if !short || moved_y {
                     gs.press_y = f32::INFINITY;
-                    let g = y2db(my - gy, gph);
+                    let g = y2db(my - gy, gph, view);
                     sp(base + 2, (g * 4.0).round() / 4.0);
                 }
             } else if typ >= 4 {
@@ -710,7 +742,8 @@ extern "C" fn gui_draw(
 
     // ---- control strip: measured grid ------------------------------------
     // Row 1: B1..B6 | spectrum | reset | B1 lp | B6 hp
-    // Row 2: band label | type | on | freq/gain/Q knobs (mix/out right).
+    // Row 2: band label | type | on | freq/gain/Q knobs (mix/out right),
+    //        with the gain zoom (- range +) under the band label.
     // Every x advance is the widget\'s MEASURED width and checkboxes share
     // the buttons\' vertical centre — fixed magic offsets ("bx + 86.0")
     // drifted into "severely misaligned" rows as soon as any label grew a
@@ -804,6 +837,32 @@ extern "C" fn gui_draw(
             sp(base as u32, if on != 0.0 { 3.0 } else { 0.0 }); // "on" = peaking
         }
         cx2 += 16.0 + tw(13.0, "on") + 18.0;
+        // Gain-axis zoom: "-" widens the view, "+" closes in. The range
+        // slot is as wide as its widest text, so neither button moves; the
+        // button at the end of the steps is faded.
+        {
+            let (top, low, _) = VIEWS[view];
+            let zy = y2 + 34.0;
+            let zw = 24.0f32;
+            let range_w = tw(11.0, "+30..-120 dB");
+            let zin_x = 10.0 + zw + 6.0 + range_w + 6.0;
+            let s = std::ffi::CString::new("-").unwrap();
+            if (api.button)(c, 10.0, zy, zw, s.as_ptr()) != 0 {
+                gs.view = (view + 1).min(VIEWS.len() - 1);
+            }
+            let s = std::ffi::CString::new(format!("{:+.0}..{:+.0} dB", top, low)).unwrap();
+            let mid = 10.0 + zw + 6.0 + range_w * 0.5;
+            (api.text)(c, mid, zy + 10.0, 11.0, 1, 0.85, 0.85, 0.9, 1.0, s.as_ptr());
+            let s = std::ffi::CString::new("+").unwrap();
+            if (api.button)(c, zin_x, zy, zw, s.as_ptr()) != 0 {
+                gs.view = view.saturating_sub(1);
+            }
+            for (at_end, x) in [(view == VIEWS.len() - 1, 10.0), (view == 0, zin_x)] {
+                if at_end {
+                    (api.rect_filled)(c, x, zy, zw, 20.0, 0.09, 0.10, 0.13, 0.6);
+                }
+            }
+        }
         // Knobs on one shared row; mix/out right-aligned on the SAME row.
         let ky = y2 + 16.0;
         // v1309: knobs stand apart by the widest caption each can show (the

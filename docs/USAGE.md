@@ -435,6 +435,11 @@ on the clip). Three buttons then act on the selected asset:
   where they were. Automation assets never merge (their curves bind to one
   control — two sources would fight).
 
+- Four ticks above the rack, **audio**, **MIDI**, **automation** and
+  **project**, choose which rows it lists; all are on at startup. Unticking a
+  type hides its rows everywhere in the rack, also while searching. **project**
+  covers the **project assets** section and the saved projects at the bottom.
+
 - The rack toolbar groups **+ folder**, **collapse all**, **expand all**
   and the grouping toggle. **x** on a folder removes it from the rack
   (files stay on disk); **scan** re-reads it after external changes.
@@ -1496,7 +1501,7 @@ fresh when you reopen.
 
 | Effect | What it shows |
 | --- | --- |
-| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra |
+| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra. **-** / **+** under the band name zoom the gain axis from ±6 dB to +30..−120 dB (opens at ±30 dB) |
 | Compressor | input, output and gain reduction over 3 s with the threshold; a transfer curve with a dot at the detector level (with an external key the dot is not the output level) |
 | Limiter | input, output and gain reduction over 3 s with the detector (threshold) and soft-knee lines |
 | Multiband | input level and gain reduction for the low, mid and high bands |
