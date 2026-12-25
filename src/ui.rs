@@ -68758,12 +68758,14 @@ mod tests {
         click_pt(&mut app, &ctx, g);
         assert!(app.rack_group_by_dir, "toggle flips the mode");
         // The section label is lowercase "audio"; the per-row badge is
-        // uppercase "AUDIO" — only the exact label may disappear.
-        assert!(
-            galley_centers(&mut app, &ctx, "audio", true).is_empty(),
+        // uppercase "AUDIO". v1390: the type tick is also labelled "audio",
+        // so only the tick is left.
+        assert_eq!(
+            galley_centers(&mut app, &ctx, "audio", true).len(),
+            1,
             "no type sections now"
         );
-        // ONE group header for kit-a holding BOTH kinds.
+// ONE group header for kit-a holding BOTH kinds.
         let hdrs = v25_hits(&mut app, &ctx, "- kit-a (2)");
         assert_eq!(hdrs.len(), 1, "one mixed-kind group, got {hdrs:?}");
         assert!(
@@ -80641,9 +80643,9 @@ mod tests {
         }
         assert_eq!(
             rack.matches("rack_kind_color(").count(),
-            6,
+            7,
             "def + badge + section header + projects label + pinned \
-             project-assets header + shared sample chip must share the home"
+             project-assets header + shared sample chip + type ticks must share the home"
         );
         assert_eq!(
             // v304 retarget (THEME-3): the delete sites read the palette now.
