@@ -10,6 +10,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 - **Application icon.** A wireframe sloop replaces the plain slate square, with
   a simplified version at small sizes on Windows and in the Linux packages.
+- **Mouse wheel in effect script editors.** A custom effect GUI or visualizer
+  can read the wheel and `Ctrl` over its canvas (`gui_wheel`, `gui_use_wheel`);
+  a wheel it uses no longer scrolls the editor window.
 - **Bar 1 time section marker.** Every project shows the tempo and time
   signature at bar 1 on the ruler. Click it to edit the tempo, beats and beat
   value (1/2, 1/4, 1/8 or 1/16); it cannot be removed. The beat value sets the
@@ -17,10 +20,16 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Asset rack search.** `Ctrl+F`, or the magnifier at the top of the rack,
   filters the rows by name or sub-folder as you type. Matches inside collapsed folders
   show, and `Esc` clears and closes the box.
+- **Asset rack type filters.** Four ticks at the top of the rack (audio, MIDI,
+  automation, project) hide that type of row, also while searching. Project covers
+  the project assets section and the saved projects. All are on at startup.
 - **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
   a pencil and Velocity curve a crosshair with a curve, matching their toolbar
   icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
   Paint notes and Velocity curve.
+- **The asset rack shows where each file lives.** Every file and project-asset
+  row names its folder, so two files with the same name are easy to tell apart.
+  Long paths are cut from the left, and hovering a row still shows the full path.
 - **Track names.** Double-click a track's name in the arranger header, or pick
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
@@ -194,10 +203,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Parametric EQ controls stay put.** Changing a node's type, switching bands
   or changing values no longer shifts the buttons and knobs. A filter type
   without gain leaves its gain slot empty, marked "gain —".
-- **Parametric EQ gain scale is even and labeled.** The graph now runs from
-  +30 to −30 dB in equal steps with 0 dB in the middle, every gridline is
-  labeled, and the analyser's right-hand scale reads in dBFS. Gains below
-  −30 dB are kept and draw on the bottom edge.
+- **Parametric EQ gain scale is even, labeled and zoomable.** Every gridline
+  is labeled, the steps are equal and the analyser's right-hand scale reads in
+  dBFS. **-** and **+** under the band name step the graph through ±6, ±12, ±30
+  (the default), +30 to −60 and +30 to −120 dB, with the range shown between
+  them. Dragging a node sets the gain on the range in view. Zooming changes no
+  setting and is not saved, and gains beyond the view draw on its edge.
 - **Every effect with its sidechain on can pick its own sources.** The
   per-effect part of the mixer's **SC** popup and the cable chooser now lists
   ducked effects, Delay and Vocoder. An effect with its sidechain off is no

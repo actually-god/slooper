@@ -67,9 +67,9 @@ run live and in export.
 
 | Region | Contents |
 | --- | --- |
-| **Top bar** | ☰ settings · status/echo strip · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO** button + bpm + beats/measure · **Windows** menu · **Load / Save as / Save / Export** — look in **More…** if a top-bar control is missing in a narrow window |
+| **Top bar** | ☰ settings · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO** button + bpm + beats/measure · status messages and diagnostics (they sit to the right of the playhead, so changing text never moves it; hover for the full line) · **Windows** menu · **Load / Save as / Save / Export** — look in **More…** if a top-bar control is missing in a narrow window |
 | **Left panel** | the [asset rack](#the-asset-rack); ☰ docks the **settings panel to its left**, ☰ again closes it |
-| **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **✎ Automation** ([automation manager](#automation-and-value-automation)), **MIX** mixer-layout flip ([mixer layouts](#the-mixer-layouts-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider |
+| **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **Automation** ([automation manager](#automation-and-value-automation)), **MIX** mixer-layout flip ([mixer layouts](#the-mixer-layouts-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider, then the icon tools (**Split** and **Clip color** to start; right-click the toolbar to show or hide these and the others) |
 | **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, a **high-contrast divider at every child-lane boundary**, hairline separators between tracks (no gaps between lanes), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
 | **Mixer** (right dock) | one strip per track, aligned to the exact pixel its timeline block occupies (shared heights + scroll): **name · REC/STOP · on/mute · MREC · +/− child** header row, then **vol / gain / pan** sliders (−∞…+6 dB / raw MIDI readout / **0** reset button), an **FX** chip + enabled chain-slot buttons, and a **synth picker** + **sliders** — strips scroll in lockstep with the timeline. (The master volume/meters are NOT here — they live in the **master out** window, one place, one set of controls. **F9** flips the mixer window between its strip and column layouts — see [the mixer layouts](#the-mixer-layouts-f9).) |
 | **Bottom** | MIDI monitor (every event on `slooper:midi_in`) |
@@ -82,7 +82,9 @@ If the grid toolbar is too wide, drag its own horizontal scrollbar, just
 below the controls and above the ruler. This scrolls the controls, not the
 arrangement.
 
-<!-- UI sweep: #480 (v450), #489 (v457), #557 (v512). -->
+<!-- UI sweep: #480 (v450), #489 (v457), #557 (v512).
+     2026-12-22 batch pins: v1233, v1235-v1237, v1242, v1248, v1249, v1252-v1256,
+     v1260, v1275, v1277, v1278, v1281, v1283, v1289-v1292, v1294. -->
 
 Each **mixer strip** holds the track's whole control surface: the name row
 (click it to select the track — the strip tints), **REC** (turns **STOP**
@@ -95,6 +97,17 @@ dB / −100…+100 text boxes (+ raw MIDI readout), **FX…** opening that track
 track's [instrument](#instruments--synths) (**sliders** edits its
 parameters). **vol** and **master volume** both run −∞…+6 dB (0 dB = unity
 at three-quarters of the slider).
+
+The whole track header is clickable, on a strip and on a mixer column:
+click any blank part to select the track, or right-click it for the track
+menu. Controls keep their own clicks.
+
+**Track names.** Pick **Rename…** in the track menu, or double-click the name
+on a strip. **Enter** or **Apply** confirms, **Esc** cancels, and an empty name
+brings back "Track N". Names are saved with the project and Undo reverts a
+rename. A renamed track shows its name in the mixer, routing and sidechain
+views, window titles and track pickers, menus, dialogs, status messages and
+new take names; long names are cut short. Settings keeps the numbers.
 
 **solo** (mixer strip or MIX column button; the track-head menu ▸
 **Unsolo all** clears every solo) is additive: solo one track or several and the mix plays
@@ -166,7 +179,6 @@ window adds blank below the column). **Shift + wheel** (or the trackpad
 sideways) scrolls across columns when they don't all fit — and on a
 short window the plain wheel also scrolls column content vertically.
 Drag the mixer's bottom or right scrollbar to reach overflowing content.
-The bars reveal on hover and appear only where there is more to scroll.
 In column view, the **scroll: linked / scroll: per-strip** button sits
 in the window header when docked with enough room, or just below it in
 a narrow dock or a floating window. **Linked** is the default (every
@@ -214,8 +226,10 @@ either **docked** into a screen edge or a **free-floating** window:
   carries a **float** button beside `–`/`x` (pulls it out as a free
   window). Moving within the dock never requires undocking.
 - **Double-click a title bar** to toggle docked ⇄ floating.
-- **Right-click a title bar** for the slot menu: dock to any edge, float
-  out, or close. (Docked headers answer right-click too.)
+- **Right-click a window's header bar** — anywhere on it, docked, tabbed or
+  floating — for the slot menu: dock to any edge, float out, or close.
+  Dragging and double-click work from the same area; header buttons keep
+  their own click.
 - **Tab groups — two windows, one slot.** While carrying a window, drop
   it ON ANOTHER docked window's HEADER: the ghost shows that window's
   whole slot, and releasing tabs the carried window into it. The shared
@@ -240,8 +254,10 @@ either **docked** into a screen edge or a **free-floating** window:
   with the default size. Floating windows remember their last float
   rect the same way.
 - **In a narrow or short window**, controls may wrap and the body may
-  scroll. Use the body's scrollbar if a control is out of view. The MIDI
-  monitor keeps **Clear** with its status and lets you scroll the log.
+  scroll. Windows use the same thin scrollbar as the timeline: it shows only
+  when content overflows and widens under the pointer. Synth, sampler, Drum
+  Machine and FX chain windows scroll as one body. The MIDI monitor keeps
+  **Clear** with its status and lets you scroll the log.
 - The top bar's **Windows** menu lists open windows and windows you can
   reopen. It includes open plugin parameter and FX editor windows; a
   closed editor that cannot reopen from the menu is hidden. Scroll if
@@ -252,36 +268,15 @@ either **docked** into a screen edge or a **free-floating** window:
   click later the whole arrangement — slots, sizes, tab groups, what was
   floating, what was open — is back. Delete with the little `x`. Good
   for a tracking view vs. a mixing view.
-- **Dock corner priority** (v299; the corner map is v344). Where the side
-  dock strips meet the top/bottom strips, the overlapping strips contend
-  for the four screen corners. The control lives in the top bar's
-  **Windows** menu, under **dock corners**: a 2x2 grid laid out like the
-  screen (TL, TR on top; BL, BR below). Each corner has its own pair of
-  buttons, one per strip that meets there (TL: **left strip** / **top
-  strip**); the highlighted one runs corner-to-corner. Hovering a button
-  reads: "Which strip runs corner-to-corner where the left and top docks
-  meet. Per corner — the side strips win by default." Picking one saves it
-  and the status line says e.g. "dock corner TL: top strip on top".
-  The **side strips win by default** (the historic layout, so existing
-  arrangements never move). Every corner is independent: top-left can go
-  to the top strip while the other three stay with the side strips. The drag
-  ghost still predicts the exact slot you land in, the setting survives
-  restarts, and it rides window-layout templates.
-- **Corner map (on the dock).** While windows are docked on two or more
-  edges, small chips label the corners of the dock area. `TL·L` means
-  top-left, left strip (L / R / B / T = left / right / bottom / top).
-  Chips yield to floating windows and Asset Rack text. Hover a visible
-  chip to find the **dock corners** control in the **Windows** menu.
-  Chips are paint and hover only; clicks pass through to the window
-  header underneath. They vanish when fewer than two edges hold a docked
-  window. One limit: the two "pinwheel" setups (all four corners owned by
-  the next strip around) cannot be built from nested panels, so one corner
-  falls back to the default owner. That chip's hover adds "Your pick (…)
-  is overridden here", and the toggle's hover mentions the fallback too.
-  (Code: `src/ui.rs` `corner_toggle`, `corner_map_pass`; pins
-  `v344_sixteen_corner_configs_realize_their_owner`,
-  `v344_corner_map_labels_the_effective_owner`,
-  `v344_corner_map_is_paint_and_hover_only`.)
+- **Top-bar menu and dock corners.** Right-click anywhere on the top bar for
+  **dock corners** and everything in the **Windows** menu (the tempo box
+  keeps its own automation menu). Where a side dock strip meets a top or
+  bottom strip, one of them runs into the corner: each of the four corners
+  (TL, TR, BL, BR) has a button per strip, and the highlighted one wins.
+  Side strips win by default. Corners are picked one at a time; a pick that
+  would make all four chase each other round (a "pinwheel") is greyed out
+  until you change another corner. The choice survives restarts and is part
+  of layout templates.
 - **Ctrl+K — command palette.** One box for everything the Windows menu
   does plus every settings category: type to filter (`mixer`, `ports`,
   `reset`…), `↑`/`↓` to choose, `Enter` runs, `Esc` closes. Settings
@@ -440,6 +435,11 @@ on the clip). Three buttons then act on the selected asset:
   where they were. Automation assets never merge (their curves bind to one
   control — two sources would fight).
 
+- Four ticks above the rack, **audio**, **MIDI**, **automation** and
+  **project**, choose which rows it lists; all are on at startup. Unticking a
+  type hides its rows everywhere in the rack, also while searching. **project**
+  covers the **project assets** section and the saved projects at the bottom.
+
 - The rack toolbar groups **+ folder**, **collapse all**, **expand all**
   and the grouping toggle. **x** on a folder removes it from the rack
   (files stay on disk); **scan** re-reads it after external changes.
@@ -493,6 +493,10 @@ on the clip). Three buttons then act on the selected asset:
   to delete it, or right-drag to delete every clip you cross, as **one undo
   step**. No menu opens and the assets stay in the rack. The cursor shows a
   not-allowed sign. Let go of Shift mid-drag to pause.
+- **Quantize clips**: right-click the arranger toolbar and enable **Quantize
+  clips**. Its icon moves the start of every selected clip to the nearest
+  **snap** grid line; lengths stay the same and it is **one undo step**. It is
+  greyed out with nothing selected, with snap off, or during a clip drag.
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
   selection; **Ctrl + A** selects every clip. A group drags sideways as one unit. **Delete**
   removes all selected placements; the assets stay in the rack.
@@ -555,7 +559,8 @@ is **never** captured into a take.
 **Several devices, several clips.** With more than one input device ticked
 in the INPUTS list, each ticked device is captured **separately** and lands
 as its own clip on the armed track, named
-`project name-input device name-Track number` (e.g. `Live set-Motif M2-Track 3`).
+`project name-input device name-track name` (e.g. `Live set-Motif M2-Track 3`
+for an unnamed track).
 Recording the same device again appends `-2`, `-3`, …, so no take is ever
 overwritten. Nothing ticked, or only one thing ticked, records one clip as
 before.
@@ -1496,7 +1501,7 @@ fresh when you reopen.
 
 | Effect | What it shows |
 | --- | --- |
-| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra |
+| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra. **-** / **+** under the band name zoom the gain axis from ±6 dB to +30..−120 dB (opens at ±30 dB) |
 | Compressor | input, output and gain reduction over 3 s with the threshold; a transfer curve with a dot at the detector level (with an external key the dot is not the output level) |
 | Limiter | input, output and gain reduction over 3 s with the detector (threshold) and soft-knee lines |
 | Multiband | input level and gain reduction for the low, mid and high bands |
