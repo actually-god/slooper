@@ -595,6 +595,8 @@ take. Press again (or stop the transport) and the take is written as a
 **`.mid` asset** into the recordings folder and placed as a clip at the
 playhead, exactly like an audio take — playable by the track's synth,
 editable in the [piano roll](#piano-roll), notes visible on the clip.
+With several tracks selected and **mid** ticked on each, one REC press records
+the same performance on every one of them.
 
 ## Instruments & synths
 

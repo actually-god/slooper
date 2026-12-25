@@ -17971,17 +17971,25 @@ impl App {
     /// transport (the pattern clock is the transport); disarming bounces
     /// what was captured into an asset + clip, like an audio take.
     fn toggle_midi_rec(&mut self, i: usize) {
+        self.toggle_midi_rec_at(i, self.backend.engine.pos());
+    }
+
+    /// v1321: [`Self::toggle_midi_rec`] at playhead position `at` (the take's
+    /// start, or its stop). A record pass over several tracks reads it ONCE:
+    /// the transport rolls on while each take commits, and per-track reads
+    /// gave one performance a different window on every track.
+    fn toggle_midi_rec_at(&mut self, i: usize, at: u64) {
         if self.sample_rate == 0 {
             self.status = "MIDI rec: wait for the audio engine".into();
             return;
         }
         let armed = &mut self.midi_rec[i];
         if armed.armed {
-            self.commit_midi_rec(i);
+            self.commit_midi_rec(i, at);
         } else {
             *armed = MidiRecState {
                 armed: true,
-                start: self.backend.engine.pos(),
+                start: at,
                 evs: Vec::new(),
             };
             // v32: the live feed must cover armed tracks (the player hears
@@ -18106,7 +18114,7 @@ impl App {
 
     /// Bounce an armed track: build the pattern, save it to the primary
     /// rack folder, add the asset and place a clip at the take position.
-    fn commit_midi_rec(&mut self, t: usize) {
+    fn commit_midi_rec(&mut self, t: usize, stop: u64) {
         let state = std::mem::take(&mut self.midi_rec[t]);
         // v32: arming is over — drop this track from the RT live-feed set
         // (BEFORE the empty-take early return, so no path leaves it stuck).
@@ -18174,7 +18182,7 @@ impl App {
         // Notes still held at stop ring to the END OF THE TAKE (the stop
         // position), v37: before, a held note only rang to its last event,
         // so an in-progress hold collapsed at commit.
-        let stop_pos = self.backend.engine.pos().max(start + 1);
+        let stop_pos = stop.max(start + 1);
         let end_tick = tick(&pat, end.max(stop_pos));
         for ((ch, note), (s, vel, press)) in open {
             let st = tick(&pat, s);
@@ -26223,9 +26231,10 @@ impl App {
         if !on {
             // An armed MIDI take ends with the transport (audio takes
             // stop for the same reason).
+            let at = self.backend.engine.pos();
             for t in 0..self.n_tracks {
                 if self.midi_rec[t].armed {
-                    self.commit_midi_rec(t);
+                    self.commit_midi_rec(t, at);
                 }
             }
         }
@@ -26320,11 +26329,12 @@ impl App {
             .copied()
             .filter(|&t| rec_group_member_active(self, t))
             .collect();
+        let at = self.backend.engine.pos();
         for &t in tracks {
             // v42: STOP ends a loop for good (armed + live flags).
             self.backend.engine.set_rec_loop(t, false);
             if self.midi_rec.get(t).is_some_and(|m| m.armed) {
-                self.toggle_midi_rec(t);
+                self.toggle_midi_rec_at(t, at);
             }
             if self.auto_rec.get(t).is_some_and(|a| a.armed) {
                 self.toggle_auto_rec(t);
@@ -26419,9 +26429,10 @@ impl App {
                 on: true,
             });
         }
+        let at = self.backend.engine.pos();
         for &t in &armed {
             if self.rec_src[t].midi {
-                self.toggle_midi_rec(t);
+                self.toggle_midi_rec_at(t, at);
             }
             if self.rec_src[t].auto {
                 self.toggle_auto_rec(t);
