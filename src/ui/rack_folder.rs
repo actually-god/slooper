@@ -120,7 +120,7 @@ impl Folders {
 }
 
 /// The longest tail of `s` that `ok` accepts, `""` when none does.
-fn longest_tail<'a>(s: &'a str, ok: impl Fn(&str) -> bool) -> &'a str {
+fn longest_tail(s: &str, ok: impl Fn(&str) -> bool) -> &str {
     s.char_indices()
         .map(|(i, _)| &s[i..])
         .find(|t| ok(t))
