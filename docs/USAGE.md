@@ -360,6 +360,7 @@ under modifiers.
 |---------|----------|---------|--------|
 | Arrangement timeline | Ctrl/Cmd | wheel | time zoom |
 | Arrangement timeline | Shift | wheel | horizontal pan |
+| Arrangement lane | Shift | drag | paint copies of the selected asset — pencil cell cursor |
 | Piano roll canvas | Ctrl/Cmd | wheel | time zoom |
 | Piano roll canvas | Alt | wheel | row zoom |
 | Piano roll canvas | Shift | drag | paint a line of notes — pencil cell cursor |
@@ -479,13 +480,16 @@ on the clip). Three buttons then act on the selected asset:
   length rounded up to the snap grid (snap off: exactly the asset length). A
   single click places one. Occupied places are skipped, never stacked, and one
   drag is **one undo step**. **Esc** or the icon turns it off.
+- **Shift paint**: with a rack asset selected, hold **Shift** and drag along a
+  lane to paint the same way without turning Paint on. The cursor turns into a
+  pencil cell. Let go of Shift mid-drag to pause; press it again to resume from
+  the pointer.
 - **Sweep delete**: with Paint on, hold the right button and drag: every clip
   the pointer crosses is removed, on any lane, and the whole drag is **one
   undo step**. The assets stay in the rack, and no asset needs to be selected.
   A right click without a drag still opens the clip menu.
 - **Select**: click a clip; **Ctrl + click** adds or removes clips from the
-  selection; **Shift + click** extends to a same-lane run; **Ctrl + A**
-  selects every clip. A group drags sideways as one unit. **Delete**
+  selection; **Ctrl + A** selects every clip. A group drags sideways as one unit. **Delete**
   removes all selected placements; the assets stay in the rack.
 - **Child lanes**: **+** adds a lane to a track; **−** removes the last one
   (its clips go with it — base lane only ever survives). Recording or
