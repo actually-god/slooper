@@ -14,6 +14,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Asset rack type filters.** Four ticks at the top of the rack (audio, MIDI,
   automation, project) hide that type of row, also while searching. Project covers
   the project assets section and the saved projects. All are on at startup.
+- **Bar 1 time section marker.** Every project shows the tempo and time
+  signature at bar 1 on the ruler. Click it to edit the tempo and beats; it
+  cannot be removed.
 - **Tool cursors.** Arranger Paint shows a brush, the piano roll's Paint notes
   a pencil and Velocity curve a crosshair with a curve, matching their toolbar
   icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
