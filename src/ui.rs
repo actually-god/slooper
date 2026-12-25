@@ -91,6 +91,10 @@ mod main_toolbar;
 mod paint_erase;
 mod instrument_output;
 mod track_rename;
+mod fm_view;
+mod additive_view;
+mod grain_view;
+mod tri_view;
 
 /// Fixed mixer-layout alias. Decode old saved assignments to this key so
 /// they can be discarded after slot migration; never learn it as a shortcut.
@@ -1907,14 +1911,16 @@ const PICK_PARAM_H: f32 = 30.0;
 /// `&arr_alen(&self.assets, self.sample_rate)` even while the receiver
 /// `&mut self.arr` is borrowed (disjoint field captures only).
 /// v172: default asset/clip name for a plain recording:
-/// `[project]-[input device]-Track N`. Every non-empty component goes
+/// `[project]-[input device]-[track label]` ("Track N" unless the track is
+/// named; v1292 keeps 32 characters of it). Every non-empty component goes
 /// through `sanitize_name` (Windows-illegal characters fold to `-`), and
 /// components that sanitize away to nothing are skipped — so a missing
 /// project name or a punctuation-only device can never produce a
 /// `--Track 3` double separator or a leading dash.
-fn take_asset_name(proj: &str, device: Option<&str>, track: usize) -> String {
+fn take_asset_name(proj: &str, device: Option<&str>, track: &str) -> String {
     let mut segs: Vec<String> = Vec::new();
-    for raw in [Some(proj), device].into_iter().flatten() {
+    let track: String = track.chars().take(32).collect();
+    for raw in [Some(proj), device, Some(&track)].into_iter().flatten() {
         let raw = raw.trim();
         if raw.is_empty() {
             continue;
@@ -1927,8 +1933,18 @@ fn take_asset_name(proj: &str, device: Option<&str>, track: usize) -> String {
             segs.push(seg);
         }
     }
-    segs.push(format!("Track {}", track + 1));
-    segs.join("-")
+    let name = segs.join("-");
+    // A track name can leave nothing, or a Windows device name ("Aux").
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let device_name = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|c: char| c.is_ascii_digit()));
+    match (name.is_empty(), device_name) {
+        (true, _) => "take".into(),
+        (_, true) => format!("take-{name}"),
+        _ => name,
+    }
 }
 
 fn arr_alen<'a>(assets: &'a [Asset], sr: u32) -> impl Fn(u32) -> u64 + 'a {
@@ -2156,8 +2172,8 @@ fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
     if let Some(col) = pick {
         app.set_trk_color(t, col);
         app.status = match col {
-            Some(i) => format!("track {} color: {}", t + 1, CLIP_PALETTE_NAMES[i as usize]),
-            None => format!("track {} color reset \u{b7} built-in clip colors", t + 1),
+            Some(i) => format!("{} color: {}", app.trk_phrase(t), CLIP_PALETTE_NAMES[i as usize]),
+            None => format!("{} color reset \u{b7} built-in clip colors", app.trk_phrase(t)),
         };
         return true;
     }
@@ -2261,7 +2277,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
             *slot = (id, nm);
         }
         app.publish_clip_xf(t);
-        app.status = format!("track {} clip crossfade: {}", t + 1, echo);
+        app.status = format!("{} clip crossfade: {}", app.trk_phrase(t), echo);
         ui.close();
     }
     // v94 (sc-1): the selection replaces one-by-one checkbox joins — every
@@ -2308,7 +2324,14 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .clicked()
     {
         app.tpl_track = t;
-        app.tpl_name = format!("Track {}", t + 1);
+        // v1292: a name with no file-safe character could not be saved, so
+        // the box keeps the numbered default for it.
+        let name = app.arr.track_label(t, crate::arrange::LabelForm::Full);
+        app.tpl_name = if crate::presetbar::sanitize(&name).is_empty() {
+            format!("Track {}", t + 1)
+        } else {
+            name.into_owned()
+        };
         app.show_tpl = true;
         ui.close();
     }
@@ -3525,9 +3548,12 @@ pub struct App {
     /// (piano-roll "preview through track" — a SET since sc-2: previewing
     /// a multi-selection finally sounds the keying partner, which is how
     /// sidechain ducking becomes audible in preview). Empty = the default
-    /// synth script. A multi-selection pushes itself here via the v94
-    /// click seam; the piano-roll picker edits it with toggle rows.
+    /// synth script. This is the picker's persisted set; a multi-selection
+    /// overrides it without rewriting it (see [`App::preview_route`]).
     preview_tracks: Vec<usize>,
+    /// v1307: the picker was used since the last selection change, so it
+    /// outranks a multi-selection.
+    preview_picked: bool,
     /// Piano-roll note clipboard (Ctrl+C/V while the roll has focus).
     roll_clip: Option<Vec<crate::midipat::Note>>,
     /// v630 (card t_1b939db9): the automation manager's NODE clipboard —
@@ -4656,6 +4682,7 @@ impl App {
             preview_enabled: cfg.preview_on,
             preview_secs: cfg.preview_secs.max(0.0).to_string(),
             preview_tracks: preview_set_from_cfg(&cfg),
+            preview_picked: false,
             roll_clip: None,
             auto_clip: None,
             snap_on: cfg.snap_on,
@@ -4956,7 +4983,7 @@ impl App {
         // before the window repaints — echo what is being listened for.
         self.status = format!(
             "listening for MIDI: {} \u{b7} move a control or play a note (Esc cancels)",
-            MidiAction::ALL[idx].label()
+            MidiAction::ALL[idx].status_label(&self.arr)
         );
     }
 
@@ -4984,7 +5011,7 @@ impl App {
         });
         self.status = format!(
             "knob learn: {} — move the knob to define its axis",
-            MidiAction::ALL[idx].label()
+            MidiAction::ALL[idx].status_label(&self.arr)
         );
     }
 
@@ -5111,7 +5138,7 @@ impl App {
         self.save_config();
         self.status = format!(
             "bound {} to axis {} (raw {}–{}{})",
-            MidiAction::ALL[slot].label(),
+            MidiAction::ALL[slot].status_label(&self.arr),
             bind.axis_label(),
             lo,
             hi,
@@ -5134,7 +5161,7 @@ impl App {
         self.save_config();
         self.status = format!(
             "bound {} to {}",
-            MidiAction::ALL[slot].label(),
+            MidiAction::ALL[slot].status_label(&self.arr),
             bind.label()
         );
     }
@@ -5144,7 +5171,7 @@ impl App {
     pub(crate) fn clear_midi_bind(&mut self, slot: usize) {
         self.midi_binds[slot] = None;
         self.save_config();
-        self.status = format!("cleared MIDI binding: {}", MidiAction::ALL[slot].label());
+        self.status = format!("cleared MIDI binding: {}", MidiAction::ALL[slot].status_label(&self.arr));
     }
 
     /// Arm the keyboard "press a key" slot for `idx` (cancels any MIDI cell
@@ -5154,7 +5181,7 @@ impl App {
         self.midi_learning_slot = None;
         self.status = format!(
             "press a key for: {} (Esc cancels)",
-            MidiAction::ALL[idx].label()
+            MidiAction::ALL[idx].status_label(&self.arr)
         );
     }
 
@@ -5507,7 +5534,7 @@ impl App {
                                 self.save_config();
                             }
                             self.status =
-                                format!("{verb}: {}", MidiAction::ALL[kl.slot].label());
+                                format!("{verb}: {}", MidiAction::ALL[kl.slot].status_label(&self.arr));
                         }
                     }
                 }
@@ -5534,7 +5561,7 @@ impl App {
                     self.midi_learning_slot = None;
                     // v179: the cell blanking is easy to miss — echo it.
                     self.status =
-                        format!("key learn cancelled: {}", MidiAction::ALL[slot].label());
+                        format!("key learn cancelled: {}", MidiAction::ALL[slot].status_label(&self.arr));
                 } else if k == egui::Key::Delete {
                     // Delete is reserved: it can never be bound. Pressing it
                     // while a key cell listens unbinds that slot (blank),
@@ -5542,7 +5569,7 @@ impl App {
                     self.short_keys[slot] = None;
                     self.learning_slot = None;
                     self.save_config();
-                    self.status = format!("cleared binding: {}", MidiAction::ALL[slot].label());
+                    self.status = format!("cleared binding: {}", MidiAction::ALL[slot].status_label(&self.arr));
                 } else if k == MIXER_LAYOUT_KEY {
                     self.status = format!("{} is reserved for mixer layout — try another key", key_display(k));
                 } else {
@@ -5558,7 +5585,7 @@ impl App {
                             self.status = format!(
                                 "bound key {} > {}",
                                 key_display(k),
-                                MidiAction::ALL[slot].label()
+                                MidiAction::ALL[slot].status_label(&self.arr)
                             );
                         }
                     }
@@ -5597,7 +5624,7 @@ impl App {
                     self.midi_learning_slot = None;
                     // v179: cancel must echo like arm/commit do.
                     self.status =
-                        format!("listening cancelled: {}", MidiAction::ALL[slot].label());
+                        format!("listening cancelled: {}", MidiAction::ALL[slot].status_label(&self.arr));
                 } else if k == egui::Key::Delete {
                     // Delete clears this MIDI cell's binding (the knob
                     // wizard is handled in its own branch above).
@@ -6385,9 +6412,9 @@ impl App {
         let now = !self.backend.engine.chain_enabled(t);
         self.backend.engine.set_chain_enabled(t, now);
         self.status = if now {
-            format!("track {} FX chain ON \u{b7} all effect slots audible", t + 1)
+            format!("{} FX chain ON \u{b7} all effect slots audible", self.trk_phrase(t))
         } else {
-            format!("track {} FX chain OFF \u{b7} audio passes through dry", t + 1)
+            format!("{} FX chain OFF \u{b7} audio passes through dry", self.trk_phrase(t))
         };
     }
 
@@ -6780,7 +6807,7 @@ impl App {
             names.push(if s == 0 {
                 "master".to_string()
             } else {
-                format!("track {s}") // slot s == 1-based track id
+                self.trk_phrase(usize::from(s) - 1).into_owned() // slot s == 1-based track id
             });
         }
         if names.is_empty() {
@@ -6792,7 +6819,7 @@ impl App {
         }
         self.status = format!(
             "route {} > {} {}",
-            t + 1,
+            self.arr.track_label(t, crate::arrange::LabelForm::Phrase("")),
             names.join(" + "),
             if turning_off {
                 "off"
@@ -6815,7 +6842,7 @@ impl App {
             return;
         }
         self.set_track_route(t, 0, false);
-        self.status = format!("route {} > None", t + 1);
+        self.status = format!("route {} > None", self.arr.track_label(t, crate::arrange::LabelForm::Phrase("")));
     }
 
     /// Rebuild loop `i`'s live effect chain from its window rows and hand it
@@ -7077,7 +7104,7 @@ impl App {
             .desc(stem)
             .map(|d| d.name.clone())
             .unwrap_or_else(|| stem.to_string());
-        self.status = format!("added \u{201c}{name}\u{201d} to track {} chain", i + 1);
+        self.status = format!("added \u{201c}{name}\u{201d} to {} chain", self.trk_phrase(i));
     }
 
     /// Set the host key amount on a track's keyless script slot. The row
@@ -7099,7 +7126,7 @@ impl App {
         if *sc_duck_amount != amount {
             *sc_duck_amount = amount;
             self.fx_save_pending = true;
-            self.status = format!("track {} effect {}: sidechain duck {:.0}%", t + 1, k + 1, amount * 100.0);
+            self.status = format!("{} effect {}: sidechain duck {:.0}%", self.trk_phrase(t), k + 1, amount * 100.0);
         }
         true
     }
@@ -7197,7 +7224,7 @@ impl App {
         else {
             return; // no-op run — never write or echo
         };
-        let names: Vec<String> = changed.iter().map(|d| format!("T{}", d + 1)).collect();
+        let names: Vec<String> = changed.iter().map(|&d| self.trk_tag(d).into_owned()).collect();
         self.set_sc_send_mask(t, m);
         self.fx_save_pending = true;
         if !shift {
@@ -7206,9 +7233,9 @@ impl App {
         // v179 copy contract: the add/remove sentences live here exactly
         // once (v179_hover_and_echo_copy_present counts them).
         if last_on {
-            self.status = format!("sidechain: {} now keys T{}", names.join(" + "), t + 1);
+            self.status = format!("sidechain: {} now keys {}", names.join(" + "), self.trk_tag(t));
         } else {
-            self.status = format!("sidechain: {} no longer keys T{}", names.join(" + "), t + 1);
+            self.status = format!("sidechain: {} no longer keys {}", names.join(" + "), self.trk_tag(t));
         }
     }
 
@@ -7221,7 +7248,7 @@ impl App {
         self.set_sc_send_mask(t, 0);
         self.fx_save_pending = true;
         self.sc_anchor = None;
-        self.status = format!("sidechain: T{} no longer keyed by anything", t + 1);
+        self.status = format!("sidechain: {} no longer keyed by anything", self.trk_tag(t));
     }
 
     /// v204 (MIX-SC-2): the ONE interaction home for a per-instance
@@ -7248,7 +7275,7 @@ impl App {
         let Some((m, changed, last_on)) = Self::sc_mask_run(cur, anchor, s, shift, t) else {
             return; // no-op run — never write or echo
         };
-        let names: Vec<String> = changed.iter().map(|d| format!("track {}", d + 1)).collect();
+        let names: Vec<String> = changed.iter().map(|&d| self.trk_phrase(d).into_owned()).collect();
         self.set_slot_sc_src(t, k, m);
         self.fx_save_pending = true;
         if !shift {
@@ -8287,8 +8314,8 @@ impl App {
             }
             self.track_bend_range[t] = r;
             self.status = format!(
-                "bend range track {}: {} (RPN0 sent to plugin)",
-                t + 1,
+                "bend range {}: {} (RPN0 sent to plugin)",
+                self.trk_phrase(t),
                 if r == 0 {
                     "off".to_string()
                 } else {
@@ -8348,9 +8375,9 @@ impl App {
         // v80: started-echo in the status bar (the vst_note alone sits
         // only inside the picker popup — the v76 "never silent" rule).
         self.status = format!(
-            "{}: loading on the plugin thread \u{2014} track {} chain",
+            "{}: loading on the plugin thread \u{2014} {} chain",
             e.name,
-            i + 1
+            self.trk_phrase(i)
         );
         self.fx_rows[i].push(ChainRow::Vst {
             state: None,
@@ -8530,7 +8557,7 @@ impl App {
             match res {
                 Ok(entry) => {
                     self.land_track_synth_vst(t, entry);
-                    let mut msg = format!("track {t}: synth {label} loaded");
+                    let mut msg = format!("{}: synth {label} loaded", self.trk_phrase(t));
                     // v41: an open landing after an explicit bind (♪ pick
                     // is the only path with open_gui=true) is user intent.
                     if open_gui && !self.synth_gui_open(t, true) {
@@ -8541,7 +8568,7 @@ impl App {
                     }
                     self.status = msg;
                 }
-                Err(err) => self.status = format!("track {t}: synth {label}: {err}"),
+                Err(err) => self.status = format!("{}: synth {label}: {err}", self.trk_phrase(t)),
             }
             changed = true;
         }
@@ -8583,7 +8610,7 @@ impl App {
                 })
                 .note();
             self.save_config();
-            self.status = format!("removed \u{201c}{label}\u{201d} from track {} chain{echo}", i + 1);
+            self.status = format!("removed \u{201c}{label}\u{201d} from {} chain{echo}", self.trk_phrase(i));
         }
     }
 
@@ -8623,9 +8650,9 @@ impl App {
             // v80: an edge request that somehow arrives still answers —
             // the row chrome disables the arrow, but never swallow a click.
             self.status = if dir < 0 {
-                format!("already first in the track {} chain", i + 1)
+                format!("already first in the {} chain", self.trk_phrase(i))
             } else {
-                format!("already last in the track {} chain", i + 1)
+                format!("already last in the {} chain", self.trk_phrase(i))
             };
             return;
         }
@@ -8647,9 +8674,9 @@ impl App {
             .note();
         self.save_config();
         self.status = format!(
-            "moved \u{201c}{label}\u{201d} {} the track {} chain{echo}",
+            "moved \u{201c}{label}\u{201d} {} the {} chain{echo}",
             if dir < 0 { "up" } else { "down" },
-            i + 1
+            self.trk_phrase(i)
         );
     }
 
@@ -8695,11 +8722,11 @@ impl App {
         self.save_config();
         self.status = if now {
             format!(
-                "muted \u{201c}{label}\u{201d} on track {} \u{b7} audio passes through",
-                i + 1
+                "muted \u{201c}{label}\u{201d} on {} \u{b7} audio passes through",
+                self.trk_phrase(i)
             )
         } else {
-            format!("unmuted \u{201c}{label}\u{201d} on track {}", i + 1)
+            format!("unmuted \u{201c}{label}\u{201d} on {}", self.trk_phrase(i))
         };
     }
 
@@ -8869,7 +8896,7 @@ impl App {
             } else {
                 format!("on ({})", fx::fmt_param_value(edit.active * 100.0, fx::SLOOPER_UNIT_PERCENT))
             };
-            self.status = format!("track {} effect {}: sidechain {state}", t + 1, r + 1);
+            self.status = format!("{} effect {}: sidechain {state}", self.trk_phrase(t), r + 1);
         }
         if let Some((loop_i, target, v)) = ctx_req {
             // v35 R7: right-click opens the same value mini-menu every
@@ -9646,6 +9673,7 @@ impl App {
             return;
         }
         self.track_sel = (0..n).collect();
+        self.preview_picked = false;
         // `selected` is already < n_tracks (App invariant) and a member.
         self.status = format!("selected all {n} track(s)");
     }
@@ -9690,7 +9718,7 @@ impl App {
         if self.pointer_over_mixer(ctx) && self.track_sel.len() > 1 {
             let keep = self.selected;
             self.select_track_plain(keep);
-            self.status = format!("track selection cleared \u{b7} track {} stays active", keep + 1);
+            self.status = format!("track selection cleared \u{b7} {} stays active", self.trk_phrase(keep));
             return true;
         }
         self.deselect_clips()
@@ -9746,13 +9774,15 @@ impl App {
         self.track_sel.contains(&t)
     }
 
-    /// v94: member list for echoes, 1-based ("1, 3, 5").
-    fn track_sel_list(&self) -> String {
-        self.track_sel
-            .iter()
-            .map(|&t| (t + 1).to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+    /// v1294: track `t` inside a status or hover sentence: "track 3", or
+    /// its name.
+    pub(crate) fn trk_phrase(&self, t: usize) -> std::borrow::Cow<'_, str> {
+        self.arr.track_label(t, crate::arrange::LabelForm::Phrase("track "))
+    }
+
+    /// v1294: the short tag ("T3", or the cut name).
+    pub(crate) fn trk_tag(&self, t: usize) -> std::borrow::Cow<'_, str> {
+        self.arr.track_label(t, crate::arrange::LabelForm::Compact)
     }
 
     /// v94: programmatic single-select (MIDI actions, drum commit): replaces
@@ -9764,6 +9794,7 @@ impl App {
         self.track_sel = vec![t];
         self.track_sel_anchor = t;
         self.last_click_track = Some(t);
+        self.preview_picked = false;
     }
 
     /// v94 (sc-1): the ONE handler for track-row clicks — the mixer dock
@@ -9788,21 +9819,27 @@ impl App {
             if !self.track_sel.contains(&self.selected) {
                 self.selected = a;
             }
-            self.status = format!("tracks {}–{} selected ({})", lo + 1, hi + 1, hi - lo + 1);
+            let named = |t: usize| self.arr.tracks[t].name.is_some();
+            let run = if named(lo) || named(hi) {
+                format!("{}–{}", self.trk_phrase(lo), self.trk_phrase(hi))
+            } else {
+                format!("tracks {}–{}", lo + 1, hi + 1)
+            };
+            self.status = format!("{run} selected ({})", hi - lo + 1);
         } else if ctrl {
             if self.track_sel.contains(&t) {
                 if self.track_sel.len() == 1 {
                     self.status =
-                        format!("track {}: one track must stay selected", t + 1);
+                        format!("{}: one track must stay selected", self.trk_phrase(t));
                 } else {
                     self.track_sel.retain(|&j| j != t);
                     if !self.track_sel.contains(&self.selected) {
                         self.selected = self.track_sel[0];
                     }
                     self.status = format!(
-                        "track {} unselected \u{b7} tracks {} selected ({})",
-                        t + 1,
-                        self.track_sel_list(),
+                        "{} unselected \u{b7} {} selected ({})",
+                        self.trk_phrase(t),
+                        self.arr.tracks_phrase(&self.track_sel),
                         self.track_sel.len()
                     );
                 }
@@ -9812,25 +9849,17 @@ impl App {
                 self.selected = t;
                 self.track_sel_anchor = t;
                 self.status = format!(
-                    "tracks {} selected ({})",
-                    self.track_sel_list(),
+                    "{} selected ({})",
+                    self.arr.tracks_phrase(&self.track_sel),
                     self.track_sel.len()
                 );
             }
         } else {
             self.select_track_plain(t);
-            self.status = format!("track {} selected", t + 1);
+            self.status = format!("{} selected", self.trk_phrase(t));
         }
-        // v96 (sc-2): a MULTI-selection IS the preview route — the user
-        // story ("sidechain appears not to work in preview") is select
-        // source+target, hit preview, HEAR the duck. A single selection
-        // deliberately leaves the picker's set alone (decades-old
-        // single-track behavior, acceptance A2). Runtime-only: no
-        // save_config here — selection churn must not spam the file,
-        // and the picker stays the persisted authority.
-        if self.track_sel.len() >= 2 {
-            self.preview_tracks = self.track_sel.clone();
-        }
+        // v1307: the new selection drives previews again.
+        self.preview_picked = false;
     }
 
     /// v94: keep the set invariant when `n_tracks` changes (Settings seam)
@@ -9875,27 +9904,22 @@ impl App {
                 continue;
             }
             self.rec_group.push(t);
-            joined.push(t + 1);
+            joined.push(t);
         }
         if joined.is_empty() {
             self.status = format!(
                 "record group: already joined \u{b7} {} track(s)",
                 self.rec_group.len()
             );
-        } else if joined.len() == 1 {
-            self.status = format!(
-                "record group: track {} joins \u{2014} {} track(s) selected",
-                joined[0],
-                self.rec_group.len()
-            );
         } else {
+            let who = match joined[..] {
+                [t] => self.trk_phrase(t).into_owned(),
+                _ => self.arr.tracks_phrase(&joined),
+            };
             self.status = format!(
-                "record group: tracks {} join \u{2014} {} track(s) selected",
-                joined
-                    .iter()
-                    .map(|n| n.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                "record group: {} {} \u{2014} {} track(s) selected",
+                who,
+                if joined.len() == 1 { "joins" } else { "join" },
                 self.rec_group.len()
             );
         }
@@ -9924,22 +9948,16 @@ impl App {
             return;
         }
         self.rec_group.retain(|j| !left.contains(j));
-        if left.len() == 1 {
-            self.status = format!(
-                "record group: track {} leaves \u{2014} {} track(s) selected",
-                left[0] + 1,
-                self.rec_group.len()
-            );
-        } else {
-            self.status = format!(
-                "record group: tracks {} leave \u{2014} {} track(s) selected",
-                left.iter()
-                    .map(|n| (n + 1).to_string())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                self.rec_group.len()
-            );
-        }
+        let who = match left[..] {
+            [t] => self.trk_phrase(t).into_owned(),
+            _ => self.arr.tracks_phrase(&left),
+        };
+        self.status = format!(
+            "record group: {} {} \u{2014} {} track(s) selected",
+            who,
+            if left.len() == 1 { "leaves" } else { "leave" },
+            self.rec_group.len()
+        );
     }
 
     /// v34 R18: the shift+click RUN anchored at `sel_anchor` and landing
@@ -10242,8 +10260,8 @@ impl App {
         self.arr.add_lane(t);
         self.push_project();
         self.status = format!(
-            "track {}: child lane added ({} lanes)",
-            t + 1,
+            "{}: child lane added ({} lanes)",
+            self.trk_phrase(t),
             self.arr.tracks[t].lanes.len()
         );
     }
@@ -10622,9 +10640,9 @@ impl App {
         self.push_project();
         self.scroll_view_to(pos);
         self.status = format!(
-            "pasted {} clip(s) at the playhead \u{b7} track {}",
+            "pasted {} clip(s) at the playhead \u{b7} {}",
             npaste,
-            t_target + 1
+            self.trk_phrase(t_target)
         );
     }
 
@@ -10662,8 +10680,8 @@ impl App {
         self.push_project();
         self.scroll_view_to(pos);
         self.status = format!(
-            "placed \u{201c}{name}\u{201d} at the playhead \u{b7} track {}",
-            t + 1
+            "placed \u{201c}{name}\u{201d} at the playhead \u{b7} {}",
+            self.trk_phrase(t)
         );
     }
 
@@ -10795,7 +10813,7 @@ impl App {
 
     fn paint_commit(&mut self, s: &PaintStroke) {
         self.push_project();
-        self.status = format!("painted {} clip(s) on track {}", s.placed, s.t + 1);
+        self.status = format!("painted {} clip(s) on {}", s.placed, self.trk_phrase(s.t));
     }
 
     /// Pan the horizontal view so a timeline position is visible.
@@ -11571,6 +11589,7 @@ impl App {
             "preview_tracks" => {
                 self.preview_tracks = preview_set_from_cfg(cfg);
                 self.preview_tracks.retain(|&t| t < self.n_tracks);
+                self.preview_picked = true;
             }
             "snap_on" => self.snap_on = cfg.snap_on,
             "auto_snap_on" => self.auto_snap_on = cfg.auto_snap_on,
@@ -13634,7 +13653,7 @@ impl App {
             );
             let label = stem.unwrap_or_default();
             self.vst_synth_open[t] = Some((label.clone(), rx, open_gui_on_land));
-            self.status = format!("track {t}: synth {label} loading…");
+            self.status = format!("{}: synth {label} loading…", self.trk_phrase(t));
             return true;
         }
         self.rebuild_track_synth_sync(t)
@@ -13874,8 +13893,8 @@ impl App {
         self.rebuild_track_synth_bind(t, is_vst && open_gui_on_land);
         self.save_config();
         let bind_msg = format!(
-            "track {}: synth {}",
-            t + 1,
+            "{}: synth {}",
+            self.trk_phrase(t),
             if stem.is_empty() {
                 "default (piano)"
             } else if is_vst {
@@ -14021,8 +14040,8 @@ impl App {
             // v169: one transport-start seam for every recorder.
             self.start_transport_now();
             self.status = format!(
-                "track {}: automation recording \u{2014} MOVE the control you want to capture",
-                i + 1
+                "{}: automation recording \u{2014} MOVE the control you want to capture",
+                self.trk_phrase(i)
             );
         }
     }
@@ -14120,8 +14139,8 @@ impl App {
         self.push_project();
         self.save_config();
         self.status = format!(
-            "track {}: automation take on {} > clip \u{201c}{name}\u{201d} (lane {})",
-            i + 1,
+            "{}: automation take on {} > clip \u{201c}{name}\u{201d} (lane {})",
+            self.trk_phrase(i),
             crate::automation::describe_target(&target),
             lane + 1
         );
@@ -14738,8 +14757,8 @@ impl App {
         self.last_click_track = Some(t);
         self.sel_clips = new_ids;
         let mut msg = format!(
-            "drums: {n} hits committed to track {} (one lane per pad)",
-            t + 1
+            "drums: {n} hits committed to {} (one lane per pad)",
+            self.trk_phrase(t)
         );
         if silent_hits > 0 {
             msg.push_str(&format!(" \u{2014} {silent_hits} hit(s) skipped: pad silent/muted"));
@@ -14987,7 +15006,7 @@ impl App {
         self.status = format!(
             "automation: curve bound to {} \u{2014} save creates the asset + clip{}",
             crate::automation::describe_target(target),
-            owner.map_or(String::new(), |t| format!(" on track {}", t + 1))
+            owner.map_or(String::new(), |t| format!(" on {}", self.trk_phrase(t)))
         );
     }
 
@@ -16201,7 +16220,7 @@ impl App {
                             dirty = true;
                             // v178 (TS-023): the whole grid re-renders for
                             // another track's kit — say which one.
-                            self.status = format!("drums: editing track {}\u{2019}s kit", t + 1);
+                            self.status = format!("drums: editing {}\u{2019}s kit", self.trk_phrase(t));
                         }
                     }
                 });
@@ -16472,9 +16491,9 @@ impl App {
                 }
             });
         ui.label(crate::kit::dialog_note(format!(
-            "kit of track {} \u{b7} sounds, velocities and mute: \
+            "kit of {} \u{b7} sounds, velocities and mute: \
                      this track's SYNTHS window (drum kit)",
-            trk + 1
+            self.trk_phrase(trk)
         )));
         if self.drum.playing {
             ctx.request_repaint();
@@ -17941,8 +17960,8 @@ impl App {
         self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.status = format!(
-            "automation \u{201c}{name}\u{201d} > track {} lane {} \u{b7} AUTO on the clip edits it",
-            track + 1,
+            "automation \u{201c}{name}\u{201d} > {} lane {} \u{b7} AUTO on the clip edits it",
+            self.trk_phrase(track),
             lane + 1,
         );
         Some((id, lane))
@@ -17972,7 +17991,7 @@ impl App {
             // Cmd::PlayAll round trip — same engine effect, now synchronous
             // and headless-observable like the rest of the arm).
             self.start_transport_now();
-            self.status = format!("track {}: MIDI recording…", i + 1);
+            self.status = format!("{}: MIDI recording…", self.trk_phrase(i));
         }
     }
 
@@ -18093,7 +18112,7 @@ impl App {
         // (BEFORE the empty-take early return, so no path leaves it stuck).
         self.backend.engine.set_midi_rec_arm(t, false);
         if state.evs.is_empty() {
-            self.status = format!("track {}: no MIDI captured", t + 1);
+            self.status = format!("{}: no MIDI captured", self.trk_phrase(t));
             return;
         }
         let start = state.start;
@@ -18184,7 +18203,7 @@ impl App {
             .unwrap_or(1);
         pat.len_ticks = tick(&pat, stop_pos).max(used).max(1);
         if pat.is_empty() {
-            self.status = format!("track {}: no MIDI captured", t + 1);
+            self.status = format!("{}: no MIDI captured", self.trk_phrase(t));
             return;
         }
         // Unique name in the primary folder ("take", "take-2", …).
@@ -18225,8 +18244,8 @@ impl App {
         self.push_project();
         self.save_config();
         self.status = format!(
-            "track {}: MIDI take · clip in lane {} (“{name}”)",
-            t + 1,
+            "{}: MIDI take · clip in lane {} (“{name}”)",
+            self.trk_phrase(t),
             lane + 1
         );
     }
@@ -18345,6 +18364,10 @@ impl App {
     /// The owning surface releases it: `roll_pass` on button-up or
     /// `sampler_map_inline` after the key-up tail.
     fn roll_key_hold(&mut self, note: u8) {
+        self.roll_key_hold_on(note, self.preview_route());
+    }
+
+    fn roll_key_hold_on(&mut self, note: u8, route: Vec<usize>) {
         if self.roll_hold == Some(note) {
             return; // same pitch already held
         }
@@ -18359,7 +18382,6 @@ impl App {
         }
         self.roll_hold = Some(note);
         let ev: Vec<crate::audio::MidiEv> = vec![(0, 3, 0, note, 100)];
-        let route = self.preview_route();
         if !route.is_empty() {
             // v96 (sc-2): held note on EVERY routed track — each through
             // its own headless copy, so source and target sustain together.
@@ -18404,13 +18426,18 @@ impl App {
         }
     }
 
-    /// v96 (sc-2): the live preview routing set — entries are clamped on
-    /// every track-count change, re-filtered here anyway so a stale
-    /// persisted index can only ever fall back to the default piano,
-    /// never route an audition onto a phantom track.
+    /// The live preview routing set: a selection of 2+ tracks (so a
+    /// sidechain pair sounds together), else the picker's set; the picker
+    /// also wins when used after the selection was made. Entries are
+    /// filtered so a stale persisted index can only ever fall back to the
+    /// default piano, never route an audition onto a phantom track.
     fn preview_route(&self) -> Vec<usize> {
-        self.preview_tracks
-            .iter()
+        let set = if self.track_sel.len() >= 2 && !self.preview_picked {
+            &self.track_sel
+        } else {
+            &self.preview_tracks
+        };
+        set.iter()
             .copied()
             .filter(|&t| t < self.n_tracks)
             .collect()
@@ -19459,8 +19486,8 @@ impl App {
             let raised = self.raise_bend_range_for_curve_demand(&roll.pat, roll.edit_asset);
             let mut suffix = match raised.first() {
                 Some(&(t, r)) => format!(
-                    " \u{b7} bend range raised to {r} st (auto for curve, track {})",
-                    t + 1
+                    " \u{b7} bend range raised to {r} st (auto for curve, {})",
+                    self.trk_phrase(t)
                 ),
                 None => String::new(),
             };
@@ -19469,8 +19496,8 @@ impl App {
             if let Some((t, lim)) = self.curve_demand_over_plugin_limit(&roll.pat, roll.edit_asset)
             {
                 suffix.push_str(&format!(
-                    " \u{b7} track {}'s plugin bends at most {lim} st - deeper curve points wall there",
-                    t + 1
+                    " \u{b7} {}'s plugin bends at most {lim} st - deeper curve points wall there",
+                    self.trk_phrase(t)
                 ));
             }
             self.status = format!("{e}{suffix} \u{b7} {}", self.status);
@@ -19663,6 +19690,11 @@ impl App {
                                 }
                             }
                         });
+                    if to_default || toggle.is_some() {
+                        // v1307: edit what the popup shows as ticked.
+                        self.preview_tracks = route;
+                        self.preview_picked = true;
+                    }
                     if to_default {
                         self.preview_tracks.clear();
                         self.save_config();
@@ -22945,8 +22977,8 @@ impl App {
         self.rack_reindex_after_write(Some(0));
         self.push_project();
         self.status = format!(
-            "piano roll: saved \u{201c}{name}\u{201d} > track {}, lane {}",
-            track + 1,
+            "piano roll: saved \u{201c}{name}\u{201d} > {}, lane {}",
+            self.trk_phrase(track),
             lane + 1
         );
     }
@@ -22961,11 +22993,18 @@ impl App {
             return;
         }
         self.smap_hold = Some(note);
-        // v96: faithful port of the old single-route force — a sampler-map
-        // key auditions through THAT sampler's track; the set collapses to
-        // it (the map being clicked belongs to that one track).
-        self.preview_tracks = vec![t];
-        self.roll_key_hold(note);
+        // A sampler-map key always sounds THAT sampler's track, joined by
+        // the preview route when 2+ tracks are selected (v1307).
+        let mut route = if self.track_sel.len() >= 2 {
+            self.preview_route()
+        } else {
+            Vec::new()
+        };
+        if !route.contains(&t) {
+            route.push(t);
+            route.sort_unstable();
+        }
+        self.roll_key_hold_on(note, route);
     }
 
     /// v56 R3: end a hold gesture, but let the note ring for a short tail
@@ -23268,8 +23307,8 @@ impl App {
         self.drum.ensure_rows(self.kit(t).len());
         self.save_config();
         self.status = format!(
-            "drum kit: track {} restored to the {}-pad stock kit",
-            t + 1,
+            "drum kit: {} restored to the {}-pad stock kit",
+            self.trk_phrase(t),
             self.kit(t).len()
         );
     }
@@ -23646,8 +23685,8 @@ impl App {
                 self.set_trk_color(t, tpl.color);
                 self.save_config();
                 self.status = format!(
-                    "template \"{name}\" loaded onto track {}: synth + {} fx",
-                    t + 1,
+                    "template \"{name}\" loaded onto {}: synth + {} fx",
+                    self.trk_phrase(t),
                     self.fx_rows[t].len()
                 );
             }
@@ -24740,6 +24779,8 @@ impl App {
             .desc(&stem)
             .map(|d| d.params.first().is_some_and(|p| p.label == "asset"))
             .unwrap_or(false);
+        // v1284/v1302/v1304: a synth view adds to the control viewport instead of eating it.
+        let view_h = if matches!(stem.as_str(), "fm" | "additive" | "granular" | "tri_osc") { crate::kit::FM_BLOCK_H } else { 0.0 };
         let (open, _) = self.dyn_window(
             ui.ctx(),
             idx,
@@ -24748,11 +24789,10 @@ impl App {
             egui::Id::new(("synthwin", t)),
             |w| {
                 w.default_size(if is_sampler {
-                    [SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H]
+                    egui::Vec2::from([SAMPLER_WIN_DEF_W, SAMPLER_WIN_DEF_H]) + egui::vec2(0.0, view_h)
                 } else {
-                    // v180 (card t_bd658af5): was 420 — clipped the kit rows'
-                    // tail; the budget math lives at SYNTH_WIN_DEF_W.
-                    [SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]
+                    // v180: width budget at SYNTH_WIN_DEF_W; v1284: taller with a view.
+                    egui::Vec2::from([SYNTH_WIN_DEF_W, SYNTH_WIN_DEF_H]) + egui::vec2(0.0, view_h)
                 })
             },
             true,
@@ -24992,8 +25032,8 @@ impl App {
                 if audio_assets.iter().any(|(k, _)| *k == a) {
                     self.sampler_set_asset(t, a);
                     self.status = format!(
-                        "track {} sampler: {}",
-                        t + 1,
+                        "{} sampler: {}",
+                        self.trk_phrase(t),
                         audio_assets
                             .iter()
                             .find(|(k, _)| *k == a)
@@ -25006,6 +25046,14 @@ impl App {
             // The drop dispatcher in `ui_root` passes OS files to
             // `sampler_map_files_dropped`; this panel only paints the target.
             ui.separator();
+        }
+        // v1284/v1302/v1303/v1304: per-synth view (FM, additive, granular, tri_osc), above the output plots.
+        match stem.as_str() {
+            "fm" => fm_view::show(ui, &desc, &vals),
+            "additive" => additive_view::show(ui, &desc, &vals),
+            "granular" => grain_view::show(self, ui, &desc, &vals),
+            "tri_osc" => tri_view::show(ui, &desc, &vals),
+            _ => {}
         }
         self.synth_output.show(ui, &self.backend.engine, t, &inst);
         for (k, pd) in desc.params.iter().enumerate() {
@@ -25453,7 +25501,7 @@ impl App {
         }
         let ident = w.identity().to_string();
         w.close();
-        self.status = format!("track {}: plugin window closed", t + 1);
+        self.status = format!("{}: plugin window closed", self.trk_phrase(t));
         Some(ident)
     }
 
@@ -26158,7 +26206,7 @@ impl App {
         // close must already sound like the patch just picked (the plugin
         // is warm; this open is the fast path).
         if self.rebuild_track_synth_sync(t) {
-            self.status = format!("track {}: preset applied", t + 1);
+            self.status = format!("{}: preset applied", self.trk_phrase(t));
         }
         // v22: persist the freshly harvested patch immediately (the tick
         // also saves while open; this closes the final-instant gap).
@@ -26293,7 +26341,7 @@ impl App {
         // poke, like start_transport_now.
         self.backend.engine.set_transport(false);
         if let [t] = stopped[..] {
-            self.status = format!("track {}: recording stopped", t + 1);
+            self.status = format!("{}: recording stopped", self.trk_phrase(t));
         } else {
             self.status = format!("{}: recording stopped", self.rec_names(&stopped));
         }
@@ -26312,7 +26360,7 @@ impl App {
             });
         if armed.is_empty() {
             let who = match skipped[..] {
-                [t] => format!("track {}", t + 1),
+                [t] => self.trk_phrase(t).into_owned(),
                 _ => self.rec_names(&skipped),
             };
             self.status = format!("{who}: tick a source (aud / prev / mid / auto) first");
@@ -26327,7 +26375,7 @@ impl App {
         // own messages ('a' wins / LOOP hint) still get the last word.
         self.start_transport_now();
         if let [t] = armed[..] {
-            self.status = format!("track {}: recording…", t + 1);
+            self.status = format!("{}: recording…", self.trk_phrase(t));
         }
         let mut takes = Vec::new();
         let mut a_over_p = Vec::new();
@@ -26338,7 +26386,10 @@ impl App {
             // audio take — arm it via the engine's preview flag (snapshotted
             // by start_rec). 'a' wins if both are ticked; announced.
             if src.preview && src.audio {
-                self.status = format!("track {}: 'a' wins over 'p' — untick 'a' to preview", t + 1);
+                self.status = format!(
+                    "{}: 'a' wins over 'p' — untick 'a' to preview",
+                    self.trk_phrase(t)
+                );
                 a_over_p.push(t);
             }
             // v411/v423: the global top-bar toggle is the ONLY loop switch,
@@ -26354,8 +26405,10 @@ impl App {
                 self.backend.engine.set_rec_loop(t, want_loop);
                 takes.push(t);
                 if want_loop && !self.backend.engine.loop_tl() {
-                    self.status =
-                        format!("track {}: loop record needs the LOOP button on", t + 1);
+                    self.status = format!(
+                        "{}: loop record needs the LOOP button on",
+                        self.trk_phrase(t)
+                    );
                     needs_loop = true;
                 }
             }
@@ -26402,7 +26455,7 @@ impl App {
         self.sel_clips.clear();
         self.sel_anchor = None;
         self.push_project();
-        self.status = format!("track {} cleared", i + 1);
+        self.status = format!("{} cleared", self.trk_phrase(i));
     }
 
     /// A finished take becomes: optional content quantize → WAV into the
@@ -26458,7 +26511,8 @@ impl App {
         let base = if preview {
             format!("preview-t{}-{}", track + 1, Self::fstamp())
         } else {
-            take_asset_name(&self.proj_name, device.as_deref(), track)
+            let label = self.arr.track_label(track, crate::arrange::LabelForm::Full);
+            take_asset_name(&self.proj_name, device.as_deref(), &label)
         };
         let mut name = base.clone();
         let mut path = PathBuf::new();
@@ -26520,8 +26574,8 @@ impl App {
         );
         self.push_project();
         self.status = format!(
-            "track {}: {} · clip in lane {}",
-            track + 1,
+            "{}: {} · clip in lane {}",
+            self.trk_phrase(track),
             if preview {
                 "preview bounced"
             } else {
@@ -28637,6 +28691,11 @@ impl App {
                 self.avail_midi = names;
             }
             Evt::Notice(msg) => self.status = msg,
+            // v1294: the audio thread knows only the index; the name is
+            // added here.
+            Evt::TrackNotice { lead, track, rest } => {
+                self.status = format!("{lead}{}{rest}", self.trk_phrase(track));
+            }
             Evt::Xrun => {}
             Evt::Error(e) => self.status = e,
         }
@@ -30953,7 +31012,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                             let list: Vec<String> = dead
                                 .iter()
                                 .take(3)
-                                .map(|(t, tg)| format!("trk {} {tg}", t + 1))
+                                .map(|(t, tg)| format!("{} {tg}", app.arr.track_label(*t, crate::arrange::LabelForm::Phrase("trk "))))
                                 .collect();
                             let more = if dead.len() > 3 {
                                 format!(" +{}", dead.len() - 3)
@@ -36796,17 +36855,17 @@ fn value_binds_inner(ui: &mut egui::Ui, app: &mut App) {
         // source control → target, which track, and how the control's
         // travel maps — the old generic hover said only "in project".
         ui.label(format!(
-            "{} > T{} {}{tail}",
+            "{} > {} {}{tail}",
             vb.bind.label(),
-            vb.track + 1,
+            app.trk_tag(vb.track as usize),
             lbl
         ))
         .on_hover_text(format!(
-            "{} > {} on track {} \u{b7} {} \u{b7} bound in this \
+            "{} > {} on {} \u{b7} {} \u{b7} bound in this \
              project; travels with the project file",
             vb.bind.label(),
             lbl,
-            vb.track + 1,
+            app.trk_phrase(vb.track as usize),
             if vb.kind == 0 {
                 format!(
                     "the control's travel {}..{} maps 0..1 of this value",
@@ -36872,7 +36931,7 @@ impl App {
         if i < self.value_binds.len() {
             let vb = self.value_binds.remove(i);
             self.save_config();
-            self.status = format!("unbound: {}", describe_binding_target(&vb));
+            self.status = format!("unbound: {}", describe_binding_target(&self.arr, &vb));
         }
     }
 }
@@ -37034,14 +37093,14 @@ fn roll_delete_glide(
     true
 }
 
-fn describe_binding_target(vb: &crate::config::ValueBind) -> String {
+fn describe_binding_target(arr: &crate::arrange::Arrangement, vb: &crate::config::ValueBind) -> String {
     if vb.target.starts_with("master.") {
         crate::automation::describe_target(&vb.target)
     } else {
         format!(
-            "{} (track {})",
+            "{} ({})",
             crate::automation::describe_target(&vb.target),
-            vb.track + 1
+            arr.track_label(vb.track as usize, crate::arrange::LabelForm::Phrase("track "))
         )
     }
 }
@@ -40350,23 +40409,37 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     let footprints = app.mix_geom.protected.begin(ui);
     // v94 (sc-1): same selection language as the dock strips; the ACTIVE
     // member's text rides the kit accent (shared seam = no drift).
-    let mut txt = RichText::new(format!("Ch {}", t + 1)).strong();
+    // v1289 (card t_1754d1a1): a named track heads its column with the name;
+    // an unnamed one keeps "Ch N".
+    let name = app.arr.tracks[t].name.clone();
+    let label = match name {
+        Some(_) => app.arr.track_label(t, crate::arrange::LabelForm::Full).into_owned(),
+        None => format!("Ch {}", t + 1),
+    };
+    let mut txt = RichText::new(label).strong();
     if app.selected == t {
         txt = txt.color(crate::kit::Kit::of(ui.visuals()).accent);
     }
     // Header first (the color chip paints INSIDE it, v56-style: an
     // allocated chip row would shift every lower row in colored
     // columns and break the page-wide alignment).
-    let head = ui
-        .add_sized(
-            [MIX_COL_W - 4.0, 18.0],
-            egui::Button::selectable(sel, txt),
-        )
-        .on_hover_text(
-            "Channel strip: click selects \u{b7} Ctrl+click adds/removes \u{b7} \
-             Shift+click a range \u{b7} right-click for the track menu \
-             (color, templates)",
-        );
+    // Only a user's name truncates, and inside the colour chip (x 3..10) on
+    // both sides so the centred text never runs under it.
+    let pad_x = ui.spacing().button_padding.x;
+    let mut button = egui::Button::selectable(sel, txt);
+    if name.is_some() {
+        button = button.truncate();
+        ui.spacing_mut().button_padding.x = pad_x.max(12.0);
+    }
+    let head = ui.add_sized([MIX_COL_W - 4.0, 18.0], button);
+    ui.spacing_mut().button_padding.x = pad_x;
+    let hint = "Channel strip: click selects \u{b7} Ctrl+click adds/removes \u{b7} \
+                Shift+click a range \u{b7} right-click for the track menu \
+                (color, templates)";
+    let head = head.on_hover_text(match &name {
+        Some(full) => format!("{full}\n{hint}"),
+        None => hint.to_string(),
+    });
     let chip = app
         .trk_color
         .get(t)
@@ -40454,7 +40527,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             app.note_auto(t, crate::automation::TARGET_TRACK_MUTE, if on { 1.0 } else { 0.0 });
             app.backend.cmd(Cmd::ToggleTrackOn { i: t });
             // v174 (TS-020): parity echo with the dock strip (v72 contract).
-            app.status = format!("track {}: {}", t + 1, if on { "muted" } else { "unmuted" });
+            app.status = format!("{}: {}", app.trk_phrase(t), if on { "muted" } else { "unmuted" });
         }
         // v338 (ANALOG-1): the column's mute switch — the strip's recipe
         // (plate answers ONLY the mute state; the "on"↔"mute" label swap
@@ -40492,8 +40565,8 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
             app.backend.engine.set_track_solo(t, !sol);
         // v72 echo contract, mute-language (strip parity).
         app.status = format!(
-            "track {}: {}",
-            t + 1,
+            "{}: {}",
+            app.trk_phrase(t),
             if sol { "unsoloed" } else { "soloed" }
         );
     }
@@ -40572,8 +40645,8 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     }
     if echo_f {
         app.status = format!(
-            "track {}: vol {} dB \u{b7} gain {} dB",
-            t + 1,
+            "{}: vol {} dB \u{b7} gain {} dB",
+            app.trk_phrase(t),
             db_num(vol_amp(vv)),
             db_num(gain_amp(gg))
         );
@@ -40614,7 +40687,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
     }
     // v174 (TS-020): pan commit echo (same law as vol/gain above).
     if (!rp.dragged() && rp.changed()) || rp.drag_stopped() {
-        app.status = format!("track {}: pan {}", t + 1, pan_text(pv));
+        app.status = format!("{}: pan {}", app.trk_phrase(t), pan_text(pv));
     }
     // v338 (ANALOG-1): the column's pan slider joins the fader seam —
     // strip parity, one skin family for every level control (vol/gain
@@ -41676,9 +41749,9 @@ fn sc_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, s: usize, label: &st
             }
             if echo_now {
                 app.status = format!(
-                    "sidechain send T{} into T{}: {:.0} %",
-                    s + 1,
-                    t + 1,
+                    "sidechain send {} into {}: {:.0} %",
+                    app.trk_tag(s),
+                    app.trk_tag(t),
                     g * 100.0
                 );
             }
@@ -42039,8 +42112,8 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 names.push("automation");
             }
             app.status = format!(
-                "track {}: REC sources -> {}",
-                t + 1,
+                "{}: REC sources -> {}",
+                app.trk_phrase(t),
                 if names.is_empty() {
                     "none".to_string()
                 } else {
@@ -42074,7 +42147,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             app.note_auto(t, crate::automation::TARGET_TRACK_MUTE, if on { 1.0 } else { 0.0 });
             app.backend.cmd(Cmd::ToggleTrackOn { i: t });
             // v174 (TS-020): name + value of the flip (v72 echo contract).
-            app.status = format!("track {}: {}", t + 1, if on { "muted" } else { "unmuted" });
+            app.status = format!("{}: {}", app.trk_phrase(t), if on { "muted" } else { "unmuted" });
         }
         // v338 (ANALOG-1): mute as a hardware switch (skins.toggle) —
         // the plate answers ONLY the mute state (the seam zeros the
@@ -42110,8 +42183,8 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             app.backend.engine.set_track_solo(t, !sol);
             // v72 echo contract, mute-language.
             app.status = format!(
-                "track {}: {}",
-                t + 1,
+                "{}: {}",
+                app.trk_phrase(t),
                 if sol { "unsoloed" } else { "soloed" }
             );
         }
@@ -42415,8 +42488,8 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
             app.refresh_poly_voices(t);
             app.push_project();
             app.status = format!(
-                "track {} synth: {}",
-                t + 1,
+                "{} synth: {}",
+                app.trk_phrase(t),
                 if !poly {
                     "POLYPHONIC \u{b7} one synth copy per child lane"
                 } else {
@@ -43347,10 +43420,10 @@ fn clip_props_strip(ui: &mut egui::Ui, app: &mut App) {
                 .small(),
         )
         .on_hover_text(format!(
-            "{name} \u{b7} {:.2}s \u{b7} track {} \u{b7} lane {}\n\
+            "{name} \u{b7} {:.2}s \u{b7} {} \u{b7} lane {}\n\
              Gain and fades affect only this clip.{}",
             span as f64 / sr,
-            t + 1,
+            app.trk_phrase(t),
             k + 1,
             if edit_key.is_some() {
                 " Sample tool edits affect all clips that use this sample."
@@ -44514,7 +44587,7 @@ fn lane_row(
     // selection x can YIELD below it (`lane_yield_y`) instead of overprinting
     // it when a clip starts under / ends near the strip's left edge.
     let tag_g = ui.painter().layout_no_wrap(
-        format!("T{} {}", t + 1, if k == 0 { "track" } else { "child" }),
+        format!("{} {}", app.trk_tag(t), if k == 0 { "track" } else { "child" }),
         egui::FontId::proportional(crate::kit::LANE_CAPTION_PX),
         crate::kit::active_palette().muted,
     );
@@ -44915,8 +44988,8 @@ fn lane_row(
                 app.select_one((t, k, li));
                 app.push_project();
                 app.status = format!(
-                    "clip placed on track {} \u{b7} {} \u{b7} drag its edges to trim",
-                    t + 1,
+                    "clip placed on {} \u{b7} {} \u{b7} drag its edges to trim",
+                    app.trk_phrase(t),
                     if k == 0 { "track" } else { "child lane" }
                 );
             }
@@ -44975,10 +45048,10 @@ fn lane_row(
                     String::new()
                 } else {
                     format!(
-                        "dropped {} on track {} \u{b7} drag \
+                        "dropped {} on {} \u{b7} drag \
                          its{} edges to trim",
                         names.join(", "),
-                        t + 1,
+                        app.trk_phrase(t),
                         if names.len() == 1 { "" } else { "s" }
                     )
                 };
@@ -46177,7 +46250,19 @@ fn grid_context_menu(
                     if tt == t {
                         continue;
                     }
-                    ui.menu_button(format!("Track {}", tt + 1), |ui| {
+                    let name = app.arr.track_label(tt, crate::arrange::LabelForm::Full).into_owned();
+                    let short = crate::kit::menu_name(ui, &name, egui::TextStyle::Button);
+                    let cut = short != name;
+                    ui.menu_button(short, |ui| {
+                        // v1292: egui hides tooltips on a row that opens a
+                        // submenu, so a cut name is spelled out inside it.
+                        if cut {
+                            ui.scope(|ui| {
+                                ui.set_max_width(crate::kit::TRACK_MENU_NAME_W);
+                                ui.add(egui::Label::new(&name).wrap());
+                            });
+                            ui.separator();
+                        }
                         let nl = app.arr.tracks[tt].lanes.len();
                         for lane in 0..nl {
                             let name = if lane == 0 {
@@ -46231,9 +46316,9 @@ fn grid_context_menu(
                 app.sel_anchor = app.sel_clips.first().copied();
                 app.push_project();
                 app.status = format!(
-                    "moved {} clip(s) to Track {} \u{b7} selection follows",
+                    "moved {} clip(s) to {} \u{b7} selection follows",
                     n_moved,
-                    tt + 1
+                    app.arr.track_label(tt, crate::arrange::LabelForm::Phrase("Track "))
                 );
                 ui.close();
             }
@@ -46695,13 +46780,13 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
         }
         if echo_lv {
             app.status = if kind == KIND_PAN {
-                format!("track {}: pan {}", i + 1, pan_text(v))
+                format!("{}: pan {}", app.trk_phrase(i), pan_text(v))
             } else {
                 let amp = match kind {
                     KIND_VOL => vol_amp(v),
                     _ => gain_amp(v),
                 };
-                format!("track {}: {} {} dB", i + 1, label.trim(), db_num(amp))
+                format!("{}: {} {} dB", app.trk_phrase(i), label.trim(), db_num(amp))
             };
         }
         // v338 (ANALOG-1): the strip's level sliders join the fader seam
@@ -46780,9 +46865,9 @@ fn level_row(ui: &mut egui::Ui, app: &mut App, i: usize, kind: u8, h: f32) {
             app.levels_dirty = true;
             // v174 (TS-020): the reset is a state change — echo it.
             app.status = if kind == KIND_PAN {
-                format!("track {}: pan centered", i + 1)
+                format!("{}: pan centered", app.trk_phrase(i))
             } else {
-                format!("track {}: {} reset to 0 dB", i + 1, label.trim())
+                format!("{}: {} reset to 0 dB", app.trk_phrase(i), label.trim())
             };
         }
     });
@@ -47049,7 +47134,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                     app.status = match &kl.vslot {
                         Some((_, _, t)) => format!("cancelled knob binding: {t}"),
                         None => {
-                            format!("cancelled knob learn: {}", MidiAction::ALL[kl.slot].label())
+                            format!("cancelled knob learn: {}", MidiAction::ALL[kl.slot].status_label(&app.arr))
                         }
                     };
                 }
@@ -47077,7 +47162,7 @@ fn knob_learn_window(ui: &mut egui::Ui, app: &mut App) {
                         Some((_, _, t)) => format!("knob binding restarted: {t} — move the knob"),
                         None => format!(
                             "knob learn restarted: {} \u{2014} move the knob",
-                            MidiAction::ALL[slot].label()
+                            MidiAction::ALL[slot].status_label(&app.arr)
                         ),
                     };
                 }
@@ -47148,14 +47233,14 @@ fn bind_row(ui: &mut egui::Ui, app: &mut App, a: MidiAction, lab_w: f32) {
                 // like the window's own Cancel button does.
                 app.status = format!(
                     "knob learn cancelled: {}",
-                    MidiAction::ALL[idx].label()
+                    MidiAction::ALL[idx].status_label(&app.arr)
                 );
             } else if knob {
                 app.arm_knob_learn(idx);
             } else if listening {
                 app.midi_learning_slot = None;
                 app.status =
-                    format!("listening cancelled: {}", MidiAction::ALL[idx].label());
+                    format!("listening cancelled: {}", MidiAction::ALL[idx].status_label(&app.arr));
             } else {
                 app.arm_midi_slot(idx);
             }
@@ -47236,12 +47321,16 @@ fn export_window(ui: &mut egui::Ui, app: &mut App) {
                 app.export_whole = false;
                 app.export_tracks = false;
             }
-            if ui
-                .add(egui::RadioButton::new(
-                    !mode_sel && !mode_whole && !mode_tracks,
-                    format!("Track {} (selected)", app.selected + 1),
-                ))
-                .clicked()
+            let name = app.arr.track_label(app.selected, crate::arrange::LabelForm::Full);
+            let short = crate::kit::menu_name(ui, &name, egui::TextStyle::Button);
+            let mut radio = ui.add(egui::RadioButton::new(
+                !mode_sel && !mode_whole && !mode_tracks,
+                format!("{short} (selected)"),
+            ));
+            if short != *name {
+                radio = radio.on_hover_text(&*name);
+            }
+            if radio.clicked()
             {
                 app.export_sel = false;
                 app.export_whole = false;
@@ -49931,10 +50020,11 @@ fn track_template_window(ui: &mut egui::Ui, app: &mut App) {
             if names.is_empty() {
                 ui.label("no saved templates yet");
             }
+            let name = app.arr.track_label(t, crate::arrange::LabelForm::Full);
+            let short = crate::kit::menu_name(ui, &name, egui::TextStyle::Small);
             ui.label(
                 crate::kit::dialog_note(format!(
-                    "Track {} - a template keeps the instrument, effects chain, mixer and clip color",
-                    t + 1
+                    "{short} - a template keeps the instrument, effects chain, mixer and clip color"
                 )),
             );
         });
@@ -50092,10 +50182,10 @@ impl App {
                 kind: "lane_rm",
                 title: "Remove child track?",
                 body: format!(
-                    "The last child track of Track {} holds {n} clip{}. \
+                    "The last child track of {} holds {n} clip{}. \
                      Removing it deletes those clips \u{2014} the child \
                      track\u{2019}s own layout is lost.",
-                    t + 1,
+                    self.arr.track_label(t, crate::arrange::LabelForm::Full),
                     if n == 1 { "" } else { "s" }
                 ),
                 note: Some(
@@ -50303,9 +50393,9 @@ impl App {
         }
         self.push_project();
         self.status = format!(
-            "child lane removed on Track {} \u{2014} its clips are gone; \
+            "child lane removed on {} \u{2014} its clips are gone; \
              the assets stay in the rack{}",
-            t + 1,
+            self.arr.track_label(t, crate::arrange::LabelForm::Phrase("Track ")),
             if never { " \u{b7} never warn again: ON" } else { "" }
         );
     }
@@ -69878,17 +69968,17 @@ mod tests {
     #[test]
     fn v172_take_asset_name_matrix() {
         assert_eq!(
-            take_asset_name("Live set", Some("Motif M2"), 2),
+            take_asset_name("Live set", Some("Motif M2"), "Track 3"),
             "Live set-Motif M2-Track 3"
         );
-        assert_eq!(take_asset_name("", None, 0), "Track 1");
-        assert_eq!(take_asset_name("  ", Some(":"), 0), "Track 1");
+        assert_eq!(take_asset_name("", None, "Track 1"), "Track 1");
+        assert_eq!(take_asset_name("  ", Some(":"), "Track 1"), "Track 1");
         assert_eq!(
-            take_asset_name("Mix: master", Some("a/b"), 0),
+            take_asset_name("Mix: master", Some("a/b"), "Track 1"),
             "Mix- master-a-b-Track 1"
         );
         assert_eq!(
-            take_asset_name("p", Some("Con: trol: one"), 4),
+            take_asset_name("p", Some("Con: trol: one"), "Track 5"),
             "p-Con- trol- one-Track 5"
         );
     }
@@ -77845,6 +77935,7 @@ mod tests {
     include!("ui/v1277_header_menu_tests.rs");
     include!("ui/v1282_track_name_tests.rs");
     include!("ui/v1283_track_rename_tests.rs");
+    include!("ui/v1292_menu_track_name_tests.rs");
 
     // =========================================================================
     // v386 (card t_e3392369): piano roll — Shift+LMB PAINTS a line of notes
@@ -87646,8 +87737,8 @@ mod tests {
         }
         // Refusals and settles echo (fn-region needles, prod-only scan).
         for (anchor, needle, span) in [
-            ("fn move_fx_row(", "already first in the track", 2000),
-            ("fn move_fx_row(", "already last in the track", 2000),
+            ("fn move_fx_row(", "already first in the {} chain", 2000),
+            ("fn move_fx_row(", "already last in the {} chain", 2000),
             ("fn toggle_fx_bypass(", "unmuted", 2000),
             ("fn add_fx_plugin(", "loading on the plugin thread", 2000),
             ("fn poll_vst_opens(", "self.status = self.vst_note.clone();", 5000),
@@ -88313,7 +88404,7 @@ mod tests {
         let srcs = include_str!("ui.rs");
         let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor at col 0")];
         const SEAMS: [(&str, &[&str]); 10] = [
-            ("fn add_fx_script(", &["self.status = ", "to track {} chain"]),
+            ("fn add_fx_script(", &["self.status = ", "to {} chain"]),
             (
                 "fn add_fx_plugin(",
                 &["self.status = ", "loading on the plugin thread"],
@@ -88327,11 +88418,11 @@ mod tests {
                 &[
                     "self.status = ",
                     "moved \\u{201c}",
-                    "already first in the track",
+                    "already first in the {} chain",
                 ],
             ),
             ("fn toggle_fx_bypass(", &["self.status = ", "unmuted \\u{201c}"]),
-            ("fn set_track_synth_stem_opt(", &["self.status = ", "track {}: synth"]),
+            ("fn set_track_synth_stem_opt(", &["self.status = ", "{}: synth"]),
             ("fn vst_rescan(", &["self.status = ", "scanning"]),
             ("fn poll_vst_opens(", &["self.status = ", "loader gone"]),
             ("fn poll_editor_probes(", &["self.status = ", "crash guard"]),
@@ -92072,7 +92163,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         assert_eq!(app.track_sel, vec![0, 2]);
         assert_eq!(
-            app.preview_tracks, vec![0, 2],
+            app.preview_route(), vec![0, 2],
             "multi-selection routes the preview to the whole set"
         );
         // And PREVIEW actually fans out — one voice per member track.
@@ -99558,15 +99649,15 @@ mod tests {
                 &[
                     "reset to 0 dB",
                     "pan centered",
-                    "track {}: {} {} dB",
+                    "{}: {} {} dB",
                 ],
             ),
             (
                 "fn mix_column(",
                 &[
                     "\"muted\" } else { \"unmuted\"",
-                    "track {}: vol {} dB \\u{b7} gain",
-                    "track {}: pan {}",
+                    "{}: vol {} dB \\u{b7} gain",
+                    "{}: pan {}",
                 ],
             ),
             ("fn record_start(", &["recording\u{2026}"]),
@@ -99586,7 +99677,7 @@ mod tests {
         assert!(menu.contains("REC group (selection)"), "shared head menu");
         let col = v86_fn_region(prod, "fn track_color_submenu(");
         assert!(
-            col.contains("track {} color:") && col.contains("color reset"),
+            col.contains("{} color:") && col.contains("color reset"),
             "color picks echo (and the reset explains itself)"
         );
     }
@@ -102005,7 +102096,7 @@ mod tests {
             "subdivision change lost its steps-per-bar echo"
         );
         assert!(
-            drum.contains("editing track"),
+            drum.contains("drums: editing {}"),
             "drum track switch lost its kit echo"
         );
     }
@@ -103079,8 +103170,8 @@ mod tests {
             ("press a key for: ", 1),
             ("listening for MIDI: ", 1),
             ("no longer keyed by anything", 1),
-            ("now keys T", 1),
-            ("no longer keys T", 1),
+            ("now keys {}", 1),
+            ("no longer keys {}", 1),
             ("type an exact value in", 1),
             ("keyboard binding for this action", 1),
             ("as a sidechain key for {dst}", 1),
@@ -107879,10 +107970,10 @@ mod tests {
             "level of {}'s key in this chain's sidechain row",
             "sidechain: {src} keys {dst} \\u{b7} click to remove the route",
             "click to route {src}'s audio as a sidechain key for {dst}",
-            "sidechain: {} now keys T{}",
-            "sidechain: {} no longer keys T{}",
-            "sidechain: T{} no longer keyed by anything",
-            "sidechain send T{} into T{}: {:.0} %",
+            "sidechain: {} now keys {}",
+            "sidechain: {} no longer keys {}",
+            "sidechain: {} no longer keyed by anything",
+            "sidechain send {} into {}: {:.0} %",
         ] {
             assert_eq!(
                 prod.matches(needle).count(),
@@ -132204,6 +132295,7 @@ mod tests {
 
     // v670: Ctrl+A / Escape select matrix.
     include!("ui/v670_select_keys_tests.rs");
+    include!("ui/v1307_preview_selection_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
@@ -132289,6 +132381,7 @@ mod tests {
 
     // v1139: the sample playback controls shared by the strip and editor.
     include!("ui/v1139_sample_playback_tests.rs");
+    include!("ui/v1294_status_track_name_tests.rs");
 
     // v1102: Edit sample button in the selected-clip strip (card t_ff745013).
     include!("ui/v1102_edit_sample_header_tests.rs");
@@ -132477,6 +132570,7 @@ mod tests {
     include!("ui/v760_window_keys_tests.rs");
     include!("ui/v1278_track_header_menu_tests.rs");
     include!("ui/v1281_column_header_menu_tests.rs");
+    include!("ui/v1289_mixer_names_tests.rs");
 
     // ================= v1015 (card t_5ffccd31): 'Add template' joins the add row
     //

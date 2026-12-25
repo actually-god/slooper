@@ -675,7 +675,10 @@ its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
 
 The preview path is the same: piano-roll and rack auditions of MIDI go
 through the *picked track's* synth + chain, so what you audition is what
-mixes.
+mixes. With two or more tracks selected, those previews (and piano keys) play
+through all of them; the piano roll's **preview:** list shows which, and a pick
+made there holds until you change the selection. Audio samples and drum pads
+still audition straight at the master output.
 
 **Mono / poly synth mode** — the strip's `mono` / `poly` toggle decides how
 a track's lanes use its instrument. **Monophonic** (default, historic):
@@ -1467,6 +1470,61 @@ they are all rejected with `rustc not found`). Keep `process()` allocation-free 
 it runs in the realtime audio path. Script **synths** follow the same
 pattern (`synths/synth_api.rs`); the bundled `piano.rs` and `sampler.rs`
 are the reference implementations.
+
+### Visualizers and the sidechain row
+
+Click a loaded effect in the chain to open its editor. The plot sits above
+the controls, or inside the editor's own custom layout. Timed histories start
+fresh when you reopen.
+
+| Effect | What it shows |
+| --- | --- |
+| Parametric EQ | response curve with draggable bands, over **pre EQ** and **post EQ** spectra |
+| Compressor | input, output and gain reduction over 3 s with the threshold; a transfer curve with a dot at the detector level (with an external key the dot is not the output level) |
+| Limiter | input, output and gain reduction over 3 s with the detector (threshold) and soft-knee lines |
+| Multiband | input level and gain reduction for the low, mid and high bands |
+| Transient | input and output level over 3 s |
+| Delay | left and right echo timing and decay from the settings; wet level and ducking over 3 s |
+| Echo + Reverb | input level trace and an animated echo and tail pattern drawn from the knobs |
+| Convolver | the impulse response; wet level over 3 s |
+| Chorus | each voice's left and right delay time over 3 s |
+| Flanger | left and right comb response as it sweeps |
+| Phaser | left and right notch response as it sweeps |
+| Auto Pan | pan position over 3 s and left/right output peaks |
+| Gater | left and right gate shape for one cycle with a playhead; output peaks over 3 s |
+| Overdrive | nominal input-to-output curve with input and output peak markers (tone and presence are not included) |
+| Wave Shaper | your draggable curve, marked with the input peak and the output measured at it |
+| Crusher | input and output waveforms, last 80 ms |
+| Filter | response curve and cutoff; 3 s of the envelope follower, labelled input, SC key or SC blend |
+| Enhancer | input and output spectra |
+| Pitch Shifter | tuner needle with note name and cents |
+| Shifter (frequency) | input and output spectra |
+| Stereo Spread | a vectorscope of the output (mid against side) |
+| Vocoder | the key's envelope in each band |
+
+The Compressor and Limiter also draw the **SC key** level while **ext sc** is
+above zero.
+
+**Sidechain row** (at the top of a script effect's editor on a track; the
+master chain has none):
+
+- **Sidechain on / off** and **Amount** (0–100 %). Off keeps your source
+  picks; on brings back the last amount (100 % the first time).
+- The label beside them shows what keys this effect: **own picks**, the
+  **track row**, or **no source, pick in mixer SC**. Sources are chosen only
+  in the mixer (see [Sidechain sends](#sidechain-sends)).
+- On Compressor, Limiter, Multiband, Filter and Delay, **Amount** is the
+  **ext sc** slider. On the Vocoder it is the level of the key feeding the
+  modulator. On effects with no key input of their own it is how far the key
+  pushes the effect toward dry.
+- The deprecated Sidechain Compressor, and other scripts that handle a key
+  themselves, show the source only. Hosted plugin windows have no row.
+
+**Instruments.** A script instrument's window shows its mono output before
+the mixer: the latest 30 ms as a waveform, and a spectrum. The drum machine
+window has [its own pair](#the-window).
+
+<!-- Pins: v1212, v1215, v1218–v1232, v1234, v1239, v1240, v1243, v1245–v1247, v1279. -->
 
 ### Presets
 
