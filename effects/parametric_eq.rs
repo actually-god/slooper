@@ -356,13 +356,16 @@ struct Gs {
     /// Gain-axis zoom step (index into `VIEWS`). Window state only: never
     /// saved, so every window opens on `VIEW_DEF`.
     view: usize,
+    /// Ctrl+wheel travel not yet spent on a zoom step, in notches
+    /// (touchpads report fractions of one).
+    wheel: f32,
     /// Audio instance state, remembered from the first draw so `destroy`
     /// can drop the "editor open" flag.
     inst: Option<*mut core::ffi::c_void>,
 }
 
 extern "C" fn gui_create(_sample_rate: f64) -> *mut core::ffi::c_void {
-    Box::into_raw(Box::new(Gs { sel: 0, show_spec: true, drag: None, press_x: 0.0, press_y: 0.0, view: VIEW_DEF, inst: None })) as *mut core::ffi::c_void
+    Box::into_raw(Box::new(Gs { sel: 0, show_spec: true, drag: None, press_x: 0.0, press_y: 0.0, view: VIEW_DEF, wheel: 0.0, inst: None })) as *mut core::ffi::c_void
 }
 
 extern "C" fn gui_destroy(gs: *mut core::ffi::c_void) {
@@ -485,6 +488,33 @@ extern "C" fn gui_draw(
     let gx = 34.0f32; // graph left (dB labels)
     let gy = 8.0f32;
     let gw = (w - gx - 10.0).max(80.0);
+
+    // ---- Ctrl+wheel over the graph: the "-" / "+" zoom steps -------------
+    // Plain wheel is left to the window.
+    let (notches, ctrl) = unsafe { gui_wheel(frame, api) };
+    let over_graph = fr.mouse_inside != 0
+        && (gx..=gx + gw).contains(&fr.mouse_x)
+        && (gy..=gy + gph).contains(&fr.mouse_y);
+    if ctrl && over_graph {
+        if notches != 0.0 {
+            unsafe { gui_use_wheel(api) };
+        }
+        // No zoom under a held node: the pointer would then mean a new
+        // gain without having moved.
+        if gs.drag.is_none() {
+            gs.wheel += notches;
+            while gs.wheel >= 1.0 {
+                gs.view = gs.view.saturating_sub(1);
+                gs.wheel -= 1.0;
+            }
+            while gs.wheel <= -1.0 {
+                gs.view = (gs.view + 1).min(VIEWS.len() - 1);
+                gs.wheel += 1.0;
+            }
+        }
+    } else {
+        gs.wheel = 0.0;
+    }
 
     // One view for the whole frame; a zoom click below shows next frame.
     let view = gs.view.min(VIEWS.len() - 1);
