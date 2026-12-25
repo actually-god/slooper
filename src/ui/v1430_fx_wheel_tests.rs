@@ -1,5 +1,5 @@
     /// A probe script that publishes what its canvas saw through params:
-    /// wheel total, this frame's wheel, Ctrl seen on the last wheel step, and
+    /// wheel total, this frame's wheel and Ctrl, and
     /// a switch that makes it claim the wheel. `entry` picks the full custom
     /// editor or the inline visualizer.
     fn v1430_probe_src(entry: &str, params: usize) -> String {
@@ -35,9 +35,9 @@ extern "C" fn gdraw(_g: *mut core::ffi::c_void, _s: *mut core::ffi::c_void,
             c"wheel-probe".as_ptr());
         let (wheel, ctrl) = gui_wheel(f, a);
         (api.set_param)(api.ctx, 1, wheel);
+        (api.set_param)(api.ctx, 2, if ctrl {{ 1.0 }} else {{ 0.0 }});
         if wheel != 0.0 {{
             (api.set_param)(api.ctx, 0, (api.get_param)(api.ctx, 0) + wheel);
-            (api.set_param)(api.ctx, 2, if ctrl {{ 1.0 }} else {{ 0.0 }});
             if (api.get_param)(api.ctx, 3) > 0.5 {{
                 gui_use_wheel(a);
             }}
@@ -62,6 +62,9 @@ pub extern "C" fn {entry}() -> *const EffectGuiV1 {{ &GUI }}
         let dir = app.fx_registry.dir().to_path_buf();
         std::fs::write(dir.join("wheelprobe.rs"), v1430_probe_src(entry, params)).unwrap();
         app.rescan_fx();
+        let errors: Vec<_> = app.fx_registry.items().iter()
+            .filter(|i| i.stem == "wheelprobe").map(|i| i.error.clone()).collect();
+        assert_eq!(errors, vec![None], "probe script loads");
         app.add_fx_script(0, "wheelprobe");
         frame(&mut app, &ctx, vec![]);
         app.open_fx_editor(0, 0);
@@ -79,6 +82,15 @@ pub extern "C" fn {entry}() -> *const EffectGuiV1 {{ &GUI }}
     fn v1430_canvas(app: &mut App, ctx: &egui::Context) -> egui::Pos2 {
         let r = galley_at(app, ctx, "wheel-probe").expect("probe canvas paints");
         r.center() + egui::vec2(0.0, 40.0)
+    }
+
+    /// `(wheel, ctrl)` the script sees while Ctrl is held with no wheel.
+    fn v1430_held_ctrl(app: &mut App, ctx: &egui::Context, at: egui::Pos2) -> (f32, f32) {
+        let held = egui::Event::ModifiersChanged(egui::Modifiers::COMMAND);
+        frame(app, ctx, vec![held, moved(at)]);
+        let seen = v1430_seen(app);
+        frame(app, ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        (seen.1, seen.2)
     }
 
     /// One wheel notch with the pointer resting at `at`.
@@ -101,13 +113,16 @@ pub extern "C" fn {entry}() -> *const EffectGuiV1 {{ &GUI }}
         for entry in ["slooper_effect_gui", "slooper_effect_viz"] {
             let (mut app, ctx) = v1430_open("v1430-deliver", entry, 4);
             let at = v1430_canvas(&mut app, &ctx);
+            let off = egui::pos2(8.0, 845.0);
+            assert_eq!(v1430_held_ctrl(&mut app, &ctx, at), (0.0, 1.0), "{entry}: Ctrl held");
+            assert_eq!(v1430_held_ctrl(&mut app, &ctx, off), (0.0, 0.0), "{entry}: Ctrl off canvas");
             v1430_wheel(&mut app, &ctx, at, 1.0, false);
             assert_eq!(v1430_seen(&app), (1.0, 1.0, 0.0), "{entry}: one notch up");
             frame(&mut app, &ctx, vec![]);
             assert_eq!(v1430_seen(&app).1, 0.0, "{entry}: no wheel event, no delta");
             v1430_wheel(&mut app, &ctx, at, -1.0, true);
             assert_eq!(v1430_seen(&app), (0.0, -1.0, 1.0), "{entry}: Ctrl notch down");
-            v1430_wheel(&mut app, &ctx, egui::pos2(8.0, 845.0), 1.0, false);
+            v1430_wheel(&mut app, &ctx, off, 1.0, false);
             assert_eq!(v1430_seen(&app).0, 0.0, "{entry}: off the canvas sees nothing");
         }
     }

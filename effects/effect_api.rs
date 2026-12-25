@@ -448,6 +448,10 @@ pub struct EffectInfoV4 {
 // push new values with `api.set_param(k, v)` — the same params `process`
 // reads, so audio follows automatically (and slooper persists them).
 //
+// Mouse wheel: `gui_wheel(frame, api)` returns `(notches, ctrl)` while the
+// pointer is over your canvas. When you act on a notch, call
+// `gui_use_wheel(api)` in the same draw, so the window does not scroll too.
+//
 // GUI-thread rules (relaxed vs. process, but real):
 //   * Allocation, format!, Vec are OK here (60 fps UI code).
 //   * NEVER block, and NEVER free instance state from here.
