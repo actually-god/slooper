@@ -11037,13 +11037,17 @@ impl App {
         }
     }
 
-    /// v424: edit section `k` (>= 1; section 0 is the boxes).
+    /// v424: edit section `k`. Section 0 writes through to the top-bar boxes.
     fn set_tempo_section(&mut self, k: usize, bpm: u32, num: u32, den: u32) {
         let mut m = self.tempo_now();
         let sub = m.sections().get(k).map_or(1, |s| s.sub);
         if m.set(k, bpm, num, den, sub).is_ok() {
             let s = m.sections()[k];
             self.set_tempo_map(m);
+            if k == 0 {
+                // The boxes changed under their memo: let their next commit echo.
+                self.metro_grid_key.clear();
+            }
             self.status = format!(
                 "time section {} (bar {}): {} bpm \u{b7} {}/{}",
                 k + 1,
@@ -44172,6 +44176,8 @@ fn skip_button_pair(ui: &mut egui::Ui, app: &mut App) {
 /// v424 (card t_8009db5f): the time-section markers on the ruler — an
 /// accent line at each section's downbeat plus a small `bpm num/den` tag.
 /// Clicking a marker opens its editor (bpm / beats / denominator / remove).
+/// v1350 (card t_2b339fde): section 1 always has its marker at bar 1; its
+/// editor writes the top-bar boxes' values and offers no remove.
 /// Paint tones are the kit's accent on the ruler bed (law 7: no new
 /// literals); the markers are interactions allocated AFTER the ruler's own,
 /// so their clicks win the hit-test over the scrub (v50 trap (b), used on
@@ -44185,17 +44191,17 @@ fn tempo_markers(
     sr: f64,
     x0: f32,
 ) {
-    let Some(c) = app.tempo_compiled() else {
-        return;
-    };
+    // A one-section map compiles to None; its only section starts at 0.
+    let c = app.tempo_compiled();
+    let now = app.tempo_now();
     let accent = crate::kit::active_palette().accent;
-    for k in 1..c.len() {
-        let (start, _) = c.section_bounds(k);
+    for k in 0..c.as_ref().map_or(1, |c| c.len()) {
+        let start = c.as_ref().map_or(0, |c| c.section_bounds(k).0);
         let x = x_of(x0, start, sr, px);
         if x < rect.min.x - 1.0 || x > rect.max.x + 1.0 {
             continue;
         }
-        let Some(sec) = app.tempo.sections().get(k).copied() else {
+        let Some(sec) = now.sections().get(k).copied() else {
             continue;
         };
         let label = format!("{} {}/{}", sec.bpm, sec.num, sec.den);
@@ -44207,8 +44213,11 @@ fn tempo_markers(
             [egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)],
             egui::Stroke::new(2.0, accent),
         );
+        // At bar 1 only the tag takes clicks: the line stays with the ruler,
+        // so a press at the start still seeks or grabs the loop start.
+        let left = if k == 0 { tag_pos.x } else { x };
         let hit = egui::Rect::from_min_max(
-            egui::pos2(x - 3.0, rect.min.y),
+            egui::pos2(left - 3.0, rect.min.y),
             egui::pos2(tag_pos.x + tag.size().x + 3.0, rect.max.y),
         )
         .intersect(rect);
@@ -44233,13 +44242,17 @@ fn tempo_markers(
             );
         }
         let resp = resp.on_hover_text(format!(
-            "Time section {} \u{b7} starts at bar {} \u{b7} {} bpm \u{b7} {}/{}. \
-             Click to edit its tempo / time signature or remove it.",
+            "Time section {} \u{b7} starts at bar {} \u{b7} {} bpm \u{b7} {}/{}. {}",
             k + 1,
             sec.start_bar + 1,
             sec.bpm,
             sec.num,
-            sec.den
+            sec.den,
+            if k == 0 {
+                "Click to edit its tempo / beats; it always stays at bar 1."
+            } else {
+                "Click to edit its tempo / time signature or remove it."
+            }
         ));
         if resp.clicked() {
             app.sec_edit = (k, sec.bpm.to_string(), sec.num.to_string());
@@ -44277,6 +44290,10 @@ fn tempo_markers(
                         );
                     commit = b.lost_focus() || n.lost_focus();
                 });
+                // Section 1 has no remove; its beat-unit row is its own card.
+                if k == 0 {
+                    return;
+                }
                 ui.horizontal(|ui| {
                     ui.label("beat =");
                     for d in [2u32, 4, 8, 16] {
@@ -69353,7 +69370,8 @@ mod tests {
         app.backend.engine.seek_to(0);
         frame(&mut app, &ctx, vec![]);
         frame(&mut app, &ctx, vec![]);
-        let tag = galley_at(&mut app, &ctx, "120 4/4").expect("marker tag");
+        // Bar 1 paints the first tag; section 2's is the last one.
+        let tag = galley_at_last(&mut app, &ctx, "120 4/4").expect("marker tag");
         click_pt(&mut app, &ctx, tag.center());
         frame(&mut app, &ctx, vec![]);
         // Denominator picker: 1/8.
