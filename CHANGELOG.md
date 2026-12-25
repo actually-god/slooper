@@ -29,6 +29,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **tri_osc shows its oscillator mix.** One cycle of the main, detuned and
   sub oscillators is drawn above the output plots, following the waveform,
   sub and detune sliders.
+- **Editor window titles show track names.** A renamed track keeps its name in
+  the piano roll track picker, the synth, sampler, drum, FX chain, plugin and
+  automation windows and the window lists. Long names are cut with `…`;
+  unnamed tracks and Settings still show numbers.
 - **The drum machine shows its hits.** A waveform and spectrum above the pad
   grid follow pad auditions and the pattern loop. Sample auditions play through
   the same preview output, so they show there too.
