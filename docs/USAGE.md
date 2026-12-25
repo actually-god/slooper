@@ -440,6 +440,11 @@ on the clip). Three buttons then act on the selected asset:
   where they were. Automation assets never merge (their curves bind to one
   control — two sources would fight).
 
+- Four ticks above the rack, **audio**, **MIDI**, **automation** and
+  **project**, choose which rows it lists; all are on at startup. Unticking a
+  type hides its rows everywhere in the rack, also while searching. **project**
+  covers the **project assets** section and the saved projects at the bottom.
+
 - The rack toolbar groups **+ folder**, **collapse all**, **expand all**
   and the grouping toggle. **x** on a folder removes it from the rack
   (files stay on disk); **scan** re-reads it after external changes.

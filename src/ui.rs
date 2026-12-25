@@ -3451,6 +3451,10 @@ pub struct App {
     /// v1370: the open rack search box (Ctrl+F); `None` = closed. Session
     /// view state, never persisted.
     rack_search: Option<RackSearch>,
+    /// v1390: the rack's type ticks, indexed by kind (audio, MIDI,
+    /// automation, project). Session-only: a saved filter would make assets
+    /// look lost after a restart.
+    rack_show: [bool; 4],
     /// v28: sub-folder groups the user collapsed in the rack, keyed
     /// `"<folder path>\u{1}<dir>"`. v29: PERSISTED (config) — the collapse
     /// setup is restored on every start ("sessions should auto-save the
@@ -4648,6 +4652,7 @@ impl App {
             lane_rects: Vec::new(),
             rack,
             rack_search: None,
+            rack_show: [true; 4],
             rack_collapsed: cfg.rack_collapsed.iter().cloned().collect(),
             rack_dir_order: cfg.rack_dir_order.clone(),
             record_target: cfg.record_target.clone(),
@@ -37549,6 +37554,8 @@ struct RackDirCache {
     order_gen: u64,
     /// v1370: the search query the model was built from ("" = unfiltered).
     query: String,
+    /// v1390: the audio/MIDI/automation ticks it was built from.
+    kinds: [bool; 3],
     /// Sub-folder keys in DISPLAY order (the `dirs_in_order` result the
     /// pre-v237 frame rebuilt per folder, per frame).
     dirs: Vec<String>,
@@ -37564,6 +37571,7 @@ impl RackDirCache {
             files_gen: 0,
             order_gen: 0,
             query: String::new(),
+            kinds: [true; 3],
             dirs: Vec::new(),
             groups: Vec::new(),
         }
@@ -37576,6 +37584,9 @@ struct RackDirGroup {
     top: String,
     /// Sub-folder keys under this parent, sorted (identical to the tree).
     kids: Vec<String>,
+    /// v1390: has sub-folders on disk, filtered out or not — picks the
+    /// collapse key, so a filter never loses a collapsed parent.
+    nested: bool,
     /// Unfiltered subtree file count — the parent header's `(n)` was
     /// `files.iter().filter(in_top).count()` (NOT kind-filtered; same here).
     total: usize,
@@ -37624,6 +37635,7 @@ fn rack_tree_model(
                 .collect();
             RackDirGroup {
                 top,
+                nested: !kids.is_empty(),
                 kids,
                 total: 0,
                 any: [false; 4],
@@ -37681,6 +37693,7 @@ fn rack_tree_model(
         files_gen,
         order_gen,
         query: String::new(),
+        kinds: [true; 3],
         dirs,
         groups,
     }
@@ -38123,6 +38136,7 @@ fn rack_win_scrolled(ui: &mut egui::Ui, app: &mut App) {
     // v1370: the search box is PINNED above the rack's one scroll owner, so
     // it stays in view while the results scroll. A new query starts at top.
     let retyped = rack_search_row(ui, app);
+    rack_filter_row(ui, app);
     if !ui.available_size().is_finite() {
         return rack_body(ui, app);
     }
@@ -38176,6 +38190,34 @@ fn rack_search_row(ui: &mut egui::Ui, app: &mut App) -> bool {
     retyped
 }
 
+/// v1390: the rack's type ticks, pinned above its scroll so they stay in
+/// view. Each label wears its kind's badge colour.
+fn rack_filter_row(ui: &mut egui::Ui, app: &mut App) {
+    ui.horizontal_wrapped(|ui| {
+        for (kind, name) in ["audio", "MIDI", "automation", "project"]
+            .into_iter()
+            .enumerate()
+        {
+            let label = RichText::new(name)
+                .small()
+                .color(rack_kind_color(ui, kind as u8));
+            let tip = if kind == 3 {
+                "Show the project assets section and saved projects".to_string()
+            } else {
+                format!("Show {name} assets in the rack")
+            };
+            if ui
+                .checkbox(&mut app.rack_show[kind], label)
+                .on_hover_text(tip)
+                .changed()
+            {
+                let verb = if app.rack_show[kind] { "shown" } else { "hidden" };
+                app.status = format!("rack filter \u{b7} {name} {verb}");
+            }
+        }
+    });
+}
+
 /// The asset rack: pinned project assets, folder trees and the selected
 /// asset toolbar. Folder rows mark the resolved recordings target.
 fn rack_body(ui: &mut egui::Ui, app: &mut App) {
@@ -38200,6 +38242,10 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         .map(|s| s.query.trim().to_lowercase())
         .unwrap_or_default();
     let searching = !query.is_empty();
+    // v1390: the type ticks. 0..=2 narrow rows, 3 the project lists.
+    let show = app.rack_show;
+    let kinds = [show[0], show[1], show[2]];
+    let narrowed = searching || kinds != [true; 3];
     // v1041 (card t_0bc54562): the rack body header used to stack THREE
     // rows — the "+ folder" button row, the collapse/expand/group row, and
     // (when empty) the hint label. The four buttons now SHARE one row (the
@@ -38321,8 +38367,10 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     // violet section ABOVE the folder tree, always painted — counted
     // header, empty shows a hint — with a bounded inner scroll (v82
     // law: fence both extents) so a big project can never push folders away.
-    ui.add_space(3.0);
-    ui.separator();
+    if show[3] {
+        ui.add_space(3.0);
+        ui.separator();
+    }
     // v225 (card t_edc29247): the exclusion test below used to scan the
     // ENTIRE rack table for every asset, every frame — with the shipped
     // orchestral packs that is hundreds of thousands of PathBuf comparisons
@@ -38358,7 +38406,10 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         .enumerate()
         .filter(|(_, a)| a.project || a.dirty || !app.rack_path_set.contains(&a.path))
         .filter(|(_, a)| {
-            !searching || rack_search_hit(&query, &a.name, &rack_sub_of(&app.rack, &a.path))
+            show[3]
+                && show[if a.is_auto() { 2 } else { usize::from(a.is_midi()) }]
+                && (!searching
+                    || rack_search_hit(&query, &a.name, &rack_sub_of(&app.rack, &a.path)))
         })
         .map(|(k, a)| {
             (
@@ -38378,34 +38429,36 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
     let n_extra = extra.len();
     // v1370: rows the query leaves on screen, for the status echo.
     let mut hits = n_extra;
-    ui.label(
-        RichText::new(format!(
-            "project assets{}",
-            if n_extra == 0 && searching {
-                " \u{b7} no match".to_string()
-            } else if n_extra == 0 {
-                " \u{b7} empty".to_string()
-            } else {
-                format!(" ({n_extra})")
+    if show[3] {
+        ui.label(
+            RichText::new(format!(
+                "project assets{}",
+                if n_extra == 0 && narrowed {
+                    " \u{b7} no match".to_string()
+                } else if n_extra == 0 {
+                    " \u{b7} empty".to_string()
+                } else {
+                    format!(" ({n_extra})")
+                }
+            ))
+            .strong()
+            .small()
+            .color(rack_kind_color(ui, 3)),
+        )
+        .on_hover_text(
+            "assets belonging to THIS project \u{2014} recordings, edited copies \
+             and files whose rack folder was removed; this section stays \
+             visible whatever the folders do",
+        );
+        if n_extra == 0 && !narrowed {
+            ui.label(crate::kit::dialog_note(
+                "no project assets yet \u{2014} recordings and edits \
+                     appear here",
+            ));
+        } else {
+            for (k, name, dirty, kind) in extra {
+                rack_project_row(ui, app, k, &name, dirty, kind);
             }
-        ))
-        .strong()
-        .small()
-        .color(rack_kind_color(ui, 3)),
-    )
-    .on_hover_text(
-        "assets belonging to THIS project \u{2014} recordings, edited copies \
-         and files whose rack folder was removed; this section stays \
-         visible whatever the folders do",
-    );
-    if n_extra == 0 && !searching {
-        ui.label(crate::kit::dialog_note(
-            "no project assets yet \u{2014} recordings and edits \
-                 appear here",
-        ));
-    } else {
-        for (k, name, dirty, kind) in extra {
-            rack_project_row(ui, app, k, &name, dirty, kind);
         }
     }
     ui.add_space(2.0);
@@ -38619,14 +38672,18 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 || c.files_gen != snap_gen
                                 || c.order_gen != app.rack_dirorder_gen
                                 || c.query != query
+                                || c.kinds != kinds
                         });
                         // v1370: search narrows THIS frame's file list, so
                         // the tree, counts and sections below follow it.
                         let mut files = files;
-                        let unfiltered = searching.then(|| {
+                        let unfiltered = narrowed.then(|| {
                             let found = files
                                 .iter()
-                                .filter(|r| rack_search_hit(&query, &r.name, &r.dir))
+                                .filter(|r| {
+                                    kinds[rack_kind_of(r) as usize]
+                                        && rack_search_hit(&query, &r.name, &r.dir)
+                                })
                                 .cloned()
                                 .collect();
                             std::mem::replace(&mut files, found)
@@ -38650,6 +38707,12 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 // "move to" keeps every folder, not only hits.
                                 model.dirs = crate::assets::dirs_in_order_list(all, &pref);
                                 model.query.clone_from(&query);
+                                model.kinds = kinds;
+                                for g in model.groups.iter_mut() {
+                                    g.nested = model.dirs.iter().any(|d| {
+                                        d.split_once('/').is_some_and(|(top, _)| top == g.top)
+                                    });
+                                }
                             }
                             while tree_cache.len() < fi {
                                 tree_cache.push(RackDirCache::empty());
@@ -38918,10 +38981,10 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 let open = header(
                                     ui,
                                     app,
-                                    if g.kids.is_empty() {
-                                        g.top.clone()
-                                    } else {
+                                    if g.nested {
                                         format!("#{}", g.top)
+                                    } else {
+                                        g.top.clone()
                                     },
                                     g.top.clone(),
                                     g.total,
@@ -39202,7 +39265,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     // NOT load directly: it opens the overwrite-safety
                     // confirmation first, then the v42 slice chooser.
                     let mut projs = project::list_projects(&app.projects_dir());
-                    projs.retain(|(name, _)| rack_search_hit(&query, name, ""));
+                    projs.retain(|(name, _)| show[3] && rack_search_hit(&query, name, ""));
                     hits += projs.len().min(32);
                     if !projs.is_empty() {
                         ui.add_space(3.0);
@@ -39237,7 +39300,9 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                     // v1370: every new query says what it left on screen.
                     if let Some(s) = app.rack_search.as_mut() {
                         if std::mem::take(&mut s.retyped) {
-                            app.status = if !searching {
+                            app.status = if !searching && show != [true; 4] {
+                                "rack search \u{b7} type filters still apply".into()
+                            } else if !searching {
                                 "rack search \u{b7} showing everything".into()
                             } else if hits == 0 {
                                 format!("rack search \u{b7} no match for \u{201c}{query}\u{201d}")
