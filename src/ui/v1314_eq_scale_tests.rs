@@ -203,7 +203,7 @@ fn v1314_eq_script_reaches_an_existing_install() {
     let dir = std::env::temp_dir().join(format!("sp-v1314-seed-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let new = include_str!("../../effects/parametric_eq.rs");
-    let old = new.replace("DB_LOW: f32 = -30.0", "DB_LOW: f32 = -96.0");
+    let old = new.replace("(30.0, -30.0, 6.0),", "(30.0, -96.0, 6.0),");
     assert_ne!(old, new);
     let path = dir.join("parametric_eq.rs");
     std::fs::write(&path, &old).unwrap();
@@ -215,3 +215,4 @@ fn v1314_eq_script_reaches_an_existing_install() {
     assert!(got == new, "stale copy replaced by the bundled script");
     assert!(bak == old, "old copy kept as .bak");
 }
+include!("v1420_eq_gain_zoom_tests.rs");
