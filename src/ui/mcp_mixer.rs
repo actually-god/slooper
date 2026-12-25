@@ -639,7 +639,12 @@ fn mixer_set(app: &mut App, args: &Value) -> ToolResult {
                 // transport. The seam's own status echo ("recording…" /
                 // "recording stopped" / the "tick a source" refusal)
                 // gets the last word — v72 contract.
-                app.toggle_record_all(t);
+                // Per track: an API arm never fans out to the selection.
+                if want {
+                    app.record_start(&[t]);
+                } else {
+                    app.record_stop(&[t]);
+                }
                 if want
                     && (app.rec_src[t].audio || app.rec_src[t].preview)
                 {
