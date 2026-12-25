@@ -88,7 +88,9 @@ fn v1103_pitch_controls_explain_zero_and_leave_waveform_inert() {
     // v1160: duration rings now stay visible at zero. Only their top-edge
     // centers are allowed here; a pitch/bend dot anywhere else is still a regression.
     let ring_r = crate::kit::SAMPLE_FADE_RING_R;
-    assert!(dots.iter().filter(|(c, _, _)| g.rect.contains(*c)).all(|(c, r, _)| {
+    // A panel under the floating editor (v1370: the rack magnifier) is not on
+    // the waveform: the editor's own paint clips to at least the whole canvas.
+    assert!(dots.iter().filter(|(c, _, clip)| g.rect.contains(*c) && clip.contains_rect(g.rect)).all(|(c, r, _)| {
         (c.y - (g.rect.min.y + ring_r)).abs() < 0.1
             && (*r == 4.5 || *r == ring_r)
             && ((c.x - (g.rect.min.x + ring_r)).abs() < 0.1

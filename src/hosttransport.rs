@@ -76,7 +76,7 @@ impl HostTransport {
     ) -> HostTransport {
         let mut t = Self::from_sync(s);
         match map {
-            Some(m) if s.pos_samples >= 0 => {
+            Some(m) if s.pos_samples >= 0 && m.len() > 1 => {
                 let at = s.pos_samples as u64;
                 let (num, den, _) = m.meter_of(m.section_at_sample(at));
                 let bb = m.bar_beat(at);
@@ -88,9 +88,10 @@ impl HostTransport {
             _ => {
                 let num = metro_num.max(1);
                 t.num = num;
-                t.den = 4;
-                let bars = (t.pos_q / num as f64).floor();
-                t.bar_start_q = bars * num as f64;
+                t.den = map.map_or(4, crate::tempo::CompiledMap::lone_den);
+                let bar_q = num as f64 * 4.0 / t.den as f64;
+                let bars = (t.pos_q / bar_q).floor();
+                t.bar_start_q = bars * bar_q;
                 t.bar_number = bars as i32;
             }
         }
