@@ -15,6 +15,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   a pencil and Velocity curve a crosshair with a curve, matching their toolbar
   icons, on Linux and Windows. `Esc` in the focused piano roll now turns off
   Paint notes and Velocity curve.
+- **The asset rack shows where each file lives.** Every file and project-asset
+  row names its folder, so two files with the same name are easy to tell apart.
+  Long paths are cut from the left, and hovering a row still shows the full path.
 - **Track names.** Double-click a track's name in the arranger header, or pick
   **Rename…** in the track menu. Enter applies, Esc cancels, and an empty name
   brings back "Track N". Long names are cut short in the header (hover to read
