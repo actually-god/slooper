@@ -42,6 +42,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   While Paint is on, dragging with the right button deletes every clip the
   pointer crosses, as one undo step (the assets stay in the rack).
 
+- **Track names in routing.** The Route list, the Route badge and its hover,
+  the patch-cable chooser, and themed cable and track labels show a track's
+  name. Long names are cut short where space is tight.
 - **Sampler: per-recording envelope, with automatic click removal.** A
   recording that doesn't start or end at zero no longer clicks at the start
   or end of a note: slooper measures each recording's edges and fades over
@@ -125,6 +128,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The FM synth's mod index now sets the modulation depth.** It used to be
+  scaled down by pitch and sample rate, so the modulator was barely audible.
+  **This changes how existing `fm` patches sound**, including the default
+  (index 3): they are much brighter. Lower **mod index** to get closer to the
+  old tone. The same patch now sounds the same at 44.1, 48 and 96 kHz.
+- **Moving a file in the rack keeps the "moved" status.** If the rack's
+  background refresh was still running, it could replace that line with
+  "rack updated".
 - **Record arms every selected track.** With several tracks selected, the REC
   button on any of them (and the *record (selected)* MIDI binding) records all
   of them, each from its own ticked sources, and STOP ends them together. A
