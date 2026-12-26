@@ -47,7 +47,7 @@ pub use win32::*;
 // t_71119dc7): each helper had a byte-identical body in both files, so a
 // contract fix needed 2-6 edits. Only FFI leaf calls remain per twin.
 
-/// Teardown hand-off of the shadow's model parameter values:
+/// Teardown hand-off of the editor-edited parameter values:
 /// `(param id, normalized)`, harvested alongside the state chunk (see
 /// `EditorWindow::take_patch`).
 pub(crate) type SharedPatch = std::sync::Arc<std::sync::Mutex<Option<Vec<(u32, f32)>>>>;
@@ -58,8 +58,7 @@ pub(crate) fn identity_title(title: &str) -> String {
     format!("slooper \u{2014} {title}")
 }
 
-/// v23 `take_patch`: chunk plus edited parameters. A shadow that rejected
-/// its seed can only hand off parameters, never a replacement chunk.
+/// v23 `take_patch`: chunk plus edited parameters.
 pub(crate) fn assemble_patch(
     state: &std::sync::Mutex<Option<Vec<u8>>>,
     params: &SharedPatch,
@@ -75,16 +74,6 @@ pub(crate) fn assemble_patch(
         params,
         program: None,
     })
-}
-
-/// Returns true when the shadow's component state cannot be trusted.
-/// Refusal is non-fatal: the editor can still be primed from live cells.
-fn restore_shadow_state(plugin: &mut vst3_host::Plugin, seed: Option<&[u8]>, title: &str) -> bool {
-    if let Some(Err(e)) = seed.map(|bytes| plugin.load_state(bytes)) {
-        eprintln!("[vstedit3] {title}: shadow load_state refused ({e}) — cell priming only");
-        return true;
-    }
-    false
 }
 
 /// Shared `EditorWindow::close` body: raise `stop`, wake the pump, wait
@@ -109,9 +98,9 @@ pub(crate) fn close_handshake(
     eprintln!("[vstedit] {path} close did not settle in 5 s");
 }
 
-/// v24 harvest commit: publish a trusted chunk (when present) and ONLY
-/// the params the shadow saw edited. A whole-model snapshot replants
-/// resting MIDI-CC/bender values, which can silence a synth.
+/// v24 harvest commit: publish the chunk (when present) and ONLY the
+/// params the editor saw edited. A whole-model snapshot replants resting
+/// MIDI-CC/bender values, which can silence a synth.
 pub(crate) fn commit_harvest(
     state: &std::sync::Mutex<Option<Vec<u8>>>,
     params: &SharedPatch,
@@ -161,20 +150,20 @@ mod v970_shadow_state_pins {
     }
 
     #[test]
-    fn v970_editor_twins_gate_both_shadow_chunk_publishers() {
+    fn v1530_editor_twins_never_load_a_second_instance() {
         for os in ["x11", "win32"] {
             let path = format!("{}/src/vstedit/{os}.rs", env!("CARGO_MANIFEST_DIR"));
             let code = active_source(&std::fs::read_to_string(path).unwrap());
             let editor = code.split_once("struct Editor3 \x7b").unwrap().1
                 .split_once("impl Drop for Editor3").unwrap().0;
-            for (path, needle) in [
-                ("restore", concat!("let state_untrusted = super::", "restore_shadow_state(")),
-                ("retain refusal", concat!("plugin: Some(plugin),\n", "state_untrusted,")),
-                ("live snapshot", concat!("if !self.state_untrusted && ", "self.harvest.due() \x7b")),
-                ("close chunk", concat!("if self.state_untrusted \x7b\nNone\n", "\x7d else \x7b\nSelf::save_harvest_chunk(")),
+            for needle in [
+                concat!("load_", "plugin_with_settings"),
+                concat!("load_", "state("),
+                concat!("start_", "processing"),
             ] {
-                assert!(editor.contains(needle), "{os}: missing {path} guard");
+                assert!(!editor.contains(needle), "{os}: editor must use the sounding instance ({needle})");
             }
+            assert!(editor.contains(concat!("take_", "live_editor()")), "{os}: live handle");
         }
     }
 
@@ -182,18 +171,13 @@ mod v970_shadow_state_pins {
     fn v970_parameter_only_harvest_does_not_replace_ui_state() {
         let path = format!("{}/src/ui.rs", env!("CARGO_MANIFEST_DIR"));
         let ui = std::fs::read_to_string(path).unwrap();
-        for (name, assignment) in [
-            ("harvest_chain_state", concat!("*state = Some(", "patch.chunk.clone());")),
-            ("harvest_synth_state", concat!("self.track_synth_state[t] = Some(", "patch.chunk);")),
-        ] {
+        for name in ["harvest_chain_state", "harvest_synth_state"] {
             let scope = ui.split_once(&format!("fn {name}(")).unwrap().1
                 .split_once("\n    \x7d\n").unwrap().0;
             let code = active_source(scope);
-            let (before, _) = code.split_once(assignment).unwrap();
-            assert!(before.split_once(concat!("if patch.chunk.", "is_empty() \x7b"))
-                .is_some_and(|(_, fallback)| fallback.contains(concat!("self.save_", "config();"))
-                    && fallback.contains(concat!("ret", "urn;\n\x7d"))),
-                "{name}: parameter-only patch must return before state replacement");
+            assert!(code.contains(concat!("if !patch.chunk.", "is_empty() \x7b")),
+                "{name}: a parameter-only patch must keep the saved chunk");
+            assert!(code.contains(concat!("self.save_", "config();")), "{name}: persists");
         }
     }
 }
@@ -429,6 +413,157 @@ pub(crate) fn route_param_edits3(
         if let Some(&cell) = id_cells.get(&id) {
             params.set(cell, value as f32);
         }
+    }
+}
+
+// ------------------------------------------------ v1530 live-editor sync
+//
+/// Two-way parameter sync between an open VST3 editor and the SOUNDING
+/// instance's cell mirror (card t_1f167fa5). The window belongs to the
+/// instance that makes the audio, so nothing is copied between instances;
+/// this only keeps the host's cells and the editor's model telling the
+/// same story.
+pub(crate) struct LiveSync {
+    /// VST3 parameter ids in `VstParams`-cell order.
+    ids: Vec<u32>,
+    /// v233: `id → cell` index, built once — `ids` never changes.
+    id_cells: std::collections::HashMap<u32, usize>,
+    /// Cell-order writability: read-only readouts are never synced.
+    writable: Vec<bool>,
+    params: std::sync::Arc<crate::vsthost::VstParams>,
+    /// Last cell value seen per cell: a difference is a HOST write.
+    seen_cell: Vec<f32>,
+    /// Last editor-model value seen per cell: a difference is a PLUGIN
+    /// write the plugin never reported (Surge XT, Overtonium).
+    seen_model: Vec<f64>,
+    generation: u64,
+    /// v24: the ids this window has actually seen move.
+    pub(crate) edited: std::collections::HashSet<u32>,
+}
+
+impl LiveSync {
+    /// Show the live cells in the editor model, then take that as the
+    /// baseline for both directions.
+    pub(crate) fn new(
+        editor: &mut vst3_host::LiveEditor,
+        ids: Vec<u32>,
+        writable: Vec<bool>,
+        params: std::sync::Arc<crate::vsthost::VstParams>,
+    ) -> Self {
+        editor.discard_stale_edits();
+        let generation = params.generation();
+        let mut seen_cell = Vec::with_capacity(ids.len());
+        let mut seen_model = Vec::with_capacity(ids.len());
+        for (k, &id) in ids.iter().enumerate() {
+            let v = params.get(k);
+            let mut m = editor.controller_value(id);
+            // Only a real difference is written: re-selecting a program
+            // parameter at its current value reloads the program.
+            if writable.get(k).copied().unwrap_or(false) && (m as f32 - v).abs() > 1.0 / 8192.0 {
+                editor.set_controller_value(id, v as f64);
+                m = editor.controller_value(id);
+            }
+            seen_cell.push(v);
+            seen_model.push(m);
+        }
+        Self {
+            id_cells: id_cell_index(&ids),
+            ids,
+            writable,
+            params,
+            seen_cell,
+            seen_model,
+            generation,
+            edited: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Edits the plugin's own UI reported, routed into the cells. True
+    /// when there were any.
+    pub(crate) fn drain_edits(&mut self, editor: &mut vst3_host::LiveEditor) -> bool {
+        let Self { id_cells, seen_model, .. } = self;
+        let edits = editor.take_edits(|id, value| {
+            if let Some(&cell) = id_cells.get(&id) {
+                seen_model[cell] = value;
+            }
+        });
+        if edits.is_empty() {
+            return false;
+        }
+        for &(id, value) in &edits {
+            if let Some(&cell) = self.id_cells.get(&id) {
+                self.seen_cell[cell] = value as f32;
+                self.seen_model[cell] = value;
+            }
+            self.edited.insert(id);
+        }
+        route_param_edits3(edits, &self.id_cells, &self.params);
+        true
+    }
+
+    /// Host writes (sliders, automation) shown in the open editor.
+    pub(crate) fn push_host(&mut self, editor: &mut vst3_host::LiveEditor) {
+        let generation = self.params.generation();
+        if generation == self.generation {
+            return;
+        }
+        self.generation = generation;
+        for (k, &id) in self.ids.iter().enumerate() {
+            let v = self.params.get(k);
+            if v != self.seen_cell[k] && self.writable.get(k).copied().unwrap_or(false) {
+                editor.set_controller_value(id, v as f64);
+                self.seen_cell[k] = v;
+                self.seen_model[k] = editor.controller_value(id);
+            }
+        }
+    }
+
+    /// v24 model-sync: values the plugin changed without reporting. True
+    /// when a writable one moved.
+    pub(crate) fn pull_model(&mut self, editor: &mut vst3_host::LiveEditor) -> bool {
+        let mut touched = false;
+        for (k, &id) in self.ids.iter().enumerate() {
+            let m = editor.controller_value(id);
+            if (m - self.seen_model[k]).abs() <= 1.0 / 8192.0 {
+                continue;
+            }
+            self.seen_model[k] = m;
+            if self.writable.get(k).copied().unwrap_or(false) {
+                self.edited.insert(id);
+                self.params.set(k, m as f32);
+                self.seen_cell[k] = self.params.get(k);
+                touched = true;
+            }
+        }
+        touched
+    }
+
+    /// Test hook backing: move one cell the way the plugin's UI would.
+    pub(crate) fn inject(&mut self, editor: &mut vst3_host::LiveEditor, cell: usize, v: f32) -> bool {
+        let Some(id) = self.ids.get(cell).copied() else {
+            return false;
+        };
+        editor.set_controller_value(id, v as f64);
+        self.edited.insert(id);
+        self.params.set(cell, v);
+        self.seen_cell[cell] = self.params.get(cell);
+        self.seen_model[cell] = editor.controller_value(id);
+        true
+    }
+
+    /// Test hook backing: change the editor model and write nothing else.
+    pub(crate) fn mutate_model(&self, editor: &mut vst3_host::LiveEditor, cell: usize, v: f32) {
+        if let Some(&id) = self.ids.get(cell) {
+            editor.set_controller_value(id, v as f64);
+        }
+    }
+
+    /// `(id, value)` of everything edited, for the teardown patch.
+    pub(crate) fn edited_values(&self, editor: &vst3_host::LiveEditor) -> Vec<(u32, f64)> {
+        self.edited
+            .iter()
+            .map(|&id| (id, editor.controller_value(id)))
+            .collect()
     }
 }
 
@@ -1529,18 +1664,19 @@ mod harvest_gate_tests {
         // live verbatim in this file; an `if false && ...`-style
         // sabotage drops the `if` needle -> red, v216 presence law).
         for needle in [
-            concat!("if !self.state_untrusted && self.harvest", ".due() {"),
+            concat!("if self.harvest", ".due() {"),
             concat!("self.harvest", ".commit();"),
             concat!("if !self.harvest", ".is_changed() {"),
         ] {
             assert!(code.contains(needle), "{os}: harvest wiring lost `{needle}`");
         }
-        // EVERY edit site routes through the gate (5 per twin: verify
-        // drain, live drain, model-sync, restartComponent, inject_edit).
+        // EVERY edit site routes through the gate (6 per twin: verify
+        // drain, live drain, model-sync, restartComponent, inject_edit,
+        // teardown pickup).
         assert_eq!(
             code.matches(concat!("self.harvest", ".mark_edit();")).count(),
-            5,
-            "{os}: 5 edit sites must feed the gate"
+            6,
+            "{os}: 6 edit sites must feed the gate"
         );
         assert!(
             !code.contains(concat!("self.changed", " = true;")),

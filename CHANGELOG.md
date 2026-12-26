@@ -161,6 +161,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Sound made in a VST3 plugin window is now heard.** Sample previews and
+  on-screen keyboards inside the window play on the plugin's track or effect
+  slot, also while the transport is stopped. The window now works on the
+  instance you hear, so preset changes no longer reload the plugin on close.
 - **The bar.beat position follows time sections.** After a section with its own
   tempo or time signature, the top-bar readout kept counting in the first
   section's grid and disagreed with the ruler. MCP `transport.get` and the

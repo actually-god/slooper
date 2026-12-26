@@ -143,7 +143,7 @@ src/            application source (Rust 2021 edition)
                   pump on the vst2-gui thread, WM_CLOSE protocol, sentinel
                   paint verification, WM_GETMINMAXINFO fixed pin). Both
                   twins expose one surface (seam pins `w8_*` guard it);
-                  VST3 hosts a shadow instance of the plugin since v0.12;
+                  VST3 attaches to the sounding instance (LiveEditor, v1530);
                   W12c DPI rule: the plugin's effEditRect is PHYSICAL px
                   kept 1:1 by the container at any scale; the egui chrome
                   reserves px / live pixels_per_point (pure helper
