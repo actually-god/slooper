@@ -3137,8 +3137,8 @@ impl Engine {
     /// mixes dead-centre into the master instead of a track bus. `inst:
     /// None` renders through track `t`'s LIVE synth + chain (v1520: every
     /// hosted-plugin preview). A single-event stream with NO
-    /// note-off is a HELD note: it sustains until `stop_audition` (that is
-    /// how press-and-hold works). Works with the transport stopped and
+    /// note-off is a HELD note: it sustains until `release_audition` or
+    /// `stop_audition` (that is how press-and-hold works). Works with the transport stopped and
     /// while the track's play flag is off.
     pub fn play_audition(&self, track: usize, ev: Arc<[MidiEv]>, inst: Option<Arc<SynthHandle>>) {
         // One voice per routed track, and every track can be routed.
