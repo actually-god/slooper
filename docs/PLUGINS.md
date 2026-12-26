@@ -114,6 +114,13 @@ callback must stay allocation-free. Step-by-step: the wiki's
 page; the effect-script twin of this guide is
 [EFFECT-SUITE.md](EFFECT-SUITE.md).
 
+## VST3 suites
+
+A `.vst3` bundle can hold several plugins (LSP Plugins has 198). Each is its own
+picker entry, and a saved chain slot or instrument binding remembers which one
+it is by its class id: `vst3:/path/to/suite.vst3#<32 hex digits>`. A reference
+without an id, as in older projects, opens the bundle's first plugin.
+
 ## CLAP plugins
 
 `.clap` files are scanned like everything else — no separate setup.

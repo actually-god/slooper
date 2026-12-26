@@ -630,6 +630,8 @@ pub struct PluginImpl {
     // Plugin metadata
     pub(crate) info: PluginInfo,
     pub(crate) compatibility: Vec<crate::discovery::ClassCompatibility>,
+    /// SLOOPER PATCH (v1570): every audio class of the bundle this came from.
+    pub(crate) audio_classes: Vec<crate::discovery::AudioClass>,
 
     // Transport survives buffer/layout reconfiguration.
     position: crate::plugin::TransportPosition,
@@ -1781,26 +1783,22 @@ impl PluginImpl {
                 Some(module_info) => module_info.compatibility.clone(),
                 None => crate::internal::module_info::read_factory_compatibility(&factory)?,
             };
+            // SLOOPER PATCH (v1570): a moduleinfo.json may omit classes the factory exports (or
+            // the whole `Classes` list), so an undeclared id is looked up in the factory.
             let target_class_id = match requested_class_id.as_deref() {
-                Some(requested) if module_info.is_some() => Some(
-                    module_info
+                Some(requested) => {
+                    let declared = module_info
                         .as_ref()
-                        .and_then(|module_info| module_info.resolve_class_id(requested))
-                        .ok_or_else(|| {
-                            Error::PluginLoadFailed(format!(
-                                "class id {requested} is not declared by {}",
-                                path.display()
-                            ))
-                        })?
-                        .to_string(),
-                ),
-                Some(requested) => Some(
-                    crate::internal::module_info::resolve_factory_audio_class_id(
-                        &factory,
-                        &compatibility,
-                        requested,
-                    )?,
-                ),
+                        .and_then(|module_info| module_info.resolve_class_id(requested));
+                    Some(match declared {
+                        Some(class_id) => class_id.to_string(),
+                        None => crate::internal::module_info::resolve_factory_audio_class_id(
+                            &factory,
+                            &compatibility,
+                            requested,
+                        )?,
+                    })
+                }
                 None => None,
             };
 
@@ -2011,6 +2009,7 @@ impl PluginImpl {
                 single_component,
                 info: updated_info,
                 compatibility,
+                audio_classes: crate::discovery::factory_audio_classes(&factory),
                 is_active: false,
                 is_processing: false,
                 sample_rate: 44100.0,

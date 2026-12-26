@@ -384,7 +384,8 @@ pub enum ChainSave {
         path: String,
         /// "VST2", "VST3" or "CLAP".
         kind: String,
-        /// CLAP only: plugin id inside a multi-plugin file.
+        /// Plugin id inside a multi-plugin file: CLAP descriptor id, or the
+        /// VST3 class id (absent = the bundle's first plugin).
         #[serde(default)]
         plugin_id: Option<String>,
         /// Display name (UI only; the plugin file is authoritative).

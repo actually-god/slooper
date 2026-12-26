@@ -287,7 +287,7 @@ No arguments.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
-| `plugin` | string | yes | script stem or plugin path/name from chain.catalog |
+| `plugin` | string | yes | script stem or plugin path/name from chain.catalog; `path#plugin_id` picks one plugin of a multi-plugin file |
 | `slot` | integer | no | optional final slot index (default: append) |
 | `track` | integer \| string | yes | 0-based track index, or "master" for the MASTER OUT chain |
 
@@ -304,7 +304,7 @@ No arguments.
 Binding a synth or plugin instrument to a track was GUI-only until v315 (the "♪" combo on the track header / mixer strip). These tools are that combo's own code path (`set_track_synth_stem_opt`: stem → rebuild → engine `SetTrackSynth` → persist → status echo), so agents can instantiate synths/VSTi on a fresh project without fixture smuggling. An agent call never opens the plugin's editor window (`windows.*` owns window state); the picker's own click does.
 
 #### `instrument.list`
-*read.* The ♪ picker as data: every bindable instrument (bundled script synths: `id` = stem; scanned plugin instruments: `id` = file path, plus `bind` = the exact stem string, e.g. `vst3:/path/x.vst3`) and each track's current binding (`binding`, `kind` none|script|plugin|default, `name`, `status` none|loading|ready|failed, `live`, `native`). Optional `track` narrows the binding rows to one track. The first call starts the plugin scan itself (no window needed); `scanning`/`scanned`/`count`/`scan_note` report the true scan state — poll until `scanned=true`. Read-only.
+*read.* The ♪ picker as data: every bindable instrument (bundled script synths: `id` = stem; scanned plugin instruments: `id` = file path, plus `bind` = the exact stem string, e.g. `vst3:/path/x.vst3`, or `vst3:/path/suite.vst3#<class id>` for one plugin of a suite) and each track's current binding (`binding`, `kind` none|script|plugin|default, `name`, `status` none|loading|ready|failed, `live`, `native`). Optional `track` narrows the binding rows to one track. The first call starts the plugin scan itself (no window needed); `scanning`/`scanned`/`count`/`scan_note` report the true scan state — poll until `scanned=true`. Read-only.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
