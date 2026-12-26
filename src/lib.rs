@@ -39,6 +39,8 @@ pub mod igraph;
 /// v298 (IGRAPH-1): the sibling-instance registry (docs/INTER-INSTANCE.md § 5).
 pub mod instances;
 pub(crate) mod kit;
+/// The maintainer's startup animation, painted only by `ui::Startup`.
+mod intro;
 pub mod mcp;
 pub mod mcp_plugins;
 pub mod mcp_settings;

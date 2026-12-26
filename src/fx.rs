@@ -1663,6 +1663,13 @@ pub struct Registry {
     items: Vec<EffectEntry>,
 }
 
+/// v1450: only paths and build results cross the startup thread boundary.
+#[derive(Default)]
+pub(crate) struct Prepared {
+    planned: Vec<(String, PathBuf, Result<PathBuf, String>)>,
+    done: std::collections::HashMap<usize, Result<(), String>>,
+}
+
 impl Registry {
     pub fn open(dir: PathBuf) -> Self {
         Registry {
@@ -1744,7 +1751,12 @@ impl Registry {
     /// bounded `scriptbuild` pool (v248, OPT-R2 #7) while loading stays
     /// sequential here. A warm folder pays no rustc at all (stamp reuse).
     pub fn rescan(&mut self) {
-        self.items.clear();
+        self.install(self.prepare());
+    }
+
+    /// Only file I/O and the existing bounded rustc pool. At startup the
+    /// worker uses an empty registry, never the live GUI registry.
+    pub(crate) fn prepare(&self) -> Prepared {
         seed_api(&self.dir);
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
@@ -1773,7 +1785,7 @@ impl Registry {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
         if files.is_empty() {
-            return;
+            return Prepared::default();
         }
         // v248: rustc availability is ONE cached probe per rescan instead
         // of a per-file re-decision — same message, same entry order.
@@ -1782,15 +1794,15 @@ impl Registry {
                 "rustc not found — {} to compile effects",
                 rustc_install_hint()
             );
-            for (stem, _) in files {
-                self.items.push(rejected_effect(stem, e.clone()));
-            }
-            return;
+            return Prepared {
+                planned: files.into_iter().map(|(stem, path)| (stem, path, Err(e.clone()))).collect(),
+                ..Default::default()
+            };
         }
         // Plan every artifact, then compile the MISSING ones on the bounded
         // pool. Stamped artifacts make the jobs independent; each artifact's
         // `.tmp` sidecar is guarded per-artifact inside compile_effect, so
-        // no global serialization is needed (and loads stay on this thread).
+        // no global serialization is needed. Only install() loads libraries.
         let mut planned: Vec<(String, PathBuf, Result<PathBuf, String>)> = Vec::new();
         for (stem, path) in files {
             let so = self.stamped_artifact(&stem, &path);
@@ -1812,8 +1824,13 @@ impl Registry {
                 Err(e) => Err(e.clone()),
             }
         });
-        let mut done: std::collections::HashMap<usize, Result<(), String>> =
-            jobs.into_iter().zip(built).collect();
+        Prepared { planned, done: jobs.into_iter().zip(built).collect() }
+    }
+
+    /// Only the GUI thread maps and validates the compiled libraries.
+    pub(crate) fn install(&mut self, scan: Prepared) {
+        self.items.clear();
+        let Prepared { planned, mut done } = scan;
         for (i, (stem, src, so)) in planned.into_iter().enumerate() {
             let item = match so {
                 Err(e) => rejected_effect(stem, e),
