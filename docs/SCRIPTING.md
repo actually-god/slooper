@@ -117,8 +117,8 @@ An error tied to a script line names it, for example
 
 ## Determinism
 
-- The same script with the same `--var`s on the same project gives
-  byte-identical output with `--log full`.
+- The same script with the same `--var`s on the same project makes the same calls; `--log full` output also carries
+  live results, which can differ between runs.
 - Steps run one at a time, in file order. Loops run in index order.
 - Validation runs before the first call. A typo in line 40 changes nothing.
 - A `poll` is one step in the log, however many times it checked. How many

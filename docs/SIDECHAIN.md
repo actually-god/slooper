@@ -483,8 +483,8 @@ plugins without a SC input behave exactly as before (no bus, no key).
   they still deserialize (old files must load) but are IGNORED on load
   and never re-written (v260 migration law, pinned in config.rs); the
   optional `pan` key of older files loads and vanishes harmlessly.
-* The chain window tags effects loaded through the v2 entry so it is
-  visible whether an insert can actually *use* a key.
+* The chain window's `fx:sc` tag marks v2 sidechain scripts; some stereo inserts (the
+  Vocoder, for one) use a key without the tag.
 
 ## Limitations / future work
 

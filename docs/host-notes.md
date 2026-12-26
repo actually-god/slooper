@@ -90,8 +90,8 @@ mirror of the original distribution, sha256
 `469ce87e…`) lives at `~/AudioFOSS/delaylama/win32/Delay Lama.dll`,
 registered with `yabridgectl`, and plays through slooper's normal instrument
 list. (It deliberately does NOT live under `~/wine*/drive_c/Program Files/…`
-— `default_vst_dirs` scans those VSTPlugins paths, and a raw `.dll` found
-there would get instantiated by every scan through the bridge.)
+— `default_vst_dirs` scans those VSTPlugins paths, and yabridge would wrap a raw `.dll` found there; slooper's Linux scan loads the
+wrappers, never raw DLLs.)
 
 Two infrastructure facts this uncovered (both fixed):
 

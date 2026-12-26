@@ -45,7 +45,7 @@ panel by themselves. Every window stays one click away in **Windows**.
 | type | one notch larger, quieter hierarchy | `text.scale` |
 | motion | shorter fades | `animation_time` |
 
-Contrast (law 8): every tone clears 3:1 against the panel *and* window
+Contrast (law 8): text and state tones clear 3:1 against the panel *and* window
 surfaces; the measured ratios are in the theme file's header and re-computed
 by `v307_minimal_tones_clear_the_floor`.
 
@@ -53,7 +53,7 @@ by `v307_minimal_tones_clear_the_floor`.
 
 `minimal` follows the v327 FIXED-INTERACTABLES law by DEFAULT: it does not
 set `layout.scale_interactables`, and `false` is the built-in behavior —
-every mixer control keeps a constant size at a constant position (top-
+every mixer control keeps a constant size (only the gaps tighten in very short strips) (top-
 anchored in its strip/column) while a track, the mixer dock or the mix
 page resizes; only the blank space below/after the controls flexes. A
 theme that wants the pre-v327 proportional scaling (controls grow and
