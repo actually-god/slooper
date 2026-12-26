@@ -33,7 +33,7 @@ use crate::audio::SynthHandle;
 use crate::mcp::tools::{ToolDef, ToolError, ToolResult};
 
 use super::mcp_mixer::{ensure_plugin_scan, scan_state_json, wait_plugin_scan, want_track};
-use super::{App, vst_synth_decode, vst_synth_encode};
+use super::{App, scan_row, vst_synth_decode, vst_synth_encode};
 
 #[cfg(test)]
 mod tests;
@@ -130,8 +130,8 @@ fn track_row(app: &App, t: usize) -> Value {
     };
     let (kind, name) = match (&stem, live.as_deref()) {
         (Some(s), _) if vst_synth_decode(s).is_some() => {
-            let (_, p, _) = vst_synth_decode(s).expect("decoded above");
-            let scanned = app.vst_scan.iter().find(|e| e.path.to_string_lossy() == p);
+            let (_, p, id) = vst_synth_decode(s).expect("decoded above");
+            let scanned = scan_row(&app.vst_scan, p, id);
             let name = match live.as_deref() {
                 Some(SynthHandle::Vst(e)) => e.name().to_string(),
                 _ => scanned.map(|e| e.name.clone()).unwrap_or_else(|| p.to_string()),
@@ -247,14 +247,14 @@ fn resolve(app: &mut App, needle: &str, name_match: &mut Option<Value>) -> Resul
             )));
         }
     }
-    let by_stem = |e: &crate::vsthost::VstEntry| {
-        vst_synth_encode(e.kind, &e.path.to_string_lossy(), e.plugin_id.as_deref()) == needle
+    let bind = |e: &crate::vsthost::VstEntry| {
+        vst_synth_encode(e.kind, &e.path.to_string_lossy(), e.plugin_id.as_deref())
     };
     let hits: Vec<crate::vsthost::VstEntry> = {
         let exact: Vec<_> = app
             .vst_scan
             .iter()
-            .filter(|e| by_stem(e) || e.path.to_string_lossy() == needle)
+            .filter(|e| bind(e) == needle || e.path.to_string_lossy() == needle)
             .cloned()
             .collect();
         if exact.is_empty() {
@@ -282,9 +282,9 @@ fn resolve(app: &mut App, needle: &str, name_match: &mut Option<Value>) -> Resul
         *name_match = Some(json!({
             "rule": "matched several entries: first usable instrument in scan order wins \
                      (pass the exact `bind` string to choose another)",
-            "chosen": pick.path.to_string_lossy(),
+            "chosen": bind(&pick),
             "others": hits.iter().filter(|e| e.path != pick.path || e.plugin_id != pick.plugin_id)
-                .map(|e| e.path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                .map(bind).collect::<Vec<_>>(),
         }));
     }
     if let Some(err) = &pick.error {
@@ -322,7 +322,7 @@ fn instrument_bind(app: &mut App, args: &Value) -> ToolResult {
     };
     // The picker's `!active` click guard: re-binding what already plays
     // would reset the synth's parameters for nothing.
-    let status = if app.track_synth[t].as_deref() == Some(stem.as_str())
+    let status = if app.bound_synth_stem(t) == stem
         && (app.track_synth_inst[t].is_some() || app.vst_synth_open[t].is_some())
     {
         "already_bound"

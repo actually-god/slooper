@@ -266,8 +266,7 @@ pub struct DetailedPluginInfo {
     /// multi-class bundles (lsp-plugins: 396 classes in ONE file) expose
     /// their side-chain buses only on the owning class; the single
     /// `buses` field reports the FIRST audio class, which is never the
-    /// side-chain one. The host loader's first-class-only rule makes
-    /// this a DIAGNOSTIC (probe) view: it proves which real-world
+    /// side-chain one. This is a DIAGNOSTIC (probe) view: it proves which real-world
     /// classes carry a busType==1 (SideChain) input bus.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub class_buses: Vec<ClassBusReport>,
@@ -408,6 +407,89 @@ fn scan_directory(
     }
 
     Ok(())
+}
+
+/// SLOOPER PATCH (v1570): one audio plugin exported by a bundle's factory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AudioClass {
+    /// Canonical class id, accepted by [`crate::Vst3Host::load_plugin_class`].
+    pub class_id: String,
+    /// Display name.
+    pub name: String,
+    /// Declared sub-categories (`Fx|EQ`, `Instrument|Synth`); empty when undeclared.
+    pub category: String,
+    /// Factory vendor, shared by every class of the bundle.
+    pub vendor: String,
+}
+
+/// SLOOPER PATCH (v1570): every audio plugin in a bundle, in factory order. Reads the factory
+/// only and instantiates nothing, so a suite with hundreds of plugins stays cheap to list.
+pub fn get_audio_classes(path: &Path) -> Result<Vec<AudioClass>> {
+    use vst3::{ComPtr, Steinberg::*};
+    // SAFETY: the module outlives the factory (locals drop in reverse order).
+    unsafe {
+        let module = crate::internal::module_loader::load_module(path)?;
+        let factory = ComPtr::<IPluginFactory>::from_raw(module.get_factory()?).ok_or_else(|| {
+            crate::Error::PluginLoadFailed("Failed to create factory ComPtr".to_string())
+        })?;
+        Ok(factory_audio_classes(&factory))
+    }
+}
+
+/// SLOOPER PATCH (v1570): the factory walk behind [`get_audio_classes`].
+///
+/// # Safety
+/// `factory` must belong to a module that is still loaded.
+pub(crate) unsafe fn factory_audio_classes(
+    factory: &vst3::ComPtr<vst3::Steinberg::IPluginFactory>,
+) -> Vec<AudioClass> {
+    use crate::internal::utils::{c_str_to_string, format_class_uid};
+    use vst3::Steinberg::*;
+    let utf16 = |value: &[u16]| {
+        let end = value.iter().position(|&ch| ch == 0).unwrap_or(value.len());
+        String::from_utf16_lossy(&value[..end])
+    };
+    let mut factory_info: PFactoryInfo = std::mem::zeroed();
+    factory.getFactoryInfo(&mut factory_info);
+    let vendor = c_str_to_string(&factory_info.vendor);
+    let factory2 = factory.cast::<IPluginFactory2>();
+    let factory3 = factory.cast::<IPluginFactory3>();
+    let mut out: Vec<AudioClass> = Vec::new();
+    for i in 0..factory.countClasses().min(crate::internal::module_info::MAX_CLASSES as i32) {
+        let mut info: PClassInfo = std::mem::zeroed();
+        if factory.getClassInfo(i, &mut info) != kResultOk
+            || !c_str_to_string(&info.category).contains("Audio Module Class")
+        {
+            continue;
+        }
+        let class_id = format_class_uid(&info.cid);
+        if out.iter().any(|class| class.class_id == class_id) {
+            continue;
+        }
+        let mut name = c_str_to_string(&info.name);
+        let mut category = String::new();
+        if let Some(factory2) = &factory2 {
+            let mut info2: PClassInfo2 = std::mem::zeroed();
+            if factory2.getClassInfo2(i, &mut info2) == kResultOk {
+                category = c_str_to_string(&info2.subCategories);
+            }
+        }
+        if let Some(factory3) = &factory3 {
+            let mut info3: PClassInfoW = std::mem::zeroed();
+            if factory3.getClassInfoUnicode(i, &mut info3) == kResultOk {
+                let unicode_name = utf16(&info3.name);
+                if !unicode_name.is_empty() {
+                    name = unicode_name;
+                }
+                let unicode_category = c_str_to_string(&info3.subCategories);
+                if !unicode_category.is_empty() {
+                    category = unicode_category;
+                }
+            }
+        }
+        out.push(AudioClass { class_id, name, category, vendor: vendor.clone() });
+    }
+    out
 }
 
 /// Get metadata for a VST3 plugin without fully loading it

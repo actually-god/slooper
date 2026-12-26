@@ -306,6 +306,7 @@ impl Vst3Host {
         // Get the updated info from the plugin implementation (has_gui might have been updated)
         let updated_info = plugin_impl.info.clone();
         let compatibility = plugin_impl.compatibility.clone();
+        let audio_classes = plugin_impl.audio_classes.clone();
 
         // Size meters to the plugin's real output channel count (bus-aware), not a stereo
         // assumption; fall back to 2 only when the plugin reports no output channels.
@@ -317,6 +318,7 @@ impl Vst3Host {
         let plugin = Plugin {
             info: updated_info,
             compatibility,
+            audio_classes,
             is_processing: false,
             sample_rate: self.config.sample_rate,
             block_size: self.config.block_size,
@@ -413,6 +415,7 @@ impl Vst3Host {
         let plugin = Plugin {
             info: loaded_info,
             compatibility,
+            audio_classes: Vec::new(),
             is_processing: false,
             sample_rate: self.config.sample_rate,
             block_size: self.config.block_size,
