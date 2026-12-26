@@ -3966,6 +3966,30 @@ fn assemble(
     }
 }
 
+/// Opt-in per-phase VST3 open timings (`SLOOPER_OPEN_TRACE=1`).
+/// eprintln only; free when the variable is unset.
+struct OpenTrace {
+    on: bool,
+    last: std::time::Instant,
+}
+
+impl OpenTrace {
+    fn new() -> Self {
+        Self {
+            on: std::env::var_os("SLOOPER_OPEN_TRACE").is_some(),
+            last: std::time::Instant::now(),
+        }
+    }
+
+    fn lap(&mut self, label: &str) {
+        let now = std::time::Instant::now();
+        if self.on {
+            eprintln!("[open-trace] {label}: {} ms", (now - self.last).as_millis());
+        }
+        self.last = now;
+    }
+}
+
 fn open_v3(
     path: &Path,
     sample_rate: u32,
@@ -3977,8 +4001,10 @@ fn open_v3(
         realtime::RealtimePluginRunner,
         simple,
     };
+    let mut lap = OpenTrace::new();
     let mut plugin = simple::load_plugin_with_settings(path, sample_rate as f64, VST_BLOCK)
         .map_err(|e| format!("load: {e}"))?;
+    lap.lap("load (dlopen+init+activate)");
     // v20: apply a carried state chunk FIRST (the preset a VST3 shadow
     // editor's user picked): everything measured below — buses, cells,
     // descriptors — then reflects the plugin's real saved state. A failed
@@ -4015,6 +4041,7 @@ fn open_v3(
             }
         }
     }
+    lap.lap("state+buses");
     // v66: factory-program surface (S3 VST3 parity with v60/v62 VST2).
     // Query IUnitInfo + the kIsProgramChange parameter HERE — on the
     // exclusive handle, before the RT runner takes the plugin — and apply
@@ -4139,6 +4166,7 @@ fn open_v3(
             let _ = plugin.select_program(program_unit.map(|u| u.id).unwrap_or(0), sp as i32);
         }
     }
+    lap.lap("units+programs");
     let ps = plugin
         .get_parameters()
         .map_err(|e| format!("params: {e}"))?;
@@ -4160,6 +4188,7 @@ fn open_v3(
             desc_from_vst3_param(p, enum_labels)
         })
         .collect();
+    lap.lap("param report+step labels");
     // v66 snapshot: read the wired program cell back. v78: the multi-part
     // probe already read its mapped cell back after the final select —
     // that resolved index wins. Only a plugin whose probe found NO cell
@@ -4201,30 +4230,30 @@ fn open_v3(
     let out_ch = plugin.output_channel_count().max(1);
     // Checked before the plugin moves into the realtime runner.
     let has_editor = plugin.has_editor();
+    lap.lap("mirror+restore");
     // v17: record this instantiation for the scan cache (see `cached_entry`).
+    // v1540: identity comes from the instance already loaded. Asking
+    // `discovery::get_plugin_info` loaded the module a second time and built
+    // (then terminated) a second component, about half of a repeat open.
     {
-        let pinfo = vst3_host::discovery::get_plugin_info(path).ok();
+        let info = plugin.info();
         // Same rule as `probe_vst3`: declared category beats the bus-shape
         // heuristic (JS80P is a synth WITH an audio input bus).
-        let instrument = pinfo
-            .as_ref()
-            .map(|i| {
-                let cat = i.category.to_ascii_lowercase();
-                if cat.contains("instrument") || cat.contains("synth") {
-                    true
-                } else if cat.contains("fx") || cat.contains("effect") {
-                    false
-                } else {
-                    plugin
-                        .audio_bus_layout()
-                        .map(|l| l.inputs.is_empty())
-                        .unwrap_or(false)
-                }
-            })
-            .unwrap_or(false);
-        let vendor = pinfo.map(|i| i.vendor).unwrap_or_default();
+        let cat = info.category.to_ascii_lowercase();
+        let instrument = if cat.contains("instrument") || cat.contains("synth") {
+            true
+        } else if cat.contains("fx") || cat.contains("effect") {
+            false
+        } else {
+            plugin
+                .audio_bus_layout()
+                .map(|l| l.inputs.is_empty())
+                .unwrap_or(false)
+        };
+        let vendor = info.vendor.clone();
         note_instantiated(path, VstKind::V3, plugin_name(path), vendor, instrument);
     }
+    lap.lap("scan-cache identity");
     // v261 (card t_4f016777, docs/SIDECHAIN.md § Hosted plugin side-chain bus): detect a
     // SideChain INPUT bus (official busType 1) and OPT INTO it — real SC
     // plugins ship the bus inactive; the key signal must be requested.
@@ -4252,6 +4281,7 @@ fn open_v3(
     plugin
         .start_processing()
         .map_err(|e| format!("start: {e}"))?;
+    lap.lap("side-chain+start");
     // v297 (card t_3ae5cef9): calibrate the plugin's OWN bend-range control
     // (if it has one) from its label formatter BEFORE `plugin`/`descs` move
     // into the runner / assemble. Ultra-scale plugins that ignore RPN0 get
@@ -4259,6 +4289,7 @@ fn open_v3(
     let bend_cell = detect_bend_range_cell(&descs, |k, norm| {
         plugin.format_parameter(descs[k].id, norm).ok()
     });
+    lap.lap("bend-range cell");
     // v401 (card t_8497ae2e): per-note tuning capability, read ONCE on the
     // control thread before the runner takes the plugin. A plugin that
     // advertises `kTuningTypeID` note expression gets every EDO note as its
@@ -4271,6 +4302,7 @@ fn open_v3(
         })
         .unwrap_or(false)
         && probe_note_tuning(&mut plugin, out_ch, sc_ch, sample_rate as f64);
+    lap.lap("note-tuning probe");
     // v710: IAudioProcessor::getLatencySamples, read ONCE on the control
     // thread before the runner takes the plugin.
     let latency = plugin.latency_samples();
@@ -4278,6 +4310,7 @@ fn open_v3(
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
+    lap.lap("latency+runner");
     Ok(assemble(
         plugin_name(path),
         RtParts {
@@ -8003,6 +8036,50 @@ mod tests {
             p.display()
         );
         p
+    }
+
+    /// v1540 (card t_ab268133): an open builds ONE component (it used to
+    /// load the plugin twice), and only the first open of a class builds a
+    /// throwaway editor view. Counted by the fixture itself.
+    #[test]
+    fn v1540_vst3_open_creates_one_component_and_probes_the_view_once() {
+        let file = if cfg!(windows) {
+            "v1540-vst3.dll"
+        } else {
+            "v1540-vst3.so"
+        };
+        // A private copy: its own counters and no earlier view answer.
+        let dir = std::env::temp_dir().join(format!("slooper-v1540-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("fixture dir");
+        let path = dir.join(file);
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join("v1540")
+                .join(file),
+            &path,
+        )
+        .expect("v1540 fixture (scripts/porting/v66_build_fixtures.sh)");
+        // Held open (and never closed) so the counters outlive each load.
+        let lib = std::mem::ManuallyDrop::new(
+            unsafe { libloading::Library::new(&path) }.expect("dlopen"),
+        );
+        type Count = unsafe extern "C" fn() -> i32;
+        let creates = unsafe { lib.get::<Count>(b"FixtureCreateCount") }.expect("creates");
+        let views = unsafe { lib.get::<Count>(b"FixtureViewCount") }.expect("views");
+
+        let first = open(&path, VstKind::V3, 48_000, None).expect("first open");
+        assert_eq!(unsafe { creates() }, 1, "one open builds one component");
+        assert_eq!(unsafe { views() }, 1, "first open asks for a view");
+        assert!(first.entry.has_editor());
+        let cached = cached_entry(&path).expect("identity recorded");
+        assert_eq!(cached.vendor, "Slooper Fixture");
+
+        let second = open(&path, VstKind::V3, 48_000, None).expect("second open");
+        assert_eq!(unsafe { creates() }, 2);
+        assert_eq!(unsafe { views() }, 1, "the view answer is remembered");
+        assert!(second.entry.has_editor());
     }
 
     /// Parse the saved stream. vst3-host wraps the plugin's bytes in its

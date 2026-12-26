@@ -71,3 +71,12 @@ second, silent one. The attach/detach/run-loop/resize/state bodies were moved
 into free functions that `PluginImpl` and `LiveEditor` both call. Pins:
 `v1530_*` in `src/vstedit/x11.rs`. On rebase, check whether upstream grew a
 way to open an editor on a runner-owned plugin first.
+
+## v1540 patch (card t_ab268133): editor-view probe answered once per class
+
+Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH (v1540)`).
+Upstream builds and drops an editor view on every load just to fill
+`PluginInfo::has_gui` (180-670 ms per open for Ultra). A positive answer is now
+remembered per (binary, size, mtime, class id). Pin:
+`v1540_vst3_open_creates_one_component_and_probes_the_view_once` in
+`src/vsthost.rs` (fixture `tests/fixtures/v1540`).
