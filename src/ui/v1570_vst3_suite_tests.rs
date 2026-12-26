@@ -148,4 +148,7 @@ fn v1570_mcp_chain_pick_reaches_every_suite_plugin() {
         [("Suite Loud", id.as_str(), "ready"), ("Suite Loud", id.as_str(), "ready"), ("Suite Quiet", quiet, "ready")],
         "by id, by name, and by bare path (the first effect)"
     );
+    // The rows above echo the pick; the live instances are what plays.
+    let live = [0, 1, 2].map(|r| chain_entry(&app, 0, r).name().to_string());
+    assert_eq!(live, ["Suite Loud", "Suite Loud", "Suite Quiet"]);
 }
