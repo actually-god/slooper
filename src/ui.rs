@@ -89,7 +89,6 @@ mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
 mod paint_erase;
-mod rack_folder;
 mod instrument_output;
 mod track_rename;
 mod fm_view;
@@ -3507,8 +3506,6 @@ pub struct App {
     /// filter tests it in O(1) per asset instead of scanning the whole rack
     /// table every frame (the v200 section's O(assets × Σ files) hot spot).
     rack_path_set: std::collections::HashSet<std::path::PathBuf>,
-    /// v1360: the folder labels the rack rows paint.
-    rack_folders: rack_folder::Folders,
     /// In-flight rack-index worker jobs (scan or fingerprint). The UI
     /// merges their results in `poll_rack_index`. If a worker cannot start,
     /// `rack_index_start` falls back to a synchronous scan.
@@ -4690,7 +4687,6 @@ impl App {
             audio_assets_memo: None,
             rack_path_gen: 0,
             rack_path_set: std::collections::HashSet::new(),
-            rack_folders: Default::default(),
             // No asynchronous rack-index job or gesture is in flight at boot.
             rack_index_jobs: Vec::new(),
             // v237: same init-mismatch law — the empty cache rebuilds the
@@ -37858,8 +37854,6 @@ fn rack_file_row(
     // every row fill the panel (the "huge hat" bug).
     let w = ui.available_width();
     let chip = RackSampleChip::from_edit(app.sample_edits.get(fp.to_string_lossy().as_ref()));
-    let folder = app.rack_folders.of(fp);
-    let mut shown = String::new();
     let row = ui
         .horizontal(|ui| {
             if indent > 0.0 {
@@ -37877,12 +37871,11 @@ fn rack_file_row(
             // space-less name survives them whole (v76 pin proved it).
             // Cut the string here using egui's own metrics; the row hover
             // carries the FULL path.
-            let room = rack_folder::name_budget(ui, rw, &folder);
-            shown = rack_short_name(ui, name, (rw - RACK_BADGE_RESERVE).max(60.0).min(room));
+            let short = rack_short_name(ui, name, (rw - RACK_BADGE_RESERVE).max(60.0));
             let b = rack_aligned_button(
                 ui,
                 egui::vec2(rw, 20.0),
-                egui::Button::selectable(sel, RichText::new(shown.as_str()).small()),
+                egui::Button::selectable(sel, RichText::new(short).small()),
             )
             .on_hover_text(format!(
                 "{} \u{b7} {} \u{b7} click to audition (preview), drag onto a lane to place a clip \u{b7} right-click to rename / move / delete{}",
@@ -37907,7 +37900,6 @@ fn rack_file_row(
     // Right-edge kind badge (audio vs MIDI). Painted into the row's own
     // rect, so it costs no layout width and never wraps the name.
     rack_kind_badge(ui, row.rect, kind);
-    rack_folder::paint(ui, &row, &shown, &folder, &app.rack_folders.labels, sel);
     // ONE click_and_drag response for the row: a separate drag-sense
     // overlay on top would CAPTURE the press and kill clicked().
     // v28: id keyed by the PATH, not the stem — the same stem can now
@@ -38455,14 +38447,6 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
         #[cfg(test)]
         RACK_SET_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    app.rack_folders.refresh(
-        (app.rack_files_gen, app.assets_gen, app.assets.len()),
-        app.rack.iter().map(|f| f.path.as_str()),
-        app.rack
-            .iter()
-            .flat_map(|f| f.files.iter().map(|r| r.path.as_path()))
-            .chain(app.assets.iter().map(|a| a.path.as_path())),
-    );
     // v339 (card t_5aa12cff): FIRST-CLASS membership — `a.project` is the
     // committed take/bounce/merge's permanent home (set at birth via
     // mark_project, restored at load, gone only with an explicit remove).
@@ -39458,43 +39442,40 @@ fn rack_project_row(
         let apath = app.assets.get(k).map(|a| a.path.clone()).unwrap_or_default();
         let chip = RackSampleChip::from_edit(app.sample_edits.get(apath.to_string_lossy().as_ref()));
         let chip_w = chip.width();
-        let folder = app.rack_folders.of(&apath);
-        let mut shown = String::new();
         let row = ui
             .horizontal(|ui| {
                 let rw = (w - chip_w).max(24.0);
-                let room = rack_folder::name_budget(ui, rw, &folder);
-                shown = rack_short_name(
+                let short = rack_short_name(
                     ui,
                     &format!("{}{}", name, if dirty { " *" } else { "" }),
-                    (rw - RACK_BADGE_RESERVE).max(60.0).min(room),
+                    (rw - RACK_BADGE_RESERVE).max(60.0),
                 );
                 let b = rack_aligned_button(
                     ui,
                     egui::vec2(rw, 20.0),
-                    egui::Button::selectable(sel, RichText::new(shown.as_str()).small()).truncate(),
-                )
-                .on_hover_text(format!(
-                    "{}part of this project (not a rack file) \u{2014} draggable \
-                     \u{b7} right-click to rename / move / delete",
-                    if apath.as_os_str().is_empty() {
-                        String::new()
-                    } else {
-                        format!("{} \u{b7} ", apath.display())
-                    }
-                ));
+                    egui::Button::selectable(sel, RichText::new(short).small()).truncate(),
+                );
                 chip.show(ui);
                 b
             })
             .inner;
         rack_kind_badge(ui, row.rect, kind);
-        rack_folder::paint(ui, &row, &shown, &folder, &app.rack_folders.labels, sel);
-        // Merged click+drag response (see rack rows above).
+        // Merged click+drag response (see rack rows above). It covers the
+        // button, so the row hover (with the full path) lives here.
         let dr = ui.interact(
             row.rect,
             ui.id().with(("assetdrag", k)),
             Sense::click_and_drag(),
         );
+        let dr = dr.on_hover_text(format!(
+            "{}part of this project (not a rack file) \u{2014} draggable \
+             \u{b7} right-click to rename / move / delete",
+            if apath.as_os_str().is_empty() {
+                String::new()
+            } else {
+                format!("{} \u{b7} ", apath.display())
+            }
+        ));
         if dr.clicked() {
             app.sel_asset = Some(k);
             app.preview_asset(k);
@@ -86008,10 +85989,8 @@ mod tests {
             texts.iter().any(|t| t == "Kick 808"),
             "pad combo label must show the stem; painted: {texts:?}"
         );
-        // A2: no label leaks the Windows directory. The one allowed
-        // mention is the rack row's v1360 folder column, verbatim: it
-        // only paints where the OS sees a parent in these paths.
-        let leaks = |t: &String| t.contains("Sounds") && t != "C:/Users/mix/Sounds";
+        // A2: no label leaks the Windows directory.
+        let leaks = |t: &String| t.contains("Sounds");
         assert!(
             !texts.iter().any(leaks),
             "a kit label leaked the full path: {texts:?}"
@@ -113384,7 +113363,7 @@ mod tests {
     // v1082: ASSET RACK control-style sweep (card t_11dd20ed).
     include!("ui/v1082_rack_style_tests.rs");
     include!("ui/v1099_rack_align_tests.rs");
-    include!("ui/v1360_rack_folder_tests.rs");
+    include!("ui/v1470_rack_no_folder_tests.rs");
 
     // ================= v286 (card t_8fc836c2) =================
     // The rack-folder freeze: a 16k-file import used to walk the tree
