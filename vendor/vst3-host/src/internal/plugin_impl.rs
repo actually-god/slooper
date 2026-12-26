@@ -137,6 +137,485 @@ struct BusActivationState {
     event_outputs: Vec<bool>,
 }
 
+// SLOOPER PATCH (v1530): the editor attach sequence, shared by `PluginImpl::open_editor`
+// and `LiveEditor::open_editor`.
+unsafe fn attach_editor_view(
+    controller: &ComPtr<IEditController>,
+    plug_frame: &ComWrapper<HostPlugFrame>,
+    scale: f32,
+    parent: *mut std::ffi::c_void,
+) -> Result<ComPtr<IPlugView>> {
+                // Create editor view
+                let view_type = c"editor".as_ptr();
+                let view_ptr = controller.createView(view_type);
+                if view_ptr.is_null() {
+                    return Err(Error::Other("Failed to create editor view".to_string()));
+                }
+
+                let view = ComPtr::<IPlugView>::from_raw(view_ptr)
+                    .ok_or_else(|| Error::Other("Failed to wrap view".to_string()))?;
+
+                // Get view size
+                let mut view_rect = ViewRect {
+                    left: 0,
+                    top: 0,
+                    right: 400,
+                    bottom: 300,
+                };
+
+                if view.getSize(&mut view_rect) != kResultOk {
+                    return Err(Error::Other("Failed to get view size".to_string()));
+                }
+                view_rect_size(&view_rect)?;
+
+                // Hand the plugin an IPlugFrame (before attach, per the SDK) so it can
+                // request host-side resizes; requests land in `editor_resize`.
+                let frame = plug_frame.to_com_ptr::<IPlugFrame>().ok_or_else(|| {
+                    Error::Other("Failed to create editor plug frame".to_string())
+                })?;
+                let frame_result = view.setFrame(frame.as_ptr());
+                if frame_result != kResultOk && frame_result != kResultTrue {
+                    return Err(Error::Other(format!(
+                        "Plugin rejected editor plug frame: {frame_result:#x}"
+                    )));
+                }
+
+                // Offer the current scale factor, but never let the answer decide whether the
+                // editor opens: a view that declines simply renders at its own scale.
+                let _ = set_view_scale_factor(&view, scale);
+
+                // Platform-specific attachment
+                #[cfg(target_os = "macos")]
+                let platform_type = kPlatformTypeNSView;
+                #[cfg(target_os = "windows")]
+                let platform_type = kPlatformTypeHWND;
+                #[cfg(target_os = "linux")]
+                let platform_type = kPlatformTypeX11EmbedWindowID;
+                #[cfg(target_os = "android")]
+                {
+                    view.setFrame(std::ptr::null_mut());
+                    return Err(Error::Other(
+                        "embedded VST3 editors are not supported on Android".to_string(),
+                    ));
+                }
+
+                // Check platform support
+                #[cfg(not(target_os = "android"))]
+                if view.isPlatformTypeSupported(platform_type) != kResultOk {
+                    view.setFrame(std::ptr::null_mut());
+                    return Err(Error::Other("Platform type not supported".to_string()));
+                }
+
+                // Attach to parent window
+                #[cfg(not(target_os = "android"))]
+                let attach_result = view.attached(parent, platform_type);
+                #[cfg(not(target_os = "android"))]
+                if attach_result != kResultOk {
+                    view.setFrame(std::ptr::null_mut());
+                    return Err(Error::Other(format!(
+                        "Failed to attach view: {:#x}",
+                        attach_result
+                    )));
+                }
+
+                #[cfg(not(target_os = "android"))]
+                Ok(view)
+}
+
+// SLOOPER PATCH (v1530): shared by `PluginImpl` and `LiveEditor`.
+fn detach_editor_view(
+    view: Option<ComPtr<IPlugView>>,
+    #[cfg(target_os = "linux")] run_loop: &Arc<Mutex<RunLoopRegistry>>,
+) -> Result<()> {
+        let mut close_error = None;
+        if let Some(view) = view {
+            unsafe {
+                let removed_result = view.removed();
+                // Break the view -> host-frame reference before releasing the view. The frame
+                // intentionally never retains the view, so this also avoids a COM retain cycle.
+                let frame_result = view.setFrame(std::ptr::null_mut());
+                if removed_result != kResultOk && removed_result != kResultTrue {
+                    close_error = Some(Error::Other(format!(
+                        "Failed to detach editor view: {removed_result:#x}"
+                    )));
+                } else if frame_result != kResultOk && frame_result != kResultTrue {
+                    close_error = Some(Error::Other(format!(
+                        "Failed to clear editor plug frame: {frame_result:#x}"
+                    )));
+                }
+            }
+        }
+        // Drop any run-loop registrations the editor left behind. A well-behaved plugin
+        // unregisters its own handlers and timers during `removed()`, but one that doesn't would
+        // otherwise leave live ComPtrs into a view that no longer exists — and since
+        // `Plugin::service_run_loop` is public with no editor-open guard, a host driving it from
+        // its frame loop would then dispatch straight into the removed view.
+        #[cfg(target_os = "linux")]
+        if let Ok(mut reg) = run_loop.lock() {
+            reg.handlers.clear();
+            reg.timers.clear();
+        }
+        close_error.map_or(Ok(()), Err)
+}
+
+// SLOOPER PATCH (v1530): shared by `PluginImpl` and `LiveEditor`.
+#[cfg(target_os = "linux")]
+fn pump_run_loop(run_loop: &Arc<Mutex<RunLoopRegistry>>) {
+        use vst3::Steinberg::Linux::{IEventHandlerTrait, ITimerHandlerTrait};
+
+        // Fire due timers. Snapshot the handlers, then invoke with the lock
+        // RELEASED: a callback may re-enter registerTimer/unregisterTimer
+        // (VSTGUI does), which takes the same lock.
+        let now = std::time::Instant::now();
+        let mut due = Vec::new();
+        if let Ok(mut reg) = run_loop.lock() {
+            for timer in reg.timers.iter_mut() {
+                if now >= timer.due {
+                    timer.due = now + std::time::Duration::from_millis(timer.interval_ms);
+                    due.push(timer.handler.clone());
+                }
+            }
+        }
+        for handler in due {
+            unsafe { handler.onTimer() };
+        }
+
+        // Poll registered fds (zero timeout - never blocks the UI thread)
+        // and notify ready ones. Same snapshot-then-invoke pattern.
+        let handlers: Vec<_> = match run_loop.lock() {
+            Ok(reg) => reg.handlers.clone(),
+            Err(_) => return,
+        };
+        if handlers.is_empty() {
+            return;
+        }
+        let mut fds: Vec<libc::pollfd> = handlers
+            .iter()
+            .map(|&(_, fd)| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
+        if ready > 0 {
+            for (pfd, (handler, fd)) in fds.iter().zip(handlers.iter()) {
+                if pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+                    unsafe { handler.onFDIsSet(*fd) };
+                }
+            }
+        }
+}
+
+// SLOOPER PATCH (v1530): shared by `PluginImpl` and `LiveEditor`.
+fn resize_view(view: &ComPtr<IPlugView>, width: i32, height: i32) -> Result<(i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return Err(Error::Other(
+            "editor dimensions must be greater than zero".to_string(),
+        ));
+    }
+        unsafe {
+            if view.canResize() != kResultTrue {
+                let mut current = ViewRect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if view.getSize(&mut current) != kResultOk {
+                    return Err(Error::Other(
+                        "Plugin editor is fixed-size and its size could not be queried".to_string(),
+                    ));
+                }
+                return view_rect_size(&current);
+            }
+
+            let mut requested = ViewRect {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            // The view constrains `requested` in place. `kResultFalse` means it left the rect
+            // alone (nothing to constrain, or it wants a different size than asked for) — a
+            // refusal to adapt, not a broken call — so take whatever rect it ended up with and
+            // only reject result codes that mean the call itself failed.
+            let constraint_result = view.checkSizeConstraint(&mut requested);
+            let constrained = constraint_result == kResultOk
+                || constraint_result == kResultTrue
+                || constraint_result == kResultFalse
+                || constraint_result == kNotImplemented;
+            if !constrained {
+                return Err(Error::Other(format!(
+                    "Plugin failed to check the editor size constraint: {constraint_result:#x}"
+                )));
+            }
+            let accepted = view_rect_size(&requested)?;
+
+            // The SDK calls onSize only when the size actually changes; re-sending the current
+            // one makes VSTGUI-based editors rebuild their frame for nothing.
+            let mut current = ViewRect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if view.getSize(&mut current) == kResultOk
+                && view_rect_size(&current).ok() == Some(accepted)
+            {
+                return Ok(accepted);
+            }
+
+            let resize_result = view.onSize(&mut requested);
+            if resize_result != kResultOk && resize_result != kResultTrue {
+                return Err(Error::Other(format!(
+                    "Plugin rejected editor resize: {resize_result:#x}"
+                )));
+            }
+            Ok(accepted)
+        }
+}
+
+// SLOOPER PATCH (v1530): shared by `PluginImpl` and `LiveEditor`. `controller` is `None`
+// for single-component plugins.
+fn snapshot_state(
+    component: &ComPtr<IComponent>,
+    controller: Option<&ComPtr<IEditController>>,
+) -> Result<Vec<u8>> {
+        unsafe {
+            let component_stream =
+                create_memory_stream_with_metadata(None, StreamStateType::Project);
+            let component_ptr = component_stream.to_com_ptr::<IBStream>().ok_or_else(|| {
+                Error::InterfaceError("Failed to create component state stream".into())
+            })?;
+            let result = component.getState(component_ptr.as_ptr());
+            if result != kResultOk {
+                return Err(Error::Other(format!(
+                    "Plugin does not provide state (getState: {result:#x})"
+                )));
+            }
+
+            // A single-component plugin's "controller" is the component itself, so asking it for
+            // its state returns the blob above a second time: the envelope would carry the same
+            // bytes twice, the combined size cap would effectively halve, and `load_state` would
+            // apply `setState` twice. `load_state` has the matching guard.
+            let controller = if let Some(controller) = controller {
+                let stream = create_memory_stream_with_metadata(None, StreamStateType::Project);
+                let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
+                    Error::InterfaceError("Failed to create controller state stream".into())
+                })?;
+                let result = controller.getState(stream_ptr.as_ptr());
+                if result == kResultOk {
+                    Some(stream.to_vec())
+                } else if result == kNotImplemented || result == kResultFalse {
+                    None
+                } else {
+                    return Err(Error::Other(format!(
+                        "Failed to save controller state (getState: {result:#x})"
+                    )));
+                }
+            } else {
+                None
+            };
+
+            encode_state_snapshot(&StateSnapshot {
+                component: component_stream.to_vec(),
+                controller,
+            })
+        }
+}
+
+// SLOOPER PATCH (v1530): an editor handle for a plugin whose `Plugin` value is owned by the
+// audio thread (`RealtimePluginRunner`). It holds its own references to the SOUNDING
+// instance's controller and component, so whatever the plugin's window does (preview
+// buttons, on-screen keyboards, preset loads) happens in the instance that makes the sound.
+/// Control-thread handle to a running plugin's editor. See [`crate::Plugin::live_editor`].
+///
+/// Every method must run on the thread that loaded the plugin, and the handle must be
+/// dropped before the plugin itself is torn down.
+pub struct LiveEditor {
+    component: ComPtr<IComponent>,
+    controller: ComPtr<IEditController>,
+    single_component: bool,
+    component_handler: ComWrapper<ComponentHandler>,
+    gui_param_changes_for_host: Arc<Mutex<Vec<(u32, f64)>>>,
+    output_param_feedback: Arc<ArrayQueue<(u32, f64)>>,
+    plug_frame: ComWrapper<HostPlugFrame>,
+    editor_resize: Arc<Mutex<Option<(i32, i32)>>>,
+    #[cfg(target_os = "linux")]
+    run_loop: Arc<Mutex<RunLoopRegistry>>,
+    view: Option<ComPtr<IPlugView>>,
+    scale: f32,
+    /// How much of the handler's pending edit queue was already reported.
+    raw_seen: usize,
+}
+
+impl LiveEditor {
+    /// Create the view and attach it to `parent`.
+    pub fn open_editor(&mut self, parent: crate::plugin::WindowHandle) -> Result<()> {
+        if self.view.is_some() {
+            return Err(Error::Other("Editor already open".to_string()));
+        }
+        if parent.0.is_null() {
+            return Err(Error::Other(
+                "editor parent window handle is null".to_string(),
+            ));
+        }
+        // SAFETY: non-null, caller-supplied per the `WindowHandle` contract.
+        self.view = Some(unsafe {
+            attach_editor_view(&self.controller, &self.plug_frame, self.scale, parent.0)?
+        });
+        Ok(())
+    }
+
+    /// Detach and release the view. A no-op when nothing is attached.
+    pub fn close_editor(&mut self) -> Result<()> {
+        detach_editor_view(
+            self.view.take(),
+            #[cfg(target_os = "linux")]
+            &self.run_loop,
+        )
+    }
+
+    /// Preferred size; may create a temporary view when none is attached.
+    pub fn editor_size(&self) -> Option<(i32, i32)> {
+        let view = match self.view.clone() {
+            Some(view) => view,
+            // SAFETY: the controller is live for as long as this handle holds it.
+            None => unsafe {
+                ComPtr::<IPlugView>::from_raw(self.controller.createView(c"editor".as_ptr()))?
+            },
+        };
+        Self::view_size(&view)
+    }
+
+    /// Size of the attached view (`None` when nothing is attached).
+    pub fn attached_size(&self) -> Option<(i32, i32)> {
+        self.view.as_ref().and_then(Self::view_size)
+    }
+
+    fn view_size(view: &ComPtr<IPlugView>) -> Option<(i32, i32)> {
+        let mut rect = ViewRect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: `rect` is a valid out-pointer for the duration of the call.
+        if unsafe { view.getSize(&mut rect) } != kResultOk {
+            return None;
+        }
+        view_rect_size(&rect).ok()
+    }
+
+    /// Whether the attached view accepts host resizes.
+    pub fn can_resize(&self) -> Option<bool> {
+        self.view
+            .as_ref()
+            // SAFETY: the view is attached and owned by this handle.
+            .map(|view| unsafe { view.canResize() == kResultTrue })
+    }
+
+    /// Ask the attached view to relayout.
+    pub fn resize(&mut self, width: i32, height: i32) -> Result<(i32, i32)> {
+        let view = self
+            .view
+            .as_ref()
+            .ok_or_else(|| Error::Other("Plugin editor is not open".to_string()))?;
+        resize_view(view, width, height)
+    }
+
+    /// Set the content scale factor; returns whether the attached view took it.
+    pub fn set_scale_factor(&mut self, factor: f32) -> Result<bool> {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(Error::Other(
+                "editor scale factor must be finite and greater than zero".to_string(),
+            ));
+        }
+        self.scale = factor;
+        match self.view.as_ref() {
+            // SAFETY: the view is attached and owned by this handle.
+            Some(view) => unsafe { set_view_scale_factor(view, factor) },
+            None => Ok(false),
+        }
+    }
+
+    /// Run the editor's registered timers and file descriptors (Linux).
+    pub fn service_run_loop(&mut self) {
+        #[cfg(target_os = "linux")]
+        pump_run_loop(&self.run_loop);
+    }
+
+    /// A size the view asked the host for since the last call.
+    pub fn take_resize_request(&self) -> Option<(i32, i32)> {
+        self.editor_resize.lock().ok().and_then(|mut s| s.take())
+    }
+
+    /// The parameter edits the editor reported since the last call. Edits still queued for
+    /// the processor are only READ: `process()` delivers each one in order (a momentary
+    /// button's press and release both arrive), then they show up once more here, which is
+    /// harmless. While nothing is processing (bypassed slot) the reading is all there is.
+    /// Processor output points are applied to the controller here, so meters and readouts
+    /// in the window move; `shown` is told about each so the host does not mistake them
+    /// for edits.
+    pub fn take_edits(&mut self, mut shown: impl FnMut(u32, f64)) -> Vec<(u32, f64)> {
+        for _ in 0..self.output_param_feedback.capacity() {
+            let Some((id, value)) = self.output_param_feedback.pop() else {
+                break;
+            };
+            self.set_controller_value(id, value);
+            shown(id, self.controller_value(id));
+        }
+        let mut edits = Vec::new();
+        if let Ok(mut stash) = self.gui_param_changes_for_host.lock() {
+            edits.extend(stash.drain(..));
+        }
+        if let Ok(mut raw) = self.component_handler.parameter_changes.lock() {
+            if raw.len() < self.raw_seen {
+                self.raw_seen = 0;
+            }
+            edits.extend_from_slice(&raw[self.raw_seen..]);
+            // Nothing is draining the queue and it is filling up: drop the already-read
+            // front so later edits are not refused.
+            if raw.len() >= MAX_EDITOR_FEEDBACK / 2 {
+                raw.clear();
+            }
+            self.raw_seen = raw.len();
+        }
+        edits
+    }
+
+    /// Forget edits queued before this window opened.
+    pub fn discard_stale_edits(&mut self) {
+        let _ = self.take_edits(|_, _| {});
+    }
+
+    /// The controller's current normalized value for `id`.
+    pub fn controller_value(&self, id: u32) -> f64 {
+        // SAFETY: control-thread call on a live controller.
+        unsafe { self.controller.getParamNormalized(id) }
+    }
+
+    /// Show a value in the editor. Does not reach the processor.
+    pub fn set_controller_value(&mut self, id: u32, value: f64) {
+        // SAFETY: control-thread call on a live controller.
+        unsafe { self.controller.setParamNormalized(id, value) };
+    }
+
+    /// Whether the plugin called `restartComponent` since the last call.
+    pub fn take_restart_requested(&mut self) -> bool {
+        self.component_handler.take_restart_flags().bits() != 0
+    }
+
+    /// The running instance's state, in `Plugin::load_state`'s format.
+    pub fn save_state(&self) -> Result<Vec<u8>> {
+        snapshot_state(
+            &self.component,
+            (!self.single_component).then_some(&self.controller),
+        )
+    }
+}
+
 /// Internal plugin implementation that handles all VST3 COM interactions
 pub struct PluginImpl {
     // Core VST3 interfaces
@@ -2176,26 +2655,28 @@ impl PluginImpl {
                 // it unconditionally; a plugin that also self-relays just gets the same value
                 // twice in the same block, which is idempotent.) Drained here at offset 0 and
                 // stashed for the host's display poll (get_parameter_changes).
+                // SLOOPER PATCH (v1530): `try_lock` both — a `LiveEditor` reads these while
+                // audio runs, and the audio thread must not wait for it. A lost race leaves
+                // the edits queued for the next block.
                 if let Some(ref handler) = self.component_handler {
-                    if let Ok(mut gui_changes) = handler.parameter_changes.lock() {
+                    if let (Ok(mut gui_changes), Ok(mut stash)) = (
+                        handler.parameter_changes.try_lock(),
+                        self.gui_param_changes_for_host.try_lock(),
+                    ) {
                         if !gui_changes.is_empty() {
                             for &(id, value) in gui_changes.iter() {
                                 data.input_param_changes.enqueue(id, 0, value);
                             }
-                            if let Ok(mut stash) = self.gui_param_changes_for_host.lock() {
-                                // Bounded: nothing drains the stash unless the host polls
-                                // `get_parameter_changes`, and the realtime runner never does, so
-                                // an unbounded append here would grow forever and reallocate on
-                                // the audio thread. Both buffers are pre-reserved to the cap, so
-                                // the steady-state append allocates nothing.
-                                let room = MAX_EDITOR_FEEDBACK.saturating_sub(stash.len());
-                                if room >= gui_changes.len() {
-                                    stash.append(&mut gui_changes);
-                                } else {
-                                    stash.extend(gui_changes.drain(..room));
-                                    gui_changes.clear();
-                                }
+                            // Bounded: nothing drains the stash unless the host polls
+                            // `get_parameter_changes`, and the realtime runner never does, so
+                            // an unbounded append here would grow forever and reallocate on
+                            // the audio thread. Both buffers are pre-reserved to the cap, so
+                            // the steady-state append allocates nothing.
+                            let room = MAX_EDITOR_FEEDBACK.saturating_sub(stash.len());
+                            if room >= gui_changes.len() {
+                                stash.append(&mut gui_changes);
                             } else {
+                                stash.extend(gui_changes.drain(..room));
                                 gui_changes.clear();
                             }
                         }
@@ -3284,171 +3765,28 @@ impl PluginInternal for PluginImpl {
                 "editor parent window handle is null".to_string(),
             ));
         }
-
-        if let Some(ref controller) = self.controller {
-            unsafe {
-                // Create editor view
-                let view_type = c"editor".as_ptr();
-                let view_ptr = controller.createView(view_type);
-                if view_ptr.is_null() {
-                    return Err(Error::Other("Failed to create editor view".to_string()));
-                }
-
-                let view = ComPtr::<IPlugView>::from_raw(view_ptr)
-                    .ok_or_else(|| Error::Other("Failed to wrap view".to_string()))?;
-
-                // Get view size
-                let mut view_rect = ViewRect {
-                    left: 0,
-                    top: 0,
-                    right: 400,
-                    bottom: 300,
-                };
-
-                if view.getSize(&mut view_rect) != kResultOk {
-                    return Err(Error::Other("Failed to get view size".to_string()));
-                }
-                view_rect_size(&view_rect)?;
-
-                // Hand the plugin an IPlugFrame (before attach, per the SDK) so it can
-                // request host-side resizes; requests land in `editor_resize`.
-                let frame = self.plug_frame.to_com_ptr::<IPlugFrame>().ok_or_else(|| {
-                    Error::Other("Failed to create editor plug frame".to_string())
-                })?;
-                let frame_result = view.setFrame(frame.as_ptr());
-                if frame_result != kResultOk && frame_result != kResultTrue {
-                    return Err(Error::Other(format!(
-                        "Plugin rejected editor plug frame: {frame_result:#x}"
-                    )));
-                }
-
-                // Offer the current scale factor, but never let the answer decide whether the
-                // editor opens: a view that declines simply renders at its own scale.
-                let _ = set_view_scale_factor(&view, self.editor_scale_factor);
-
-                // Platform-specific attachment
-                #[cfg(target_os = "macos")]
-                let platform_type = kPlatformTypeNSView;
-                #[cfg(target_os = "windows")]
-                let platform_type = kPlatformTypeHWND;
-                #[cfg(target_os = "linux")]
-                let platform_type = kPlatformTypeX11EmbedWindowID;
-                #[cfg(target_os = "android")]
-                {
-                    view.setFrame(std::ptr::null_mut());
-                    return Err(Error::Other(
-                        "embedded VST3 editors are not supported on Android".to_string(),
-                    ));
-                }
-
-                // Check platform support
-                #[cfg(not(target_os = "android"))]
-                if view.isPlatformTypeSupported(platform_type) != kResultOk {
-                    view.setFrame(std::ptr::null_mut());
-                    return Err(Error::Other("Platform type not supported".to_string()));
-                }
-
-                // Attach to parent window
-                #[cfg(not(target_os = "android"))]
-                let attach_result = view.attached(parent, platform_type);
-                #[cfg(not(target_os = "android"))]
-                if attach_result != kResultOk {
-                    view.setFrame(std::ptr::null_mut());
-                    return Err(Error::Other(format!(
-                        "Failed to attach view: {:#x}",
-                        attach_result
-                    )));
-                }
-
-                #[cfg(not(target_os = "android"))]
-                {
-                    self.plugin_view = Some(view);
-                    Ok(())
-                }
-            }
-        } else {
-            Err(Error::Other("No controller available".to_string()))
-        }
+        let Some(ref controller) = self.controller else {
+            return Err(Error::Other("No controller available".to_string()));
+        };
+        // SAFETY: `parent` is non-null and caller-supplied per `open_editor`'s contract.
+        let view = unsafe {
+            attach_editor_view(controller, &self.plug_frame, self.editor_scale_factor, parent)?
+        };
+        self.plugin_view = Some(view);
+        Ok(())
     }
 
     fn close_editor(&mut self) -> Result<()> {
-        let mut close_error = None;
-        if let Some(view) = self.plugin_view.take() {
-            unsafe {
-                let removed_result = view.removed();
-                // Break the view -> host-frame reference before releasing the view. The frame
-                // intentionally never retains the view, so this also avoids a COM retain cycle.
-                let frame_result = view.setFrame(std::ptr::null_mut());
-                if removed_result != kResultOk && removed_result != kResultTrue {
-                    close_error = Some(Error::Other(format!(
-                        "Failed to detach editor view: {removed_result:#x}"
-                    )));
-                } else if frame_result != kResultOk && frame_result != kResultTrue {
-                    close_error = Some(Error::Other(format!(
-                        "Failed to clear editor plug frame: {frame_result:#x}"
-                    )));
-                }
-            }
-        }
-        // Drop any run-loop registrations the editor left behind. A well-behaved plugin
-        // unregisters its own handlers and timers during `removed()`, but one that doesn't would
-        // otherwise leave live ComPtrs into a view that no longer exists — and since
-        // `Plugin::service_run_loop` is public with no editor-open guard, a host driving it from
-        // its frame loop would then dispatch straight into the removed view.
-        #[cfg(target_os = "linux")]
-        if let Ok(mut reg) = self.run_loop.lock() {
-            reg.handlers.clear();
-            reg.timers.clear();
-        }
-        close_error.map_or(Ok(()), Err)
+        detach_editor_view(
+            self.plugin_view.take(),
+            #[cfg(target_os = "linux")]
+            &self.run_loop,
+        )
     }
 
     #[cfg(target_os = "linux")]
     fn service_run_loop(&mut self) {
-        use vst3::Steinberg::Linux::{IEventHandlerTrait, ITimerHandlerTrait};
-
-        // Fire due timers. Snapshot the handlers, then invoke with the lock
-        // RELEASED: a callback may re-enter registerTimer/unregisterTimer
-        // (VSTGUI does), which takes the same lock.
-        let now = std::time::Instant::now();
-        let mut due = Vec::new();
-        if let Ok(mut reg) = self.run_loop.lock() {
-            for timer in reg.timers.iter_mut() {
-                if now >= timer.due {
-                    timer.due = now + std::time::Duration::from_millis(timer.interval_ms);
-                    due.push(timer.handler.clone());
-                }
-            }
-        }
-        for handler in due {
-            unsafe { handler.onTimer() };
-        }
-
-        // Poll registered fds (zero timeout - never blocks the UI thread)
-        // and notify ready ones. Same snapshot-then-invoke pattern.
-        let handlers: Vec<_> = match self.run_loop.lock() {
-            Ok(reg) => reg.handlers.clone(),
-            Err(_) => return,
-        };
-        if handlers.is_empty() {
-            return;
-        }
-        let mut fds: Vec<libc::pollfd> = handlers
-            .iter()
-            .map(|&(_, fd)| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            })
-            .collect();
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 0) };
-        if ready > 0 {
-            for (pfd, (handler, fd)) in fds.iter().zip(handlers.iter()) {
-                if pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
-                    unsafe { handler.onFDIsSet(*fd) };
-                }
-            }
-        }
+        pump_run_loop(&self.run_loop);
     }
 
     fn get_editor_size(&self) -> Result<(i32, i32)> {
@@ -3554,76 +3892,11 @@ impl PluginInternal for PluginImpl {
     }
 
     fn resize_editor(&mut self, width: i32, height: i32) -> Result<(i32, i32)> {
-        if width <= 0 || height <= 0 {
-            return Err(Error::Other(
-                "editor dimensions must be greater than zero".to_string(),
-            ));
-        }
         let view = self
             .plugin_view
             .as_ref()
             .ok_or_else(|| Error::Other("Plugin editor is not open".to_string()))?;
-
-        unsafe {
-            if view.canResize() != kResultTrue {
-                let mut current = ViewRect {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                if view.getSize(&mut current) != kResultOk {
-                    return Err(Error::Other(
-                        "Plugin editor is fixed-size and its size could not be queried".to_string(),
-                    ));
-                }
-                return view_rect_size(&current);
-            }
-
-            let mut requested = ViewRect {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            };
-            // The view constrains `requested` in place. `kResultFalse` means it left the rect
-            // alone (nothing to constrain, or it wants a different size than asked for) — a
-            // refusal to adapt, not a broken call — so take whatever rect it ended up with and
-            // only reject result codes that mean the call itself failed.
-            let constraint_result = view.checkSizeConstraint(&mut requested);
-            let constrained = constraint_result == kResultOk
-                || constraint_result == kResultTrue
-                || constraint_result == kResultFalse
-                || constraint_result == kNotImplemented;
-            if !constrained {
-                return Err(Error::Other(format!(
-                    "Plugin failed to check the editor size constraint: {constraint_result:#x}"
-                )));
-            }
-            let accepted = view_rect_size(&requested)?;
-
-            // The SDK calls onSize only when the size actually changes; re-sending the current
-            // one makes VSTGUI-based editors rebuild their frame for nothing.
-            let mut current = ViewRect {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if view.getSize(&mut current) == kResultOk
-                && view_rect_size(&current).ok() == Some(accepted)
-            {
-                return Ok(accepted);
-            }
-
-            let resize_result = view.onSize(&mut requested);
-            if resize_result != kResultOk && resize_result != kResultTrue {
-                return Err(Error::Other(format!(
-                    "Plugin rejected editor resize: {resize_result:#x}"
-                )));
-            }
-            Ok(accepted)
-        }
+        resize_view(view, width, height)
     }
 
     fn set_editor_scale_factor(&mut self, factor: f32) -> Result<bool> {
@@ -3821,6 +4094,24 @@ impl PluginInternal for PluginImpl {
         Some(crate::plugin::OutputEventConsumer::from_queue(
             self.output_events_owned.clone(),
         ))
+    }
+
+    fn live_editor(&self) -> Option<LiveEditor> {
+        Some(LiveEditor {
+            component: self.component.clone(),
+            controller: self.controller.clone()?,
+            single_component: self.single_component,
+            component_handler: self.component_handler.clone()?,
+            gui_param_changes_for_host: self.gui_param_changes_for_host.clone(),
+            output_param_feedback: self.output_param_feedback.clone(),
+            plug_frame: self.plug_frame.clone(),
+            editor_resize: self.editor_resize.clone(),
+            #[cfg(target_os = "linux")]
+            run_loop: self.run_loop.clone(),
+            view: None,
+            scale: self.editor_scale_factor,
+            raw_seen: 0,
+        })
     }
 
     fn take_editor_resize_request(&self) -> Option<(i32, i32)> {
@@ -4495,49 +4786,10 @@ impl PluginInternal for PluginImpl {
 
     fn save_state(&self) -> Result<Vec<u8>> {
         self.drain_deferred_controller_sync();
-        unsafe {
-            let component_stream =
-                create_memory_stream_with_metadata(None, StreamStateType::Project);
-            let component_ptr = component_stream.to_com_ptr::<IBStream>().ok_or_else(|| {
-                Error::InterfaceError("Failed to create component state stream".into())
-            })?;
-            let result = self.component.getState(component_ptr.as_ptr());
-            if result != kResultOk {
-                return Err(Error::Other(format!(
-                    "Plugin does not provide state (getState: {result:#x})"
-                )));
-            }
-
-            // A single-component plugin's "controller" is the component itself, so asking it for
-            // its state returns the blob above a second time: the envelope would carry the same
-            // bytes twice, the combined size cap would effectively halve, and `load_state` would
-            // apply `setState` twice. `load_state` has the matching guard.
-            let controller = if let Some(controller) =
-                self.controller.as_ref().filter(|_| !self.single_component)
-            {
-                let stream = create_memory_stream_with_metadata(None, StreamStateType::Project);
-                let stream_ptr = stream.to_com_ptr::<IBStream>().ok_or_else(|| {
-                    Error::InterfaceError("Failed to create controller state stream".into())
-                })?;
-                let result = controller.getState(stream_ptr.as_ptr());
-                if result == kResultOk {
-                    Some(stream.to_vec())
-                } else if result == kNotImplemented || result == kResultFalse {
-                    None
-                } else {
-                    return Err(Error::Other(format!(
-                        "Failed to save controller state (getState: {result:#x})"
-                    )));
-                }
-            } else {
-                None
-            };
-
-            encode_state_snapshot(&StateSnapshot {
-                component: component_stream.to_vec(),
-                controller,
-            })
-        }
+        snapshot_state(
+            &self.component,
+            self.controller.as_ref().filter(|_| !self.single_component),
+        )
     }
 
     fn load_state_with_context(&mut self, data: &[u8], context: &StateContext) -> Result<()> {

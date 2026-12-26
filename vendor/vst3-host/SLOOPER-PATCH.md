@@ -68,3 +68,15 @@ Upstream builds and drops an editor view on every load just to fill
 remembered per (binary, size, mtime, class id). Pin:
 `v1540_vst3_open_creates_one_component_and_probes_the_view_once` in
 `src/vsthost.rs` (fixture `tests/fixtures/v1540`).
+
+## v1530 patch (card t_1f167fa5) — `LiveEditor` for a runner-owned plugin
+
+Patched files: `src/internal/plugin_impl.rs`, `src/plugin.rs`, `src/lib.rs`
+(search `SLOOPER PATCH (v1530)`). `Plugin::live_editor()` hands out the
+sounding instance's editor (controller + component references, plug frame,
+run loop, edit queues) before the plugin moves into the RT runner, so slooper
+opens VST3 windows on the instance that makes the audio instead of loading a
+second, silent one. The attach/detach/run-loop/resize/state bodies were moved
+into free functions that `PluginImpl` and `LiveEditor` both call. Pins:
+`v1530_*` in `src/vstedit/x11.rs`. On rebase, check whether upstream grew a
+way to open an editor on a runner-owned plugin first.
