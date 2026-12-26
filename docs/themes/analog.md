@@ -18,7 +18,7 @@
 > Patch cables (v358, ANALOG-2, card `user-feat-20261210-analog-theme-patch-wires`)
 > are documented in [§ Patch cables](#patch-cables-v358-analog-2) below.
 >
-> **Overhaul in progress (2026-12-13):** the surface-by-surface audit of what is merely
+> **Overhaul shipped (planned 2026-12-13):** the surface-by-surface audit of what is merely
 > overlaid vs. replaced vs. untouched (incl. the master spectrum), the target per surface
 > and the slice plan live in [analog-overhaul.md](analog-overhaul.md) — each slice rewrites
 > this table's "alternate path" column as it ships. **v398 (S4):** the fader / pan / master
@@ -156,7 +156,7 @@ is the legibility limit of a patch bay — a 64-track rack with every track
 keyed from two others is 128 wires, a hairball, not a view. The full-density
 frame is measured far inside the engine's 2 ms budget
 (`v358_cables_density_fallback_and_budget`). Hard cap: 512 edges
-(`MAX_EDGES`, truncation is a diagnostic).
+(`MAX_EDGES`, later cables are dropped without a warning).
 
 **Limits (stated).** Static curves (no time in the grammar → no cable
 motion/swing; the curve itself is smooth — see Curve); cables never block, reorder or hit-test; no cable for the

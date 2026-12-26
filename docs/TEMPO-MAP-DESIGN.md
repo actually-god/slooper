@@ -1,5 +1,7 @@
 # Tempo map & time sections — design (v401)
 
+> **Now shipped.** The tempo map and **+ time** sections are in the app. The text below is the design record.
+
 Card t_e6b58301 (tm-design), head of the `tm-*` series. **Design only — no
 engine/UI code ships with this doc.** The pin `v401_tempo_design_*`
 (`src/quantize.rs` tests) keeps the doc honest: every anchor in § 13 must

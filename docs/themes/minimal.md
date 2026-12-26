@@ -21,7 +21,7 @@ hides, and the alternate path that still reaches it.
 
 | surface | hidden / folded element | alternate path (still reaches it) |
 |---|---|---|
-| `topbar.tier` | the top bar's inline grid / REC cluster (forced to the *fold* tier at any width) | the **More…** hub carries the same controls through the same render functions |
+| `topbar.tier` | the top bar's inline grid / REC cluster (folded at any width; narrow windows still use the compact tier) | the **More…** hub carries the same controls through the same render functions |
 | `topbar.version_row` | the small `v…` line under the project name | Settings footer row `version: v… · build …` |
 | `topbar.applied_label` | the `applied: N in / M out` I/O suffix | the status strip's live idle summary |
 | `hints.inline` | the parenthetical hints `(off: 1 sample)` and `(drag the ruler handles)` | the snap toggle and the loop handles themselves; the status strip echoes the state |
@@ -111,6 +111,6 @@ out. Built-in column unchanged; the reduction holds (81 < 84)._
 
 Copy `minimal.theme.jsonc` from your themes folder (the app keeps a reference
 copy next to `theme_schema.jsonc`), rename it `<your-id>.theme.jsonc`, change a
-few lines, then **Settings ▸ GUI ▸ reload themes**. Edits to the reference
+few lines, then **Settings ▸ GUI ▸ reload** (next to **ui theme**). Edits to the reference
 copy itself change nothing — `minimal` always loads from the copy embedded in
 the binary.
