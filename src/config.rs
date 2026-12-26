@@ -1039,7 +1039,7 @@ pub struct Config {
     /// `preview_set_from_cfg`). Never written anymore.
     #[serde(default, skip_serializing)]
     pub preview_track: Option<u32>,
-    /// v1610: with an empty `preview_tracks`, true = "default (piano)" was
+    /// v1660: with an empty `preview_tracks`, true = "default (piano)" was
     /// picked; false = nothing was picked, so previews follow the selection.
     #[serde(default)]
     pub preview_piano: bool,

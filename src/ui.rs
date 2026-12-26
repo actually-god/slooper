@@ -3568,7 +3568,7 @@ pub struct App {
     /// synth script. This is the picker's persisted set; the track selection
     /// overrides it without rewriting it (see [`App::preview_route`]).
     preview_tracks: Vec<usize>,
-    /// v1610: the picker's empty set is a "default (piano)" pick, not "never
+    /// v1660: the picker's empty set is a "default (piano)" pick, not "never
     /// picked". Persisted with `preview_tracks`.
     preview_piano: bool,
     /// v1307: the pick outranks the track selection. True at launch and after
@@ -9891,7 +9891,7 @@ impl App {
     fn select_track_plain(&mut self, t: usize) {
         let t = t.min(self.n_tracks.saturating_sub(1));
         self.selected = t;
-        // v1610: an action that lands on the set already selected keeps the
+        // v1660: an action that lands on the set already selected keeps the
         // preview pick.
         self.preview_picked &= self.track_sel == [t];
         self.track_sel = vec![t];
@@ -9933,7 +9933,7 @@ impl App {
                 if self.track_sel.len() == 1 {
                     self.status =
                         format!("{}: one track must stay selected", self.trk_phrase(t));
-                    return; // v1610: nothing changed, the preview pick stands
+                    return; // v1660: nothing changed, the preview pick stands
                 } else {
                     self.track_sel.retain(|&j| j != t);
                     if !self.track_sel.contains(&self.selected) {
@@ -53476,7 +53476,7 @@ mod tests {
         std::env::set_var("SLOOPER_SYNTHS_DIR", &sdir);
         std::env::remove_var("SLOOPER_SYNTH"); // not relevant, hygiene
         let mut app = headless_app("rollio");
-        app.preview_piano = true; // v1610: start with no track ticked
+        app.preview_piano = true; // v1660: start with no track ticked
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
 
@@ -53999,7 +53999,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sdir);
         std::env::set_var("SLOOPER_SYNTHS_DIR", &sdir);
         let mut app = headless_app("rollpicklbl");
-        app.preview_piano = true; // v1610: start with no track ticked
+        app.preview_piano = true; // v1660: start with no track ticked
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         open_roll_headless(&mut app, &ctx);
@@ -92632,7 +92632,7 @@ mod tests {
 
     /// A1b + A2: a REAL multi-selection (Ctrl-click header, the v94 seam)
     /// makes the preview route the WHOLE set — and the roll PREVIEW
-    /// stages one audition voice per member. v1610: a plain click routes to
+    /// stages one audition voice per member. v1660: a plain click routes to
     /// that one track, without touching the persisted pick.
     #[test]
     fn v96_multiselect_selection_routes_preview() {
@@ -92753,7 +92753,7 @@ mod tests {
             hit.expect("preview: route label painted")
         }
         let mut app = headless_app("v96picktog");
-        app.preview_piano = true; // v1610: start with no track ticked
+        app.preview_piano = true; // v1660: start with no track ticked
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         open_roll_headless(&mut app, &ctx);
@@ -119359,7 +119359,7 @@ mod tests {
         let _canvas = open_roll_headless(&mut app, &ctx);
         app.snap_on = false;
         app.preview_tracks = route.clone();
-        app.preview_piano = route.is_empty(); // v1610: the piano is a pick
+        app.preview_piano = route.is_empty(); // v1660: the piano is a pick
         let ppb = 400.0f32;
         {
             let r = app.piano_roll.as_mut().unwrap();
@@ -132826,7 +132826,7 @@ mod tests {
     // v670: Ctrl+A / Escape select matrix.
     include!("ui/v670_select_keys_tests.rs");
     include!("ui/v1307_preview_selection_tests.rs");
-    include!("ui/v1610_preview_follow_tests.rs");
+    include!("ui/v1660_preview_follow_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).

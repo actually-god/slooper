@@ -1,8 +1,8 @@
-// v1610 (card t_7792b76f): previews follow the track selection, one track or
+// v1660 (card t_7792b76f): previews follow the track selection, one track or
 // many; a pick in the roll's list outranks it until a track is selected again.
 
 /// Host the v1520 stub plugin on track `t`, in the UI and the engine table.
-fn v1610_plugin(app: &mut App, t: usize) {
+fn v1660_plugin(app: &mut App, t: usize) {
     let e = Arc::new(V1520Entry(crate::vsthost::VstParams::new(&[])));
     let h = Some(Arc::new(crate::audio::SynthHandle::Vst(e)));
     app.track_synth_inst[t] = h.clone();
@@ -10,7 +10,7 @@ fn v1610_plugin(app: &mut App, t: usize) {
 }
 
 /// The collapsed text of the roll's `preview:` list.
-fn v1610_label(app: &mut App, ctx: &egui::Context) -> String {
+fn v1660_label(app: &mut App, ctx: &egui::Context) -> String {
     painted_texts(app, ctx)
         .into_iter()
         .find(|t| t.starts_with("\u{266a} track ") || t == "\u{266a} default (piano)")
@@ -18,7 +18,7 @@ fn v1610_label(app: &mut App, ctx: &egui::Context) -> String {
 }
 
 /// Open the `preview:` list and click the row whose text is exactly `row`.
-fn v1610_pick(app: &mut App, ctx: &egui::Context, row: &str) {
+fn v1660_pick(app: &mut App, ctx: &egui::Context, row: &str) {
     let label = galley_at(app, ctx, "preview:").expect("route label").min;
     click_pt(app, ctx, egui::pos2(label.x + 120.0, label.y + 6.0));
     frame(app, ctx, vec![]);
@@ -29,7 +29,7 @@ fn v1610_pick(app: &mut App, ctx: &egui::Context, row: &str) {
 }
 
 /// Press at `p`, return the staged (track, live instance?) voices, release.
-fn v1610_press(app: &mut App, ctx: &egui::Context, p: egui::Pos2) -> Vec<(usize, bool)> {
+fn v1660_press(app: &mut App, ctx: &egui::Context, p: egui::Pos2) -> Vec<(usize, bool)> {
     app.stop_previews();
     frame(app, ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
     let v = app
@@ -44,23 +44,23 @@ fn v1610_press(app: &mut App, ctx: &egui::Context, p: egui::Pos2) -> Vec<(usize,
 }
 
 #[test]
-fn v1610_one_selected_track_plays_its_plugin() {
+fn v1660_one_selected_track_plays_its_plugin() {
     // Nothing ever picked, and a pick saved earlier for another track.
     for saved in [vec![], vec![0]] {
-        let (mut app, ctx) = v1307_app(&format!("v1610one{}", saved.len()));
+        let (mut app, ctx) = v1307_app(&format!("v1660one{}", saved.len()));
         app.preview_tracks = saved.clone();
-        v1610_plugin(&mut app, 1);
+        v1660_plugin(&mut app, 1);
         v1307_click_strip(&mut app, &ctx, 2, false, false);
         let canvas = open_roll_headless(&mut app, &ctx);
-        assert_eq!(v1610_label(&mut app, &ctx), "\u{266a} track 2 \u{b7} v1520");
+        assert_eq!(v1660_label(&mut app, &ctx), "\u{266a} track 2 \u{b7} v1520");
 
         // Track 2, on the live plugin instance: what makes the plugin sound.
         let want = vec![(1, true)];
         let y = canvas.center().y;
         let piano_key = egui::pos2(canvas.min.x + 20.0, y);
-        assert_eq!(v1610_press(&mut app, &ctx, piano_key), want, "piano key");
+        assert_eq!(v1660_press(&mut app, &ctx, piano_key), want, "piano key");
         let grid = egui::pos2(canvas.min.x + 200.0, y);
-        assert_eq!(v1610_press(&mut app, &ctx, grid), want, "placed note");
+        assert_eq!(v1660_press(&mut app, &ctx, grid), want, "placed note");
         assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 1);
         app.stop_previews();
         let pv = label_center(&mut app, &ctx, "preview").expect("preview button");
@@ -71,14 +71,14 @@ fn v1610_one_selected_track_plays_its_plugin() {
 }
 
 #[test]
-fn v1610_pick_wins_until_a_track_is_selected_again() {
-    let (mut app, ctx) = v1307_app("v1610pick");
-    v1610_plugin(&mut app, 1);
+fn v1660_pick_wins_until_a_track_is_selected_again() {
+    let (mut app, ctx) = v1307_app("v1660pick");
+    v1660_plugin(&mut app, 1);
     v1307_click_strip(&mut app, &ctx, 2, false, false);
     open_roll_headless(&mut app, &ctx);
 
-    v1610_pick(&mut app, &ctx, "default (piano)");
-    assert_eq!(v1610_label(&mut app, &ctx), "\u{266a} default (piano)");
+    v1660_pick(&mut app, &ctx, "default (piano)");
+    assert_eq!(v1660_label(&mut app, &ctx), "\u{266a} default (piano)");
     app.audition_note(60);
     assert_eq!(v1307_voices(&app), vec![crate::audio::AUD_PV], "the bundled piano");
     app.stop_previews();
@@ -92,20 +92,20 @@ fn v1610_pick_wins_until_a_track_is_selected_again() {
 
     // Clicking the active track hands previews back to it.
     app.select_track_click(1, false, false);
-    assert_eq!(v1610_label(&mut app, &ctx), "\u{266a} track 2 \u{b7} v1520");
+    assert_eq!(v1660_label(&mut app, &ctx), "\u{266a} track 2 \u{b7} v1520");
 
     // A track pick, then another selection. No instrument there = the piano.
-    v1610_pick(&mut app, &ctx, "track 1 \u{b7} default (piano)");
+    v1660_pick(&mut app, &ctx, "track 1 \u{b7} default (piano)");
     assert_eq!(app.preview_route(), vec![0, 1]);
     app.fire_midi_action(MidiAction::Select(2));
-    assert_eq!(v1610_label(&mut app, &ctx), "\u{266a} track 3 \u{b7} default (piano)");
+    assert_eq!(v1660_label(&mut app, &ctx), "\u{266a} track 3 \u{b7} default (piano)");
     assert_eq!(app.preview_tracks, vec![0, 1], "the saved pick is not overwritten");
 }
 
 #[test]
-fn v1610_saved_pick_is_used_after_launch_until_a_selection() {
+fn v1660_saved_pick_is_used_after_launch_until_a_selection() {
     let boot = |tracks: Vec<usize>, piano: bool| {
-        let mut app = headless_app("v1610boot");
+        let mut app = headless_app("v1660boot");
         app.preview_tracks = tracks;
         app.preview_piano = piano;
         app.save_config();
