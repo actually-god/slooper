@@ -180,8 +180,8 @@ pub fn register(v: &mut Vec<ToolDef>) {
     v.push(ToolDef {
         name: "chain.remove",
         description: "Remove one chain slot (the row's \u{2715} button seam: rebuild + \
-                      persist + echo; a hosted plugin instance is held and reaped on the \
-                      UI thread exactly as the GUI path does). track:\"master\" \
+                      persist + echo; a hosted plugin instance is held, then destroyed on the \
+                      plugin thread exactly as the GUI path does). track:\"master\" \
                       removes from the MASTER OUT chain.",
         schema: json!({
             "type": "object",

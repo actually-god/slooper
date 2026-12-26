@@ -376,7 +376,10 @@ this project (v10.2):
 - Probe and live instances of the same plugin binary intentionally share
   one process-lifetime load (see `vst_loader_lock` / probe-leak comments):
   plugin toolkits carry process-global state that does not survive
-  terminate/dlclose cycles inside a running host.
+  dlclose inside a running host.
+- A removed or replaced VST3 instance is terminated and released on the
+  `vst2-gui` thread (v1580); before that it stayed in memory until slooper
+  quit. Its library stays loaded: no `ModuleExit`/`ExitDll`, no unload.
 
 ## v23: three window bugs users reported, and what the sweep found
 

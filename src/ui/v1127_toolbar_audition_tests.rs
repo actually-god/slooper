@@ -82,7 +82,7 @@ fn v1127_toolbar_audition_uses_current_midi_selection_even_with_audio_click_audi
         id as u32, "melody".into(), "melody.mid".into(), Arc::new(pattern), false,
     ));
     app.sel_asset = Some(id);
-    app.preview_tracks.clear(); // use the bundled piano route
+    app.preview_piano = true; // use the bundled piano route
     app.preview_enabled = false;
     click_pt(&mut app, &ctx, icon.center());
     assert_eq!(app.preview_playing.as_deref(), Some("melody.mid"), "{}", app.status);

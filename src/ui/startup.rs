@@ -187,6 +187,11 @@ impl eframe::App for Startup {
         }
         ui.ctx().request_repaint();
     }
+
+    /// Before the `App` and its plugins drop: see `Teardown::quit`.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::vsthost::TEARDOWN.quit();
+    }
 }
 
 #[cfg(test)]

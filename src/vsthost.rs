@@ -10,14 +10,13 @@
 //! mono (a single output passes through at unity).
 //!
 //! Threading discipline (mirrors `vst3_host::realtime` rules):
-//! * Instances are created on the UI thread and moved (as
+//! * VST2/VST3 instances are created on the vst2-gui thread and moved (as
 //!   `Arc<RtStageEntry>`) into the engine, where the audio thread processes
 //!   them. `process`/`flush` use the entry's interior mutability and are
 //!   audio-thread-only (same shape as the scripted-FX instances).
-//! * A replaced entry is *held* by the engine until the UI thread drains
-//!   the holding list, so plugin destructors — and VST3 COM teardown, which
-//!   the runner hands off rather than running in place — execute on the
-//!   creator (UI) thread.
+//! * Dropping the last reference to an entry destroys nothing on that thread:
+//!   `RtStageEntry`'s `Drop` pushes the plugin onto the [`Teardown`] list and
+//!   the vst2-gui thread, which created it, destroys it.
 //! * Parameters ride [`VstParams`] (normalized 0..=1 atomics shared with
 //!   the UI). VST3 changes are additionally pushed into the runner's
 //!   command ring ([`RtStageEntry::set_param`]); VST2 has no ring, so the
@@ -28,7 +27,7 @@
 
 use std::cell::UnsafeCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use crate::hosttransport::HostTransport;
@@ -2893,9 +2892,9 @@ impl VstParams {
 
 // Both backends wrap raw plugin handles (libloading instances, VST3 COM
 // pointers), so neither auto-Sends. Ownership of a plugin moves
-// create(UI) -> process(audio) -> held/reap(UI) in a strictly
+// create(vst2-gui) -> process(audio) -> teardown(vst2-gui) in a strictly
 // happens-before chain: exactly one thread owns the plugin at any moment
-// and every destroy/dtor runs on the UI thread. VST3's IAudioProcessor is
+// and every destroy/dtor runs on the vst2-gui thread. VST3's IAudioProcessor is
 // specified for precisely this pattern (created on the control thread,
 // process() called from the audio thread, teardown off the audio thread —
 // the realtime runner hands its plugin back on drop rather than destroying
@@ -3145,14 +3144,37 @@ struct RtState {
 // --------------------------------------------------------- stage entry ---
 
 /// One live plugin shared between the UI (parameters, metadata) and the
-/// audio thread (processing). Field order is load-bearing for drops:
+/// audio thread (processing).
+pub struct RtStageEntry {
+    /// Taken by `Drop`, which hands it to the vst2-gui thread.
+    core: std::mem::ManuallyDrop<Box<EntryCore>>,
+}
+
+impl std::ops::Deref for RtStageEntry {
+    type Target = EntryCore;
+    fn deref(&self) -> &EntryCore {
+        &self.core
+    }
+}
+
+impl Drop for RtStageEntry {
+    /// Runs wherever the last reference dies, the audio thread included, so
+    /// it must not block, allocate or call the plugin (v1580).
+    fn drop(&mut self) {
+        // SAFETY: `core` is never touched again.
+        let core = unsafe { std::mem::ManuallyDrop::take(&mut self.core) };
+        TEARDOWN.retire(core);
+    }
+}
+
+/// Everything a [`RtStageEntry`] owns. Field order is load-bearing for drops:
 /// `state` (whose VST3 runner hands the plugin to the control end) must
 /// drop before `control`.
-pub struct RtStageEntry {
+pub struct EntryCore {
     /// VST3 only: the sounding instance's editor handle, taken before the
     /// runner took the plugin and lent to the GUI thread while a window is
     /// open. MUST stay the first field: dropping `control` tears the plugin
-    /// down and unloads its module, so these COM references go first.
+    /// down, so these COM references go first.
     live_editor: Mutex<Option<vst3_host::LiveEditor>>,
     /// True while that window holds the handle (read by the RT thread).
     editor_open: AtomicBool,
@@ -3225,6 +3247,104 @@ pub struct RtStageEntry {
     note_tuning: bool,
     /// v710: reported processing latency (samples) — read once at open.
     latency: u32,
+    /// v1580: link of the [`Teardown`] list, unused while the plugin is live.
+    retired_next: AtomicPtr<EntryCore>,
+}
+
+/// v1580 (card t_1627cb0a): plugins nobody references any more, waiting for
+/// the vst2-gui thread to destroy them. A plugin's destructor can be slow and
+/// is bound to the thread that created it, while the last reference may die
+/// on the UI, audio or render thread. The list is intrusive, so retiring is
+/// one pointer swap.
+pub(crate) struct Teardown {
+    head: AtomicPtr<EntryCore>,
+    quitting: AtomicBool,
+    /// Held while plugin destructors run.
+    busy: Mutex<()>,
+}
+
+pub(crate) static TEARDOWN: Teardown = Teardown {
+    head: AtomicPtr::new(std::ptr::null_mut()),
+    quitting: AtomicBool::new(false),
+    busy: Mutex::new(()),
+};
+
+impl Teardown {
+    fn retire(&self, core: Box<EntryCore>) {
+        // A parked plugin threw once; its library is never called again.
+        if core.dead.load(Ordering::Relaxed) {
+            std::mem::forget(core);
+            return;
+        }
+        if self.quitting.load(Ordering::SeqCst) {
+            // As before v1580: VST2 closes right here, a VST3 stays loaded
+            // (main.rs hushes the trap some of them raise at exit).
+            if core.spec.1 == VstKind::V2 {
+                destroy_plugin(core);
+            } else {
+                std::mem::forget(core);
+            }
+            return;
+        }
+        let node = Box::into_raw(core);
+        let mut head = self.head.load(Ordering::Relaxed);
+        loop {
+            // SAFETY: `node` is ours until the exchange publishes it.
+            unsafe { (*node).retired_next.store(head, Ordering::Relaxed) };
+            match self.head.compare_exchange_weak(head, node, Ordering::Release, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(now) => head = now,
+            }
+        }
+    }
+
+    /// Destroy everything retired so far. vst2-gui thread only, with the
+    /// loader lock free.
+    fn reap(&self) {
+        if self.head.load(Ordering::Relaxed).is_null() {
+            return;
+        }
+        let mut node = self.head.swap(std::ptr::null_mut(), Ordering::Acquire);
+        while !node.is_null() {
+            // Per plugin, so an open waits for one destructor at most.
+            let _loader = vst_loader_lock();
+            let _busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+            if self.quitting.load(Ordering::SeqCst) {
+                return; // the rest stays loaded, like every plugin at exit
+            }
+            // SAFETY: the swap made this thread the list's only owner.
+            let core = unsafe { Box::from_raw(node) };
+            node = core.retired_next.load(Ordering::Relaxed);
+            destroy_plugin(core);
+        }
+    }
+
+    /// The app is exiting: start no more destructors on the vst2-gui thread
+    /// (they would race the process's own exit) and let a running one finish,
+    /// within the bound the audio backend's shutdown also uses.
+    pub(crate) fn quit(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+        let t0 = std::time::Instant::now();
+        while matches!(self.busy.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+            && t0.elapsed() < std::time::Duration::from_secs(2)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Did `quit` run? Also takes it back: a test process plays on.
+    #[cfg(test)]
+    pub(crate) fn undo_quit(&self) -> bool {
+        self.quitting.swap(false, Ordering::SeqCst)
+    }
+}
+
+/// v42: a plugin destructor can throw (a dying bridge); it must not take the
+/// app down.
+fn destroy_plugin(core: Box<EntryCore>) {
+    if let Err(err) = crate::ffiguard::guarded(move || drop(core)) {
+        eprintln!("[slooper] plugin destructor threw (ignored): {err}");
+    }
 }
 
 /// Raw editor-dispatch handle for a loaded VST2 plugin: just the
@@ -3533,6 +3653,9 @@ fn gui_tx() -> &'static std::sync::mpsc::Sender<GuiJob> {
                     if let Err(e) = crate::ffiguard::guarded(crate::vstedit::pump_editors) {
                         eprintln!("[slooper] editor idle pump threw: {e}");
                     }
+                    // After the pump: a closing editor may have held the
+                    // last reference. Costs one load while nothing waits.
+                    TEARDOWN.reap();
                     GUI_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
                     if stats {
                         window += 1;
@@ -3804,8 +3927,10 @@ fn open_inner_raw(
     };
     Ok(VstLoad {
         entry: Arc::new_cyclic(|me| RtStageEntry {
-            me: me.clone(),
-            ..entry
+            core: std::mem::ManuallyDrop::new(Box::new(EntryCore {
+                me: me.clone(),
+                ..entry
+            })),
         }),
     })
 }
@@ -4005,7 +4130,7 @@ fn assemble(
     vst2: Option<Vst2Handle>,
     editor_state: Option<Vec<u8>>,
     bend_cell: Option<BendRangeCell>,
-) -> RtStageEntry {
+) -> EntryCore {
     let last: Vec<f32> = (0..descs.len()).map(|k| params.get(k)).collect();
     let seen_gen = params.generation();
     // Reserve the bounded queue AND the largest reset burst at open. VST2
@@ -4053,7 +4178,7 @@ fn assemble(
     };
     let sc_bus = parts.sc_channels > 0;
     let latency = parts.latency;
-    RtStageEntry {
+    EntryCore {
         live_editor: Mutex::new(parts.live_editor),
         me: std::sync::Weak::new(),
         editor_open: AtomicBool::new(false),
@@ -4076,6 +4201,7 @@ fn assemble(
         note_tuning: parts.note_tuning,
         latency,
         dead: AtomicBool::new(false),
+        retired_next: AtomicPtr::new(std::ptr::null_mut()),
     }
 }
 
@@ -4108,7 +4234,7 @@ fn open_v3(
     sample_rate: u32,
     saved: Option<&[f32]>,
     patch: Option<&VstPatch>,
-) -> Result<RtStageEntry, String> {
+) -> Result<EntryCore, String> {
     use vst3_host::{
         audio::{AudioBuffers, BusDirection, MediaType},
         realtime::RealtimePluginRunner,
@@ -4524,7 +4650,7 @@ fn open_v2(
     sample_rate: u32,
     saved: Option<&[f32]>,
     saved_program: Option<usize>,
-) -> Result<RtStageEntry, String> {
+) -> Result<EntryCore, String> {
     use vst2::{
         host::PluginLoader,
         plugin::{Plugin, PluginParameters},
@@ -11168,4 +11294,10 @@ mod v401_tests {
             "advertises but never honours -> behavioural probe must say no"
         );
     }
+}
+
+#[cfg(test)]
+mod v1580_tests {
+    use super::*;
+    include!("vsthost/v1580_teardown_tests.rs");
 }

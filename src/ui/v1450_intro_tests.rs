@@ -215,6 +215,15 @@ fn v1480_intro_background_is_the_theme_window_background() {
     }
 }
 
+/// v1580: the window's exit hook stops plugin teardown before the `App` drops.
+#[test]
+fn v1580_exit_hook_stops_plugin_teardown() {
+    let mut boot = ready("v1580_exit");
+    assert!(!crate::vsthost::TEARDOWN.undo_quit());
+    eframe::App::on_exit(&mut boot, None);
+    assert!(crate::vsthost::TEARDOWN.undo_quit(), "quit reached the teardown list");
+}
+
 #[test]
 fn v1450_intro_gate_is_gui_launch_only() {
     let src = include_str!("../main.rs");

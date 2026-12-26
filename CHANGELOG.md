@@ -198,6 +198,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   pattern previews on a VST2, VST3 or CLAP track play through the track's own
   plugin, so they match the preset or patch loaded in its window. The first
   preview no longer stops to load a second copy of the plugin.
+- **Removed VST3 plugins no longer stay in memory.** Every VST3 you removed or
+  replaced was kept until slooper quit, some of them over 100 MB each. They are
+  now closed in the background, and removing a slow VST2 effect no longer
+  holds up the window.
 - **The master spectrum readout stays while you hold the button.** The
   frequency and level readout vanished after about a second, or as soon as the
   pointer moved. It now follows the pointer until you let go.
@@ -246,6 +250,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   including Ctrl+A and more than 12 tracks. Going back to one track no longer
   leaves previews on the old selection, and a sampler key no longer replaces the
   preview route you picked.
+- **Piano roll previews play the selected track's instrument.** With one track
+  selected, piano keys, new notes, the pattern preview and MIDI asset previews
+  ignored it and played the bundled piano, or a track picked earlier. A pick in
+  the roll's **preview:** list, including **default (piano)**, now holds until
+  you select a track again.
 - **Automation records on every armed track.** Arming write automation on one
   track no longer disarms the others, so one pass writes each track's own
   lanes from the controls you move on it. The same holds for

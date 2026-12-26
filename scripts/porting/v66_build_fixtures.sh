@@ -18,6 +18,11 @@ view_out="$root/tests/fixtures/v1540"
 mkdir -p "$view_out"
 "$cc_host" -O2 -fPIC -shared -DSLOOPER_FIXTURE_VIEW -o "$view_out/v1540-vst3.so" "$here/v66_vst3_fixture.c"
 echo "built $view_out/v1540-vst3.so"
+# v1580: same plugin with a record of its own teardown.
+down_out="$root/tests/fixtures/v1580"
+mkdir -p "$down_out"
+"$cc_host" -O2 -fPIC -shared -o "$down_out/v1580-vst3.so" "$here/v1580_vst3_fixture.c"
+echo "built $down_out/v1580-vst3.so"
 
 mingw_gcc=${W6_MINGW_GCC:-$HOME/Tools/llvm-mingw-20261104-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-gcc}
 if [ -x "$mingw_gcc" ]; then
@@ -25,6 +30,8 @@ if [ -x "$mingw_gcc" ]; then
 	echo "built $out/v66-vst3.dll (via $mingw_gcc)"
 	"$mingw_gcc" -O2 -static -shared -DSLOOPER_FIXTURE_VIEW -o "$view_out/v1540-vst3.dll" "$here/v66_vst3_fixture.c"
 	echo "built $view_out/v1540-vst3.dll"
+	"$mingw_gcc" -O2 -static -shared -o "$down_out/v1580-vst3.dll" "$here/v1580_vst3_fixture.c"
+	echo "built $down_out/v1580-vst3.dll"
 else
 	echo "WARN: llvm-mingw not at $mingw_gcc — .dll NOT rebuilt (set W6_MINGW_GCC)" >&2
 fi
