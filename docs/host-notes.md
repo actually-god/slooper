@@ -167,7 +167,8 @@ re-gates every running/loaded instance.
 login-modal SEH while the agent was dead) caches a `banned` verdict in
 `Config::editor_probe` (keyed by path+mtime) — afterwards the strip
 button opens the parameter-sliders window INSTEAD of the plugin GUI,
-forever. After fixing a GUI crash, delete that path's key from
+until the plugin file changes. (A Wine-bridged child that dies on a signal is
+treated as transient and is not cached.) After fixing a GUI crash, delete that path's key from
 `~/.config/slooper/config.json` (app closed) so the next click re-probes.
 With the agent up, AL V's editor opens cleanly under RT load (3/3 soak
 `examples/alv_editor_live`).

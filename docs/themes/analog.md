@@ -105,7 +105,9 @@ fraction of that; the 64-track frame budget (`FRAME_BUDGET_MS = 2.0`,
 `v358_cables_density_fallback_and_budget`) holds in the CI profile with the
 labels on.
 
-**Scaling with track height (v383).** The jack plate GROWS with its track:
+**Scaling with track height (v383).** The jack plate GROWS with its strip (an
+independent strip keeps a uniform height, so resizing a track in the arranger
+changes the plate only on tied strips):
 strip plate long side = 30 pt x `clamp(track_h / 96, 1, 2)`, column plate =
 30 pt x `clamp(page_h / 362, 1, 2)` (`MIX_JACK_GROW_MAX`; 1.0 at the minimum
 height = the v358 plate exactly). A new anchor key `scale_to: [w, h]` (a 0
@@ -123,8 +125,8 @@ effect names from the same `sc_slot_listeners` read the SC badge uses —
 names never enter the view-model). Labels are queued and placed **hot-first**
 (a cable of the selected/hovered track claims its spot first), then in paint
 order; a label is **dropped** (never moved, never shrunk) when its plate
-overlaps an already-placed plate (2 pt gap), touches an open popup, or does
-not fit wholly inside the mixer viewport. A dropped label leaves the bare
+overlaps an already-placed plate (2 pt gap), touches an open popup, a covering window or a protected control, or does not
+fit wholly inside the mixer viewport. A dropped label leaves the bare
 cable (still readable by color + plug shape). Law 8, measured from the live
 tokens by `v383_cable_label_contrast_floor`: text on plate 14.18:1, text on
 panel 12.89:1 / window 12.02:1, outline vs panel 6.40 (sc) / 12.89 (route) / 9.32 (slot).
@@ -142,7 +144,8 @@ recorded at the virtual position), so the cable runs to the viewport edge
 instead of vanishing. Both renderings (docked strips and the column page) and
 both edge classes are covered. **Popup yield (v383: geometric).** A cable
 never sits on top of an open menu: the cables whose curve (or plug) touches
-an open popup's area are held back until it closes — and ONLY those. (v358
+an open popup's area are held back until it closes — and ONLY those. Floating
+windows over the mixer hide cables the same way. (v358
 yielded the WHOLE layer while ANY popup was open; the Route / SC menus stay
 open for multi-toggle, so a pick made in one — or in any unrelated menu —
 hid every cable, the new one included, until the user dismissed it: "cables
