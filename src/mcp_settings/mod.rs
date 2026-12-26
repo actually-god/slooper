@@ -155,6 +155,10 @@ pub const LIVE: &[&str] = &[
     "show_rack",
     "show_mixer",
     "mixer_follow_tracks",
+    // v1490: the loading-intro flags - read at the next launch, so a live
+    // write is honest.
+    "intro_seen",
+    "intro_on_launch",
     // v184 (card t_ef31d00d): mixer scroll mode — pure UI scoping, the
     // widgets and the wheel law read it every frame, live is correct.
     "mixer_scroll_linked",
