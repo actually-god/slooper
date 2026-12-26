@@ -722,6 +722,7 @@ pub struct Plugin {
     // Internal state is hidden from public API
     pub(crate) info: PluginInfo,
     pub(crate) compatibility: Vec<crate::discovery::ClassCompatibility>,
+    pub(crate) audio_classes: Vec<crate::discovery::AudioClass>,
     pub(crate) is_processing: bool,
     /// Configured sample rate (exposed via [`Plugin::sample_rate`]).
     pub(crate) sample_rate: f64,
@@ -747,6 +748,10 @@ pub struct TransportPosition {
 
 // Internal trait for hiding implementation details
 pub(crate) trait PluginInternal: Send {
+    // SLOOPER PATCH (v1530)
+    fn live_editor(&self) -> Option<crate::LiveEditor> {
+        None
+    }
     fn midi_controller_assignments(
         &self,
         _direction: crate::audio::BusDirection,
@@ -1201,6 +1206,12 @@ impl Plugin {
     /// `IPluginCompatibility` class.
     pub fn class_compatibility(&self) -> &[crate::discovery::ClassCompatibility] {
         &self.compatibility
+    }
+
+    /// SLOOPER PATCH (v1570): every audio class of the bundle this plugin came from, in factory
+    /// order (empty for a process-isolated plugin).
+    pub fn audio_classes(&self) -> &[crate::discovery::AudioClass] {
+        &self.audio_classes
     }
 
     /// Retired class ids which this loaded audio class replaces.
@@ -2187,6 +2198,12 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .open_editor(parent.0)
+    }
+
+    /// SLOOPER PATCH (v1530): an editor handle that stays usable after this `Plugin` moves
+    /// into a `RealtimePluginRunner`. `None` without a controller or under process isolation.
+    pub fn live_editor(&self) -> Option<crate::LiveEditor> {
+        self.internal.as_ref().and_then(|i| i.live_editor())
     }
 
     /// Drive the Linux `IRunLoop` services (timers and file-descriptor
@@ -3199,6 +3216,7 @@ mod public_surface_tests {
                 has_gui: false,
             },
             compatibility: Vec::new(),
+            audio_classes: Vec::new(),
             is_processing: false,
             sample_rate: 44_100.0,
             block_size: 512,

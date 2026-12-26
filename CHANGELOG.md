@@ -8,6 +8,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Every plugin in a VST3 suite.** A VST3 bundle that holds several plugins now
+  lists each one under its own name, so all of LSP Plugins can be picked instead
+  of only its first entry. Projects saved before this open the same plugin as
+  they did.
 - **Loading intro.** The wireframe sloop takes shape in the main window
   on your theme's window background while samples and scripts load. Click or
   press a key to skip the 3.7-second animation. If loading takes longer, the
@@ -169,6 +173,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   Cardinal crashed on its first block. Every input a plugin declares now gets
   its full channel count, silent where slooper has nothing to feed. Cardinal
   itself stays silent until you load a patch.
+- **Sound made in a VST3 plugin window is now heard.** Sample previews and
+  on-screen keyboards inside the window play on the plugin's track or effect
+  slot, also while the transport is stopped. The window now works on the
+  instance you hear, so preset changes no longer reload the plugin on close.
 - **VST3 plugins open faster.** Each open loaded the plugin a second time to
   read its name and type, and built a throwaway editor view; a plugin that has
   an editor is now asked only on its first open. The time the plugin spends

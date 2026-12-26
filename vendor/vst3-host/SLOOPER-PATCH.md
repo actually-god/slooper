@@ -47,6 +47,17 @@ this host's DPF (Nekobi) and bespoke-wrapper (js80p) plugins.
   upstream fixed it properly, upstream the raw-always law as a feature
   request instead of patching.
 
+## v1570 patch (card t_73e482d2): every audio class of a bundle
+
+Patched files: `src/discovery.rs`, `src/host.rs`, `src/plugin.rs`,
+`src/internal/plugin_impl.rs`, `src/internal/module_info.rs` (search
+`SLOOPER PATCH (v1570)`). `discovery::get_audio_classes` lists a bundle's audio
+classes from the factory without instantiating any, and `Plugin::audio_classes`
+carries the same list on a loaded plugin. `load_plugin_class` no longer refuses
+an id that `moduleinfo.json` leaves out (lsp-plugins ships one without a
+`Classes` section): it asks the factory. Pins: `v1570_*` in `src/vsthost.rs`
+(fixture `tests/fixtures/v1570`).
+
 ## v401 patch (card t_8497ae2e) — per-note tuning voices in the RT runner
 
 Patched file: `src/realtime.rs` (search `SLOOPER PATCH (v401)`).
@@ -59,6 +70,18 @@ queues a `kTuningTypeID` expression at the SAME offset; the runner remembers the
 `note_off_all_tuned()`. Pins: `v401_rt_*` in src/vsthost.rs (fixture
 tests/fixtures/v401). On rebase to a newer upstream, check whether it grew an
 id-bearing RT note API first.
+
+## v1530 patch (card t_1f167fa5) — `LiveEditor` for a runner-owned plugin
+
+Patched files: `src/internal/plugin_impl.rs`, `src/plugin.rs`, `src/lib.rs`
+(search `SLOOPER PATCH (v1530)`). `Plugin::live_editor()` hands out the
+sounding instance's editor (controller + component references, plug frame,
+run loop, edit queues) before the plugin moves into the RT runner, so slooper
+opens VST3 windows on the instance that makes the audio instead of loading a
+second, silent one. The attach/detach/run-loop/resize/state bodies were moved
+into free functions that `PluginImpl` and `LiveEditor` both call. Pins:
+`v1530_*` in `src/vstedit/x11.rs`. On rebase, check whether upstream grew a
+way to open an editor on a runner-owned plugin first.
 
 ## v1540 patch (card t_ab268133): editor-view probe answered once per class
 

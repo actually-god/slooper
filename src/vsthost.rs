@@ -214,8 +214,8 @@ pub trait StageEntry: Send + Sync {
     /// Concrete type for backend-specific host APIs (probes, editors,
     /// tests): VST2/VST3 host code downcasts back to `RtStageEntry`.
     fn as_any(&self) -> &dyn std::any::Any;
-    /// Multi-plugin files (CLAP) address the concrete plugin by id; VST2/3
-    /// single-artifact plugins return None.
+    /// Multi-plugin files (CLAP, VST3 suites) address the concrete plugin by
+    /// id; a file holding one VST2/VST3 plugin returns None.
     fn plugin_id(&self) -> Option<&str> {
         None
     }
@@ -412,7 +412,12 @@ pub trait StageEntry: Send + Sync {
     fn vst2_handle(&self) -> Option<Vst2Handle> {
         None
     }
-    /// VST3 shadow-instance editor; error for every other format.
+    /// A window of this instance's own UI is open and may make sound
+    /// (preview buttons). Lock-free: the audio thread reads it.
+    fn editor_open(&self) -> bool {
+        false
+    }
+    /// VST3 editor on the sounding instance; error for every other format.
     /// v85: `title` is the window identity the host wants the container
     /// to carry (plugin name + track/slot — see ui.rs
     /// `editor_window_title`); the default impl has no window to name.
@@ -865,6 +870,9 @@ impl StageEntry for RtStageEntry {
     fn kind(&self) -> VstKind {
         RtStageEntry::kind(self)
     }
+    fn plugin_id(&self) -> Option<&str> {
+        self.plugin_id.as_deref()
+    }
     fn descs(&self) -> &[VstParamDesc] {
         RtStageEntry::descs(self)
     }
@@ -955,6 +963,9 @@ impl StageEntry for RtStageEntry {
     fn vst2_handle(&self) -> Option<Vst2Handle> {
         RtStageEntry::vst2_handle(self)
     }
+    fn editor_open(&self) -> bool {
+        self.editor_open.load(Ordering::Relaxed)
+    }
     fn open_vst3_editor(
         &self,
         sample_rate: u32,
@@ -975,8 +986,9 @@ pub struct VstEntry {
     /// buses): it generates sound from MIDI, so the UI offers it in the
     /// per-track synthesizer slot as well as the effects chain.
     pub instrument: bool,
-    /// CLAP only: the concrete plugin inside a multi-plugin `.clap` file
-    /// (`clap_plugin_descriptor_t.id`); None for VST2/VST3 artifacts.
+    /// The concrete plugin inside a multi-plugin file: the CLAP descriptor
+    /// id, or the class id of a VST3 suite (v1570). None for a file holding
+    /// one VST2/VST3 plugin.
     pub plugin_id: Option<String>,
     /// Set when the file looked like a plugin but failed to probe; the
     /// picker shows it greyed out instead of silently hiding broken files.
@@ -1226,9 +1238,9 @@ fn scan_inner(dirs: &[PathBuf], skip_bridged: bool) -> Vec<VstEntry> {
                 // again — creating (and worse, dropping) a second instance of
                 // a live library tears down the toolkit singletons the live
                 // instance still uses (the Vitalium crash). Reuse its identity.
-                if let Some(cached) = cached_entry(&p) {
+                if let Some(cached) = cached_entries(&p) {
                     seen.insert(key.clone());
-                    out.push(cached);
+                    out.extend(cached);
                     continue;
                 }
                 // yabridge wrappers dlopen straight into a Wine-host probe;
@@ -1939,83 +1951,136 @@ fn probe_threw(path: &Path, kind: VstKind, e: &str) -> VstEntry {
     }
 }
 
-fn probe_vst3(path: &Path) -> VstEntry {
+fn probe_vst3(path: &Path) -> Vec<VstEntry> {
     match crate::ffiguard::guarded(|| probe_vst3_inner(path)) {
-        Ok(entry) => entry,
-        Err(e) => probe_threw(path, VstKind::V3, &e),
+        Ok(entries) => entries,
+        Err(e) => vec![probe_threw(path, VstKind::V3, &e)],
     }
 }
 
-fn probe_vst3_inner(path: &Path) -> VstEntry {
-    // Never re-instantiate a live/unchanged library (see `cached_entry`).
-    if let Some(cached) = cached_entry(path) {
-        return cached;
+/// What a VST3 class says it is: `Some(true)` = instrument, `Some(false)` =
+/// effect, `None` = undeclared. Trust this before the bus shape: synths with
+/// a feedback/side-chain bus (JS80P) declare `Instrument|Synth` yet HAVE an
+/// audio input bus.
+fn v3_declared_instrument(category: &str) -> Option<bool> {
+    let cat = category.to_ascii_lowercase();
+    if cat.contains("instrument") || cat.contains("synth") {
+        Some(true)
+    } else if cat.contains("fx") || cat.contains("effect") {
+        Some(false)
+    } else {
+        None
     }
-    match vst3_host::discovery::get_plugin_info(path) {
-        Ok(info) => {
-            // Instrument or effect? Instantiate once (UI thread, scan only)
-            // and look at the audio buses: a synth has no audio inputs.
-            // v17: the probe instance is LEAKED, exactly like the VST2
-            // probe's documented rule — dropping it fires `deleteInstance`
-            // /terminate into the binary, and the one-shot process globals
-            // it tears down (JUCE singletons, DPF connection points) belong
-            // to every other instance of this plugin in the process: the
-            // Vitalium crash (delete-while-active warnings, then SEGV).
-            let mut instrument = false;
-            if let Ok(p) = vst3_host::simple::load_plugin(path) {
-                // Trust the plugin's declared category first: synths with a
-                // feedback/sidechain bus (JS80P) declare `Instrument|Synth`
-                // yet HAVE an audio input bus, and the old "no inputs" bus
-                // heuristic shelved them into the FX list. Only fall back to
-                // the bus shape when the category says nothing either way.
-                let cat = p.info().category.to_ascii_lowercase();
-                instrument = if cat.contains("instrument") || cat.contains("synth") {
-                    true
-                } else if cat.contains("fx") || cat.contains("effect") {
-                    false
-                } else {
-                    p.bus_arrangements()
-                        .ok()
-                        .map(|b| b.inputs.is_empty())
-                        .unwrap_or(false)
-                };
-                note_instantiated(
-                    path,
-                    VstKind::V3,
-                    if info.name.trim().is_empty() {
-                        base_label(path)
-                    } else {
-                        info.name.clone()
-                    },
-                    info.vendor.clone(),
-                    instrument,
-                );
-                std::mem::forget(p);
-            }
-            VstEntry {
-                path: path.to_path_buf(),
-                kind: VstKind::V3,
-                name: if info.name.trim().is_empty() {
-                    base_label(path)
-                } else {
-                    info.name
-                },
-                vendor: info.vendor,
-                instrument,
-                plugin_id: None,
-                error: None,
-            }
-        }
-        Err(err) => VstEntry {
+}
+
+/// v1570: one row per plugin of a multi-plugin VST3 bundle, straight from the
+/// factory. `undeclared` answers "instrument?" for a class that does not say.
+fn v3_class_rows(
+    path: &Path,
+    classes: &[vst3_host::discovery::AudioClass],
+    mut undeclared: impl FnMut(&str) -> bool,
+) -> Vec<VstEntry> {
+    classes
+        .iter()
+        .map(|c| VstEntry {
             path: path.to_path_buf(),
             kind: VstKind::V3,
-            name: base_label(path),
-            vendor: String::new(),
-            instrument: false,
-            plugin_id: None,
-            error: Some(err.to_string()),
-        },
+            name: if c.name.trim().is_empty() { base_label(path) } else { c.name.clone() },
+            vendor: c.vendor.clone(),
+            instrument: v3_declared_instrument(&c.category)
+                .unwrap_or_else(|| undeclared(&c.class_id)),
+            plugin_id: Some(c.class_id.clone()),
+            error: None,
+        })
+        .collect()
+}
+
+/// Load one plugin of a VST3 file: the class `class_id`, or the first one.
+fn load_v3(
+    path: &Path,
+    class_id: Option<&str>,
+    sample_rate: u32,
+) -> vst3_host::Result<vst3_host::Plugin> {
+    match class_id {
+        None => vst3_host::simple::load_plugin_with_settings(path, sample_rate as f64, VST_BLOCK),
+        Some(id) => vst3_host::Vst3Host::builder()
+            .sample_rate(sample_rate as f64)
+            .block_size(VST_BLOCK)
+            .build()?
+            .load_plugin_class(path, id),
     }
+}
+
+fn probe_vst3_inner(path: &Path) -> Vec<VstEntry> {
+    // Never re-instantiate a live/unchanged library (see `cached_entries`).
+    if let Some(cached) = cached_entries(path) {
+        return cached;
+    }
+    let found = vst3_host::discovery::get_audio_classes(path).and_then(|classes| {
+        // A module without an audio class still lists under its first class.
+        match classes.first() {
+            Some(c) => Ok((c.name.clone(), c.vendor.clone(), classes)),
+            None => vst3_host::discovery::get_plugin_info(path)
+                .map(|info| (info.name, info.vendor, classes)),
+        }
+    });
+    let (name, vendor, classes) = match found {
+        Ok(found) => found,
+        Err(err) => {
+            return vec![VstEntry {
+                path: path.to_path_buf(),
+                kind: VstKind::V3,
+                name: base_label(path),
+                vendor: String::new(),
+                instrument: false,
+                plugin_id: None,
+                error: Some(err.to_string()),
+            }]
+        }
+    };
+    if classes.len() > 1 {
+        // Only a class that hides its type is instantiated, and at most eight
+        // per bundle: a suite can hold hundreds.
+        let mut probes_left = 8;
+        let rows = v3_class_rows(path, &classes, |id| {
+            if probes_left == 0 {
+                return false;
+            }
+            probes_left -= 1;
+            let Ok(p) = load_v3(path, Some(id), 44_100) else { return false };
+            let no_inputs = p.bus_arrangements().map(|b| b.inputs.is_empty()).unwrap_or(false);
+            std::mem::forget(p); // leaked like the single-plugin probe below
+            no_inputs
+        });
+        cache_entries(path, rows.clone());
+        return rows;
+    }
+    let name = if name.trim().is_empty() { base_label(path) } else { name };
+    // Instrument or effect? Instantiate once (UI thread, scan only)
+    // and look at the audio buses: a synth has no audio inputs.
+    // v17: the probe instance is LEAKED, exactly like the VST2
+    // probe's documented rule — dropping it fires `deleteInstance`
+    // /terminate into the binary, and the one-shot process globals
+    // it tears down (JUCE singletons, DPF connection points) belong
+    // to every other instance of this plugin in the process: the
+    // Vitalium crash (delete-while-active warnings, then SEGV).
+    let mut instrument = false;
+    if let Ok(p) = vst3_host::simple::load_plugin(path) {
+        instrument = v3_declared_instrument(&p.info().category).unwrap_or_else(|| {
+            p.bus_arrangements().map(|b| b.inputs.is_empty()).unwrap_or(false)
+        });
+        note_instantiated(path, VstKind::V3, name.clone(), vendor.clone(), instrument);
+        std::mem::forget(p);
+    }
+    vec![VstEntry {
+        path: path.to_path_buf(),
+        kind: VstKind::V3,
+        name,
+        vendor,
+        instrument,
+        plugin_id: None,
+        error: None,
+    }]
 }
 
 /// VST2 instrument classification. `PluginFlags::IS_SYNTH` (bit 8 of
@@ -2038,8 +2103,8 @@ fn probe_vst2(path: &Path) -> VstEntry {
 
 fn probe_vst2_inner(path: &Path) -> VstEntry {
     use vst2::plugin::Plugin;
-    // Never re-instantiate a live/unchanged library (see `cached_entry`).
-    if let Some(cached) = cached_entry(path) {
+    // Never re-instantiate a live/unchanged library (see `cached_entries`).
+    if let Some(cached) = cached_entries(path).and_then(|rows| rows.into_iter().next()) {
         return cached;
     }
     let probed = vst2::host::PluginLoader::load(
@@ -2191,7 +2256,7 @@ fn probe_rows(lib: &Path, kind: VstKind) -> Vec<ProbeRow> {
                 error: Some(err),
             }],
         },
-        VstKind::V3 => vec![ProbeRow::of(&probe_vst3(lib))],
+        VstKind::V3 => probe_vst3(lib).iter().map(ProbeRow::of).collect(),
         VstKind::V2 => vec![ProbeRow::of(&probe_vst2(lib))],
     }
 }
@@ -2362,11 +2427,7 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
             // Mirror what the inline probes registered: a SUCCESSFUL probe
             // marks the library instantiated (identity cache — never
             // re-probe/re-instantiate it while it is live and unchanged).
-            for e in entries.iter() {
-                if e.error.is_none() && e.kind != VstKind::Clap && e.plugin_id.is_none() {
-                    note_instantiated(lib, e.kind, e.name.clone(), e.vendor.clone(), e.instrument);
-                }
-            }
+            note_probed(lib, &entries);
             return entries;
         }
     }
@@ -2432,11 +2493,7 @@ fn probe_isolated(lib: &Path, kind: VstKind) -> Vec<VstEntry> {
                 .collect();
             // Mirror the fork twin: a SUCCESSFUL probe marks the library
             // instantiated (identity cache — never re-probe it while live).
-            for e in entries.iter() {
-                if e.error.is_none() && e.kind != VstKind::Clap && e.plugin_id.is_none() {
-                    note_instantiated(lib, e.kind, e.name.clone(), e.vendor.clone(), e.instrument);
-                }
-            }
+            note_probed(lib, &entries);
             entries
         }
         probe_child::ProbeOutcome::Failed(reason) => vec![VstEntry {
@@ -3068,6 +3125,15 @@ struct RtState {
 /// `state` (whose VST3 runner hands the plugin to the control end) must
 /// drop before `control`.
 pub struct RtStageEntry {
+    /// VST3 only: the sounding instance's editor handle, taken before the
+    /// runner took the plugin and lent to the GUI thread while a window is
+    /// open. MUST stay the first field: dropping `control` tears the plugin
+    /// down and unloads its module, so these COM references go first.
+    live_editor: Mutex<Option<vst3_host::LiveEditor>>,
+    /// True while that window holds the handle (read by the RT thread).
+    editor_open: AtomicBool,
+    /// Self-reference for the editor window, which keeps its instance alive.
+    me: std::sync::Weak<RtStageEntry>,
     state: UnsafeCell<RtState>,
     /// VST3-only: UI-thread producer end of the runner's command ring.
     /// Audio-thread callers take it with `try_lock` ONLY (v227):
@@ -3095,6 +3161,8 @@ pub struct RtStageEntry {
     name: String,
     /// Where this plugin was loaded from (re-opens offline render copies).
     spec: (PathBuf, VstKind),
+    /// See [`StageEntry::plugin_id`]; set only for a multi-plugin VST3 bundle.
+    plugin_id: Option<String>,
     /// Whether the plugin advertises a custom editor window (VST2
     /// `effFlagsHasEditor`, VST3 `IComponent` view). Drives the "GUI"
     /// button; the slider panel remains the fallback for GUI-less plugins.
@@ -3102,13 +3170,11 @@ pub struct RtStageEntry {
     /// v435: the open activated a SideChain input bus (`RtParts::sc_channels > 0`).
     sc_bus: bool,
     /// VST2 only: raw `AEffect` dispatcher for editor hosting (see
-    /// `src/vstedit/`). VST3 editors host a shadow instance instead —
-    /// [`RtStageEntry::open_vst3_editor`].
+    /// `src/vstedit/`). VST3 editors use [`Self::open_vst3_editor`].
     vst2: Option<Vst2Handle>,
-    /// v20: the VST3 state chunk this instance was (re)opened from, if any.
-    /// A reopened shadow editor loads it, so the plugin GUI shows the
-    /// preset the live instance is actually playing (session-only: like
-    /// VSTi params, chunks never enter config/project saves in v0.20).
+
+    /// v20: the VST3 state chunk this instance was (re)opened from, or the
+    /// one its editor window last harvested (`set_chunk`).
     editor_state: Mutex<Option<Vec<u8>>>,
     /// v33: messages dropped because the pending queue or the VST3 command
     /// ring was full. Nonzero means the HOST lost notes; compare against
@@ -3264,7 +3330,8 @@ pub fn vst_loader_lock() -> std::sync::MutexGuard<'static, ()> {
 struct CachedLib {
     mtime: std::time::SystemTime,
     len: u64,
-    entry: VstEntry,
+    /// One row per plugin in the file (VST3 suites hold many).
+    entries: Vec<VstEntry>,
 }
 
 fn lib_cache() -> &'static Mutex<std::collections::BTreeMap<PathBuf, CachedLib>> {
@@ -3333,30 +3400,49 @@ fn file_sig(path: &Path) -> Option<(std::time::SystemTime, u64)> {
 /// loads are NOT recorded: a broken file is probed again at the next Rescan.
 fn note_instantiated(path: &Path, kind: VstKind, name: String, vendor: String, instrument: bool) {
     INSTANTIATIONS.fetch_add(1, Ordering::Relaxed);
+    cache_entries(
+        path,
+        vec![VstEntry {
+            path: path.to_path_buf(),
+            kind,
+            name,
+            vendor,
+            instrument,
+            plugin_id: None,
+            error: None,
+        }],
+    );
+}
+
+/// Remember the rows of a file this process has loaded.
+fn cache_entries(path: &Path, entries: Vec<VstEntry>) {
     let Some((mtime, len)) = file_sig(path) else {
         return;
     };
-    let entry = VstEntry {
-        path: path.to_path_buf(),
-        kind,
-        name,
-        vendor,
-        instrument,
-        plugin_id: None,
-        error: None,
-    };
     if let Ok(mut c) = lib_cache().lock() {
-        c.insert(path.to_path_buf(), CachedLib { mtime, len, entry });
+        c.insert(path.to_path_buf(), CachedLib { mtime, len, entries });
     }
 }
 
-/// The entry for a file already instantiated in this process, unchanged
-/// since. `scan()` reuses it instead of instantiating the library again.
-fn cached_entry(path: &Path) -> Option<VstEntry> {
+/// Parent side of an isolated probe: remember what the child reported. CLAP
+/// is not cached (its probe never instantiates and re-reads cheaply).
+fn note_probed(lib: &Path, entries: &[VstEntry]) {
+    match entries {
+        [e] if e.error.is_none() && e.kind != VstKind::Clap => {
+            note_instantiated(lib, e.kind, e.name.clone(), e.vendor.clone(), e.instrument);
+        }
+        [e, _, ..] if e.kind == VstKind::V3 => cache_entries(lib, entries.to_vec()),
+        _ => {}
+    }
+}
+
+/// The rows of a file already instantiated in this process, unchanged
+/// since. `scan()` reuses them instead of instantiating the library again.
+fn cached_entries(path: &Path) -> Option<Vec<VstEntry>> {
     let (mtime, len) = file_sig(path)?;
     let c = lib_cache().lock().ok()?;
     let hit = c.get(path).filter(|c| c.mtime == mtime && c.len == len)?;
-    Some(hit.entry.clone())
+    Some(hit.entries.clone())
 }
 
 // ---------------------------------------------------------------- GUI thread
@@ -3558,7 +3644,8 @@ pub fn open(
     open_with_state(path, kind, sample_rate, saved, None)
 }
 
-/// [`open`] addressing one plugin inside a multi-plugin file (CLAP).
+/// [`open`] addressing one plugin inside a multi-plugin file (a CLAP
+/// descriptor id or a VST3 class id). `None` = the file's first plugin.
 pub fn open_pid(
     path: &Path,
     kind: VstKind,
@@ -3607,13 +3694,14 @@ pub fn open_pid(
         return Ok(VstLoad { entry });
     }
     let path = path.to_path_buf();
+    let plugin_id = plugin_id.map(|s| s.to_string());
     let saved = saved.map(|s| s.to_vec());
     let patch = patch.cloned();
     on_gui_thread(move || {
         open_inner(
             &path,
             kind,
-            None,
+            plugin_id.as_deref(),
             sample_rate,
             saved.as_deref(),
             patch.as_ref(),
@@ -3700,7 +3788,7 @@ fn open_inner_raw(
         return Ok(VstLoad { entry });
     }
     let entry = match kind {
-        VstKind::V3 => open_v3(path, sample_rate, saved, patch)?,
+        VstKind::V3 => open_v3(path, plugin_id, sample_rate, saved, patch)?,
         // VST2 editors edit the live instance: no chunk round-trip exists
         // (v62: the factory program still rides the patch — program-only).
         VstKind::V2 => open_v2(
@@ -3715,7 +3803,10 @@ fn open_inner_raw(
         VstKind::Clap => unreachable!(),
     };
     Ok(VstLoad {
-        entry: Arc::new(entry),
+        entry: Arc::new_cyclic(|me| RtStageEntry {
+            me: me.clone(),
+            ..entry
+        }),
     })
 }
 
@@ -3876,11 +3967,15 @@ fn apply_saved(params: &VstParams, descs: &[VstParamDesc], saved: Option<&[f32]>
 /// The audio-thread half of a load, bundled so `assemble` stays readable.
 struct RtParts {
     spec: (PathBuf, VstKind),
+    /// v1570: class id inside a multi-plugin VST3 bundle.
+    plugin_id: Option<String>,
     backend: Backend,
     v2_bufs: Option<V2Buffers>,
     params_obj: Option<Arc<dyn vst2::plugin::PluginParameters>>,
     v3_bufs: Option<vst3_host::audio::AudioBuffers>,
     control: Option<vst3_host::realtime::RtControl>,
+    /// VST3 only: see `RtStageEntry::live_editor`.
+    live_editor: Option<vst3_host::LiveEditor>,
     /// v261: extra input channels fed to a SideChain bus (VST3 only).
     sc_channels: usize,
     /// v60: factory programs snapshotted at open (empty + -1 = none).
@@ -3964,6 +4059,9 @@ fn assemble(
     let sc_bus = parts.sc_channels > 0;
     let latency = parts.latency;
     RtStageEntry {
+        live_editor: Mutex::new(parts.live_editor),
+        me: std::sync::Weak::new(),
+        editor_open: AtomicBool::new(false),
         state: UnsafeCell::new(state),
         control: Mutex::new(parts.control),
         params,
@@ -3973,6 +4071,7 @@ fn assemble(
         program_param: parts.program_param,
         name,
         spec: parts.spec,
+        plugin_id: parts.plugin_id,
         has_editor,
         sc_bus,
         vst2,
@@ -4012,6 +4111,7 @@ impl OpenTrace {
 
 fn open_v3(
     path: &Path,
+    class_id: Option<&str>,
     sample_rate: u32,
     saved: Option<&[f32]>,
     patch: Option<&VstPatch>,
@@ -4019,11 +4119,9 @@ fn open_v3(
     use vst3_host::{
         audio::{AudioBuffers, BusDirection, MediaType},
         realtime::RealtimePluginRunner,
-        simple,
     };
     let mut lap = OpenTrace::new();
-    let mut plugin = simple::load_plugin_with_settings(path, sample_rate as f64, VST_BLOCK)
-        .map_err(|e| format!("load: {e}"))?;
+    let mut plugin = load_v3(path, class_id, sample_rate).map_err(|e| format!("load: {e}"))?;
     lap.lap("load (dlopen+init+activate)");
     // v20: apply a carried state chunk FIRST (the preset a VST3 shadow
     // editor's user picked): everything measured below — buses, cells,
@@ -4251,28 +4349,30 @@ fn open_v3(
     // Checked before the plugin moves into the realtime runner.
     let has_editor = plugin.has_editor();
     lap.lap("mirror+restore");
-    // v17: record this instantiation for the scan cache (see `cached_entry`).
+    // v17: record this instantiation for the scan cache (see `cached_entries`).
     // v1540: identity comes from the instance already loaded. Asking
     // `discovery::get_plugin_info` loaded the module a second time and built
     // (then terminated) a second component, about half of a repeat open.
-    {
+    // v1570: a bundle with several plugins keeps ALL its rows, whichever one
+    // was opened, and the entry carries its own class id and name.
+    let (name, plugin_id) = if plugin.audio_classes().len() > 1 {
+        INSTANTIATIONS.fetch_add(1, Ordering::Relaxed);
+        // A class that hides its type is left for the scan to probe.
+        let classes = plugin.audio_classes();
+        if classes.iter().all(|c| v3_declared_instrument(&c.category).is_some()) {
+            cache_entries(path, v3_class_rows(path, classes, |_| false));
+        }
         let info = plugin.info();
-        // Same rule as `probe_vst3`: declared category beats the bus-shape
-        // heuristic (JS80P is a synth WITH an audio input bus).
-        let cat = info.category.to_ascii_lowercase();
-        let instrument = if cat.contains("instrument") || cat.contains("synth") {
-            true
-        } else if cat.contains("fx") || cat.contains("effect") {
-            false
-        } else {
-            plugin
-                .audio_bus_layout()
-                .map(|l| l.inputs.is_empty())
-                .unwrap_or(false)
-        };
+        (info.name.clone(), Some(info.uid.clone()))
+    } else {
+        let info = plugin.info();
+        let instrument = v3_declared_instrument(&info.category).unwrap_or_else(|| {
+            plugin.audio_bus_layout().map(|l| l.inputs.is_empty()).unwrap_or(false)
+        });
         let vendor = info.vendor.clone();
         note_instantiated(path, VstKind::V3, plugin_name(path), vendor, instrument);
-    }
+        (plugin_name(path), None)
+    };
     lap.lap("scan-cache identity");
     // v261 (card t_4f016777, docs/SIDECHAIN.md § Hosted plugin side-chain bus): detect a
     // SideChain INPUT bus (official busType 1) and OPT INTO it — real SC
@@ -4326,19 +4426,22 @@ fn open_v3(
     // v710: IAudioProcessor::getLatencySamples, read ONCE on the control
     // thread before the runner takes the plugin.
     let latency = plugin.latency_samples();
+    let live_editor = plugin.live_editor();
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
     lap.lap("latency+runner");
     Ok(assemble(
-        plugin_name(path),
+        name,
         RtParts {
             spec: (path.to_path_buf(), VstKind::V3),
+            plugin_id,
             backend: Backend::V3(RtBackend(runner)),
             v2_bufs: None,
             params_obj: None,
             v3_bufs: Some(bufs),
             control: Some(control),
+            live_editor,
             sc_channels: sc_ch,
             // v60 gap CLOSED in v66: programs ride IUnitInfo + the
             // program-change parameter (wired via the mirror below).
@@ -4474,7 +4577,7 @@ fn open_v2(
     inst.set_block_size(VST_BLOCK as i64);
     inst.resume();
     lap("config+resume", &mut last);
-    // v17: record this instantiation for the scan cache (see `cached_entry`).
+    // v17: record this instantiation for the scan cache (see `cached_entries`).
     note_instantiated(
         path,
         VstKind::V2,
@@ -4591,11 +4694,13 @@ fn open_v2(
         info.name,
         RtParts {
             spec: (path.to_path_buf(), VstKind::V2),
+            plugin_id: None,
             backend: Backend::V2(RtBackend(inst)),
             v2_bufs: Some(bufs),
             params_obj: Some(params_obj),
             v3_bufs: None,
             control: None,
+            live_editor: None,
             sc_channels: 0, // v261: VST2 has no standardized SC bus model
             programs,
             program0,
@@ -4746,16 +4851,13 @@ impl RtStageEntry {
         self.spec.1
     }
 
-    /// v0.12: open this VST3 plugin's own editor window. The sounding
-    /// instance is confined to the `vst3-host` realtime runner, so the
-    /// window hosts a SHADOW instance of the same plugin (see
-    /// `vstedit::Editor3`): never processes audio, primed from the live
-    /// parameter cells, and its every edit writes back through those same
-    /// cells — the slider path, generation bump and all. `sample_rate`
-    /// must match the one the plugin was opened with.
+    /// Open this VST3 plugin's own editor window on the SOUNDING instance
+    /// (v1530): sample previews, on-screen keyboards and preset loads inside
+    /// the window are heard on the track. Knob edits also land in the
+    /// parameter cells, the same path a slider move takes.
     pub fn open_vst3_editor(
         &self,
-        sample_rate: u32,
+        _sample_rate: u32,
         title: &str,
     ) -> Result<crate::vstedit::EditorWindow, String> {
         if !matches!(self.spec.1, VstKind::V3) {
@@ -4765,38 +4867,39 @@ impl RtStageEntry {
             return Err("plugin advertises no editor window".into());
         }
         let path = self.spec.0.to_string_lossy().into_owned();
-        let initial: Vec<(u32, f64)> = self
-            .descs
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.writable)
-            .map(|(i, d)| (d.id, self.params.get(i) as f64))
-            .collect();
         let ids: Vec<u32> = self.descs.iter().map(|d| d.id).collect();
         // v24: cell-order writability, so the model-sync never pushes a
         // read-only readout (meter / gain-reduction) back into the sound.
         let writable: Vec<bool> = self.descs.iter().map(|d| d.writable).collect();
-        // v20: seed the shadow with THIS instance's state chunk when it was
-        // (re)opened from one, so the reopened GUI shows the live patch.
-        let state = self.editor_state.lock().unwrap().clone();
         // v85: the caller's composed identity names the container (was
         // the bare plugin name — the same plugin on two tracks produced
         // two identically-titled windows).
         let title = if title.is_empty() {
-            self.name.as_str()
+            self.name.clone()
         } else {
-            title
+            title.to_string()
         };
-        crate::vstedit::open_vst3_editor(
-            &path,
-            title,
-            sample_rate,
-            initial,
-            state,
-            ids,
-            writable,
-            self.params.clone(),
-        )
+        let me = self.me.upgrade().ok_or("plugin is shutting down")?;
+        crate::vstedit::open_vst3_editor(&path, &title, me, ids, writable, self.params.clone())
+    }
+
+    /// Lend the editor handle to the GUI thread (one window per instance).
+    pub(crate) fn take_live_editor(&self) -> Option<vst3_host::LiveEditor> {
+        let editor = self.live_editor.lock().unwrap().take();
+        if editor.is_some() {
+            self.editor_open.store(true, Ordering::Relaxed);
+        }
+        editor
+    }
+
+    pub(crate) fn return_live_editor(&self, editor: vst3_host::LiveEditor) {
+        self.editor_open.store(false, Ordering::Relaxed);
+        *self.live_editor.lock().unwrap() = Some(editor);
+    }
+
+    /// The editor window harvested a newer state of THIS instance.
+    pub(crate) fn set_chunk(&self, chunk: Option<Vec<u8>>) {
+        *self.editor_state.lock().unwrap() = chunk;
     }
 
     /// UI side: update one parameter (normalized) and push it to the
@@ -8125,13 +8228,109 @@ mod tests {
         assert_eq!(unsafe { creates() }, 1, "one open builds one component");
         assert_eq!(unsafe { views() }, 1, "first open asks for a view");
         assert!(first.entry.has_editor());
-        let cached = cached_entry(&path).expect("identity recorded");
-        assert_eq!(cached.vendor, "Slooper Fixture");
+        let cached = cached_entries(&path).expect("identity recorded");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].vendor, "Slooper Fixture");
 
         let second = open(&path, VstKind::V3, 48_000, None).expect("second open");
         assert_eq!(unsafe { creates() }, 2);
         assert_eq!(unsafe { views() }, 1, "the view answer is remembered");
         assert!(second.entry.has_editor());
+    }
+
+    /// v1570 (card t_73e482d2): a private copy of the three-plugin suite in a
+    /// real bundle, with a moduleinfo.json that (like lsp-plugins') lists no
+    /// classes. Returns the bundle and the fixture's per-plugin counters.
+    fn v1570_suite(tag: &str) -> (PathBuf, impl Fn(&[u8]) -> [i32; 3]) {
+        let (src, arch, bin) = if cfg!(windows) {
+            ("v1570-suite.dll", "x86_64-win", "Suite.vst3")
+        } else {
+            ("v1570-suite.so", "x86_64-linux", "Suite.so")
+        };
+        let bundle = std::env::temp_dir()
+            .join(format!("slooper-v1570-{tag}-{}", std::process::id()))
+            .join("Suite.vst3");
+        let contents = bundle.join("Contents");
+        std::fs::create_dir_all(contents.join(arch)).expect("bundle dir");
+        std::fs::create_dir_all(contents.join("Resources")).expect("resources dir");
+        let module = contents.join(arch).join(bin);
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join("v1570")
+                .join(src),
+            &module,
+        )
+        .expect("v1570 fixture (scripts/porting/v66_build_fixtures.sh)");
+        std::fs::write(
+            contents.join("Resources").join("moduleinfo.json"),
+            r#"{"Name":"Suite","Version":"1.0","Factory Info":{"Vendor":"Slooper Fixture","URL":"","E-Mail":"","Flags":{"Unicode":true}}}"#,
+        )
+        .expect("moduleinfo");
+        // Held open (and never closed) so the counters outlive each load.
+        let lib = std::mem::ManuallyDrop::new(
+            unsafe { libloading::Library::new(&module) }.expect("dlopen"),
+        );
+        let counts = move |symbol: &[u8]| {
+            type Count = unsafe extern "C" fn(i32) -> i32;
+            let f = unsafe { lib.get::<Count>(symbol) }.expect("counter");
+            [0, 1, 2].map(|i| unsafe { f(i) })
+        };
+        (bundle, counts)
+    }
+
+    fn v1570_level(entry: &dyn StageEntry) -> f32 {
+        let mut out = vec![0.0; VST_BLOCK];
+        for _ in 0..4 {
+            entry.process(&vec![0.0; VST_BLOCK], &mut out);
+        }
+        out[VST_BLOCK - 1]
+    }
+
+    /// v1570: the scan names every plugin of a suite and builds none of them.
+    #[test]
+    fn v1570_suite_lists_every_plugin_without_instantiating_any() {
+        let (bundle, counts) = v1570_suite("scan");
+        let rows = probe_inline(&bundle, VstKind::V3);
+        let got: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.instrument)).collect();
+        assert_eq!(got, [("Suite Quiet", false), ("Suite Loud", false), ("Suite Synth", true)]);
+        assert!(rows.iter().all(|r| r.error.is_none() && r.path == bundle && r.vendor == "Slooper Fixture"));
+        let ids: std::collections::BTreeSet<_> = rows.iter().filter_map(|r| r.plugin_id.clone()).collect();
+        assert_eq!(ids.len(), 3, "each row has its own class id");
+        assert_eq!(counts(b"FixtureCreateCount"), [0, 0, 0], "listing instantiates nothing");
+
+        // A bundle with one plugin lists as it always did.
+        let file = if cfg!(windows) { "v66-vst3.dll" } else { "v66-vst3.so" };
+        let single = probe_inline(&v66_fixture(file), VstKind::V3);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].plugin_id, None);
+    }
+
+    /// v1570: opening a row opens THAT plugin (heard, not just named), asks
+    /// that plugin for its editor, and never shrinks the list on Rescan.
+    #[test]
+    fn v1570_suite_opens_the_requested_plugin() {
+        let (bundle, counts) = v1570_suite("open");
+        let rows = probe_inline(&bundle, VstKind::V3);
+        let open_row = |id: Option<&str>| open_pid(&bundle, VstKind::V3, id, 48_000, None, None);
+        for (i, level) in [(1, 0.5), (2, 0.25), (0, 0.125)] {
+            let id = rows[i].plugin_id.as_deref();
+            let e = open_row(id).unwrap_or_else(|e| panic!("{}: {e}", rows[i].name)).entry;
+            assert_eq!((e.name(), e.plugin_id()), (rows[i].name.as_str(), id));
+            assert_eq!(v1570_level(&*e), level, "{} is what sounds", rows[i].name);
+            assert!(e.has_editor());
+            assert_eq!(counts(b"FixtureViewCount")[i], 1, "{} was asked for its editor", rows[i].name);
+            let relisted: Vec<_> = probe_inline(&bundle, VstKind::V3).into_iter().map(|r| r.name).collect();
+            assert_eq!(relisted, ["Suite Quiet", "Suite Loud", "Suite Synth"]);
+        }
+        assert_eq!(counts(b"FixtureCreateCount"), [1, 1, 1]);
+        // No id (a save from before v1570) is the first plugin.
+        let first = open_row(None).expect("first plugin").entry;
+        assert_eq!((first.name(), first.plugin_id()), ("Suite Quiet", rows[0].plugin_id.as_deref()));
+        assert_eq!(v1570_level(&*first), 0.125);
+        // An id the bundle does not have fails; it must not play another plugin.
+        assert!(open_row(Some("00000000000000000000000000000001")).is_err());
     }
 
     /// Parse the saved stream. vst3-host wraps the plugin's bytes in its
