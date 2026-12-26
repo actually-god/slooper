@@ -6,8 +6,8 @@
 //! plugin APIs (and the VST3 realtime runner especially) want a fixed
 //! processing size, so audio is accumulated and fed to the plugin in fixed
 //! [`VST_BLOCK`]-sized chunks. Tracks are mono in slooper: the mono signal
-//! is upfed to every plugin input channel and the output bus is averaged
-//! back to mono.
+//! feeds the main inputs and the first output pair is averaged back to
+//! mono (a single output passes through at unity).
 //!
 //! Threading discipline (mirrors `vst3_host::realtime` rules):
 //! * VST2/VST3 instances are created on the vst2-gui thread and moved (as
@@ -2943,19 +2943,68 @@ pub(crate) const MIDI_RETRY_MAX: u32 = 4;
 
 // ------------------------------------------------------------ rt state ---
 
+/// VST2 takes a pointer per pin, even for unconnected outputs. Allocate
+/// independent blocks and the pointer tables together, never in process().
+struct V2Buffers {
+    host: vst2::host::HostBuffer<f32>,
+    inputs: Vec<[f32; VST_BLOCK]>,
+    outputs: Vec<[f32; VST_BLOCK]>,
+}
+
+impl V2Buffers {
+    fn new(inputs: i32, outputs: i32) -> Result<Self, String> {
+        // Bound untrusted AEffect counts as in the VST3 host, but never
+        // truncate: processReplacing would still write the advertised pins.
+        const MAX_PINS: i32 = 256;
+        if !(0..=MAX_PINS).contains(&inputs) || !(0..=MAX_PINS).contains(&outputs) {
+            return Err(format!("invalid VST2 channel counts: {inputs} in, {outputs} out"));
+        }
+        // Keep a valid input pair for legacy synths even when they report
+        // zero inputs. A MIDI-only plugin still gets a silent output block.
+        let inputs = inputs.max(2) as usize;
+        let outputs = outputs.max(1) as usize;
+        Ok(Self {
+            host: vst2::host::HostBuffer::new(inputs, outputs),
+            inputs: vec![[0.0; VST_BLOCK]; inputs],
+            outputs: vec![[0.0; VST_BLOCK]; outputs],
+        })
+    }
+
+    fn process(
+        &mut self,
+        input: &[f32],
+        output: &mut [f32],
+        render: impl FnOnce(&mut vst2::buffer::AudioBuffer<'_, f32>),
+    ) {
+        // VST2 has no standard side-chain bus: leave auxiliary inputs silent.
+        for ch in self.inputs.iter_mut().take(2) {
+            ch.copy_from_slice(input);
+        }
+        self.outputs.fill([0.0; VST_BLOCK]);
+        render(&mut self.host.bind(&self.inputs, &mut self.outputs));
+        match self.outputs.as_slice() {
+            [left, right, ..] => {
+                for i in 0..VST_BLOCK {
+                    output[i] = (left[i] + right[i]) * 0.5;
+                }
+            }
+            [mono] => output.copy_from_slice(mono),
+            [] => output.fill(0.0),
+        }
+    }
+}
+
 /// Mutable audio-thread state of a stage entry. Touched exclusively by
 /// `process`/`flush` on the audio thread; wrapped in `UnsafeCell` so the
 /// entry can live in an `Arc` shared with the engine table.
 struct RtState {
     backend: Backend,
-    /// VST2-only: 2-in/2-out host buffer bound to the staging vectors.
-    hostbuf: Option<vst2::host::HostBuffer<f32>>,
+    v2_bufs: Option<V2Buffers>,
     /// VST2-only: parameter object (`Sync`; called from the audio thread
     /// while polling — the VST2 `setParameter` contract).
     params_obj: Option<Arc<dyn vst2::plugin::PluginParameters>>,
     /// VST3-only: fixed-size runner buffers.
     v3_bufs: Option<vst3_host::audio::AudioBuffers>,
-    v2_out_channels: usize,
     /// v261 (card t_4f016777): count of extra VST3 INPUT channels that
     /// belong to a detected+activated SideChain bus (0 = no SC bus:
     /// every input channel keeps the historic all-channels=mono law).
@@ -2964,9 +3013,7 @@ struct RtState {
     last: Vec<f32>,
     // staging (all exactly VST_BLOCK frames, allocated at load)
     stage_l: Vec<f32>,
-    stage_r: Vec<f32>,
     stage_ol: Vec<f32>,
-    stage_or: Vec<f32>,
     /// v261: this internal block's side-chain window (mono, duplicated
     /// onto every SC-bus channel at fill time).
     stage_sc: Vec<f32>,
@@ -3973,13 +4020,12 @@ fn apply_saved(params: &VstParams, descs: &[VstParamDesc], saved: Option<&[f32]>
 struct RtParts {
     spec: (PathBuf, VstKind),
     backend: Backend,
-    hostbuf: Option<vst2::host::HostBuffer<f32>>,
+    v2_bufs: Option<V2Buffers>,
     params_obj: Option<Arc<dyn vst2::plugin::PluginParameters>>,
     v3_bufs: Option<vst3_host::audio::AudioBuffers>,
     control: Option<vst3_host::realtime::RtControl>,
     /// VST3 only: see `RtStageEntry::live_editor`.
     live_editor: Option<vst3_host::LiveEditor>,
-    out_channels: usize,
     /// v261: extra input channels fed to a SideChain bus (VST3 only).
     sc_channels: usize,
     /// v60: factory programs snapshotted at open (empty + -1 = none).
@@ -4034,17 +4080,14 @@ fn assemble(
     let bend_range = Arc::new(AtomicU8::new(DEFAULT_BEND_RANGE));
     let state = RtState {
         backend: parts.backend,
-        hostbuf: parts.hostbuf,
+        v2_bufs: parts.v2_bufs,
         params_obj: parts.params_obj,
         v3_bufs: parts.v3_bufs,
-        v2_out_channels: parts.out_channels,
         sc_channels: parts.sc_channels,
         seen_gen,
         last,
         stage_l: stage_buf(),
-        stage_r: stage_buf(),
         stage_ol: stage_buf(),
-        stage_or: stage_buf(),
         stage_sc: stage_buf(),
         in_ring: FxRing::with_capacity(RING_CAP),
         out_ring: FxRing::with_capacity(RING_CAP),
@@ -4442,12 +4485,11 @@ fn open_v3(
         RtParts {
             spec: (path.to_path_buf(), VstKind::V3),
             backend: Backend::V3(RtBackend(runner)),
-            hostbuf: None,
+            v2_bufs: None,
             params_obj: None,
             v3_bufs: Some(bufs),
             control: Some(control),
             live_editor,
-            out_channels: out_ch,
             sc_channels: sc_ch,
             // v60 gap CLOSED in v66: programs ride IUnitInfo + the
             // program-change parameter (wired via the mirror below).
@@ -4540,7 +4582,7 @@ fn open_v2(
     saved_program: Option<usize>,
 ) -> Result<EntryCore, String> {
     use vst2::{
-        host::{HostBuffer, PluginLoader},
+        host::PluginLoader,
         plugin::{Plugin, PluginParameters},
     };
     // v33: opt-in phase trace (`SLOOPER_OPEN_TRACE=1`) — load-time work
@@ -4570,9 +4612,7 @@ fn open_v2(
     let mut inst = loader.instance().map_err(|e| format!("instance: {e}"))?;
     lap("createInstance", &mut last);
     let info = inst.get_info();
-    if info.inputs > 2 || info.outputs > 2 {
-        return Err("multi-channel plugins are not supported".into());
-    }
+    let bufs = V2Buffers::new(info.inputs, info.outputs)?;
     // effOpen (opcode 0) — THE VST2 init handshake. The vendored loader
     // never sends it, and EFFECT plugins (distortion, reverb, ...) keep
     // their audio path closed until it arrives: every VST2 effect came back
@@ -4690,7 +4730,6 @@ fn open_v2(
             }
         }
     }
-    let out_ch = info.outputs.clamp(1, 2) as usize;
     lap("handle+assemble", &mut last);
     if trace {
         eprintln!(
@@ -4704,12 +4743,11 @@ fn open_v2(
         RtParts {
             spec: (path.to_path_buf(), VstKind::V2),
             backend: Backend::V2(RtBackend(inst)),
-            hostbuf: Some(HostBuffer::new(2, 2)),
+            v2_bufs: Some(bufs),
             params_obj: Some(params_obj),
             v3_bufs: None,
             control: None,
             live_editor: None,
-            out_channels: out_ch,
             sc_channels: 0, // v261: VST2 has no standardized SC bus model
             programs,
             program0,
@@ -5134,9 +5172,7 @@ impl RtStageEntry {
                     };
                 }
             }
-            s.stage_r.copy_from_slice(&s.stage_l);
             s.stage_ol.fill(0.0);
-            s.stage_or.fill(0.0);
             // v103: adopt a control-thread range change and announce it
             // eagerly on ch0 at the block head (first block after load =
             // the "on init" burst; later diffs = the "on change" burst).
@@ -5593,18 +5629,8 @@ impl RtStageEntry {
             }
             Backend::V2(inst) => {
                 use vst2::plugin::Plugin;
-                if let Some(hb) = s.hostbuf.as_mut() {
-                    let stereo_out = s.v2_out_channels == 2;
-                    let mut ab = hb.bind(
-                        &[&s.stage_l[..], &s.stage_r[..]],
-                        &mut [&mut s.stage_ol[..], &mut s.stage_or[..]],
-                    );
-                    inst.0.process(&mut ab);
-                    if stereo_out {
-                        for i in 0..VST_BLOCK {
-                            s.stage_ol[i] = (s.stage_ol[i] + s.stage_or[i]) * 0.5;
-                        }
-                    }
+                if let Some(bufs) = s.v2_bufs.as_mut() {
+                    bufs.process(&s.stage_l, &mut s.stage_ol, |ab| inst.0.process(ab));
                 } else {
                     s.errors += 1;
                     s.stage_ol.fill(0.0);
@@ -7252,6 +7278,56 @@ mod tests {
     // both OS binaries. Linux pins run live TODAY (probe the .so, never the
     // .dll); the #[cfg(windows)] pins assert the opposite truth on Windows
     // CI (W10). One fixture, two OSes, each asserts its own semantics.
+
+    #[test]
+    fn v1561_vst2_mono_stereo_and_aux_routing() {
+        let input = [0.25; VST_BLOCK];
+        let mut output = [0.0; VST_BLOCK];
+        for (ins, outs, expected) in [(1, 1, 0.25), (2, 2, 0.5), (4, 3, 0.5)] {
+            let mut bufs = V2Buffers::new(ins, outs).unwrap();
+            bufs.process(&input, &mut output, |ab| {
+                let (inputs, mut outputs) = ab.split();
+                assert_eq!(outputs.len(), outs as usize);
+                outputs[0].copy_from_slice(&inputs[0]);
+                if outs > 1 {
+                    assert_eq!(&inputs[1], &input);
+                    outputs[1].fill(0.75);
+                }
+                if ins > 2 {
+                    assert_eq!(inputs.len(), 4);
+                    assert!(inputs.into_iter().skip(2).flatten().all(|&x| x == 0.0));
+                    outputs[2].fill(1.0);
+                }
+            });
+            assert_eq!(output, [expected; VST_BLOCK]);
+            // A plugin leaving channels unwritten must not replay the last block.
+            bufs.process(&input, &mut output, |_| {});
+            assert_eq!(output, [0.0; VST_BLOCK]);
+        }
+    }
+
+    #[test]
+    fn v1561_vst2_rejects_invalid_pin_counts_before_allocation() {
+        for (ins, outs) in [(-1, 2), (0, -1), (257, 2), (2, 257)] {
+            assert!(V2Buffers::new(ins, outs).is_err());
+        }
+    }
+
+    #[test]
+    fn v1561_vst2_multiout_renders_only_the_main_pair() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests").join("fixtures").join("v1561")
+            .join(if cfg!(windows) { "multiout.dll" } else { "multiout.so" });
+        let load = open(&path, VstKind::V2, 48_000, None).expect("eight-output VST2 opens");
+        let input = [0.0; 2 * VST_BLOCK];
+        let mut out = [0.0; 2 * VST_BLOCK];
+        let allocations = crate::testing_alloc::allocs_during(|| {
+            load.entry.process_with_midi(&input, &mut out, &[(0, [0x90, 60, 100])]);
+        });
+        assert_eq!(allocations, 0, "no RT channel allocation, even on the first note");
+        // The fixture writes 0.25, 0.5, ... 2.0 to separate channels on note-on.
+        assert!(out.iter().all(|&x| x == 0.375), "main pair only: {} .. {}", out[0], out[out.len() - 1]);
+    }
 
     /// v60 R1/R2: the w6 fixture's three factory programs must enumerate
     /// in order, and selection must round-trip through the LIVE instance.
