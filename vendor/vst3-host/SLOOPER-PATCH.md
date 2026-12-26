@@ -59,3 +59,12 @@ queues a `kTuningTypeID` expression at the SAME offset; the runner remembers the
 `note_off_all_tuned()`. Pins: `v401_rt_*` in src/vsthost.rs (fixture
 tests/fixtures/v401). On rebase to a newer upstream, check whether it grew an
 id-bearing RT note API first.
+
+## v1540 patch (card t_ab268133): editor-view probe answered once per class
+
+Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH (v1540)`).
+Upstream builds and drops an editor view on every load just to fill
+`PluginInfo::has_gui` (180-670 ms per open for Ultra). A positive answer is now
+remembered per (binary, size, mtime, class id). Pin:
+`v1540_vst3_open_creates_one_component_and_probes_the_view_once` in
+`src/vsthost.rs` (fixture `tests/fixtures/v1540`).
