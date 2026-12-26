@@ -13,6 +13,9 @@
 // silently re-breaks it — the pins then abort, loudly).
 #include <exception>
 #include <stdexcept>
+#ifdef __GLIBCXX__
+#include <cxxabi.h>
+#endif
 
 extern "C" {
 
@@ -27,6 +30,13 @@ int fg_try_call(fg_fn fn, void *ctx, char *err, int errlen) {
   try {
     fn(ctx);
     return 0;
+#ifdef __GLIBCXX__
+    // v1560: a glibc forced unwind (pthread_cancel / pthread_exit) is not an
+    // error. Swallowing it aborts the process ("FATAL: exception not
+    // rethrown"), so it passes through.
+  } catch (abi::__forced_unwind &) {
+    throw;
+#endif
   } catch (const std::exception &e) {
     const char *m = e.what();
     int i = 0;

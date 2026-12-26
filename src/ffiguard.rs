@@ -28,7 +28,8 @@
 #[cfg(not(all(windows, target_env = "gnu")))]
 pub fn guarded<R, F: FnOnce() -> R>(f: F) -> Result<R, String> {
     use std::ffi::c_void;
-    extern "C" {
+    // The block is C-unwind too: the shim rethrows a glibc forced unwind.
+    extern "C-unwind" {
         // C-unwind: a C++ throw must be able to UNWIND THROUGH the thunk
         // frame into the catch in fg_try_call. Plain extern "C" got a
         // panic_cannot_unwind guard emitted (rustc 1.99), aborting the
@@ -94,9 +95,202 @@ pub fn guarded<R>(f: impl FnOnce() -> R) -> Result<R, String> {
     Ok(f())
 }
 
+/// v1560: holds pthread cancellation off on the calling thread until dropped.
+///
+/// WHY: PipeWire-JACK stops its data loop with `pthread_cancel`. glibc runs
+/// that as a forced unwind from the next cancellation point, and a frame that
+/// catches it without rethrowing aborts the whole process ("FATAL: exception
+/// not rethrown"). Inside an audio callback such frames are the jack crate's
+/// `catch_unwind` (the measured crash) and whatever `catch (...)` a plugin
+/// library holds, neither of which we can edit. While this guard is alive the
+/// request stays pending and takes effect at the loop's next cancellation
+/// point, outside the callback. No allocation, lock or syscall.
+#[must_use]
+pub struct CancelGuard {
+    #[cfg(target_os = "linux")]
+    prior: std::ffi::c_int,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn pthread_setcancelstate(state: std::ffi::c_int, old: *mut std::ffi::c_int)
+        -> std::ffi::c_int;
+}
+
+impl CancelGuard {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            const PTHREAD_CANCEL_DISABLE: std::ffi::c_int = 1;
+            let mut prior = 0;
+            // SAFETY: changes only the calling thread's own cancel state.
+            unsafe { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &mut prior) };
+            CancelGuard { prior }
+        }
+        #[cfg(not(target_os = "linux"))]
+        CancelGuard {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores this thread's own earlier state (the guard is only
+        // ever a stack local of one callback).
+        unsafe { pthread_setcancelstate(self.prior, std::ptr::null_mut()) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ============================================================= v1560
+    // Thread cancellation. Each case runs in a CHILD (this libtest exe re-run
+    // with --exact + an env var) because the failure mode is an abort.
+    // std::thread is unusable here (its own catch_unwind eats the forced
+    // unwind), so the victim is a raw pthread.
+    #[cfg(target_os = "linux")]
+    mod cancel {
+        use super::super::*;
+        use std::ffi::{c_int, c_void};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        type Start = extern "C-unwind" fn(*mut c_void) -> *mut c_void;
+        extern "C-unwind" {
+            fn pause() -> c_int;
+            fn usleep(usec: u32) -> c_int;
+            fn pthread_create(
+                t: *mut libc::pthread_t,
+                attr: *const c_void,
+                f: Start,
+                arg: *mut c_void,
+            ) -> c_int;
+        }
+
+        static ENTERED: AtomicBool = AtomicBool::new(false);
+        static CANCEL_SENT: AtomicBool = AtomicBool::new(false);
+        static INNER_DROPPED: AtomicBool = AtomicBool::new(false);
+        static OUTER_DROPPED: AtomicBool = AtomicBool::new(false);
+        static WORK_FINISHED: AtomicBool = AtomicBool::new(false);
+        static RETURNED: AtomicBool = AtomicBool::new(false);
+
+        struct Flag(&'static AtomicBool);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        extern "C-unwind" fn in_guarded(_: *mut c_void) -> *mut c_void {
+            let _outer = Flag(&OUTER_DROPPED);
+            let _ = guarded(|| {
+                let _inner = Flag(&INNER_DROPPED);
+                ENTERED.store(true, Ordering::SeqCst);
+                loop {
+                    // SAFETY: plain cancellation point.
+                    unsafe { pause() };
+                }
+            });
+            RETURNED.store(true, Ordering::SeqCst);
+            std::ptr::null_mut()
+        }
+
+        /// The jack crate's shape: a Rust `catch_unwind` around the callback.
+        extern "C-unwind" fn in_callback(_: *mut c_void) -> *mut c_void {
+            let _ = std::panic::catch_unwind(|| {
+                let _nc = CancelGuard::new();
+                ENTERED.store(true, Ordering::SeqCst);
+                while !CANCEL_SENT.load(Ordering::SeqCst) {
+                    std::hint::spin_loop();
+                }
+                // SAFETY: a cancellation point with the request pending.
+                unsafe { usleep(1000) };
+                WORK_FINISHED.store(true, Ordering::SeqCst);
+            });
+            loop {
+                // SAFETY: the loop's own cancellation point, outside the catch.
+                unsafe { pause() };
+            }
+        }
+
+        fn cancel_and_join(f: Start) {
+            // SAFETY: a fresh thread, cancelled and joined exactly once.
+            unsafe {
+                let mut t: libc::pthread_t = std::mem::zeroed();
+                let rc = pthread_create(&mut t, std::ptr::null(), f, std::ptr::null_mut());
+                assert_eq!(rc, 0);
+                while !ENTERED.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                assert_eq!(libc::pthread_cancel(t), 0);
+                CANCEL_SENT.store(true, Ordering::SeqCst);
+                let mut ret: *mut c_void = std::ptr::null_mut();
+                assert_eq!(libc::pthread_join(t, &mut ret), 0);
+                assert_eq!(ret as isize, -1, "thread must end as PTHREAD_CANCELED");
+            }
+        }
+
+        /// Parent: re-run `name` in a child and demand a clean exit + marker.
+        /// Returns false in the child, which then runs the case itself.
+        fn ran_in_child(name: &str) -> bool {
+            if std::env::var("SLOOPER_V1560_CASE").as_deref() == Ok(name) {
+                return false;
+            }
+            let out = std::process::Command::new(std::env::current_exe().expect("harness exe"))
+                .args(["--exact", &format!("ffiguard::tests::cancel::{name}")])
+                .args(["--nocapture", "--test-threads=1"])
+                .env("SLOOPER_V1560_CASE", name)
+                .output()
+                .expect("spawn child");
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains("V1560-SURVIVED"),
+                "{name}: child died: {:?}\n{text}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            true
+        }
+
+        #[test]
+        fn v1560_cancel_inside_guarded_passes_through() {
+            if ran_in_child("v1560_cancel_inside_guarded_passes_through") {
+                return;
+            }
+            cancel_and_join(in_guarded);
+            assert!(INNER_DROPPED.load(Ordering::SeqCst), "closure frame must unwind");
+            assert!(OUTER_DROPPED.load(Ordering::SeqCst), "caller frame must unwind");
+            assert!(!RETURNED.load(Ordering::SeqCst), "guarded must not swallow the cancel");
+            println!("V1560-SURVIVED");
+        }
+
+        #[test]
+        fn v1560_cancel_guard_defers_past_a_rust_catch() {
+            if ran_in_child("v1560_cancel_guard_defers_past_a_rust_catch") {
+                return;
+            }
+            cancel_and_join(in_callback);
+            assert!(WORK_FINISHED.load(Ordering::SeqCst), "callback must run to its end");
+            println!("V1560-SURVIVED");
+        }
+    }
+
+    /// The JACK shim takes the guard before anything else in the callback.
+    #[test]
+    fn v1560_jack_process_holds_cancel_guard_first() {
+        let src = include_str!("audio/jack.rs");
+        let needle = concat!("impl ProcessHandler for ", "JackProc {");
+        let body = src.split_once(needle).expect("shim missing").1;
+        let body = body.split_once(concat!("-> ", "Control {")).expect("process missing").1;
+        let first = body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("//"))
+            .expect("empty body");
+        assert_eq!(first, "let _no_cancel = crate::ffiguard::CancelGuard::new();");
+    }
 
     #[cfg(not(all(windows, target_env = "gnu")))]
     #[link(name = "slooper_ffiguard_test", kind = "static")]
