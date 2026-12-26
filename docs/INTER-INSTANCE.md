@@ -1,5 +1,11 @@
 # Inter-instance routing graph — design (IGRAPH-0)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - The graph lists every visible JACK client as a device column, connected or not.
+> - A stale snapshot is marked **STALE** and **Refresh** stays enabled.
+> - The Windows (WASAPI) view has no **Refresh** button; it updates on device changes while open.
+
 Status: **DESIGN** — no product code in this doc's PR. Filed by feature-creator
 2026-12-08 from card `t_d39f0571`, quoting the user verbatim:
 

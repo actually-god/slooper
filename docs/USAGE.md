@@ -406,6 +406,9 @@ a Shift+wheel over a drum step no longer changes the step's velocity.
 
 ## The asset rack
 
+The arranger toolbar has an optional **Audition asset** button that previews the
+selected audio or MIDI asset. Right-click the toolbar to show it.
+
 A fresh install ships a **bundled TR-808 pack** — 24 one-shots sampled
 from a real Roland TR-808 (kicks, subs, snares, clap, hats, crash, cymbal
 ping, cowbell, congas, maracas, three toms, rimshot, clave; provenance in
@@ -476,7 +479,7 @@ on the clip). Three buttons then act on the selected asset:
 - **Move**: drag a placed clip along its lane (same snap); drag it **over
   the lane lines** to move it to another lane. Clips on a track in
   different lanes **add together**, and child lanes always stack additively.
-  Two clips that overlap on a track's base lane **crossfade** across the overlap
+  Two clips that overlap on the same lane **crossfade** across the overlap
   instead of hard-summing: right-click the track head → **Clip crossfade**
   picks the curve (linear, sine — the default — cosine, exp in, exp out,
   log, or one of your sampler crossfade presets). Nothing is ever replaced.
@@ -818,6 +821,9 @@ recording's own **auto** button to put it back. The button is greyed out
 when the project has only one recording.
 
 ## Piano roll
+
+The ruler above the grid has a **start marker**. Click or drag it, then press
+**Preview** or `Space` to play from there.
 
 The grid toolbar's **♫ Piano roll** opens a full-window MIDI note editor.
 **With a MIDI clip selected (or a MIDI asset picked in the rack) it opens

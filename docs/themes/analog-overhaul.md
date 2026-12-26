@@ -1,5 +1,7 @@
 # analog theme overhaul — surface audit + slice plan (v384, design card `t_45ba6e0c`)
 
+> **Now shipped.** The analog overhaul is in the bundled `analog` theme. The text below is the design record.
+
 > **DESIGN doc — docs + audit only; no theme or engine change ships with it.**
 > Implementation = card `user-feat-20261213-analog-overhaul-impl` (`t_2b68a8de`), which executes
 > the **MUST** slices of § 4 in order, one PR each.

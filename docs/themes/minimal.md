@@ -21,9 +21,9 @@ hides, and the alternate path that still reaches it.
 
 | surface | hidden / folded element | alternate path (still reaches it) |
 |---|---|---|
-| `topbar.tier` | the top bar's inline grid / REC cluster (forced to the *fold* tier at any width) | the **More…** hub carries the same controls through the same render functions |
+| `topbar.tier` | the top bar's inline grid / REC cluster (folded at any width; narrow windows still use the compact tier) | the **More…** hub carries the same controls through the same render functions |
 | `topbar.version_row` | the small `v…` line under the project name | Settings footer row `version: v… · build …` |
-| `topbar.applied_label` | the `applied: N in / M out` I/O suffix | the status strip's live idle summary |
+| `topbar.applied_label` | the `applied: N in / M out` I/O suffix | **Apply Selection** in Settings ▸ AUDIO PORTS reports the counts in the status line |
 | `hints.inline` | the parenthetical hints `(off: 1 sample)` and `(drag the ruler handles)` | the snap toggle and the loop handles themselves; the status strip echoes the state |
 | `mixer.strip_readout` | the strip's `0c/1L` clip / lane counter | the strip's `+` / `−` lane buttons (the status line names the lane count); the arrangement's own lane rows |
 | `fx.preset_label` | the plugin editor's `user preset` caption | the combo's own text; selecting a preset applies it, and Save / Delete remain |
@@ -45,7 +45,7 @@ panel by themselves. Every window stays one click away in **Windows**.
 | type | one notch larger, quieter hierarchy | `text.scale` |
 | motion | shorter fades | `animation_time` |
 
-Contrast (law 8): every tone clears 3:1 against the panel *and* window
+Contrast (law 8): text and state tones clear 3:1 against the panel *and* window
 surfaces; the measured ratios are in the theme file's header and re-computed
 by `v307_minimal_tones_clear_the_floor`.
 
@@ -53,7 +53,7 @@ by `v307_minimal_tones_clear_the_floor`.
 
 `minimal` follows the v327 FIXED-INTERACTABLES law by DEFAULT: it does not
 set `layout.scale_interactables`, and `false` is the built-in behavior —
-every mixer control keeps a constant size at a constant position (top-
+every mixer control keeps a constant size (only the gaps tighten in very short strips) (top-
 anchored in its strip/column) while a track, the mixer dock or the mix
 page resizes; only the blank space below/after the controls flexes. A
 theme that wants the pre-v327 proportional scaling (controls grow and
@@ -111,6 +111,6 @@ out. Built-in column unchanged; the reduction holds (81 < 84)._
 
 Copy `minimal.theme.jsonc` from your themes folder (the app keeps a reference
 copy next to `theme_schema.jsonc`), rename it `<your-id>.theme.jsonc`, change a
-few lines, then **Settings ▸ GUI ▸ reload themes**. Edits to the reference
+few lines, then **Settings ▸ GUI ▸ reload** (next to **ui theme**). Edits to the reference
 copy itself change nothing — `minimal` always loads from the copy embedded in
 the binary.
