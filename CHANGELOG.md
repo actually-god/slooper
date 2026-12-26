@@ -184,9 +184,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   audio block is still running, for instance while a plugin is slow to answer.
 - **Long pop-up menus scroll.** A menu or submenu taller than the window, such
   as **move to** with many folders, now stays on screen and gets a scrollbar.
-- **No more dark gaps in the Parametric EQ spectrum.** On a graph wider than
-  720 px, every few bars stayed empty. Those bars now read between the
-  neighbouring analyser bands.
+- **The Parametric EQ spectrum no longer shows bright stripes or dark gaps.**
+  Bars now leave a one-pixel gap instead of overlapping. On graphs wider
+  than 720 px, bars that used to stay empty now read between neighbouring
+  analyser bands.
 - **The bar.beat position follows time sections.** After a section with its own
   tempo or time signature, the top-bar readout kept counting in the first
   section's grid and disagreed with the ruler. MCP `transport.get` and the

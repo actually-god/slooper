@@ -633,11 +633,11 @@ extern "C" fn gui_draw(
                 if up <= 0.004 {
                     continue;
                 }
-                let x0 = gx + j as f32 * pitch + 0.5;
+                // The bridge widens filled rectangles to at least 4 px,
+                // double-painting adjacent bars. A stroke keeps the 1 px gap.
+                let x = gx + (j as f32 + 0.5) * pitch;
                 let h = up * gph;
-                {
-                    (api.rect_filled)(c, x0, gy + gph - h, bar_w, h, r, g, b, 0.45);
-                }
+                (api.line)(c, x, gy + gph - h, x, gy + gph, bar_w, r, g, b, 0.45);
             }
         }
         // Legend naming the two layers, top-left inside the graph.
