@@ -153,6 +153,45 @@ pub(crate) fn floating_scroll<R>(
     out
 }
 
+/// v1490 (card t_d8d68e31): every pop-up menu and submenu body goes through
+/// this adapter, so one that is taller than the window scrolls instead of
+/// running off screen. Short menus keep their size (no bar, no gutter).
+pub(crate) fn scrolled<R>(body: impl FnOnce(&mut Ui) -> R) -> impl FnOnce(&mut Ui) -> R {
+    move |ui: &mut Ui| {
+        let frame = egui::Frame::menu(ui.style()).total_margin().sum().y;
+        // A popup only offers last frame's size (400 px on the first one):
+        // re-open the whole window height before the ScrollArea measures.
+        ui.set_max_height(ui.ctx().content_rect().height() - frame);
+        let out = floating_scroll(ui, |a| a.hscroll(false), body);
+        let view = out.inner_rect;
+        let on_bar = out.content_size.y > view.height()
+            && ui.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        view.y_range().contains(p.y)
+                            && (view.right()..=view.right() + SCROLLBAR_W).contains(&p.x)
+                    })
+            });
+        if on_bar {
+            keep_menu_open(ui);
+        }
+        out.inner
+    }
+}
+
+/// egui's close-on-click menus treat a scrollbar click like a row pick. A
+/// menu with an open submenu ignores clicks, so post a stand-in for one pass.
+fn keep_menu_open(ui: &Ui) {
+    use egui::containers::menu::MenuState;
+    let ctx = ui.ctx();
+    let menu = MenuState::from_ui(ui, |_, stack| stack.id);
+    if MenuState::is_deepest_open_sub_menu(ctx, menu) {
+        let stand_in = menu.with("scrollbar_click");
+        MenuState::mark_shown(ctx, stand_in);
+        MenuState::from_id(ctx, menu, |state| state.open_item = Some(stand_in));
+    }
+}
+
 /// Paint-only twin of the arranger's egui floating style for drawn canvases.
 /// `thumb` supplies only the along-axis extent; the caller owns scroll math.
 #[allow(clippy::too_many_arguments)]
