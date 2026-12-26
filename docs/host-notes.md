@@ -79,7 +79,8 @@ Verified-working notes (audit verdicts):
 * **Cardinal / CardinalSynth / CardinalFX / Stochas**: load and run but are
   intentionally SILENT until a patch/sequence is loaded — the unit tests
   skip them (`local_audio_test_drivable`), as silence is their correct
-  default state.
+  default state. Stochas only generates notes: pick the track that plays them
+  under **Route ▸ Plugin notes**.
 
 ## Legacy 32-bit Windows VSTs: AudioNerdz **Delay Lama** (the singing monk)
 

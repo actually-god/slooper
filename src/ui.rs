@@ -90,6 +90,7 @@ mod design_audit;
 mod main_toolbar;
 mod paint_erase;
 mod instrument_output;
+mod note_routing;
 mod save_patches;
 mod track_rename;
 mod fm_view;
@@ -27300,6 +27301,9 @@ impl App {
                     )
                 })
                 .collect(),
+            note_routes: (0..MAX_LOOPS)
+                .filter_map(|t| Some([t, self.backend.engine.note_dest(t)?]))
+                .collect(),
             // v272 (card t_caf1b643): the master channel's chain travels
             // with the project (script-only law — a Vst row can only
             // come from a future format; skipped, never published).
@@ -27798,6 +27802,7 @@ impl App {
             if dropped > 0 {
                 self.status = format!("dropped {dropped} routing edge(s) — cycle");
             }
+            self.load_note_routes(&pr.note_routes);
         }
         // v164 (card t_0c73850c): the project's EDO tuning re-publishes
         // live — the app copy follows and the atomic is republished so
@@ -28261,7 +28266,10 @@ impl App {
 
     /// Freeze the GUI timeline before handing it to either export worker.
     /// In-flight live project updates cannot overwrite the job's inputs.
-    fn capture_export_snapshot(&self) -> crate::audio::OfflineRender {
+    /// Open plugin windows are asked for their current patch first: private
+    /// copies render from it, and a sequencer's pattern is in no parameter.
+    fn capture_export_snapshot(&mut self) -> crate::audio::OfflineRender {
+        self.refresh_open_editor_patches();
         let project = crate::audio::OfflineProject {
             assets: Arc::new(self.assets.iter().map(|a| a.data.clone()).collect()),
             arr: Arc::new(self.arr.clone()),
@@ -41935,8 +41943,9 @@ fn route_hover(app: &App, t: usize) -> String {
         (false, 0) => "nowhere yet".to_string(),
         _ => route_destinations(app, t, LabelForm::Tag).collect::<Vec<_>>().join(", "),
     };
+    let notes = note_routing::hover(app, t);
     format!(
-        "route: sends to {where_} \u{b7} click to edit \u{b7} click toggles \
+        "route: sends to {where_}{notes} \u{b7} click to edit \u{b7} click toggles \
          a destination \u{b7} Shift+click turns a run on \u{b7} candidates \
          that would close a cycle are disabled \u{b7} audible next block"
     )
@@ -41945,6 +41954,7 @@ fn route_hover(app: &App, t: usize) -> String {
 /// Shared Route popup contents: None, Master, then the other tracks.
 /// The strip and column buttons open this same list.
 fn route_items(ui: &mut egui::Ui, app: &mut App, t: usize) {
+    note_routing::menu(ui, app, t);
     // v254 (§ 7 amendment): the nowhere choice — selected exactly while
     // the destination set is empty, one click clears everything. Listed
     // FIRST (§ 10: Master first among destinations; None is the absence
@@ -133026,6 +133036,7 @@ mod tests {
     include!("ui/v1640_preview_velocity_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
     include!("ui/v1660_preview_follow_tests.rs");
+    include!("ui/v1670_note_route_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
     include!("ui/v593_settings_dead_tests.rs");

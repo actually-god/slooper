@@ -357,6 +357,23 @@ pub trait StageEntry: Send + Sync {
     fn note_tuning(&self) -> bool {
         false
     }
+    /// v1670: this plugin has a note OUTPUT (sequencer, arpeggiator), so its
+    /// track can feed another track's instrument. VST3 only for now.
+    fn emits_notes(&self) -> bool {
+        false
+    }
+    /// v1670: append the notes the plugin generated for the `block_n` samples
+    /// the last `process*` call returned, as `(offset, kind, ch, key, vel)`
+    /// with kind 0 = off and 3 = on. Never grows `out` past its capacity.
+    /// True = notes were lost since the last take (flush, overflow): release
+    /// everything taken before. Audio thread only.
+    fn take_notes(&self, block_n: usize, out: &mut Vec<NoteEv>) -> bool {
+        let _ = (block_n, out);
+        false
+    }
+    /// v1670: discard generated notes not taken yet (stop, loop wrap). The
+    /// next [`Self::take_notes`] reports the loss. Audio thread only.
+    fn drop_notes(&self) {}
     /// Release delivered notes at the next plugin block head. Suppress the
     /// host panic CCs if that block contains a new note-on. Audio thread only.
     fn all_notes_off(&self);
@@ -925,6 +942,19 @@ impl StageEntry for RtStageEntry {
     }
     fn note_tuning(&self) -> bool {
         self.note_tuning
+    }
+    fn emits_notes(&self) -> bool {
+        self.emits_notes
+    }
+    fn take_notes(&self, block_n: usize, out: &mut Vec<NoteEv>) -> bool {
+        // SAFETY: audio-thread-only access to `state` (see `flush`).
+        let s = unsafe { &mut *self.state.get() };
+        let shown = s.shown();
+        s.notes.take(shown, block_n, out)
+    }
+    fn drop_notes(&self) {
+        // SAFETY: audio-thread-only access to `state` (see `flush`).
+        unsafe { &mut *self.state.get() }.notes.clear();
     }
     fn all_notes_off(&self) {
         RtStageEntry::all_notes_off(self)
@@ -3125,6 +3155,97 @@ impl V2Buffers {
     }
 }
 
+/// A generated note as the engine stages it: `(offset, kind, ch, key, vel)`.
+pub type NoteEv = (usize, u8, u8, u8, u8);
+
+/// Generated notes waiting for the audio they belong to. Allocated at open.
+const NOTE_OUT_CAP: usize = 4096;
+
+/// v1670: notes a VST3 plugin emitted, at absolute plugin sample positions.
+/// A backend block shorter than `VST_BLOCK` returns the plugin's audio late;
+/// the notes wait here so they keep the same delay instead of jittering.
+struct NotesOut {
+    rx: Option<vst3_host::plugin::OutputEventConsumer>,
+    queue: Vec<QueuedMidi>,
+    lost: bool,
+}
+
+impl NotesOut {
+    fn new(rx: Option<vst3_host::plugin::OutputEventConsumer>) -> Self {
+        let cap = if rx.is_some() { NOTE_OUT_CAP } else { 0 };
+        Self { rx, queue: Vec::with_capacity(cap), lost: false }
+    }
+
+    /// Collect what the plugin block that began at `start` emitted.
+    fn collect(&mut self, start: i64) {
+        use vst3_host::midi::PluginEventData::{NoteOff, NoteOn};
+        while let Some(e) = self.rx.as_ref().and_then(|rx| rx.pop()) {
+            let (on, ch, key, vel) = match e.data {
+                NoteOn { channel, pitch, velocity, .. } => (velocity > 0.0, channel, pitch, velocity),
+                NoteOff { channel, pitch, .. } => (false, channel, pitch, 0.0),
+                _ => continue,
+            };
+            if !(0..16).contains(&ch) || !(0..128).contains(&key) {
+                continue;
+            }
+            let (ch, key) = (ch as u8, key as u8);
+            let mut pos = start + e.sample_offset.clamp(0, VST_BLOCK as i32 - 1) as i64;
+            // Staging puts offs before ons at one sample: an off that ends a
+            // zero-length note must land after its on, or the note hangs.
+            let same = |q: &&QueuedMidi| q.pos >= pos;
+            if !on && self.queue.iter().rev().take_while(same).any(|q| q.m[..2] == [0x90 | ch, key]) {
+                pos += 1;
+            }
+            if self.queue.len() == NOTE_OUT_CAP {
+                self.clear();
+            }
+            let m = if on {
+                [0x90 | ch, key, (vel * 127.0).round().clamp(1.0, 127.0) as u8]
+            } else {
+                [0x80 | ch, key, 0]
+            };
+            self.queue.push(QueuedMidi::new(m, pos));
+        }
+    }
+
+    /// Forget everything queued; the next take reports the loss.
+    fn clear(&mut self) {
+        while self.rx.as_ref().and_then(|rx| rx.pop()).is_some() {}
+        self.queue.clear();
+        self.lost = true;
+    }
+
+    /// Before a new call: notes of the previous one that nobody took.
+    fn drop_untaken(&mut self, shown: i64) {
+        let had = self.queue.len();
+        self.queue.retain(|q| q.pos >= shown);
+        self.lost |= self.queue.len() != had;
+    }
+
+    /// `shown` = plugin samples returned to the engine so far, the last
+    /// `block_n` of them by the current call.
+    fn take(&mut self, shown: i64, block_n: usize, out: &mut Vec<NoteEv>) -> bool {
+        let first = shown - block_n as i64;
+        self.queue.retain(|q| {
+            if q.pos >= shown || out.len() == out.capacity() {
+                return true;
+            }
+            let kind = if q.note_on() { 3 } else { 0 };
+            out.push(((q.pos - first).max(0) as usize, kind, q.m[0] & 15, q.m[1], q.m[2]));
+            false
+        });
+        out.sort_unstable();
+        std::mem::take(&mut self.lost)
+    }
+}
+
+impl RtState {
+    /// Plugin samples handed to the engine since the last flush.
+    fn shown(&self) -> i64 {
+        self.abs_processed - self.out_ring.len() as i64
+    }
+}
+
 /// Mutable audio-thread state of a stage entry. Touched exclusively by
 /// `process`/`flush` on the audio thread; wrapped in `UnsafeCell` so the
 /// entry can live in an `Arc` shared with the engine table.
@@ -3188,6 +3309,8 @@ struct RtState {
     /// set_bend_range; the RT adopts per block — see BendMirror::seen).
     bend: BendMirror,
     errors: u32,
+    /// v1670: notes the plugin generated.
+    notes: NotesOut,
 }
 
 // --------------------------------------------------------- stage entry ---
@@ -3296,6 +3419,8 @@ pub struct EntryCore {
     /// v401 (card t_8497ae2e): the plugin advertises VST3 `kTuningTypeID`
     /// note expression (detected once at open) — see [`StageEntry::note_tuning`].
     note_tuning: bool,
+    /// v1670: VST3 with a note output bus — see [`StageEntry::emits_notes`].
+    emits_notes: bool,
     /// v710: reported processing latency (samples) — read once at open.
     latency: u32,
     /// v1580: link of the [`Teardown`] list, unused while the plugin is live.
@@ -4188,6 +4313,8 @@ struct RtParts {
     program_param: Option<usize>,
     /// v401: VST3 plugin advertises `kTuningTypeID` per-note tuning.
     note_tuning: bool,
+    /// v1670: VST3 with an event output bus: the notes it emits.
+    notes_rx: Option<vst3_host::plugin::OutputEventConsumer>,
     /// v520: VST2 only — the cell the loader's StubHost answers `getTime` from.
     v2_time: Option<Arc<V2Time>>,
     /// v710: reported processing latency in samples (see
@@ -4250,7 +4377,9 @@ fn assemble(
         ev_batch: v2_ev_batch,
         bend: BendMirror::new(bend_range.clone()),
         errors: 0,
+        notes: NotesOut::new(parts.notes_rx),
     };
+    let emits_notes = state.notes.rx.is_some();
     let sc_bus = parts.sc_channels > 0;
     let latency = parts.latency;
     EntryCore {
@@ -4275,6 +4404,7 @@ fn assemble(
         bend_range,
         bend_cell,
         note_tuning: parts.note_tuning,
+        emits_notes,
         latency,
         dead: AtomicBool::new(false),
         retired_next: AtomicPtr::new(std::ptr::null_mut()),
@@ -4536,7 +4666,11 @@ fn open_v3(
     apply_saved(&params, &descs, saved);
     if let Some(vals) = saved {
         for (k, d) in descs.iter().enumerate().take(vals.len()) {
-            if d.writable {
+            // v1670: a restored state already holds its program; selecting it
+            // again would load the factory version over the user's edits.
+            let same_program =
+                patch.is_some() && d.program_change && (params.get(k) - current[k]).abs() < 1e-6;
+            if d.writable && !same_program {
                 let _ = plugin.set_parameter(d.id, params.get(k) as f64);
             }
         }
@@ -4623,6 +4757,12 @@ fn open_v3(
     // thread before the runner takes the plugin.
     let latency = plugin.latency_samples();
     let live_editor = plugin.live_editor();
+    // v1670: taken before the runner owns the plugin. Whatever the probes
+    // above made it emit is not part of any performance.
+    let notes_rx = plugin.info().has_midi_output.then(|| plugin.output_event_handle()).flatten();
+    if let Some(rx) = &notes_rx {
+        rx.drain();
+    }
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
@@ -4646,6 +4786,7 @@ fn open_v3(
             program_param: program_param_id
                 .and_then(|pid| descs.iter().position(|d| d.id == pid)),
             note_tuning,
+            notes_rx,
             v2_time: None,
             latency,
         },
@@ -4902,6 +5043,7 @@ fn open_v2(
             program0,
             program_param: None,
             note_tuning: false,
+            notes_rx: None,
             v2_time: Some(v2_time),
             // v710: AEffect.initialDelay (the VST2 latency report).
             latency: info.initial_delay.max(0) as u32,
@@ -5208,6 +5350,7 @@ impl RtStageEntry {
         s.echo.clear();
         s.pending_midi.clear();
         s.deliver.clear();
+        s.notes.clear();
         s.midi_retries = 0;
         // v297: the queued wheel values never reached the plugin, so its
         // per-channel wheel state is unknown — drop the dedup memory.
@@ -5282,6 +5425,8 @@ impl RtStageEntry {
         let n = input.len().min(output.len());
 
         self.poll_params(s);
+        let shown = s.shown();
+        s.notes.drop_untaken(shown);
 
         // Whole-block ring moves (v16 pipeline pass): no per-sample
         // push/pop/unwrap on the audio thread anymore.
@@ -5351,6 +5496,7 @@ impl RtStageEntry {
             // the side-chain window above).
             self.apply_transport(s, s.abs_processed - (s.abs_fed - n as i64));
             self.process_block(s);
+            s.notes.collect(s.abs_processed);
             s.abs_processed += VST_BLOCK as i64;
             let got = s.stage_ol.len().min(VST_BLOCK);
             s.out_ring.push_slice(&s.stage_ol[..got]);

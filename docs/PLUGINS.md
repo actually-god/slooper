@@ -553,6 +553,27 @@ until the first real push, and the pre-first-block placeholder (tempo 0) is
 never pushed. Pins: `v520_*` (per-format fixtures `tests/fixtures/v520`, the
 w6 VST2 fixture's `getTime` observer, engine seam pins in `audio::v520_tests`).
 
+## Notes a plugin generates (v1670)
+
+A VST3 plugin with a note output can play another track's instrument: mixer
+**Route ▸ Plugin notes** (see [USAGE](USAGE.md#routing)). CLAP and VST2 note
+output is still dropped.
+
+* `StageEntry::take_notes` hands over the notes that belong to the audio the
+  last `process*` call returned, so a backend block shorter than `VST_BLOCK`
+  delays both by the same amount.
+* `audio::note_route::NoteRoutes` (audio thread, preallocated) renders each
+  source before its destination and stages the notes in the same block. It
+  remembers every note still down and releases it when the source stops
+  feeding that instrument.
+* `Engine::set_note_dest` refuses loops. Tracks that share one plugin instance
+  can still form one, so the audio thread checks instances and forwards
+  nothing around such a loop.
+* Exports run the source on a private copy opened with its last known VST3
+  state, because a pattern is in no parameter.
+
+Pins: `v1670_*`, fixture `tests/fixtures/v1670`.
+
 ---
 
 *Machine-specific install lore (what lives on the maintainer's box and its

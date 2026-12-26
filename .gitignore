@@ -13,6 +13,11 @@
 /src/slooper-*/
 /src/*.tar.gz
 /*.tar.gz
+# Same output from running makepkg in packaging/aur/.
+/packaging/aur/src/
+/packaging/aur/pkg/
+/packaging/aur/*.tar.gz
+/packaging/aur/*.log
 effects/.build/
 tests/fixtures/gnull-home/
 
