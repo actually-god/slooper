@@ -34,9 +34,9 @@ source repo. Notes about the PKGBUILD:
 - Runtime dep is the shared library `libjack.so` — satisfied by **either**
   `pipewire-jack` or the official JACK packages, so it does not force one
   implementation on you.
-- `optdepends`: `rust` (needed to compile effect and synth scripts at runtime —
-  without it the bundled effects and synths do not load either, see
-  *Optional runtime packages*) and `ffmpeg` (only for MP3/OGG export).
+- `rust` is a required dependency, installed with the package: every effect and
+  synth script, the bundled ones included, is compiled with `rustc` at runtime.
+- `optdepends`: `ffmpeg` (only for MP3/OGG export).
 
 ## Any Linux distro — prebuilt binary
 
