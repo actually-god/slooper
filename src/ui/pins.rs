@@ -170,3 +170,6 @@
 #[path = "v1350_bar1_marker_tests.rs"] mod v1350_bar1_marker_pins;
 #[path = "v1340_timepos_tests.rs"] mod v1340_timepos_pins;
 #[path = "v1380_bar1_den_tests.rs"] mod v1380_bar1_den_pins;
+
+// v1500: the master spectrum readout holds while the left button is down.
+#[path = "v1500_spectrum_hold_tests.rs"] mod v1500_spectrum_hold_pins;
