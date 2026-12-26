@@ -168,7 +168,6 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   pattern previews on a VST2, VST3 or CLAP track play through the track's own
   plugin, so they match the preset or patch loaded in its window. The first
   preview no longer stops to load a second copy of the plugin.
-
 - **Long pop-up menus scroll.** A menu or submenu taller than the window, such
   as **move to** with many folders, now stays on screen and gets a scrollbar.
 - **The bar.beat position follows time sections.** After a section with its own
