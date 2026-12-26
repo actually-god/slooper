@@ -6758,8 +6758,16 @@ impl Proc {
             }
             // v1530: a poly track's copies carry the notes, but the plugin
             // window belongs to the live instance: keep it sounding.
-            if let Some(SynthHandle::Vst(e)) = synths_cache.get(t).and_then(|s| s.as_deref()) {
-                if e.editor_open() && copies.first().is_some_and(|c| c.is_some()) {
+            // Once per block: a preview (v1520) or another strip sharing the
+            // instance may have rendered it already.
+            let live = synths_cache.get(t).and_then(|s| s.as_ref());
+            let ptr = live.map_or(0, |h| Arc::as_ptr(h) as usize);
+            if let Some(SynthHandle::Vst(e)) = live.map(|h| h.as_ref()) {
+                if e.editor_open()
+                    && copies.first().is_some_and(|c| c.is_some())
+                    && own.iter().all(|(p, _)| *p != ptr)
+                {
+                    own.push((ptr, t));
                     sil.clear();
                     sil.resize(block_n, 0.0);
                     mono2.clear();
@@ -7511,7 +7519,7 @@ fn new_proc(
         poly_cache_gen: engine.poly_gen(),
         sil: Vec::new(),
         evq: Vec::new(),
-        own: Vec::new(),
+        own: Vec::with_capacity(MAX_LOOPS),
         owner: [0xFFu8; MAX_LOOPS],
         // v32: seeded like every other per-block buffer — the port reader
         // pushes into `live_ev` on the FIRST message the app ever sees.
@@ -21015,6 +21023,7 @@ mod v1530_tests {
     /// A chain plugin that sounds on its own, like a preview button.
     struct Preview {
         open: AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
     }
     impl crate::vsthost::StageEntry for Preview {
         fn name(&self) -> &str {
@@ -21051,6 +21060,7 @@ mod v1530_tests {
         fn set_param(&self, _i: usize, _v: f32) {}
         fn set_param_rt(&self, _i: usize, _v: f32) {}
         fn process(&self, _i: &[f32], o: &mut [f32]) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
             o.fill(0.25);
         }
         fn process_with_midi(&self, i: &[f32], o: &mut [f32], _e: &[(usize, [u8; 3])]) {
@@ -21066,7 +21076,7 @@ mod v1530_tests {
     #[test]
     fn v1530_open_plugin_window_is_heard_with_the_transport_stopped() {
         let e = Engine::new();
-        let preview = Arc::new(Preview { open: AtomicBool::new(false) });
+        let preview = Arc::new(Preview { open: AtomicBool::new(false), calls: Default::default() });
         e.set_track_fx(0, TrackFx { slots: Arc::new(vec![FxSlot::vst(preview.clone())]) });
         let mut p = v117_proc(&e);
         let mut peak = || {
@@ -21089,7 +21099,7 @@ mod v1530_tests {
     /// the transport stopped, also when a poly track's copies carry the notes.
     #[test]
     fn v1530_open_instrument_window_is_heard_on_mono_and_poly_tracks() {
-        let preview = |open| Arc::new(Preview { open: AtomicBool::new(open) });
+        let preview = |open| Arc::new(Preview { open: AtomicBool::new(open), calls: Default::default() });
         for poly in [false, true] {
             let e = Engine::new();
             let live = preview(true);
@@ -21107,6 +21117,36 @@ mod v1530_tests {
             // track, plus the live instance behind the window.
             let want = if poly { 0.4 } else { 0.2 };
             assert!(peak > want, "poly={poly}: live instance heard, peak {peak}");
+        }
+    }
+
+    /// One block of audio is one process call: a poly track's preview renders
+    /// the live instance in the main pass, so its open window must not run it
+    /// again, and neither must a second strip bound to the same instance.
+    #[test]
+    fn v1530_open_window_processes_the_live_instance_once_per_block() {
+        for (preview, shared) in [(true, false), (false, true), (false, false)] {
+            let e = Engine::new();
+            let live = Arc::new(Preview { open: AtomicBool::new(true), calls: Default::default() });
+            let copy = Arc::new(Preview { open: AtomicBool::new(false), calls: Default::default() });
+            let handle = Arc::new(SynthHandle::Vst(live.clone()));
+            e.set_track_synth(0, Some(handle.clone()));
+            e.set_track_poly(0, true, vec![Some(Arc::new(SynthHandle::Vst(copy.clone())))]);
+            if shared {
+                e.set_track_synth(1, Some(handle));
+            }
+            let mut p = v117_proc(&e);
+            if preview {
+                e.play_audition(0, vec![(0, 3, 0, 60, 100)].into(), None);
+            }
+            v117_run_blocks(&mut p, 1024, 256);
+            let blocks = copy.calls.load(Ordering::Relaxed);
+            assert!(blocks > 0);
+            assert_eq!(
+                live.calls.load(Ordering::Relaxed),
+                blocks,
+                "preview={preview} shared={shared}"
+            );
         }
     }
 }
