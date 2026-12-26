@@ -161,6 +161,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Previews of plugin instruments use the loaded sound.** Piano roll keys and
+  pattern previews on a VST2, VST3 or CLAP track play through the track's own
+  plugin, so they match the preset or patch loaded in its window. The first
+  preview no longer stops to load a second copy of the plugin.
+
 - **The bar.beat position follows time sections.** After a section with its own
   tempo or time signature, the top-bar readout kept counting in the first
   section's grid and disagreed with the ruler. MCP `transport.get` and the

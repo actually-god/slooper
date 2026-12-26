@@ -171,3 +171,18 @@ fn v1520_shared_poly_preview_processes_the_instance_once() {
     assert_eq!(r.take()[0], vec![V1520_OFF]);
     r.assert_sounding(&[], "released");
 }
+
+/// With the transport stopped, a released preview keeps its plugin's release
+/// tail: the stopped-transport sweep must not panic the instance.
+#[test]
+fn v1520_released_preview_is_not_swept_on_a_stopped_transport() {
+    let mut r = v1313_rig();
+    r.e.set_midi_assets(Arc::new(Vec::new()));
+    r.e.play_audition(0, v1520_hold(60), None);
+    r.run(&[]);
+    r.e.stop_audition();
+    for _ in 0..3 {
+        r.run(&[]);
+    }
+    assert_eq!(r.synth[0].panics.load(Ordering::Relaxed), 0);
+}
