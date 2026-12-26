@@ -16059,13 +16059,15 @@ impl App {
                     };
                     let (r2, sresp) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width().max(150.0), h),
-                        Sense::click(),
+                        Sense::click_and_drag(),
                     );
                     // v276 (card t_b79d33a3): hold-click inspect — arm the
                     // probe while the primary button is held (egui
                     // interaction memory persists across eventless frames;
                     // widget-gone clears it too), reaped every frame. The
                     // hover echo YIELDS to the readout while armed.
+                    // v1500: drag sense too — a click-only press is dropped
+                    // after 0.8 s or 6 px, long before release.
                     self.spec_probe = if sresp.is_pointer_button_down_on() {
                         sresp.interact_pointer_pos()
                     } else {
@@ -16093,7 +16095,7 @@ impl App {
             let h = (ui.available_height() - 8.0).max(46.0);
             let (r2, sresp) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width().max(150.0), h),
-                Sense::click(),
+                Sense::click_and_drag(),
             );
             // v276 (card t_b79d33a3): hold-click inspect — the
             // SAME arm/reap law as the wide site (ONE overlay,
