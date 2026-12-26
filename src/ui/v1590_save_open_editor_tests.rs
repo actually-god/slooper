@@ -121,9 +121,12 @@ fn v1590_save_with_the_editor_open_keeps_a_silent_patch_change() {
 
     // A plugin that refuses keeps its last known patch, and the save says so.
     unsafe { set_bank(-1) };
-    app.do_save("v1590");
-    assert!(app.status.starts_with("saved project"), "{}", app.status);
-    assert!(app.status.contains("last known patch"), "{}", app.status);
+    let reply = crate::mcp::testkit::structured(&mut app, "project.save", serde_json::json!({}));
+    let status = reply["status"].as_str().unwrap();
+    assert!(status.starts_with("MCP: saved project"), "{status}");
+    assert!(status.contains("last known patch"), "{status}");
+    assert!(status.contains(app.vst_editors[&0].identity()), "{status}");
+    assert!(status.contains(app.fx_vst_editors[&(0, 0)].identity()), "{status}");
     let saved = crate::project::load(&file).expect("project reads back");
     assert_eq!(bank(saved.track_synth_states[0].as_deref()), 9);
     assert_eq!(bank(chain_state(&saved.tracks[0].chain[0])), 9);

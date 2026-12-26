@@ -427,11 +427,8 @@ fn project_save(app: &mut App, args: &Value) -> ToolResult {
             path.display()
         ))
     })?;
-    // Keep what the save said after the path (v1590: a plugin window that
-    // did not answer), so the agent sees it too.
-    let shown = path.display().to_string();
-    let note = app.status.split_once(&shown).map_or("", |(_, note)| note).to_string();
-    app.status = format!("MCP: saved project \u{201c}{name}\u{201d} \u{b7} {shown}{note}");
+    // Preserve the file path and any plugin snapshot warning from do_save_now.
+    app.status.insert_str(0, "MCP: ");
     Ok(json!({
         "name": pr.name,
         "path": path.to_string_lossy(),

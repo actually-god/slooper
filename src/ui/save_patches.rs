@@ -43,8 +43,8 @@ impl App {
             return String::new();
         }
         format!(
-            " \u{b7} {}: no current patch from the plugin, so its last known patch was \
-             saved. Save again to include newer changes",
+            " \u{b7} {}: could not get a current patch. The file keeps the last known patch \
+             if available. Save again to include newer changes",
             stale.join(", ")
         )
     }

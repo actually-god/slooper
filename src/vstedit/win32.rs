@@ -2100,7 +2100,7 @@ impl Editor3 {
 
     /// Harvest on close and on save (v1590) even if the live snapshot
     /// already ran (v221). The sounding instance keeps its state; this only
-    /// persists it. False when the plugin refused and an older state stands.
+    /// persists it. False when the plugin refused to supply its state.
     fn harvest(&mut self) -> bool {
         if Arc::strong_count(&self.entry) == 1 {
             return true; // the instance is gone from the project
@@ -2124,9 +2124,7 @@ impl Editor3 {
                     if self.dbg {
                         eprintln!("[vstedit3] {}: save_state failed: {e}", self.title);
                     }
-                    // Preserve the last live snapshot. A plugin that never
-                    // had a state has nothing to go stale.
-                    return crate::vsthost::StageEntry::chunk(&*self.entry).is_none();
+                    return false; // keep any previous chunk, report even a first-save refusal
                 }
             };
             self.entry.set_chunk(bytes.clone());
