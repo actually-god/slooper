@@ -59,6 +59,11 @@ use std::time::{Duration, Instant};
 use crate::vsthost::Vst2Handle;
 use super::ClapEditorReq;
 
+/// v1521: replaces a blank cursor over an editor (see the module docs).
+#[path = "x11_cursor.rs"]
+mod cursor;
+use cursor::CursorGuard;
+
 // ------------------------------------------------------------------ xlib FFI
 #[repr(C)]
 struct Display {
@@ -975,6 +980,7 @@ struct Editor {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    cursor: CursorGuard,
 }
 
 /// Create the container, map it, and dispatch `effEditOpen` — all on the
@@ -1057,6 +1063,7 @@ unsafe fn make_editor(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        cursor: CursorGuard::new(),
     })
 }
 
@@ -1136,6 +1143,7 @@ impl Editor {
                         self.teardown(false);
                         return;
                     }
+                    self.cursor.tick(self.d, self.win);
                     // v0.11 R1b: the user dragged the editor frame (or the
                     // WM auto-maximised it). Route that through the plugin:
                     // VST2.4 editors with effEditCanSizeWindow take it as
@@ -1447,6 +1455,7 @@ struct Editor3 {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    cursor: CursorGuard,
     /// v20/v221: harvest gate — sticky "the user demonstrably edited
     /// through this window" verdict (performEdit reached us, the plugin
     /// raised restartComponent, a model-sync diff, host injection) gating
@@ -1671,6 +1680,7 @@ unsafe fn make_editor3(
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        cursor: CursorGuard::new(),
         harvest: super::HarvestGate::new(),
         sync: Instant::now(),
     })
@@ -1783,6 +1793,7 @@ impl Editor3 {
                         self.teardown(false);
                         return;
                     }
+                    self.cursor.tick(self.d, self.win);
                     // The VST3 message pump: this IS the editor's idle
                     // service (timers + registered X fds), and the edit
                     // drain is the slider path back into the cells.
@@ -2062,6 +2073,7 @@ struct EditorClap {
     created: Instant,
     house: Instant,
     dead_ticks: u32,
+    cursor: CursorGuard,
 }
 
 /// Size a BARE container, then run the CLAP gui handshake ON the live
@@ -2144,6 +2156,7 @@ unsafe fn make_editor_clap(req: ClapEditorReq, shared: Shared) -> Option<EditorC
         created: Instant::now(),
         house: Instant::now(),
         dead_ticks: 0,
+        cursor: CursorGuard::new(),
     };
     let (parented, shown, can) = {
         let _loader = crate::vsthost::vst_loader_lock();
@@ -2262,6 +2275,7 @@ impl EditorClap {
                         self.teardown(false);
                         return;
                     }
+                    self.cursor.tick(self.d, self.win);
                     // clap_host_gui requests (thread-safe sink, drained
                     // here on the GUI thread — see claphost::GuiSlot).
                     let c = self.slot.gui.closed.swap(0, Ordering::SeqCst);
