@@ -168,6 +168,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   read its name and type, and built a throwaway editor view; a plugin that has
   an editor is now asked only on its first open. The time the plugin spends
   creating itself is unchanged.
+- **The pointer stays visible over plugin editors.** On Linux, an editor run
+  through yabridge (seen with Analog Lab V) could leave the mouse pointer
+  invisible. slooper now shows the arrow there. Cursor shapes a plugin sets
+  itself are kept, and so is a pointer hidden while you drag a knob.
 - **The master spectrum readout stays while you hold the button.** The
   frequency and level readout vanished after about a second, or as soon as the
   pointer moved. It now follows the pointer until you let go.
