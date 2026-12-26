@@ -60,3 +60,15 @@ fn v1630_roll_closed_during_the_minimum_leaves_no_stuck_note() {
     frame(&mut app, &ctx, vec![]);
     assert_eq!(v1630_heard(&mut pump, &entry), [0x90, 0x80], "{}", app.status);
 }
+
+/// The same coalesced click placing a note in the grid.
+#[test]
+fn v1630_one_frame_grid_click_sends_one_note_on_and_off() {
+    let (mut app, ctx, entry, key, mut pump) = v1630_app("v1630-grid");
+    let p = key + egui::vec2(200.0, 0.0);
+    frame(&mut app, &ctx, vec![moved(p)]);
+    v1630_click(&mut app, &ctx, p);
+    assert_eq!(app.piano_roll.as_ref().unwrap().pat.notes.len(), 1, "{}", app.status);
+    assert_eq!(app.roll_hold, None, "{}", app.status);
+    assert_eq!(v1630_heard(&mut pump, &entry), [0x90, 0x80], "{}", app.status);
+}
