@@ -864,6 +864,8 @@ new asset:
   headless voice, it never starts the transport, never feeds the track's
   live synth, and goes silent the moment you release (or stop the
   playback preview) — no stuck notes, ever.
+  A note you place, paint, click or drag previews at its own velocity; the
+  piano keys at the left of the roll play at 100.
 - The roll's icon row carries **Quantize notes** (snap every note start onto
   the NEAREST quantize grid line — ties round up — and each length to the
   nearest step, never below one step). The controls row below it carries

@@ -18543,7 +18543,8 @@ impl App {
         Some(Arc::from(buf))
     }
 
-    /// Audition the pitch of a placed note through the held-key preview path.
+    /// A piano key: no note behind it, so it sounds at velocity 100.
+    #[cfg(test)]
     fn audition_note(&mut self, note: u8) {
         self.roll_key_hold(note.min(127));
     }
@@ -18551,11 +18552,17 @@ impl App {
     /// Start a private audition voice with a note-on and no note-off.
     /// The owning surface releases it: `roll_pass` on button-up or
     /// `sampler_map_inline` after the key-up tail.
+    #[cfg(test)]
     fn roll_key_hold(&mut self, note: u8) {
         self.roll_key_hold_on(note, self.preview_route());
     }
 
     fn roll_key_hold_on(&mut self, note: u8, route: Vec<usize>) {
+        self.roll_key_hold_at(note, 100, route);
+    }
+
+    /// v1640: hold `note` at `vel` (a roll note previews at its own).
+    fn roll_key_hold_at(&mut self, note: u8, vel: u8, route: Vec<usize>) {
         if self.roll_hold == Some(note) {
             return; // same pitch already held
         }
@@ -18569,7 +18576,7 @@ impl App {
             self.backend.engine.stop_audition();
         }
         self.roll_hold = Some(note);
-        let ev: Vec<crate::audio::MidiEv> = vec![(0, 3, 0, note, 100)];
+        let ev: Vec<crate::audio::MidiEv> = vec![(0, 3, 0, note, vel)];
         if !route.is_empty() {
             // v96 (sc-2): held note on EVERY routed track, so source and
             // target sustain together.
@@ -19066,10 +19073,11 @@ impl App {
         let mut clear = false;
         let mut preview = false;
         let mut stop_preview = false;
-        let mut audition: Option<u8> = None;
+        // (pitch, velocity) to hold.
+        let mut audition: Option<(u8, u8)> = None;
         // Preview fires when a NEW note lands (pointer released after a
         // fresh draw) — immediate audible feedback while composing.
-        let mut placed: Option<u8> = None;
+        let mut placed: Option<(u8, u8)> = None;
         // v105 (pb-3): a curve edit's echo survives the audition echo
         // (placed pattern, v38 R6: WHAT happened AND what you're hearing).
         let mut curve_echo: Option<String> = None;
@@ -19619,14 +19627,14 @@ impl App {
         }
         // A key in the piano strip was clicked: play it (deferred — the
         // renderer needs &mut self, which the window closure holds open).
-        if let Some(n) = audition {
-            self.audition_note(n);
+        if let Some((n, vel)) = audition {
+            self.roll_key_hold_at(n, vel, self.preview_route());
         }
-        if let Some(n) = placed {
+        if let Some((n, vel)) = placed {
             // v386: a paint stroke's own echo ("paint: drag along a row…" /
             // "painting C4 · 5 note(s)") must survive the audition line.
             let paint_echo = self.status.starts_with("paint").then(|| self.status.to_string());
-            self.audition_note(n);
+            self.roll_key_hold_at(n, vel, self.preview_route());
             if let Some(e) = paint_echo {
                 self.status = e;
             } else {
@@ -19750,8 +19758,8 @@ impl App {
         clear: &mut bool,
         preview: &mut bool,
         stop_preview: &mut bool,
-        audition: &mut Option<u8>,
-        placed: &mut Option<u8>,
+        audition: &mut Option<(u8, u8)>,
+        placed: &mut Option<(u8, u8)>,
         curve_echo: &mut Option<String>,
     ) {
         self.roll_painted = true; // v650: the body is on screen this frame
@@ -19807,8 +19815,8 @@ impl App {
         clear: &mut bool,
         preview: &mut bool,
         stop_preview: &mut bool,
-        audition: &mut Option<u8>,
-        placed: &mut Option<u8>,
+        audition: &mut Option<(u8, u8)>,
+        placed: &mut Option<(u8, u8)>,
         curve_echo: &mut Option<String>,
     ) {
         let marker_meter = roll_meter.unwrap_or(RollMeter::FOUR_FOUR);
@@ -21816,7 +21824,7 @@ impl App {
                         }
                         if laid > 0 {
                             roll.changed = true;
-                            *placed = Some(row);
+                            *placed = Some((row, roll.new_vel));
                         }
                         self.status = format!(
                             "paint: drag along a row \u{b7} release to finish \u{b7} {} ({})",
@@ -21896,7 +21904,7 @@ impl App {
                                 // its pitch (ends with the
                                 // button). Resizing via end caps stays
                                 // silent — editing length is not playing.
-                                *audition = Some(roll.pat.notes[idx].note);
+                                *audition = Some((roll.pat.notes[idx].note, roll.pat.notes[idx].vel));
                             }
                         }
                         roll.changed = true;
@@ -21926,7 +21934,7 @@ impl App {
                                 fresh: true,
                             };
                             // Placement feedback: hear the note now.
-                            *placed = Some(row);
+                            *placed = Some((row, roll.new_vel));
                             // v38 R6: …and see it land.
                             self.status = format!(
                                 "placed {nm} \u{b7} drag for length \u{b7} release to keep",
@@ -21983,7 +21991,7 @@ impl App {
                             };
                             if laid > 0 {
                                 roll.changed = true;
-                                *placed = Some(row);
+                                *placed = Some((row, roll.new_vel));
                             }
                             self.status = format!(
                                 "painting {} \u{b7} {} note(s) \u{b7} release to finish",
@@ -22084,7 +22092,7 @@ impl App {
                             // audition follows the pointer (same-pitch
                             // calls no-op inside `roll_key_hold`).
                             if let Some(nn) = roll.pat.notes.get(idx) {
-                                *audition = Some(nn.note);
+                                *audition = Some((nn.note, nn.vel));
                             }
                             roll.changed = true;
                         }
@@ -22397,7 +22405,7 @@ impl App {
                         total += laid;
                         if laid > 0 {
                             roll.changed = true;
-                            *placed = Some(row);
+                            *placed = Some((row, roll.new_vel));
                         }
                     }
                     // v1005: ONE builder, shared with the watchdog's
@@ -22621,7 +22629,7 @@ impl App {
                 && pt.y <= grid_bot
                 && strip_press
             {
-                *audition = Some((row_at(pt.y).clamp(0, 127)) as u8);
+                *audition = Some((row_at(pt.y).clamp(0, 127) as u8, 100));
             }
         }
         if let Some(ic) = hover_icon {
@@ -132986,6 +132994,7 @@ mod tests {
     // v670: Ctrl+A / Escape select matrix.
     include!("ui/v670_select_keys_tests.rs");
     include!("ui/v1307_preview_selection_tests.rs");
+    include!("ui/v1640_preview_velocity_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
