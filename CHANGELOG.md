@@ -168,6 +168,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Quick clicks in the piano roll are heard.** A key or note clicked faster
+  than one audio buffer could reach the instrument as nothing at all. A click
+  now sounds for at least 100 ms.
 - **Saving keeps what you changed in an open VST3 window.** Some plugins do not
   report every change to the host, for instance a cable added in Cardinal, so a
   project or track template saved with the window open kept the older patch. A

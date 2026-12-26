@@ -66,7 +66,8 @@ fn v1640_route(tag: &str, route: Vec<usize>) {
         for _ in 0..40 {
             frame(app, &ctx, vec![]); // never a double-click with the next press
         }
-        assert_eq!(v1640_voices(app), [], "{tag}: {what}: released");
+        // v1630: the audio thread ends a released click itself.
+        assert!(!app.backend.engine.audition_active(), "{tag}: {what}: released");
     };
 
     gesture(&mut app, c.min.x + 20.0, &[26], 100, "piano-strip key");

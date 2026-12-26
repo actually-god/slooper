@@ -1643,6 +1643,10 @@ pub struct Engine {
     /// while"). Interactive auditions NEVER instantiate plugins anymore.
     aud_voices: std::sync::Mutex<Arc<Vec<AudVoiceReq>>>,
     aud_vid: AtomicU64,
+    /// v1630: voices up to this vid are released (see `release_audition`).
+    aud_rel: AtomicU64,
+    /// v1630: highest voice vid the RT has played for [`AUD_MIN_MS`].
+    aud_ripe: AtomicU64,
     aud_gen: AtomicU64,
     /// true while a voice pool exists / held notes ring (RT clears when
     /// drained; UI sets on every play_audition).
@@ -1675,6 +1679,15 @@ pub struct AudVoiceReq {
     pub track: usize,
     pub ev: std::sync::Arc<[MidiEv]>,
     pub inst: Option<Arc<SynthHandle>>,
+}
+
+/// v1630: shortest time a clicked key sounds. A click can be shorter than
+/// one audio block, so ending it on the UI's clock can end it unheard.
+const AUD_MIN_MS: u64 = 100;
+
+/// v1630: a held key, i.e. note-ons at sample 0 and nothing after them.
+fn aud_held_key(req: &AudVoiceReq) -> bool {
+    req.ev.iter().all(|e| e.0 == 0 && e.1 == 3)
 }
 
 /// Held (staged-but-not-yet-off) note count of a voice at cursor `cur`.
@@ -1887,6 +1900,8 @@ impl Engine {
             audio_activity: AtomicU64::new(0),
             aud_voices: std::sync::Mutex::new(Arc::new(Vec::new())),
             aud_vid: AtomicU64::new(0),
+            aud_rel: AtomicU64::new(0),
+            aud_ripe: AtomicU64::new(0),
             aud_gen: AtomicU64::new(0),
             aud_on: AtomicBool::new(false),
             aud_pos: AtomicU64::new(0),
@@ -3129,8 +3144,8 @@ impl Engine {
     /// mixes dead-centre into the master instead of a track bus. `inst:
     /// None` renders through track `t`'s LIVE synth + chain (v1520: every
     /// hosted-plugin preview). A single-event stream with NO
-    /// note-off is a HELD note: it sustains until `stop_audition` (that is
-    /// how press-and-hold works). Works with the transport stopped and
+    /// note-off is a HELD note: it sustains until `release_audition` or
+    /// `stop_audition` (that is how press-and-hold works). Works with the transport stopped and
     /// while the track's play flag is off.
     pub fn play_audition(&self, track: usize, ev: Arc<[MidiEv]>, inst: Option<Arc<SynthHandle>>) {
         // One voice per routed track, and every track can be routed.
@@ -3139,6 +3154,9 @@ impl Engine {
             return;
         }
         let mut v = (**self.aud_voices.lock().unwrap()).clone();
+        // v1630: a new start cuts what is left of a released key.
+        let released = self.aud_rel.load(Ordering::SeqCst);
+        v.retain(|r| r.vid > released);
         if v.len() >= MAX_AUD_VOICES {
             v.remove(0);
         }
@@ -3166,6 +3184,31 @@ impl Engine {
         self.aud_pos.store(0, Ordering::Relaxed);
         self.aud_gen.fetch_add(1, Ordering::SeqCst);
         self.aud_on.store(false, Ordering::Relaxed);
+    }
+
+    /// v1630: the key is up. A voice the RT has already played for
+    /// [`AUD_MIN_MS`] ends now, as in `stop_audition`. A shorter click instead
+    /// gets one note-off at that mark and rings out; the RT counts the time,
+    /// so neither a slow UI nor a closed window can lose or stretch the note.
+    /// The audition reads as inactive from here on.
+    pub fn release_audition(&self) {
+        let ripe = self.aud_ripe.load(Ordering::SeqCst);
+        if self.aud_voices.lock().unwrap().iter().all(|r| r.vid <= ripe) {
+            return self.stop_audition();
+        }
+        {
+            let mut pool = self.aud_voices.lock().unwrap();
+            if !pool.iter().all(aud_held_key) {
+                let held = pool.iter().filter(|r| aud_held_key(r)).cloned().collect();
+                *pool = Arc::new(held);
+                self.aud_gen.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        // Idle first: the RT must not report this pool drained, or the UI
+        // would retire it and cut the tail.
+        self.aud_on.store(false, Ordering::Relaxed);
+        self.aud_rel
+            .store(self.aud_vid.load(Ordering::Relaxed), Ordering::SeqCst);
     }
 
     pub fn audition_active(&self) -> bool {
@@ -9156,7 +9199,12 @@ impl Proc {
             } else if copy {
                 self.aud_iinst[req.track] = req.inst.clone();
             }
-            for &(off, kind, ch, d1, d2) in req.ev.iter() {
+            // v1630: a released key's note-offs follow its note-ons through
+            // the same row, AUD_MIN_MS after the start at the earliest.
+            let released = req.vid <= self.engine.aud_rel.load(Ordering::SeqCst) && aud_held_key(req);
+            let off_at = (self.sr as u64 * AUD_MIN_MS / 1000).max(*cur);
+            let offs = req.ev.iter().filter(|_| released).map(|e| (off_at, 0, e.2, e.3, 0));
+            for (off, kind, ch, d1, d2) in req.ev.iter().copied().chain(offs) {
                 if off >= end {
                     done = false;
                     break; // sorted: everything past is future
@@ -9199,6 +9247,9 @@ impl Proc {
                 }
             }
             *cur = end;
+            if end >= self.sr as u64 * AUD_MIN_MS / 1000 {
+                self.engine.aud_ripe.fetch_max(req.vid, Ordering::SeqCst);
+            }
             // The roll playhead follows the YOUNGEST voice (last added);
             // a retired held voice no longer advances it.
             if !was_done {
@@ -9214,7 +9265,9 @@ impl Proc {
             // pitch kept ringing on the shared copy under the new one
             // ("C sounds as Bb"). Staging is unaffected: every event is
             // behind the cursor, so nothing re-stages.
-            if aud_voice_retired(done, req.ev.as_ref(), *cur) {
+            if released && done {
+                self.aud.remove(i); // v1630: its note-offs are staged
+            } else if aud_voice_retired(done, req.ev.as_ref(), *cur) {
                 if req.inst.is_none() && req.track < MAX_LOOPS {
                     let left = aud_leftovers(req.ev.as_ref(), *cur);
                     aud_queue_release(&mut self.aud_release, req.track, &left);
@@ -16238,6 +16291,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1306_monitor_selection_tests.rs");
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
+    include!("v1630_short_click_tests.rs");
     include!("v1650_transport_tests.rs");
 }
 
