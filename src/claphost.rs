@@ -63,8 +63,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use crate::vsthost::{
-    partition_due, vst_loader_lock, BendMirror, FxRing, PresetLoadEvent, PresetLocation,
-    QueuedMidi, StageEntry, VstKind, VstParamDesc, VstParams, MIDI_QUEUE_CAP, PRESET_KIND_FILE,
+    partition_due, vst_loader_lock, BendMirror, FxRing, MidiRelease, PresetLoadEvent, PresetLocation,
+    QueuedMidi, StageEntry, VstKind, VstParamDesc, VstParams, MIDI_QUEUE_CAP, MIDI_RESET_CAP, PRESET_KIND_FILE,
     PRESET_KIND_PLUGIN, VST_BLOCK,
 };
 
@@ -2221,13 +2221,13 @@ struct RtState {
     /// re-wires drawn-curve bends; RPN0 rides the raw-MIDI arm of
     /// fill_events as plain CC events.
     bend: BendMirror,
+    release: MidiRelease,
 }
 
 const RING_CAP: usize = 64 * 1024;
-const EV_POOL_CAP: usize = 2 * 1024;
-/// v750: initial capacity of the queued/due MIDI vectors (RT-alloc-free
-/// first event block; same watermark as the VST twin's `MIDI_PREALLOC`).
-const CLAP_MIDI_PREALLOC: usize = 256;
+// Keep the normal event budget, plus room for every possible note-off
+// and controller rest when a reset joins a dense block.
+const EV_POOL_CAP: usize = 2 * 1024 + MIDI_RESET_CAP;
 
 /// v1570: input layouts past these bounds are refused at open instead of
 /// being presented wrongly. 64 ports is also what `audio_ports_signature`
@@ -2396,18 +2396,10 @@ impl ClapStageEntry {
             if pending.len() >= MIDI_QUEUE_CAP {
                 self.midi_drops.fetch_add(1, Ordering::Relaxed);
             } else {
-                pending.push(QueuedMidi { m: q, pos });
+                pending.push(QueuedMidi::new(q, pos));
             }
             true
         });
-    }
-
-    fn all_off_queue(&self, s: &mut RtState) {
-        let at = s.abs_fed;
-        for c in 0..16u8 {
-            self.queue_msg(s, [0xB0 | c, 123, 0], at);
-            self.queue_msg(s, [0xB0 | c, 120, 0], at);
-        }
     }
 
     /// Convert due queued messages + dirty params into this block's event
@@ -2443,6 +2435,7 @@ impl ClapStageEntry {
         //    kept message).
         let end = start + VST_BLOCK as i64;
         partition_due(&mut s.pending, &mut s.deliver, end);
+        s.release.prepend(&mut s.deliver, start, false);
         if s.deliver.is_empty() {
             return;
         }
@@ -2463,6 +2456,7 @@ impl ClapStageEntry {
         for k in 0..s.deliver.len() {
             let (m, pos) = (s.deliver[k].m, s.deliver[k].pos);
             let t = (pos - start).clamp(0, VST_BLOCK as i64 - 1) as u32;
+            let before = s.ev_count;
             let status = m[0] & 0xF0;
             let ch = (m[0] & 0x0F) as i16;
             match status {
@@ -2508,6 +2502,9 @@ impl ClapStageEntry {
                 // guarded by the v143_poly_at_comment_block pins.
                 0xA0 | 0xB0 | 0xC0 | 0xD0 | 0xE0 => self.push_midi(s, t, m),
                 _ => {}
+            }
+            if s.ev_count != before {
+                s.release.observe(m);
             }
         }
     }
@@ -3126,7 +3123,7 @@ impl StageEntry for ClapStageEntry {
     fn all_notes_off(&self) {
         // SAFETY: audio-thread-only (engine contract identical to VST).
         let s = unsafe { &mut *self.state.get() };
-        self.all_off_queue(s);
+        s.release.armed = true;
     }
 
     fn flush(&self) {
@@ -3264,7 +3261,7 @@ impl ClapStageEntry {
                         if pending.len() >= MIDI_QUEUE_CAP {
                             self.midi_drops.fetch_add(1, Ordering::Relaxed);
                         } else {
-                            pending.push(QueuedMidi { m, pos: bpos });
+                            pending.push(QueuedMidi::new(m, bpos));
                         }
                         true
                     });
@@ -3849,10 +3846,9 @@ fn open_inner(
             ctx: std::ptr::null_mut(),
             try_push: cb_out_try_push,
         },
-        // v750: warm to the typical burst; a block queuing more than
-        // CLAP_MIDI_PREALLOC messages still grows once (then stays grown).
-        pending: Vec::with_capacity(CLAP_MIDI_PREALLOC),
-        deliver: Vec::with_capacity(CLAP_MIDI_PREALLOC),
+        pending: Vec::with_capacity(MIDI_QUEUE_CAP),
+        deliver: Vec::with_capacity(MIDI_QUEUE_CAP + MIDI_RESET_CAP),
+        release: MidiRelease::default(),
         abs_fed: 0,
         abs_processed: 0,
         tp: None,
@@ -6029,9 +6025,9 @@ pub(crate) mod tests {
              and stably sorting its persistent fields via the single shared home"
         );
         let help = v141_fn_body(vst, "fn partition_due(");
-        let sort = format!("{}.sort_by_key", "deliver");
+        let sort = concat!("deliver.sort_unstable", "_by_key(|q| (q.pos, q.fed_order))");
         assert!(
-            help.contains(&sort),
+            help.contains(sort),
             "R5 (re-derived v242): the shared partition_due must hold the STABLE \
              position sort (equal positions keep the engine's fed order)"
         );

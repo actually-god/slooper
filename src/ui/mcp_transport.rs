@@ -427,10 +427,8 @@ fn project_save(app: &mut App, args: &Value) -> ToolResult {
             path.display()
         ))
     })?;
-    app.status = format!(
-        "MCP: saved project \u{201c}{name}\u{201d} \u{b7} {}",
-        path.display()
-    );
+    // Preserve the file path and any plugin snapshot warning from do_save_now.
+    app.status.insert_str(0, "MCP: ");
     Ok(json!({
         "name": pr.name,
         "path": path.to_string_lossy(),

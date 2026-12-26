@@ -20,6 +20,9 @@
  */
 #include <stdint.h>
 #include <string.h>
+#include "v1650_midi_observer.h"
+
+static MidiObserver midi_obs;
 
 #if defined(_WIN32)
 #define W6EXPORT __declspec(dllexport)
@@ -204,8 +207,10 @@ static void w6_process_events(void *ptr) {
     for (int i = 0; i < n; i++) {
         w6_midi_event *m = (w6_midi_event *)ev->events[i];
         /* EventType::Midi = 1 (vendored api enum). */
-        if (m && m->type == 1)
+        if (m && m->type == 1) {
             w6_note_midi(m->midi);
+            observe_midi(&midi_obs, m->midi[0], m->midi[1], m->midi[2], m->delta_frames);
+        }
     }
 }
 
@@ -215,6 +220,7 @@ static long w6_dispatch(W6AEffect *e, int opcode, int index, long value,
     (void)index;
     (void)value;
     (void)opt;
+    if (opcode >= 9016 && opcode < 9016 + OBS_LEN) return midi_obs.count[opcode - 9016];
     switch (opcode) {
     case W6OP_GetCategory:
         return 1; /* plugin::Category::Effect */
@@ -283,6 +289,7 @@ static void w6_process(W6AEffect *e, float *const *i, float *const *o,
     (void)i;
     (void)o;
     (void)f;
+    observe_midi_block_end(&midi_obs);
     g_blocks++;
     if (g_host_cb) {
         /* kVstTempoValid | kVstPpqPosValid | kVstTimeSigValid | kVstBarsValid */
@@ -324,6 +331,7 @@ W6EXPORT void *VSTPluginMain(void *host_callback) {
     g_tempo_milli = g_sig_num = g_sig_den = g_playing = g_ppq_milli = 0;
     g_null_time = g_blocks = 0;
     memset(&g_fx, 0, sizeof g_fx);
+    memset(&midi_obs, 0, sizeof midi_obs);
     /* v60: every VSTPluginMain call hands the host a FRESH plugin state,
      * like a real effect allocating a new AEffect — the program counter
      * must not carry from a previous instance of the same file (the
