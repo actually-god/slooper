@@ -195,6 +195,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **The metronome keeps clicking when its spacing widens mid-play.** Lowering
   the tempo or choosing a longer beat value used to silence it until the
   playhead caught up.
+- **A plugin that stalls the audio thread no longer drops the JACK
+  connection.** A plugin call that holds audio for more than two seconds (seen
+  with bridged plugins right after loading) was reported as "JACK server lost".
+  slooper now keeps the connection, says once that the audio thread is blocked,
+  and audio resumes when the plugin returns.
 - **Moving a file in the rack keeps the "moved" status.** If the rack's
   background refresh was still running, it could replace that line with
   "rack updated".
