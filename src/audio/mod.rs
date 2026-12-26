@@ -6238,9 +6238,10 @@ impl Proc {
                         continue;
                     }
                     for (ci, copy) in row.iter().enumerate() {
-                        if let Some(h) = copy
-                            && (ci != 0 || (self.live_notes[t] <= 0 && self.aud_held[t] <= 0 && !kept(t)))
-                        {
+                        if ci == 0 && (self.live_notes[t] > 0 || self.aud_held[t] > 0 || kept(t)) {
+                            continue;
+                        }
+                        if let Some(h) = copy {
                             h.all_off();
                             self.edo_res[t].clear_voices();
                         }
@@ -6619,11 +6620,9 @@ impl Proc {
             if !engine.poly_on(t) {
                 continue;
             }
-            let mut copies: Vec<Option<Arc<SynthHandle>>> =
-                poly_cache.get(t).cloned().unwrap_or_default();
-            if copies.is_empty() {
+            let Some(copies) = poly_cache.get(t).filter(|row| !row.is_empty()) else {
                 continue;
-            }
+            };
             // Keep script copies honest: the LIVE instance owns the
             // sliders, so push its param generation onto every copy
             // (cheap atomic pushes; VST copies resync from their own
@@ -6639,7 +6638,7 @@ impl Proc {
                     if g != poly_pg[t] {
                         let mut pv = [0.0f32; crate::synth::MAX_PARAMS];
                         live_i.read_params(&mut pv);
-                        for c in copies.iter_mut().flatten() {
+                        for c in copies.iter().flatten() {
                             if let SynthHandle::Script(ci) = c.as_ref() {
                                 for (k, v) in pv.iter().enumerate() {
                                     ci.set_param(k, *v);
@@ -6663,8 +6662,7 @@ impl Proc {
                 row.clear();
                 row.resize(block_n, 0.0);
             }
-            for (ci, copy) in copies.iter_mut().take(n_cp).enumerate() {
-                let _ = &copy;
+            for (ci, copy) in copies.iter().take(n_cp).enumerate() {
                 midi_ev.clear();
                 let mut cring = 0u64;
                 if pattern_run {

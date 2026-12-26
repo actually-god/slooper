@@ -5418,7 +5418,7 @@ impl RtStageEntry {
                 ev_pool[k] = raw;
                 // SAFETY: the fixed buffer holds >= 2 + n slots.
                 unsafe { std::ptr::write(base.add(2 + k), &mut ev_pool[k]) }
-                release.observe(q.m);;
+                release.observe(q.m);
             }
             // `ev_batch`'s prefix is layout-identical to `api::Events`
             // with the trailing pointer array enlarged to n — exactly

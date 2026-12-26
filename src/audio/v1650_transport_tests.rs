@@ -54,16 +54,21 @@ fn v1650_song(entry: Arc<dyn crate::vsthost::StageEntry>, notes: &[(u32, u8)], c
     e
 }
 
-fn v1650_check_transport(kind: crate::vsthost::VstKind) {
-    const N: usize = 256; // two backend callbacks per plugin block
+// Use the plugin block size without a new geometry-like constant.
+fn v1650_check_transport(kind: crate::vsthost::VstKind, poly: bool) {
+    let n = crate::vsthost::VST_BLOCK / 2; // two backend callbacks per plugin block
     let entry = v1650_open(kind);
     // At 48k/120 BPM one tick is 50 samples. The destination note lands at
     // sample 350 of the plugin block, 94 samples into the SECOND callback.
     let e = v1650_song(entry.clone(), &[(0, 60), (1447, 65)], true);
+    if poly {
+        e.set_track_synth(0, None);
+        e.set_track_poly(0, true, vec![Some(Arc::new(SynthHandle::Vst(entry.clone())))]);
+    }
     let mut p = v117_proc(&e);
-    let io = V117Io { out: vec![0.0; N] };
+    let io = V117Io { out: vec![0.0; n] };
     let mut input = Vec::new();
-    let mut run = || p.process_block(N, &mut input, &io);
+    let mut run = || p.process_block(n, &mut input, &io);
     run();
     run();
     let initial = v1650_observe(&*entry);
@@ -93,17 +98,60 @@ fn v1650_check_transport(kind: crate::vsthost::VstKind) {
 #[test]
 #[ignore = "slow-tier: loads the cross-platform VST2 fixture"]
 fn v1650_vst2_transport_releases_notes() {
-    v1650_check_transport(crate::vsthost::VstKind::V2);
+    v1650_check_transport(crate::vsthost::VstKind::V2, false);
 }
 
 #[test]
 #[ignore = "slow-tier: loads the cross-platform VST3 fixture"]
 fn v1650_vst3_transport_releases_notes() {
-    v1650_check_transport(crate::vsthost::VstKind::V3);
+    v1650_check_transport(crate::vsthost::VstKind::V3, false);
 }
 
 #[test]
 #[ignore = "slow-tier: loads the cross-platform CLAP fixture"]
 fn v1650_clap_transport_releases_notes() {
-    v1650_check_transport(crate::vsthost::VstKind::Clap);
+    v1650_check_transport(crate::vsthost::VstKind::Clap, false);
+}
+
+#[test]
+#[ignore = "slow-tier: loads the cross-platform VST3 fixture"]
+fn v1650_poly_copy_transport_releases_notes() {
+    v1650_check_transport(crate::vsthost::VstKind::V3, true);
+}
+
+#[test]
+#[ignore = "slow-tier: loads the cross-platform VST2 fixture"]
+fn v1650_vst2_dense_release_is_allocation_free() {
+    let entry = v1650_open(crate::vsthost::VstKind::V2);
+    let sil = [0.0; crate::vsthost::VST_BLOCK];
+    let mut out = sil;
+    // More than the former 256-slot watermark, enough to exercise the
+    // due sort and VST2's single flexible-array processEvents call.
+    let events: Vec<_> = (0..2048usize).map(|i| {
+        (127 - i % 128, [0x90 | (i / 128) as u8, (i % 128) as u8, 100])
+    }).collect();
+    entry.process_with_midi(&sil, &mut out, &events);
+    assert_eq!(v1650_observe(&*entry)[0], 2048);
+    let h = SynthHandle::Vst(entry.clone());
+    let n = crate::testing_alloc::allocs_during(|| {
+        h.all_off();
+        entry.process_with_midi(&sil, &mut out, &[(0, [0x90, 60, 100])]);
+    });
+    let observed = v1650_observe(&*entry);
+    assert_eq!([observed[0], observed[1], observed[2], n as u32], [2049, 2048, 0, 0]);
+    assert_eq!(entry.midi_drops(), 0);
+}
+
+#[test]
+#[ignore = "slow-tier: loads the cross-platform CLAP fixture"]
+fn v1650_flush_discards_undelivered_note_without_releasing_it() {
+    let entry = v1650_open(crate::vsthost::VstKind::Clap);
+    let sil = [0.0; crate::vsthost::VST_BLOCK];
+    let mut out = sil;
+    entry.process_with_midi(&sil[..64], &mut out[..64], &[(0, [0x90, 60, 100])]);
+    let h = SynthHandle::Vst(entry.clone());
+    h.all_off();
+    entry.process_with_midi(&sil, &mut out, &[(0, [0x90, 65, 100])]);
+    let observed = v1650_observe(&*entry);
+    assert_eq!([observed[0], observed[1], observed[2], observed[3], observed[4]], [1, 0, 0, 0, 0]);
 }

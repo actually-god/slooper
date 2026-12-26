@@ -591,7 +591,6 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("ui.rs", "const PAN_WHEEL_LINE: f32 = 80.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)
     ("vsthost.rs", "const RING_CAP: usize = 1 << 16;", 1), // non-UI file vsthost.rs: ABI/plumbing const
     ("vsthost.rs", "const MAX_PINS: i32 = 256;", 1), // v1561 (t_550a3711): VST2 AEffect channel allocation bound, not geometry
-    ("vsthost.rs", "const MIDI_DELIVER_CAP: usize = MIDI_QUEUE_CAP + MIDI_RESET_CAP;", 1), // v1650: open-time MIDI queue bound, not geometry
     ("vsthost.rs", "pub(crate) const MIDI_RESET_CAP: usize = 16 * (128 + 5) + 1;", 1), // v1650: maximum transport release burst, not geometry
     ("claphost.rs", "const RING_CAP: usize = 64 * 1024;", 1), // non-UI file claphost.rs: ABI/plumbing const
     ("ui.rs", "const RULER_HANDLE_HIT: f32 = 8.0;", 1), // v540 final home: single const declaration, ui.rs-local lane/zoom/roll geometry (confirmed, no further migration owed)

@@ -169,6 +169,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   Cardinal crashed on its first block. Every input a plugin declares now gets
   its full channel count, silent where slooper has nothing to feed. Cardinal
   itself stays silent until you load a patch.
+- **Plugin notes survive a playhead jump.** Seeking releases the previous
+  notes without silencing notes that start at the destination. Stop sends
+  note-offs to VST2, VST3 and CLAP instruments so held notes don't get stuck.
 - **VST3 plugins open faster.** Each open loaded the plugin a second time to
   read its name and type, and built a throwaway editor view; a plugin that has
   an editor is now asked only on its first open. The time the plugin spends
