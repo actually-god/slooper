@@ -3,8 +3,8 @@
 // two neighbouring bands instead of staying empty. Pins drive the real editor
 // window through `ui_root`.
 
-/// (graph rect, [pre bars, post bars] as bar x -> height).
-type V1510Frame = (egui::Rect, [Vec<(f32, f32)>; 2]);
+/// (graph rect, [pre bars, post bars] as painted bounds and colour).
+type V1510Frame = (egui::Rect, [Vec<(egui::Rect, egui::Color32)>; 2]);
 
 fn v1510_probe(app: &mut App, ctx: &egui::Context) -> V1510Frame {
     let raw = egui::RawInput {
@@ -25,36 +25,35 @@ fn v1510_probe(app: &mut App, ctx: &egui::Context) -> V1510Frame {
             _ => None,
         })
         .expect("EQ canvas");
-    let rects: Vec<&egui::epaint::RectShape> = out
-        .shapes
-        .iter()
-        .filter(|cs| cs.clip_rect == canvas)
-        .filter_map(|cs| match &cs.shape {
-            egui::epaint::Shape::Rect(r) => Some(r),
+    let shapes = || out.shapes.iter().filter(|cs| cs.clip_rect == canvas).map(|cs| &cs.shape);
+    let graph = shapes()
+        .find_map(|shape| match shape {
+            // gx = 34 on the left, 10 px margin on the right
+            egui::Shape::Rect(r) if (r.rect.width() - (canvas.width() - 44.0)).abs() < 1.5 => Some(r.rect),
             _ => None,
         })
-        .collect();
-    let graph = rects
-        .iter()
-        // gx = 34 on the left, 10 px margin on the right
-        .find(|r| (r.rect.width() - (canvas.width() - 44.0)).abs() < 1.5)
-        .expect("graph backdrop")
-        .rect;
-    let mut bars: [Vec<(f32, f32)>; 2] = Default::default();
-    for r in rects {
-        // the two analyser layers are the 45 % fills standing on the floor
-        if !(100..=130).contains(&r.fill.a()) || (r.rect.bottom() - graph.bottom()).abs() > 0.01 {
+        .expect("graph backdrop");
+    let mut bars: [Vec<(egui::Rect, egui::Color32)>; 2] = Default::default();
+    for shape in shapes() {
+        // Measure the actual painted span, including any host minimum width.
+        let (rect, color) = match shape {
+            egui::Shape::Rect(r) => (r.rect, r.fill),
+            egui::Shape::LineSegment { points: [a, b], stroke } if a.x == b.x => {
+                (egui::Rect::from_two_pos(*a, *b).expand2(egui::vec2(stroke.width * 0.5, 0.0)), stroke.color)
+            }
+            _ => continue,
+        };
+        if !(100..=130).contains(&color.a()) || (rect.bottom() - graph.bottom()).abs() > 0.01 {
             continue;
         }
-        let post = usize::from(r.fill.r() > r.fill.g());
-        bars[post].push((r.rect.left() - graph.left(), r.rect.height()));
+        bars[usize::from(color.r() > color.g())].push((rect, color));
     }
     (graph, bars)
 }
 
 /// Open the editor, size its window, play white noise through the live
 /// instance and return the painted spectrum.
-fn v1510_noise_spectrum(tag: &str, win_w: f32) -> V1510Frame {
+fn v1510_noise_spectrum(tag: &str, win_w: f32, trim: f32) -> V1510Frame {
     let mut app = headless_app(tag);
     let ctx = egui::Context::default();
     ctx.global_style_mut(|s| s.animation_time = 0.0);
@@ -79,7 +78,11 @@ fn v1510_noise_spectrum(tag: &str, win_w: f32) -> V1510Frame {
         v1510_probe(&mut app, &ctx);
     }
     let inst = app.fx_editor.as_ref().unwrap().inst.clone();
-    let params = inst.frozen_params();
+    let mut params = inst.frozen_params();
+    params[25] = trim; // output gain; settle its slew before the first peak
+    for _ in 0..4096 {
+        unsafe { inst.call_sample(0.0, &params) };
+    }
     let mut seed = 1u32;
     for _ in 0..24_000 {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7FFF_FFFF;
@@ -103,7 +106,7 @@ fn v1510_probe_closed(app: &mut App, ctx: &egui::Context) {
 }
 
 fn v1510_check(tag: &str, win_w: f32, want_gw: std::ops::Range<f32>) {
-    let (graph, bars) = v1510_noise_spectrum(tag, win_w);
+    let (graph, bars) = v1510_noise_spectrum(tag, win_w, 1.0);
     let gw = graph.width();
     assert!(want_gw.contains(&gw), "graph width {gw}");
     let n_bars = (gw / 3.0).floor() as usize;
@@ -118,8 +121,9 @@ fn v1510_check(tag: &str, win_w: f32, want_gw: std::ops::Range<f32>) {
         .collect();
     for (name, layer) in ["pre", "post"].iter().zip(&bars) {
         let mut h = vec![0.0f32; n_bars];
-        for &(x, height) in layer {
-            h[((x - 0.5) / pitch).round() as usize] = height;
+        for &(rect, _) in layer {
+            let x = rect.left() - graph.left();
+            h[((x - 0.5) / pitch).round() as usize] = rect.height();
         }
         let holes: Vec<usize> = (0..n_bars).filter(|&j| h[j] == 0.0).collect();
         assert!(holes.is_empty(), "{name} at {gw} px: {} of {n_bars} bars empty: {holes:?}", holes.len());
@@ -148,4 +152,35 @@ fn v1510_eq_spectrum_has_no_empty_bars_at_878_px() {
 #[test]
 fn v1510_eq_spectrum_has_no_empty_bars_at_1600_px() {
     v1510_check("v1510wide", 1664.0, 1560.0..1640.0);
+}
+
+// The colour audit scans this include separately from the enclosing test module.
+#[cfg(test)]
+#[test]
+fn v1562_eq_spectrum_leaves_one_clear_column_between_bars() {
+    let (graph, layers) = v1510_noise_spectrum("v1562bars", 940.0, 0.5);
+    let count = (graph.width() / 3.0).floor() as usize;
+    assert!(count > 240);
+    let pitch = graph.width() / count as f32;
+    let colors = [
+        egui::Color32::from_rgba_unmultiplied(76, 216, 140, 114),
+        egui::Color32::from_rgba_unmultiplied(255, 168, 63, 114),
+    ];
+    for (layer, expected) in layers.iter().zip(colors) {
+        assert_eq!(layer.len(), count);
+        for (j, &(bar, color)) in layer.iter().enumerate() {
+            assert_eq!(color, expected, "bar {j}");
+            // Half a point of clear space on each side of every slot:
+            // no column can receive the same translucent colour twice.
+            let left = graph.left() + j as f32 * pitch;
+            assert!((bar.left() - left - 0.5).abs() < 0.01);
+            assert!((bar.right() - (left + pitch - 0.5)).abs() < 0.01,
+                "bar {j}: width {} on pitch {pitch}", bar.width());
+        }
+    }
+    // Flat EQ, half output: post peaks are 6.02 dB lower on the 90 dB axis.
+    for ((pre, _), (post, _)) in layers[0].iter().zip(&layers[1]) {
+        let drop_db = (pre.height() - post.height()) / graph.height() * 90.0;
+        assert!((drop_db - 6.02).abs() < 0.01, "post drop {drop_db} dB");
+    }
 }
