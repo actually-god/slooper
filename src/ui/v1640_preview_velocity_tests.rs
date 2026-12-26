@@ -1,9 +1,9 @@
-// v1610 (card t_a0eb8c54): placing, clicking and dragging a roll note
+// v1640 (card t_a0eb8c54): placing, clicking and dragging a roll note
 // previews it at the note's own velocity. Piano-strip and sampler-map keys
 // have no note behind them and stay at 100.
 
 /// (track, pitch, velocity) of every staged note-on, in track order.
-fn v1610_voices(app: &App) -> Vec<(usize, u8, u8)> {
+fn v1640_voices(app: &App) -> Vec<(usize, u8, u8)> {
     let mut v: Vec<_> = app
         .backend
         .engine
@@ -15,7 +15,7 @@ fn v1610_voices(app: &App) -> Vec<(usize, u8, u8)> {
     v
 }
 
-fn v1610_route(tag: &str, route: Vec<usize>) {
+fn v1640_route(tag: &str, route: Vec<usize>) {
     let mut app = headless_app(tag);
     app.sample_rate = 44_100; // NULL engine: audition bookkeeping only
     let ctx = egui::Context::default();
@@ -49,7 +49,7 @@ fn v1610_route(tag: &str, route: Vec<usize>) {
     let tracks = if route.is_empty() { vec![crate::audio::AUD_PV] } else { route };
     let check = |app: &App, note: u8, vel: u8, what: &str| {
         let want: Vec<_> = tracks.iter().map(|&t| (t, note, vel)).collect();
-        assert_eq!(v1610_voices(app), want, "{tag}: {what} ({})", app.status);
+        assert_eq!(v1640_voices(app), want, "{tag}: {what} ({})", app.status);
     };
     // Press at the first row, visit the rest with the button held, release.
     let mut gesture = |app: &mut App, x: f32, rows: &[i32], vel: u8, what: &str| {
@@ -65,7 +65,7 @@ fn v1610_route(tag: &str, route: Vec<usize>) {
         for _ in 0..40 {
             frame(app, &ctx, vec![]); // never a double-click with the next press
         }
-        assert_eq!(v1610_voices(app), [], "{tag}: {what}: released");
+        assert_eq!(v1640_voices(app), [], "{tag}: {what}: released");
     };
 
     gesture(&mut app, c.min.x + 20.0, &[26], 100, "piano-strip key");
@@ -81,27 +81,27 @@ fn v1610_route(tag: &str, route: Vec<usize>) {
 }
 
 #[test]
-fn v1610_note_preview_uses_note_velocity_default_route() {
-    v1610_route("v1610def", vec![]);
+fn v1640_note_preview_uses_note_velocity_default_route() {
+    v1640_route("v1640def", vec![]);
 }
 
 #[test]
-fn v1610_note_preview_uses_note_velocity_one_track() {
-    v1610_route("v1610one", vec![0]);
+fn v1640_note_preview_uses_note_velocity_one_track() {
+    v1640_route("v1640one", vec![0]);
 }
 
 #[test]
-fn v1610_note_preview_uses_note_velocity_several_tracks() {
-    v1610_route("v1610set", vec![0, 2]);
+fn v1640_note_preview_uses_note_velocity_several_tracks() {
+    v1640_route("v1640set", vec![0, 2]);
 }
 
 #[test]
-fn v1610_sampler_map_key_stays_at_100() {
-    let (mut app, ctx) = v56_open_sampler_map("v1610smap");
+fn v1640_sampler_map_key_stays_at_100() {
+    let (mut app, ctx) = v56_open_sampler_map("v1640smap");
     app.sample_rate = 44_100;
     let (kx, ky, ..) = app.smap_probe.expect("map painted");
     let p = egui::pos2(smap_note_center(kx, 12), ky + 10.0);
     frame(&mut app, &ctx, vec![moved(p)]);
     click_pt(&mut app, &ctx, p);
-    assert_eq!(v1610_voices(&app), [(0, 12, 100)], "{}", app.status);
+    assert_eq!(v1640_voices(&app), [(0, 12, 100)], "{}", app.status);
 }
