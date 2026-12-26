@@ -80,3 +80,12 @@ Upstream builds and drops an editor view on every load just to fill
 remembered per (binary, size, mtime, class id). Pin:
 `v1540_vst3_open_creates_one_component_and_probes_the_view_once` in
 `src/vsthost.rs` (fixture `tests/fixtures/v1540`).
+
+## v1580 patch (card t_1627cb0a): a loaded module stays loaded
+
+Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH (v1580)`).
+Upstream calls `ModuleExit`/`ExitDll` and unloads the library when a `Plugin`
+drops. slooper now really drops removed plugins, and it never unloads plugin
+libraries (docs/AGENT-GUIDE.md, invariant 2), so the module and the host context
+it may still point at are kept. Pins: `v1580_*` in
+`src/vsthost/v1580_teardown_tests.rs`.

@@ -94,8 +94,8 @@ pub fn register(v: &mut Vec<ToolDef>) {
         description: "Unbind a track's instrument \u{2014} the picker's \u{201c}piano \u{2014} default\u{201d} \
                       row: the track returns to the default (a MIDI-carrying track plays \
                       through its own default piano instance; a track with no MIDI clips \
-                      holds no instance). A hosted plugin instance is held and reaped on the \
-                      UI thread exactly as the GUI path does; an in-flight plugin load is \
+                      holds no instance). A hosted plugin instance is destroyed on the \
+                      plugin thread exactly as the GUI path does; an in-flight plugin load is \
                       superseded. Acks the observed post-state.",
         schema: json!({
             "type": "object",

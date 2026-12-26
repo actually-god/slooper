@@ -198,6 +198,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   pattern previews on a VST2, VST3 or CLAP track play through the track's own
   plugin, so they match the preset or patch loaded in its window. The first
   preview no longer stops to load a second copy of the plugin.
+- **Removed VST3 plugins no longer stay in memory.** Every VST3 you removed or
+  replaced was kept until slooper quit, some of them over 100 MB each. They are
+  now closed in the background, and removing a slow VST2 effect no longer
+  holds up the window.
 - **The master spectrum readout stays while you hold the button.** The
   frequency and level readout vanished after about a second, or as soon as the
   pointer moved. It now follows the pointer until you let go.

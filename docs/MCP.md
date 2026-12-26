@@ -292,7 +292,7 @@ No arguments.
 | `track` | integer \| string | yes | 0-based track index, or "master" for the MASTER OUT chain |
 
 #### `chain.remove`
-*write, destructive, not idempotent.* Remove one chain slot (the row's ✕ button seam: rebuild + persist + echo; a hosted plugin instance is held and reaped on the UI thread exactly as the GUI path does). track:"master" removes from the MASTER OUT chain.
+*write, destructive, not idempotent.* Remove one chain slot (the row's ✕ button seam: rebuild + persist + echo; a hosted plugin instance is held, then destroyed on the plugin thread exactly as the GUI path does). track:"master" removes from the MASTER OUT chain.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
@@ -319,7 +319,7 @@ Binding a synth or plugin instrument to a track was GUI-only until v315 (the "�
 | `instrument` | string | yes | script stem, plugin path/name, or `bind` string from instrument.list |
 
 #### `instrument.unbind`
-*write, destructive, idempotent.* Unbind a track's instrument — the picker's "piano — default" row: the track returns to the default (a MIDI-carrying track plays through its own default piano instance; a track with no MIDI clips holds no instance). A hosted plugin instance is held and reaped on the UI thread exactly as the GUI path does; an in-flight plugin load is superseded. Acks the observed post-state plus the pre-state under `was`; an already-unbound track acks `status:"already_unbound"`.
+*write, destructive, idempotent.* Unbind a track's instrument — the picker's "piano — default" row: the track returns to the default (a MIDI-carrying track plays through its own default piano instance; a track with no MIDI clips holds no instance). A hosted plugin instance is destroyed on the plugin thread exactly as the GUI path does; an in-flight plugin load is superseded. Acks the observed post-state plus the pre-state under `was`; an already-unbound track acks `status:"already_unbound"`.
 
 | argument | type | required | notes |
 | --- | --- | --- | --- |
