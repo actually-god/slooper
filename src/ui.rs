@@ -18752,8 +18752,8 @@ impl App {
                 return;
             }
             ev.sort_unstable();
-            // v46: through private COPIES of the tracks' instruments — an
-            // asset preview can never leave MIDI in a live synth.
+            // v1520: hosted plugins preview on the live instance, scripts
+            // on a copy; stopping releases whatever the voice still holds.
             if self.audition_tracks(&route, ev) == 0 {
                 self.status = ECHO_PREVIEW_NO_SYNTH.into();
                 return;
@@ -18816,8 +18816,7 @@ impl App {
                 } else {
                     ev.sort_unstable();
                     // v46: starting a pattern preview ends any
-                    // held key, and the pattern itself plays
-                    // through private COPIES of the instruments.
+                    // held key before the pattern's own voices start.
                     self.roll_key_release();
                     self.backend.engine.stop_audition();
                     // v296: a re-seek restarts a running preview — drop its
