@@ -291,6 +291,10 @@ pub struct Project {
     /// Save writes every track explicitly, so round-trip is byte-stable.
     #[serde(default)]
     pub track_routes: Vec<Vec<u8>>,
+    /// v1670: `[source, destination]` track pairs: the source's plugin plays
+    /// its generated notes on the destination's instrument.
+    #[serde(default)]
+    pub note_routes: Vec<[usize; 2]>,
     /// v272 (card t_caf1b643, docs/MIXER-ROUTING.md § 13): the MASTER
     /// channel's own chain — the bus every track routed to MASTER feeds
     /// post-FX (§ 13.1). Absent (every pre-v272 file) = empty chain =
@@ -570,6 +574,7 @@ mod tests {
             dirs: Vec::new(),
             sample_edits: Default::default(),
             track_routes: Vec::new(),
+            note_routes: Vec::new(),
             tracks: vec![ProjTrack {
                 h: 0.0,
                 vol: 100,
@@ -919,6 +924,7 @@ mod tests {
             sampler_maps: Vec::new(),
             sample_edits: Default::default(),
             track_routes: Vec::new(),
+            note_routes: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("slooper-v58-col-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -990,6 +996,7 @@ mod tests {
             sampler_maps: Vec::new(),
             sample_edits: Default::default(),
             track_routes: Vec::new(),
+            note_routes: Vec::new(),
         };
         let dir = std::env::temp_dir().join(format!("slooper-v62-prg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
