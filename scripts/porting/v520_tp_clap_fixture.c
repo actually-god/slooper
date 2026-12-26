@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include <clap/clap.h>
+#include "v1610_midi_observer.h"
 
 typedef struct sc_plugin {
    clap_plugin_t        plugin;
@@ -28,6 +29,7 @@ typedef struct sc_plugin {
    bool                 processing;
    // raw observers (probe params 10/11/12 — never scaled, never reset)
    double               obs[8];
+   MidiObserver         midi_obs;
 } sc_plugin_t;
 
 static sc_plugin_t *selfp(const clap_plugin_t *p) { return (sc_plugin_t *)p->plugin_data; }
@@ -52,6 +54,20 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
    if (!f->active || !f->processing)
       return CLAP_PROCESS_ERROR;
    f->obs[6] += 1.0;
+   const clap_input_events_t *in = proc->in_events;
+   for (uint32_t k = 0, n = in->size(in); k < n; ++k) {
+      const clap_event_header_t *h = in->get(in, k);
+      if (!h || h->space_id != CLAP_CORE_EVENT_SPACE_ID) continue;
+      if (h->type == CLAP_EVENT_MIDI) {
+         const clap_event_midi_t *m = (const clap_event_midi_t *)h;
+         observe_midi(&f->midi_obs, m->data[0], m->data[1], m->data[2], h->time);
+      } else if (h->type == CLAP_EVENT_NOTE_ON || h->type == CLAP_EVENT_NOTE_OFF) {
+         const clap_event_note_t *note = (const clap_event_note_t *)h;
+         observe_midi(&f->midi_obs, (h->type == CLAP_EVENT_NOTE_ON ? 0x90 : 0x80) | note->channel,
+                      note->key, 1, h->time);
+      }
+   }
+   observe_midi_block_end(&f->midi_obs);
    const clap_event_transport_t *tr = proc->transport;
    if (!tr) {
       f->obs[5] += 1.0;
@@ -127,11 +143,11 @@ static const clap_plugin_audio_ports_t s_audio_ports = { .count = ap_count, .get
 
 static const char *k_names[8] = {"tempo_milli", "sig_num", "sig_den", "playing",
                                  "beats_milli", "null_blocks", "blocks", "flags"};
-static uint32_t pm_count(const clap_plugin_t *p) { (void)p; return 9; }
+static uint32_t pm_count(const clap_plugin_t *p) { (void)p; return 9 + OBS_LEN; }
 
 static bool pm_get_info(const clap_plugin_t *p, uint32_t idx, clap_param_info_t *info) {
    (void)p;
-   if (!info || idx > 8) return false;
+   if (!info || idx >= 9 + OBS_LEN) return false;
    memset(info, 0, sizeof(*info));
    info->cookie = (void *)(uintptr_t)idx;
    if (idx == 0) {
@@ -142,7 +158,8 @@ static bool pm_get_info(const clap_plugin_t *p, uint32_t idx, clap_param_info_t 
       return true;
    }
    info->id = 19 + idx;
-   snprintf(info->name, CLAP_NAME_SIZE, "%s", k_names[idx - 1]);
+   if (idx <= 8) snprintf(info->name, CLAP_NAME_SIZE, "%s", k_names[idx - 1]);
+   else snprintf(info->name, CLAP_NAME_SIZE, "midi_obs_%u", idx - 9);
    info->flags = CLAP_PARAM_IS_HIDDEN | CLAP_PARAM_IS_READONLY;
    info->min_value = 0.0; info->max_value = 1e30;
    return true;
@@ -153,6 +170,7 @@ static bool pm_get_value(const clap_plugin_t *p, clap_id id, double *value) {
    if (!value) return false;
    if (id == 1) { *value = 0.5; return true; }
    if (id >= 20 && id <= 27) { *value = f->obs[id - 20]; return true; }
+   if (id >= 28 && id < 28 + OBS_LEN) { *value = f->midi_obs.count[id - 28]; return true; }
    *value = 0.0;
    return false;
 }

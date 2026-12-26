@@ -10694,11 +10694,11 @@ mod v401_tests {
     /// Parse the v401 observer block (see the fixture header): envelope
     /// payload = [i32 program, f64 level] + 4 x i32 + 8 x 32 B + 8 x 16 B.
     fn parse(save: &[u8]) -> Obs {
-        assert!(save.len() >= 28 + 412, "state too short: {}", save.len());
+        assert!(save.len() >= 28 + 444, "state too short: {}", save.len());
         assert_eq!(&save[0..16], b"VST3HOST_STATE\0\0");
         assert_eq!(
             u32::from_le_bytes(save[20..24].try_into().unwrap()),
-            412,
+            444,
             "payload length"
         );
         let i32_at = |o: usize| i32::from_le_bytes(save[o..o + 4].try_into().unwrap());

@@ -16178,6 +16178,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1306_monitor_selection_tests.rs");
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
+    include!("v1610_transport_tests.rs");
 }
 
 #[cfg(test)]
