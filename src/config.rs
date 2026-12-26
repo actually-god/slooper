@@ -1339,6 +1339,14 @@ pub struct Config {
     /// own their scroll even when docked — the mixer becomes its own view.
     #[serde(default = "default_true")]
     pub mixer_follow_tracks: bool,
+    /// v1490: the loading intro has played to the end once. While false the
+    /// next GUI launch plays all of it and ignores skip input.
+    #[serde(default)]
+    pub intro_seen: bool,
+    /// v1490 (Settings ▸ GUI): true (default) = every later launch plays the
+    /// intro, click/key skips it; false = plain background while loading.
+    #[serde(default = "default_true")]
+    pub intro_on_launch: bool,
     /// v163 (card t_5cf0f288): master spectrum trace mode. False
     /// (default) = the point/bars rendering per display cell; true =
     /// ONE continuous smooth curve (Catmull-Rom through the same cells).
@@ -1588,6 +1596,8 @@ impl Default for Config {
             show_rack: true,
             show_mixer: true,
             mixer_follow_tracks: true,
+            intro_seen: false,
+            intro_on_launch: true,
             spectrum_line: false,
             spec_peak_hold: false,
             mixer_scroll_linked: true,
@@ -1813,6 +1823,11 @@ pub fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 }
 
 impl Config {
+    /// The saved light/dark variant. One rule for the app and the intro.
+    pub(crate) fn light_theme(&self) -> bool {
+        self.theme.trim().eq_ignore_ascii_case("light")
+    }
+
     /// `paths::config_dir()/config.json` — `$XDG_CONFIG_HOME/slooper/`
     /// (or `~/.config/...`) on Linux, `%APPDATA%\slooper\` on Windows
     /// (WINDOWS-PORT W2; resolution lives in [`crate::paths`]).

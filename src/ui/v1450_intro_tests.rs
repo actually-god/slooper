@@ -6,7 +6,7 @@ use eframe::App as _;
 use egui::{Event, Key, Shape, pos2};
 use egui::epaint::{ClippedShape, ColorMode};
 
-fn frame(startup: &mut Startup, ctx: &egui::Context, t: f64, events: Vec<Event>) -> Vec<ClippedShape> {
+pub(super) fn frame(startup: &mut Startup, ctx: &egui::Context, t: f64, events: Vec<Event>) -> Vec<ClippedShape> {
     let mut frame = eframe::Frame::_new_kittest();
     let mut raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 1080.0))),
@@ -23,19 +23,29 @@ fn frame(startup: &mut Startup, ctx: &egui::Context, t: f64, events: Vec<Event>)
     shapes
 }
 
-fn splash(shapes: &[ClippedShape]) -> bool {
-    shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if
-        r.fill == crate::kit::INTRO_BG && r.rect == egui::Rect::from_min_max(pos2(0.,0.), pos2(1440.,1080.))))
+/// The intro's own backdrop: the one rect that covers the whole window.
+pub(super) fn splash_fill(shapes: &[ClippedShape]) -> Option<egui::Color32> {
+    let full = egui::Rect::from_min_max(pos2(0.,0.), pos2(1440.,1080.));
+    shapes.iter().find_map(|s| match &s.shape {
+        Shape::Rect(r) if r.rect == full => Some(r.fill),
+        _ => None,
+    })
 }
 
-fn rack_visible(shapes: &[ClippedShape]) -> bool {
+fn splash(shapes: &[ClippedShape]) -> bool {
+    splash_fill(shapes).is_some()
+}
+
+pub(super) fn rack_visible(shapes: &[ClippedShape]) -> bool {
     shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("ASSET RACK")))
 }
 
-fn ready(tag: &str) -> Startup {
+pub(super) fn ready(tag: &str) -> Startup {
     let app = headless_app(tag);
     Startup { backend: None, worker: None, app: Some(Box::new(app)),
-        started: None, skipped: false, revealed: false }
+        started: None, skipped: false, revealed: false, cfg: None,
+        intro: Intro::Skippable, held: Vec::new(),
+        theme: Default::default(), light: false, ui_theme: String::new() }
 }
 
 #[test]
@@ -143,6 +153,66 @@ fn v1450_intro_click_skips_before_pointer_dispatch() {
     assert!(!ctx.input(|i| i.pointer.any_pressed()));
     frame(&mut boot, &ctx, 0.2, vec![button(false)]);
     assert!(!ctx.input(|i| i.pointer.any_click()));
+}
+
+/// Fill of the biggest rect in an ordinary frame: the main window's ground.
+fn main_window_fill(shapes: &[ClippedShape]) -> egui::Color32 {
+    shapes.iter().filter_map(|s| match &s.shape {
+        Shape::Rect(r) if r.fill.a() == 255 => Some((r.rect.area(), r.fill)),
+        _ => None,
+    }).max_by(|a, b| a.0.total_cmp(&b.0)).expect("a painted main window").1
+}
+
+#[test]
+fn v1480_intro_background_is_the_theme_window_background() {
+    // (saved ui_theme, saved light switch)
+    for (n, (id, light)) in [("", false), ("", true), ("minimal", false), ("analog", false),
+        ("v1480-none", false)].into_iter().enumerate()
+    {
+        let mut saved = headless_app(&format!("v1480fill{n}"));
+        saved.ui_theme = id.into();
+        saved.light_theme = light;
+        saved.save_config();
+        drop(saved);
+        let ctx = egui::Context::default();
+        let mut boot = Startup::new(Backend::start());
+        let first = splash_fill(&frame(&mut boot, &ctx, 0., vec![])).expect("intro");
+        assert!(boot.app.is_none(), "themed before the worker finishes");
+        let start = std::time::Instant::now();
+        while boot.app.is_none() {
+            assert!(start.elapsed().as_secs() < 30, "startup worker did not finish");
+            assert_eq!(splash_fill(&frame(&mut boot, &ctx, 0.5, vec![])), Some(first), "{id}");
+            std::thread::yield_now();
+        }
+        boot.app.as_mut().unwrap().status = "engine ready".into();
+        assert_eq!(splash_fill(&frame(&mut boot, &ctx, 3.6, vec![])), Some(first), "{id}");
+        let shown = frame(&mut boot, &ctx, 3.71, vec![]);
+        assert!(!splash(&shown) && rack_visible(&shown));
+        assert_eq!(main_window_fill(&shown), first, "jump at reveal: {id:?} light={light}");
+        assert_eq!(main_window_fill(&frame(&mut boot, &ctx, 4., vec![])), first, "{id:?}");
+        // The expected colour, from the theme itself rather than the code under test.
+        let want = match crate::theme::with_entry(id, |e| e.theme.clone()).flatten() {
+            Some(theme) => {
+                let mut style = egui::Style::default();
+                crate::theme::apply(&mut style, &theme);
+                style.visuals.panel_fill
+            }
+            None if light => egui::Visuals::light().panel_fill,
+            None => egui::Visuals::dark().panel_fill,
+        };
+        assert_eq!(first, want, "{id:?} light={light}");
+        let app = boot.app.as_mut().unwrap();
+        if id == "v1480-none" {
+            assert!(app.status.contains("unavailable"), "{}", app.status);
+        }
+        // The handed-over state still restores the untouched built-in style.
+        app.ui_theme.clear();
+        app.light_theme = false;
+        frame(&mut boot, &ctx, 4.1, vec![]);
+        let style = ctx.global_style();
+        assert_eq!(style.spacing.item_spacing, egui::Style::default().spacing.item_spacing, "{id:?}");
+        assert_eq!(style.visuals.panel_fill, egui::Visuals::dark().panel_fill, "{id:?}");
+    }
 }
 
 #[test]

@@ -9,8 +9,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Added
 
 - **Loading intro.** The wireframe sloop takes shape in the main window
-  while samples and scripts load. Click or press a key to skip the 3.7-second
-  animation. If loading takes longer, the finished sloop stays on screen.
+  on your theme's window background while samples and scripts load. Click or
+  press a key to skip the 3.7-second animation. If loading takes longer, the
+  finished sloop stays on screen. The first launch always plays it in full;
+  after that, **Settings ▸ GUI ▸ intro animation** switches it on (the
+  default) or off.
 - **Application icon.** A wireframe sloop on a transparent background replaces
   the plain slate square, with a simplified version at small sizes on Windows and
   in the Linux packages.
@@ -161,11 +164,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
-- **A plugin that stalls the audio thread no longer drops the JACK
-  connection.** A plugin call that holds audio for more than two seconds (seen
-  with bridged plugins right after loading) was reported as "JACK server lost".
-  slooper now keeps the connection, says once that the audio thread is blocked,
-  and audio resumes when the plugin returns.
+- **The master spectrum readout stays while you hold the button.** The
+  frequency and level readout vanished after about a second, or as soon as the
+  pointer moved. It now follows the pointer until you let go.
+- **Long pop-up menus scroll.** A menu or submenu taller than the window, such
+  as **move to** with many folders, now stays on screen and gets a scrollbar.
+- **No more dark gaps in the Parametric EQ spectrum.** On a graph wider than
+  720 px, every few bars stayed empty. Those bars now read between the
+  neighbouring analyser bands.
 - **The bar.beat position follows time sections.** After a section with its own
   tempo or time signature, the top-bar readout kept counting in the first
   section's grid and disagreed with the ruler. MCP `transport.get` and the
@@ -178,6 +184,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **The metronome keeps clicking when its spacing widens mid-play.** Lowering
   the tempo or choosing a longer beat value used to silence it until the
   playhead caught up.
+- **A plugin that stalls the audio thread no longer drops the JACK
+  connection.** A plugin call that holds audio for more than two seconds (seen
+  with bridged plugins right after loading) was reported as "JACK server lost".
+  slooper now keeps the connection, says once that the audio thread is blocked,
+  and audio resumes when the plugin returns.
 - **Moving a file in the rack keeps the "moved" status.** If the rack's
   background refresh was still running, it could replace that line with
   "rack updated".
