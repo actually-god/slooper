@@ -18530,10 +18530,11 @@ impl App {
     }
 
     /// v46: end a held audition note (mouse released, roll closed,
-    /// pattern preview started). No-op when nothing is held.
+    /// pattern preview started). No-op when nothing is held. v1630: a short
+    /// click still sounds for its minimum time.
     fn roll_key_release(&mut self) {
         if self.roll_hold.take().is_some() {
-            self.backend.engine.stop_audition();
+            self.backend.engine.release_audition();
         }
     }
 
@@ -22497,12 +22498,11 @@ impl App {
             }
             // v46: PRESS (not click) starts a piano-key hold — the note
             // sustains while the button stays down; the release watchdog
-            // in `roll_pass` ends it. Click-and-go keeps working: the
-            // button is up one frame later, and the note stops with it.
-            let strip_press = ui.ctx().input(|i| {
-                i.pointer.button_down(egui::PointerButton::Primary)
-                    && i.pointer.button_pressed(egui::PointerButton::Primary)
-            });
+            // in `roll_pass` ends it. v1630: a press and release landing in
+            // one frame is a click too.
+            let strip_press = ui
+                .ctx()
+                .input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
             if pt.x >= rect.min.x
                 && pt.x < grid_x0
                 && pt.y >= grid_top
@@ -63434,6 +63434,7 @@ mod tests {
 
     include!("ui/v1208_canvas_protection_tests.rs");
     include!("ui/v1520_live_preview_tests.rs");
+    include!("ui/v1630_short_click_tests.rs");
 
     /// Every rect painted in the overlay's exact red.
     fn v331_red_rects(out: &egui::FullOutput) -> Vec<egui::Rect> {
