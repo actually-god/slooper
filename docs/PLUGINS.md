@@ -23,8 +23,9 @@ and the bundled `minimal` example.
   announcements) and program change.
 - Instrument playback keeps the plugin PROCESSING through event-free
   blocks, so sustained notes, long pads and the plugin's own release tails
-  sound fully — and StopAll/seek flush both the plugin's staging ring and
-  its voices, so nothing leaks into the next run.
+  sound fully. Stop and seek clear buffered audio and release notes already
+  delivered to the plugin. A block with a fresh note-on receives the old
+  notes' releases, but not the host's all-notes-off/all-sounds-off CC burst.
 - distrho-ports / JUCE-wrapper builds (Vitalium, SwankyAmp, …) advertise
   their audio buses as inactive, which naive hosts honour into permanent
   silence; slooper detects the zero-channel case and activates the output

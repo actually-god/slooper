@@ -10,6 +10,7 @@
  *                    f64 tuning_norm (NaN-free: 0.5 until an expression),
  *                    int32 n_expr, pad }   (n_expr per voice)
  *   Off  o[8]    = { int32 noteId, pitch, sampleOffset, pad }
+ * v1650: MidiObserver counters (8 x u32) follow the note records.
  * Voices fill in noteOn order; an expression binds to the voice whose
  * noteId it names. The host pin parses this exact block.
  *
@@ -19,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include "v1650_midi_observer.h"
 
 #if defined(_WIN32)
 #define FX_API __declspec(dllexport)
@@ -144,6 +146,7 @@ struct Fixture {
     int32_t n_on, n_off, n_expr, n_legacy;
     struct { int32_t id, pitch, off_on, off_tune; double tuning; int32_t n_expr, pad; } vox[8];
     struct { int32_t id, pitch, off, pad; } offs[8];
+    MidiObserver midi_obs;
     int act[8];       /* v401 synth: voice sounding */
     double ph[8];     /* v401 synth: phase (cycles) */
     Slot ne;          /* INoteExpressionController */
@@ -252,11 +255,17 @@ static tresult ap_process(void* s, ProcessData* d) {
             VEvent e; memset(&e, 0, sizeof e);
             if (((tresult (*)(void*, int32_t, void*))evt[4])(evl, i, &e) != kResultOk) continue;
             if (e.type == kLegacyMidiType) {
-                if (e.payload[0] == 129) f->n_legacy++; /* raw pitch-bend events only */
+                if (e.payload[0] == 129) {
+                    f->n_legacy++; /* raw pitch-bend events only */
+                    observe_midi(&f->midi_obs, 0xe0 | e.payload[1], e.payload[2], e.payload[3], e.sampleOffset);
+                } else if (e.payload[0] < 128) {
+                    observe_midi(&f->midi_obs, 0xb0 | e.payload[1], e.payload[0], e.payload[2], e.sampleOffset);
+                }
             } else if (e.type == kNoteOnType) {
                 /* NoteOnEvent @24: i16 channel, i16 pitch, f32 tuning, f32 velocity, i32 length, i32 noteId */
                 int16_t pitch; int32_t id;
                 memcpy(&pitch, e.payload + 2, 2); memcpy(&id, e.payload + 16, 4);
+                observe_midi(&f->midi_obs, 0x90 | e.payload[0], pitch, 1, e.sampleOffset);
                 if (f->n_on < 8) {
                     f->vox[f->n_on].id = id; f->vox[f->n_on].pitch = pitch;
                     f->vox[f->n_on].off_on = e.sampleOffset; f->vox[f->n_on].off_tune = -1;
@@ -268,7 +277,9 @@ static tresult ap_process(void* s, ProcessData* d) {
                 /* NoteOffEvent @24: i16 channel, i16 pitch, f32 velocity, i32 noteId, f32 tuning */
                 int16_t pitch; int32_t id;
                 memcpy(&pitch, e.payload + 2, 2); memcpy(&id, e.payload + 8, 4);
-                for (int k = 0; k < f->n_on && k < 8; k++) if (f->vox[k].id == id) f->act[k] = 0;
+                observe_midi(&f->midi_obs, 0x80 | e.payload[0], pitch, 0, e.sampleOffset);
+                for (int k = 0; k < f->n_on && k < 8; k++)
+                    if (f->vox[k].id == id && f->vox[k].pitch == pitch) f->act[k] = 0;
                 if (f->n_off < 8) { f->offs[f->n_off].id = id; f->offs[f->n_off].pitch = pitch; f->offs[f->n_off].off = e.sampleOffset; }
                 f->n_off++;
             } else if (e.type == kNoteExprType) {
@@ -284,6 +295,7 @@ static tresult ap_process(void* s, ProcessData* d) {
             }
         }
     }
+    observe_midi_block_end(&f->midi_obs);
     /* v401 synth: one sine per live voice at 440*2^(((pitch-69)+tuning_st)/12);
      * tuning_st = (norm-0.5)*240 (VST3 kTuningTypeID plain range +-120 st).
      * -DIGNORE_TUNING builds the "deaf" twin that advertises Tuning but
@@ -481,7 +493,7 @@ static tresult c_getState(void* s, void* stream) {
         int32_t o4[4] = { f->offs[k].id, f->offs[k].pitch, f->offs[k].off, 0 };
         if (stream_write(stream, o4, 16, &written) != kResultOk) return kResultFalse;
     }
-    return kResultOk;
+    return stream_write(stream, f->midi_obs.count, sizeof(f->midi_obs.count), &written);
 }
 
 /* ---- vtables (slot order MUST equal the bindings / official headers) ---- */
