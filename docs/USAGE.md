@@ -1016,6 +1016,9 @@ click its volume fader in the picker.
   box) to record movement into a curve or create one from scratch; the
   manager's node canvas lets you add/move/delete points, snap, and shape
   curvature — every gesture echoes with the target named.
+- **Draw a curve**: hold **Z** and drag across the canvas. **draw mode**
+  decides what the stroke becomes: *simple* is one curve point, *continuous*
+  is a multi-point curve that follows it. `Ctrl+Z` undoes the stroke.
 - **Curve type & amount per node**: select a node (node 2 or later) and
   a **curve type** strip pops up at the bottom of the window —
   **straight / settle / rush** presets for the segment arriving at that
@@ -1488,7 +1491,10 @@ Routes are saved with the project
 (old projects load routed to master). The MASTER OUT **FX · N** chain
 processes the sum of everything routed to MASTER (see
 [Master out](#master-out--loudness)). Full law:
-[MIXER-ROUTING.md](MIXER-ROUTING.md). If the **Instance routing** window
+[MIXER-ROUTING.md](MIXER-ROUTING.md). The **Routing Graph** button in
+Settings → **AUDIO PORTS** opens the **Instance routing** window: your audio
+devices and any other running slooper, with the connections between them on
+Linux/JACK (Windows does not report connections). If the window
 is too small to show its contents, scroll the body.
 
 <!-- UI sweep: #724 (v1036). -->

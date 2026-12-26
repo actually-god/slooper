@@ -29,6 +29,8 @@ Some existing projects will sound or behave differently:
   receiving track; older projects are converted when they load.
 - **Old MIDI bindings for track volume, gain and pan** made under Settings
   are dropped. Bind them again in the **MIDI bindings** window.
+- **Playback no longer stops at the end of the project.** With looping off it
+  rolls on until you press STOP.
 - **Shift+drag paints clips** in the arranger. It replaces Shift+click range
   selection; Ctrl+click still selects several.
 
@@ -54,6 +56,10 @@ Some existing projects will sound or behave differently:
 - **Piano roll.** Paint and sweep-delete notes with Shift, draw a velocity
   curve across many notes, start playback from a movable bar, and draw pitch
   curves that are reduced to a few editable points.
+- **Snap and nudge.** Save your own `1/N` snap fractions, and move clips, notes
+  and automation points with the arrow keys.
+- **Automation.** Hold `Z` and drag to draw a curve, pick each segment's curve
+  type, and copy, cut and paste points.
 - **Recording.** Each ticked input records its own clip, REC arms every
   selected track, and **COUNT-IN** plays 1, 2 or 4 bars of clicks first.
 - **Sampler.** Loop samples, shape the crossfades between zones, and set an
@@ -71,6 +77,7 @@ Some existing projects will sound or behave differently:
 - **Effect and synth displays.** The bundled effects and script synths show
   what they are doing: levels, curves, spectra or waveforms. Parametric EQ
   has a labeled, zoomable gain scale.
+- **Chain on/off.** The mixer's **fx** button bypasses a track's whole chain.
 - **CLAP plugin windows**, and every plugin in a multi-plugin VST3 file, such
   as LSP Plugins.
 - **Latency compensation.** Clips and exports stay in time through plugins
@@ -81,6 +88,9 @@ Some existing projects will sound or behave differently:
 - **Windows and layout.** Choose which dock strip owns each corner, bring
   windows back at their last size, and scroll the timeline and mixer with
   visible scrollbars.
+- **Routing Graph.** A window in **Settings ▸ AUDIO PORTS** shows your audio
+  devices and any other running slooper. On Linux it also draws the
+  connections between them.
 - **Agents and scripts.** The MCP server grew from 45 to 73 tools, adding
   transport, projects, clips, tempo, automation, instruments and export.
   `slooper --run-script` runs repeatable automation files.
@@ -94,6 +104,8 @@ Some existing projects will sound or behave differently:
   without covering the timeline.
 - **Selecting several tracks applies to all of them:** live input, MIDI
   keyboards and previews play through every selected track.
+- **The Meter and Drums buttons are gone.** Open **master out** and **drum
+  machine** from the top bar's **Windows** menu.
 - **LOOP REC is one top-bar button** for all tracks; the per-track **l**
   toggle is gone.
 - **Sidechain Compressor is now part of Compressor** (*ext sc* and *duck*).
@@ -124,6 +136,8 @@ Some existing projects will sound or behave differently:
   velocities, and pitch bends no longer leak into the next note.
 - **Sampler and drums:** releasing a key stops only that note, and pads on
   the same step play together.
+- **Sample editor:** lengthening a sample with **Keep pitch** on gives the
+  length you asked for.
 - **Saving:** a crash or full disk during a save no longer destroys the
   previous project or settings file, and sample edits survive moved files.
 - **Windows:** plugin editors are told the display scale, an error
