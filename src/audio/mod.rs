@@ -1645,6 +1645,8 @@ pub struct Engine {
     aud_vid: AtomicU64,
     /// v1630: voices up to this vid are released (see `release_audition`).
     aud_rel: AtomicU64,
+    /// v1630: highest voice vid the RT has played for [`AUD_MIN_MS`].
+    aud_ripe: AtomicU64,
     aud_gen: AtomicU64,
     /// true while a voice pool exists / held notes ring (RT clears when
     /// drained; UI sets on every play_audition).
@@ -1899,6 +1901,7 @@ impl Engine {
             aud_voices: std::sync::Mutex::new(Arc::new(Vec::new())),
             aud_vid: AtomicU64::new(0),
             aud_rel: AtomicU64::new(0),
+            aud_ripe: AtomicU64::new(0),
             aud_gen: AtomicU64::new(0),
             aud_on: AtomicBool::new(false),
             aud_pos: AtomicU64::new(0),
@@ -3184,12 +3187,16 @@ impl Engine {
         self.aud_on.store(false, Ordering::Relaxed);
     }
 
-    /// v1630: the key is up. Each held key gets one note-off once it has
-    /// played [`AUD_MIN_MS`], and then rings out; the RT counts that time, so
-    /// neither a slow UI nor a closed window can lose or stretch the note.
-    /// Any other voice ends now, as in `stop_audition`. The audition reads as
-    /// inactive from here on.
+    /// v1630: the key is up. A voice the RT has already played for
+    /// [`AUD_MIN_MS`] ends now, as in `stop_audition`. A shorter click instead
+    /// gets one note-off at that mark and rings out; the RT counts the time,
+    /// so neither a slow UI nor a closed window can lose or stretch the note.
+    /// The audition reads as inactive from here on.
     pub fn release_audition(&self) {
+        let ripe = self.aud_ripe.load(Ordering::SeqCst);
+        if self.aud_voices.lock().unwrap().iter().all(|r| r.vid <= ripe) {
+            return self.stop_audition();
+        }
         {
             let mut pool = self.aud_voices.lock().unwrap();
             if !pool.iter().all(aud_held_key) {
@@ -5588,8 +5595,7 @@ impl std::ops::Index<usize> for EdoRes {
 impl EdoRes {
     /// Forget every tracked voice (their synth was `all_off`ed / seeked).
     pub(crate) fn clear_voices(&mut self) {
-        self.n = 0;
-        self.src_seen = 0;
+        *self = Self::default();
     }
 
     /// Test/inspection: the residual currently on `c`'s wheel bookkeeping.
@@ -6223,11 +6229,8 @@ impl Proc {
             && block_n != 0;
         // v1520: a ringing audition is not the stopped transport's to cut.
         // On the stop edge itself everything is swept as before.
-        let keep = if std::mem::replace(&mut self.pat_ran, pattern_run) {
-            0
-        } else {
-            self.aud_tail
-        };
+        let was_running = std::mem::replace(&mut self.pat_ran, pattern_run);
+        let keep = if was_running { 0 } else { self.aud_tail };
         if !pattern_run {
             // Transport stopped (or the pattern table went away) while
             // pattern voices were sounding: silence them once so nothing
@@ -6236,7 +6239,7 @@ impl Proc {
             // voices — the keyboard is not the transport, a held key rings
             // through a stopped transport until its key-up arrives.
             let kept = |t: usize| (keep >> t) & 1 != 0;
-            if (0..MAX_LOOPS)
+            if was_running || (0..MAX_LOOPS)
                 .any(|t| !kept(t) && (self.midi_sustain[t] || self.midi_ring_to[t] != 0))
             {
                 for (t, h) in self
@@ -6269,6 +6272,22 @@ impl Proc {
                     if !held_on_default {
                         d.all_off();
                         self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
+                    }
+                }
+                // Lane copies own separate plugin note queues. Spare lane 0
+                // when it is playing the keyboard or an audition, as above.
+                for (t, row) in self.poly_cache.iter().enumerate() {
+                    if !self.engine.poly_on(t) {
+                        continue;
+                    }
+                    for (ci, copy) in row.iter().enumerate() {
+                        if ci == 0 && (self.live_notes[t] > 0 || self.aud_held[t] > 0 || kept(t)) {
+                            continue;
+                        }
+                        if let Some(h) = copy {
+                            h.all_off();
+                            self.edo_res[t].clear_voices();
+                        }
                     }
                 }
             }
@@ -6644,11 +6663,9 @@ impl Proc {
             if !engine.poly_on(t) {
                 continue;
             }
-            let mut copies: Vec<Option<Arc<SynthHandle>>> =
-                poly_cache.get(t).cloned().unwrap_or_default();
-            if copies.is_empty() {
+            let Some(copies) = poly_cache.get(t).filter(|row| !row.is_empty()) else {
                 continue;
-            }
+            };
             // Keep script copies honest: the LIVE instance owns the
             // sliders, so push its param generation onto every copy
             // (cheap atomic pushes; VST copies resync from their own
@@ -6664,7 +6681,7 @@ impl Proc {
                     if g != poly_pg[t] {
                         let mut pv = [0.0f32; crate::synth::MAX_PARAMS];
                         live_i.read_params(&mut pv);
-                        for c in copies.iter_mut().flatten() {
+                        for c in copies.iter().flatten() {
                             if let SynthHandle::Script(ci) = c.as_ref() {
                                 for (k, v) in pv.iter().enumerate() {
                                     ci.set_param(k, *v);
@@ -6688,8 +6705,7 @@ impl Proc {
                 row.clear();
                 row.resize(block_n, 0.0);
             }
-            for (ci, copy) in copies.iter_mut().take(n_cp).enumerate() {
-                let _ = &copy;
+            for (ci, copy) in copies.iter().take(n_cp).enumerate() {
                 midi_ev.clear();
                 let mut cring = 0u64;
                 if pattern_run {
@@ -8941,6 +8957,14 @@ impl Proc {
             for inst in self.synths_cache.iter().flatten() {
                 inst.all_off();
             }
+            // Poly lanes play separate instances, not the live track binding.
+            for (t, row) in self.poly_cache.iter().enumerate() {
+                if self.engine.poly_on(t) {
+                    for inst in row.iter().flatten() {
+                        inst.all_off();
+                    }
+                }
+            }
             if let Some(d) = &self.dflt_synth {
                 d.all_off();
             }
@@ -9224,6 +9248,9 @@ impl Proc {
                 }
             }
             *cur = end;
+            if end >= self.sr as u64 * AUD_MIN_MS / 1000 {
+                self.engine.aud_ripe.fetch_max(req.vid, Ordering::SeqCst);
+            }
             // The roll playhead follows the YOUNGEST voice (last added);
             // a retired held voice no longer advances it.
             if !was_done {
@@ -16266,6 +16293,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
+    include!("v1650_transport_tests.rs");
 }
 
 #[cfg(test)]

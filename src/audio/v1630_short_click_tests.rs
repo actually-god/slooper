@@ -90,7 +90,8 @@ fn v1630_click_gets_one_note_off_at_the_minimum_on_every_route() {
     }
 }
 
-/// A key held past the minimum sustains, then ends in the very next block.
+/// A key held past the minimum sustains, then ends in the very next block as
+/// it did before this card: a note-off on the live plugin, a cut on a copy.
 #[test]
 fn v1630_long_hold_sustains_and_releases_at_once_on_every_route() {
     for route in V1630_ROUTES {
@@ -102,7 +103,12 @@ fn v1630_long_hold_sustains_and_releases_at_once_on_every_route() {
         assert_eq!(synth.take(), vec![V1313_ON], "{route}: still held");
         r.e.release_audition();
         v1630_run(&mut r);
-        assert_eq!(synth.take(), vec![V1630_OFF], "{route}");
+        assert!(synth.held.lock().unwrap().is_empty(), "{route}: ended at once");
+        let cut = synth.panics.load(Ordering::Relaxed) > 0;
+        assert_eq!(cut, route != "plugin", "{route}: all-off only on a private copy");
+        if route == "plugin" {
+            assert_eq!(synth.take(), vec![V1630_OFF]);
+        }
     }
 }
 
@@ -132,21 +138,25 @@ fn v1630_next_pitch_and_stop_end_the_old_note_at_once_on_every_route() {
     }
 }
 
-/// The real piano rings out after a click, and Stop cuts that tail at once.
+/// On the real piano a click rings out (and Stop cuts that tail), while
+/// key-up after a long hold cuts at once, on both private-copy routes.
 #[test]
-fn v1630_piano_tail_rings_after_the_click_and_stop_cuts_it() {
+fn v1630_piano_click_rings_out_and_long_hold_cuts() {
     let reg = crate::synth::Registry::open(
         std::env::temp_dir().join(format!("sp-v1630-{}", std::process::id())),
     );
+    let peak = |r: &mut V1313Rig| {
+        v1630_run(r);
+        r.io.l.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+    };
     for track in [0, AUD_PV] {
-        let mut r = v1630_rig(1024);
-        let piano = reg.create_instance("piano", 48000.0, &[]).expect("bundled piano");
-        r.e.play_audition(track, v1520_hold(60), Some(Arc::new(SynthHandle::Script(piano))));
-        r.e.release_audition();
-        let peak = |r: &mut V1313Rig| {
-            v1630_run(r);
-            r.io.l.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+        let press = |r: &mut V1313Rig| {
+            let piano = reg.create_instance("piano", 48000.0, &[]).expect("bundled piano");
+            r.e.play_audition(track, v1520_hold(60), Some(Arc::new(SynthHandle::Script(piano))));
         };
+        let mut r = v1630_rig(1024);
+        press(&mut r);
+        r.e.release_audition();
         for _ in 0..5 {
             assert!(peak(&mut r) > 0.0, "sounding through the 100 ms");
         }
@@ -154,5 +164,16 @@ fn v1630_piano_tail_rings_after_the_click_and_stop_cuts_it() {
         r.e.stop_audition();
         peak(&mut r);
         assert_eq!(peak(&mut r), 0.0, "Stop cuts the tail");
+
+        // The shortest hold that counts as long, and a much longer one.
+        for blocks in [5, 20] {
+            let mut r = v1630_rig(1024);
+            press(&mut r);
+            for _ in 0..blocks {
+                assert!(peak(&mut r) > 0.0, "held");
+            }
+            r.e.release_audition();
+            assert_eq!(peak(&mut r), 0.0, "cut, no tail after {blocks} blocks");
+        }
     }
 }

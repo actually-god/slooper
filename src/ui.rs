@@ -712,6 +712,7 @@ struct PianoRoll {
     /// Canvas rect painted last frame (screen space) — the wheel router
     /// claims ctrl/alt-wheel gestures only while the pointer is over it.
     canvas_rect: Option<egui::Rect>,
+    wheel_vel: RollVelocityWheel,
     /// Velocity the next drawn note gets (a carry-along knob in the
     /// roll toolbar instead of a hard-coded one).
     new_vel: u8,
@@ -774,6 +775,25 @@ struct PianoRoll {
     /// v377 (card t_ab112cd0): this roll buffer's own undo history (note
     /// edits are buffer-local until SAVE; the stack dies with the roll).
     hist: crate::history::History<Pattern>,
+}
+
+/// Wheel intent belongs to the pointer, not to notes scrolling beneath it.
+#[derive(Default)]
+struct RollVelocityWheel {
+    pointer: Option<egui::Pos2>,
+    /// Last painted, clipped note area and the unclipped time-axis origin.
+    note_area: Option<(egui::Rect, f32)>,
+    target: Option<(usize, RollNoteKey)>,
+    /// Partial notch carried in logical points, before rounding.
+    remainder: f32,
+}
+
+#[derive(PartialEq, Eq)]
+struct RollNoteKey {
+    pitch: u8,
+    channel: u8,
+    start: u32,
+    len: u32,
 }
 
 /// One in-flight piano-roll canvas gesture.
@@ -18475,7 +18495,8 @@ impl App {
         Some(Arc::from(buf))
     }
 
-    /// Audition the pitch of a placed note through the held-key preview path.
+    /// A piano key: no note behind it, so it sounds at velocity 100.
+    #[cfg(test)]
     fn audition_note(&mut self, note: u8) {
         self.roll_key_hold(note.min(127));
     }
@@ -18483,11 +18504,17 @@ impl App {
     /// Start a private audition voice with a note-on and no note-off.
     /// The owning surface releases it: `roll_pass` on button-up or
     /// `sampler_map_inline` after the key-up tail.
+    #[cfg(test)]
     fn roll_key_hold(&mut self, note: u8) {
         self.roll_key_hold_on(note, self.preview_route());
     }
 
     fn roll_key_hold_on(&mut self, note: u8, route: Vec<usize>) {
+        self.roll_key_hold_at(note, 100, route);
+    }
+
+    /// v1640: hold `note` at `vel` (a roll note previews at its own).
+    fn roll_key_hold_at(&mut self, note: u8, vel: u8, route: Vec<usize>) {
         if self.roll_hold == Some(note) {
             return; // same pitch already held
         }
@@ -18501,7 +18528,7 @@ impl App {
             self.backend.engine.stop_audition();
         }
         self.roll_hold = Some(note);
-        let ev: Vec<crate::audio::MidiEv> = vec![(0, 3, 0, note, 100)];
+        let ev: Vec<crate::audio::MidiEv> = vec![(0, 3, 0, note, vel)];
         if !route.is_empty() {
             // v96 (sc-2): held note on EVERY routed track, so source and
             // target sustain together.
@@ -18999,10 +19026,11 @@ impl App {
         let mut clear = false;
         let mut preview = false;
         let mut stop_preview = false;
-        let mut audition: Option<u8> = None;
+        // (pitch, velocity) to hold.
+        let mut audition: Option<(u8, u8)> = None;
         // Preview fires when a NEW note lands (pointer released after a
         // fresh draw) — immediate audible feedback while composing.
-        let mut placed: Option<u8> = None;
+        let mut placed: Option<(u8, u8)> = None;
         // v105 (pb-3): a curve edit's echo survives the audition echo
         // (placed pattern, v38 R6: WHAT happened AND what you're hearing).
         let mut curve_echo: Option<String> = None;
@@ -19196,7 +19224,12 @@ impl App {
         let owner = dyn_wheel_layer(self, DynKind::Roll, egui::Id::new(ROLL_WIN_ID));
         let over_canvas = roll.canvas_rect.is_some_and(|r| wheel_over(ui.ctx(), owner, r, hover));
         let mut wheel_dx = 0.0f32;
-        let mut wheel_dy = 0.0f32;
+        let mut wheel_points_y = 0.0f32;
+        let mut touch_start = false;
+        let mut touch_end = false;
+        let mut view_wheel = false;
+        let points_per_notch = ui.ctx().options(|o| o.input_options.line_scroll_speed).max(1.0);
+        let page_points = ui.ctx().viewport_rect().height();
         // v575: shift+wheel = horizontal PAN (screen px, same feel as the
         // timeline's PAN_WHEEL_LINE) — it used to fall into the plain
         // branch and scroll the pitch axis instead.
@@ -19210,7 +19243,7 @@ impl App {
                         unit,
                         delta,
                         modifiers,
-                        ..
+                        phase,
                     } => {
                         let s = match unit {
                             egui::MouseWheelUnit::Line => ZOOM_WHEEL_LINE,
@@ -19230,8 +19263,16 @@ impl App {
                             wheel_pan += (delta.x + delta.y) * ps;
                             false
                         } else {
-                            wheel_dx += delta.x;
-                            wheel_dy += delta.y;
+                            // Same line / point conversion as egui's scroll areas.
+                            let points = match unit {
+                                egui::MouseWheelUnit::Point => *delta,
+                                egui::MouseWheelUnit::Page => *delta * page_points,
+                                egui::MouseWheelUnit::Line => *delta * points_per_notch,
+                            };
+                            wheel_dx += points.x / points_per_notch;
+                            wheel_points_y += points.y;
+                            touch_start |= *phase == egui::TouchPhase::Start;
+                            touch_end |= matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel);
                             false
                         }
                     }
@@ -19239,6 +19280,7 @@ impl App {
                 });
                 i.smooth_scroll_delta = egui::Vec2::ZERO;
             });
+            view_wheel = tz != 0.0 || rz != 0.0 || wheel_pan != 0.0 || wheel_dx != 0.0;
             if tz != 0.0 {
                 // v305 (card t_2f922cf4): POINTER-ANCHORED time zoom —
                 // the time under the cursor survives the zoom step (DAW
@@ -19282,6 +19324,7 @@ impl App {
                 }
             }
         }
+        let wheel_dy = wheel_points_y / points_per_notch;
         if wheel_pan != 0.0 {
             // v575: px -> seconds through the roll's own scale (the same
             // px_per_beat / sec_per_beat the x_of mapping uses).
@@ -19293,10 +19336,6 @@ impl App {
             // vertical = two rows per notch (pitch scroll).
             roll.scroll_sec = (roll.scroll_sec - wheel_dx as f64 * 0.25 * sec_per_beat).max(0.0);
         }
-        // v38 R5: wheel over a NOTE is a velocity trim (handled
-        // above; it consumes the wheel). Geometry mirrors roll_inner's
-        // (scrollbar 10 px, key strip 58 px) — the row/second math must
-        // stay identical to the hit test a PRESS uses.
         // v264 (card t_0dc36e26): a curve DOT beats the note body for the
         // wheel — hover, or HOLD the point's drag — and bends that point's
         // curvature AMOUNT +-0.1 per notch, clamp +-1 (verbatim the
@@ -19362,57 +19401,74 @@ impl App {
                 }
             }
         }
-        let mut vel_trimmed = false;
-        if over_canvas && wheel_dy != 0.0 && !dot_bent {
-            if let (Some(hp), Some(cv)) =
-                (ui.ctx().input(|i| i.pointer.hover_pos()), roll.canvas_rect)
-            {
-                let row = ((((cv.max.y - 10.0 + roll.vscroll_px) - hp.y - roll.row_h) / roll.row_h)
-                    .ceil() as i32)
-                    .clamp(0, 127);
+        // v1620: only actual pointer motion can arm velocity trim. Sampling
+        // the hit again on a wheel frame can *disarm* it, never acquire a
+        // note that the viewport carried under a stationary pointer.
+        let moved = hover != roll.wheel_vel.pointer && ui.ctx().input(|i| {
+            i.raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(p) if Some(*p) == hover))
+        });
+        roll.wheel_vel.pointer = hover;
+        if !over_canvas || view_wheel || !ui.ctx().input(|i| i.focused) {
+            roll.wheel_vel.target = None;
+            roll.wheel_vel.remainder = 0.0;
+        } else if moved || (wheel_dy != 0.0 && roll.wheel_vel.target.is_some()) {
+            let hit = hover.zip(roll.wheel_vel.note_area).and_then(|(p, (area, grid_x0))| {
+                if !area.contains(p) {
+                    return None;
+                }
+                let cv = roll.canvas_rect?;
+                let row = (((cv.max.y - crate::kit::SCROLLBAR_W + roll.vscroll_px - p.y)
+                    / roll.row_h).ceil() as i32 - 1).clamp(0, 127);
                 let px_per_sec = roll.px_per_beat as f64 / sec_per_beat;
-                let sec = roll.scroll_sec + (hp.x - (cv.min.x + 58.0)) as f64 / px_per_sec;
+                let sec = roll.scroll_sec + (p.x - grid_x0) as f64 / px_per_sec;
                 let sec_of = |tk: u32| tk as f64 * sec_per_beat / PPQ as f64;
-                let hit = roll.pat.notes.iter().enumerate().rev().find_map(|(i, n)| {
+                roll.pat.notes.iter().enumerate().rev().find_map(|(i, n)| {
                     let n0 = sec_of(n.start);
                     let n1 = n0 + sec_of(n.len.max(1));
-                    (n.note as i32 == row && sec >= n0 - 1e-6 && sec <= n1 + 1e-6).then_some(i)
-                });
-                if let Some(i) = hit {
-                    let d: i16 = if wheel_dy > 0.0 {
-                        self.roll_vel_step as i16
-                    } else {
-                        -(self.roll_vel_step as i16)
-                    };
-                    let targets: Vec<usize> = if roll.sel_notes.contains(&i) {
-                        roll.sel_notes.clone()
-                    } else {
-                        vec![i]
-                    };
-                    let mut last = 0u8;
-                    for ti in targets.iter() {
-                        if let Some(n) = roll.pat.notes.get_mut(*ti) {
-                            n.vel = ((n.vel as i16 + d).clamp(1, 127)) as u8;
-                            last = n.vel;
-                        }
-                    }
-                    roll.changed = true;
-                    vel_trimmed = true;
-                    self.status = if targets.len() > 1 {
-                        format!(
-                            "velocity of {} selected notes > {}",
-                            targets.len(),
-                            last
-                        )
-                    } else {
-                        format!(
-                            "velocity \u{b7} {} > {}",
-                            note_name(roll.pat.notes[i].note),
-                            last
-                        )
-                    };
-                }
+                    (n.note as i32 == row && sec >= n0 - 1e-6 && sec <= n1 + 1e-6)
+                        .then_some((i, RollNoteKey { pitch: n.note, channel: n.ch, start: n.start, len: n.len }))
+                })
+            });
+            if hit != roll.wheel_vel.target {
+                roll.wheel_vel.target = if moved { hit } else { None };
+                roll.wheel_vel.remainder = 0.0;
             }
+        }
+        if touch_start || dot_bent {
+            roll.wheel_vel.remainder = 0.0;
+        }
+        let vel_trimmed = !dot_bent && wheel_dy != 0.0 && roll.wheel_vel.target.is_some();
+        if let Some((i, _)) = roll.wheel_vel.target.as_ref().filter(|_| vel_trimmed) {
+            let i = *i;
+            let sum = roll.wheel_vel.remainder + wheel_points_y;
+            let whole = (sum / points_per_notch).trunc();
+            roll.wheel_vel.remainder = sum % points_per_notch;
+            if whole != 0.0 {
+                // A coalesced wheel event can contain several notches.
+                let d = (whole * f32::from(self.roll_vel_step)).clamp(-127.0, 127.0) as i16;
+                let targets = if roll.sel_notes.contains(&i) {
+                    roll.sel_notes.as_slice()
+                } else {
+                    std::slice::from_ref(&i)
+                };
+                let mut last = 0;
+                for &ti in targets {
+                    if let Some(n) = roll.pat.notes.get_mut(ti) {
+                        let next = (i16::from(n.vel) + d).clamp(1, 127) as u8;
+                        roll.changed |= next != n.vel;
+                        n.vel = next;
+                        last = next;
+                    }
+                }
+                self.status = if targets.len() > 1 {
+                    format!("velocity of {} selected notes > {}", targets.len(), last)
+                } else {
+                    format!("velocity \u{b7} {} > {}", note_name(roll.pat.notes[i].note), last)
+                };
+            }
+        }
+        if touch_end {
+            roll.wheel_vel.remainder = 0.0;
         }
         if wheel_dy != 0.0 && !vel_trimmed && !dot_bent {
             roll.vscroll_px = (roll.vscroll_px + wheel_dy * roll.row_h * 2.0)
@@ -19524,14 +19580,14 @@ impl App {
         }
         // A key in the piano strip was clicked: play it (deferred — the
         // renderer needs &mut self, which the window closure holds open).
-        if let Some(n) = audition {
-            self.audition_note(n);
+        if let Some((n, vel)) = audition {
+            self.roll_key_hold_at(n, vel, self.preview_route());
         }
-        if let Some(n) = placed {
+        if let Some((n, vel)) = placed {
             // v386: a paint stroke's own echo ("paint: drag along a row…" /
             // "painting C4 · 5 note(s)") must survive the audition line.
             let paint_echo = self.status.starts_with("paint").then(|| self.status.to_string());
-            self.audition_note(n);
+            self.roll_key_hold_at(n, vel, self.preview_route());
             if let Some(e) = paint_echo {
                 self.status = e;
             } else {
@@ -19660,8 +19716,8 @@ impl App {
         clear: &mut bool,
         preview: &mut bool,
         stop_preview: &mut bool,
-        audition: &mut Option<u8>,
-        placed: &mut Option<u8>,
+        audition: &mut Option<(u8, u8)>,
+        placed: &mut Option<(u8, u8)>,
         curve_echo: &mut Option<String>,
     ) {
         self.roll_painted = true; // v650: the body is on screen this frame
@@ -19717,8 +19773,8 @@ impl App {
         clear: &mut bool,
         preview: &mut bool,
         stop_preview: &mut bool,
-        audition: &mut Option<u8>,
-        placed: &mut Option<u8>,
+        audition: &mut Option<(u8, u8)>,
+        placed: &mut Option<(u8, u8)>,
         curve_echo: &mut Option<String>,
     ) {
         let marker_meter = roll_meter.unwrap_or(RollMeter::FOUR_FOUR);
@@ -19917,7 +19973,7 @@ impl App {
                     // velocity (was hard-wired \u{b1}5).
                     if ui
                         .add(egui::DragValue::new(&mut self.roll_vel_step).range(1..=32).suffix(" vel"))
-                        .on_hover_text("Velocity change per wheel tick over a note \u{b7} wheel a note or its velocity bar")
+                        .on_hover_text("Velocity step \u{b7} move onto a note, then wheel")
                         .changed()
                     {
                         self.save_config();
@@ -20208,6 +20264,7 @@ impl App {
             .inner;
         if rect.width() <= 2.0 || rect.height() <= 2.0 {
             roll.canvas_rect = Some(rect);
+            roll.wheel_vel.note_area = None;
             return;
         }
         // Remembered for the wheel routers on the NEXT frame.
@@ -20888,7 +20945,7 @@ impl App {
             painter.text(
                 egui::pos2(vel_lane.min.x + 3.0, vel_lane.min.y + 3.0),
                 egui::Align2::LEFT_TOP,
-                "velocity \u{b7} drag a bar \u{b7} wheel over note or bar",
+                "velocity \u{b7} drag a bar",
                 egui::FontId::proportional(8.0),
                 // v565: the lane caption IS the kit muted caption tone
                 // (gray110, 4.4:1 on COL_VEL_LANE) - was a re-fork.
@@ -21156,6 +21213,7 @@ impl App {
             egui::pos2(grid_x0, (grid_top + ROLL_RULER_H).next_up()),
             egui::pos2(rect.max.x - SB, grid_bot.min(vel_lane.min.y.next_down())),
         );
+        roll.wheel_vel.note_area = Some((note_area.intersect(ui.clip_rect()), grid_x0));
         let sweep_step = |pat: &mut Pattern,
                           sel: &mut Vec<usize>,
                           sel_bend: &mut Option<usize>,
@@ -21355,9 +21413,14 @@ impl App {
                         hp + egui::vec2(14.0, 14.0),
                         egui::Align2::LEFT_TOP,
                         format!(
-                            "{} \u{b7} vel {} \u{b7} wheel to change \u{b7} RMB: length{}{}",
+                            "{} \u{b7} vel {} \u{b7} {} \u{b7} RMB: length{}{}",
                             note_name(n.note),
                             n.vel,
+                            if roll.wheel_vel.target.as_ref().is_some_and(|(ni, _)| *ni == i) {
+                                "wheel = velocity"
+                            } else {
+                                "wheel = scroll"
+                            },
                             if curve {
                                 " \u{b7} curve: drag dots \u{b7} Shift+RMB removes it"
                             } else {
@@ -21719,7 +21782,7 @@ impl App {
                         }
                         if laid > 0 {
                             roll.changed = true;
-                            *placed = Some(row);
+                            *placed = Some((row, roll.new_vel));
                         }
                         self.status = format!(
                             "paint: drag along a row \u{b7} release to finish \u{b7} {} ({})",
@@ -21792,14 +21855,14 @@ impl App {
                                 // discovery surface for the wheel
                                 // velocity trim.
                                 self.status = format!(
-                                            "selected {} note(s) \u{b7} drag moves \u{b7} wheel over a note trims velocity",
+                                            "selected {} note(s) \u{b7} drag moves \u{b7} move onto a note, then wheel to trim velocity",
                                             roll.sel_notes.len()
                                         );
                                 // v46: pressing a note body also HOLDS
                                 // its pitch (ends with the
                                 // button). Resizing via end caps stays
                                 // silent — editing length is not playing.
-                                *audition = Some(roll.pat.notes[idx].note);
+                                *audition = Some((roll.pat.notes[idx].note, roll.pat.notes[idx].vel));
                             }
                         }
                         roll.changed = true;
@@ -21829,7 +21892,7 @@ impl App {
                                 fresh: true,
                             };
                             // Placement feedback: hear the note now.
-                            *placed = Some(row);
+                            *placed = Some((row, roll.new_vel));
                             // v38 R6: …and see it land.
                             self.status = format!(
                                 "placed {nm} \u{b7} drag for length \u{b7} release to keep",
@@ -21886,7 +21949,7 @@ impl App {
                             };
                             if laid > 0 {
                                 roll.changed = true;
-                                *placed = Some(row);
+                                *placed = Some((row, roll.new_vel));
                             }
                             self.status = format!(
                                 "painting {} \u{b7} {} note(s) \u{b7} release to finish",
@@ -21987,7 +22050,7 @@ impl App {
                             // audition follows the pointer (same-pitch
                             // calls no-op inside `roll_key_hold`).
                             if let Some(nn) = roll.pat.notes.get(idx) {
-                                *audition = Some(nn.note);
+                                *audition = Some((nn.note, nn.vel));
                             }
                             roll.changed = true;
                         }
@@ -22300,7 +22363,7 @@ impl App {
                         total += laid;
                         if laid > 0 {
                             roll.changed = true;
-                            *placed = Some(row);
+                            *placed = Some((row, roll.new_vel));
                         }
                     }
                     // v1005: ONE builder, shared with the watchdog's
@@ -22482,7 +22545,7 @@ impl App {
                     let newest = roll.sel_notes.clone();
                     let adj = roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &newest);
                     self.status = if was_fresh {
-                        "note placed \u{b7} wheel over it = velocity".into()
+                        "note placed \u{b7} move onto it, then wheel to trim velocity".into()
                     } else {
                         format!("moved {} note(s)", roll.sel_notes.len().max(1))
                     };
@@ -22523,7 +22586,7 @@ impl App {
                 && pt.y <= grid_bot
                 && strip_press
             {
-                *audition = Some((row_at(pt.y).clamp(0, 127)) as u8);
+                *audition = Some((row_at(pt.y).clamp(0, 127) as u8, 100));
             }
         }
         if let Some(ic) = hover_icon {
@@ -22938,6 +23001,7 @@ impl App {
                     changed: false,
                     gesture: RollGesture::None,
                     canvas_rect: None,
+                    wheel_vel: Default::default(),
                     new_vel: 100,
                     toolbar_paint: None,
                     toolbar_vel_curve: false,
@@ -23031,6 +23095,8 @@ impl App {
         let mut pat = (**self.assets[id as usize].pattern.as_ref().unwrap()).clone();
         pat.bpm = self.bpm().clamp(20, 999) as u16;
         rb.pat = pat;
+        rb.wheel_vel.target = None;
+        rb.wheel_vel.remainder = 0.0;
         rb.hist.reset(); // v377: a retargeted buffer starts a fresh history
         rb.toolbar_paint = None;
         rb.edit_asset = Some(id);
@@ -53938,6 +54004,128 @@ mod tests {
         );
     }
 
+    fn v1620_wheel_rig(tag: &str) -> (App, egui::Context, egui::Pos2) {
+        let mut app = headless_app(tag);
+        let ctx = egui::Context::default();
+        clear_canvas(&mut app);
+        open_roll_headless(&mut app, &ctx);
+        let r = app.piano_roll.as_mut().unwrap();
+        r.row_h = 9.0;
+        r.vscroll_px = 340.0;
+        r.scroll_sec = 0.0;
+        r.px_per_beat = 160.0;
+        r.pat.notes = vec![crate::midipat::Note {
+            ch: 0, note: 60, vel: 100, press: 0, start: 0, len: u32::from(PPQ), bend: None,
+        }];
+        frame(&mut app, &ctx, vec![]);
+        let r = app.piano_roll.as_ref().unwrap();
+        let cv = r.canvas_rect.expect("painted roll");
+        let note = egui::pos2(cv.min.x + 58.0 + 80.0,
+            cv.max.y - crate::kit::SCROLLBAR_W + r.vscroll_px - 60.5 * r.row_h);
+        (app, ctx, note)
+    }
+
+    fn v1620_wheel(unit: egui::MouseWheelUnit, dy: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn v1620_velocity_and_scroll(app: &App) -> (u8, f32) {
+        let r = app.piano_roll.as_ref().unwrap();
+        (r.pat.notes[0].vel, r.vscroll_px)
+    }
+
+    fn v1620_wheel_hint(shapes: &[egui::epaint::ClippedShape], hint: &str) -> bool {
+        shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(text)
+            if text.galley.text().contains(hint) && text.galley.text().contains("RMB: length")))
+    }
+
+    #[test]
+    fn v1620_stationary_wheel_does_not_catch_a_note() {
+        let (mut app, ctx, note) = v1620_wheel_rig("v1620-scroll");
+        let p = note + egui::vec2(0.0, 5.0 * 18.0); // Five wheel notches below C4.
+        let line = egui::MouseWheelUnit::Line;
+        let (_, start) = v1620_velocity_and_scroll(&app);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        for _ in 0..5 {
+            frame(&mut app, &ctx, vec![v1620_wheel(line, 1.0)]);
+        }
+        assert_eq!(v1620_velocity_and_scroll(&app), (100, start + 90.0),
+            "five notches bring the note under the pointer");
+        assert!(v1620_wheel_hint(&v168_probe(&mut app, &ctx, vec![]), "wheel = scroll"),
+            "the note's hover readout still advertises scroll");
+        for _ in 5..25 {
+            // A redundant move event without a coordinate change is not motion.
+            frame(&mut app, &ctx, vec![moved(p), v1620_wheel(line, 1.0)]);
+        }
+        let (_, top) = v1620_velocity_and_scroll(&app);
+        frame(&mut app, &ctx, vec![v1620_wheel(line, -1.0)]);
+        let (_, down) = v1620_velocity_and_scroll(&app);
+        for _ in 1..25 {
+            frame(&mut app, &ctx, vec![v1620_wheel(line, -1.0)]);
+        }
+        let (vel, bottom) = v1620_velocity_and_scroll(&app);
+        assert_eq!(vel, 100, "scrolling past C4 must not trim it (offsets {start}/{top}/{down}/{bottom})");
+        assert!(top > start + 90.0 && down < top && bottom < down,
+            "view must keep scrolling up and back down: {start}/{top}/{down}/{bottom}");
+    }
+
+    #[test]
+    fn v1620_move_onto_note_then_wheel_applies_configured_step() {
+        let (mut app, ctx, note) = v1620_wheel_rig("v1620-step");
+        app.roll_vel_step = 17;
+        let (_, scroll) = v1620_velocity_and_scroll(&app);
+        frame(&mut app, &ctx, vec![moved(note + egui::vec2(0.0, 18.0))]);
+        frame(&mut app, &ctx, vec![moved(note), v1620_wheel(egui::MouseWheelUnit::Line, -1.0)]);
+        assert_eq!(v1620_velocity_and_scroll(&app), (83, scroll));
+        assert!(app.status.contains("velocity") && app.status.ends_with("83"), "{}", app.status);
+        assert!(v1620_wheel_hint(&v168_probe(&mut app, &ctx, vec![]), "wheel = velocity"),
+            "the note's hover readout advertises the armed trim");
+    }
+
+    #[test]
+    fn v1620_split_notches_accumulate_once_in_both_units() {
+        let (mut app, ctx, note) = v1620_wheel_rig("v1620-fraction");
+        let (_, scroll) = v1620_velocity_and_scroll(&app);
+        let egui_line = ctx.options(|o| o.input_options.line_scroll_speed);
+        frame(&mut app, &ctx, vec![moved(note)]);
+        for (unit, notch, before, after) in [
+            (egui::MouseWheelUnit::Line, -1.0, 100, 95),
+            (egui::MouseWheelUnit::Point, egui_line, 95, 100),
+        ] {
+            for _ in 0..7 {
+                frame(&mut app, &ctx, vec![v1620_wheel(unit, notch / 8.0)]);
+                assert_eq!(v1620_velocity_and_scroll(&app), (before, scroll), "partial {unit:?}");
+            }
+            frame(&mut app, &ctx, vec![v1620_wheel(unit, notch / 8.0)]);
+            assert_eq!(v1620_velocity_and_scroll(&app), (after, scroll), "one {unit:?} notch");
+        }
+        // Ten 4-point events (40 points at the default scale) must also
+        // complete exactly one step, not miss due to rounding each event.
+        let tenth = egui_line / 10.0;
+        for _ in 0..10 {
+            frame(&mut app, &ctx, vec![v1620_wheel(egui::MouseWheelUnit::Point, -tenth)]);
+        }
+        assert_eq!(v1620_velocity_and_scroll(&app), (95, scroll));
+    }
+
+    #[test]
+    fn v1620_touchpad_scroll_uses_line_scale() {
+        let (mut app, ctx, note) = v1620_wheel_rig("v1620-pixels");
+        let p = note + egui::vec2(0.0, 5.0 * 18.0);
+        let (_, start) = v1620_velocity_and_scroll(&app);
+        let egui_line = ctx.options(|o| o.input_options.line_scroll_speed);
+        frame(&mut app, &ctx, vec![moved(p)]);
+        for _ in 0..8 {
+            frame(&mut app, &ctx, vec![v1620_wheel(egui::MouseWheelUnit::Point, egui_line / 8.0)]);
+        }
+        assert_eq!(v1620_velocity_and_scroll(&app), (100, start + 18.0));
+        frame(&mut app, &ctx, vec![v1620_wheel(egui::MouseWheelUnit::Line, -1.0)]);
+        assert_eq!(v1620_velocity_and_scroll(&app), (100, start));
+    }
+
     /// v38 R3: the route picker's track rows read the instrument FROM
     /// THE ENGINE TABLE — the instance the audio thread actually holds.
     /// A track whose UI name mirror is EMPTY but whose engine slot is
@@ -59546,6 +59734,7 @@ mod tests {
             changed: false,
             gesture: RollGesture::None,
             canvas_rect: None,
+            wheel_vel: Default::default(),
             new_vel: 100,
             toolbar_paint: None,
             toolbar_vel_curve: false,
@@ -59819,6 +60008,7 @@ mod tests {
             changed: false,
             gesture: RollGesture::None,
             canvas_rect: None,
+            wheel_vel: Default::default(),
             new_vel: 100,
             toolbar_paint: None,
             toolbar_vel_curve: false,
@@ -79813,7 +80003,7 @@ mod tests {
             );
             assert!(
                 texts.iter().any(|s| s
-                    .contains("velocity \u{b7} drag a bar \u{b7} wheel over note or bar")),
+                    .contains("velocity \u{b7} drag a bar")),
                 "lane header names the lane at h={h} (got {texts:?})"
             );
             assert!(
@@ -98036,6 +98226,7 @@ mod tests {
             changed: false,
             gesture: RollGesture::None,
             canvas_rect: None,
+            wheel_vel: Default::default(),
             new_vel: 100,
             toolbar_paint: None,
             toolbar_vel_curve: false,
@@ -132773,6 +132964,7 @@ mod tests {
     // v670: Ctrl+A / Escape select matrix.
     include!("ui/v670_select_keys_tests.rs");
     include!("ui/v1307_preview_selection_tests.rs");
+    include!("ui/v1640_preview_velocity_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).

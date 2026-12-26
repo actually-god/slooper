@@ -166,8 +166,7 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 - **Quick clicks in the piano roll are heard.** A key or note clicked faster
   than one audio buffer could reach the instrument as nothing at all. A click
-  now sounds for at least 100 ms. Letting go of a key on a script synth or the
-  default piano now lets the note ring out instead of cutting it.
+  now sounds for at least 100 ms.
 - **Saving keeps what you changed in an open VST3 window.** Some plugins do not
   report every change to the host, for instance a cable added in Cardinal, so a
   project or track template saved with the window open kept the older patch. A
@@ -183,6 +182,13 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   on-screen keyboards inside the window play on the plugin's track or effect
   slot, also while the transport is stopped. The window now works on the
   instance you hear, so preset changes no longer reload the plugin on close.
+- **Plugin notes survive a playhead jump.** Seeking releases the previous
+  notes without silencing notes that start at the destination. Stop sends
+  note-offs to VST2, VST3 and CLAP instruments so held notes don't get stuck.
+- **Roll notes preview at their own velocity.** Placing, painting, clicking or
+  dragging a note used to sound it at velocity 100 whatever its velocity, so a
+  quiet note only sounded quiet in playback. Piano and sampler-map keys still
+  play at 100.
 - **VST3 plugins open faster.** Each open loaded the plugin a second time to
   read its name and type, and built a throwaway editor view; a plugin that has
   an editor is now asked only on its first open. The time the plugin spends
