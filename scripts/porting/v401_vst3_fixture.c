@@ -10,7 +10,7 @@
  *                    f64 tuning_norm (NaN-free: 0.5 until an expression),
  *                    int32 n_expr, pad }   (n_expr per voice)
  *   Off  o[8]    = { int32 noteId, pitch, sampleOffset, pad }
- * v1610: MidiObserver counters (8 x u32) follow the note records.
+ * v1650: MidiObserver counters (8 x u32) follow the note records.
  * Voices fill in noteOn order; an expression binds to the voice whose
  * noteId it names. The host pin parses this exact block.
  *
@@ -20,7 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include "v1610_midi_observer.h"
+#include "v1650_midi_observer.h"
 
 #if defined(_WIN32)
 #define FX_API __declspec(dllexport)

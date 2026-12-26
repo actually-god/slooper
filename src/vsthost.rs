@@ -358,7 +358,8 @@ pub trait StageEntry: Send + Sync {
     fn note_tuning(&self) -> bool {
         false
     }
-    /// Panic switch (transport stop/seek). Audio thread only.
+    /// Release delivered notes at the next plugin block head. Suppress the
+    /// host panic CCs if that block contains a new note-on. Audio thread only.
     fn all_notes_off(&self);
     /// Drop all buffered audio (transport seek). Audio thread only.
     fn flush(&self);
@@ -635,8 +636,9 @@ pub(crate) fn partition_due(
     deliver.clear();
     let mut keep = 0usize;
     for k in 0..pending.len() {
-        let q = pending[k];
+        let mut q = pending[k];
         if q.pos < end {
+            q.fed_order = k as u16; // MIDI_QUEUE_CAP fits in u16
             deliver.push(q);
         } else {
             pending[keep] = q;
@@ -644,7 +646,8 @@ pub(crate) fn partition_due(
         }
     }
     pending.truncate(keep);
-    deliver.sort_by_key(|q| q.pos);
+    // The original index makes this heap-free sort stable at equal positions.
+    deliver.sort_unstable_by_key(|q| (q.pos, q.fed_order));
 }
 
 /// v242 (card t_48ccb303): the single home of the v103+v167 pitch-bend
@@ -2911,8 +2914,88 @@ enum Backend {
 /// message on the RT path) is gone.
 #[derive(Clone, Copy)]
 pub(crate) struct QueuedMidi {
-    pub(crate) m: [u8; 3],
     pub(crate) pos: i64,
+    pub(crate) m: [u8; 3],
+    fed_order: u16,
+}
+
+impl QueuedMidi {
+    pub(crate) fn new(m: [u8; 3], pos: i64) -> Self {
+        Self { pos, m, fed_order: 0 }
+    }
+
+    fn note_on(&self) -> bool {
+        self.m[0] & 0xf0 == 0x90 && self.m[2] != 0
+    }
+}
+
+/// Reserve enough room for the full reset (every MIDI channel/key, three
+/// controller rests and two fallback CCs per channel, plus tuned panic).
+pub(crate) const MIDI_RESET_CAP: usize = 16 * (128 + 5) + 1;
+const _: () = assert!(MIDI_QUEUE_CAP <= u16::MAX as usize);
+
+/// v1650: note and controller state at the *delivery* boundary, per
+/// plugin instance, not per track or input queue. Seek discards staged
+/// events but leaves this ledger intact: a dropped note-off didn't reach
+/// the plugin, and neither did a note-on still waiting for a full block.
+#[derive(Default)]
+pub(crate) struct MidiRelease {
+    pub(crate) armed: bool,
+    keys: [u128; 16],
+    sustain: u16,
+    sostenuto: u16,
+    bent: u16,
+}
+
+impl MidiRelease {
+    pub(crate) fn observe(&mut self, [status, d1, d2]: [u8; 3]) {
+        let ch = (status & 15) as usize;
+        let bit = 1 << ch;
+        let key = 1u128 << (d1 & 127);
+        let set = |mask: &mut u16, on| {
+            if on { *mask |= bit } else { *mask &= !bit }
+        };
+        match status & 0xf0 {
+            0x90 if d2 != 0 => self.keys[ch] |= key,
+            0x80 | 0x90 => self.keys[ch] &= !key,
+            0xb0 if d1 == 64 => set(&mut self.sustain, d2 >= 64),
+            0xb0 if d1 == 66 => set(&mut self.sostenuto, d2 >= 64),
+            0xe0 => set(&mut self.bent, (d1, d2) != (0, 64)),
+            // Do not forget held keys on CC120/123 — some synths ignore them.
+            _ => {}
+        }
+    }
+
+    /// Prefix the actual plugin block, after its complete due set is known.
+    /// Rest events are already in plugin wire units, not BendMirror inputs.
+    /// Reset precedes new events even when they share the same sample.
+    pub(crate) fn prepend(&mut self, due: &mut Vec<QueuedMidi>, start: i64, tuned: bool) {
+        if !std::mem::take(&mut self.armed) {
+            return;
+        }
+        let tail = due.len();
+        let fallback = !due.iter().any(QueuedMidi::note_on);
+        let mut push = |m| due.push(QueuedMidi::new(m, start));
+        if tuned {
+            push([crate::audio::TUNE_PANIC, 0, 0]);
+        }
+        for ch in 0..16u8 {
+            let mut keys = self.keys[ch as usize];
+            while keys != 0 {
+                push([0x80 | ch, keys.trailing_zeros() as u8, 0]);
+                keys &= keys - 1;
+            }
+            let bit = 1 << ch;
+            if self.sustain & bit != 0 { push([0xb0 | ch, 64, 0]); }
+            if self.sostenuto & bit != 0 { push([0xb0 | ch, 66, 0]); }
+            if self.bent & bit != 0 { push([0xe0 | ch, 0, 64]); }
+            if fallback {
+                push([0xb0 | ch, 123, 0]);
+                push([0xb0 | ch, 120, 0]);
+            }
+        }
+        due.rotate_left(tail);
+    }
 }
 
 /// Soft cap of the pending-MIDI queue. Sized far above the worst case the
@@ -2920,9 +3003,8 @@ pub(crate) struct QueuedMidi {
 /// per 512-sample block; this is ~800 blocks' worth) — reaching it means
 /// the plugin stopped consuming, and the overflow is COUNTED, never silent.
 pub(crate) const MIDI_QUEUE_CAP: usize = 8192;
-/// v595: due-event staging pre-sized at open (`deliver`, VST2 `ev_pool` /
-/// `ev_batch`) so the first MIDI block allocates nothing on the RT thread.
-const MIDI_PREALLOC: usize = 256;
+/// Maximum due MIDI including the transport-reset prefix. Allocated at open.
+const MIDI_DELIVER_CAP: usize = MIDI_QUEUE_CAP + MIDI_RESET_CAP;
 
 /// v227 (card t_4a538e7e): how many consecutive blocks `deliver_midi` may
 /// defer a due run while the VST3 command-ring producer end is contended
@@ -3023,6 +3105,7 @@ struct RtState {
     pending_midi: Vec<QueuedMidi>,
     /// Scratch: this internal block's due events, sorted by position.
     deliver: Vec<QueuedMidi>,
+    release: MidiRelease,
     /// v227: consecutive control-lock contentions that deferred the due
     /// run (see `deliver_contention`). RT thread only.
     midi_retries: u32,
@@ -3039,20 +3122,10 @@ struct RtState {
     /// Messages discarded because the queue was full (never silent again:
     /// surfaced through `RtStageEntry::midi_drops`).
     midi_drops: Arc<AtomicU64>,
-    /// VST2-only: stable heap slots for raw events — `api::Events` carries
-    /// pointers, so the events must not move. Filled on first use, reused.
-    // The Box is load-bearing (address stability: `api::Events` carries raw
-    // pointers into these slots), so clippy's vec_box is allowed here.
-    #[allow(clippy::vec_box)]
-    ev_pool: Vec<Box<vst2::api::Event>>,
-    /// VST2-only: the per-block `processEvents` flexible-array buffer —
-    /// the two leading pointer slots hold the `api::Events` header
-    /// (num_events + C pad, reserved), slots 2.. carry one event pointer
-    /// each (v115/t_056d6714: replaces a fixed 64-slot stack array whose
-    /// clamp silently DROPPED due events 65+ — the partition had already
-    /// drained them from `pending_midi`, and `midi_drops` never saw
-    /// them). Grows once to the largest block, never shrinks — same
-    /// amortized, no-steady-state-alloc doctrine as `ev_pool`.
+    /// VST2-only: fixed raw event slots and flexible-array pointer batch.
+    /// The slots never move once opened; the first two pointer slots hold
+    /// the `api::Events` header.
+    ev_pool: Vec<vst2::api::Event>,
     ev_batch: Vec<*mut vst2::api::Event>,
     /// v103+v242 (card t_48ccb303): the bend-currency law state — the single
     /// home [`BendMirror`] (control writes the shared range via
@@ -3915,18 +3988,13 @@ fn assemble(
 ) -> RtStageEntry {
     let last: Vec<f32> = (0..descs.len()).map(|k| params.get(k)).collect();
     let seen_gen = params.generation();
-    // v595 (card t_43745ce4): size the RT MIDI staging HERE (control thread,
-    // open time) so the first event-carrying block never allocates on the
-    // audio thread. Measured before/after in the card comment: first-block
-    // RT allocs VST3 3 -> 0, VST2 18 -> 0 (steady state was already 0).
-    // Only VST2 uses the raw event pool/array; a block carrying more than
-    // MIDI_PREALLOC due events still grows once (documented watermark).
+    // Reserve the bounded queue AND the largest reset burst at open. VST2
+    // takes the entire due batch in one processEvents call, never in chunks.
     let (v2_ev_pool, v2_ev_batch) = if matches!(parts.backend, Backend::V2(_)) {
         (
-            // SAFETY: a zeroed `api::Event` is the benign null record the
-            // lazy path already pushed.
-            (0..MIDI_PREALLOC).map(|_| Box::new(unsafe { std::mem::zeroed() })).collect(),
-            vec![std::ptr::null_mut(); 2 + MIDI_PREALLOC],
+            // A zeroed api::Event is the benign null record, overwritten before use.
+            (0..MIDI_DELIVER_CAP).map(|_| unsafe { std::mem::zeroed() }).collect(),
+            vec![std::ptr::null_mut(); 2 + MIDI_DELIVER_CAP],
         )
     } else {
         (Vec::new(), Vec::new())
@@ -3947,8 +4015,10 @@ fn assemble(
         in_ring: FxRing::with_capacity(RING_CAP),
         out_ring: FxRing::with_capacity(RING_CAP),
         echo: FxRing::with_capacity(RING_CAP),
-        pending_midi: Vec::with_capacity(256),
-        deliver: Vec::with_capacity(MIDI_PREALLOC),
+        // Both queues can serve as `pending` after the v227 retry swap.
+        pending_midi: Vec::with_capacity(MIDI_DELIVER_CAP),
+        deliver: Vec::with_capacity(MIDI_DELIVER_CAP),
+        release: MidiRelease::default(),
         midi_retries: 0,
         abs_fed: 0,
         abs_processed: 0,
@@ -4863,7 +4933,7 @@ impl RtStageEntry {
                 midi_drops.fetch_add(1, Ordering::Relaxed);
                 false
             } else {
-                pending_midi.push(QueuedMidi { m, pos });
+                pending_midi.push(QueuedMidi::new(m, pos));
                 true
             }
         });
@@ -4891,21 +4961,11 @@ impl RtStageEntry {
         self.feed_midi([0xD0 | ch & 0x0F, val & 0x7F, 0]);
     }
 
-    /// Panic switch: all-notes-off + all-sounds-off on every channel.
-    /// Audio thread only.
+    /// Arm an instance release. Don't queue panic CCs before we know the
+    /// note-ons sharing the next actual plugin block.
     pub fn all_notes_off(&self) {
-        if self.note_tuning {
-            // v401: per-note tuned voices carry host-minted ids that the CC
-            // panic below cannot name — release them explicitly.
-            self.feed_midi([crate::audio::TUNE_PANIC, 0, 0]);
-        }
-        for c in 0..16u8 {
-            self.cc(c, 123, 0);
-            self.cc(c, 120, 0);
-            // v42/MPE: center the bend wheel too — a dead player's bent
-            // note must not haunt the next take.
-            self.feed_midi([0xE0 | c, 0, 64]);
-        }
+        let s = unsafe { &mut *self.state.get() };
+        s.release.armed = true;
     }
 
     /// Drop all buffered audio. Audio thread only (called from the engine's
@@ -4919,6 +4979,7 @@ impl RtStageEntry {
         s.echo.clear();
         s.pending_midi.clear();
         s.deliver.clear();
+        s.midi_retries = 0;
         // v297: the queued wheel values never reached the plugin, so its
         // per-channel wheel state is unknown — drop the dedup memory.
         s.bend.reset_wheel();
@@ -5043,7 +5104,7 @@ impl RtStageEntry {
                     if pending_midi.len() >= MIDI_QUEUE_CAP {
                         false
                     } else {
-                        pending_midi.push(QueuedMidi { m, pos: bpos });
+                        pending_midi.push(QueuedMidi::new(m, bpos));
                         true
                     }
                 });
@@ -5125,7 +5186,7 @@ impl RtStageEntry {
     /// (v115); VST3 goes through the runner's command ring (pushes never
     /// block; a full ring is COUNTED).
     fn deliver_midi(&self, s: &mut RtState) {
-        if s.pending_midi.is_empty() {
+        if s.pending_midi.is_empty() && !s.release.armed {
             return;
         }
         let start = s.abs_processed;
@@ -5136,7 +5197,7 @@ impl RtStageEntry {
         // claphost::fill_events — no alloc, no realloc on the RT thread
         // (the field is cleared, never destroyed: v141 no-churn law).
         partition_due(&mut s.pending_midi, &mut s.deliver, end);
-        if s.deliver.is_empty() {
+        if s.deliver.is_empty() && !s.release.armed {
             return;
         }
         // Destructure so the delivery loops below may touch `deliver`,
@@ -5149,6 +5210,7 @@ impl RtStageEntry {
             backend,
             midi_drops,
             midi_retries,
+            release,
             ..
         } = s;
         if matches!(backend, Backend::V3(_)) {
@@ -5168,6 +5230,7 @@ impl RtStageEntry {
                 *midi_retries = 0;
                 if let Some(c) = g.as_mut() {
                     use vst3_host::midi::MidiEvent;
+                    release.prepend(deliver, start, self.note_tuning);
                     // v401 (card t_8497ae2e): per-note tuning prefix state. The
                     // EDO pass places a kind-8 carrier `[0xF5, lsb, msb]`
                     // (residual) / `[TUNE_KEY]` (physical key) immediately
@@ -5197,6 +5260,9 @@ impl RtStageEntry {
                         let ch = MIDI_CHANNELS[(q.m[0] & 0x0F) as usize];
                         let (d1, d2) = (q.m[1], q.m[2]);
                         let slot = |key: u8| ((q.m[0] & 0x0F) as u16) * 128 + key as u16;
+                        // Tuned voices are tracked by exact note id in the
+                        // runner. Do not also track their remapped wire key.
+                        let ordinary = key_pend.is_none();
                         let ok = match q.m[0] & 0xF0 {
                             0x90 if d2 > 0 => match key_pend.take() {
                                 // Tuned voice: note-on + its own tuning expression.
@@ -5277,6 +5343,8 @@ impl RtStageEntry {
                         };
                         if !ok {
                             midi_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        } else if ordinary {
+                            release.observe(q.m);
                         }
                     }
                 }
@@ -5298,24 +5366,13 @@ impl RtStageEntry {
         // dead note, losing a note-off left one ringing forever ("no
         // sustain, every note the same short blip"). The VST2 flexible
         // array pattern: header + N pointers laid out like `api::Events`.
-        // v115 (card t_056d6714): the batch is built in `ev_batch`, grown
-        // to the DUE COUNT — never clamped to a fixed capacity. The
-        // partition above already drained every due event out of
-        // `pending_midi`, so a smaller batch silently DROPPED the
-        // overflow: neither delivered, nor deferred, nor counted into
-        // `midi_drops` (the old 64-slot stack array capped a queue the
-        // module advertises as drop-free up to `MIDI_QUEUE_CAP`). The
-        // buffer is the spec's flexible-array shape itself: the
-        // `api::Events` header (whose trailing 2-slot placeholder the
-        // spec says to enlarge) laid into the leading two pointer slots,
-        // then one pointer per due event.
+        // v115: deliver the ENTIRE due batch in a single flexible array.
         if let Backend::V2(inst) = backend {
             use vst2::{api, plugin::Plugin};
+            release.prepend(deliver, start, false);
             let n = deliver.len();
-            // The pool grows once, then every event is a reuse.
-            while ev_pool.len() < n {
-                // Zeroed raw event: a benign null record until overwritten.
-                ev_pool.push(Box::new(unsafe { std::mem::zeroed() }));
+            if n == 0 {
+                return;
             }
             // Header mirror: layout-identical to `api::Events`' prefix
             // (num_events i32 + C pad + isize reserved = 16 bytes, 8-
@@ -5330,13 +5387,6 @@ impl RtStageEntry {
                 std::mem::size_of::<EvHead>() == 2 * std::mem::size_of::<*mut ()>()
                     && std::mem::align_of::<EvHead>() == std::mem::align_of::<*mut ()>()
             );
-            // Grow once to the largest block, never shrinks (RT doctrine,
-            // like `ev_pool`). Min 4 slots so a whole `&api::Events`
-            // stays in bounds even for a single event (n=1 => 3 slots
-            // would under-run the type's 2-slot placeholder array).
-            while ev_batch.len() < (2 + n).max(4) {
-                ev_batch.push(std::ptr::null_mut());
-            }
             let base = ev_batch.as_mut_ptr();
             {
                 // SAFETY: `base` is 8-aligned with >= 4 slots; EvHead is
@@ -5365,9 +5415,10 @@ impl RtStageEntry {
                 // Identical layout — the crate's own transmute idiom.
                 let mut raw: api::Event = unsafe { std::mem::transmute(me) };
                 raw.event_type = api::EventType::Midi;
-                *ev_pool[k] = raw;
-                // SAFETY: buffer grown above to >= 2 + n slots.
-                unsafe { std::ptr::write(base.add(2 + k), ev_pool[k].as_mut()) };
+                ev_pool[k] = raw;
+                // SAFETY: the fixed buffer holds >= 2 + n slots.
+                unsafe { std::ptr::write(base.add(2 + k), &mut ev_pool[k]) }
+                release.observe(q.m);;
             }
             // `ev_batch`'s prefix is layout-identical to `api::Events`
             // with the trailing pointer array enlarged to n — exactly
@@ -9947,7 +9998,8 @@ mod tests {
         assert!(help.contains(&format!("deliver.{}()", "clear")), "v242: the home must clear (not destroy) deliver — capacity persists");
         assert!(help.contains(&keep), "v242: the home must own the one-pass compaction");
         assert!(help.contains(&format!("pending.{}(keep)", "truncate")), "v242: the home must truncate the compaction tail");
-        assert!(help.contains(&format!("deliver.sort_{}_key", "by")), "v242: the home must keep the STABLE position sort");
+        assert!(help.contains(concat!("deliver.sort_unstable", "_by_key(|q| (q.pos, q.fed_order))")),
+            "v242: the home keeps fed order at equal positions without heap scratch");
         // NEGATIVE: the RT partition must never pay clones again (the CLAP
         // twin's regression class — QueuedMidi is Copy).
         assert!(
@@ -10532,7 +10584,7 @@ mod tests {
 
     #[test]
     fn v242_partition_due_order() {
-        let q = |tag: u8, pos: i64| QueuedMidi { m: [tag, 1, 2], pos };
+        let q = |tag: u8, pos: i64| QueuedMidi::new([tag, 1, 2], pos);
         let mut pending = vec![q(1, 5), q(2, 3), q(3, 3), q(4, 1), q(5, 7)];
         let mut deliver = vec![q(9, 9)]; // must be CLEARED, not appended to
         partition_due(&mut pending, &mut deliver, 4);

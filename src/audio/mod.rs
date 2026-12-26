@@ -5552,8 +5552,7 @@ impl std::ops::Index<usize> for EdoRes {
 impl EdoRes {
     /// Forget every tracked voice (their synth was `all_off`ed / seeked).
     pub(crate) fn clear_voices(&mut self) {
-        self.n = 0;
-        self.src_seen = 0;
+        *self = Self::default();
     }
 
     /// Test/inspection: the residual currently on `c`'s wheel bookkeeping.
@@ -6187,11 +6186,8 @@ impl Proc {
             && block_n != 0;
         // v1520: a ringing audition is not the stopped transport's to cut.
         // On the stop edge itself everything is swept as before.
-        let keep = if std::mem::replace(&mut self.pat_ran, pattern_run) {
-            0
-        } else {
-            self.aud_tail
-        };
+        let was_running = std::mem::replace(&mut self.pat_ran, pattern_run);
+        let keep = if was_running { 0 } else { self.aud_tail };
         if !pattern_run {
             // Transport stopped (or the pattern table went away) while
             // pattern voices were sounding: silence them once so nothing
@@ -6200,7 +6196,7 @@ impl Proc {
             // voices — the keyboard is not the transport, a held key rings
             // through a stopped transport until its key-up arrives.
             let kept = |t: usize| (keep >> t) & 1 != 0;
-            if (0..MAX_LOOPS)
+            if was_running || (0..MAX_LOOPS)
                 .any(|t| !kept(t) && (self.midi_sustain[t] || self.midi_ring_to[t] != 0))
             {
                 for (t, h) in self
@@ -6233,6 +6229,21 @@ impl Proc {
                     if !held_on_default {
                         d.all_off();
                         self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
+                    }
+                }
+                // Lane copies own separate plugin note queues. Spare lane 0
+                // when it is playing the keyboard or an audition, as above.
+                for (t, row) in self.poly_cache.iter().enumerate() {
+                    if !self.engine.poly_on(t) {
+                        continue;
+                    }
+                    for (ci, copy) in row.iter().enumerate() {
+                        if let Some(h) = copy
+                            && (ci != 0 || (self.live_notes[t] <= 0 && self.aud_held[t] <= 0 && !kept(t)))
+                        {
+                            h.all_off();
+                            self.edo_res[t].clear_voices();
+                        }
                     }
                 }
             }
@@ -8881,6 +8892,14 @@ impl Proc {
             self.aud_p_res.clear_voices();
             for inst in self.synths_cache.iter().flatten() {
                 inst.all_off();
+            }
+            // Poly lanes play separate instances, not the live track binding.
+            for (t, row) in self.poly_cache.iter().enumerate() {
+                if self.engine.poly_on(t) {
+                    for inst in row.iter().flatten() {
+                        inst.all_off();
+                    }
+                }
             }
             if let Some(d) = &self.dflt_synth {
                 d.all_off();
@@ -16178,7 +16197,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1306_monitor_selection_tests.rs");
     include!("v1313_midi_selection_tests.rs");
     include!("v1520_live_preview_tests.rs");
-    include!("v1610_transport_tests.rs");
+    include!("v1650_transport_tests.rs");
 }
 
 #[cfg(test)]

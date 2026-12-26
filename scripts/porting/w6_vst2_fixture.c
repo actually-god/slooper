@@ -20,7 +20,7 @@
  */
 #include <stdint.h>
 #include <string.h>
-#include "v1610_midi_observer.h"
+#include "v1650_midi_observer.h"
 
 static MidiObserver midi_obs;
 

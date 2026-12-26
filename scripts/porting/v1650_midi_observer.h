@@ -1,6 +1,6 @@
 /* Transport fixtures count events at the plugin boundary, in actual process blocks. */
-#ifndef SLOOPER_V1610_MIDI_OBSERVER_H
-#define SLOOPER_V1610_MIDI_OBSERVER_H
+#ifndef SLOOPER_V1650_MIDI_OBSERVER_H
+#define SLOOPER_V1650_MIDI_OBSERVER_H
 #include <stdint.h>
 
 enum { OBS_ON, OBS_OFF, OBS_CLASH, OBS_PANIC, OBS_ON_AT, OBS_OFF_KEY,

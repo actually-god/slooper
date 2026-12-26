@@ -1,5 +1,5 @@
 // These observers read the events received by the real plugin, not the host queue.
-fn v1610_open(kind: crate::vsthost::VstKind) -> Arc<dyn crate::vsthost::StageEntry> {
+fn v1650_open(kind: crate::vsthost::VstKind) -> Arc<dyn crate::vsthost::StageEntry> {
     use crate::vsthost::VstKind::*;
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
     let ext = if cfg!(windows) { "dll" } else { "so" };
@@ -11,7 +11,7 @@ fn v1610_open(kind: crate::vsthost::VstKind) -> Arc<dyn crate::vsthost::StageEnt
     crate::vsthost::open_pid(&path, kind, None, 48_000, None, None).expect("transport fixture").entry
 }
 
-fn v1610_observe(e: &dyn crate::vsthost::StageEntry) -> [u32; 8] {
+fn v1650_observe(e: &dyn crate::vsthost::StageEntry) -> [u32; 8] {
     use crate::vsthost::{RtStageEntry, VstKind::*};
     match e.kind() {
         V2 => {
@@ -33,7 +33,7 @@ fn v1610_observe(e: &dyn crate::vsthost::StageEntry) -> [u32; 8] {
     }
 }
 
-fn v1610_song(entry: Arc<dyn crate::vsthost::StageEntry>, notes: &[(u32, u8)], controls: bool) -> Arc<Engine> {
+fn v1650_song(entry: Arc<dyn crate::vsthost::StageEntry>, notes: &[(u32, u8)], controls: bool) -> Arc<Engine> {
     let e = Engine::new();
     e.set_sample_rate(48_000);
     let mut pat = crate::midipat::Pattern::new(120);
@@ -54,32 +54,32 @@ fn v1610_song(entry: Arc<dyn crate::vsthost::StageEntry>, notes: &[(u32, u8)], c
     e
 }
 
-fn v1610_check_transport(kind: crate::vsthost::VstKind) {
+fn v1650_check_transport(kind: crate::vsthost::VstKind) {
     const N: usize = 256; // two backend callbacks per plugin block
-    let entry = v1610_open(kind);
+    let entry = v1650_open(kind);
     // At 48k/120 BPM one tick is 50 samples. The destination note lands at
     // sample 350 of the plugin block, 94 samples into the SECOND callback.
-    let e = v1610_song(entry.clone(), &[(0, 60), (1447, 65)], true);
+    let e = v1650_song(entry.clone(), &[(0, 60), (1447, 65)], true);
     let mut p = v117_proc(&e);
     let io = V117Io { out: vec![0.0; N] };
     let mut input = Vec::new();
     let mut run = || p.process_block(N, &mut input, &io);
     run();
     run();
-    let initial = v1610_observe(&*entry);
+    let initial = v1650_observe(&*entry);
     e.set_transport(true);
     run();
     run();
-    let held = v1610_observe(&*entry);
+    let held = v1650_observe(&*entry);
     assert_eq!(held[0], initial[0] + 1, "{kind:?}: first note reached instrument");
     e.seek_to(72_000);
     let allocs = crate::testing_alloc::allocs_during(|| { run(); run(); });
-    let jump = v1610_observe(&*entry);
+    let jump = v1650_observe(&*entry);
     // Assert after Stop too, so a red run reports both faults in one row.
     e.set_transport(false);
     run();
     run();
-    let stop = v1610_observe(&*entry);
+    let stop = v1650_observe(&*entry);
     assert_eq!(
         [jump[0] - held[0], jump[1] - held[1], jump[2] - held[2], jump[3] - held[3],
          jump[4], jump[5], jump[6] - held[6], jump[7] - held[7], stop[1] - jump[1],
@@ -92,18 +92,18 @@ fn v1610_check_transport(kind: crate::vsthost::VstKind) {
 
 #[test]
 #[ignore = "slow-tier: loads the cross-platform VST2 fixture"]
-fn v1610_vst2_transport_releases_notes() {
-    v1610_check_transport(crate::vsthost::VstKind::V2);
+fn v1650_vst2_transport_releases_notes() {
+    v1650_check_transport(crate::vsthost::VstKind::V2);
 }
 
 #[test]
 #[ignore = "slow-tier: loads the cross-platform VST3 fixture"]
-fn v1610_vst3_transport_releases_notes() {
-    v1610_check_transport(crate::vsthost::VstKind::V3);
+fn v1650_vst3_transport_releases_notes() {
+    v1650_check_transport(crate::vsthost::VstKind::V3);
 }
 
 #[test]
 #[ignore = "slow-tier: loads the cross-platform CLAP fixture"]
-fn v1610_clap_transport_releases_notes() {
-    v1610_check_transport(crate::vsthost::VstKind::Clap);
+fn v1650_clap_transport_releases_notes() {
+    v1650_check_transport(crate::vsthost::VstKind::Clap);
 }

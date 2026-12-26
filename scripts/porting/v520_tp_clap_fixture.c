@@ -19,7 +19,7 @@
 #include <string.h>
 
 #include <clap/clap.h>
-#include "v1610_midi_observer.h"
+#include "v1650_midi_observer.h"
 
 typedef struct sc_plugin {
    clap_plugin_t        plugin;
