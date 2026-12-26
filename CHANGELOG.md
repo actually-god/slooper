@@ -8,6 +8,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Added
 
+- **Every plugin in a VST3 suite.** A VST3 bundle that holds several plugins now
+  lists each one under its own name, so all of LSP Plugins can be picked instead
+  of only its first entry. Projects saved before this open the same plugin as
+  they did.
 - **Loading intro.** The wireframe sloop takes shape in the main window
   on your theme's window background while samples and scripts load. Click or
   press a key to skip the 3.7-second animation. If loading takes longer, the

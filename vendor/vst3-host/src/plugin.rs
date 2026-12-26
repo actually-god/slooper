@@ -722,6 +722,7 @@ pub struct Plugin {
     // Internal state is hidden from public API
     pub(crate) info: PluginInfo,
     pub(crate) compatibility: Vec<crate::discovery::ClassCompatibility>,
+    pub(crate) audio_classes: Vec<crate::discovery::AudioClass>,
     pub(crate) is_processing: bool,
     /// Configured sample rate (exposed via [`Plugin::sample_rate`]).
     pub(crate) sample_rate: f64,
@@ -1205,6 +1206,12 @@ impl Plugin {
     /// `IPluginCompatibility` class.
     pub fn class_compatibility(&self) -> &[crate::discovery::ClassCompatibility] {
         &self.compatibility
+    }
+
+    /// SLOOPER PATCH (v1570): every audio class of the bundle this plugin came from, in factory
+    /// order (empty for a process-isolated plugin).
+    pub fn audio_classes(&self) -> &[crate::discovery::AudioClass] {
+        &self.audio_classes
     }
 
     /// Retired class ids which this loaded audio class replaces.
@@ -3209,6 +3216,7 @@ mod public_surface_tests {
                 has_gui: false,
             },
             compatibility: Vec::new(),
+            audio_classes: Vec::new(),
             is_processing: false,
             sample_rate: 44_100.0,
             block_size: 512,

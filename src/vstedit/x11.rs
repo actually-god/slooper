@@ -675,6 +675,8 @@ impl Shared {
 /// bind their event loop to that thread and nowhere else.
 pub struct EditorWindow {
     path: String,
+    /// v1570: which plugin of a multi-plugin file (see [`Self::bind_plugin`]).
+    plugin_id: Option<String>,
     /// v85: the identity string the window was opened with
     /// (`{plugin} — track N [fx M]`) — every status echo about THIS
     /// window (open, refused-to-draw, close) must name it.
@@ -743,6 +745,14 @@ impl EditorWindow {
     /// Plugin path this editor was opened for (stale-editor detection).
     pub fn path(&self) -> &str {
         &self.path
+    }
+    /// v1570: remember which plugin of its file this window belongs to.
+    pub fn bind_plugin(&mut self, plugin_id: Option<&str>) {
+        self.plugin_id = plugin_id.map(str::to_string);
+    }
+    /// v1570: the id given to [`Self::bind_plugin`].
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.plugin_id.as_deref()
     }
     /// v85: identity the window carries (plugin name + track/slot) — the
     /// honest subject for status echoes; empty only for handles created
@@ -862,6 +872,7 @@ pub fn open_editor(
     Ok(EditorWindow {
         path: path.to_string(),
         identity,
+        plugin_id: None,
         stop: shared.stop.clone(),
         closed: shared.closed.clone(),
         open_failed: shared.open_failed.clone(),
@@ -1505,6 +1516,7 @@ pub fn open_vst3_editor(
     Ok(EditorWindow {
         path: path_h,
         identity,
+        plugin_id: None,
         stop: shared.stop.clone(),
         closed: shared.closed.clone(),
         open_failed: shared.open_failed.clone(),
@@ -2596,6 +2608,7 @@ pub(crate) fn open_clap_editor(req: ClapEditorReq) -> Result<EditorWindow, Strin
     Ok(EditorWindow {
         path: path_h,
         identity,
+        plugin_id: None,
         stop: shared.stop.clone(),
         closed: shared.closed.clone(),
         open_failed: shared.open_failed.clone(),

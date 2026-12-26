@@ -13,6 +13,11 @@ mkdir -p "$out"
 cc_host=${CC:-cc}
 "$cc_host" -O2 -fPIC -shared -o "$out/v66-vst3.so" "$here/v66_vst3_fixture.c"
 echo "built $out/v66-vst3.so"
+# v1570: three plugins in one bundle.
+suite_out="$root/tests/fixtures/v1570"
+mkdir -p "$suite_out"
+"$cc_host" -O2 -fPIC -shared -o "$suite_out/v1570-suite.so" "$here/v1570_vst3_fixture.c"
+echo "built $suite_out/v1570-suite.so"
 # v1540: same plugin with an editor view and call counters.
 view_out="$root/tests/fixtures/v1540"
 mkdir -p "$view_out"
@@ -23,6 +28,8 @@ mingw_gcc=${W6_MINGW_GCC:-$HOME/Tools/llvm-mingw-20261104-ucrt-ubuntu-22.04-x86_
 if [ -x "$mingw_gcc" ]; then
 	"$mingw_gcc" -O2 -static -shared -o "$out/v66-vst3.dll" "$here/v66_vst3_fixture.c"
 	echo "built $out/v66-vst3.dll (via $mingw_gcc)"
+	"$mingw_gcc" -O2 -static -shared -o "$suite_out/v1570-suite.dll" "$here/v1570_vst3_fixture.c"
+	echo "built $suite_out/v1570-suite.dll"
 	"$mingw_gcc" -O2 -static -shared -DSLOOPER_FIXTURE_VIEW -o "$view_out/v1540-vst3.dll" "$here/v66_vst3_fixture.c"
 	echo "built $view_out/v1540-vst3.dll"
 else
