@@ -7,6 +7,7 @@
 struct V1313Synth {
     got: std::sync::Mutex<Vec<[u8; 3]>>,
     held: std::sync::Mutex<std::collections::BTreeSet<u8>>,
+    panics: std::sync::atomic::AtomicUsize,
 }
 
 impl V1313Synth {
@@ -72,6 +73,7 @@ impl crate::vsthost::StageEntry for V1313Synth {
         self.process(i, o);
     }
     fn all_notes_off(&self) {
+        self.panics.fetch_add(1, Ordering::Relaxed);
         self.held.lock().unwrap().clear();
     }
     fn flush(&self) {}

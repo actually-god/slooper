@@ -3582,12 +3582,6 @@ pub struct App {
     /// piano). Only used for the no-track PATTERN preview path (script
     /// render — instant, no plugin involved); key holds never touch it.
     aud_default_inst: Option<std::sync::Arc<crate::synth::Instance>>,
-    /// v46: cached headless audition copies, one per track. The stored
-    /// `usize` is the live handle's Arc pointer at spawn time — a swap
-    /// (set/respawn/preset/load) changes it and the next press spawns
-    /// fresh. Script handles bypass the cache entirely (spawn is one file
-    /// read; fresh always matches the current params/sampler asset).
-    aud_copy: Vec<Option<(usize, std::sync::Arc<crate::audio::SynthHandle>)>>,
     /// v46: the DEFAULT (no-track) key-hold route's piano copy.
     aud_pv_copy: Option<std::sync::Arc<crate::audio::SynthHandle>>,
     /// v46: pitch currently held by a press-and-hold roll gesture. Any
@@ -4717,7 +4711,6 @@ impl App {
             snap_on: cfg.snap_on,
             preview_playing: None,
             aud_default_inst: None,
-            aud_copy: (0..MAX_LOOPS).map(|_| None).collect(),
             aud_pv_copy: None,
             roll_hold: None,
             proj_name: String::new(),
@@ -18456,7 +18449,7 @@ impl App {
     }
 
     /// Render staged events through the default script synth. Routed track
-    /// previews instead use `audition_tracks`, which stages private copies.
+    /// previews instead use `audition_tracks`.
     fn audition_render(&mut self, ev: &[(u64, u8, u8, u8, u8)], secs: f32) -> Option<Arc<[f32]>> {
         let sr = self.sample_rate.max(1);
         let n = ((secs.max(0.05)) as usize) * sr as usize;
@@ -18501,8 +18494,8 @@ impl App {
         self.roll_hold = Some(note);
         let ev: Vec<crate::audio::MidiEv> = vec![(0, 3, 0, note, 100)];
         if !route.is_empty() {
-            // v96 (sc-2): held note on EVERY routed track — each through
-            // its own headless copy, so source and target sustain together.
+            // v96 (sc-2): held note on EVERY routed track, so source and
+            // target sustain together.
             if self.audition_tracks(&route, ev) == 0 {
                 self.roll_hold = None;
                 self.status = "audition: no synth available".into();
@@ -18584,32 +18577,28 @@ impl App {
     }
 
     /// v96 (sc-2): stage ONE event stream as an audition voice on EVERY
-    /// track of the routing set — each renders through its own headless
-    /// copy (v46), so a sidechain source and its target sound together,
-    /// and the v95 send tap (reading acc[src], which the summed audition
-    /// rows fill) ducks the target exactly like clip playback would.
-    /// Returns the number of voices actually staged.
+    /// track of the routing set, so a sidechain source and its target sound
+    /// together and the v95 send tap ducks the target exactly like clip
+    /// playback would. Returns the number of voices actually staged.
     fn audition_tracks(&mut self, set: &[usize], ev: Vec<crate::audio::MidiEv>) -> usize {
         let ev: Arc<[crate::audio::MidiEv]> = ev.into();
         let mut staged = 0usize;
         for &t in set {
-            let inst = self.audition_copy(t);
-            if inst.is_none() {
+            let Some(inst) = self.audition_voice(t) else {
                 continue;
-            }
+            };
             self.backend.engine.play_audition(t, ev.clone(), inst);
             staged += 1;
         }
         staged
     }
 
-    /// v46: the exact headless copy of track `t`'s configured synth.
-    /// Script copies respawn every press (a file read — always matches
-    /// current sliders/sampler assets); VST copies — expensive to open —
-    /// cache under the live handle's pointer and resync host-visible
-    /// params on reuse. `None` = no playable instrument.
-    fn audition_copy(&mut self, t: usize) -> Option<Arc<crate::audio::SynthHandle>> {
-        let sr = self.sample_rate.max(1);
+    /// What track `t`'s audition voice renders through: `Some(None)` = the
+    /// live hosted plugin (v1520: it alone holds the loaded preset, and
+    /// opening a second one stalls the UI), `Some(Some(_))` = a fresh
+    /// script copy (current sliders and sampler assets), `None` = no
+    /// playable instrument.
+    fn audition_voice(&mut self, t: usize) -> Option<Option<Arc<crate::audio::SynthHandle>>> {
         // v46: an UNBOUND track still auditions — through the same default
         // piano an unbound clip playback uses (the old route silently died
         // here: "preview track 1 · no synth").
@@ -18623,27 +18612,12 @@ impl App {
                 self.preview_synth_instance()
                     .map(|i| Arc::new(crate::audio::SynthHandle::Script(i)))
             })?;
-        let fresh = matches!(live.as_ref(), crate::audio::SynthHandle::Script(_));
-        if !fresh {
-            if let Some((ptr, c)) = self.aud_copy.get(t).cloned().flatten() {
-                if ptr == Arc::as_ptr(&live) as usize {
-                    if let (crate::audio::SynthHandle::Vst(a), crate::audio::SynthHandle::Vst(b)) =
-                        (live.as_ref(), c.as_ref())
-                    {
-                        let ps = a.params();
-                        for k in 0..ps.len() {
-                            b.set_param(k, ps.get(k));
-                        }
-                    }
-                    return Some(c);
-                }
+        match live.as_ref() {
+            crate::audio::SynthHandle::Vst(_) => Some(None),
+            crate::audio::SynthHandle::Script(_) => {
+                crate::audio::spawn_synth_copy(&live, self.sample_rate.max(1)).map(Some)
             }
         }
-        let c = crate::audio::spawn_synth_copy(&live, sr)?;
-        if t < self.aud_copy.len() {
-            self.aud_copy[t] = Some((Arc::as_ptr(&live) as usize, c.clone()));
-        }
-        Some(c)
     }
 
     /// v38: stop everything the roll may be auditioning (preview voices
@@ -18780,8 +18754,8 @@ impl App {
                 return;
             }
             ev.sort_unstable();
-            // v46: through private COPIES of the tracks' instruments — an
-            // asset preview can never leave MIDI in a live synth.
+            // v1520: hosted plugins preview on the live instance, scripts
+            // on a copy; stopping releases whatever the voice still holds.
             if self.audition_tracks(&route, ev) == 0 {
                 self.status = ECHO_PREVIEW_NO_SYNTH.into();
                 return;
@@ -18844,8 +18818,7 @@ impl App {
                 } else {
                     ev.sort_unstable();
                     // v46: starting a pattern preview ends any
-                    // held key, and the pattern itself plays
-                    // through private COPIES of the instruments.
+                    // held key before the pattern's own voices start.
                     self.roll_key_release();
                     self.backend.engine.stop_audition();
                     // v296: a re-seek restarts a running preview — drop its
@@ -21808,7 +21781,7 @@ impl App {
                                             roll.sel_notes.len()
                                         );
                                 // v46: pressing a note body also HOLDS
-                                // its pitch (headless copy; ends with the
+                                // its pitch (ends with the
                                 // button). Resizing via end caps stays
                                 // silent — editing length is not playing.
                                 *audition = Some(roll.pat.notes[idx].note);
@@ -63460,6 +63433,7 @@ mod tests {
     }
 
     include!("ui/v1208_canvas_protection_tests.rs");
+    include!("ui/v1520_live_preview_tests.rs");
 
     /// Every rect painted in the overlay's exact red.
     fn v331_red_rects(out: &egui::FullOutput) -> Vec<egui::Rect> {
