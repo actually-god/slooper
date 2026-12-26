@@ -1326,7 +1326,7 @@ impl ProcessHandler for JackProc {
         // Liveness beat for the manager's idle tick: an active client whose
         // server is alive receives this callback even with zero connections
         // and no traffic (measured on PipeWire-JACK: 47 blocks/s @
-        // 48k/1024). Bumped again on the way out: odd = inside (v1550).
+        // 48k/1024). Bumped once more on the way out: odd = inside (v1550).
         self.liveness.fetch_add(1, Ordering::Relaxed);
         // The borrowed `RawMidi`s die with this loop; the engine sees owned
         // events (same one-`Vec`-per-event allocation count as before W4).
