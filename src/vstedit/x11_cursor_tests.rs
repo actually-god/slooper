@@ -1,5 +1,5 @@
 //! v1521 pins. They drive a PRIVATE Xvfb server, never the user's session
-//! (the pins move the pointer), and skip where Xvfb is not installed.
+//! (the pins move the pointer), and skip where Xvfb or libXfixes is not installed.
 
 use std::ffi::CString;
 use std::io::{BufRead, BufReader};
@@ -56,6 +56,7 @@ impl Drop for Xvfb {
 }
 
 fn xvfb() -> Option<Xvfb> {
+    xfixes()?;
     let mut server = Command::new("Xvfb")
         .args(["-displayfd", "1", "-nolisten", "tcp", "-screen", "0"])
         .arg("800x600x24")
@@ -128,7 +129,7 @@ unsafe fn hosted(d: *mut Display) -> (XWindow, XWindow) {
 #[test]
 fn v1521_blank_cursor_in_the_editor_becomes_visible() {
     let Some(x) = xvfb() else {
-        eprintln!("skip: no Xvfb");
+        eprintln!("skip: no Xvfb or libXfixes");
         return;
     };
     unsafe {
@@ -147,7 +148,7 @@ fn v1521_blank_cursor_in_the_editor_becomes_visible() {
 #[test]
 fn v1521_plugin_cursor_shape_is_kept() {
     let Some(x) = xvfb() else {
-        eprintln!("skip: no Xvfb");
+        eprintln!("skip: no Xvfb or libXfixes");
         return;
     };
     unsafe {
@@ -164,7 +165,7 @@ fn v1521_plugin_cursor_shape_is_kept() {
 #[test]
 fn v1521_hidden_cursor_during_a_drag_stays_hidden() {
     let Some(x) = xvfb() else {
-        eprintln!("skip: no Xvfb");
+        eprintln!("skip: no Xvfb or libXfixes");
         return;
     };
     unsafe {
@@ -194,7 +195,7 @@ fn v1521_hidden_cursor_during_a_drag_stays_hidden() {
 #[test]
 fn v1521_other_windows_are_left_alone() {
     let Some(x) = xvfb() else {
-        eprintln!("skip: no Xvfb");
+        eprintln!("skip: no Xvfb or libXfixes");
         return;
     };
     unsafe {
