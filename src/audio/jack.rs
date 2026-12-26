@@ -79,9 +79,10 @@ pub fn run(
     let mask_out_l = Arc::new(AtomicU64::new(0));
     let mask_out_r = Arc::new(AtomicU64::new(0));
     // v118 liveness slots: created ONCE per manager thread and re-handled
-    // into every rebuild. The RT shim bumps `liveness` once per audio block;
+    // into every rebuild. The RT shim bumps `liveness` entering and leaving
+    // each audio block (odd = inside, v1550);
     // the server's shutdown notification latches `server_dead`. The idle
-    // tick watches both (pure rule: `rt_recovery::jack_alive`).
+    // tick watches both (pure rule: `rt_recovery::jack_beat`).
     let liveness = Arc::new(AtomicU64::new(0));
     let server_dead = Arc::new(AtomicBool::new(false));
     // v224 (OPT-R2): port-push coalescing slot. Registration notifications
@@ -296,6 +297,9 @@ fn bring_up(
     // The death flag is per-client: a fresh client starts alive. Store
     // BEFORE activate so a death racing activation can only set it after.
     server_dead.store(false, Ordering::SeqCst);
+    // v1550: the beat is shared across rebuilds, and a torn-down client may
+    // have died mid-callback. Start outside (even).
+    liveness.fetch_and(!1, Ordering::Relaxed);
     match client.activate_async(notif, proc) {
         Ok(a) => {
             // v298 (IGRAPH-1, Laws 5.2/5.4): announce this instance to its
@@ -1132,24 +1136,21 @@ impl ManagerBackend for JackSession {
     fn idle(&mut self, tx: &EvtTx) {
         // v118: every tick first checks the RT liveness pair — the
         // shutdown-callback flag (fast path, ~1 tick after the server dies)
-        // and the process-block counter (backstop for a hard-killed server
-        // that never fires it). A live client keeps its duties; a dead one
-        // transitions once (mourn) and then steps the reconnect table.
+        // and the process-block beat (backstop for a hard-killed server
+        // that never fires it). A live client keeps its duties, also while
+        // its callback is blocked (v1550); a dead one transitions once
+        // (mourn) and then steps the reconnect table.
         let now = self.now_ms();
         if self.client.is_some() {
             let dead_flag = self.server_dead.load(Ordering::SeqCst);
             let ticks = self.liveness.load(Ordering::Relaxed);
-            if !dead_flag
-                && rt_recovery::jack_alive(
-                    self.loss.live_ticks,
-                    ticks,
-                    self.loss.last_live_ms,
-                    now,
-                )
-            {
-                if ticks != self.loss.live_ticks {
-                    self.loss.live_ticks = ticks;
-                    self.loss.last_live_ms = now;
+            let beat = rt_recovery::jack_beat(&mut self.loss, ticks, now);
+            if !dead_flag && beat != rt_recovery::JackBeat::Lost {
+                if beat == (rt_recovery::JackBeat::Stalled { first: true }) {
+                    let msg = "Audio thread blocked — a plugin call has not returned; \
+                               waiting for it (JACK client kept)";
+                    eprintln!("[slooper] {msg}");
+                    let _ = tx.try_send(Evt::Notice(msg.into()));
                 }
                 let JackSession {
                     client,
@@ -1325,7 +1326,7 @@ impl ProcessHandler for JackProc {
         // Liveness beat for the manager's idle tick: an active client whose
         // server is alive receives this callback even with zero connections
         // and no traffic (measured on PipeWire-JACK: 47 blocks/s @
-        // 48k/1024) — so a stopped counter is unambiguous server loss.
+        // 48k/1024). Bumped again on the way out: odd = inside (v1550).
         self.liveness.fetch_add(1, Ordering::Relaxed);
         // The borrowed `RawMidi`s die with this loop; the engine sees owned
         // events (same one-`Vec`-per-event allocation count as before W4).
@@ -1342,6 +1343,7 @@ impl ProcessHandler for JackProc {
         self.proc.process_block(n, &mut evs, &io);
         self.midi_ev_scratch = evs;
         self.rt.note_block(t0.elapsed().as_nanos() as u64, n as u64);
+        self.liveness.fetch_add(1, Ordering::Relaxed);
         Control::Continue
     }
 }

@@ -16569,14 +16569,15 @@ mod v118_tests {
 
     #[test]
     fn v118_jack_process_beats_the_liveness_counter() {
-        // Backstop signal: the RT shim bumps a counter every block; the
-        // idle tick's `jack_alive` rule detects silence. Exactly ONE
-        // bump site, inside the ProcessHandler impl (the RT entry).
+        // Backstop signal: the RT shim bumps a counter entering and leaving
+        // every block (odd = inside, v1550); the idle tick's `jack_beat`
+        // rule reads it. Exactly TWO bump sites, inside the ProcessHandler
+        // impl (the RT entry), around the engine call.
         let src = code();
         assert_eq!(
             src.matches("self.liveness.fetch_add(1, Ordering::Relaxed);")
                 .count(),
-            1
+            2
         );
         let impl_at = src
             .find("impl ProcessHandler for JackProc {")
@@ -16589,6 +16590,16 @@ mod v118_tests {
             .map(|o| impl_at + o)
             .expect("process missing");
         assert!(bump > proc_at, "liveness bump must live inside process()");
+        let engine = src
+            .find("self.proc.process_block(n, &mut evs, &io);")
+            .expect("engine call missing");
+        let exit_bump = src
+            .rfind("self.liveness.fetch_add")
+            .expect("no exit bump");
+        assert!(
+            bump < engine && engine < exit_bump,
+            "the beats must bracket the engine call"
+        );
     }
 
     #[test]
@@ -16606,7 +16617,7 @@ mod v118_tests {
                 .expect("idle region end");
         let body = &src[start..end];
         for shape in [
-            "rt_recovery::jack_alive(",
+            "rt_recovery::jack_beat(&mut self.loss, ticks, now)",
             "self.mourn(now, tx)",
             "rt_recovery::jack_loss_step(&mut self.loss, now)",
             "self.rebuild(now, tx)",
@@ -16736,6 +16747,7 @@ mod v118_tests {
         let src = code();
         for phrase in [
             "JACK server lost",
+            "Audio thread blocked",
             "JACK server recovered",
             "reconnect attempts stopped",
             "port selection queued for the next reconnect",
