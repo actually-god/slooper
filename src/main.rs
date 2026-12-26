@@ -19,7 +19,7 @@
 
 /// Bundled application icon. assets/icon.png is the maintainer's Manim
 /// artwork (card t_b7f1c68b, 2026-12-24): a 256px wireframe sloop in
-/// #4FD1C5 on #102133; assets/icon.ico carries the 7-size Windows pack
+/// #4FD1C5 on a transparent background (alpha 0, card t_66d150f3); assets/icon.ico carries the 7-size Windows pack
 /// (simplified art below 64px). Replace the FILES, not this seam.
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 fn main() -> eframe::Result {
