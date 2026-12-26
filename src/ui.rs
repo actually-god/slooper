@@ -43490,8 +43490,8 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         if ui
             .checkbox(&mut lt, "loop")
             .on_hover_text(
-                "Wrap the playhead at the end of the loop region instead of \
-                 parking at the project end",
+                "Wrap the playhead at the end of the loop region. Off: playback \
+                 rolls on past the project end until STOP",
             )
             .changed()
         {
@@ -48190,7 +48190,8 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         ) {
             ui.label(crate::kit::dialog_note(t)).on_hover_text(
                 "Total reported latency of this chain's non-bypassed plugins \
-                 (VST2 initialDelay / VST3 / CLAP). Offline renders compensate it.",
+                 (VST2 initialDelay / VST3 / CLAP). Clip playback and exports \
+                 compensate it; live input is not compensated.",
             );
         }
     });
