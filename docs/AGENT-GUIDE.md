@@ -460,9 +460,11 @@ so concurrent additions survive. Do not add new registrations or pin
    backend shims (jack on Linux, wasapi on Windows) stay pure plumbing
    (frames/MIDI/buffers in, call, return); `w4_*` pins guard the seam.
    The arrangement crosses as one `Arc<Arrangement>` per edit
-   (`Cmd::SetProject`); never read GUI state from RT. Replaced chain/plugin
-   entries are HELD on the RT thread and reaped on the UI thread
-   (`drain_vst_held`).
+   (`Cmd::SetProject`); never read GUI state from RT. Replaced chain
+   entries are HELD until the RT thread let go of them (`drain_vst_held`).
+   Dropping the last reference to a VST2/VST3 entry is safe on any thread,
+   RT included: `RtStageEntry::drop` only queues it and the vst2-gui thread
+   runs the destructor (`vsthost::Teardown`, v1580).
 2. **Plugin/effect libraries are NEVER dlclosed** (`ManuallyDrop` handle):
    dlclose frees a plugin's embedded Rust runtime bookkeeping while host
    teardown destructors still run → heap-corruption abort at exit.

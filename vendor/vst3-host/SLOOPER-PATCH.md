@@ -80,3 +80,12 @@ second, silent one. The attach/detach/run-loop/resize/state bodies were moved
 into free functions that `PluginImpl` and `LiveEditor` both call. Pins:
 `v1530_*` in `src/vstedit/x11.rs`. On rebase, check whether upstream grew a
 way to open an editor on a runner-owned plugin first.
+
+## v1580 patch (card t_1627cb0a): a loaded module stays loaded
+
+Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH (v1580)`).
+Upstream calls `ModuleExit`/`ExitDll` and unloads the library when a `Plugin`
+drops. slooper now really drops removed plugins, and it never unloads plugin
+libraries (docs/AGENT-GUIDE.md, invariant 2), so the module and the host context
+it may still point at are kept. Pins: `v1580_*` in
+`src/vsthost/v1580_teardown_tests.rs`.

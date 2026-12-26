@@ -10,7 +10,7 @@
 //! back to mono.
 //!
 //! Threading discipline (mirrors `vst3_host::realtime` rules):
-//! * Instances are created on the UI thread and moved (as
+//! * VST2/VST3 instances are created on the vst2-gui thread and moved (as
 //!   `Arc<RtStageEntry>`) into the engine, where the audio thread processes
 //!   them. `process`/`flush` use the entry's interior mutability and are
 //!   audio-thread-only (same shape as the scripted-FX instances).
@@ -3210,6 +3210,12 @@ impl Teardown {
         {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Did `quit` run? Also takes it back: a test process plays on.
+    #[cfg(test)]
+    pub(crate) fn undo_quit(&self) -> bool {
+        self.quitting.swap(false, Ordering::SeqCst)
     }
 }
 
