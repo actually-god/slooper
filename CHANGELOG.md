@@ -164,6 +164,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The full Cardinal CLAP no longer crashes slooper.** A CLAP plugin with more
+  than one stereo input was handed empty buffers for the extra inputs, and
+  Cardinal crashed on its first block. Every input a plugin declares now gets
+  its full channel count, silent where slooper has nothing to feed. Cardinal
+  itself stays silent until you load a patch.
 - **Sound made in a VST3 plugin window is now heard.** Sample previews and
   on-screen keyboards inside the window play on the plugin's track or effect
   slot, also while the transport is stopped. The window now works on the
