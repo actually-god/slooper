@@ -1,9 +1,51 @@
 // v1660 (card t_7792b76f): previews follow the track selection, one track or
 // many; a pick in the roll's list outranks it until a track is selected again.
 
-/// Host the v1520 stub plugin on track `t`, in the UI and the engine table.
+/// A hosted instrument with no file behind it: only the live instance can
+/// sound it.
+struct V1660Entry(Arc<crate::vsthost::VstParams>);
+
+impl crate::vsthost::StageEntry for V1660Entry {
+    fn name(&self) -> &str {
+        "v1660plug"
+    }
+    fn path(&self) -> &std::path::Path {
+        std::path::Path::new("/nonexistent/v1660.so")
+    }
+    fn spec(&self) -> &(std::path::PathBuf, crate::vsthost::VstKind) {
+        static S: std::sync::OnceLock<(std::path::PathBuf, crate::vsthost::VstKind)> =
+            std::sync::OnceLock::new();
+        S.get_or_init(|| ("/nonexistent/v1660.so".into(), crate::vsthost::VstKind::V2))
+    }
+    fn kind(&self) -> crate::vsthost::VstKind {
+        crate::vsthost::VstKind::V2
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn descs(&self) -> &[crate::vsthost::VstParamDesc] {
+        &[]
+    }
+    fn params(&self) -> &Arc<crate::vsthost::VstParams> {
+        &self.0
+    }
+    fn has_editor(&self) -> bool {
+        false
+    }
+    fn set_param(&self, _: usize, _: f32) {}
+    fn set_param_rt(&self, _: usize, _: f32) {}
+    fn process(&self, _: &[f32], _: &mut [f32]) {}
+    fn process_with_midi(&self, _: &[f32], _: &mut [f32], _: &[(usize, [u8; 3])]) {}
+    fn all_notes_off(&self) {}
+    fn flush(&self) {}
+    fn midi_drops(&self) -> u64 {
+        0
+    }
+}
+
+/// Host that plugin on track `t`, in the UI and the engine table.
 fn v1660_plugin(app: &mut App, t: usize) {
-    let e = Arc::new(V1520Entry(crate::vsthost::VstParams::new(&[])));
+    let e = Arc::new(V1660Entry(crate::vsthost::VstParams::new(&[])));
     let h = Some(Arc::new(crate::audio::SynthHandle::Vst(e)));
     app.track_synth_inst[t] = h.clone();
     app.backend.engine.set_track_synth(t, h);
@@ -52,7 +94,7 @@ fn v1660_one_selected_track_plays_its_plugin() {
         v1660_plugin(&mut app, 1);
         v1307_click_strip(&mut app, &ctx, 2, false, false);
         let canvas = open_roll_headless(&mut app, &ctx);
-        assert_eq!(v1660_label(&mut app, &ctx), "\u{266a} track 2 \u{b7} v1520");
+        assert_eq!(v1660_label(&mut app, &ctx), "\u{266a} track 2 \u{b7} v1660plug");
 
         // Track 2, on the live plugin instance: what makes the plugin sound.
         let want = vec![(1, true)];
@@ -92,7 +134,7 @@ fn v1660_pick_wins_until_a_track_is_selected_again() {
 
     // Clicking the active track hands previews back to it.
     app.select_track_click(1, false, false);
-    assert_eq!(v1660_label(&mut app, &ctx), "\u{266a} track 2 \u{b7} v1520");
+    assert_eq!(v1660_label(&mut app, &ctx), "\u{266a} track 2 \u{b7} v1660plug");
 
     // A track pick, then another selection. No instrument there = the piano.
     v1660_pick(&mut app, &ctx, "track 1 \u{b7} default (piano)");
