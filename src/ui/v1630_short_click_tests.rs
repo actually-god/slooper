@@ -48,7 +48,6 @@ fn v1630_heard(pump: &mut V1630Pump, entry: &V1520Entry) -> Vec<u8> {
 fn v1630_one_frame_key_click_sends_one_note_on_and_off() {
     let (mut app, ctx, entry, key, mut pump) = v1630_app("v1630-oneframe");
     v1630_click(&mut app, &ctx, key);
-    frame(&mut app, &ctx, vec![]); // the release watchdog
     assert_eq!(app.roll_hold, None, "{}", app.status);
     assert_eq!(v1630_heard(&mut pump, &entry), [0x90, 0x80], "{}", app.status);
 }
@@ -57,7 +56,6 @@ fn v1630_one_frame_key_click_sends_one_note_on_and_off() {
 fn v1630_roll_closed_during_the_minimum_leaves_no_stuck_note() {
     let (mut app, ctx, entry, key, mut pump) = v1630_app("v1630-close");
     v1630_click(&mut app, &ctx, key);
-    frame(&mut app, &ctx, vec![]);
     app.piano_roll = None;
     frame(&mut app, &ctx, vec![]);
     assert_eq!(v1630_heard(&mut pump, &entry), [0x90, 0x80], "{}", app.status);

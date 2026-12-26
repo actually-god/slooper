@@ -1681,7 +1681,7 @@ pub struct AudVoiceReq {
 
 /// v1630: shortest time a clicked key sounds. A click can be shorter than
 /// one audio block, so ending it on the UI's clock can end it unheard.
-pub const AUD_MIN_MS: u64 = 100;
+const AUD_MIN_MS: u64 = 100;
 
 /// Held (staged-but-not-yet-off) note count of a voice at cursor `cur`.
 /// Used on voice replacement/purge so a dying audition never leaves a
@@ -6162,7 +6162,7 @@ impl Proc {
 
     /// v46: THE STUCK-NOTE SWEEP. A held note-outlives its voice
     /// object (the stream ends at note-on; the held COUNT carries
-    /// the sustain), so the leave-the-pool loop above can never see
+    /// the sustain), so `end_aud_voice` can never see
     /// it — on STOP (empty snapshot) every held note of EVERY kind
     /// — legacy track synth, headless copy, default-slot piano —
     /// must die here, or its instance rings until the next loud
@@ -6209,7 +6209,7 @@ impl Proc {
     /// v1630: end the released voices that have played their minimum time.
     /// The UI retires the pool when it takes `aud_drained`.
     fn end_released_auditions(&mut self) {
-        let min = self.sr as u64 * crate::audio::AUD_MIN_MS / 1000;
+        let min = self.sr as u64 * AUD_MIN_MS / 1000;
         let released = self.engine.aud_rel.load(Ordering::SeqCst);
         let had = self.aud.len();
         let mut i = 0;

@@ -164,6 +164,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Quick clicks in the piano roll are heard.** A key or note clicked faster
+  than one audio buffer could reach the instrument as nothing at all. A click
+  now sounds for at least 100 ms.
 - **The full Cardinal CLAP no longer crashes slooper.** A CLAP plugin with more
   than one stereo input was handed empty buffers for the extra inputs, and
   Cardinal crashed on its first block. Every input a plugin declares now gets

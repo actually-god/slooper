@@ -19533,6 +19533,11 @@ impl App {
                 self.status = format!("placed \u{b7} {}", self.status);
             }
         }
+        // v1630: a click whose release arrived with its press is already
+        // over; release it now rather than on a later frame.
+        if (audition.is_some() || placed.is_some()) && !ui.ctx().input(|i| i.pointer.any_down()) {
+            self.roll_key_release();
+        }
         // ---- toolbar actions deferred (need &mut self) ----
         if clear {
             roll.pat.notes.clear();
@@ -119422,9 +119427,10 @@ mod tests {
             frame(&mut app, &ctx, vec![]);
         }
         assert_eq!(app.roll_hold, None, "release ends the held audition");
+        // v1630: the audio thread ends the released voices itself.
         assert!(
-            v295_staged_pitches(&app).is_empty(),
-            "no voice left after release"
+            !app.backend.engine.audition_active(),
+            "nothing sounding after release"
         );
     }
 
