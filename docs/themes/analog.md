@@ -59,7 +59,7 @@ and the toggle/led seam sites + the completed fader homes (design § 11.4).
 
 ## Patch cables (v358, ANALOG-2)
 
-Every routing edge the mixer holds is drawn as a sagging patch wire between
+Every routing edge the mixer holds, except routes to Master, is drawn as a sagging patch wire between
 two **jack plates** (one per track: OUT jack + IN jack). The cables are a
 **VIEW over the real routing table** (sidechain sends, per-effect SC picks,
 track→track routes — `docs/MIXER-ROUTING.md` / `docs/SIDECHAIN.md`); they

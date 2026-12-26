@@ -27,17 +27,16 @@ starting point). Four ABI generations coexist (v4 adds transport sync and parame
   Filter and Delay, which follow the key behind an **ext sc** slider (0 =
   ignore the key, exactly the old behavior).
 - **v3** — adds a **stereo lane**: v3 slots run a second entry point
-  `process_stereo(l: f32, r: f32) -> (l, r)` on every block; the summed-mono
-  `process` call is kept only as the fallback path for mono sources and
-  for the offline per-lane render check.
+  `process_st`, which receives both channels and the sidechain key; without
+  it the host calls the mono entry points.
 
 The host enforces the protocol with pins that run in CI
 (`fx::tests::native_suite_*`): every v3 effect must (a) declare it, (b)
 **ring on a stereo tap test** — a one-sample tap with a long feedback loop
 must come out of the *opposite* lane (ping-pong / cross-coupled) or the
 same lane (true per-side processing), and (c) **fold exactly**: feeding
-identical L/R must produce bit-identical L/R, so a mono source never
-becomes fake-stereo and a downmix never changes level.
+identical L/R must produce bit-identical L/R, so a mono source never becomes fake-stereo unless a stereo control asks for it
+(Gater's *spread*, for example).
 
 ## Roster
 
