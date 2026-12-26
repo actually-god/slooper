@@ -68,7 +68,8 @@ Verified-working notes (audit verdicts):
   `Classes`/`Compatibility` sections carry duplicate class ids for dev-only
   "A/B Tester" entries; the spec-compliant loader then rejects the WHOLE
   bundle. Fixed locally by dropping those two legacy sections (original kept
-  as `moduleinfo.json.orig`); all 198 effect classes load afterwards.
+  as `moduleinfo.json.orig`). The bundle then lists all 198 plugins, each as
+  its own picker entry (v1570).
 * **ADLplug/OPNplug**: the CachyOS znver4 rebuilds link `libfmt.so.11` but
   the distro moved to fmt 12. Fixed without root: `libfmt.so.11` extracted
   from the Arch archive into `~/AudioFOSS/lib` + `rpath` patched onto the

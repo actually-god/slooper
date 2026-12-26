@@ -2513,7 +2513,7 @@ pub enum ChainRow {
     Vst {
         path: String,
         kind: crate::vsthost::VstKind,
-        /// CLAP only: the plugin inside a multi-plugin file (mirrors
+        /// The plugin inside a multi-plugin CLAP or VST3 file (mirrors
         /// `config::ChainSave::Vst::plugin_id`).
         plugin_id: Option<String>,
         name: String,
@@ -2767,9 +2767,11 @@ fn chain_row_from_save(s: &ChainSave) -> Option<ChainRow> {
 }
 
 /// Plugin-instrument bindings share the `track_synth` table but use explicit
-/// `vst2:`, `vst3:`, or `clap:` prefixes. For CLAP the first `#` separates
-/// the file path from the optional descriptor ID; the ID tail is preserved
-/// verbatim (v1175_clap_synth_binding_roundtrips_descriptor_hash).
+/// `vst2:`, `vst3:`, or `clap:` prefixes. `#` separates the file path from
+/// the optional plugin ID. For CLAP the first `#` splits and the ID tail is
+/// preserved verbatim (v1175_clap_synth_binding_roundtrips_descriptor_hash).
+/// A VST3 path may itself contain `#`, so there only a tail shaped like a
+/// class ID (32 hex digits) counts.
 fn vst_synth_encode(kind: crate::vsthost::VstKind, path: &str, plugin_id: Option<&str>) -> String {
     match plugin_id {
         Some(id) => format!("{}:{path}#{id}", kind.tag().to_lowercase()),
@@ -2791,8 +2793,33 @@ fn vst_synth_decode(s: &str) -> Option<(crate::vsthost::VstKind, &str, Option<&s
         })?;
     match (kind, rest.split_once('#')) {
         (crate::vsthost::VstKind::Clap, Some((p, id))) => Some((kind, p, Some(id))),
+        (crate::vsthost::VstKind::V3, Some(_)) => match rest.rsplit_once('#') {
+            Some((p, id)) if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some((kind, p, Some(id)))
+            }
+            _ => Some((kind, rest, None)),
+        },
         _ => Some((kind, rest, None)),
     }
+}
+
+/// v1570: the scan row a `(path, plugin id)` reference names. A reference
+/// without an id is ambiguous in a multi-plugin file, so it names no row.
+fn scan_row<'a>(
+    scan: &'a [crate::vsthost::VstEntry],
+    path: &str,
+    plugin_id: Option<&str>,
+) -> Option<&'a crate::vsthost::VstEntry> {
+    let mut in_file = scan.iter().filter(|e| e.path.to_string_lossy() == path);
+    match plugin_id {
+        Some(id) => in_file.find(|e| e.plugin_id.as_deref() == Some(id)),
+        None => in_file.next().filter(|_| in_file.next().is_none()),
+    }
+}
+
+/// v1570: do two live entries host the same plugin (file AND id)?
+fn same_plugin(a: &dyn crate::vsthost::StageEntry, b: &dyn crate::vsthost::StageEntry) -> bool {
+    a.path() == b.path() && a.plugin_id() == b.plugin_id()
 }
 
 /// A selected clip: (track, lane, index into the lane's clip list).
@@ -7471,7 +7498,10 @@ impl App {
         if parent.is_some() {
             crate::vstedit::set_embed_parent(0);
         }
-        opened
+        opened.map(|mut w| {
+            w.bind_plugin(entry.plugin_id());
+            w
+        })
     }
 
     // ------------------------------------------------ v23 editor crash guard
@@ -7492,21 +7522,16 @@ impl App {
             .map(|d| d.as_secs())
     }
 
-    /// Is `target` still hosting the plugin probed for `path`?
-    fn target_alive(&self, target: GuiTarget, path: &str) -> bool {
-        let p = std::path::Path::new(path);
-        match target {
-            GuiTarget::Synth(t) => matches!(
-                self.track_synth_inst
-                    .get(t)
-                    .and_then(|h| h.as_ref())
-                    .map(|a| &**a),
-                Some(SynthHandle::Vst(e)) if e.path() == p
-            ),
-            GuiTarget::Chain(t, r) => matches!(
+    /// Is `target` still hosting the plugin that was probed?
+    fn target_alive(&self, target: GuiTarget, probed: &dyn crate::vsthost::StageEntry) -> bool {
+        match (target, self.target_entry(target)) {
+            (_, Some(e)) => same_plugin(&*e, probed),
+            // A chain row without a live entry still names its plugin file.
+            (GuiTarget::Chain(t, r), None) => matches!(
                 self.fx_rows.get(t).and_then(|rows| rows.get(r)),
-                Some(ChainRow::Vst { path: row_path, .. }) if row_path.as_str() == path
+                Some(ChainRow::Vst { path, .. }) if std::path::Path::new(path) == probed.path()
             ),
+            (GuiTarget::Synth(_), None) => false,
         }
     }
 
@@ -7539,6 +7564,16 @@ impl App {
             .unwrap_or_else(|_| path.to_string())
     }
 
+    /// v1570: the verdict key of one live plugin. Each plugin of a VST3 suite
+    /// has its own window code, so one class never answers for another.
+    fn entry_probe_key(entry: &dyn crate::vsthost::StageEntry) -> String {
+        let file = Self::probe_key(&entry.path().to_string_lossy());
+        match entry.plugin_id() {
+            Some(id) if entry.kind() == crate::vsthost::VstKind::V3 => format!("{file}#{id}"),
+            _ => file,
+        }
+    }
+
     /// The ONE path to a plugin's own window. Cached-safe opens directly;
     /// cached-banned opens the parameter window instead; unknown plugins
     /// are probed in a disposable child first (status line announces it —
@@ -7557,7 +7592,7 @@ impl App {
         }
         let known = Self::plugin_mtime(&path).and_then(|m| {
             self.editor_probe
-                .get(&Self::probe_key(&path))
+                .get(&Self::entry_probe_key(&*entry))
                 .filter(|(cm, _)| *cm == m)
                 .map(|(_, ok)| *ok)
         });
@@ -7585,7 +7620,7 @@ impl App {
                 if self
                     .editor_probes
                     .iter()
-                    .any(|(_, p, _, _)| p.display().to_string() == path)
+                    .any(|(_, _, _, probed)| same_plugin(&**probed, &*entry))
                 {
                     // v85: even the "still checking" hold answers with WHO.
                     self.status = format!(
@@ -7662,10 +7697,10 @@ impl App {
                     let (target, path, _, entry) = self.editor_probes.remove(i);
                     let ps = path.to_string_lossy().into_owned();
                     if let Some(m) = Self::plugin_mtime(&ps) {
-                        self.editor_probe.insert(Self::probe_key(&ps), (m, true));
+                        self.editor_probe.insert(Self::entry_probe_key(&*entry), (m, true));
                         self.save_config();
                     }
-                    if self.target_alive(target, &ps) {
+                    if self.target_alive(target, &*entry) {
                         self.open_plugin_gui_now(target, &entry);
                     } else {
                         self.status = format!(
@@ -7679,7 +7714,7 @@ impl App {
                     let ps = path.to_string_lossy().into_owned();
                     if persist {
                         if let Some(m) = Self::plugin_mtime(&ps) {
-                            self.editor_probe.insert(Self::probe_key(&ps), (m, false));
+                            self.editor_probe.insert(Self::entry_probe_key(&*entry), (m, false));
                             self.save_config();
                         }
                     }
@@ -7687,16 +7722,16 @@ impl App {
                         "{why} \u{2014} window disabled by the crash guard, {}",
                         entry.name()
                     );
-                    if self.target_alive(target, &ps) {
+                    if self.target_alive(target, &*entry) {
                         self.params_win = Some(target);
                         self.params_filter.clear();
                     }
                 }
                 Ok(crate::vsthost::EditorProbe::Skip) => {
-                    let (target, path, _, entry) = self.editor_probes.remove(i);
+                    let (target, _, _, entry) = self.editor_probes.remove(i);
                     // No X11 / no child possible: the honest open path
                     // reports its own error; never ban on a skip.
-                    if self.target_alive(target, &path.to_string_lossy()) {
+                    if self.target_alive(target, &*entry) {
                         self.open_plugin_gui_now(target, &entry);
                     }
                 }
@@ -8593,7 +8628,7 @@ impl App {
             self.save_config();
             changed = true;
             // On completion of a user-added row, try its vendor editor if
-            // it has one and no editor for the same path is already open.
+            // it has one and no editor for the same plugin is already open.
             // The queue is remapped when rows move and pruned on removal.
             let mut keep: Vec<(usize, usize)> = Vec::new();
             while let Some((t, row)) = self.vst_pending_gui.pop() {
@@ -8602,21 +8637,19 @@ impl App {
                     continue;
                 }
                 let plan = match self.fx_rows.get(t).and_then(|rows| rows.get(row)) {
-                    Some(ChainRow::Vst {
-                        path,
-                        entry: Some(e),
-                        ..
-                    }) if e.has_editor() => {
+                    Some(ChainRow::Vst { entry: Some(e), .. }) if e.has_editor() => {
                         let already = self
                             .fx_vst_editors
-                            .values()
-                            .chain(self.vst_editors.values())
-                            .any(|w| w.path() == path.as_str());
-                        (!already).then(|| (e.clone(), path.clone()))
+                            .keys()
+                            .map(|&(t, r)| GuiTarget::Chain(t, r))
+                            .chain(self.vst_editors.keys().map(|&t| GuiTarget::Synth(t)))
+                            .filter_map(|open| self.target_entry(open))
+                            .any(|open| same_plugin(&*open, &**e));
+                        (!already).then(|| e.clone())
                     }
                     _ => None,
                 };
-                if let Some((entry, _)) = plan {
+                if let Some(entry) = plan {
                     // v23: gated — the window may be probe-checked or banned.
                     // The pending queue only ever holds rows the USER added
                     // (add_fx_plugin), landing after their click.
@@ -13760,6 +13793,21 @@ impl App {
             return true;
         }
         self.rebuild_track_synth_sync(t)
+    }
+
+    /// v1570: track `t`'s synth binding for display and comparison. A binding
+    /// saved before VST3 suites were listed names only the file; the live
+    /// instance knows which plugin of that file it is.
+    fn bound_synth_stem(&self, t: usize) -> String {
+        let cur = self.track_synth[t].clone().unwrap_or_default();
+        match (vst_synth_decode(&cur), self.track_synth_inst[t].as_deref()) {
+            (Some((kind, path, None)), Some(SynthHandle::Vst(e)))
+                if e.path() == std::path::Path::new(path) =>
+            {
+                vst_synth_encode(kind, path, e.plugin_id())
+            }
+            _ => cur,
+        }
     }
 
     /// v103: one accessor for the per-track bend-range table.
@@ -25725,58 +25773,35 @@ impl App {
         // (was one anonymous generic sentence for an app that can host
         // many windows at once).
         let mut refused: Vec<String> = Vec::new();
-        // Match the chain slot by path; only a matching row receives the
+        // Match the chain slot by plugin; only a matching row receives the
         // harvested state.
         let mut fx_closed: Vec<(usize, usize)> = Vec::new();
         for ((t, r), w) in self.fx_vst_editors.iter() {
-            let cur = match self.fx_rows.get(*t).and_then(|rows| rows.get(*r)) {
-                Some(ChainRow::Vst { path, .. }) => Some(path.as_str()),
-                _ => None,
-            };
             if w.open_failed() {
                 refused.push(w.identity().to_string());
             }
-            if w.is_closed() || w.open_failed() || cur != Some(w.path()) {
+            if w.is_closed() || w.open_failed() || !self.hosts_plugin(GuiTarget::Chain(*t, *r), w.path(), w.plugin_id()) {
                 fx_closed.push((*t, *r));
             }
         }
         for k in fx_closed {
             if let Some(mut w) = self.fx_vst_editors.remove(&k) {
-                let same = matches!(
-                    self.fx_rows.get(k.0).and_then(|rows| rows.get(k.1)),
-                    Some(ChainRow::Vst { path, .. }) if path == w.path()
-                );
-                if same {
+                if self.hosts_plugin(GuiTarget::Chain(k.0, k.1), w.path(), w.plugin_id()) {
                     self.harvest_chain_state(k.0, k.1, &mut w);
                 }
             }
         }
         for (t, w) in self.vst_editors.iter() {
-            let cur = match self.track_synth_inst.get(*t).and_then(|slot| slot.as_ref()) {
-                Some(arc) => match arc.as_ref() {
-                    crate::audio::SynthHandle::Vst(e) => {
-                        Some(e.path().to_string_lossy().into_owned())
-                    }
-                    _ => None,
-                },
-                None => None,
-            };
             if w.open_failed() {
                 refused.push(w.identity().to_string());
             }
-            if w.is_closed() || w.open_failed() || cur.as_deref() != Some(w.path()) {
+            if w.is_closed() || w.open_failed() || !self.hosts_plugin(GuiTarget::Synth(*t), w.path(), w.plugin_id()) {
                 closed.push(*t);
             }
         }
         for t in closed {
             if let Some(mut w) = self.vst_editors.remove(&t) {
-                let same = match self.track_synth_inst.get(t).and_then(|s| s.as_ref()) {
-                    Some(arc) => matches!(arc.as_ref(),
-                        crate::audio::SynthHandle::Vst(e)
-                        if e.path().to_string_lossy() == w.path()),
-                    None => false,
-                };
-                if same {
+                if self.hosts_plugin(GuiTarget::Synth(t), w.path(), w.plugin_id()) {
                     self.harvest_synth_state(t, &mut w);
                 }
             }
@@ -25788,6 +25813,21 @@ impl App {
                 refused.join(", ")
             );
         }
+    }
+
+    /// v1570: does `target` still host the plugin a window was opened on? The
+    /// file alone is not enough: a neighbour from the same suite can slide
+    /// into the slot.
+    fn hosts_plugin(&self, target: GuiTarget, file: &str, id: Option<&str>) -> bool {
+        if let Some(e) = self.target_entry(target) {
+            return e.path().to_string_lossy() == file && e.plugin_id() == id;
+        }
+        let GuiTarget::Chain(t, r) = target else { return false };
+        matches!(
+            self.fx_rows.get(t).and_then(|rows| rows.get(r)),
+            Some(ChainRow::Vst { path, plugin_id, .. }) if path == file
+                && (plugin_id.is_none() || plugin_id.as_deref() == id)
+        )
     }
 
     // ------------------------------------------------------------- W8b embed
@@ -42793,14 +42833,11 @@ fn chain_toggle_chip(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
 fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
     // Per-track synthesizer for MIDI clips (default: bundled piano;
     // scanned VST instruments can be bound as "vst:<path>").
-    let cur = app.track_synth[t].clone().unwrap_or_default();
+    let cur = app.bound_synth_stem(t);
     let show = if cur.is_empty() {
         "piano".to_string()
-    } else if let Some((_, p, _)) = vst_synth_decode(&cur) {
-        let name = app
-            .vst_scan
-            .iter()
-            .find(|e| e.path.to_string_lossy() == p)
+    } else if let Some((_, p, id)) = vst_synth_decode(&cur) {
+        let name = scan_row(&app.vst_scan, p, id)
             .map(|e| e.name.clone())
             .unwrap_or_else(|| {
                 std::path::Path::new(p)
@@ -42986,7 +43023,7 @@ fn synth_pick_body(ui: &mut egui::Ui, app: &mut App, t: usize) {
     if !app.vst_scanned && app.vst_scan_rx.is_none() {
         app.vst_rescan();
     }
-    let cur = app.track_synth[t].clone().unwrap_or_default();
+    let cur = app.bound_synth_stem(t);
     let caption = crate::kit::section_title("Synthesizers (click binds to this track):");
     // Keep the v76 in-flight cue visible even with cached rows. The short
     // note shares the caption's row when it fits; the explanation is on hover.

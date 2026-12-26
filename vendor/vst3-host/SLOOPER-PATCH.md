@@ -60,6 +60,17 @@ queues a `kTuningTypeID` expression at the SAME offset; the runner remembers the
 tests/fixtures/v401). On rebase to a newer upstream, check whether it grew an
 id-bearing RT note API first.
 
+## v1570 patch (card t_73e482d2): every audio class of a bundle
+
+Patched files: `src/discovery.rs`, `src/host.rs`, `src/plugin.rs`,
+`src/internal/plugin_impl.rs`, `src/internal/module_info.rs` (search
+`SLOOPER PATCH (v1570)`). `discovery::get_audio_classes` lists a bundle's audio
+classes from the factory without instantiating any, and `Plugin::audio_classes`
+carries the same list on a loaded plugin. `load_plugin_class` no longer refuses
+an id that `moduleinfo.json` leaves out (lsp-plugins ships one without a
+`Classes` section): it asks the factory. Pins: `v1570_*` in `src/vsthost.rs`
+(fixture `tests/fixtures/v1570`).
+
 ## v1540 patch (card t_ab268133): editor-view probe answered once per class
 
 Patched file: `src/internal/plugin_impl.rs` (search `SLOOPER PATCH (v1540)`).

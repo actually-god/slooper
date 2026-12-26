@@ -167,7 +167,7 @@ pub fn register(v: &mut Vec<ToolDef>) {
             "type": "object",
             "properties": {
                 "track": {"type": ["integer", "string"], "description": "0-based track index, or \"master\" for the MASTER OUT chain"},
-                "plugin": {"type": "string", "description": "script stem or plugin path/name from chain.catalog"},
+                "plugin": {"type": "string", "description": "script stem or plugin path/name from chain.catalog; `path#plugin_id` picks one plugin of a multi-plugin file"},
                 "slot": {"type": "integer", "description": "optional final slot index (default: append)"},
             },
             "required": ["track", "plugin"],
@@ -763,6 +763,10 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
             ..
         } => ("plugin", vk.tag(), name.clone(), path.clone()),
     };
+    let plugin_id = match row {
+        ChainRow::Script { .. } => None,
+        ChainRow::Vst { plugin_id, .. } => plugin_id.clone(),
+    };
     let (loaded, dead, loading) = match row {
         ChainRow::Script { stem, .. } => (app.fx_registry.desc(stem).is_some(), false, false),
         ChainRow::Vst { entry, open_rx, .. } => (
@@ -805,6 +809,7 @@ fn chain_row_json(app: &App, t: usize, k: usize) -> Value {
         "tag": tag,
         "name": name,
         "id": id,
+        "plugin_id": plugin_id,
         "status": status,
         "bypass": bypass,
         "latency_samples": latency_samples,
@@ -923,6 +928,16 @@ fn chain_list(app: &mut App, args: &Value) -> ToolResult {
     }))
 }
 
+/// v1570: `path#plugin_id`, the exact id of one plugin in a multi-plugin
+/// file (the bare path when the file holds one plugin).
+fn in_file_id(e: &crate::vsthost::VstEntry) -> String {
+    let path = e.path.to_string_lossy();
+    match &e.plugin_id {
+        Some(id) => format!("{path}#{id}"),
+        None => path.into_owned(),
+    }
+}
+
 fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     let t = want_chain_target(app, args)?;
     let needle = want_str(args, "plugin")?;
@@ -948,7 +963,9 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
         let known = |app: &App| {
             app.vst_scan
                 .iter()
-                .any(|e| e.path.to_string_lossy() == needle || e.name == needle)
+                .any(|e| {
+                    e.name == needle || e.path.to_string_lossy() == needle || in_file_id(e) == needle
+                })
         };
         if !known(app) {
             wait_plugin_scan(app, std::time::Duration::from_millis(2000));
@@ -973,7 +990,16 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
     let mut ambiguous: Option<Value> = None;
     let entry = if is_script {
         None
-    } else if let Some(e) = app.vst_scan.iter().find(|e| e.path.to_string_lossy() == needle) {
+    } else if let Some(e) = app
+        .vst_scan
+        .iter()
+        .find(|e| in_file_id(e) == needle)
+        .or_else(|| {
+            // A bare path in a multi-plugin file: its first usable effect.
+            let in_file = || app.vst_scan.iter().filter(|e| e.path.to_string_lossy() == needle);
+            in_file().find(|e| e.error.is_none() && !e.instrument).or_else(|| in_file().next())
+        })
+    {
         Some(e.clone())
     } else {
         let hits: Vec<_> = app.vst_scan.iter().filter(|e| e.name == needle).collect();
@@ -1001,11 +1027,11 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
                 ambiguous = Some(json!({
                     "rule": "name matched several copies: first usable copy in scan-root \
                              order wins (pass the exact path id to choose another)",
-                    "chosen": pick.path.to_string_lossy(),
+                    "chosen": in_file_id(pick),
                     "others": hits
                         .iter()
-                        .filter(|e| e.path != pick.path)
-                        .map(|e| e.path.to_string_lossy().into_owned())
+                        .map(|e| in_file_id(e))
+                        .filter(|id| *id != in_file_id(pick))
                         .collect::<Vec<_>>(),
                 }));
                 Some((*pick).clone())
