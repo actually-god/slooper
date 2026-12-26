@@ -1730,15 +1730,13 @@ pub(crate) fn aud_leftovers(ev: &[(u64, u8, u8, u8, u8)], cur: u64) -> AudLeft {
     left
 }
 
-/// Cap of the queued live-audition releases (RT never grows the queue).
-const AUD_RELEASE_CAP: usize = 1024;
-
 /// v1520: queue the events that return the live instance of track `t` to
 /// rest after an audition voice. Only what the voice itself moved: the
 /// instance is shared with the clips and the keyboard, so no all-off.
+/// RT never grows `q`: events past its preallocated capacity are dropped.
 fn aud_queue_release(q: &mut Vec<(usize, AudRow)>, t: usize, left: &AudLeft) {
     let mut push = |kind: u8, ch: usize, d1: u8, d2: u8| {
-        if q.len() < AUD_RELEASE_CAP {
+        if q.len() < q.capacity() {
             q.push((t, (0, kind, ch as u8, d1, d2)));
         }
     };
@@ -7512,7 +7510,7 @@ fn new_proc(
         aud_held: [0i32; MAX_LOOPS],
         aud_mask: 0,
         aud_block: vec![Vec::new(); MAX_LOOPS],
-        aud_release: Vec::with_capacity(AUD_RELEASE_CAP),
+        aud_release: Vec::with_capacity(1024),
         aud_tail: 0,
         pat_ran: false,
         aud_iblock: vec![Vec::new(); MAX_LOOPS],
