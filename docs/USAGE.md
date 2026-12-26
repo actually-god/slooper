@@ -882,12 +882,15 @@ new asset:
   **primary folder**, adds it as an asset, and places a clip on the
   playhead of the selected track. On an **opened asset** it overwrites that
   asset's file in place — no new asset, no new clip.
-- Scrolling: the wheel scrolls the keyboard (up = higher notes), **Ctrl +
-  wheel** zooms time, **Alt + wheel** zooms rows — the same as the two
-  **zoom time** / **zoom rows** sliders in the roll's toolbar. With the
-  roll stacked under another window, the wheel goes to the topmost
-  surface under the pointer — see [the wheel routing
-  rule](#modifier-cursors).
+- Scrolling: the wheel scrolls the keyboard (up = higher notes). To trim
+  velocity, move the pointer onto a note, then wheel up or down. The
+  toolbar's **vel** setting is the change per full notch (small wheel or
+  touchpad movements add up). A note that scrolls under a still pointer
+  does not start a velocity edit. **Ctrl + wheel** zooms time, **Alt + wheel**
+  zooms rows — the same as the two **zoom time** / **zoom rows** sliders
+  in the roll's toolbar. With the roll stacked under another window, the
+  wheel goes to the topmost surface under the pointer — see [the wheel
+  routing rule](#modifier-cursors).
 - The roll scrolls when its contents don't fit. If toolbar controls run
   off the right edge, drag the horizontal scrollbar to reach them. The
   roll takes keyboard focus when clicked. While it holds focus,
