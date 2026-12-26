@@ -165,6 +165,8 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   read its name and type, and built a throwaway editor view; a plugin that has
   an editor is now asked only on its first open. The time the plugin spends
   creating itself is unchanged.
+- **Long pop-up menus scroll.** A menu or submenu taller than the window, such
+  as **move to** with many folders, now stays on screen and gets a scrollbar.
 - **The bar.beat position follows time sections.** After a section with its own
   tempo or time signature, the top-bar readout kept counting in the first
   section's grid and disagreed with the ruler. MCP `transport.get` and the
