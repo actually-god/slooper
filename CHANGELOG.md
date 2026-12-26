@@ -164,6 +164,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Saving keeps what you changed in an open VST3 window.** Some plugins do not
+  report every change to the host, for instance a cable added in Cardinal, so a
+  project or track template saved with the window open kept the older patch. A
+  save now asks each open VST3 window for its current state. If a plugin does
+  not answer within 3 seconds, the save still completes and the status line
+  names the plugin.
 - **The full Cardinal CLAP no longer crashes slooper.** A CLAP plugin with more
   than one stereo input was handed empty buffers for the extra inputs, and
   Cardinal crashed on its first block. Every input a plugin declares now gets

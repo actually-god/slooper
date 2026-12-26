@@ -716,11 +716,28 @@ impl EditorWindow {
     }
 
     /// v22: non-destructive peek at the harvested chunk (see `take_state`).
-    /// With real-time harvesting the chunk is ALREADY current while the
-    /// window is open; the host polls this to persist it, and `take_state`
-    /// at reap only needs to trigger the instance rebuild.
+    /// Unreported edits may be missing until a save requests a snapshot
+    /// or the window closes.
     pub fn state_snapshot(&self) -> Option<Vec<u8>> {
         self.state.lock().ok().and_then(|c| c.clone())
+    }
+
+    /// v1590: harvest this window's VST3 instance NOW, for a save. A change
+    /// made inside the plugin that it never reports (a Cardinal cable) arms
+    /// no periodic harvest, so the snapshot is older than the sound. `true`
+    /// = [`Self::state_snapshot`] is current; a closed window or another
+    /// format has nothing to add and answers `true`.
+    pub(crate) fn request_snapshot(&self) -> std::sync::mpsc::Receiver<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let closed = self.closed.clone();
+        crate::vsthost::post(move || {
+            REG3.with(|reg| {
+                let mut reg = reg.borrow_mut();
+                let editor = reg.iter_mut().find(|e| Arc::ptr_eq(&e.shared.closed, &closed));
+                let _ = tx.send(editor.is_none_or(|e| e.harvest()));
+            });
+        });
+        rx
     }
 
     /// Plugin path this editor was opened for (stale-editor detection).
@@ -1924,11 +1941,12 @@ impl Editor3 {
         XFlush(self.d);
     }
 
-    /// Harvest on close even if the live snapshot already ran (v221). The
-    /// sounding instance keeps its state; this only persists it.
-    fn harvest(&mut self) {
+    /// Harvest on close and on save (v1590) even if the live snapshot
+    /// already ran (v221). The sounding instance keeps its state; this only
+    /// persists it. False when the plugin refused to supply its state.
+    fn harvest(&mut self) -> bool {
         if Arc::strong_count(&self.entry) == 1 {
-            return; // the instance is gone from the project
+            return true; // the instance is gone from the project
         }
         if let Some(p) = self.plugin.as_mut() {
             // Gestures made since the last pump.
@@ -1940,7 +1958,7 @@ impl Editor3 {
         // A window the user could see is harvested even without a reported
         // edit: a file or preset loaded inside the plugin often reports none.
         if !(self.harvest.is_changed() || self.shared.painted.load(Ordering::SeqCst)) {
-            return;
+            return true;
         }
         if let Some(p) = self.plugin.as_mut() {
             let bytes = match p.save_state() {
@@ -1949,7 +1967,7 @@ impl Editor3 {
                     if self.dbg {
                         eprintln!("[vstedit3] {}: save_state failed: {e}", self.title);
                     }
-                    return; // preserve the last live snapshot
+                    return false; // keep any previous chunk, report even a first-save refusal
                 }
             };
             self.entry.set_chunk(bytes.clone());
@@ -1962,6 +1980,7 @@ impl Editor3 {
                 &self.live.edited,
             );
         }
+        true
     }
 
     /// Backing for [`inject_shadow_edit`]: move cell `cell` the way the
