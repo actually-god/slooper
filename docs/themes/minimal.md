@@ -23,7 +23,7 @@ hides, and the alternate path that still reaches it.
 |---|---|---|
 | `topbar.tier` | the top bar's inline grid / REC cluster (folded at any width; narrow windows still use the compact tier) | the **More…** hub carries the same controls through the same render functions |
 | `topbar.version_row` | the small `v…` line under the project name | Settings footer row `version: v… · build …` |
-| `topbar.applied_label` | the `applied: N in / M out` I/O suffix | the status strip's live idle summary |
+| `topbar.applied_label` | the `applied: N in / M out` I/O suffix | **Apply Selection** in Settings ▸ AUDIO PORTS reports the counts in the status line |
 | `hints.inline` | the parenthetical hints `(off: 1 sample)` and `(drag the ruler handles)` | the snap toggle and the loop handles themselves; the status strip echoes the state |
 | `mixer.strip_readout` | the strip's `0c/1L` clip / lane counter | the strip's `+` / `−` lane buttons (the status line names the lane count); the arrangement's own lane rows |
 | `fx.preset_label` | the plugin editor's `user preset` caption | the combo's own text; selecting a preset applies it, and Save / Delete remain |

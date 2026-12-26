@@ -85,7 +85,7 @@ normalled track→master route stays on the Route popup. Pins: `v387_*`.
 
 | what | how it reads |
 | --- | --- |
-| jack plate | a dark console plate with two sockets (strips: a vertical plate in the right margin, OUT on top / IN below; mixer columns: a horizontal plate in the blank band under the control stack, OUT left / IN right). The plate is paint-only and recorded for every track |
+| jack plate | a dark console plate with two sockets (strips: a vertical plate in the right margin, OUT on top / IN below; mixer columns: a horizontal plate in the blank band under the control stack, OUT left / IN right). The theme only paints the plate, for every track; the app adds drag targets on visible plates |
 | route cable (track → track) | **cream** `#ece0bf`, **filled disc** plugs |
 | sidechain cable (track keys track) | **coral** `#f07f66`, **ring** plugs |
 | per-effect SC cable (one slot's pick) | **green** `#8fcf9a`, **square** plugs |
