@@ -6,8 +6,6 @@ use crate::mcp::testkit::structured;
 use crate::vsthost::{VstEntry, VstKind};
 use serde_json::json;
 
-const QUIET: &str = "5631353730737569";
-
 /// The suite's rows as a scan lists them (fixture order: Quiet, Loud, Synth).
 fn suite() -> (String, Vec<VstEntry>) {
     let file = if cfg!(windows) { "v1570-suite.dll" } else { "v1570-suite.so" };
@@ -123,7 +121,8 @@ fn v1570_suite_instrument_binds_by_class_and_old_bindings_still_name_it() {
     app.track_synth[1] = Some(vst_synth_encode(VstKind::V3, &path, None));
     app.rebuild_track_synth(1);
     pump(&mut app);
-    assert!(app.bound_synth_stem(1).to_uppercase().contains(QUIET), "{}", app.bound_synth_stem(1));
+    // The live name, not a spelled-out id: Windows orders class id bytes differently.
+    assert_eq!(app.target_entry(GuiTarget::Synth(1)).expect("bound").name(), "Suite Quiet");
     assert_eq!(app.bound_synth_stem(1), vst_synth_encode(VstKind::V3, &path, rows[0].plugin_id.as_deref()));
 }
 
