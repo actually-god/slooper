@@ -169,6 +169,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   Cardinal crashed on its first block. Every input a plugin declares now gets
   its full channel count, silent where slooper has nothing to feed. Cardinal
   itself stays silent until you load a patch.
+- **Roll notes preview at their own velocity.** Placing, painting, clicking or
+  dragging a note used to sound it at velocity 100 whatever its velocity, so a
+  quiet note only sounded quiet in playback. Piano and sampler-map keys still
+  play at 100.
 - **VST3 plugins open faster.** Each open loaded the plugin a second time to
   read its name and type, and built a throwaway editor view; a plugin that has
   an editor is now asked only on its first open. The time the plugin spends
