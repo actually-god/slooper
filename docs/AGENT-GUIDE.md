@@ -441,7 +441,8 @@ so concurrent additions survive. Do not add new registrations or pin
   JSON per project,
   plus a `<name> audio/` sidecar folder for derived assets at save time
 - Rack folders: `rack_folders: [...]` — **entry 0 is the primary folder**
-  where take WAVs / MREC `.mid` / piano-roll `roll.mid` are recorded
+  (take WAVs, MREC `.mid` and piano-roll `roll.mid` go to the chosen recordings
+  folder, or a default resolved from the rack)
 - Effects folder: `fx::default_effects_dir()` — `<prefix>/share/slooper/effects`
   beside an installed `bin/slooper`, else `<exe>/effects` (dev builds), with
   `~/.local/share/slooper/effects/` as the fallback; configurable, and
@@ -488,11 +489,8 @@ so concurrent additions survive. Do not add new registrations or pin
    metronome defines the grid and runs on its own free-running clock while
    the transport is stopped (metro on + transport off = click track,
    playhead frozen, clips silent); the click is
-   output-only, never recorded; a take always becomes a rack asset **and**
-   an auto-placed clip, and overlaps open child lanes instead of touching
-   existing clips; quantize is always metronome-based; the primary rack
-   folder is a hard prerequisite for recording (the seeded 808 pack supplies
-   one by default); looping is a user toggle (default on, mode
+   output-only, never recorded; a take with signal becomes a rack asset **and** an auto-placed clip (silent captures are discarded), and overlaps open child lanes instead of touching
+   existing clips; quantize is always metronome-based; takes are written to the chosen recordings folder, or a default resolved from the rack; looping is a user toggle (default on, mode
    *current longest*) with area / longest / whole-song modes — area handles
    drag with snap; paste targets the track nearest the last click at the
    playhead **and scrolls the view to the pasted clips**; group clipboard
@@ -613,8 +611,7 @@ so concurrent additions survive. Do not add new registrations or pin
   a LOOP take survives the timeline wrap — each wrap commits one pass
   (`mark_take_pending`) and RT restarts capture ~50 ms later
   (`lr_restart`), so passes stack as child clips. STOP clears both.
-  `p` and `l` are mutually exclusive per track (the UI clears the peer
-  flag); a preview takes the TIMELINE loop, must not be armed while
+  Loop recording is the global **LOOP REC** switch (the per-track `l` toggle is gone); a preview takes the TIMELINE loop, must not be armed while
   playing, plays exactly one pass (seek-to-start honored once, then
   self-disarm — never re-arms; `v42_preview_take_arming_snapshots_and_clears`),
   while a loop take RE-ARMS every pass
@@ -627,8 +624,7 @@ so concurrent additions survive. Do not add new registrations or pin
   the summed `rec_sample` capture. Buffers are published manager-side
   (`ensure_dev_bufs` before arm — never allocate in RT).
   `ship_take` fans one `Evt::Take { device: Some(port-name) }` per slot
-  (`input_names()` on `ManagerBackend`), zero slots = one silent clip
-  (slot 0 rides the summed dry). `take_pipeline` names the asset
+  (`input_names()` on `ManagerBackend`), zero slots = the summed dry on slot 0, discarded if silent. `take_pipeline` names the asset
   `[project]-[device]-Track N` (`take_asset_name`, every component
   sanitized, empty parts skipped) with the folder's `-2` unique suffix.
   PREVIEW and LOOP takes keep the summed per-track path untouched. The
