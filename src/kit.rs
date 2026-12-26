@@ -37,10 +37,10 @@ pub(crate) const EDGE: Color32 = Color32::from_gray(58);
 pub(crate) const SEP: Color32 = Color32::from_gray(64);
 /// v174 (TS-020): the dimmer inner rule (strip-row dividers under the band).
 pub(crate) const SEP_SOFT: Color32 = Color32::from_gray(48);
-/// v1450: fixed artwork colours from the maintainer's Manim intro, not
-/// theme chrome. The line has 8.75:1 contrast on its own background.
+/// v1450: fixed artwork line colour from the maintainer's Manim intro, not
+/// theme chrome. v1480: the background is the theme's `panel_fill`; the line
+/// stays as supplied (9.2:1 on built-in dark, 1.8:1 on built-in light).
 /// Frozen by design_audit::v1450_intro_palette_matches_the_supplied_art.
-pub(crate) const INTRO_BG: Color32 = Color32::from_rgb(16, 33, 51); // #102133
 pub(crate) const INTRO_LINE: Color32 = Color32::from_rgb(79, 209, 197); // #4FD1C5
 /// v565 (card t_380a6329, UI sweep roll-style): the ONE ruler bar-number
 /// style. The main grid ruler (`paint_grid*`) and the piano-roll ruler
@@ -151,6 +151,45 @@ pub(crate) fn floating_scroll<R>(
     let out = shape(egui::ScrollArea::both()).show(ui, body);
     ui.spacing_mut().scroll = old;
     out
+}
+
+/// v1490 (card t_d8d68e31): every pop-up menu and submenu body goes through
+/// this adapter, so one that is taller than the window scrolls instead of
+/// running off screen. Short menus keep their size (no bar, no gutter).
+pub(crate) fn scrolled<R>(body: impl FnOnce(&mut Ui) -> R) -> impl FnOnce(&mut Ui) -> R {
+    move |ui: &mut Ui| {
+        let frame = egui::Frame::menu(ui.style()).total_margin().sum().y;
+        // A popup only offers last frame's size (400 px on the first one):
+        // re-open the whole window height before the ScrollArea measures.
+        ui.set_max_height(ui.ctx().content_rect().height() - frame);
+        let out = floating_scroll(ui, |a| a.hscroll(false), body);
+        let view = out.inner_rect;
+        let on_bar = out.content_size.y > view.height()
+            && ui.input(|i| {
+                i.pointer.any_click()
+                    && i.pointer.interact_pos().is_some_and(|p| {
+                        view.y_range().contains(p.y)
+                            && (view.right()..=view.right() + SCROLLBAR_W).contains(&p.x)
+                    })
+            });
+        if on_bar {
+            keep_menu_open(ui);
+        }
+        out.inner
+    }
+}
+
+/// egui's close-on-click menus treat a scrollbar click like a row pick. A
+/// menu with an open submenu ignores clicks, so post a stand-in for one pass.
+fn keep_menu_open(ui: &Ui) {
+    use egui::containers::menu::MenuState;
+    let ctx = ui.ctx();
+    let menu = MenuState::from_ui(ui, |_, stack| stack.id);
+    if MenuState::is_deepest_open_sub_menu(ctx, menu) {
+        let stand_in = menu.with("scrollbar_click");
+        MenuState::mark_shown(ctx, stand_in);
+        MenuState::from_id(ctx, menu, |state| state.open_item = Some(stand_in));
+    }
 }
 
 /// Paint-only twin of the arranger's egui floating style for drawn canvases.

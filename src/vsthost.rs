@@ -965,10 +965,10 @@ impl StageEntry for RtStageEntry {
     }
     fn open_vst3_editor(
         &self,
-        _sample_rate: u32,
+        sample_rate: u32,
         title: &str,
     ) -> Result<crate::vstedit::EditorWindow, String> {
-        RtStageEntry::open_vst3_editor(self, _sample_rate, title)
+        RtStageEntry::open_vst3_editor(self, sample_rate, title)
     }
 }
 

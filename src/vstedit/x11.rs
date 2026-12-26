@@ -1552,8 +1552,11 @@ fn pump_vst3_editors() {
         }
         // A retired editor may hold the last reference to its instance
         // (v1530): that teardown runs here, under the loader lock.
-        let _loader = crate::vsthost::vst_loader_lock();
-        eds.retain(|e| !matches!(e.phase, Phase::Done));
+        // Only then: an idle pump must never wait on the lock.
+        if eds.iter().any(|e| matches!(e.phase, Phase::Done)) {
+            let _loader = crate::vsthost::vst_loader_lock();
+            eds.retain(|e| !matches!(e.phase, Phase::Done));
+        }
     });
 }
 
