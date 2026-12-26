@@ -128,8 +128,9 @@ Resizing a track changes only the **blank space** in its mixer strip —
 every control keeps its size and position, top-anchored (the
 fixed-interactables law, v327; a theme can opt back into proportional
 scaling with `layout.scale_interactables`). **Right-click a lane** for its
-menu: on a clip it has the clip commands, and everywhere it has **Paste
-here**, **Select all clips** and **Clear this track's clips**.
+menu: a clip has the clip commands, and empty space has **Paste here** and
+**Track color**. Both have **Select all clips** and **Clear this track's
+clips**.
 
 ### Scrolling & panning the timeline
 
