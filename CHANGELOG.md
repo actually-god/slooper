@@ -161,6 +161,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **Crash when the audio connection restarts (Linux).** slooper no longer aborts
+  with `FATAL: exception not rethrown` when it closes its JACK client while an
+  audio block is still running, for instance while a plugin is slow to answer.
 - **Long pop-up menus scroll.** A menu or submenu taller than the window, such
   as **move to** with many folders, now stays on screen and gets a scrollbar.
 - **The bar.beat position follows time sections.** After a section with its own
