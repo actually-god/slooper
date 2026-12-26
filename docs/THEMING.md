@@ -661,7 +661,7 @@ Caps: 256 elements, 64 primitives per element, 1024 primitives total,
 per theme (w*h*4 RGBA bytes per image, v1019 — not compressed file bytes).
 A budget violation rejects the whole `overlay` block (tokens and skins
 survive); an element-level problem (malformed binding, unknown anchor,
-sub-floor text color) drops ONLY that element. Every diagnosis carries
+sub-floor text color) drops ONLY that element. Every load-time diagnosis carries
 line:col and rides the STATUS echo — never a Settings list. The overlay
 pass is paint-tier: it never requests a repaint (v251/v269 law).
 
@@ -681,7 +681,7 @@ pass is paint-tier: it never requests a repaint (v251/v269 law).
   (ramp stops strictly luminance-monotone). **v390 (slice S6) ships the TONE
   seam: the `data.*` tokens** ([above](#data--master-out-spectrum--meter-tones-v390-kitpalette));
   **v397 (slice S7) ships the HOUSING seams: `skins.spectrum` / `skins.meter`**
-  ([below](#skins--paint-only-widget-recipes)). A theme without a `data` block paints the meter and spectrum
+  ([below](#skins--paint-only-widget-recipes)). A theme without a `data` block or meter/spectrum skins paints the meter and spectrum
   exactly as before. Everything else in this bullet stays fixed.
 - **Fonts** — only `text.scale` / `text.mono_scale` (0.9–1.05 ×).
 - **Layout** — panel arrangement, dock order and window templates are user
