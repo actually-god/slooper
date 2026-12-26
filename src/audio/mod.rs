@@ -1665,12 +1665,10 @@ pub const AUD_PV: usize = usize::MAX;
 /// (sample, kind) — kind order puts offs (0) before ons (3) at equal
 /// samples — the RT advance loop relies on it.
 /// v46: `inst` = the HEADLESS SYNTH COPY this voice renders through.
-/// Roll auditions always carry one (an exact private copy of the track's
-/// configured synth, or the bundled piano for the default route) so an
-/// audition NEVER pushes MIDI into the live instance the clips and the
-/// keyboard play — the "preview feeds the synth / stuck note" family.
-/// `None` keeps the legacy behavior (render through the track's live
-/// synth) and is only used by pre-v46 callers and pins.
+/// Script synths and the default route carry a private copy. v1520:
+/// hosted plugins carry `None` and play the track's LIVE instance, the only
+/// one holding the loaded preset; their release sends note-offs for exactly
+/// what the voice still holds.
 #[derive(Clone)]
 pub struct AudVoiceReq {
     pub vid: u64,
@@ -1695,6 +1693,73 @@ pub fn aud_pending(ev: &[(u64, u8, u8, u8, u8)], cur: u64) -> i32 {
         }
     }
     p.max(0)
+}
+
+/// v1520: what a live-instance audition voice leaves engaged at cursor
+/// `cur`: unreleased notes (bit = note, per channel) and channel masks of
+/// moved bend / pressure and pedals left down.
+#[derive(Default, Debug, PartialEq)]
+pub(crate) struct AudLeft {
+    pub notes: [u128; 16],
+    pub bend: u16,
+    pub pressure: u16,
+    pub sustain: u16,
+    pub sostenuto: u16,
+}
+
+pub(crate) fn aud_leftovers(ev: &[(u64, u8, u8, u8, u8)], cur: u64) -> AudLeft {
+    let mut left = AudLeft::default();
+    let set = |m: &mut u16, bit: u16, on: bool| *m = if on { *m | bit } else { *m & !bit };
+    for &(off, kind, ch, d1, d2) in ev.iter() {
+        if off >= cur {
+            break;
+        }
+        let c = (ch & 0x0F) as usize;
+        let bit = 1u16 << c;
+        match kind {
+            3 => left.notes[c] |= 1u128 << (d1 & 0x7F),
+            0 => left.notes[c] &= !(1u128 << (d1 & 0x7F)),
+            1 if d1 == 64 => set(&mut left.sustain, bit, d2 >= 64),
+            1 if d1 == 66 => set(&mut left.sostenuto, bit, d2 >= 64),
+            2 => set(&mut left.pressure, bit, d2 > 0),
+            5 => set(&mut left.bend, bit, (d1, d2) != (0, 64)),
+            KIND_CURVE => left.bend |= bit,
+            _ => {}
+        }
+    }
+    left
+}
+
+/// v1520: queue the events that return the live instance of track `t` to
+/// rest after an audition voice. Only what the voice itself moved: the
+/// instance is shared with the clips and the keyboard, so no all-off.
+/// RT never grows `q`: events past its preallocated capacity are dropped.
+fn aud_queue_release(q: &mut Vec<(usize, AudRow)>, t: usize, left: &AudLeft) {
+    let mut push = |kind: u8, ch: usize, d1: u8, d2: u8| {
+        if q.len() < q.capacity() {
+            q.push((t, (0, kind, ch as u8, d1, d2)));
+        }
+    };
+    for (c, &held) in left.notes.iter().enumerate() {
+        let mut m = held;
+        while m != 0 {
+            push(0, c, m.trailing_zeros() as u8, 0);
+            m &= m - 1;
+        }
+        let bit = 1u16 << c;
+        if left.sustain & bit != 0 {
+            push(1, c, 64, 0);
+        }
+        if left.sostenuto & bit != 0 {
+            push(1, c, 66, 0);
+        }
+        if left.pressure & bit != 0 {
+            push(2, c, 0, 0);
+        }
+        if left.bend & bit != 0 {
+            push(5, c, 0, 64);
+        }
+    }
 }
 
 /// v295 (card t_26d68e96): may the RT drop this audition voice from its
@@ -3063,8 +3128,8 @@ impl Engine {
     /// voice renders through (see [`AudVoiceReq`]) — the track's live synth
     /// and its MIDI state are untouched, and on `track == AUD_PV` the audio
     /// mixes dead-centre into the master instead of a track bus. `inst:
-    /// None` keeps the v38 behavior (render through track `t`'s LIVE synth +
-    /// chain); it exists for legacy pins only. A single-event stream with NO
+    /// None` renders through track `t`'s LIVE synth + chain (v1520: every
+    /// hosted-plugin preview). A single-event stream with NO
     /// note-off is a HELD note: it sustains until `stop_audition` (that is
     /// how press-and-hold works). Works with the transport stopped and
     /// while the track's play flag is off.
@@ -3094,9 +3159,9 @@ impl Engine {
         self.aud_on.store(true, Ordering::Relaxed);
     }
 
-    /// Purge every audition voice. The RT thread all-`off`s every track
-    /// that still has a staged-but-not-released audition note (it computes
-    /// held counts itself on the generation bump).
+    /// Purge every audition voice. On the generation bump the RT thread
+    /// all-`off`s private copies and releases, note by note, what a voice
+    /// still holds on a live instance.
     pub fn stop_audition(&self) {
         *self.aud_voices.lock().unwrap() = Arc::new(Vec::new());
         self.aud_pos.store(0, Ordering::Relaxed);
@@ -5980,6 +6045,85 @@ fn stage_track_events(
 }
 
 impl Proc {
+    /// Is (`ch`, `note`) on the instance track `t` plays still held by the
+    /// keyboard, or by a clip across `p0`? A preview note-off must then
+    /// leave the note alone.
+    fn live_note_held(&self, t: usize, ch: u8, note: u8, p0: u64) -> bool {
+        let handle = |x: usize| {
+            self.synths_cache
+                .get(x)
+                .and_then(|o| o.as_ref())
+                .or(self.dflt_synth.as_ref())
+        };
+        let Some(mine) = handle(t) else {
+            return false;
+        };
+        // Poly strips play their copies, never the live instance.
+        let shares = |x: usize| {
+            !self.engine.poly_on(x)
+                && (x == t || handle(x).is_some_and(|o| Arc::ptr_eq(o, mine)))
+        };
+        let keys = self.live_routes.key[(ch & 0x0F) as usize][(note & 0x7F) as usize];
+        if (0..MAX_LOOPS).any(|x| (keys >> x) & 1 != 0 && shares(x)) {
+            return true;
+        }
+        if !self.engine.transport_on() || self.cin_mode {
+            return false;
+        }
+        let sr = self.sr.max(1);
+        let tc = crate::tempo::TickCtx::new(self.tempo_cache.as_deref(), sr);
+        self.arr.tracks.iter().enumerate().any(|(x, track)| {
+            (self.engine.track_on(x) && shares(x))
+                && track.lanes.iter().flat_map(|l| l.clips.iter()).any(|cl| {
+                    let Some(Some(pat)) = self.midi_cache.get(cl.asset as usize) else {
+                        return false;
+                    };
+                    let avail = tc.alen(pat, cl, sr);
+                    if cl.pos >= p0 || cl.end(avail) <= p0 {
+                        return false;
+                    }
+                    let span = cl.span(avail);
+                    let base = cl.pos.saturating_sub(cl.cut);
+                    pat.notes.iter().any(|n| {
+                        if n.note != note || n.ch != ch {
+                            return false;
+                        }
+                        let s0 = tc.at(pat, cl, n.start, sr);
+                        if s0 < cl.cut || s0 - cl.cut >= span {
+                            return false;
+                        }
+                        let on = base + s0;
+                        on < p0 && on + tc.len_of(pat, cl, n.start, n.len, sr).max(1) > p0
+                    })
+                })
+        })
+    }
+
+    /// v1520: stage the queued live-audition releases into this block's rows.
+    fn stage_aud_releases(&mut self) {
+        let mut q = std::mem::take(&mut self.aud_release);
+        for &(t, ev) in q.iter() {
+            let (_, kind, ch, _, _) = ev;
+            // A replacement voice that opens with its own wheel value wins.
+            if kind == 5
+                && self.aud.iter().any(|(r, cur)| {
+                    *cur == 0
+                        && r.track == t
+                        && r.ev.iter().take_while(|e| e.0 == 0).any(|e| e.1 == 5 && e.2 == ch)
+                })
+            {
+                continue;
+            }
+            if self.aud_block[t].len() < 1024 {
+                self.aud_block[t].push(ev);
+                self.aud_mask |= 1u128 << t;
+                self.aud_tail |= 1u128 << t;
+            }
+        }
+        q.clear();
+        self.aud_release = q;
+    }
+
     /// Render every MIDI pattern clip sounding this block AND the live
     /// keyboard feed through each track's synth into `midi_scratch[t]`
     /// (mono). Notes are triggered by the pattern; a note whose head was
@@ -5998,29 +6142,6 @@ impl Proc {
     /// auditioning a patch happens. Returns whether any track produced
     /// sound.
     fn render_midi_block(&mut self, p0: u64, block_n: usize, live_on: bool) -> bool {
-        // v38 R1: the audition pool was replaced/stopped — tracks holding
-        // staged-but-never-off audition notes must die NOW, exactly like
-        // the live-key cleanup below (never dropped silently: a ringing
-        // orphan note is the worst possible feedback).
-        if self.aud_purge != 0 {
-            let mut m = std::mem::take(&mut self.aud_purge);
-            while m != 0 {
-                let t = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if t >= MAX_LOOPS {
-                    continue;
-                }
-                match self.synths_cache.get(t).and_then(|o| o.as_ref()) {
-                    Some(h) => h.all_off(),
-                    None => {
-                        if let Some(d) = &self.dflt_synth {
-                            d.all_off();
-                        }
-                    }
-                }
-                self.edo_res[t].clear_voices();
-            }
-        }
         // Clear last block's scratch first (only rows that actually sounded).
         for (t, live) in self.midi_live.iter_mut().enumerate() {
             if *live {
@@ -6064,6 +6185,13 @@ impl Proc {
             && !self.cin_mode
             && !self.midi_cache.is_empty()
             && block_n != 0;
+        // v1520: a ringing audition is not the stopped transport's to cut.
+        // On the stop edge itself everything is swept as before.
+        let keep = if std::mem::replace(&mut self.pat_ran, pattern_run) {
+            0
+        } else {
+            self.aud_tail
+        };
         if !pattern_run {
             // Transport stopped (or the pattern table went away) while
             // pattern voices were sounding: silence them once so nothing
@@ -6071,7 +6199,10 @@ impl Proc {
             // bookkeeping. v32: a track HOLDING a live key keeps its
             // voices — the keyboard is not the transport, a held key rings
             // through a stopped transport until its key-up arrives.
-            if self.midi_sustain.iter().any(|s| *s) || self.midi_ring_to.iter().any(|r| *r != 0) {
+            let kept = |t: usize| (keep >> t) & 1 != 0;
+            if (0..MAX_LOOPS)
+                .any(|t| !kept(t) && (self.midi_sustain[t] || self.midi_ring_to[t] != 0))
+            {
                 for (t, h) in self
                     .synths_cache
                     .iter()
@@ -6080,14 +6211,19 @@ impl Proc {
                 {
                     // v38: a ringing AUDITION note is not the transport's
                     // to kill — the voice owns its note-offs.
-                    if self.live_notes[t].max(0) == 0 && self.aud_held[t] <= 0 {
+                    // v1520: strips can share one instance; a ringing
+                    // audition on any of them spares it.
+                    let ringing = (0..MAX_LOOPS).any(|x| {
+                        kept(x) && self.synths_cache[x].as_ref().is_some_and(|o| Arc::ptr_eq(o, h))
+                    });
+                    if self.live_notes[t].max(0) == 0 && self.aud_held[t] <= 0 && !ringing {
                         h.all_off();
                         self.edo_res[t].clear_voices();
                     }
                 }
                 if let Some(d) = &self.dflt_synth {
                     let held_on_default = self.live_notes.iter().enumerate().any(|(t, n)| {
-                        (*n > 0 || self.aud_held[t] > 0)
+                        (*n > 0 || self.aud_held[t] > 0 || kept(t))
                             && self
                                 .synths_cache
                                 .get(t)
@@ -6100,7 +6236,7 @@ impl Proc {
                     }
                 }
             }
-            for t in 0..MAX_LOOPS {
+            for t in (0..MAX_LOOPS).filter(|t| !kept(*t)) {
                 self.midi_sustain[t] = false;
                 self.midi_quiet[t] = 0;
                 self.midi_ring_to[t] = 0;
@@ -6126,7 +6262,7 @@ impl Proc {
             // the pass then would silently swallow the events the
             // staging loop just queued (the v100/v106 ghost-note-off).
             || self.aud_mask != 0
-            || self.aud_purge != 0;
+            || self.aud_tail != 0;
         // The PV row only means "audio this block" for blocks that
         // actually reach a render pass.
         self.aud_pv_any = false;
@@ -6138,7 +6274,9 @@ impl Proc {
         // frozen knob. Script synths are exempt: pausing them is free and
         // their sliders are host-side.
         let vst_open = (0..MAX_LOOPS).any(|t| {
-            (self.engine.track_on(t) || ((self.aud_mask >> t) & 1) != 0 || self.aud_held[t] > 0)
+            (self.engine.track_on(t)
+                || (((self.aud_mask | self.aud_tail) >> t) & 1) != 0
+                || self.aud_held[t] > 0)
                 && (slot_is_vst(
                     self.synths_cache.get(t).and_then(|o| o.as_ref()),
                     self.dflt_synth.as_ref(),
@@ -6190,6 +6328,7 @@ impl Proc {
             live_notes,
             aud_mask,
             aud_held,
+            aud_tail,
             aud_block,
             aud_iblock,
             aud_iinst,
@@ -6220,13 +6359,25 @@ impl Proc {
             // render below), so it must not join the shared-handle
             // ownership math — otherwise it would claim the shared
             // default piano as "owner" and stage nothing into it.
+            // v1520: except to play a hosted-plugin preview, which goes
+            // to the live instance (only it holds the loaded preset).
             if engine.poly_on(t) && matches!(poly_cache.get(t), Some(row) if !row.is_empty()) {
-                continue;
+                let previewing = (((*aud_mask | *aud_tail) >> t) & 1) != 0 || aud_held[t] > 0;
+                // (A lane-0 copy that failed to spawn already falls back to
+                // the live instance in the poly pass.)
+                if !previewing
+                    || poly_cache[t].first().is_none_or(Option::is_none)
+                    || !slot_is_vst(synths_cache[t].as_ref(), dflt.as_ref())
+                {
+                    continue;
+                }
             }
             // v38 R1: an audition target renders even with its play flag
             // OFF — auditioning must answer on ANY track, that is the
             // whole point ("place a note, hear the instrument").
-            if !engine.track_on(t) && (((*aud_mask >> t) & 1) == 0 && aud_held[t] <= 0) {
+            if !engine.track_on(t)
+                && ((((*aud_mask | *aud_tail) >> t) & 1) == 0 && aud_held[t] <= 0)
+            {
                 continue;
             }
             let Some(h) = synths_cache
@@ -6302,14 +6453,21 @@ impl Proc {
             // the live feed runs regardless of transport) — and exactly
             // once per instance.
             for t2 in (0..MAX_LOOPS).filter(|x| owner[*x] == t as u8) {
+                // A poly sharer brings only its preview. A switched-off
+                // track is here for its preview, not its clips.
+                let poly2 = engine.poly_on(t2)
+                    && matches!(poly_cache.get(t2), Some(row) if !row.is_empty());
+                let clips = pattern_run
+                    && !poly2
+                    && (engine.track_on(t2) || (sc_src >> t2) & 1 != 0);
                 stage_track_events(
                     t2,
                     &arr,
                     midi_cache,
                     curve_regions,
                     live_ev,
-                    live_on,
-                    pattern_run,
+                    live_on && !poly2,
+                    clips,
                     p0,
                     span_end,
                     block_n,
@@ -6423,7 +6581,9 @@ impl Proc {
             // Quiet-tail decay runs only once nothing is held physically:
             // a key-down must never time out mid-press (v32). v38: a held
             // audition note counts the same way.
-            if ring <= span_end && live_notes[t].max(0) == 0 && aud_held[t] <= 0 {
+            // (A poly strip's tail is counted once, in the poly pass.)
+            let poly = engine.poly_on(t) && poly_cache.get(t).is_some_and(|r| !r.is_empty());
+            if !poly && ring <= span_end && live_notes[t].max(0) == 0 && aud_held[t] <= 0 {
                 let peak = row[..block_n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
                 if peak < MIDI_SILENCE_FLOOR {
                     midi_quiet[t] = midi_quiet[t].saturating_add(1);
@@ -6530,7 +6690,8 @@ impl Proc {
                             midi_ev, &mut cring, None,
                         );
                     }
-                    if !aud_block[t].is_empty() {
+                    // v1520: a preview the main pass owns is not repeated here.
+                    if owner[t] == 0xFF && !aud_block[t].is_empty() {
                         midi_ev.extend_from_slice(&aud_block[t]);
                     }
                 }
@@ -7135,9 +7296,15 @@ struct Proc {
     /// Per-track staging rows for `aud_mask` (capacity lives after the
     /// first touch; cleared per block for the rows used).
     aud_block: Vec<Vec<AudRow>>,
-    /// Tracks whose held audition notes were purged (pool replaced) —
-    /// `render_midi_block` all-offs them once.
-    aud_purge: u128,
+    /// v1520: note-offs / rest values owed to live instances by departed
+    /// audition voices, staged into `aud_block` on the next pass.
+    aud_release: Vec<(usize, AudRow)>,
+    /// v1520: tracks whose live instance still rings from an audition; it
+    /// stays audible and is skipped by the transport-stopped sweep.
+    aud_tail: u128,
+    /// Did the previous pass run pattern clips? Tells a transport stop
+    /// (silence everything) from an audition tail on a parked transport.
+    pat_ran: bool,
     /// v46: STAGED-COPY audition rows — voices that carry their own
     /// headless synth copy. Events stage into `aud_iblock` (never merged
     /// into the track's live synth stream), `aud_iinst` names the copy the
@@ -7358,7 +7525,9 @@ fn new_proc(
         aud_held: [0i32; MAX_LOOPS],
         aud_mask: 0,
         aud_block: vec![Vec::new(); MAX_LOOPS],
-        aud_purge: 0,
+        aud_release: Vec::with_capacity(1024),
+        aud_tail: 0,
+        pat_ran: false,
         aud_iblock: vec![Vec::new(); MAX_LOOPS],
         aud_iinst: vec![None; MAX_LOOPS],
         aud_iheld: [0i32; MAX_LOOPS],
@@ -8826,6 +8995,12 @@ impl Proc {
                     continue;
                 }
                 let pend = aud_pending(req.ev.as_ref(), *cur);
+                // v1520: a live-instance voice may leave a pedal or wheel
+                // engaged with no note held, so release it regardless.
+                if req.inst.is_none() && req.track < MAX_LOOPS {
+                    let left = aud_leftovers(req.ev.as_ref(), *cur);
+                    aud_queue_release(&mut self.aud_release, req.track, &left);
+                }
                 if pend == 0 {
                     continue;
                 }
@@ -8843,11 +9018,10 @@ impl Proc {
                         self.aud_p_res.clear_voices();
                         self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
                     }
-                    // Legacy live-route voice (v38): the track synth gets
-                    // the all-notes-off exactly like before.
+                    // Live-instance voice: released note by note above;
+                    // an all-off would cut the clips' notes.
                     (None, true) => {
                         self.aud_held[req.track] -= pend.min(self.aud_held[req.track].max(0));
-                        self.aud_purge |= 1u128 << req.track;
                     }
                     (None, false) => {
                         if let Some(h) = &self.aud_pv_inst {
@@ -8872,9 +9046,6 @@ impl Proc {
             // else"). All-off, then zero the books.
             if snap.is_empty() {
                 for t in 0..MAX_LOOPS {
-                    if self.aud_held[t] > 0 {
-                        self.aud_purge |= 1u128 << t;
-                    }
                     self.aud_held[t] = 0;
                     // v250: a gated retire block can leave a staged-but-
                     // never-delivered row behind (see aud_any below); the
@@ -8937,6 +9108,7 @@ impl Proc {
             self.aud_mask = 0;
             self.aud_pblock.clear();
         }
+        self.stage_aud_releases();
         let nn = n as u64;
         let off_cap = (n.saturating_sub(1)) as u64;
         let mut i = 0usize;
@@ -8989,6 +9161,7 @@ impl Proc {
                         }
                     } else {
                         let t = req.track.min(MAX_LOOPS - 1);
+                        self.aud_tail |= 1u128 << t;
                         if self.aud_block[t].len() < 1024 {
                             self.aud_block[t].push((o, kind, ch, d1, d2));
                             match kind {
@@ -9018,10 +9191,26 @@ impl Proc {
             // ("C sounds as Bb"). Staging is unaffected: every event is
             // behind the cursor, so nothing re-stages.
             if aud_voice_retired(done, req.ev.as_ref(), *cur) {
+                if req.inst.is_none() && req.track < MAX_LOOPS {
+                    let left = aud_leftovers(req.ev.as_ref(), *cur);
+                    aud_queue_release(&mut self.aud_release, req.track, &left);
+                }
                 self.aud.remove(i);
             } else {
                 i += 1;
             }
+        }
+        // v1520: preview note-offs leave notes the keyboard or a clip holds.
+        let mut rows = self.aud_mask;
+        while rows != 0 {
+            let t = rows.trailing_zeros() as usize;
+            rows &= rows - 1;
+            if !self.aud_block[t].iter().any(|e| e.1 == 0) {
+                continue;
+            }
+            let mut row = std::mem::take(&mut self.aud_block[t]);
+            row.retain(|&(_, kind, ch, d1, _)| kind != 0 || !self.live_note_held(t, ch, d1, p0));
+            self.aud_block[t] = row;
         }
         if self.aud.is_empty()
             && !self.aud_held.iter().any(|h| *h > 0)
@@ -9069,8 +9258,19 @@ impl Proc {
             for (t, a) in audible.iter_mut().enumerate() {
                 *a |= self.midi_live[t]
                     && (self.engine.track_on(t)
-                        || ((self.aud_mask >> t) & 1) != 0
+                        || (((self.aud_mask | self.aud_tail) >> t) & 1) != 0
                         || self.aud_held[t] > 0);
+            }
+        }
+        // v1520: an audition tail ends with the instance's sustain.
+        let mut tails = self.aud_tail;
+        while tails != 0 {
+            let t = tails.trailing_zeros() as usize;
+            tails &= tails - 1;
+            // A shared instance keeps its sustain on the owning strip.
+            let shared = self.midi_sustain.get(self.owner[t] as usize) == Some(&true);
+            if !self.midi_sustain[t] && !shared && self.aud_held[t] <= 0 {
+                self.aud_tail &= !(1u128 << t);
             }
         }
 
@@ -16013,6 +16213,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
 
     include!("v1306_monitor_selection_tests.rs");
     include!("v1313_midi_selection_tests.rs");
+    include!("v1520_live_preview_tests.rs");
 }
 
 #[cfg(test)]
@@ -16605,14 +16806,15 @@ mod v118_tests {
 
     #[test]
     fn v118_jack_process_beats_the_liveness_counter() {
-        // Backstop signal: the RT shim bumps a counter every block; the
-        // idle tick's `jack_alive` rule detects silence. Exactly ONE
-        // bump site, inside the ProcessHandler impl (the RT entry).
+        // Backstop signal: the RT shim bumps a counter entering and leaving
+        // every block (odd = inside, v1550); the idle tick's `jack_beat`
+        // rule reads it. Exactly TWO bump sites, inside the ProcessHandler
+        // impl (the RT entry), around the engine call.
         let src = code();
         assert_eq!(
             src.matches("self.liveness.fetch_add(1, Ordering::Relaxed);")
                 .count(),
-            1
+            2
         );
         let impl_at = src
             .find("impl ProcessHandler for JackProc {")
@@ -16625,6 +16827,16 @@ mod v118_tests {
             .map(|o| impl_at + o)
             .expect("process missing");
         assert!(bump > proc_at, "liveness bump must live inside process()");
+        let engine = src
+            .find("self.proc.process_block(n, &mut evs, &io);")
+            .expect("engine call missing");
+        let exit_bump = src
+            .rfind("self.liveness.fetch_add")
+            .expect("no exit bump");
+        assert!(
+            bump < engine && engine < exit_bump,
+            "the beats must bracket the engine call"
+        );
     }
 
     #[test]
@@ -16642,7 +16854,7 @@ mod v118_tests {
                 .expect("idle region end");
         let body = &src[start..end];
         for shape in [
-            "rt_recovery::jack_alive(",
+            "rt_recovery::jack_beat(&mut self.loss, ticks, now)",
             "self.mourn(now, tx)",
             "rt_recovery::jack_loss_step(&mut self.loss, now)",
             "self.rebuild(now, tx)",
@@ -16772,6 +16984,7 @@ mod v118_tests {
         let src = code();
         for phrase in [
             "JACK server lost",
+            "Audio thread blocked",
             "JACK server recovered",
             "reconnect attempts stopped",
             "port selection queued for the next reconnect",

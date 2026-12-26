@@ -96,10 +96,11 @@ pub const JACK_PROBE_MS: u64 = 1_000;
 /// Silent window after which a client is declared lost, in ms. Both
 /// libjack and PipeWire-JACK keep dispatching process() to an ACTIVE
 /// client even with zero connections and idle transport (measured on
-/// HunterPC: 47 blocks/s @ 48k/1024), so a stopped block counter is
-/// unambiguous death, not idleness. The primary death signal is the
-/// client lib's own shutdown callback; this is the backstop for the
-/// hard-kill case that never fires it.
+/// HunterPC: 47 blocks/s @ 48k/1024), so a block counter stopped
+/// BETWEEN callbacks is death, not idleness. Stopped INSIDE one means
+/// our own thread is stuck (a hosted plugin's call): see `jack_beat`.
+/// The primary death signal is the client lib's own shutdown callback;
+/// this is the backstop for the hard-kill case that never fires it.
 pub const JACK_STALE_MS: u64 = 2_000;
 
 /// What the jack idle hook does on one dead-state tick.
@@ -127,6 +128,9 @@ pub struct JackLoss {
     /// Last process-callback counter observed, and when it last moved.
     pub live_ticks: u64,
     pub last_live_ms: u64,
+    /// The current silence is a blocked process callback (already
+    /// announced).
+    pub stalled: bool,
 }
 
 impl JackLoss {
@@ -137,6 +141,7 @@ impl JackLoss {
             last_try_ms: 0,
             live_ticks: 0,
             last_live_ms: now_ms,
+            stalled: false,
         }
     }
 }
@@ -147,6 +152,46 @@ impl JackLoss {
 /// silence every tick.
 pub fn jack_alive(prev_ticks: u64, now_ticks: u64, prev_ms: u64, now_ms: u64) -> bool {
     now_ticks != prev_ticks || now_ms.saturating_sub(prev_ms) < JACK_STALE_MS
+}
+
+/// One live-client tick's reading of the process beat.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum JackBeat {
+    Alive,
+    /// The process callback has not returned for a whole stale window.
+    /// The server is not to blame, so the client stays. `first` is true
+    /// once per stall (the glue logs on it).
+    Stalled { first: bool },
+    Lost,
+}
+
+/// Advance the liveness bookkeeping by one tick. `ticks` is the beat the
+/// RT shim bumps on entering AND on leaving process(), so an odd value
+/// means "inside the callback". Plugins run on that thread: one blocking
+/// call (yabridge IPC right after load) freezes the beat with the server
+/// perfectly alive. A server that dies during a stall still latches the
+/// shutdown flag; a hard-killed one is caught a stale window after the
+/// callback returns.
+pub fn jack_beat(loss: &mut JackLoss, ticks: u64, now_ms: u64) -> JackBeat {
+    if ticks != loss.live_ticks {
+        loss.live_ticks = ticks;
+        loss.last_live_ms = now_ms;
+        loss.stalled = false;
+        return JackBeat::Alive;
+    }
+    let fresh = jack_alive(loss.live_ticks, ticks, loss.last_live_ms, now_ms);
+    if ticks & 1 == 1 && (loss.stalled || !fresh) {
+        let first = !loss.stalled;
+        loss.stalled = true;
+        // Silence after the callback returns is timed from scratch.
+        loss.last_live_ms = now_ms;
+        return JackBeat::Stalled { first };
+    }
+    if fresh {
+        JackBeat::Alive
+    } else {
+        JackBeat::Lost
+    }
 }
 
 /// Dead-state tick: never attempt after giving up; otherwise dispatch a
@@ -188,6 +233,7 @@ pub fn jack_revive(loss: &mut JackLoss, ticks: u64, now_ms: u64) {
     loss.gave_up = false;
     loss.live_ticks = ticks;
     loss.last_live_ms = now_ms;
+    loss.stalled = false;
 }
 
 /// An explicit user `Cmd::Apply` outranks a give-up (and re-arms the
@@ -303,6 +349,67 @@ mod tests {
         // Frozen AT/PAST the window: declared lost. Boundary inclusive.
         assert!(!jack_alive(10, 10, 5_000, 5_000 + JACK_STALE_MS));
         assert!(!jack_alive(10, 10, 5_000, 9_999_999));
+    }
+
+    // ---- v1550: a blocked process callback is not a dead server ----
+
+    /// Manager idle cadence, in ms.
+    const TICK: u64 = 250;
+
+    /// Tick `loss` over `(from, to]` with a frozen beat.
+    fn frozen(loss: &mut JackLoss, ticks: u64, from: u64, to: u64) -> Vec<JackBeat> {
+        (1..=(to - from) / TICK)
+            .map(|i| jack_beat(loss, ticks, from + i * TICK))
+            .collect()
+    }
+
+    #[test]
+    fn v1550_jack_blocked_callback_is_a_stall_not_a_loss() {
+        let mut l = JackLoss::new(0);
+        assert_eq!(jack_beat(&mut l, 41, 250), JackBeat::Alive);
+        // Odd beat = inside process(); it stays there for 10 s.
+        let seen = frozen(&mut l, 41, 250, 10_250);
+        assert!(!seen.contains(&JackBeat::Lost), "tore down a live server");
+        let announced = seen
+            .iter()
+            .filter(|b| **b == JackBeat::Stalled { first: true })
+            .count();
+        assert_eq!(announced, 1, "one stall, one log line");
+        assert_eq!(
+            seen.iter().position(|b| *b != JackBeat::Alive),
+            Some((JACK_STALE_MS / TICK) as usize - 1),
+            "the stall is named once the stale window passes"
+        );
+        // The callback returns, beats resume, and a second stall is news.
+        assert_eq!(jack_beat(&mut l, 42, 10_500), JackBeat::Alive);
+        assert_eq!(jack_beat(&mut l, 43, 10_750), JackBeat::Alive);
+        let again = frozen(&mut l, 43, 10_750, 15_750);
+        assert!(again.contains(&JackBeat::Stalled { first: true }));
+        assert!(!again.contains(&JackBeat::Lost));
+    }
+
+    #[test]
+    fn v1550_jack_death_still_detected() {
+        // Beat frozen BETWEEN callbacks (even): the server is gone.
+        let mut l = JackLoss::new(0);
+        assert_eq!(jack_beat(&mut l, 40, 250), JackBeat::Alive);
+        assert_eq!(
+            jack_beat(&mut l, 40, 250 + JACK_STALE_MS - 1),
+            JackBeat::Alive
+        );
+        assert_eq!(jack_beat(&mut l, 40, 250 + JACK_STALE_MS), JackBeat::Lost);
+    }
+
+    #[test]
+    fn v1550_jack_death_during_a_stall_detected_after_the_return() {
+        let mut l = JackLoss::new(0);
+        jack_beat(&mut l, 41, 250);
+        frozen(&mut l, 41, 250, 6_250);
+        // It returns (beat moves) but the server never calls again.
+        assert_eq!(jack_beat(&mut l, 42, 6_500), JackBeat::Alive);
+        let after = frozen(&mut l, 42, 6_500, 6_500 + JACK_STALE_MS);
+        assert_eq!(after.last(), Some(&JackBeat::Lost));
+        assert_eq!(after.iter().filter(|b| **b == JackBeat::Lost).count(), 1);
     }
 
     #[test]
