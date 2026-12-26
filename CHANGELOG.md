@@ -168,11 +168,21 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   than one audio buffer could reach the instrument as nothing at all. A click
   now sounds for at least 100 ms. Letting go of a key on a script synth or the
   default piano now lets the note ring out instead of cutting it.
+- **Saving keeps what you changed in an open VST3 window.** Some plugins do not
+  report every change to the host, for instance a cable added in Cardinal, so a
+  project or track template saved with the window open kept the older patch. A
+  save now asks each open VST3 window for its current state. If a plugin does
+  not answer within 3 seconds, the save still completes and the status line
+  names the plugin.
 - **The full Cardinal CLAP no longer crashes slooper.** A CLAP plugin with more
   than one stereo input was handed empty buffers for the extra inputs, and
   Cardinal crashed on its first block. Every input a plugin declares now gets
   its full channel count, silent where slooper has nothing to feed. Cardinal
   itself stays silent until you load a patch.
+- **Sound made in a VST3 plugin window is now heard.** Sample previews and
+  on-screen keyboards inside the window play on the plugin's track or effect
+  slot, also while the transport is stopped. The window now works on the
+  instance you hear, so preset changes no longer reload the plugin on close.
 - **VST3 plugins open faster.** Each open loaded the plugin a second time to
   read its name and type, and built a throwaway editor view; a plugin that has
   an editor is now asked only on its first open. The time the plugin spends
