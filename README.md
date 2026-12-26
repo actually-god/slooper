@@ -127,9 +127,20 @@ and a Linux tarball.
 (Fedora/openSUSE), or a `tar.zst` that installs on any x86_64 Linux.
 Each package carries the binary, desktop entry, icon and bundled samples.
 
-**Arch Linux** — the AUR package is pending publication; until then the
-`tar.zst` above installs on Arch the same way (binary + desktop entry +
-icon). Current status and PKGBUILD notes: [docs/INSTALL.md](docs/INSTALL.md).
+**Arch Linux** — slooper is not on the AUR yet: AUR new-account registration
+is currently closed, and the maintainer plans to upload the package once it
+reopens. Until then, install the `tar.zst` above, or build a package from the
+in-repo [PKGBUILD](packaging/aur/PKGBUILD) (needs `git` and `base-devel`).
+The PKGBUILD works from v0.25.0 on: it downloads that release's source, so it
+fails until v0.25.0 is out.
+
+```sh
+git clone https://github.com/actually-god/slooper
+cd slooper/packaging/aur
+makepkg -si
+```
+
+PKGBUILD notes and runtime packages: [docs/INSTALL.md](docs/INSTALL.md).
 
 **Build from source** (needs stable Rust, `pkgconf`, and JACK dev headers —
 `jack2` on Arch, or your distro's libjack dev package; Rust is also needed
