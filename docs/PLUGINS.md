@@ -321,18 +321,17 @@ this project (v10.2):
 
 - **No-GUI plugins** (`effFlagsHasEditor` clear) keep the automatic
   parameter-slider panel — that panel is always available, GUI or not.
-- **VST3 editor windows (since v0.12)** open the plugin's own GUI, the
-  same as VST2 — but behind it sits a deliberate workaround: the sounding
-  instance lives on `vst3-host`'s realtime runner, which confines it to
-  the processing thread, so the window hosts a **shadow instance** of
-  the same plugin. The shadow never processes audio, is primed with the
-  live parameter values when it opens, and every edit it reports
-  (`IComponentHandler::performEdit`) is routed into the same parameter
-  cells the sliders and automation write — knob moves change the sound
-  through exactly the slider path. One direction is open-loop: automation
-  or slider moves update the SOUND but do not move knobs inside an
-  already-open VST3 window (close and reopen to see current values).
-  The shadow lives on the shared plugin GUI thread inside the same
+- **VST3 editor windows** open the plugin's own GUI on the **sounding
+  instance** (v1530; v0.12 to v1520 ran a second, silent "shadow" instance).
+  The realtime runner owns the `Plugin`, so the window works through
+  `vst3_host::LiveEditor`, a handle on the edit controller taken before the
+  runner does. A sample preview or on-screen keyboard inside the window is
+  heard on that track, also with the transport stopped (mute and solo still
+  apply). Knob moves the plugin reports (`IComponentHandler::performEdit`)
+  reach the same parameter cells the sliders and automation write, and
+  closing the window keeps the instance as it is: no rebuild. Slider and
+  automation moves are shown in the open window too.
+  The window lives on the shared plugin GUI thread inside the same
   verified-paint X11 container as VST2 editors: refused editors never
   leave a blank panel, WM close always retires the window.
 - The `effEditOpen` **return value is advisory**: the VST2 spec says 0

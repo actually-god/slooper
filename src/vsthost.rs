@@ -412,7 +412,12 @@ pub trait StageEntry: Send + Sync {
     fn vst2_handle(&self) -> Option<Vst2Handle> {
         None
     }
-    /// VST3 shadow-instance editor; error for every other format.
+    /// A window of this instance's own UI is open and may make sound
+    /// (preview buttons). Lock-free: the audio thread reads it.
+    fn editor_open(&self) -> bool {
+        false
+    }
+    /// VST3 editor on the sounding instance; error for every other format.
     /// v85: `title` is the window identity the host wants the container
     /// to carry (plugin name + track/slot — see ui.rs
     /// `editor_window_title`); the default impl has no window to name.
@@ -954,6 +959,9 @@ impl StageEntry for RtStageEntry {
     }
     fn vst2_handle(&self) -> Option<Vst2Handle> {
         RtStageEntry::vst2_handle(self)
+    }
+    fn editor_open(&self) -> bool {
+        self.editor_open.load(Ordering::Relaxed)
     }
     fn open_vst3_editor(
         &self,
@@ -3068,6 +3076,15 @@ struct RtState {
 /// `state` (whose VST3 runner hands the plugin to the control end) must
 /// drop before `control`.
 pub struct RtStageEntry {
+    /// VST3 only: the sounding instance's editor handle, taken before the
+    /// runner took the plugin and lent to the GUI thread while a window is
+    /// open. MUST stay the first field: dropping `control` tears the plugin
+    /// down and unloads its module, so these COM references go first.
+    live_editor: Mutex<Option<vst3_host::LiveEditor>>,
+    /// True while that window holds the handle (read by the RT thread).
+    editor_open: AtomicBool,
+    /// Self-reference for the editor window, which keeps its instance alive.
+    me: std::sync::Weak<RtStageEntry>,
     state: UnsafeCell<RtState>,
     /// VST3-only: UI-thread producer end of the runner's command ring.
     /// Audio-thread callers take it with `try_lock` ONLY (v227):
@@ -3102,13 +3119,11 @@ pub struct RtStageEntry {
     /// v435: the open activated a SideChain input bus (`RtParts::sc_channels > 0`).
     sc_bus: bool,
     /// VST2 only: raw `AEffect` dispatcher for editor hosting (see
-    /// `src/vstedit/`). VST3 editors host a shadow instance instead —
-    /// [`RtStageEntry::open_vst3_editor`].
+    /// `src/vstedit/`). VST3 editors use [`Self::open_vst3_editor`].
     vst2: Option<Vst2Handle>,
-    /// v20: the VST3 state chunk this instance was (re)opened from, if any.
-    /// A reopened shadow editor loads it, so the plugin GUI shows the
-    /// preset the live instance is actually playing (session-only: like
-    /// VSTi params, chunks never enter config/project saves in v0.20).
+
+    /// v20: the VST3 state chunk this instance was (re)opened from, or the
+    /// one its editor window last harvested (`set_chunk`).
     editor_state: Mutex<Option<Vec<u8>>>,
     /// v33: messages dropped because the pending queue or the VST3 command
     /// ring was full. Nonzero means the HOST lost notes; compare against
@@ -3715,7 +3730,10 @@ fn open_inner_raw(
         VstKind::Clap => unreachable!(),
     };
     Ok(VstLoad {
-        entry: Arc::new(entry),
+        entry: Arc::new_cyclic(|me| RtStageEntry {
+            me: me.clone(),
+            ..entry
+        }),
     })
 }
 
@@ -3881,6 +3899,8 @@ struct RtParts {
     params_obj: Option<Arc<dyn vst2::plugin::PluginParameters>>,
     v3_bufs: Option<vst3_host::audio::AudioBuffers>,
     control: Option<vst3_host::realtime::RtControl>,
+    /// VST3 only: see `RtStageEntry::live_editor`.
+    live_editor: Option<vst3_host::LiveEditor>,
     /// v261: extra input channels fed to a SideChain bus (VST3 only).
     sc_channels: usize,
     /// v60: factory programs snapshotted at open (empty + -1 = none).
@@ -3964,6 +3984,9 @@ fn assemble(
     let sc_bus = parts.sc_channels > 0;
     let latency = parts.latency;
     RtStageEntry {
+        live_editor: Mutex::new(parts.live_editor),
+        me: std::sync::Weak::new(),
+        editor_open: AtomicBool::new(false),
         state: UnsafeCell::new(state),
         control: Mutex::new(parts.control),
         params,
@@ -4326,6 +4349,7 @@ fn open_v3(
     // v710: IAudioProcessor::getLatencySamples, read ONCE on the control
     // thread before the runner takes the plugin.
     let latency = plugin.latency_samples();
+    let live_editor = plugin.live_editor();
     let (mut runner, control) = RealtimePluginRunner::new(plugin, 4096);
     runner.start().map_err(|e| format!("run: {e}"))?;
     let bufs = AudioBuffers::new(out_ch + sc_ch, out_ch, VST_BLOCK, sample_rate as f64);
@@ -4339,6 +4363,7 @@ fn open_v3(
             params_obj: None,
             v3_bufs: Some(bufs),
             control: Some(control),
+            live_editor,
             sc_channels: sc_ch,
             // v60 gap CLOSED in v66: programs ride IUnitInfo + the
             // program-change parameter (wired via the mirror below).
@@ -4596,6 +4621,7 @@ fn open_v2(
             params_obj: Some(params_obj),
             v3_bufs: None,
             control: None,
+            live_editor: None,
             sc_channels: 0, // v261: VST2 has no standardized SC bus model
             programs,
             program0,
@@ -4746,16 +4772,13 @@ impl RtStageEntry {
         self.spec.1
     }
 
-    /// v0.12: open this VST3 plugin's own editor window. The sounding
-    /// instance is confined to the `vst3-host` realtime runner, so the
-    /// window hosts a SHADOW instance of the same plugin (see
-    /// `vstedit::Editor3`): never processes audio, primed from the live
-    /// parameter cells, and its every edit writes back through those same
-    /// cells — the slider path, generation bump and all. `sample_rate`
-    /// must match the one the plugin was opened with.
+    /// Open this VST3 plugin's own editor window on the SOUNDING instance
+    /// (v1530): sample previews, on-screen keyboards and preset loads inside
+    /// the window are heard on the track. Knob edits also land in the
+    /// parameter cells, the same path a slider move takes.
     pub fn open_vst3_editor(
         &self,
-        sample_rate: u32,
+        _sample_rate: u32,
         title: &str,
     ) -> Result<crate::vstedit::EditorWindow, String> {
         if !matches!(self.spec.1, VstKind::V3) {
@@ -4765,38 +4788,39 @@ impl RtStageEntry {
             return Err("plugin advertises no editor window".into());
         }
         let path = self.spec.0.to_string_lossy().into_owned();
-        let initial: Vec<(u32, f64)> = self
-            .descs
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.writable)
-            .map(|(i, d)| (d.id, self.params.get(i) as f64))
-            .collect();
         let ids: Vec<u32> = self.descs.iter().map(|d| d.id).collect();
         // v24: cell-order writability, so the model-sync never pushes a
         // read-only readout (meter / gain-reduction) back into the sound.
         let writable: Vec<bool> = self.descs.iter().map(|d| d.writable).collect();
-        // v20: seed the shadow with THIS instance's state chunk when it was
-        // (re)opened from one, so the reopened GUI shows the live patch.
-        let state = self.editor_state.lock().unwrap().clone();
         // v85: the caller's composed identity names the container (was
         // the bare plugin name — the same plugin on two tracks produced
         // two identically-titled windows).
         let title = if title.is_empty() {
-            self.name.as_str()
+            self.name.clone()
         } else {
-            title
+            title.to_string()
         };
-        crate::vstedit::open_vst3_editor(
-            &path,
-            title,
-            sample_rate,
-            initial,
-            state,
-            ids,
-            writable,
-            self.params.clone(),
-        )
+        let me = self.me.upgrade().ok_or("plugin is shutting down")?;
+        crate::vstedit::open_vst3_editor(&path, &title, me, ids, writable, self.params.clone())
+    }
+
+    /// Lend the editor handle to the GUI thread (one window per instance).
+    pub(crate) fn take_live_editor(&self) -> Option<vst3_host::LiveEditor> {
+        let editor = self.live_editor.lock().unwrap().take();
+        if editor.is_some() {
+            self.editor_open.store(true, Ordering::Relaxed);
+        }
+        editor
+    }
+
+    pub(crate) fn return_live_editor(&self, editor: vst3_host::LiveEditor) {
+        self.editor_open.store(false, Ordering::Relaxed);
+        *self.live_editor.lock().unwrap() = Some(editor);
+    }
+
+    /// The editor window harvested a newer state of THIS instance.
+    pub(crate) fn set_chunk(&self, chunk: Option<Vec<u8>>) {
+        *self.editor_state.lock().unwrap() = chunk;
     }
 
     /// UI side: update one parameter (normalized) and push it to the

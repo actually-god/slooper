@@ -747,6 +747,10 @@ pub struct TransportPosition {
 
 // Internal trait for hiding implementation details
 pub(crate) trait PluginInternal: Send {
+    // SLOOPER PATCH (v1530)
+    fn live_editor(&self) -> Option<crate::LiveEditor> {
+        None
+    }
     fn midi_controller_assignments(
         &self,
         _direction: crate::audio::BusDirection,
@@ -2187,6 +2191,12 @@ impl Plugin {
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .open_editor(parent.0)
+    }
+
+    /// SLOOPER PATCH (v1530): an editor handle that stays usable after this `Plugin` moves
+    /// into a `RealtimePluginRunner`. `None` without a controller or under process isolation.
+    pub fn live_editor(&self) -> Option<crate::LiveEditor> {
+        self.internal.as_ref().and_then(|i| i.live_editor())
     }
 
     /// Drive the Linux `IRunLoop` services (timers and file-descriptor
