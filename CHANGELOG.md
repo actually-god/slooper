@@ -174,6 +174,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   on-screen keyboards inside the window play on the plugin's track or effect
   slot, also while the transport is stopped. The window now works on the
   instance you hear, so preset changes no longer reload the plugin on close.
+- **The full Cardinal CLAP no longer crashes slooper.** A CLAP plugin with more
+  than one stereo input was handed empty buffers for the extra inputs, and
+  Cardinal crashed on its first block. Every input a plugin declares now gets
+  its full channel count, silent where slooper has nothing to feed. Cardinal
+  itself stays silent until you load a patch.
 - **VST3 plugins open faster.** Each open loaded the plugin a second time to
   read its name and type, and built a throwaway editor view; a plugin that has
   an editor is now asked only on its first open. The time the plugin spends

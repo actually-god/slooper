@@ -13,7 +13,8 @@
 // probe params (the v103 mechanism from clap_fixture.c):
 //   id 10 "in_count"     proc->audio_inputs_count of the last block (-1 init)
 //   id 11 "extra_silent" entries k>=1 presented with channel_count==0 AND
-//                        data32==NULL (-1 init; expect 2 after the fix)
+//                        data32==NULL (-1 init; expect 0 since v1570, which
+//                        presents them at their declared channel count)
 //   id 12 "main_sum"     sum |port0| * 1e6 over every block (main-feed proof)
 //   id 13 "blocks"       every process() call (vacuity guard)
 //
@@ -69,8 +70,8 @@ static clap_process_status fx_process(const clap_plugin_t *p, const clap_process
    f->blocks++;
    f->in_count = (double)proc->audio_inputs_count;
 
-   // Every declared port past the main one must be presented as a
-   // zero-channel null-data silent buffer (the v1021 contract).
+   // Count the declared ports past the main one that were presented as a
+   // zero-channel null-data buffer (v1021 did that; v1570 must not).
    int64_t silent = 0;
    for (uint32_t k = 1; k < proc->audio_inputs_count; k++) {
       const clap_audio_buffer_t *b = &proc->audio_inputs[k];

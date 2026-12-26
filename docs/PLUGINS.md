@@ -127,6 +127,11 @@ and a binding id carries the plugin id: `clap:/path/to/file.clap#com.vendor.plug
   advertising `instrument` / `note-effect` can bind to a track's synth
   slot and is played by that track's MIDI clips; the rest load into
   effect chains beside VSTs and scripted effects.
+- **Several audio inputs (v1570).** Every input port a CLAP declares is
+  presented at its declared channel count. slooper feeds the main port, and the
+  second one as a side-chain when there are exactly two; all other inputs are
+  silent. A plugin declaring more than 64 input ports, or more than 256
+  channels on one, is refused with an error instead of loading.
 - **Exact microtonal chords (v400).** A CLAP that advertises the CLAP note
   dialect on its input `clap.note-ports` gets per-note tuning at non-12 EDO:
   each note-on is followed by its own `CLAP_NOTE_EXPRESSION_TUNING` event
