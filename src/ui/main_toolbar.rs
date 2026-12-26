@@ -840,7 +840,7 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
         if action.id == CLIP_COLOR {
             let pick = Popup::menu(&response)
                 .id(egui::Id::new(("main_toolbar_palette", action.id)))
-                .show(super::clip_color_items)
+                .show(crate::kit::scrolled(super::clip_color_items))
                 .and_then(|popup| popup.inner);
             if let Some(col) = pick {
                 app.color_selection(col);
@@ -879,7 +879,7 @@ fn picker<C>(
         } else {
             PopupCloseBehavior::CloseOnClickOutside
         })
-        .show(|ui| {
+        .show(crate::kit::scrolled(|ui| {
             for action in actions {
                 let mut visible = action.visible(choices);
                 if ui.checkbox(&mut visible, action.label).on_hover_text(row_help(action.id)).changed() {
@@ -891,7 +891,7 @@ fn picker<C>(
                     changed = Some((action, visible));
                 }
             }
-        });
+        }));
     changed
 }
 

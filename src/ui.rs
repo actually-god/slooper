@@ -2150,7 +2150,7 @@ fn clip_color_items(ui: &mut egui::Ui) -> Option<Option<u8>> {
 /// its own popup.
 fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
     let mut pick: Option<Option<u8>> = None;
-    ui.menu_button("Track color", |ui| {
+    ui.menu_button("Track color", crate::kit::scrolled(|ui| {
         for (i, sw) in CLIP_PALETTE.iter().enumerate() {
             let nm = CLIP_PALETTE_NAMES[i];
             if ui
@@ -2170,7 +2170,7 @@ fn track_color_submenu(ui: &mut egui::Ui, app: &mut App, t: usize) -> bool {
             pick = Some(None);
             ui.close();
         }
-    });
+    }));
     if let Some(col) = pick {
         app.set_trk_color(t, col);
         app.status = match col {
@@ -2228,7 +2228,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         .map(|m| m.xf_curve_names().iter().map(|s| s.to_string()).collect())
         .unwrap_or_default();
     let mut xf_pick: Option<(u8, String, String)> = None; // (id, name, echo)
-    ui.menu_button("Clip crossfade", |ui| {
+    ui.menu_button("Clip crossfade", crate::kit::scrolled(|ui| {
         for (id, label) in [
             (0u8, "linear (equal gain)"),
             (1, "sine (equal power)"),
@@ -2273,7 +2273,7 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 ui.close();
             }
         }
-    });
+    }));
     if let Some((id, nm, echo)) = xf_pick {
         if let Some(slot) = app.track_xf.get_mut(t) {
             *slot = (id, nm);
@@ -2949,6 +2949,10 @@ pub struct App {
     /// v253: flipped ONLY through [`App::set_mixer_follow_tracks`] (the
     /// mixer header's link toggle + both SETTINGS mirrors share that seam).
     mixer_follow_tracks: bool,
+    /// v1490: mirrors of the loading-intro flags; `startup` reads the saved
+    /// ones before the first frame and marks `intro_seen` at reveal.
+    intro_seen: bool,
+    intro_on_launch: bool,
     /// v184 (card t_ef31d00d / MIX-SCR-1): mixer scroll mode — true
     /// (default) = LINKED, the scroller moves every strip/column
     /// together; false = PER-STRIP, only the strip/column under the
@@ -4458,6 +4462,8 @@ impl App {
             main_toolbar_visibility: main_toolbar::sanitize(&cfg.main_toolbar_visibility),
             roll_toolbar_visibility: main_toolbar::sanitize_roll(&cfg.roll_toolbar_visibility),
             mixer_follow_tracks: cfg.mixer_follow_tracks,
+            intro_seen: cfg.intro_seen,
+            intro_on_launch: cfg.intro_on_launch,
             spectrum_line: cfg.spectrum_line,
             spec_peak_hold: cfg.spec_peak_hold,
             spec_probe: None,
@@ -4499,7 +4505,7 @@ impl App {
             win_menu_armed: false,
             sett_filter: String::new(),
             show_midi: cfg.show_midi,
-            light_theme: cfg.theme.trim().eq_ignore_ascii_case("light"),
+            light_theme: cfg.light_theme(),
             mpe_on: cfg.mpe,
             count_in_bars: crate::config::sanitize_count_in(cfg.count_in_bars),
             count_in_last: match crate::config::sanitize_count_in(cfg.count_in_bars) {
@@ -11300,6 +11306,8 @@ impl App {
             show_rack: self.show_rack,
             show_mixer: self.show_mixer,
             mixer_follow_tracks: self.mixer_follow_tracks,
+            intro_seen: self.intro_seen,
+            intro_on_launch: self.intro_on_launch,
             spectrum_line: self.spectrum_line,
             spec_peak_hold: self.spec_peak_hold,
             mixer_scroll_linked: self.mixer_scroll_linked,
@@ -11791,6 +11799,9 @@ impl App {
             "show_rack" => self.show_rack = cfg.show_rack,
             "show_mixer" => self.show_mixer = cfg.show_mixer,
             "mixer_follow_tracks" => self.mixer_follow_tracks = cfg.mixer_follow_tracks,
+            // v1490: both are read at the next launch, so live is correct.
+            "intro_seen" => self.intro_seen = cfg.intro_seen,
+            "intro_on_launch" => self.intro_on_launch = cfg.intro_on_launch,
             "spectrum_line" => self.spectrum_line = cfg.spectrum_line,
             // The overlay checks this flag at paint. Meter refreshes
             // clear the held table while hold is off.
@@ -17777,7 +17788,7 @@ impl App {
                     }
                 }
                 let nm = name.clone();
-                btn.context_menu(|ui| {
+                btn.context_menu(crate::kit::scrolled(|ui| {
                     // v588 (law 6/7): destructive slot wears DESTROY.
                     if ui
                         .button(
@@ -17790,7 +17801,7 @@ impl App {
                         self.status = format!("preset \u{201c}{nm}\u{201d} deleted");
                         ui.close();
                     }
-                });
+                }));
             }
             ui.separator();
             // v585: the save group (label + 110 px box + button) starts a
@@ -22663,9 +22674,9 @@ impl App {
         }
         let mut defer_clip = 0u8;
         let clip_n = self.roll_clip.as_ref().map_or(0, |v| v.len());
-        resp.context_menu(|ui| {
+        resp.context_menu(crate::kit::scrolled(|ui| {
             roll_rmb_menu(ui, roll, &mut self.status, rmb_hit, clip_n, &mut defer_clip)
-        });
+        }));
         // v64 (S10): the menu's clipboard rows requested an op it cannot
         // perform itself (the note clipboard and the playhead live on the
         // App) — run it now that the closure dropped its borrows.
@@ -23925,7 +23936,7 @@ impl App {
                     xf_act = Some(XfPresetAct::Apply(nm.clone()));
                 }
                 let nm_r = nm.clone();
-                chip.context_menu(|ui| {
+                chip.context_menu(crate::kit::scrolled(|ui| {
                     if ui
                         .button("rename preset")
                         .on_hover_text("rename this preset to the name typed in the box at right")
@@ -23942,7 +23953,7 @@ impl App {
                         xf_act = Some(XfPresetAct::Delete(nm_r));
                         ui.close();
                     }
-                });
+                }));
             }
             ui.separator();
             ui.add(
@@ -31289,7 +31300,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // so two windows can be toggled in one visit.
                     egui::Popup::menu(&wresp)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                        .show(|ui| windows_menu_body(ui, app));
+                        .show(crate::kit::scrolled(|ui| windows_menu_body(ui, app)));
                     // v182 (TS-026): the More… hub carries what the narrow
                     // tiers folded away — grid controls always (fold tier),
                     // view buttons too (compact tier). Same render fns as
@@ -31308,7 +31319,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                         ));
                         egui::Popup::menu(&mresp)
                             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                            .show(|ui| {
+                            .show(crate::kit::scrolled(|ui| {
                                 if compact {
                                     view_buttons(ui, app);
                                     ui.separator();
@@ -31332,7 +31343,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 ui.horizontal(|ui| count_in_button(ui, app, true));
                                 ui.label(RichText::new(pos_label(app)).monospace());
                                 grid_boxes(ui, app);
-                            });
+                            }));
                     }
                     if !compact {
                         file_buttons(ui, app);
@@ -31418,7 +31429,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
         } else {
             egui::PopupCloseBehavior::CloseOnClickOutside
         })
-        .show(|ui| {
+        .show(crate::kit::scrolled(|ui| {
             ui.label(RichText::new("dock corners").weak());
             for corner in 0..CORNER_MEET.len() {
                 corner_toggle(ui, app, corner);
@@ -31429,7 +31440,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
             // duplicated rows. The CloseOnClickOutside behavior above also
             // keeps the layout-name box focusable inside this menu.
             windows_menu_body(ui, app);
-        });
+        }));
 }
 
 fn follow_playhead_button(ui: &mut egui::Ui, app: &mut App) {
@@ -31496,7 +31507,7 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
             "Count-in length: {} \u{b7} click to pick 1 / 2 / 4 bars",
             bar_s(shown)
         ));
-    egui::Popup::menu(&pick).show(|ui| {
+    egui::Popup::menu(&pick).show(crate::kit::scrolled(|ui| {
         for n in crate::config::COUNT_IN_CHOICES.into_iter().filter(|n| *n > 0) {
             if ui
                 .selectable_label(on && app.count_in_bars == n, bar_s(n))
@@ -31506,7 +31517,7 @@ fn count_in_button(ui: &mut egui::Ui, app: &mut App, nested: bool) {
                 app.set_count_in(n);
             }
         }
-    });
+    }));
 }
 
 /// v411: the global LOOP REC toggle (top bar). One button, one setter
@@ -35535,10 +35546,10 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
                     let clicked = resp.clicked();
                     app.tab_rects
                         .push((m, [rr.min.x, rr.min.y, rr.width(), rr.height()]));
-                    resp.context_menu(|ui| {
+                    resp.context_menu(crate::kit::scrolled(|ui| {
                         let mut done = false;
                         window_slot_menu(ui, app, m, &mut done);
-                    });
+                    }));
                     if clicked && !act {
                         set_group_active(app, m);
                     }
@@ -35572,10 +35583,10 @@ fn docked_head(ui: &mut egui::Ui, app: &mut App, idx: usize) {
              double-click or the \u{201c}float\u{201d} button take it out",
             win_title(app, idx)
         ));
-        head.context_menu(|ui| {
+        head.context_menu(crate::kit::scrolled(|ui| {
             let mut done = false;
             window_slot_menu(ui, app, idx, &mut done);
-        });
+        }));
         let buttons = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("x")
@@ -37897,7 +37908,7 @@ fn rack_file_row(
     // v29: right-click asset management — rename, move between
     // sub-folders, delete (file + clips; ids remap safely).
     let fp_disp = fp.display().to_string();
-    dr.context_menu(|ui| {
+    dr.context_menu(crate::kit::scrolled(|ui| {
         // v42: merge with the current selection (same kind only; the
         // engine-side rule + automation ban live in merge_assets).
         if app.sel_asset.is_some() && kind != 2 {
@@ -37940,7 +37951,7 @@ fn rack_file_row(
         }
         if !dirs.is_empty() {
             let mut mv: Option<PathBuf> = None;
-            ui.menu_button("move to", |ui| {
+            ui.menu_button("move to", crate::kit::scrolled(|ui| {
                 if ui
                     .button("(folder root)")
                     .on_hover_text("Move out of every sub-folder")
@@ -37960,7 +37971,7 @@ fn rack_file_row(
                         ui.close();
                     }
                 }
-            })
+            }))
             .response
             .on_hover_text("pick a folder to move this file into");
             if let Some(dest) = mv {
@@ -37977,7 +37988,7 @@ fn rack_file_row(
             app.request_rack_delete(&fp_disp);
             ui.close();
         }
-    });
+    }));
 }
 
 /// Rack-only presentation. A remembered Keep pitch choice at unity is
@@ -38650,7 +38661,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 app.rack_dir_move(&r, &d, &PathBuf::from(&path));
                             }
                         }
-                        tres.context_menu(|ui| {
+                        tres.context_menu(crate::kit::scrolled(|ui| {
                             if ui
                                 .button("use for recordings")
                                 .on_hover_text(
@@ -38672,7 +38683,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                 app.status = "recordings > primary folder (default)".into();
                                 ui.close();
                             }
-                        });
+                        }));
                         if let Some(e) = err {
                             ui.label(
                                 crate::kit::dialog_note(format!("\u{d7} {}", e))
@@ -38913,7 +38924,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                     }
                                 }
                                 let mut mv = None;
-                                hg.context_menu(|ui| {
+                                hg.context_menu(crate::kit::scrolled(|ui| {
                                     if ui
                                         .button("up")
                                         .on_hover_text(
@@ -38978,7 +38989,7 @@ fn rack_body(ui: &mut egui::Ui, app: &mut App) {
                                             app.rack_sub_del(fi, &key_tail);
                                             ui.close();
                                         }
-                                });
+                                }));
                                 if let Some(m) = mv {
                                     fold = Some((path.clone(), fold_dir, m));
                                 }
@@ -39451,7 +39462,7 @@ fn rack_project_row(
         // PRIMARY folder's sub-folders.
         if !apath.as_os_str().is_empty() {
             let apdisp = apath.display().to_string();
-            dr.context_menu(|ui| {
+            dr.context_menu(crate::kit::scrolled(|ui| {
                 if let (Some(i), true) = (app.sel_asset, app.sel_asset != Some(k)) {
                     let selname = app
                         .assets
@@ -39496,7 +39507,7 @@ fn rack_project_row(
                 }
                 if !app.rack.is_empty() {
                     let mut mv: Option<std::path::PathBuf> = None;
-                    ui.menu_button("move to", |ui| {
+                    ui.menu_button("move to", crate::kit::scrolled(|ui| {
                         let f = &app.rack[0];
                         let pref = app
                             .rack_dir_order
@@ -39522,7 +39533,7 @@ fn rack_project_row(
                                 ui.close();
                             }
                         }
-                    })
+                    }))
                     .response
                     .on_hover_text("pick a folder to move this file into");
                     if let Some(dest) = mv {
@@ -39542,7 +39553,7 @@ fn rack_project_row(
                                         app.request_rack_delete(&apdisp);
                     ui.close();
                 }
-            });
+            }));
         }
 }
 
@@ -40903,7 +40914,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
         app.select_track_click(t, m.command, m.shift);
     }
     // v68: IDENTICAL menu to the dock strip (shared helper).
-    header.context_menu(|ui| track_head_menu(ui, app, t));
+    header.context_menu(crate::kit::scrolled(|ui| track_head_menu(ui, app, t)));
     // Record + mute — same labels, commands and hovers as the strip.
     let any_rec = app.rec_scope_active(t);
     let rec_lbl = if any_rec { "STOP" } else { "REC" };
@@ -40954,7 +40965,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
                  (its clips stay on the timeline). Right-click for automation.",
             )
         });
-        mute_resp.context_menu(|ui| {
+        mute_resp.context_menu(crate::kit::scrolled(|ui| {
             auto_menu(
                 ui,
                 app,
@@ -40962,7 +40973,7 @@ fn mix_column(ui: &mut egui::Ui, app: &mut App, t: usize, view_h: f32) {
                 crate::automation::TARGET_TRACK_MUTE,
                 if on { 0.0 } else { 1.0 },
             );
-        });
+        }));
         if mute_resp.clicked() {
             // Same contract as the strip (v0.11 R5): record the value
             // the click MOVES TO (1 = muted).
@@ -41928,7 +41939,7 @@ fn route_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, d: usize, label: 
 fn route_popup(resp: &egui::Response, app: &mut App, t: usize) {
     egui::Popup::menu(resp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| route_items(ui, app, t));
+        .show(crate::kit::scrolled(|ui| route_items(ui, app, t)));
 }
 
 /// The shared routing row: the Route button and its destination badge.
@@ -42206,7 +42217,7 @@ fn sc_track_row(ui: &mut egui::Ui, app: &mut App, t: usize, s: usize, label: &st
 fn sc_popup(resp: &egui::Response, app: &mut App, t: usize) {
     egui::Popup::menu(resp)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| sc_items(ui, app, t));
+        .show(crate::kit::scrolled(|ui| sc_items(ui, app, t)));
 }
 
 /// v204: the SC row of a mixer strip / mix-page column (full-height tier;
@@ -42439,7 +42450,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
         // v61: the strip menu is also the entry point for track templates.
         // v68: the menu body moved into the shared track_head_menu —
         // the mix-page columns show the IDENTICAL menu.
-        head.context_menu(|ui| track_head_menu(ui, app, t));
+        head.context_menu(crate::kit::scrolled(|ui| track_head_menu(ui, app, t)));
         // REC arms the selected recording sources on this track; STOP
         // bounces those takes together.
         let any_rec = app.rec_scope_active(t);
@@ -42565,7 +42576,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 "While the transport runs, a muted track contributes nothing \
                  (its clips stay on the timeline). Right-click for automation.",
             );
-        mute_resp.context_menu(|ui| {
+        mute_resp.context_menu(crate::kit::scrolled(|ui| {
             auto_menu(
                 ui,
                 app,
@@ -42573,7 +42584,7 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
                 crate::automation::TARGET_TRACK_MUTE,
                 if on { 0.0 } else { 1.0 },
             );
-        });
+        }));
         if mute_resp.clicked() {
             // v0.11 R5: mute rides automation too (1 = muted). v37 fix:
             // the value must be the state the click MOVES TO — a click
@@ -42886,7 +42897,7 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
         // v34 R2: right-click reaches the host-side parameter window +
         // user-preset bar for ANY plugin — including ones whose own GUI
         // works fine (a snapshot of everything you dialed, re-loadable).
-        gbtn.context_menu(|ui| {
+        gbtn.context_menu(crate::kit::scrolled(|ui| {
             if ui
                 .button("user presets / parameters")
                 .on_hover_text("open this instrument's preset + parameter page")
@@ -42896,7 +42907,7 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
                 app.params_filter.clear();
                 ui.close();
             }
-        });
+        }));
         // v46: mono/poly synth mode. MONO (default, the historic
         // behaviour): every child lane feeds the track's ONE synth.
         // POLY: every child lane renders through its OWN exact copy of
@@ -44557,7 +44568,7 @@ fn tempo_markers(
         let mut den_pick = None;
         egui::Popup::menu(&resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
+            .show(crate::kit::scrolled(|ui| {
                 ui.label(
                     RichText::new(format!("time section {} \u{b7} bar {}", k + 1, sec.start_bar + 1))
                         .strong(),
@@ -44612,7 +44623,7 @@ fn tempo_markers(
                     remove = true;
                     ui.close();
                 }
-            });
+            }));
         if commit && app.sec_edit.0 == k {
             let bpm = app.sec_edit.1.trim().parse::<u32>().unwrap_or(sec.bpm);
             let num = app.sec_edit.2.trim().parse::<u32>().unwrap_or(sec.num);
@@ -46076,9 +46087,9 @@ fn lane_row(
         app.grid_menu_anchor = None;
     }
     if !shift_erase {
-        resp.clone().context_menu(|ui| {
+        resp.clone().context_menu(crate::kit::scrolled(|ui| {
             grid_context_menu(ui, app, t, k, &clips, rect, x0, sr, px);
-        });
+        }));
     }
 }
 
@@ -46672,9 +46683,9 @@ fn grid_context_menu(
         // default color (or the built-in blue/red).
         {
             let mut pick: Option<Option<u8>> = None;
-            ui.menu_button("Color", |ui| {
+            ui.menu_button("Color", crate::kit::scrolled(|ui| {
                 pick = clip_color_items(ui);
-            });
+            }));
             if let Some(col) = pick {
                 app.color_selection(col);
                 ui.close();
@@ -46709,7 +46720,7 @@ fn grid_context_menu(
         // lane THEY pick, not the one the keep-the-slot rule picked.
         {
             let mut dest: Option<(usize, Option<usize>)> = None;
-            ui.menu_button("Move to track", |ui| {
+            ui.menu_button("Move to track", crate::kit::scrolled(|ui| {
                 for tt in 0..app.n_tracks {
                     if tt == t {
                         continue;
@@ -46717,7 +46728,7 @@ fn grid_context_menu(
                     let name = app.arr.track_label(tt, crate::arrange::LabelForm::Full).into_owned();
                     let short = crate::kit::menu_name(ui, &name, egui::TextStyle::Button);
                     let cut = short != name;
-                    ui.menu_button(short, |ui| {
+                    ui.menu_button(short, crate::kit::scrolled(|ui| {
                         // v1292: egui hides tooltips on a row that opens a
                         // submenu, so a cut name is spelled out inside it.
                         if cut {
@@ -46743,9 +46754,9 @@ fn grid_context_menu(
                             dest = Some((tt, Some(nl)));
                             ui.close();
                         }
-                    });
+                    }));
                 }
-            });
+            }));
             if let Some((tt, lane)) = dest {
                 // A single-clip selection honours the picked lane; a group
                 // keeps its relative lane layout (stacking everyone onto
@@ -49070,7 +49081,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "GUI",
-                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve mixer scroll strips together linked per-strip",
+                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve mixer scroll strips together linked per-strip intro animation startup launch loading",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -49186,18 +49197,37 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // is where you see it) — this row is the searchable home
             // SETTINGS requires; both route through the ONE
             // App::set_spectrum_line seam (state + save + echo).
-            let mut spec_on = app.spectrum_line;
-            if ui
-                .checkbox(&mut spec_on, "smooth spectrum line")
-                .on_hover_text(
-                    "Master spectrum trace: off (default) draws equal-width \
-                     bars over the log grid; on draws one continuous smooth \
-                     curve (Catmull-Rom) through the same data.",
-                )
-                .changed()
-            {
-                app.set_spectrum_line(spec_on);
-            }
+            // v1490: the intro toggle shares this row (no added height).
+            ui.horizontal_wrapped(|ui| {
+                let mut spec_on = app.spectrum_line;
+                if ui
+                    .checkbox(&mut spec_on, "smooth spectrum line")
+                    .on_hover_text(
+                        "Master spectrum trace: off (default) draws equal-width \
+                         bars over the log grid; on draws one continuous smooth \
+                         curve (Catmull-Rom) through the same data.",
+                    )
+                    .changed()
+                {
+                    app.set_spectrum_line(spec_on);
+                }
+                if ui
+                    .checkbox(&mut app.intro_on_launch, "intro animation")
+                    .on_hover_text(
+                        "On (default): the sloop animation plays in full at every \
+                         launch \u{b7} click or press a key to skip it. Off: a plain \
+                         background while loading. The first launch always plays it.",
+                    )
+                    .changed()
+                {
+                    app.save_config();
+                    app.status = if app.intro_on_launch {
+                        "intro animation: on from the next launch".into()
+                    } else {
+                        "intro animation: off from the next launch".into()
+                    };
+                }
+            });
             // v30-batch-2: one-click layout moves. "Dock all" snaps every
             // visible window back into the standard edge slots (the state
             // this app opens with); "Float all" undocks everything into
@@ -133039,6 +133069,7 @@ mod tests {
     include!("ui/v680_transport_keys_tests.rs");
     include!("ui/v760_window_keys_tests.rs");
     include!("ui/v1278_track_header_menu_tests.rs");
+    include!("ui/v1490_menu_scroll_tests.rs");
     include!("ui/v1281_column_header_menu_tests.rs");
     include!("ui/v1289_mixer_names_tests.rs");
 
