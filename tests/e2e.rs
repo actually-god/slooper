@@ -5925,3 +5925,115 @@ fn v430_route_all_live_snapshot_matches_pw_link() {
     assert!(got_out + got_in > 0, "a live server shows at least one foreign port");
     assert_eq!((got_out, got_in), (want_out, want_in));
 }
+
+/// A hosted stage whose `process` parks the audio thread once, on demand —
+/// the shape of a bridged plugin stuck in IPC (v1550).
+struct BlockingStage {
+    block_ms: AtomicU64,
+    calls: AtomicU64,
+    spec: (std::path::PathBuf, slooper::vsthost::VstKind),
+    params: Arc<slooper::vsthost::VstParams>,
+}
+
+impl slooper::vsthost::StageEntry for BlockingStage {
+    fn name(&self) -> &str {
+        "blocker"
+    }
+    fn path(&self) -> &std::path::Path {
+        &self.spec.0
+    }
+    fn spec(&self) -> &(std::path::PathBuf, slooper::vsthost::VstKind) {
+        &self.spec
+    }
+    fn kind(&self) -> slooper::vsthost::VstKind {
+        self.spec.1
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn descs(&self) -> &[slooper::vsthost::VstParamDesc] {
+        &[]
+    }
+    fn params(&self) -> &Arc<slooper::vsthost::VstParams> {
+        &self.params
+    }
+    fn has_editor(&self) -> bool {
+        false
+    }
+    fn set_param(&self, _index: usize, _value: f32) {}
+    fn set_param_rt(&self, _index: usize, _value: f32) {}
+    fn process(&self, input: &[f32], output: &mut [f32]) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let ms = self.block_ms.swap(0, Ordering::SeqCst);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+        output.copy_from_slice(input);
+    }
+    fn process_with_midi(&self, input: &[f32], output: &mut [f32], _events: &[(usize, [u8; 3])]) {
+        self.process(input, output);
+    }
+    fn all_notes_off(&self) {}
+    fn flush(&self) {}
+    fn midi_drops(&self) -> u64 {
+        0
+    }
+}
+
+/// v1550: a process callback blocked past the stale window, with the server
+/// alive, keeps the JACK client. It is announced once and audio resumes.
+#[test]
+#[ignore = "slow-tier: holds the audio thread for 5 s"]
+fn v1550_e2e_blocked_callback_keeps_the_client() {
+    let Some((_g, b, _name, _sr)) = e2e_backend() else {
+        return;
+    };
+    let stage = Arc::new(BlockingStage {
+        block_ms: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
+        spec: ("blocker".into(), slooper::vsthost::VstKind::V2),
+        params: slooper::vsthost::VstParams::new(&[]),
+    });
+    b.engine.set_track_fx(
+        0,
+        TrackFx {
+            slots: Arc::new(vec![FxSlot::vst(stage.clone())]),
+        },
+    );
+    // A track chain runs while the transport plays; the metronome keeps the
+    // engine rendering with no ports patched (nothing is audible).
+    b.cmd(Cmd::SetMetro {
+        on: true,
+        bpm: 120,
+        sub: 2,
+        num: 4,
+    });
+    b.cmd(Cmd::PlayAll);
+    let calls = || stage.calls.load(Ordering::SeqCst);
+    let running = Instant::now() + Duration::from_secs(5);
+    while calls() < 10 {
+        assert!(Instant::now() < running, "the hosted stage never ran");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Let the first idle ticks wire the MIDI sources: PipeWire holds a port
+    // connect until the callback returns, which would park the manager.
+    std::thread::sleep(Duration::from_secs(1));
+    stage.block_ms.store(5_000, Ordering::SeqCst);
+    let (mut lost, mut stalls) = (0, 0);
+    let end = Instant::now() + Duration::from_secs(8);
+    while let Some(left) = end.checked_duration_since(Instant::now()) {
+        match b.evt_rx.recv_timeout(left) {
+            Ok(Evt::Error(m)) if m.contains("JACK server") => lost += 1,
+            Ok(Evt::Notice(m)) if m.contains("JACK server") => lost += 1,
+            Ok(Evt::Notice(m)) if m.contains("Audio thread blocked") => stalls += 1,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert_eq!(lost, 0, "a blocked callback tore down a live client");
+    assert_eq!(stalls, 1, "the stall is announced exactly once");
+    let before = calls();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(calls() > before, "audio did not resume after the stall");
+}

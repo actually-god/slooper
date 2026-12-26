@@ -164,14 +164,22 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
-- **VST3 plugins open faster.** Each open loaded the plugin a second time to
-  read its name and type, and built a throwaway editor view; a plugin that has
-  an editor is now asked only on its first open. The time the plugin spends
-  creating itself is unchanged.
 - **Sound made in a VST3 plugin window is now heard.** Sample previews and
   on-screen keyboards inside the window play on the plugin's track or effect
   slot, also while the transport is stopped. The window now works on the
   instance you hear, so preset changes no longer reload the plugin on close.
+- **VST3 plugins open faster.** Each open loaded the plugin a second time to
+  read its name and type, and built a throwaway editor view; a plugin that has
+  an editor is now asked only on its first open. The time the plugin spends
+  creating itself is unchanged.
+- **The pointer stays visible over plugin editors.** On Linux, an editor run
+  through yabridge (seen with Analog Lab V) could leave the mouse pointer
+  invisible. slooper now shows the arrow there. Cursor shapes a plugin sets
+  itself are kept, and so is a pointer hidden while you drag a knob.
+- **Previews of plugin instruments use the loaded sound.** Piano roll keys and
+  pattern previews on a VST2, VST3 or CLAP track play through the track's own
+  plugin, so they match the preset or patch loaded in its window. The first
+  preview no longer stops to load a second copy of the plugin.
 - **Removed VST3 plugins no longer stay in memory.** Every VST3 you removed or
   replaced was kept until slooper quit, some of them over 100 MB each. They are
   now closed in the background, and removing a slow VST2 effect no longer
@@ -199,6 +207,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **The metronome keeps clicking when its spacing widens mid-play.** Lowering
   the tempo or choosing a longer beat value used to silence it until the
   playhead caught up.
+- **A plugin that stalls the audio thread no longer drops the JACK
+  connection.** A plugin call that holds audio for more than two seconds (seen
+  with bridged plugins right after loading) was reported as "JACK server lost".
+  slooper now keeps the connection, says once that the audio thread is blocked,
+  and audio resumes when the plugin returns.
 - **Moving a file in the rack keeps the "moved" status.** If the rack's
   background refresh was still running, it could replace that line with
   "rack updated".
