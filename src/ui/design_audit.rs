@@ -763,11 +763,11 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("intro.rs", "const INTRO_SAMPLES: usize = 140;", 1), // v1450: render density - samples per flight window (script.py Flight.window)
 ];
 
-// kit.rs is deliberately outside COLOR_BASE. Freeze the two source-art
-// colours explicitly: themes must not recolour the maintainer's animation.
+// kit.rs is deliberately outside COLOR_BASE. Freeze the source-art line
+// colour explicitly: themes must not recolour the maintainer's animation.
+// (v1480: the background follows the theme, pinned by v1480_.)
 #[test]
 fn v1450_intro_palette_matches_the_supplied_art() {
-    assert_eq!(crate::kit::INTRO_BG.to_array(), [16, 33, 51, 255]);
     assert_eq!(crate::kit::INTRO_LINE.to_array(), [79, 209, 197, 255]);
 }
 
