@@ -7103,6 +7103,19 @@ mod tests {
     // .dll); the #[cfg(windows)] pins assert the opposite truth on Windows
     // CI (W10). One fixture, two OSes, each asserts its own semantics.
 
+    #[test]
+    fn v1561_vst2_multiout_renders_only_the_main_pair() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests").join("fixtures").join("v1561")
+            .join(if cfg!(windows) { "multiout.dll" } else { "multiout.so" });
+        let load = open(&path, VstKind::V2, 48_000, None).expect("eight-output VST2 opens");
+        let input = [0.0; 2 * VST_BLOCK];
+        let mut out = [0.0; 2 * VST_BLOCK];
+        load.entry.process_with_midi(&input, &mut out, &[(0, [0x90, 60, 100])]);
+        // The fixture writes 0.25, 0.5, ... 2.0 to separate channels on note-on.
+        assert!(out.iter().all(|&x| x == 0.375), "main pair only: {} .. {}", out[0], out[out.len() - 1]);
+    }
+
     /// v60 R1/R2: the w6 fixture's three factory programs must enumerate
     /// in order, and selection must round-trip through the LIVE instance.
     /// Out-of-range selection is refused HOST-side (never touching the
