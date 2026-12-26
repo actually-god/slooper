@@ -16,7 +16,7 @@ honest negative on what was *not* changed and why. The executable rig is
 | Graph traversal (route's own hop count) | 0 extra cycles (6-19 µs jitter) | ~0% |
 | Engine contribution (longest live route) | 0.09-0.24 ms (median 0.11-0.18) | <1% |
 | Engine contribution, in blocks | **0** (pinned, see below) | 0% |
-| Hosted plugin latency | 0 by default; each plugin reports its own (v710: read at open, compensated in offline renders, reported-only live) | n/a |
+| Hosted plugin latency | 0 by default; each plugin reports its own (v710: read at open, compensated in offline renders and clip playback; live input is not) | n/a |
 
 **End-to-end, longest realistic live route** (external source → in0 → monitor →
 track chain → routing → master chain → out0): **≈ 21.5 ms one-way** at the
