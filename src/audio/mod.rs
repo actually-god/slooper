@@ -43,6 +43,8 @@ use std::sync::Arc;
 pub mod jack;
 /// v186 (MIX-RT-1): pure track-routing graph core (docs/MIXER-ROUTING.md).
 pub mod routing;
+/// v1670: notes one track's plugin generates, played by another track.
+pub mod note_route;
 #[cfg(windows)]
 mod wasapi;
 // W12a: pure lost-stream recovery tables (pinned on every OS). WASAPI
@@ -1474,6 +1476,9 @@ pub struct Engine {
     /// Bumped by every route write; the RT re-materializes the graph tables
     /// only on a change (block-constant law).
     route_gen: AtomicU64,
+    /// v1670: track that plays the notes track `i`'s plugin generates
+    /// (`note_route::NONE` = nobody). Never loops: see `set_note_dest`.
+    note_dest: [AtomicU8; MAX_LOOPS],
     /// GUI-selected track (0-based). Live input monitoring rides this
     /// track's gain x volume, effect chain and pan (see `Proc::process`).
     selected: AtomicU8,
@@ -1847,6 +1852,7 @@ impl Engine {
             // Default destination set = {MASTER}: exactly today's behavior.
             route_master: core::array::from_fn(|_| AtomicU8::new(1)),
             route_gen: AtomicU64::new(0),
+            note_dest: core::array::from_fn(|_| AtomicU8::new(note_route::NONE)),
             selected: AtomicU8::new(0),
             selection: [AtomicU64::new(1), AtomicU64::new(0)],
             monitor_on: AtomicBool::new(true),
@@ -2637,6 +2643,24 @@ impl Engine {
         self.route_gen.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// v1670: the track that plays the notes track `i`'s plugin generates.
+    pub fn note_dest(&self, i: usize) -> Option<usize> {
+        let d = self.note_dest.get(i)?.load(Ordering::Relaxed);
+        (d != note_route::NONE).then_some(d as usize)
+    }
+
+    /// v1670: choose that track; `None` turns the route off. Refuses (false,
+    /// nothing changed) an unknown track and a route that would feed notes
+    /// back to their source. Applies from the next audio block.
+    pub fn set_note_dest(&self, i: usize, dst: Option<usize>) -> bool {
+        let ok = i < MAX_LOOPS
+            && dst.is_none_or(|d| d < MAX_LOOPS && !note_route::closes_loop(|t| self.note_dest(t), i, d));
+        if ok {
+            self.note_dest[i].store(dst.map_or(note_route::NONE, |d| d as u8), Ordering::Relaxed);
+        }
+        ok
+    }
+
     /// v186: true while EVERY track routes to {MASTER} only — today's
     /// untouched (bit-exact) mix path. Cheap scan, used by pins only (v585:
     /// no production caller); the RT derives the same verdict from its own
@@ -3338,6 +3362,7 @@ impl Engine {
                 master: self.track_route_master(t),
                 sc_send: self.sc_send(t),
                 poly_on: self.poly_on(t),
+                note_dest: self.note_dest(t),
             }),
             sc_recv: self.sc_recv.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).collect(),
             synths: self.synths(),
@@ -3372,6 +3397,7 @@ struct OfflineTrack {
     master: bool,
     sc_send: u128,
     poly_on: bool,
+    note_dest: Option<usize>,
 }
 
 /// An export never holds the live engine: later manager publishes cannot
@@ -3439,12 +3465,59 @@ impl OfflineRender {
         render_host_transport(p.tempo.as_deref(), self.sample_rate(), p.bpm, p.beats, pos)
     }
 
+    fn is_poly(&self, t: usize) -> bool {
+        self.tracks[t].poly_on && self.poly_voices.get(t).is_some_and(|r| !r.is_empty())
+    }
+
+    /// v1670: the notes other tracks' plugins send to track `t` over
+    /// `[from, from + len)`, the live rules run offline: each source plays
+    /// `own` (its clips' events) plus what it receives itself, on a private
+    /// copy. `selection` leaves out sources with nothing to play. `memo` =
+    /// one render's finished tracks; the setter keeps routes loop-free.
+    fn routed_notes(
+        &self,
+        t: usize,
+        (from, len): (u64, usize),
+        selection: bool,
+        own: &dyn Fn(usize) -> Vec<MidiEv>,
+        memo: &NoteMemo,
+    ) -> Arc<Vec<MidiEv>> {
+        if let Some(done) = memo.borrow().get(&t) {
+            return done.clone();
+        }
+        let mut notes = Vec::new();
+        for (s, src) in self.tracks.iter().enumerate() {
+            if src.note_dest != Some(t) || self.is_poly(s) || !(src.on || selection) {
+                continue;
+            }
+            let Some(h) = self.synth_for(s) else { continue };
+            let SynthHandle::Vst(e) = &*h else { continue };
+            if !e.emits_notes() || e.is_dead() {
+                continue;
+            }
+            let mut ev = own(s);
+            ev.extend_from_slice(&self.routed_notes(s, (from, len), selection, own, memo));
+            if selection && ev.is_empty() {
+                continue;
+            }
+            let Some(copy) = spawn_entry_private(&**e, self.sample_rate()) else { continue };
+            let mut unheard = vec![0.0f32; len];
+            let tp = self.host_transport(from as i64);
+            render_midi_vst_notes(&*copy, &ev, from, len, &mut unheard, &tp, &mut |at, got| {
+                notes.extend(got.iter().map(|&(o, k, c, d1, d2)| (from + (at + o) as u64, k, c, d1, d2)));
+            });
+        }
+        let notes = Arc::new(notes);
+        memo.borrow_mut().insert(t, notes.clone());
+        notes
+    }
+
     fn render_tracks(&self, only: Option<usize>) -> Option<Vec<f32>> {
         let len = self.project.len as usize;
         let arr = &self.project.arr;
         let assets = &self.project.assets;
         let midi = &self.project.midi;
-        if only.is_none() && arr.is_empty() {
+        if only.is_none() && arr.is_empty() && self.tracks.iter().all(|t| t.note_dest.is_none()) {
             return None;
         }
         let sr = self.sample_rate();
@@ -3524,18 +3597,29 @@ impl OfflineRender {
         // signal the live chain is fed before its trim (`None` = nothing
         // placed). `scale` is folded in per call site: volume x gain for
         // the mix bus, gain x pan-fold for the sidechain tap.
+        let clip_events = |t: usize| -> Vec<MidiEv> {
+            let mut ev = Vec::new();
+            for cl in arr.tracks[t].lanes.iter().flat_map(|l| &l.clips) {
+                if let Some(Some(pat)) = midi.get(cl.asset as usize) {
+                    stage_midi_events(pat, cl, sr, tc, &mut ev);
+                }
+            }
+            ev
+        };
+        let memo = NoteMemo::default();
         let track_dry_s = |t: usize, scale: f32| -> Option<Vec<f32>> {
             let has_audio = arr.tracks[t].lanes.iter().any(|l| {
                 l.clips
                     .iter()
                     .any(|c| matches!(assets.get(c.asset as usize), Some(d) if !d.is_empty()))
             });
+            let routed = self.routed_notes(t, (0, len.max(1)), false, &clip_events, &memo);
             let has_midi = self.synth_for(t).is_some()
-                && arr.tracks[t].lanes.iter().any(|l| {
+                && (!routed.is_empty() || arr.tracks[t].lanes.iter().any(|l| {
                     l.clips
                         .iter()
                         .any(|c| matches!(midi.get(c.asset as usize), Some(Some(_))))
-                });
+                }));
             if !has_audio && !has_midi {
                 return None;
             }
@@ -3564,6 +3648,9 @@ impl OfflineRender {
                                 stage_midi_events(pat, cl, sr, tc, &mut lev);
                             }
                         }
+                        if li == 0 {
+                            lev.extend_from_slice(&routed); // copy 0, like live
+                        }
                         if lev.is_empty() {
                             continue;
                         }
@@ -3574,14 +3661,8 @@ impl OfflineRender {
                         }
                     }
                 } else {
-                    let mut ev: Vec<(u64, u8, u8, u8, u8)> = Vec::new();
-                    for lane in &arr.tracks[t].lanes {
-                        for cl in &lane.clips {
-                            if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                                stage_midi_events(pat, cl, sr, tc, &mut ev);
-                            }
-                        }
-                    }
+                    let mut ev = clip_events(t);
+                    ev.extend_from_slice(&routed);
                     render_midi_any(&h, &mut ev, 0, len.max(1), &mut buf, sr, &self.host_transport(0));
                 }
                 for (k, x) in buf.into_iter().enumerate() {
@@ -3994,14 +4075,32 @@ impl OfflineRender {
                 None => bytrk.push((*t, vec![(*ln, *cl)])),
             }
         }
+        // v1670: selected clips on a routed plugin's track are heard through
+        // the instrument it feeds, selected or not.
+        let clip_events = |t: usize| -> Vec<MidiEv> {
+            let mut ev = Vec::new();
+            for (_, _, cl) in clips.iter().filter(|c| c.0 == t) {
+                if let Some(Some(pat)) = midi.get(cl.asset as usize) {
+                    stage_midi_events(pat, cl, sr, tc, &mut ev);
+                }
+            }
+            ev
+        };
+        let memo = NoteMemo::default();
+        let routed = |t: usize| self.routed_notes(t, (from, len), true, &clip_events, &memo);
+        for t in 0..MAX_LOOPS {
+            if bytrk.iter().all(|(k, _)| *k != t) && !routed(t).is_empty() {
+                bytrk.push((t, Vec::new()));
+            }
+        }
         for (t, tclips) in bytrk {
             let tamp = self.tracks[t].vol * self.tracks[t].gain;
             let (pgl, pgr) = pan_gains(self.tracks[t].pan);
             let pdown = (pgl + pgr) * F1S2;
             let mut trk = vec![0.0f32; len];
             // MIDI clips through one fresh synth copy (window-aligned).
-            let mut ev: Vec<(u64, u8, u8, u8, u8)> = Vec::new();
-            let mut has_midi = false;
+            let mut ev: Vec<(u64, u8, u8, u8, u8)> = routed(t).to_vec();
+            let mut has_midi = !ev.is_empty();
             for (_, cl) in &tclips {
                 if let Some(Some(pat)) = midi.get(cl.asset as usize) {
                     has_midi = true;
@@ -4753,8 +4852,12 @@ fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: 
     }
 }
 
+/// v1670: routed notes per receiving track, worked out once per render.
+type NoteMemo = std::cell::RefCell<std::collections::HashMap<usize, Arc<Vec<MidiEv>>>>;
+
 /// Reopen a *private* copy of a loaded plugin for offline rendering: same
-/// path/kind, current slider values. The live entry is never touched (the
+/// path/kind, current slider values, and for VST3 the last known state (a
+/// sequencer's pattern is in no parameter). The live entry is never touched (the
 /// audio thread owns it), so exports and the running mix cannot interfere.
 fn spawn_entry_private(
     e: &dyn crate::vsthost::StageEntry,
@@ -4762,7 +4865,9 @@ fn spawn_entry_private(
 ) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
     let (path, kind) = e.spec().clone();
     let params: Vec<f32> = (0..e.params().len()).map(|k| e.params().get(k)).collect();
-    crate::vsthost::open_pid(&path, kind, e.plugin_id(), sr.max(1), Some(&params), None)
+    let state = (kind == crate::vsthost::VstKind::V3).then(|| e.chunk()).flatten();
+    let patch = state.map(|chunk| crate::vsthost::VstPatch { chunk, ..Default::default() });
+    crate::vsthost::open_pid(&path, kind, e.plugin_id(), sr.max(1), Some(&params), patch.as_ref())
         .ok()
         .map(|l| {
             // v103: a private copy plays with the parent's bend currency;
@@ -4997,6 +5102,21 @@ fn render_midi_vst(
     out: &mut [f32],
     tp: &crate::vsthost::HostTransport,
 ) {
+    render_midi_vst_notes(e, ev, from, len, out, tp, &mut |_, _| {});
+}
+
+/// [`render_midi_vst`] that also hands over the notes the plugin generates,
+/// per chunk: `(chunk start in out, notes)`.
+fn render_midi_vst_notes(
+    e: &dyn crate::vsthost::StageEntry,
+    ev: &[(u64, u8, u8, u8, u8)],
+    from: u64,
+    len: usize,
+    out: &mut [f32],
+    tp: &crate::vsthost::HostTransport,
+    notes: &mut dyn FnMut(usize, &[crate::vsthost::NoteEv]),
+) {
+    let mut got = Vec::with_capacity(note_route::NOTES_PER_BLOCK);
     let mut ev: Vec<(usize, u8, u8, u8, u8)> = ev
         .iter()
         .filter(|(at, ..)| *at >= from && *at - from < len as u64)
@@ -5037,6 +5157,9 @@ fn render_midi_vst(
         // v520: offline transport — the pass origin advanced to this chunk.
         e.set_transport(&tp.at_rel(done as i64));
         e.process_with_midi(&sil[..n], &mut out[done..done + n], &evq);
+        got.clear();
+        e.take_notes(n, &mut got);
+        notes(done, &got);
         done += n;
     }
     e.all_notes_off();
@@ -6222,14 +6345,19 @@ impl Proc {
             // either — whatever was staged belongs to the OFF gate.
             self.live_ev.clear();
         }
+        let note_dest: [u8; MAX_LOOPS] =
+            core::array::from_fn(|t| self.engine.note_dest[t].load(Ordering::Relaxed));
+        // (v1670: a routed sequencer plays with no asset loaded at all.)
         let pattern_run = self.engine.transport_on()
             && !self.cin_mode
-            && !self.midi_cache.is_empty()
+            && (!self.midi_cache.is_empty() || note_dest.iter().any(|d| *d != note_route::NONE))
             && block_n != 0;
         // v1520: a ringing audition is not the stopped transport's to cut.
         // On the stop edge itself everything is swept as before.
         let was_running = std::mem::replace(&mut self.pat_ran, pattern_run);
-        let keep = if was_running { 0 } else { self.aud_tail };
+        let keep = if was_running { 0 } else { self.aud_tail | self.note_routes.tail };
+        // v1670: the source plugin may stop without sending its note-offs.
+        self.note_routes.release_all |= was_running && !pattern_run;
         if !pattern_run {
             // Transport stopped (or the pattern table went away) while
             // pattern voices were sounding: silence them once so nothing
@@ -6316,7 +6444,8 @@ impl Proc {
             // the pass then would silently swallow the events the
             // staging loop just queued (the v100/v106 ghost-note-off).
             || self.aud_mask != 0
-            || self.aud_tail != 0;
+            || self.aud_tail != 0
+            || self.note_routes.tail != 0;
         // The PV row only means "audio this block" for blocks that
         // actually reach a render pass.
         self.aud_pv_any = false;
@@ -6396,6 +6525,7 @@ impl Proc {
             aud_pv_quiet,
             aud_pv_row,
             aud_pv_any,
+            note_routes,
             ..
         } = self;
         // v33: pass 0 — shared-handle ownership for this cycle. Tracks
@@ -6485,7 +6615,53 @@ impl Proc {
                 *owner_slot = t as u8;
             }
         }
-        for t in 0..MAX_LOOPS {
+        // v1670: settle which plugins feed which instruments this block, and
+        // release whatever a route that ended still holds.
+        let live_inst = |t: usize| synths_cache[t].as_ref().or(dflt.as_ref());
+        let poly_row = |t: usize| {
+            poly_cache.get(t).filter(|row| engine.poly_on(t) && !row.is_empty())
+        };
+        let id = |h: &Arc<SynthHandle>| Arc::as_ptr(h) as usize;
+        let want: [Option<note_route::Want>; MAX_LOOPS] = core::array::from_fn(|t| {
+            // A poly strip's copies would each send the same notes.
+            if note_dest[t] == note_route::NONE || !engine.track_on(t) || poly_row(t).is_some() {
+                return None;
+            }
+            let h = live_inst(t)?;
+            let SynthHandle::Vst(e) = &**h else { return None };
+            if !e.emits_notes() || e.is_dead() {
+                return None;
+            }
+            if note_routes.release_all {
+                e.drop_notes();
+            }
+            Some(note_route::Want { dst: note_dest[t], inst: id(h) })
+        });
+        note_routes.begin(
+            &want,
+            owner,
+            |d| {
+                if let Some(row) = poly_row(d) {
+                    let h = row[0].as_ref().or_else(|| live_inst(d))?;
+                    return Some(note_route::Target { inst: id(h), owner: note_route::NONE });
+                }
+                let h = live_inst(d).filter(|_| owner[d] != note_route::NONE)?;
+                Some(note_route::Target { inst: id(h), owner: owner[d] })
+            },
+            |d, inst| {
+                // Not rendering (muted, unbound): it rests when it returns.
+                let copies = poly_cache.get(d).into_iter().flatten().flatten();
+                for h in synths_cache.iter().flatten().chain(dflt.as_ref()).chain(copies) {
+                    if id(h) == inst {
+                        h.all_off();
+                        break;
+                    }
+                }
+                edo_res[d].clear_voices();
+            },
+        );
+        for k in 0..MAX_LOOPS {
+            let t = note_routes.order[k] as usize;
             if owner[t] != t as u8 {
                 continue; // sharer or no synth: the owner renders
             }
@@ -6537,6 +6713,9 @@ impl Proc {
                 if !aud_block[t2].is_empty() {
                     midi_ev.extend_from_slice(&aud_block[t2]);
                 }
+                if !poly2 {
+                    note_routes.stage(t2, midi_ev);
+                }
             }
             // (offset, kind) ordering puts offs (kind 0) before ons (kind
             // 3) at the same sample, so a retrigger never kills its own
@@ -6555,7 +6734,9 @@ impl Proc {
             // synth (script voices / the plugin's own ring). A physically
             // held live key counts as sustaining too (v32) — on ANY track
             // sharing this instance.
-            let holding = (live_on
+            let routed =
+                (0..MAX_LOOPS).any(|x| owner[x] == t as u8 && (note_routes.down >> x) & 1 != 0);
+            let holding = routed || (live_on
                 && (0..MAX_LOOPS).any(|x| owner[x] == t as u8 && live_notes[x] > 0))
                 // v38 R1: a held AUDITION note keeps the instance
                 // advancing exactly like a physically held key.
@@ -6607,6 +6788,7 @@ impl Proc {
                     }
                     e.set_transport(&htp);
                     e.process_with_midi(&sil[..block_n], &mut row[..block_n], evq);
+                    note_routes.forward(t, owner, &handle, block_n);
                 }
             }
             // Always-running plugins may GENERATE without events (drones,
@@ -6637,7 +6819,7 @@ impl Proc {
             // audition note counts the same way.
             // (A poly strip's tail is counted once, in the poly pass.)
             let poly = engine.poly_on(t) && poly_cache.get(t).is_some_and(|r| !r.is_empty());
-            if !poly && ring <= span_end && live_notes[t].max(0) == 0 && aud_held[t] <= 0 {
+            if !poly && !routed && ring <= span_end && live_notes[t].max(0) == 0 && aud_held[t] <= 0 {
                 let peak = row[..block_n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
                 if peak < MIDI_SILENCE_FLOOR {
                     midi_quiet[t] = midi_quiet[t].saturating_add(1);
@@ -6693,7 +6875,8 @@ impl Proc {
             }
             let n_cp = copies.len().min(32);
             let n_lanes = arr.tracks[t].lanes.len();
-            let holding = (live_on && live_notes[t] > 0) || aud_held[t] > 0;
+            let routed = (note_routes.down >> t) & 1 != 0;
+            let holding = routed || (live_on && live_notes[t] > 0) || aud_held[t] > 0;
             let always = copies
                 .iter()
                 .any(|c| matches!(c.as_deref(), Some(SynthHandle::Vst(_))));
@@ -6745,6 +6928,7 @@ impl Proc {
                     if owner[t] == 0xFF && !aud_block[t].is_empty() {
                         midi_ev.extend_from_slice(&aud_block[t]);
                     }
+                    note_routes.stage(t, midi_ev);
                 }
                 let cp_ev = !midi_ev.is_empty();
                 has_ev |= cp_ev;
@@ -6840,7 +7024,7 @@ impl Proc {
                 midi_sustain[t] = true;
                 midi_quiet[t] = 0;
             }
-            if ring <= span_end && live_notes[t].max(0) == 0 && aud_held[t] <= 0 {
+            if !routed && ring <= span_end && live_notes[t].max(0) == 0 && aud_held[t] <= 0 {
                 if peak < MIDI_SILENCE_FLOOR {
                     midi_quiet[t] = midi_quiet[t].saturating_add(1);
                     if midi_quiet[t] >= MIDI_QUIET_BLOCKS {
@@ -6850,6 +7034,13 @@ impl Proc {
                 } else {
                     midi_quiet[t] = 0;
                 }
+            }
+        }
+        // v1670: a routed tail ends with the receiving instrument's sustain.
+        for t in 0..MAX_LOOPS {
+            let shared = midi_sustain.get(owner[t] as usize) == Some(&true);
+            if (note_routes.down >> t) & 1 == 0 && !midi_sustain[t] && !shared {
+                note_routes.tail &= !(1u128 << t);
             }
         }
         // =============== v46 headless audition copies =====================
@@ -7364,6 +7555,8 @@ struct Proc {
     /// Did the previous pass run pattern clips? Tells a transport stop
     /// (silence everything) from an audition tail on a parked transport.
     pat_ran: bool,
+    /// v1670: plugin-generated notes on their way to other tracks.
+    note_routes: note_route::NoteRoutes,
     /// v46: STAGED-COPY audition rows — voices that carry their own
     /// headless synth copy. Events stage into `aud_iblock` (never merged
     /// into the track's live synth stream), `aud_iinst` names the copy the
@@ -7548,7 +7741,8 @@ fn new_proc(
         auto_last: AutoOut::default(),
         auto_cache_gen: engine.auto_gen(),
         auto_miss: engine.auto_miss_flag(),
-        midi_ev: Vec::new(),
+        // v1670: room for a full block of routed notes beside the clips'.
+        midi_ev: Vec::with_capacity(2 * note_route::NOTES_PER_BLOCK),
         // One row per track, EXACTLY like trk_bufs: `render_midi_block`
         // indexes `midi_scratch[t]` the moment the first note stages, and an
         // empty vector there aborted the RT thread (v0.6/v0.7 MIDI crash).
@@ -7569,7 +7763,7 @@ fn new_proc(
         poly_cache: engine.poly_voices(),
         poly_cache_gen: engine.poly_gen(),
         sil: Vec::new(),
-        evq: Vec::new(),
+        evq: Vec::with_capacity(4 * note_route::NOTES_PER_BLOCK),
         own: Vec::with_capacity(MAX_LOOPS),
         owner: [0xFFu8; MAX_LOOPS],
         // v32: seeded like every other per-block buffer — the port reader
@@ -7587,6 +7781,7 @@ fn new_proc(
         aud_release: Vec::with_capacity(1024),
         aud_tail: 0,
         pat_ran: false,
+        note_routes: note_route::NoteRoutes::new(),
         aud_iblock: vec![Vec::new(); MAX_LOOPS],
         aud_iinst: vec![None; MAX_LOOPS],
         aud_iheld: [0i32; MAX_LOOPS],
@@ -8975,6 +9170,7 @@ impl Proc {
             }
             // v33: staged live messages belong to the abandoned position.
             self.live_ev.clear();
+            self.note_routes.release_all = true;
             // Plugin buffers/rings in every chain: drop stale audio.
             for tf in self.fx_cache.iter() {
                 for s in tf.slots() {
@@ -10548,6 +10744,8 @@ impl Proc {
             if looping {
                 if let Some(wrapped) = wrap_pos(pos_now, ls, le) {
                     pos_now = wrapped;
+                    // v1670: a sequencer may jump back without its note-offs.
+                    self.note_routes.release_all = true;
                     // Wrap re-anchors the metronome grid without a burst.
                     self.metro_idx = metro_grid.anchor_before(pos_now as f64);
                     // v42: loop record — every pass commits as its own take
@@ -16293,6 +16491,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1520_live_preview_tests.rs");
     include!("v1630_short_click_tests.rs");
     include!("v1650_transport_tests.rs");
+    include!("v1670_note_route_tests.rs");
 }
 
 #[cfg(test)]
@@ -18191,9 +18390,9 @@ mod w12g_tests {
     fn v158_render_midi_vst_offline_bounce_shares_the_mapper() {
         let src = v150_active_src();
         let start = src
-            .find(concat!("fn render_", "midi_vst("))
+            .find(concat!("fn render_", "midi_vst_notes("))
             .expect("offline bounce present");
-        let end = start + 1 + src[start + 1..].find("fn ").expect("next fn after render_midi_vst");
+        let end = start + 1 + src[start + 1..].find("fn ").expect("next fn after render_midi_vst_notes");
         let body = &src[start..end];
         assert_eq!(
             body.matches(concat!("stage_", "edo(")).count(),

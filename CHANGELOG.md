@@ -78,6 +78,9 @@ Some existing projects will sound or behave differently:
   what they are doing: levels, curves, spectra or waveforms. Parametric EQ
   has a labeled, zoomable gain scale.
 - **Chain on/off.** The mixer's **fx** button bypasses a track's whole chain.
+- **Sequencer and arpeggiator plugins can play other tracks.** A VST3 plugin
+  that generates notes, such as Stochas, sends them to the instrument on the
+  track you pick under **Route ▸ Plugin notes**.
 - **CLAP plugin windows**, and every plugin in a multi-plugin VST3 file, such
   as LSP Plugins.
 - **Latency compensation.** Clips and exports stay in time through plugins

@@ -1488,9 +1488,22 @@ destination's effect chain, so effects can be chained across tracks.
 **None** feeds neither master nor any bus — silent everywhere, exports
 included. It's a routing choice, not a mute, so sidechain keys keep working.
 Routes are saved with the project
-(old projects load routed to master). The MASTER OUT **FX · N** chain
-processes the sum of everything routed to MASTER (see
-[Master out](#master-out--loudness)). Full law:
+(old projects load routed to master).
+
+**Plugin notes** heads the same popup on tracks whose VST3 instrument
+generates notes (a sequencer such as Stochas, or an arpeggiator). Pick the
+track whose instrument should play them. The entry stays visible while a
+choice is set, so you can turn it **Off** after removing the plugin.
+
+- Notes and their velocities are sent, not pitch bend or controllers.
+- Nothing is sent while the source track is muted or in poly mode.
+- A choice that would feed notes back to their source is greyed.
+- Held notes are released when you stop, seek, mute the source or change
+  the choice.
+- The choice is saved with the project, and exports include the notes.
+
+The MASTER OUT **FX · N** chain processes the sum of everything routed to
+MASTER (see [Master out](#master-out--loudness)). Full law:
 [MIXER-ROUTING.md](MIXER-ROUTING.md). The **Routing Graph** button in
 Settings → **AUDIO PORTS** opens the **Instance routing** window: your audio
 devices and any other running slooper, with the connections between them on
