@@ -695,10 +695,12 @@ its own window, not a scrollable slot. See [PLUGINS.md](PLUGINS.md).
 <!-- UI sweep: #690 (v1011), #495 (v456). -->
 
 The preview path is the same: piano-roll and rack auditions of MIDI go
-through the *picked track's* synth + chain, so what you audition is what
-mixes. With two or more tracks selected, those previews (and piano keys) play
-through all of them; the piano roll's **preview:** list shows which, and a pick
-made there holds until you change the selection. Audio samples and drum pads
+through the *selected track's* synth + chain, so what you audition is what
+mixes. With several tracks selected, those previews (and piano keys) play
+through all of them. The piano roll's **preview:** list shows what will sound.
+A pick made there, including **default (piano)**, holds until you select a
+track again; it is saved and used after the next launch until then. A track
+with no instrument previews on the default piano. Audio samples and drum pads
 still audition straight at the master output.
 
 **Mono / poly synth mode** — the strip's `mono` / `poly` toggle decides how
@@ -858,7 +860,8 @@ new asset:
   to draw a curve without switching the toggle (the crosshair cursor tells
   you the lane is in curve mode). In **bars** mode the lane works exactly as
   before.
-- **Preview** routes through a picked **track** — its synth *and* its
+- **Preview** routes through the selected **track** (or the one picked in
+  **preview:**) — its synth *and* its
   effects chain — and fires as soon as a new note lands. Hold the note
   (mouse down) for as long as you want: the preview is an independent
   headless voice, it never starts the transport, never feeds the track's

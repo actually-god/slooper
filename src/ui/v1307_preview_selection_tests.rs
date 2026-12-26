@@ -87,16 +87,16 @@ fn v1307_narrowing_stops_previews_following_the_old_set() {
     assert_eq!(v1307_voices(&app), vec![0, 2]);
     v1307_click_strip(&mut app, &ctx, 2, false, false);
     v1307_audition_midi_asset(&mut app);
-    assert_eq!(v1307_voices(&app), Vec::<usize>::new(), "default piano, no track voices");
-    assert!(app.preview_route().is_empty(), "{:?}", app.preview_route());
-    // A set chosen in the picker survives a multi-selection round trip.
-    app.preview_tracks = vec![1];
+    assert_eq!(v1307_voices(&app), vec![1], "only the track now selected");
+    // v1610: the picker's saved set neither leaks in nor is overwritten.
+    app.preview_tracks = vec![5];
     v1307_click_strip(&mut app, &ctx, 3, true, false);
     v1307_audition_midi_asset(&mut app);
     assert_eq!(v1307_voices(&app), vec![1, 2], "the selection {{2,3}}");
     v1307_click_strip(&mut app, &ctx, 3, true, false);
     v1307_audition_midi_asset(&mut app);
-    assert_eq!(v1307_voices(&app), vec![1], "back to the picker's own set");
+    assert_eq!(v1307_voices(&app), vec![1], "back to the one selected track");
+    assert_eq!(app.preview_tracks, vec![5]);
 }
 
 #[test]
