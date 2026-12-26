@@ -6595,6 +6595,21 @@ impl Proc {
                     }
                 }
             }
+            // v1530: a poly track's copies carry the notes, but the plugin
+            // window belongs to the live instance: keep it sounding.
+            if let Some(SynthHandle::Vst(e)) = synths_cache.get(t).and_then(|s| s.as_deref()) {
+                if e.editor_open() && copies.first().is_some_and(|c| c.is_some()) {
+                    sil.clear();
+                    sil.resize(block_n, 0.0);
+                    mono2.clear();
+                    mono2.resize(block_n, 0.0);
+                    e.set_transport(&htp);
+                    e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], &[]);
+                    for (r, m) in row[..block_n].iter_mut().zip(mono2[..block_n].iter()) {
+                        *r += *m;
+                    }
+                }
+            }
             let peak = row[..block_n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
             if has_ev || midi_sustain[t] || holding || peak >= MIDI_SILENCE_FLOOR {
                 midi_live[t] = true;
@@ -9310,11 +9325,32 @@ impl Proc {
         // Tracks whose chain hosts a plugin: their per-track sums (and the
         // monitor tap) run the chain block-wise after the sample loop.
         let mut vst_mask = [false; MAX_LOOPS];
-        for t in 0..MAX_LOOPS {
-            vst_mask[t] = audible[t] && !chain_skip[t] && self.fx_cache[t].has_vst();
+        // v1530: a plugin window in a chain can play on its own (preview
+        // buttons), so its chain also runs while the transport is stopped.
+        // Mute and solo still silence it. Exactly ONE pass may drive the
+        // chain: the monitor pass when the input feeds it, else the track's.
+        let mut window_open = 0u128;
+        if !transport {
+            for (t, a) in amp.iter().enumerate() {
+                if *a != 0.0
+                    && self.engine.track_on(t)
+                    && self.fx_cache[t].slots().iter().any(|s| {
+                        !s.bypass && matches!(&s.kind, FxKind::Vst(e) if e.editor_open())
+                    })
+                {
+                    window_open |= 1u128 << t;
+                }
+            }
         }
+        let mut monitored = 0u128;
         for m in &mut mon_list[..n_mon] {
-            m.vst = audible[m.t] && !chain_skip[m.t] && self.fx_cache[m.t].has_vst();
+            let open = monitor_live && window_open & (1u128 << m.t) != 0;
+            monitored |= u128::from(open) << m.t;
+            m.vst = (audible[m.t] || open) && !chain_skip[m.t] && self.fx_cache[m.t].has_vst();
+        }
+        for t in 0..MAX_LOOPS {
+            let alone = (window_open & !monitored) & (1u128 << t) != 0;
+            vst_mask[t] = (audible[t] || alone) && !chain_skip[t] && self.fx_cache[t].has_vst();
         }
         let mon_vst = mon_list[..n_mon].iter().any(|m| m.vst);
         let has_vst = vst_mask.iter().any(|v| *v) || mon_vst;
@@ -20232,7 +20268,7 @@ mod v520_tests {
                 );
             }
         }
-        assert_eq!(instr, 4, "four live VSTi arms (clips, poly, audition, audition-preview)");
+        assert_eq!(instr, 5, "five live VSTi arms (clips, poly, poly editor window, audition, audition-preview)");
         assert!(
             active.iter().any(|l| l.contains(concat!("e.set_transport(", "host_tp);"))),
             "chain Vst arm pushes the block transport"
@@ -20754,5 +20790,110 @@ mod v1305_tests {
                 })
                 .collect();
         assert_eq!(takes, [(0, 1024, true), (2, 1024, true)]);
+    }
+}
+
+#[cfg(test)]
+mod v1530_tests {
+    use super::tests::{v117_proc, v117_run_blocks};
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A chain plugin that sounds on its own, like a preview button.
+    struct Preview {
+        open: AtomicBool,
+    }
+    impl crate::vsthost::StageEntry for Preview {
+        fn name(&self) -> &str {
+            "v1530-preview"
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("v1530-preview")
+        }
+        fn spec(&self) -> &(std::path::PathBuf, crate::vsthost::VstKind) {
+            static S: std::sync::OnceLock<(std::path::PathBuf, crate::vsthost::VstKind)> =
+                std::sync::OnceLock::new();
+            S.get_or_init(|| ("v1530-preview".into(), crate::vsthost::VstKind::V3))
+        }
+        fn kind(&self) -> crate::vsthost::VstKind {
+            crate::vsthost::VstKind::V3
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn descs(&self) -> &[crate::vsthost::VstParamDesc] {
+            &[]
+        }
+        fn params(&self) -> &Arc<crate::vsthost::VstParams> {
+            static P: std::sync::OnceLock<Arc<crate::vsthost::VstParams>> =
+                std::sync::OnceLock::new();
+            P.get_or_init(|| crate::vsthost::VstParams::new(&[]))
+        }
+        fn has_editor(&self) -> bool {
+            true
+        }
+        fn editor_open(&self) -> bool {
+            self.open.load(Ordering::Relaxed)
+        }
+        fn set_param(&self, _i: usize, _v: f32) {}
+        fn set_param_rt(&self, _i: usize, _v: f32) {}
+        fn process(&self, _i: &[f32], o: &mut [f32]) {
+            o.fill(0.25);
+        }
+        fn process_with_midi(&self, i: &[f32], o: &mut [f32], _e: &[(usize, [u8; 3])]) {
+            self.process(i, o);
+        }
+        fn all_notes_off(&self) {}
+        fn flush(&self) {}
+        fn midi_drops(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn v1530_open_plugin_window_is_heard_with_the_transport_stopped() {
+        let e = Engine::new();
+        let preview = Arc::new(Preview { open: AtomicBool::new(false) });
+        e.set_track_fx(0, TrackFx { slots: Arc::new(vec![FxSlot::vst(preview.clone())]) });
+        let mut p = v117_proc(&e);
+        let mut peak = || {
+            // Two passes: the first may still be ramping.
+            v117_run_blocks(&mut p, 256, 256);
+            v117_run_blocks(&mut p, 256, 256).iter().fold(0.0f32, |m, v| m.max(v.abs()))
+        };
+        assert_eq!(peak(), 0.0, "no window, stopped transport: the chain idles");
+        preview.open.store(true, Ordering::Relaxed);
+        assert!(peak() > 0.2, "a sound made in the open window reaches the output");
+        e.set_track_on(0, false);
+        assert_eq!(peak(), 0.0, "a muted track stays silent");
+        e.set_track_on(0, true);
+        assert!(peak() > 0.2);
+        preview.open.store(false, Ordering::Relaxed);
+        assert_eq!(peak(), 0.0, "closing the window idles the chain again");
+    }
+
+    /// The same for an instrument window: the live instance is heard with
+    /// the transport stopped, also when a poly track's copies carry the notes.
+    #[test]
+    fn v1530_open_instrument_window_is_heard_on_mono_and_poly_tracks() {
+        let preview = |open| Arc::new(Preview { open: AtomicBool::new(open) });
+        for poly in [false, true] {
+            let e = Engine::new();
+            let live = preview(true);
+            e.set_track_synth(0, Some(Arc::new(SynthHandle::Vst(live))));
+            if poly {
+                let copy = Arc::new(SynthHandle::Vst(preview(false)));
+                e.set_track_poly(0, true, vec![Some(copy)]);
+            }
+            let mut p = v117_proc(&e);
+            v117_run_blocks(&mut p, 256, 256);
+            let peak = v117_run_blocks(&mut p, 256, 256)
+                .iter()
+                .fold(0.0f32, |m, v| m.max(v.abs()));
+            // Both fixtures render a constant: the copy alone on a poly
+            // track, plus the live instance behind the window.
+            let want = if poly { 0.4 } else { 0.2 };
+            assert!(peak > want, "poly={poly}: live instance heard, peak {peak}");
+        }
     }
 }
