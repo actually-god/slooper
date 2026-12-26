@@ -611,7 +611,7 @@ impl LiveEditor {
     pub fn save_state(&self) -> Result<Vec<u8>> {
         snapshot_state(
             &self.component,
-            Some(&self.controller).filter(|_| !self.single_component),
+            (!self.single_component).then_some(&self.controller),
         )
     }
 }

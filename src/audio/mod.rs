@@ -9331,8 +9331,8 @@ impl Proc {
         // chain: the monitor pass when the input feeds it, else the track's.
         let mut window_open = 0u128;
         if !transport {
-            for t in 0..MAX_LOOPS {
-                if amp[t] != 0.0
+            for (t, a) in amp.iter().enumerate() {
+                if *a != 0.0
                     && self.engine.track_on(t)
                     && self.fx_cache[t].slots().iter().any(|s| {
                         !s.bypass && matches!(&s.kind, FxKind::Vst(e) if e.editor_open())
@@ -20268,7 +20268,7 @@ mod v520_tests {
                 );
             }
         }
-        assert_eq!(instr, 4, "four live VSTi arms (clips, poly, audition, audition-preview)");
+        assert_eq!(instr, 5, "five live VSTi arms (clips, poly, poly editor window, audition, audition-preview)");
         assert!(
             active.iter().any(|l| l.contains(concat!("e.set_transport(", "host_tp);"))),
             "chain Vst arm pushes the block transport"

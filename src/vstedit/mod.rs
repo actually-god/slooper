@@ -1966,7 +1966,7 @@ mod v710_dpi_scale_tests {
         assert!(offer < open, "scale is offered BEFORE the view attaches");
         // The offer goes through the pure helper + the host-library setter.
         assert_eq!(code.matches(concat!("super::dpi_scale_", "factor(dpi)")).count(), 1);
-        assert_eq!(code.matches(concat!("plugin.set_editor_scale_", "factor(factor)")).count(), 1);
+        assert_eq!(code.matches(concat!("plugin.set_scale_", "factor(factor)")).count(), 1);
         assert_eq!(code.matches(concat!("GetDpiFor", "Window(win)")).count(), 1);
     }
 
@@ -1990,8 +1990,8 @@ mod v710_dpi_scale_tests {
             env!("CARGO_MANIFEST_DIR")
         ))
         .unwrap();
-        assert!(!x.contains(concat!("set_editor_scale_", "factor")));
-        // Exactly ONE offer site in the win32 twin: the VST3 shadow editor.
-        assert_eq!(win32_code().matches(concat!("set_editor_scale_", "factor(")).count(), 1);
+        assert!(!x.contains(concat!("set_scale_", "factor")));
+        // Exactly ONE offer site in the win32 twin: the VST3 editor.
+        assert_eq!(win32_code().matches(concat!("set_scale_", "factor(")).count(), 1);
     }
 }
