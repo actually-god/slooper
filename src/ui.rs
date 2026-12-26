@@ -3586,11 +3586,14 @@ pub struct App {
     /// (piano-roll "preview through track" — a SET since sc-2: previewing
     /// a multi-selection finally sounds the keying partner, which is how
     /// sidechain ducking becomes audible in preview). Empty = the default
-    /// synth script. This is the picker's persisted set; a multi-selection
+    /// synth script. This is the picker's persisted set; the track selection
     /// overrides it without rewriting it (see [`App::preview_route`]).
     preview_tracks: Vec<usize>,
-    /// v1307: the picker was used since the last selection change, so it
-    /// outranks a multi-selection.
+    /// v1660: the picker's empty set is a "default (piano)" pick, not "never
+    /// picked". Persisted with `preview_tracks`.
+    preview_piano: bool,
+    /// v1307: the pick outranks the track selection. True at launch and after
+    /// a pick, false once the selection changes.
     preview_picked: bool,
     /// Piano-roll note clipboard (Ctrl+C/V while the roll has focus).
     roll_clip: Option<Vec<crate::midipat::Note>>,
@@ -4726,7 +4729,8 @@ impl App {
             preview_enabled: cfg.preview_on,
             preview_secs: cfg.preview_secs.max(0.0).to_string(),
             preview_tracks: preview_set_from_cfg(&cfg),
-            preview_picked: false,
+            preview_piano: cfg.preview_piano,
+            preview_picked: true,
             roll_clip: None,
             auto_clip: None,
             snap_on: cfg.snap_on,
@@ -9908,10 +9912,12 @@ impl App {
     fn select_track_plain(&mut self, t: usize) {
         let t = t.min(self.n_tracks.saturating_sub(1));
         self.selected = t;
+        // v1660: an action that lands on the set already selected keeps the
+        // preview pick.
+        self.preview_picked &= self.track_sel == [t];
         self.track_sel = vec![t];
         self.track_sel_anchor = t;
         self.last_click_track = Some(t);
-        self.preview_picked = false;
     }
 
     /// v94 (sc-1): the ONE handler for track-row clicks — the mixer dock
@@ -9948,6 +9954,7 @@ impl App {
                 if self.track_sel.len() == 1 {
                     self.status =
                         format!("{}: one track must stay selected", self.trk_phrase(t));
+                    return; // v1660: nothing changed, the preview pick stands
                 } else {
                     self.track_sel.retain(|&j| j != t);
                     if !self.track_sel.contains(&self.selected) {
@@ -9975,7 +9982,8 @@ impl App {
             self.select_track_plain(t);
             self.status = format!("{} selected", self.trk_phrase(t));
         }
-        // v1307: the new selection drives previews again.
+        // v1307: the clicked selection drives previews again, also when it
+        // is the one already active.
         self.preview_picked = false;
     }
 
@@ -11455,6 +11463,7 @@ impl App {
             preview_secs: self.preview_secs_f(),
             preview_tracks: self.preview_tracks.iter().map(|&t| t as u32).collect(),
             preview_track: None,
+            preview_piano: self.preview_piano,
             snap_on: self.snap_on,
             auto_snap_on: self.auto_snap_on,
             auto_snap_sub: SUBDIVISIONS[self.auto_snap_sub].0,
@@ -11693,6 +11702,14 @@ impl App {
             "preview_tracks" => {
                 self.preview_tracks = preview_set_from_cfg(cfg);
                 self.preview_tracks.retain(|&t| t < self.n_tracks);
+                self.preview_piano = cfg.preview_tracks.is_empty();
+                self.preview_picked = true;
+            }
+            "preview_piano" => {
+                self.preview_piano = cfg.preview_piano;
+                if self.preview_piano {
+                    self.preview_tracks.clear();
+                }
                 self.preview_picked = true;
             }
             "snap_on" => self.snap_on = cfg.snap_on,
@@ -18573,21 +18590,21 @@ impl App {
         }
     }
 
-    /// The live preview routing set: a selection of 2+ tracks (so a
-    /// sidechain pair sounds together), else the picker's set; the picker
-    /// also wins when used after the selection was made. Entries are
-    /// filtered so a stale persisted index can only ever fall back to the
-    /// default piano, never route an audition onto a phantom track.
+    /// The live preview routing set: the selected track(s), unless the
+    /// picker was used after they were selected (or not yet changed since
+    /// launch). Empty = the default piano, only ever by an explicit pick:
+    /// a pick whose tracks no longer exist falls back to the selection.
     fn preview_route(&self) -> Vec<usize> {
-        let set = if self.track_sel.len() >= 2 && !self.preview_picked {
-            &self.track_sel
-        } else {
-            &self.preview_tracks
+        let live = |set: &[usize]| -> Vec<usize> {
+            set.iter().copied().filter(|&t| t < self.n_tracks).collect()
         };
-        set.iter()
-            .copied()
-            .filter(|&t| t < self.n_tracks)
-            .collect()
+        if self.preview_picked {
+            let pick = live(&self.preview_tracks);
+            if !pick.is_empty() || (self.preview_tracks.is_empty() && self.preview_piano) {
+                return pick;
+            }
+        }
+        live(&self.track_sel)
     }
 
     /// v96: status/combo label for a routing set. A single track keeps the
@@ -19853,6 +19870,7 @@ impl App {
                     }
                     if to_default {
                         self.preview_tracks.clear();
+                        self.preview_piano = true;
                         self.save_config();
                         // v38 R6: picking a route confirms itself in the
                         // status line (instant feedback).
@@ -19864,6 +19882,8 @@ impl App {
                             self.preview_tracks.push(t);
                             self.preview_tracks.sort();
                         }
+                        // Unticking the last track picks the piano.
+                        self.preview_piano = self.preview_tracks.is_empty();
                         self.save_config();
                         let route = self.preview_route();
                         self.status = if route.is_empty() {
@@ -28428,7 +28448,10 @@ impl App {
 
     fn fire_midi_action(&mut self, a: MidiAction) {
         match a {
-            MidiAction::Select(i) => self.select_track_plain(i),
+            MidiAction::Select(i) => {
+                self.select_track_plain(i);
+                self.preview_picked = false; // like a click on the track
+            }
             MidiAction::RecSelected => self.toggle_record_all(self.selected),
             MidiAction::ClearSelected => self.clear_track(self.selected),
             MidiAction::PlaySelected => self.backend.cmd(Cmd::ToggleTrackOn { i: self.selected }),
@@ -53481,6 +53504,7 @@ mod tests {
         std::env::set_var("SLOOPER_SYNTHS_DIR", &sdir);
         std::env::remove_var("SLOOPER_SYNTH"); // not relevant, hygiene
         let mut app = headless_app("rollio");
+        app.preview_piano = true; // v1660: start with no track ticked
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
 
@@ -54125,6 +54149,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&sdir);
         std::env::set_var("SLOOPER_SYNTHS_DIR", &sdir);
         let mut app = headless_app("rollpicklbl");
+        app.preview_piano = true; // v1660: start with no track ticked
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         open_roll_headless(&mut app, &ctx);
@@ -92759,8 +92784,8 @@ mod tests {
 
     /// A1b + A2: a REAL multi-selection (Ctrl-click header, the v94 seam)
     /// makes the preview route the WHOLE set — and the roll PREVIEW
-    /// stages one audition voice per member. A plain single-selection
-    /// click never touches the route (old behavior, preserved).
+    /// stages one audition voice per member. v1660: a plain click routes to
+    /// that one track, without touching the persisted pick.
     #[test]
     fn v96_multiselect_selection_routes_preview() {
         fn find_exact(app: &mut App, ctx: &egui::Context, want: &str) -> Option<egui::Rect> {
@@ -92793,7 +92818,7 @@ mod tests {
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
-        // Plain single click: old behavior — the route is untouched.
+        // Plain single click: the route is that track.
         let p = v94_strip_head(&mut app, &ctx, 1);
         click_pt(&mut app, &ctx, p);
         frame(&mut app, &ctx, vec![]);
@@ -92803,6 +92828,7 @@ mod tests {
             "a plain selection never changes the persisted route: {:?}",
             app.preview_tracks
         );
+        assert_eq!(app.preview_route(), vec![0], "one selected track is the route");
         // Ctrl+click track 3: the MULTI-selection IS the preview route —
         // the user story is select the SC pair, hit preview, HEAR the duck.
         let p = v94_strip_head(&mut app, &ctx, 3);
@@ -92879,6 +92905,7 @@ mod tests {
             hit.expect("preview: route label painted")
         }
         let mut app = headless_app("v96picktog");
+        app.preview_piano = true; // v1660: start with no track ticked
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         open_roll_headless(&mut app, &ctx);
@@ -119485,6 +119512,7 @@ mod tests {
         let _canvas = open_roll_headless(&mut app, &ctx);
         app.snap_on = false;
         app.preview_tracks = route.clone();
+        app.preview_piano = route.is_empty(); // v1660: the piano is a pick
         let ppb = 400.0f32;
         {
             let r = app.piano_roll.as_mut().unwrap();
@@ -132953,6 +132981,7 @@ mod tests {
     include!("ui/v1307_preview_selection_tests.rs");
     include!("ui/v1640_preview_velocity_tests.rs");
     include!("ui/v1108_toolbar_select_all_tests.rs");
+    include!("ui/v1660_preview_follow_tests.rs");
 
     // v593: SETTINGS dead/duplicate control sweep (retired search-row clear).
     include!("ui/v593_settings_dead_tests.rs");

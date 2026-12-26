@@ -23,6 +23,7 @@ fn v1640_route(tag: &str, route: Vec<usize>) {
     open_roll_headless(&mut app, &ctx);
     app.snap_on = false;
     app.preview_tracks = route.clone();
+    app.preview_piano = route.is_empty(); // v1660: the piano is a pick
     {
         let r = app.piano_roll.as_mut().unwrap();
         r.pat.bpm = 120;

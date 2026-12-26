@@ -250,6 +250,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   including Ctrl+A and more than 12 tracks. Going back to one track no longer
   leaves previews on the old selection, and a sampler key no longer replaces the
   preview route you picked.
+- **Piano roll previews play the selected track's instrument.** With one track
+  selected, piano keys, new notes, the pattern preview and MIDI asset previews
+  ignored it and played the bundled piano, or a track picked earlier. A pick in
+  the roll's **preview:** list, including **default (piano)**, now holds until
+  you select a track again.
 - **Automation records on every armed track.** Arming write automation on one
   track no longer disarms the others, so one pass writes each track's own
   lanes from the controls you move on it. The same holds for

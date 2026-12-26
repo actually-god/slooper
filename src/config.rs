@@ -1031,7 +1031,7 @@ pub struct Config {
     /// v96 (sc-2): the TRACKS whose instruments + mixer chains audition
     /// MIDI (piano-roll "preview through track" generalized to a set —
     /// previewing a selection of source+target finally HEARS the
-    /// sidechain). Empty = the default synth script.
+    /// sidechain). Empty = see `preview_piano`.
     #[serde(default)]
     pub preview_tracks: Vec<u32>,
     /// v96: LEGACY scalar route (`None` = default synth). Old config
@@ -1039,6 +1039,10 @@ pub struct Config {
     /// `preview_set_from_cfg`). Never written anymore.
     #[serde(default, skip_serializing)]
     pub preview_track: Option<u32>,
+    /// v1660: with an empty `preview_tracks`, true = "default (piano)" was
+    /// picked; false = nothing was picked, so previews follow the selection.
+    #[serde(default)]
+    pub preview_piano: bool,
     /// Grid snap on/off (main header checkbox). True = placement snaps to
     /// the subdivision grid; false = one sample (the minimum resolution).
     #[serde(default = "default_true")]
@@ -1558,6 +1562,7 @@ impl Default for Config {
             preview_secs: default_preview_secs(),
             preview_tracks: Vec::new(),
             preview_track: None,
+            preview_piano: false,
             snap_on: true,
             vol_scale_v2: true,
             project_dir: String::new(),
@@ -2686,6 +2691,7 @@ mod tests {
             preview_secs: 2.5,
             preview_tracks: vec![3],
             preview_track: None,
+            preview_piano: true,
             snap_on: false,
             vol_scale_v2: true,
             project_dir: "/tmp/projects".into(),
@@ -2827,6 +2833,7 @@ mod tests {
         assert!(back.win_editor_embed, "W8b embed flag round-trips");
         assert!((back.preview_secs - 2.5).abs() < f32::EPSILON);
         assert_eq!(back.preview_tracks, vec![3], "preview track set round-trips");
+        assert!(back.preview_piano, "piano pick round-trips");
         assert!(!back.snap_on, "snap toggle round-trips");
         assert_eq!(back.fx_dir, "/tmp/effects");
         // v25: panel visibility + theme ride the config file.
