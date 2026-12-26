@@ -6,7 +6,7 @@ use eframe::App as _;
 use egui::{Event, Key, Shape, pos2};
 use egui::epaint::{ClippedShape, ColorMode};
 
-fn frame(startup: &mut Startup, ctx: &egui::Context, t: f64, events: Vec<Event>) -> Vec<ClippedShape> {
+pub(super) fn frame(startup: &mut Startup, ctx: &egui::Context, t: f64, events: Vec<Event>) -> Vec<ClippedShape> {
     let mut frame = eframe::Frame::_new_kittest();
     let mut raw = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 1080.0))),
@@ -24,7 +24,7 @@ fn frame(startup: &mut Startup, ctx: &egui::Context, t: f64, events: Vec<Event>)
 }
 
 /// The intro's own backdrop: the one rect that covers the whole window.
-fn splash_fill(shapes: &[ClippedShape]) -> Option<egui::Color32> {
+pub(super) fn splash_fill(shapes: &[ClippedShape]) -> Option<egui::Color32> {
     let full = egui::Rect::from_min_max(pos2(0.,0.), pos2(1440.,1080.));
     shapes.iter().find_map(|s| match &s.shape {
         Shape::Rect(r) if r.rect == full => Some(r.fill),
@@ -36,14 +36,15 @@ fn splash(shapes: &[ClippedShape]) -> bool {
     splash_fill(shapes).is_some()
 }
 
-fn rack_visible(shapes: &[ClippedShape]) -> bool {
+pub(super) fn rack_visible(shapes: &[ClippedShape]) -> bool {
     shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("ASSET RACK")))
 }
 
-fn ready(tag: &str) -> Startup {
+pub(super) fn ready(tag: &str) -> Startup {
     let app = headless_app(tag);
     Startup { backend: None, worker: None, app: Some(Box::new(app)),
         started: None, skipped: false, revealed: false, cfg: None,
+        intro: Intro::Skippable, held: Vec::new(),
         theme: Default::default(), light: false, ui_theme: String::new() }
 }
 

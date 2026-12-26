@@ -2949,6 +2949,10 @@ pub struct App {
     /// v253: flipped ONLY through [`App::set_mixer_follow_tracks`] (the
     /// mixer header's link toggle + both SETTINGS mirrors share that seam).
     mixer_follow_tracks: bool,
+    /// v1490: mirrors of the loading-intro flags; `startup` reads the saved
+    /// ones before the first frame and marks `intro_seen` at reveal.
+    intro_seen: bool,
+    intro_on_launch: bool,
     /// v184 (card t_ef31d00d / MIX-SCR-1): mixer scroll mode — true
     /// (default) = LINKED, the scroller moves every strip/column
     /// together; false = PER-STRIP, only the strip/column under the
@@ -4464,6 +4468,8 @@ impl App {
             main_toolbar_visibility: main_toolbar::sanitize(&cfg.main_toolbar_visibility),
             roll_toolbar_visibility: main_toolbar::sanitize_roll(&cfg.roll_toolbar_visibility),
             mixer_follow_tracks: cfg.mixer_follow_tracks,
+            intro_seen: cfg.intro_seen,
+            intro_on_launch: cfg.intro_on_launch,
             spectrum_line: cfg.spectrum_line,
             spec_peak_hold: cfg.spec_peak_hold,
             spec_probe: None,
@@ -11307,6 +11313,8 @@ impl App {
             show_rack: self.show_rack,
             show_mixer: self.show_mixer,
             mixer_follow_tracks: self.mixer_follow_tracks,
+            intro_seen: self.intro_seen,
+            intro_on_launch: self.intro_on_launch,
             spectrum_line: self.spectrum_line,
             spec_peak_hold: self.spec_peak_hold,
             mixer_scroll_linked: self.mixer_scroll_linked,
@@ -11798,6 +11806,9 @@ impl App {
             "show_rack" => self.show_rack = cfg.show_rack,
             "show_mixer" => self.show_mixer = cfg.show_mixer,
             "mixer_follow_tracks" => self.mixer_follow_tracks = cfg.mixer_follow_tracks,
+            // v1490: both are read at the next launch, so live is correct.
+            "intro_seen" => self.intro_seen = cfg.intro_seen,
+            "intro_on_launch" => self.intro_on_launch = cfg.intro_on_launch,
             "spectrum_line" => self.spectrum_line = cfg.spectrum_line,
             // The overlay checks this flag at paint. Meter refreshes
             // clear the held table while hold is off.
@@ -49096,7 +49107,7 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
                 ui,
                 &app.sett_filter,
                 "GUI",
-                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve mixer scroll strips together linked per-strip",
+                "gui scale zoom interface tracks panel visible dock float layout theme light dark spectrum smooth line curve mixer scroll strips together linked per-strip intro animation startup launch loading",
             ) {
                 any = true;
             ui.horizontal(|ui| {
@@ -49212,18 +49223,37 @@ fn settings_panel(ui: &mut egui::Ui, app: &mut App) {
             // is where you see it) — this row is the searchable home
             // SETTINGS requires; both route through the ONE
             // App::set_spectrum_line seam (state + save + echo).
-            let mut spec_on = app.spectrum_line;
-            if ui
-                .checkbox(&mut spec_on, "smooth spectrum line")
-                .on_hover_text(
-                    "Master spectrum trace: off (default) draws equal-width \
-                     bars over the log grid; on draws one continuous smooth \
-                     curve (Catmull-Rom) through the same data.",
-                )
-                .changed()
-            {
-                app.set_spectrum_line(spec_on);
-            }
+            // v1490: the intro toggle shares this row (no added height).
+            ui.horizontal_wrapped(|ui| {
+                let mut spec_on = app.spectrum_line;
+                if ui
+                    .checkbox(&mut spec_on, "smooth spectrum line")
+                    .on_hover_text(
+                        "Master spectrum trace: off (default) draws equal-width \
+                         bars over the log grid; on draws one continuous smooth \
+                         curve (Catmull-Rom) through the same data.",
+                    )
+                    .changed()
+                {
+                    app.set_spectrum_line(spec_on);
+                }
+                if ui
+                    .checkbox(&mut app.intro_on_launch, "intro animation")
+                    .on_hover_text(
+                        "On (default): the sloop animation plays in full at every \
+                         launch \u{b7} click or press a key to skip it. Off: a plain \
+                         background while loading. The first launch always plays it.",
+                    )
+                    .changed()
+                {
+                    app.save_config();
+                    app.status = if app.intro_on_launch {
+                        "intro animation: on from the next launch".into()
+                    } else {
+                        "intro animation: off from the next launch".into()
+                    };
+                }
+            });
             // v30-batch-2: one-click layout moves. "Dock all" snaps every
             // visible window back into the standard edge slots (the state
             // this app opens with); "Float all" undocks everything into
