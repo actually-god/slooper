@@ -1962,23 +1962,33 @@ impl PluginImpl {
             // reload (or respawn under isolation) to get this same component back.
             let info = Self::extract_plugin_info(path, &factory, &component, class_index)?;
 
-            let has_gui = controller.is_some() && {
-                if let Some(ref ctrl) = controller {
-                    let view_type = c"editor".as_ptr();
-                    let view_ptr = ctrl.createView(view_type);
-                    if !view_ptr.is_null() {
+            // SLOOPER PATCH (v1540): building a view costs hundreds of ms on some plugins and
+            // hosts reload the same class often, so remember which ones have one. Only a
+            // positive answer is kept: a refusal is asked again on the next load.
+            let view_key = view_key(path, &info.uid);
+            let has_gui = controller.is_some()
+                && (view_key.as_ref().is_some_and(|key| {
+                    known_views().lock().is_ok_and(|seen| seen.contains(key))
+                }) || {
+                    let probed = controller.as_ref().is_some_and(|ctrl| {
+                        let view_type = c"editor".as_ptr();
+                        let view_ptr = ctrl.createView(view_type);
+                        if view_ptr.is_null() {
+                            return false;
+                        }
                         // Release the probe view; never call `removed()` on it — that pairs with
                         // `attached()`, and an unmatched `removed()` crashes some plugins that
                         // initialize their close state only on attach.
                         let _ = ComPtr::<IPlugView>::from_raw(view_ptr);
                         true
-                    } else {
-                        false
+                    });
+                    if probed {
+                        if let (Some(key), Ok(mut seen)) = (view_key, known_views().lock()) {
+                            seen.insert(key);
+                        }
                     }
-                } else {
-                    false
-                }
-            };
+                    probed
+                });
 
             let mut updated_info = info;
             updated_info.has_gui = has_gui;
@@ -5142,6 +5152,27 @@ fn stage_chunk_events(
             event
         })
     }));
+}
+
+/// SLOOPER PATCH (v1540): identifies one audio class of one build of a plugin binary.
+type ViewKey = (std::path::PathBuf, u64, Option<std::time::SystemTime>, String);
+
+/// SLOOPER PATCH (v1540): classes that have already produced an editor view in this process.
+fn known_views() -> &'static Mutex<std::collections::HashSet<ViewKey>> {
+    static VIEWS: std::sync::OnceLock<Mutex<std::collections::HashSet<ViewKey>>> =
+        std::sync::OnceLock::new();
+    VIEWS.get_or_init(Default::default)
+}
+
+/// `None` (binary not found or unreadable) means "probe every time".
+fn view_key(path: &std::path::Path, class_id: &str) -> Option<ViewKey> {
+    let binary = if path.is_dir() {
+        crate::discovery::get_vst3_binary_path(path).ok()?
+    } else {
+        path.to_path_buf()
+    };
+    let meta = std::fs::metadata(&binary).ok()?;
+    Some((binary, meta.len(), meta.modified().ok(), class_id.to_string()))
 }
 
 /// Ordered teardown for a component that has been initialized but whose `PluginImpl` doesn't
