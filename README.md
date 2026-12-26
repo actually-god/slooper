@@ -44,15 +44,16 @@ and a Linux tarball.
 ## Features
 
 - **Up to 128 tracks** (16 by default) — one global transport and one
-  draggable playhead over a metronome-defined bar/beat grid; solo any
-  number of tracks.
+  draggable playhead over a bar/beat grid whose tempo and time signature can
+  change mid-song; name, color and solo any number of tracks.
 - **Clips, not buffers** — drag audio from the asset rack onto any lane;
   clips on different lanes add together, overlaps on one lane crossfade.
   Trim, fade, per-clip gain, split at the playhead, colors — all
   non-destructive.
 - **Record audio and MIDI** — each ticked input device records as its own
   clip; takes are written as WAV / `.mid` assets into your recordings folder
-  and placed at the playhead, with a live ghost while you play.
+  and placed at the playhead, with a live ghost while you play and an
+  optional count-in.
 - **Instruments** — bundled grand piano, sampler (piano-style key map with
   velocity layers, for drums and multisampling), drums kit, pad, and
   fm / additive / pluck / tri-osc / granular script synths,
@@ -60,20 +61,22 @@ and a Linux tarball.
   included. The sampler loops, trims and crossfades its samples, and any
   EDO (microtonal) tuning retunes every instrument.
 - **Piano roll** — draw and edit notes on the snap grid, one-click quantize,
-  a resizable velocity lane, and per-note pitch curves drawn right on the
-  note body (`Z`+drag — 808-style slides, smart-fitted to the fewest
-  points); previews through the target track's synth + FX chain.
+  Shift+drag to paint a row of notes, a velocity lane you can draw a curve
+  across, and per-note pitch curves drawn right on the note body (`Z`+drag);
+  previews through the selected track's synth + FX chain.
 - **Custom snap fractions** — snap and quantize to your own grid division:
   the grid header, the piano roll and the automation manager all carry a
   `1 / [N]` entry row (N up to 1024); saved fractions appear in every snap
   and quantize dropdown, survive restarts, and delete with × —
   [docs/USAGE.md](docs/USAGE.md).
 - **23 bundled effects** — EQ, dynamics, delay/reverb, modulation,
-  distortion, pitch and spectral tools, all runtime-compiled, hot-reloadable
-  Rust scripts. Write your own with the same ABI.
+  distortion, pitch and spectral tools, most with a live display. All are
+  runtime-compiled, hot-reloadable Rust scripts; write your own with the same
+  ABI.
 - **One chain per track** — scripted effects and binary VST2 / VST3 / CLAP
   plugins interleaved in a single ordered list, live and in export; any
-  slot can be bypassed without removing it.
+  slot can be bypassed without removing it, and clips stay in time through
+  plugins that report latency.
 - **Presets everywhere** — one preset bar across script synths, drum
   kits, sampler key maps and track templates; hosted plugins load their
   factory programs (VST2/VST3) or preset files (CLAP), and the choice
@@ -90,13 +93,16 @@ and a Linux tarball.
 - **Projects** — the whole session (tracks, clips, FX chains, synths,
   bindings) saves to a single `.slooper` JSON file; audio is never embedded.
 - **Undo / redo** — `Ctrl+Z` undoes and `Ctrl+Shift+Z` redoes clip edits,
-  lane changes and binding clears. Project history keeps 100 steps (a drag
-  counts as one); the piano roll keeps its own note history.
+  lane and tempo changes, track names and binding clears. Project history
+  keeps 100 steps (a drag counts as one); the piano roll keeps its own note
+  history.
 - **MIDI binding & shortcuts** — every action binds to a live-captured MIDI
   note/CC/PC or key; everything rebindable and persistent.
 - **Agent control over MCP (optional)** — a built-in, loopback-only MCP
   server lets Claude Desktop or a coding agent drive the running instance;
   off by default, with a read-only latch — [docs/MCP.md](docs/MCP.md).
+  `slooper --run-script` runs repeatable automation files —
+  [docs/SCRIPTING.md](docs/SCRIPTING.md).
 - **Export** — a single track, every track as its own file, the whole
   project, or just the current selection as WAV/FLAC (built in) or MP3/OGG
   (via ffmpeg).

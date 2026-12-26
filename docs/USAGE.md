@@ -47,6 +47,9 @@ run live and in export.
      mono downmix (the default behaviour).
    - **Apply Selection**. Your choice is remembered and re-applied
      automatically on every launch, including when the JACK graph rebuilds.
+   - **intro animation** (GUI section) — the loading animation. The first
+     launch always plays it in full; after that, click or press a key to skip
+     it, or untick this to load on a plain background.
    - **tracks:** also lives here — show 1–128 tracks (default 16); bindings for hidden
      tracks are kept, not dropped.
 4. The **asset rack** (left panel) opens on the bundled **TR-808 pack** —
@@ -67,7 +70,7 @@ run live and in export.
 
 | Region | Contents |
 | --- | --- |
-| **Top bar** | ☰ settings · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · bar.beat position · **METRO** button + bpm + beats/measure · status messages and diagnostics (they sit to the right of the playhead, so changing text never moves it; hover for the full line) · **Windows** menu · **Load / Save as / Save / Export** — look in **More…** if a top-bar control is missing in a narrow window |
+| **Top bar** | ☰ settings · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · **LOOP REC** and **COUNT-IN** ([recording](#recording-takes)) · **FOLLOW** · bar.beat position · **METRO** button + bpm + beats/measure · **+ time** ([time sections](#time-sections)) · status messages and diagnostics (they sit to the right of the playhead, so changing text never moves it; hover for the full line) · **Windows** menu · **Load / Save as / Save / Export** — look in **More…** if a top-bar control is missing in a narrow window |
 | **Left panel** | the [asset rack](#the-asset-rack); ☰ docks the **settings panel to its left**, ☰ again closes it |
 | **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **Automation** ([automation manager](#automation-and-value-automation)), **MIX** mixer-layout flip ([mixer layouts](#the-mixer-layouts-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider, then the icon tools (**Split** and **Clip color** to start; right-click the toolbar to show or hide these and the others) |
 | **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, a **high-contrast divider at every child-lane boundary**, hairline separators between tracks (no gaps between lanes), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
@@ -124,9 +127,9 @@ playhead line, and tall lanes meant for stacking lots of clips.
 Resizing a track changes only the **blank space** in its mixer strip —
 every control keeps its size and position, top-anchored (the
 fixed-interactables law, v327; a theme can opt back into proportional
-scaling with `layout.scale_interactables`). **Right-click a track's lane area** removes that
-track's clips (assets stay in the rack; same as `C`), whether you press on
-empty grid or on a clip.
+scaling with `layout.scale_interactables`). **Right-click a lane** for its
+menu: on a clip it has the clip commands, and everywhere it has **Paste
+here**, **Select all clips** and **Clear this track's clips**.
 
 ### Scrolling & panning the timeline
 
@@ -511,10 +514,9 @@ on the clip). Three buttons then act on the selected asset:
   your last click** at the playhead, snapped, trims and relative offsets
   intact, opening child lanes where needed, and the view **scrolls to the
   pasted clips**. `Ctrl+D` duplicates the selection in place.
-- **Clear**: **right-click the track's lane area** (or press `C` on the selected
-  track) removes that track's clips (all lanes except the base, which empties
-  too); your rack assets stay untouched. Right-clicking directly **on a clip**
-  copies that clip instead.
+- **Clear**: press `C` on the selected track, or right-click a lane and choose
+  **Clear this track's clips**. Your rack assets stay untouched and
+  `Ctrl+Z` brings the clips back.
 
 ## Clip trimming
 
@@ -541,8 +543,8 @@ step:
 
 1. is written as a WAV into the **recordings folder** — the rack folder you
    marked with right-click → **use for recordings**, else the primary
-   folder's top sub-folder (the folder itself when it has none) — under a
-   timestamped `take-…` name, instantly listed in the rack like any other
+   folder's top sub-folder (the folder itself when it has none) — named after
+   the project and track, and instantly listed in the rack like any other
    asset,
 2. is placed as a clip **at the playhead position where recording started**,
    snapped to the snap grid, on the base lane — or into a **new child lane**
@@ -566,9 +568,17 @@ Recording the same device again appends `-2`, `-3`, …, so no take is ever
 overwritten. Nothing ticked, or only one thing ticked, records one clip as
 before.
 
+**Several tracks.** With several tracks selected, REC on any of them records
+all of them, each from its own ticked sources, and STOP ends them together. A
+selected track with no source ticked is skipped and named in the status line.
+
+**Count-in.** Turn on **COUNT-IN** in the top bar and pick 1, 2 or 4 bars.
+REC on a stopped transport then plays that many bars of clicks first, even
+with METRO off, and the take starts exactly on the downbeat.
+
 ### Preview bounce (`p`)
 
-Tick **p** on a strip (between **a** and **l**) and press REC: the take now
+Tick **p** on a strip (beside **a**) and press REC: the take now
 captures this track's **playback** — its whole post-effects bus, exactly
 what it adds to the mix — instead of the raw input. Start the transport,
 let the MIDI play through your synth + FX chain, press **STOP** (or reach
@@ -577,16 +587,16 @@ take position. This is how a MIDI performance becomes a rendered audio
 clip without leaving the timeline. A preview take follows the transport
 (it captures nothing while stopped) and is mutually exclusive with **a**.
 
-### Loop record (`l`)
+### Loop record
 
-Tick **l** and press REC with the transport rolling inside the timeline
-**LOOP**: recording survives every wrap. Each pass commits as its own
-asset + clip stacked on child lanes, so by pass three you hear pass 1 +
-pass 2 + your live input — an additive looper built from the arrangement
-itself. Press STOP (or stop the transport) to end the loop; the take cap
-ends it too. Needs the LOOP button on (the status line says so); records
-the raw input like **a**. A ~50 ms hand-off gap at each wrap is normal —
-it is the asset being written between passes.
+Turn on **LOOP REC** in the top bar and the grid toolbar's **loop** toggle,
+then press REC on a track with **a** ticked. Recording survives every wrap:
+each pass commits as its own asset + clip stacked on child lanes, so by pass
+three you hear pass 1 + pass 2 + your live input. Press STOP (or stop the
+transport) to end it; the take cap ends it too. **LOOP REC** covers every
+track, and the status line tells you if the loop toggle is off. It captures
+the raw input like a normal take. A ~50 ms hand-off gap at each wrap is
+normal — it is the asset being written between passes.
 
 ### Record groups
 
@@ -595,10 +605,8 @@ tracks, use the track **head menu → REC group (selection)** (a later
 selection can **Leave group** without dissolving the rest). The top-bar
 **REC GROUP** button then arms every member at once — each with its own
 ticked sources — and flips to **STOP GROUP** while any member records,
-stopping them together. The **loop (`l`)** selector is LINKED across
-members (joiners inherit the oldest member's value; a toggle mirrors to
-all); every other selector stays per-track. With an empty group the button
-is greyed and says why on hover.
+stopping them together. Source toggles stay per-track. With an empty group
+the button is greyed and says why on hover.
 
 ## MIDI recording (MREC)
 
@@ -736,7 +744,7 @@ dark triangle drawn into the clip corner previews each fade; **reset**
 returns the clip to unity, no fades. Fades live on the clip, not the
 asset — the same take can fade differently in two places.
 
-**✂ split** (toolbar) or **`S`** cuts every selected clip at the
+**Split** (toolbar icon) or **`S`** cuts every selected clip at the
 playhead into two halves that keep playing seamlessly (the right half
 continues the source at the matching offset). The playhead must be
 strictly inside the clip; fades stay with the left half, and the halves
@@ -766,6 +774,12 @@ that chooses how each wrap crossfades — the same shapes as the sampler's
 xf curve. Loop and trim settings travel with the project and apply at once.
 A rack row whose sample carries a project-side edit wears a violet **edit**
 chip.
+
+**Edit from the clip row.** With one audio clip selected, its property row
+also has a **sample** caption. Right-click it to choose which of the
+editor's controls to show there: reverse, pitch, stretch, fades, envelope,
+loop, trims, save as new asset and more. They change the same sample
+settings as the editor window, so every clip that uses the sample follows.
 
 ### Sampler envelope (declick)
 
@@ -954,9 +968,11 @@ ladder starts on. Piano-roll rows, the sampler's key map, status lines and
 the MIDI monitor then read in that tuning: rows that coincide with 12-EDO
 keep their note names, the others show the nearest note plus the cents
 (`C4+50c`), dimmed. Script synths, the drum kit, the sampler and hosted
-plugins retune to match; hosted plugins get a small pre-note pitch bend, so
-chords on ONE MIDI channel share it (mono lines and one voice per channel
-retune exactly). A **notation font pack** — a font plus an optional
+plugins retune to match. Chords are in tune on hosted plugins too, unless a
+plugin plays different sounds on different MIDI channels
+([details](PLUGINS.md#non-12-edo-on-hosted-plugins-v401)).
+**A4 reference** sets the pitch of A4, 440 Hz by default; every note retunes
+as you change it. A **notation font pack** — a font plus an optional
 `pack.toml` under `edo-fonts/<name>/` in the data folder — can be bound per
 EDO to draw its own glyphs on the key labels.
 
@@ -1034,6 +1050,8 @@ click its volume fader in the picker.
   follows. The red line + position readout
   (`bar.beat`, following the project's time sections) always show where you
   are, running or not.
+- **FOLLOW** (top bar) scrolls the timeline to keep the playhead in view
+  during playback. Turn it off to pan freely.
 - **Looping** (grid toolbar): the **loop** toggle plus a mode dropdown,
   greyed while looping is off:
 
@@ -1086,6 +1104,29 @@ stop).
 - Activation always starts the click on the current grid line; subdivision
   changes are picked up at the next quarter note.
 - The click goes to your **outputs only** — never recorded.
+
+### Time sections
+
+A project can change tempo and time signature at any bar:
+
+1. Put the playhead where the change should start and click **+ time** in the
+   top bar. The section starts at the nearest bar and begins as a copy of the
+   one it splits.
+2. Click its marker on the ruler to set the tempo, the beats per bar and the
+   beat value (1/2, 1/4, 1/8 or 1/16), or to remove it. The bpm and beat
+   boxes in the top bar edit the section the playhead is in.
+
+Bar 1 always has a marker, which sets the project's starting tempo. The grid,
+snap, metronome, position readout and hosted plugins follow the sections, and
+`Ctrl+Z` undoes a change.
+
+**Clips across a tempo change.** Right-click a clip and click **Follow
+tempo** to switch it between two modes:
+
+- **Time** (the default) — the clip keeps its place and plays at its own
+  speed.
+- **Rhythm** — the clip keeps its beat position and length, and stretches to
+  stay on the grid.
 
 ## Quantize & trim
 
@@ -1424,6 +1465,9 @@ custom interface don't fit.
 
 <!-- UI sweep: #720 (v1027), #802 (v1071), #781 (v1046). -->
 
+The mixer's **fx** button switches a track's whole chain off and on without
+losing any settings.
+
 Signal order per track: `clip × volume × gain → chain in order →
 pan → output buses`. The same chain runs during export renders.
 
@@ -1600,12 +1644,18 @@ sources with their per-band reasoning live in `src/fx.rs`
 
 ## Latency compensation
 
-Settings → **latency (ms)**: each fresh take discards its first N ms of
+Settings → **MONITORING** → **latency (ms)**: each fresh take discards its first N ms of
 input, cutting out the silence gap between pressing REC and the sound
 reaching the mic — set it to your system's capture latency and your
 button-press click lands exactly on the clip start. Monitoring and the
 output mix are never delayed, so nothing drifts. The measured end-to-end
 figures are in [LATENCY.md](LATENCY.md).
+
+**Plugins that report latency** (look-ahead limiters, linear-phase EQs) are
+handled for you: their tracks read clips early, so playback and exports line
+up with the other tracks. Live input can't be read ahead, and tracks that
+feed another track or key a sidechain keep their old timing in playback. The
+total shows in the chain window's header, for example `lat 100 smp (2.1 ms)`.
 
 ## Driving slooper from an agent (MCP)
 
@@ -1613,8 +1663,10 @@ Settings → **AUTOMATION** (filter `mcp`): tick **MCP server** and a built-in
 [MCP](https://modelcontextprotocol.io) server starts on `127.0.0.1` only —
 Claude Desktop, Cline or any coding agent can then drive this running
 instance live: settings, windows, mixer, chains, the rack, plugin params,
-sampler/drum maps and MIDI patterns. Off by default; the switch applies
-immediately, no restart.
+sampler/drum maps, MIDI patterns, clips, tempo, automation, transport,
+projects and export. Off by default; the switch applies immediately, no
+restart. For repeatable jobs without an agent, `slooper --run-script` runs
+automation files: [SCRIPTING.md](SCRIPTING.md).
 
 The port and a bearer token are written to **`mcp-endpoint.json`** in the
 data folder (`~/.local/share/slooper/` on Linux,

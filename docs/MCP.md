@@ -17,8 +17,8 @@ Open **Settings ▸ AUTOMATION** (type `mcp` in the settings filter):
 
 - **MCP server (control this instance)** — starts/stops immediately; a
   restart is never needed.
-- **port** — loopback port to listen on. `0` (the default) picks any free
-  port; the port actually used is always in the endpoint file.
+- **port** — loopback port to listen on, `47618` by default. `0` picks any
+  free port; the port actually used is always in the endpoint file.
 - **read-only (the agent may not write)** — a hard latch: every writing
   tool is refused until you untick it, reads keep working, and the agent's
   connection survives the flip (it applies to the very next tool call).

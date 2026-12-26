@@ -500,7 +500,8 @@ How the residual reaches the plugin depends on what the plugin supports:
 | Plugin | Residual carrier | Chords at N != 12 |
 |---|---|---|
 | **VST3 that advertises `kTuningTypeID` note expression AND moves its pitch with it** | one VST3 voice per note (its own `noteId`) + a per-note tuning expression at the same sample offset; the pitch wheel is never touched | every note on its exact EDO pitch |
-| VST2, CLAP, any other VST3 | one channel-wide pitch bend injected before the note-on (v164) | notes on one MIDI channel **share the last residual** — mono lines are exact, chords drift (known limit of raw MIDI) |
+| **CLAP with the CLAP note dialect** | a per-note tuning expression after each note-on (v400) | every note on its exact EDO pitch |
+| VST2, any other CLAP or VST3 | a pitch bend before the note-on (v164); notes that need different bends move to their own MIDI channels (v416) | exact on plugins that listen to all channels; see the limits under [CLAP plugins](#clap-plugins) |
 
 "Advertises *and* honours": at open, slooper plays a test note twice (untuned
 and +12 st) and only takes the per-note path when the sounding pitch really
