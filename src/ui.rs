@@ -90,6 +90,7 @@ mod design_audit;
 mod main_toolbar;
 mod paint_erase;
 mod instrument_output;
+mod save_patches;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -23753,6 +23754,7 @@ impl App {
             self.status = "track template: type a name first".into();
             return;
         }
+        let note = self.refresh_open_editor_patches();
         let tpl = crate::config::TrackTemplateSave {
             synth: self.track_synth[t].clone().filter(|s| !s.is_empty()),
             synth_params: self.track_synth_params[t].clone(),
@@ -23767,7 +23769,7 @@ impl App {
         };
         let res = Self::track_template_store().write_json(&name, &tpl);
         self.status = match res {
-            Ok(nm) => format!("track template saved: {nm}"),
+            Ok(nm) => format!("track template saved: {nm}{note}"),
             Err(e) => format!("track template save failed: {e}"),
         };
     }
@@ -27353,6 +27355,7 @@ impl App {
                 self.rekey_path_state(|k| (k == old_key).then(|| n.clone()));
             }
         }
+        let note = self.refresh_open_editor_patches();
         let pr = self.build_project(name.to_string());
         let pth = project::project_path(&dir, name);
         match project::save(&pth, &pr) {
@@ -27360,7 +27363,7 @@ impl App {
                 self.proj_name = name.to_string();
                 self.show_save_prompt = false;
                 self.status = format!(
-                    "saved project \u{201c}{name}\u{201d} \u{b7} {}",
+                    "saved project \u{201c}{name}\u{201d} \u{b7} {}{note}",
                     pth.display()
                 );
             }

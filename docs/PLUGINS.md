@@ -331,6 +331,9 @@ this project (v10.2):
   reach the same parameter cells the sliders and automation write, and
   closing the window keeps the instance as it is: no rebuild. Slider and
   automation moves are shown in the open window too.
+  Saving a project or track template with the window open reads the
+  instance's state at that moment (v1590), so changes the plugin never
+  reports are saved too. Between saves an idle window is not serialized.
   The window lives on the shared plugin GUI thread inside the same
   verified-paint X11 container as VST2 editors: refused editors never
   leave a blank panel, WM close always retires the window.

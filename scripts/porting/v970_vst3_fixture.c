@@ -3,6 +3,11 @@
  *   scripts/porting/v970_vst3_fixture.c -lX11
  * Reuse v66's audio/controller plumbing; replace the component state
  * methods and supply a real XEmbed child. The bank is not a parameter.
+ *
+ * v1590 variant (a patch change the plugin never reports to the host):
+ * cc -O2 -fPIC -shared -DSLOOPER_FIXTURE_SILENT \
+ *   -o tests/fixtures/v1590/silent-vst3.so \
+ *   scripts/porting/v970_vst3_fixture.c -lX11
  */
 #define GetPluginFactory v66_unused_factory
 #include "v66_vst3_fixture.c"
@@ -22,11 +27,31 @@ static tresult bank_set(void* s, void* stream) {
         return 1; /* Steinberg kResultFalse */
     if (bank == 42 && restored_42++) return 1;
     FX(s)->mo_rpn_active = bank; /* reuse an observer slot, no MIDI in this rig */
+#ifdef SLOOPER_FIXTURE_SILENT
+    FX(s)->mo_rpn_msb = 0; /* reloaded from a saved chunk */
+#endif
     return kResultOk;
 }
 
+#ifdef SLOOPER_FIXTURE_SILENT
+/* FixtureSilentBank changes the bank of every instance without telling the
+ * host, like a cable drawn in Cardinal. A negative bank makes getState
+ * refuse. FixtureStateReads counts getState calls. */
+#include <stdatomic.h>
+static _Atomic int32_t g_bank, g_reads;
+FX_API void FixtureSilentBank(int32_t bank) { g_bank = bank; }
+FX_API int32_t FixtureStateReads(void) { return g_reads; }
+#endif
+
 static tresult bank_get(void* s, void* stream) {
     int32_t bank = FX(s)->mo_rpn_active;
+#ifdef SLOOPER_FIXTURE_SILENT
+    g_reads++;
+    /* Only the windows see the silent edit. A new instance loaded for the
+     * readback check must have received its bank through bank_set. */
+    if (FX(s)->mo_rpn_msb) bank = g_bank;
+    if (bank < 0) return 1;
+#endif
     int32_t written = 0;
     void** vt = *(void***)stream;
     return ((tresult (*)(void*, const void*, int32_t, int32_t*))vt[4])(stream, &bank, 4, &written);
@@ -109,6 +134,9 @@ static tresult bank_create(void* s, const char* cid, const char* iid, void** out
         Fixture* f = FX(*out);
         f->comp.vt = comp_vt;
         f->ec.vt = ec_vt;
+#ifdef SLOOPER_FIXTURE_SILENT
+        f->mo_rpn_msb = 1;
+#endif
     }
     return result;
 }
