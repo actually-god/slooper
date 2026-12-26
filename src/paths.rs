@@ -502,7 +502,7 @@ mod tests {
     /// v1400 (card t_b7f1c68b): the shipped icon.png is the maintainer's
     /// Manim artwork — a wireframe sloop — NOT the flat placeholder it
     /// replaced (that one measured 5 distinct pixel values, 2026-12-15).
-    /// Decoded-pixel proof: antialiased teal-on-navy lines give hundreds
+    /// Decoded-pixel proof: antialiased teal lines give hundreds
     /// of distinct RGBA values; a flat-fill regression trips the floor.
     #[test]
     fn v1400_icon_png_is_art_not_flat_fill() {
@@ -573,6 +573,42 @@ mod tests {
             let path = root.join(format!("assets/icons/hicolor/{size}x{size}/apps/slooper.png"));
             let png = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             assert!(png == payload, "{size}px hicolor icon differs from the ico export");
+        }
+    }
+
+    /// v1460 (card t_66d150f3): the icon sits on backgrounds slooper does
+    /// not control, so everything around and between the lines is alpha 0
+    /// and every visible pixel is the pure line colour (a soft edge blended
+    /// toward a background colour shows as a dark fringe on white). The
+    /// hicolor files equal the ico payloads (v1410), so these cover them.
+    #[test]
+    fn v1460_icons_are_the_line_colour_on_nothing() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let ico = std::fs::read(root.join("assets/icon.ico")).expect("assets/icon.ico");
+        let le32 = |at: usize| u32::from_le_bytes(ico[at..at + 4].try_into().unwrap()) as usize;
+        let mut pngs = vec![std::fs::read(root.join("assets/icon.png")).expect("assets/icon.png")];
+        pngs.extend((0..7).map(|i| {
+            let entry = 6 + i * 16;
+            ico[le32(entry + 12)..le32(entry + 12) + le32(entry + 8)].to_vec()
+        }));
+        for bytes in pngs {
+            let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .expect("icon PNG")
+                .to_rgba8();
+            let (w, h) = img.dimensions();
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                assert_eq!(img.get_pixel(x, y)[3], 0, "{w}px: corner ({x},{y}) is not clear");
+            }
+            let clear = img.pixels().filter(|p| p[3] == 0).count();
+            assert!(
+                clear * 3 > (w * h) as usize,
+                "{w}px: only {clear} clear pixels — the background is filled"
+            );
+            assert!(img.pixels().any(|p| p[3] == 255), "{w}px: no solid line pixel");
+            for p in img.pixels().filter(|p| p[3] > 0) {
+                assert_eq!(p.0[..3], [0x4F, 0xD1, 0xC5], "{w}px: off-colour edge pixel");
+                assert!(p[3] >= 8, "{w}px: alpha {} haze between the lines", p[3]);
+            }
         }
     }
 
