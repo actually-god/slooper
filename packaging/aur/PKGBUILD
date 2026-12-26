@@ -1,0 +1,58 @@
+# Maintainer: actually-god <actually-god@users.noreply.github.com>
+# In-repo copy. sha256sums is SKIP here because a file inside the release tag
+# cannot contain that tag's own checksum; the AUR copy carries the real one.
+pkgname=slooper
+pkgver=0.25.0
+pkgrel=1
+pkgdesc="Clip-based DAW for JACK/PipeWire with MIDI, live effects and VST/CLAP plugins"
+arch=(x86_64)
+url="https://github.com/actually-god/slooper"
+# slooper is MIT; the embedded piano samples are GPL-2.0-only and the embedded
+# notation font is OFL-1.1 (synths/THIRD-PARTY-NOTICES.md).
+license=('MIT AND GPL-2.0-only AND OFL-1.1')
+# Only glibc, libgcc, libstdc++ and libx11 are linked. JACK, GL, Wayland and the
+# other X11 libraries are dlopen'd, so namcap reports them as unneeded.
+# libjack.so is provided by both pipewire-jack and jack2.
+# Bundled and user effects and synths are compiled with rustc at runtime.
+depends=(glibc hicolor-icon-theme libgcc libglvnd libjack.so=0-64 libstdc++ libx11 libxcursor libxi libxkbcommon libxkbcommon-x11 rust wayland)
+makedepends=(cargo)
+optdepends=('ffmpeg: MP3 and OGG Vorbis export'
+            'xdg-desktop-portal: native file dialogs'
+            'zenity: file dialogs without a desktop portal'
+            'libpulse: detect and re-enable switched-off sound cards'
+            'yabridge: Windows VST plugins')
+# !lto: GCC LTO objects from the C++ shim cannot be linked by rustc.
+# !debug: the release profile strips the binary, so a debug package is empty.
+options=(!lto !debug)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target host-tuple
+}
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  # build.rs runs git describe; keep it from picking up the AUR checkout.
+  export GIT_CEILING_DIRECTORIES="${srcdir}"
+  export RUSTFLAGS="${RUSTFLAGS} --remap-path-prefix=${srcdir}=/usr/src/${pkgname}"
+  cargo build --frozen --release
+}
+
+# No check(): the test suite needs a live JACK server, a display and plugins.
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  install -Dm755 target/release/slooper -t "${pkgdir}/usr/bin/"
+  install -Dm644 slooper.desktop -t "${pkgdir}/usr/share/applications/"
+  install -d "${pkgdir}/usr/share/icons"
+  cp -R assets/icons/hicolor "${pkgdir}/usr/share/icons/"
+  install -Dm644 LICENSE LICENSE-GPL-2.0.txt synths/THIRD-PARTY-NOTICES.md \
+    -t "${pkgdir}/usr/share/licenses/${pkgname}/"
+  install -Dm644 assets/edo-fonts/24edo-standard/OFL.txt \
+    "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-OFL-EdoAccidentals.txt"
+}

@@ -354,7 +354,8 @@ examples/       live dev probes run via `cargo run --example <name>`.
                                   pin v426 in src/mcp/script/tests.rs runs
                                   every file in the dir (header, tool names)
 tests/e2e.rs    end-to-end tests that drive a LIVE JACK server
-tests/packaging.sh  packaging regression test (needs a PKGBUILD; see below)
+tests/packaging.sh  packaging regression test (checks packaging/aur/PKGBUILD)
+packaging/      aur/PKGBUILD (Arch recipe), slooper.nsi (Windows installer)
 assets/icons/   hicolor PNGs, 16-256px, installed by the Linux packages
                 (simplified art up to 48px)
 assets/icon.png 256x256 app icon (artist-made — see the README
@@ -394,7 +395,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
 | `cargo test --release` | the release suite is the clean reference — the DEBUG lib suite has a known intermittent glibc `corrupted size vs. prev_size` abort inside dlopen (~15–30 % of runs) unrelated to correctness; verify with `--release` before chasing |
 | `cargo clippy --all-targets` | repo standard: zero warnings (check with `... 2>&1 | grep -cE "^warning: \|^error"` = 0 — grepping just `^error` false-passes) |
-| `PKGBUILD_PATH=/path/to/aur/checkout/PKGBUILD ./tests/packaging.sh` | packaging checks (the PKGBUILD now lives in the AUR package repo) |
+| `./tests/packaging.sh` | packaging checks on `packaging/aur/PKGBUILD`; set `PKGBUILD_PATH` to check another copy, such as an AUR checkout. The version check fails until the release bump if `pkgver` is already set to the next version |
 
 Unit tests cover MIDI parsing + shortcut migration, the SMF pattern
 round-trip, synth script load/render, quantize/trim math, the arrangement
@@ -510,16 +511,20 @@ so concurrent additions survive. Do not add new registrations or pin
    but NOT struct literals — update every `Config { .. }` literal in
    `config.rs` (Default impl + round-trip test) in the same edit.
 6. **Audio server**: keep `NO_START`; never auto-spawn jackd or bypass JACK.
-7. **Packaging**: the AUR `PKGBUILD` (separate repo) fetches the GitHub
-   **tag tarball**; `pkgver` must equal the `Cargo.toml` version, and
-   `sha256sums` must match the tarball of the tag currently pushed. Version
-   bumps commit `Cargo.lock` in the same push (`--locked` builds). GitHub
+7. **Packaging**: `packaging/aur/PKGBUILD` fetches the GitHub **tag
+   tarball**; at a tag, `pkgver` must equal the `Cargo.toml` version. The
+   in-repo copy keeps `sha256sums=('SKIP')`, because a file inside the tag
+   cannot hold that tag's checksum. The copy for the AUR package repo carries
+   the real `sha256sums` of the pushed tag, plus `.SRCINFO`. Version bumps
+   commit `Cargo.lock` in the same push (`--locked` builds). GitHub
    regenerates tag assets lazily — download and hash the live tarball to
    confirm before trusting a checksum. Never run `makepkg -C` inside a
    checkout (`-C` wipes `$PWD/src` = the Rust sources).
-8. **Releases**: source commit on `main` → tag `vX.Y.Z` → push tag → update
-   the AUR repo (`pkgver`/`pkgrel` + fresh `makepkg --printsrcinfo`). Do not
-   force-move public tags after the AUR package references them.
+8. **Releases**: source commit on `main`, with `pkgver` in
+   `packaging/aur/PKGBUILD` matching `Cargo.toml` → tag `vX.Y.Z` → push tag →
+   update the AUR repo (`pkgver`/`pkgrel`, checksum, fresh
+   `makepkg --printsrcinfo`). Do not force-move public tags after the AUR
+   package references them.
 9. **Grid/UI interaction rules (v18)**:
    - OS file drops drain EXACTLY ONCE per frame from `raw.dropped_files`
      at the top of `ui_root` into `App::os_drops`; the router there hands
