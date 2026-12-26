@@ -1027,11 +1027,11 @@ fn chain_pick(app: &mut App, args: &Value) -> ToolResult {
                 ambiguous = Some(json!({
                     "rule": "name matched several copies: first usable copy in scan-root \
                              order wins (pass the exact path id to choose another)",
-                    "chosen": in_file_id(pick),
+                    "chosen": pick.path.to_string_lossy(),
                     "others": hits
                         .iter()
-                        .map(|e| in_file_id(e))
-                        .filter(|id| *id != in_file_id(pick))
+                        .filter(|e| e.path != pick.path)
+                        .map(|e| e.path.to_string_lossy().into_owned())
                         .collect::<Vec<_>>(),
                 }));
                 Some((*pick).clone())
