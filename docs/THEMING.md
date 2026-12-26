@@ -34,8 +34,8 @@ the machine-readable contract that seeds itself into your themes folder is
 
 3. **Settings ▸ GUI ▸ ui theme ▸ reload** (or `Ctrl+K` → `reload themes`) to
    rescan the folder, then pick your id in the same **ui theme** combo.
-   A new file is never picked up on its own — only the *active* theme's own file
-   hot-reloads (see [Hot reload](#hot-reload)).
+   Only the *active* theme's file is watched; saving it rescans the folder, which also
+   picks up new files (see [Hot reload](#hot-reload)).
 
 4. Over MCP or from a script: `settings.set {"name":"ui_theme","value":"<id>"}`
    (`settings.list` shows the live `choices`). Choosing `builtin` restores the
@@ -429,8 +429,8 @@ message above.
   `themes: 2 valid, 1 rejected — <first error>`.
 - **The active theme's own file** is stat-checked at most once a second from
   the paint tick: save it in your editor, alt-tab back, and the change is in.
-  New files, edited inactive files, and the schema are picked up only by an
-  explicit `reload`.
+  New files, edited inactive files and the schema are picked up by an explicit
+  `reload`, or when a change to the active theme triggers a rescan.
 - A theme that breaks WHILE active never bricks the app: the built-in look
   takes over, the status line says `theme "<id>" unavailable — using built-in
   — <error>`, and your `ui_theme` config value is kept.
@@ -466,7 +466,7 @@ the majors it implements and says so otherwise.
 ## Porting the built-in look
 
 The built-in dark look IS the default: a file that sets nothing but the ABI key
-reproduces it exactly, and deselecting a theme (`ui_theme` = `built-in`)
+reproduces it exactly, and deselecting a theme (`ui_theme` = `builtin`)
 restores the compiled-in style byte for byte. To port the built-in look onto
 another base — say, take the built-in chrome and put it on your own panel
 color — copy the values above into your file and change only the tokens you
@@ -535,8 +535,7 @@ theme stays data by design).
   anchoring to it is rejected). An anchor that is hidden, scrolled out or
   absent this frame DROPS the element — never a stale rect. `$a[0]`,
   `$a[1]` bind the resolved anchor points (`.x` / `.y`).
-- `primitives[]`: the closed set — `rect`, `circle`, `line`, `bezier`,
-  `text`, `image`. Every numeric/color parameter accepts a literal or a
+- `primitives[]`: the closed set — `rect`, `circle`, `line`, `arc`, `bezier`, `polyline`, `text`, `image`. Every numeric/color parameter accepts a literal or a
   `"=expr"` binding over the expression language plus the read-only
   view-model `$vm.*` below.
 
@@ -575,7 +574,7 @@ nothing; the built-in look pays nothing):
   element reads its own color/rects without knowing its index in advance.
 
 No handles, paths or names cross into the theme — the snapshot is plain
-data, bounded (≤ 512 edges, truncated-with-diagnostic above that).
+data, bounded (≤ 512 edges, silently truncated above that).
 
 ### `skins` — paint-only widget recipes
 

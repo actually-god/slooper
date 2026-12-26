@@ -1,5 +1,13 @@
 # Mixer routing graph — design (MIX-RT-0)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - Sender send gain and pan were removed; the receiving track picks sources and levels ([SIDECHAIN.md](SIDECHAIN.md)).
+> - The **Route** popup lists **None**, **Master**, then the other tracks. Click or Ctrl+click toggles one entry; Shift+click turns on a range.
+> - MCP can set routes: `mixer.set` with `control: "route"`.
+> - Preview takes record the post-effects track bus, including audio routed into the track.
+> - Projects with tempo sections or non-default follow modes are now saved as format 4.
+
 Status: **IMPLEMENTED (series closed)** — MIX-RT-1 v186 (engine),
 MIX-RT-2 v197 (mixer UI), MIX-SC-1 v189 (per-effect sidechain sources),
 MIX-SC-2 v204 (mixer-native SC UI), MIX-SC-3 v207 (per-instance sweep);

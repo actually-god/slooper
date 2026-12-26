@@ -1,5 +1,11 @@
 # Sidechain routing (v32 R5; tap semantics v95; per-send levels v97; sender send gain/pan v99 RETIRED by v260; LISTEN-ONLY model + hosted plugin SC bus v260)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - The live key is one block late (about 2.7 ms at 48 kHz/128); whole-project and stem exports are sample-aligned.
+> - The legacy Sidechain Compressor detects the key alone; *duck* scales the gain reduction.
+> - CLAP plugins now receive exactly the input-port count they declare; unfed ports get silence.
+
 > **RULING 2026-12-14 (user, intake ask 9) supersedes the per-effect `SC`
 > button and the chain-window readout described below. Read
 > [`## Ruling 2026-12-14`](#ruling-2026-12-14) first; paragraphs below that

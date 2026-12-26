@@ -22,7 +22,7 @@ root `AGENTS.md` file — if your tooling requires one, point it at
   with binary **VST2/VST3 plugins**; group editing + clipboard;
   metronome-based quantize/trim; `.slooper` project files; MIDI + keyboard
   binding; WAV/FLAC/MP3/OGG export incl. current-selection export;
-  23 bundled stereo-aware effect scripts (docs/EFFECT-SUITE.md); MPE;
+  23 bundled effect scripts, mono and stereo (docs/EFFECT-SUITE.md); MPE;
   automation sources; preview bounce + loop record; dock/float window
   system with layout templates; MASTER OUT meters + LUFS + spectrum.
   (v0.1's loop-pedal model — per-loop buffers, overdub,
@@ -41,8 +41,8 @@ root `AGENTS.md` file — if your tooling requires one, point it at
 cargo build --release && ./target/release/slooper
 ```
 
-The app connects to JACK with `NO_START` — it never spawns a server; a running
-PipeWire/jack2 is required, or it logs an error and idles. GUI needs a
+The app connects to JACK with `NO_START` — it never spawns a server; a running PipeWire/jack2 is required, or it logs an error and idles.
+  (Windows uses native WASAPI and needs no JACK.) GUI needs a
 display (X11 or Wayland); native VST2 plugin editor windows additionally
 require an X11 display (XWayland counts).
 
@@ -389,7 +389,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 
 | Command | Notes |
 | --- | --- |
-| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~22 MB binary |
+| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~26 MB binary |
 | `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]` and NOT in `scripts/quick-skip.txt`, the ≥ 1 s pins; `SLOOPER_QUICK_ALL=1` includes them) + gnullvm clippy + native clippy-zero. Single process on purpose (shared 16 GiB citest cgroup — never shard). A pin you just wrote that is on the skip list: `cargo test vNN_` it directly. CI + `test-full.sh` still run every pin. |
 | `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates + an informational version/CHANGELOG drift report (never fails the gate). Run before a release tag; CI runs the same coverage on every push/PR. |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
@@ -472,7 +472,7 @@ so concurrent additions survive. Do not add new registrations or pin
 3. **`MidiAction::ALL` is position-persistent** — persisted bindings index it
    by slot. New actions may only be APPENDED, never inserted or reordered
    (the table length IS the contract: `N_ACTIONS = MidiAction::ALL.len()`
-   — currently 104). The one sanctioned REMOVAL pattern (v255 retired the
+   — currently 110). The one sanctioned REMOVAL pattern (v255 retired the
    per-track knob trio, 152 → 104): drop a contiguous dead region, remove
    the variants (old config names then deserialize to `Reserved` via
    `#[serde(other)]` and MUST be filtered by the loaders — `idx()`'s
@@ -571,8 +571,8 @@ so concurrent additions survive. Do not add new registrations or pin
    continuous fresh-chain pass over the whole render span, then the pan
    fold (`render_tracks`/`render_selection` + `run_chain_over`). Never
    reintroduce per-clip fresh-chain passes: they cut delay/reverb tails at
-   clip ends and reset chain state (pins `v48_export_*`). Routed sidechain
-   sends feed the target's chain the summed dry taps of audible sources.
+   clip ends and reset chain state (pins `v48_export_*`). Routed sidechain sends feed the target's chain the summed dry taps of the selected
+   sources, muted ones included.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,
@@ -669,7 +669,8 @@ so concurrent additions survive. Do not add new registrations or pin
   + edge drag in `src/ui.rs` (`ClipResize`, signed `new_cut`)
 - MIDI pattern IO: `Pattern::save_mid` / `Pattern::load_mid` (`src/midipat.rs`)
 - Synth bindings: `App::track_synth` + `synth::Registry` (`src/synth.rs`);
-  VSTi bindings encode as `vst2:<abs path>` / `vst3:<abs path>`
+  Plugin instrument bindings encode as `vst2:` / `vst3:` / `clap:<abs path>`, with an
+  optional `#<plugin-id>`
   (`vst_synth_encode`)
 - Mixer chain: `FxSlot` (`src/audio/mod.rs`), `App::fx_rows` / `rebuild_fx` +
   the chain window (`src/ui.rs`), persistence `ChainSave` / `Config::chain`
@@ -714,7 +715,7 @@ effect/synth system). Full how-to, exit codes and a copy-paste prompt:
    the same file SCRIPTING.md embeds and the pin
    `v427_scripting_agent_section_pins_the_skeleton_file` checks.
 3. Validate: `slooper --run-script <file> --dry-run` (offline), then `--live`.
-4. Do not break: validate before the first call; stop at first failure; never
+4. Do not break: validate before the first call; stop at first failure (except calls marked `"optional": true`); never
    retry `-32002`; same script + vars + project = same request bytes; scripts
    cannot touch `mcp_enabled`/`mcp_port`/`mcp_read_only`. Works the same on
    Linux and Windows (`slooper.exe`).
