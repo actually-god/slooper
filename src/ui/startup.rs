@@ -1,5 +1,6 @@
 //! The native launch owns the intro; headless callers still use `App::new`.
 use super::{App, Backend, Config, PathBuf, RackFolder, fx, synth};
+use crate::theme::{self, ThemeState};
 use crate::{frametime, intro};
 use std::thread::JoinHandle;
 
@@ -16,7 +17,10 @@ pub(super) struct Prepared {
 
 impl Prepared {
     pub(super) fn load() -> Self {
-        let cfg = Config::load();
+        Self::with_config(Config::load())
+    }
+
+    fn with_config(cfg: Config) -> Self {
         let fx_dir = fx::prepare_effects_dir(Some(&cfg.fx_dir));
         let effects = fx::Registry::open(fx_dir.clone()).prepare();
         let rack = super::boot_rack(&cfg);
@@ -36,13 +40,29 @@ pub struct Startup {
     started: Option<f64>,
     skipped: bool,
     revealed: bool,
+    /// Read once, before the first frame; the worker takes it.
+    cfg: Option<Config>,
+    /// The saved look, applied from the first frame. The state moves into the
+    /// `App` at reveal, which keeps the built-in base style it captured.
+    theme: ThemeState,
+    light: bool,
+    ui_theme: String,
 }
 
 impl Startup {
     pub fn new(backend: Backend) -> Self {
+        let cfg = Config::load();
+        let id = cfg.ui_theme.trim();
+        if !id.is_empty() && id != theme::BUILTIN_ID {
+            theme::rescan(&theme::default_dir());
+        }
         Self {
             backend: Some(backend), worker: None, app: None,
             started: None, skipped: false, revealed: false,
+            theme: ThemeState::with_no_theme(theme::no_theme_env()),
+            light: cfg.light_theme(),
+            ui_theme: cfg.ui_theme.clone(),
+            cfg: Some(cfg),
         }
     }
 }
@@ -67,7 +87,11 @@ impl eframe::App for Startup {
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if self.started.is_some() && self.app.is_none() {
-            let job = self.worker.get_or_insert_with(|| std::thread::spawn(Prepared::load));
+            let cfg = &mut self.cfg;
+            let job = self.worker.get_or_insert_with(|| {
+                let cfg = cfg.take().expect("startup config");
+                std::thread::spawn(move || Prepared::with_config(cfg))
+            });
             if job.is_finished() {
                 let prepared = self.worker.take().unwrap().join().expect("startup worker");
                 let backend = self.backend.take().unwrap();
@@ -88,10 +112,17 @@ impl eframe::App for Startup {
         let elapsed = (now - *self.started.get_or_insert(now)) as f32;
         if let Some(app) = &mut self.app {
             if self.revealed || self.skipped || elapsed >= intro::TOTAL {
-                self.revealed = true;
+                if !self.revealed {
+                    self.revealed = true;
+                    // `App::from_prepared` rescanned the themes, so the App's
+                    // sync re-applies on this frame and reports a bad theme.
+                    app.theme_state = std::mem::take(&mut self.theme);
+                }
                 app.ui(ui, frame);
                 return;
             }
+        } else {
+            self.theme.sync(ui.ctx(), self.light, &self.ui_theme);
         }
         let _mark = frametime::ui_mark_pair();
         intro::paint(ui, if self.skipped { intro::TOTAL } else { elapsed });

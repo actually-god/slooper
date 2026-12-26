@@ -46,12 +46,16 @@ struct IntroLine {
     path_s: Vec<f32>,
 }
 
-/// Paint one splash frame at `t` seconds over the whole `ui` rect: the navy
-/// background, then every line at its flown position / weight / opacity.
+/// Paint one splash frame at `t` seconds over the whole `ui` rect: the active
+/// theme's main-window background, then every line at its flown position /
+/// weight / opacity.
 pub fn paint(ui: &Ui, t: f32) {
     let rect = ui.max_rect();
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, crate::kit::INTRO_BG);
+    // v1480: the fill the main window's panels paint, so the sloop reads as
+    // drawn on no background of its own. From the context, not `ui`: the
+    // theme is applied during this frame, after `ui` copied its style.
+    painter.rect_filled(rect, 0.0, ui.ctx().global_style().visuals.panel_fill);
 
     // The scene frame maps to a centred square of side min(w, h) — at 1080x1080
     // that is exactly the mp4's mapping (135 px/unit), so the comparison pins

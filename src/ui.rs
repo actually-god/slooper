@@ -4508,7 +4508,7 @@ impl App {
             win_menu_armed: false,
             sett_filter: String::new(),
             show_midi: cfg.show_midi,
-            light_theme: cfg.theme.trim().eq_ignore_ascii_case("light"),
+            light_theme: cfg.light_theme(),
             mpe_on: cfg.mpe,
             count_in_bars: crate::config::sanitize_count_in(cfg.count_in_bars),
             count_in_last: match crate::config::sanitize_count_in(cfg.count_in_bars) {

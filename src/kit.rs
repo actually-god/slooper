@@ -37,10 +37,10 @@ pub(crate) const EDGE: Color32 = Color32::from_gray(58);
 pub(crate) const SEP: Color32 = Color32::from_gray(64);
 /// v174 (TS-020): the dimmer inner rule (strip-row dividers under the band).
 pub(crate) const SEP_SOFT: Color32 = Color32::from_gray(48);
-/// v1450: fixed artwork colours from the maintainer's Manim intro, not
-/// theme chrome. The line has 8.75:1 contrast on its own background.
+/// v1450: fixed artwork line colour from the maintainer's Manim intro, not
+/// theme chrome. v1480: the background is the theme's `panel_fill`; the line
+/// stays as supplied (9.2:1 on built-in dark, 1.8:1 on built-in light).
 /// Frozen by design_audit::v1450_intro_palette_matches_the_supplied_art.
-pub(crate) const INTRO_BG: Color32 = Color32::from_rgb(16, 33, 51); // #102133
 pub(crate) const INTRO_LINE: Color32 = Color32::from_rgb(79, 209, 197); // #4FD1C5
 /// v565 (card t_380a6329, UI sweep roll-style): the ONE ruler bar-number
 /// style. The main grid ruler (`paint_grid*`) and the piano-roll ruler
