@@ -1,5 +1,6 @@
 // v1590 (card t_20901644): a save with a VST3 window open holds the patch
 // the user hears, also when the plugin never reported the change.
+#[cfg(unix)]
 use super::*;
 
 /// The bank in a saved chunk: first field of the component state, behind the
@@ -94,11 +95,11 @@ fn v1590_save_with_the_editor_open_keeps_a_silent_patch_change() {
     app.do_save("v1590");
     assert!(app.status.starts_with("saved project"), "{}", app.status);
     assert!(!app.status.contains("last known patch"), "{}", app.status);
-    assert_eq!(unsafe { reads() }, before + 2, "one read per open window");
     let file = crate::project::project_path(&app.projects_dir(), "v1590");
     let saved = crate::project::load(&file).expect("project reads back");
     assert_eq!(bank(saved.track_synth_states[0].as_deref()), 7, "instrument patch");
     assert_eq!(bank(chain_state(&saved.tracks[0].chain[0])), 7, "mixer-chain patch");
+    assert_eq!(unsafe { reads() }, before + 2, "one read per open window");
     assert!(open(&app), "saving leaves the windows open");
 
     // The saved patch is what a reload plays.
