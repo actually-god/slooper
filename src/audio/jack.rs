@@ -1317,6 +1317,9 @@ struct JackProc {
 /// entry point and `crate::backend::BlockIo`.
 impl ProcessHandler for JackProc {
     fn process(&mut self, _client: &Client, ps: &ProcessScope) -> Control {
+        // v1560: jack_deactivate cancels this thread; a cancel taken inside
+        // the callback aborts the process (see `CancelGuard`). Keep first.
+        let _no_cancel = crate::ffiguard::CancelGuard::new();
         // v306: served-block timing — the wall time of the WHOLE callback
         // (the quantity an xrun overruns). Two clock reads + four relaxed
         // atomic stores per block: RT-safe, and the MCP backend.stats tool
