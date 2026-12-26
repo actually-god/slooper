@@ -12,8 +12,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   on your theme's window background while samples and scripts load. Click or
   press a key to skip the 3.7-second animation. If loading takes longer, the
   finished sloop stays on screen.
-- **Application icon.** A wireframe sloop replaces the plain slate square, with
-  a simplified version at small sizes on Windows and in the Linux packages.
+- **Application icon.** A wireframe sloop on a transparent background replaces
+  the plain slate square, with a simplified version at small sizes on Windows and
+  in the Linux packages.
 - **Mouse wheel in effect script editors.** A custom effect GUI or visualizer
   can read the wheel and `Ctrl` over its canvas (`gui_wheel`, `gui_use_wheel`);
   a wheel it uses no longer scrolls the editor window.
