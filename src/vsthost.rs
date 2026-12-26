@@ -1995,9 +1995,6 @@ fn v3_class_rows(
         .collect()
 }
 
-/// How many undeclared classes of one bundle a scan may instantiate.
-const V3_BUS_PROBES: usize = 8;
-
 /// Load one plugin of a VST3 file: the class `class_id`, or the first one.
 fn load_v3(
     path: &Path,
@@ -2042,8 +2039,9 @@ fn probe_vst3_inner(path: &Path) -> Vec<VstEntry> {
         }
     };
     if classes.len() > 1 {
-        // Only a class that hides its type is instantiated, and only a few.
-        let mut probes_left = V3_BUS_PROBES;
+        // Only a class that hides its type is instantiated, and at most eight
+        // per bundle: a suite can hold hundreds.
+        let mut probes_left = 8;
         let rows = v3_class_rows(path, &classes, |id| {
             if probes_left == 0 {
                 return false;
