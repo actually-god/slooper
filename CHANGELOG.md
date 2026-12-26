@@ -161,6 +161,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **No more dark gaps in the Parametric EQ spectrum.** On a graph wider than
+  720 px, every few bars stayed empty. Those bars now read between the
+  neighbouring analyser bands.
 - **The bar.beat position follows time sections.** After a section with its own
   tempo or time signature, the top-bar readout kept counting in the first
   section's grid and disagreed with the ruler. MCP `transport.get` and the

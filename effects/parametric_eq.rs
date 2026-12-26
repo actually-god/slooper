@@ -591,9 +591,11 @@ extern "C" fn gui_draw(
         // bar is the same width at any graph size: n_bars =
         // max(1, floor(gw / PITCH)), pitch = gw / n_bars; each band
         // max-holds into the bar its center falls in (linear max = dB
-        // max — log10 is monotone). Bar = pitch − 1 px (1 px gap) —
+        // max — log10 is monotone). v1510: above 720 px there are more
+        // bars than bands; a bar with no band center reads between its
+        // two neighbouring bands. Bar = pitch − 1 px (1 px gap) —
         // the master's language. The 240-band constant-Q MEASUREMENT
-        // is untouched (display-side aggregation only).
+        // is untouched (display side only).
         const BAR_PITCH: f32 = 3.0;
         let n_bars = ((gw / BAR_PITCH).floor() as usize).max(1).min(1024);
         let pitch = gw / n_bars as f32;
@@ -602,8 +604,10 @@ extern "C" fn gui_draw(
             (st.levels.as_slice(), 0.30f32, 0.85f32, 0.55f32),
             (st.levels_post.as_slice(), 1.00f32, 0.66f32, 0.25f32),
         ];
+        let db_of = |lin: f32| 20.0 * (lin as f64).max(1e-7).log10(); // −∞..0 dBFS-ish
         for (levels, r, g, b) in layers {
-            let mut bar_max = [0.0f32; 1024];
+            // below zero = no band center in this bar
+            let mut bar_max = [-1.0f32; 1024];
             for i in 0..NANALY {
                 let lin = f32::from_bits(levels[i].load(Relaxed));
                 let xc = f2x(freq(i), gw);
@@ -613,7 +617,17 @@ extern "C" fn gui_draw(
                 }
             }
             for j in 0..n_bars {
-                let db = 20.0 * (bar_max[j] as f64).max(1e-7).log10(); // −∞..0 dBFS-ish
+                let db = if bar_max[j] >= 0.0 {
+                    db_of(bar_max[j])
+                } else {
+                    // Bands are evenly spaced in log frequency, like x, so
+                    // the bar center's position in bands is linear in x.
+                    let t = (j as f32 + 0.5) * pitch / gw * (NANALY - 1) as f32;
+                    let i = (t as usize).min(NANALY - 2);
+                    let lo = db_of(f32::from_bits(levels[i].load(Relaxed)));
+                    let hi = db_of(f32::from_bits(levels[i + 1].load(Relaxed)));
+                    lo + (hi - lo) * (t - i as f32) as f64
+                };
                 // −90 dB -> 0 (no bar), 0 dB -> 1 (full height).
                 let up = ((db + 90.0) / 90.0).clamp(0.0, 1.0) as f32;
                 if up <= 0.004 {
