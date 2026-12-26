@@ -98,6 +98,28 @@ pub(crate) fn close_handshake(
     eprintln!("[vstedit] {path} close did not settle in 5 s");
 }
 
+/// How long a save waits for ALL open VST3 windows together. Below the MCP
+/// bridge's 5 s answer limit, so `project.save` still reports its result.
+pub(crate) const SNAPSHOT_PATIENCE: Duration = Duration::from_secs(3);
+
+/// v1590: wait for the `EditorWindow::request_snapshot` answers, `patience`
+/// for all of them together. Returns the names whose state may be old: the
+/// plugin refused, threw, or its thread is busy past the deadline.
+pub(crate) fn settle_snapshots(
+    asked: Vec<(String, std::sync::mpsc::Receiver<bool>)>,
+    patience: Duration,
+) -> Vec<String> {
+    let deadline = Instant::now() + patience;
+    asked
+        .into_iter()
+        .filter(|(_, rx)| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            !rx.recv_timeout(left).unwrap_or(false)
+        })
+        .map(|(name, _)| name)
+        .collect()
+}
+
 /// v24 harvest commit: publish the chunk (when present) and ONLY the
 /// params the editor saw edited. A whole-model snapshot replants resting
 /// MIDI-CC/bender values, which can silence a synth.
