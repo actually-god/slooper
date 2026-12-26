@@ -90,6 +90,7 @@ mod design_audit;
 mod main_toolbar;
 mod paint_erase;
 mod instrument_output;
+mod save_patches;
 mod track_rename;
 mod fm_view;
 mod additive_view;
@@ -2416,7 +2417,7 @@ pub enum GuiTarget {
 /// v85 (TS-007): the ONE identity a native plugin editor window carries —
 /// the plugin name plus the slot it belongs to, in the same house style as
 /// the script-FX chrome title (`{name} — track N`, pinned since v25). The
-/// VST2 container and the VST3 shadow editor both receive it as their
+/// VST2 container and the VST3 editor both receive it as their
 /// window title, and every status echo about a window (opened / failed /
 /// refused / closed) uses it as its subject — the same plugin bound to two
 /// tracks must never answer with two anonymous windows.
@@ -2522,7 +2523,7 @@ pub enum ChainRow {
         open_rx:
             Option<std::sync::mpsc::Receiver<Result<Arc<dyn crate::vsthost::StageEntry>, String>>>,
         /// v20: latest state chunk harvested from this plugin's VST3
-        /// shadow editor (see `vstedit::Shared::state`). Session-only —
+        /// editor (see `vstedit::Shared::state`). Session-only —
         /// like VSTi params it never enters config or project saves.
         state: Option<Vec<u8>>,
         /// v62: last known VST2 factory program (persisted). The live
@@ -7406,9 +7407,9 @@ impl App {
     }
 
     /// v0.12: open a hosted plugin's own editor window, generation-aware.
-    /// VST2 embeds the LIVE instance (dispatcher handle); VST3 hosts a
-    /// shadow editor instance on the same control thread — see
-    /// `RtStageEntry::open_vst3_editor`. Both return the same handle type,
+    /// Every generation attaches to the SOUNDING instance (VST2 dispatcher
+    /// handle; VST3 controller handle since v1530, see
+    /// `RtStageEntry::open_vst3_editor`). All return the same handle type,
     /// so reaping and toggling never care which generation is behind.
     fn plugin_window_open(
         &mut self,
@@ -7447,7 +7448,7 @@ impl App {
             )
         } else if entry.kind() == crate::vsthost::VstKind::Clap {
             // v259 (card t_de9809a4): CLAP editors on the SOUNDING instance
-            // (the spec hosts the gui on it — no shadow). `has_editor()`
+            // (the spec hosts the gui on it). `has_editor()`
             // already gates on clap.gui + the embedded windowing api, so
             // reaching here means the plugin truly has a native window;
             // a refused handshake still falls back honestly upstream.
@@ -13700,11 +13701,19 @@ impl App {
         // chunk. A negative program index means no saved program.
         let program = (self.track_synth_program[t] >= 0).then_some(self.track_synth_program[t]);
         let patch = match self.track_synth_state[t].clone() {
-            Some(chunk) => Some(crate::vsthost::VstPatch {
-                chunk,
-                params: std::mem::take(&mut self.synth_patch_params[t]),
-                program,
-            }),
+            Some(chunk) => {
+                let mut params = std::mem::take(&mut self.synth_patch_params[t]);
+                // v1530: the editor edits the sounding instance, so knobs
+                // may have moved since the window closed: the live cells win.
+                if let Some(SynthHandle::Vst(e)) = self.track_synth_inst[t].as_deref() {
+                    for (id, v) in &mut params {
+                        if let Some(k) = e.descs().iter().position(|d| d.id == *id) {
+                            *v = e.params().get(k);
+                        }
+                    }
+                }
+                Some(crate::vsthost::VstPatch { chunk, params, program })
+            }
             None if program.is_some() => Some(crate::vsthost::VstPatch {
                 chunk: Vec::new(),
                 params: Vec::new(),
@@ -23745,6 +23754,7 @@ impl App {
             self.status = "track template: type a name first".into();
             return;
         }
+        let note = self.refresh_open_editor_patches();
         let tpl = crate::config::TrackTemplateSave {
             synth: self.track_synth[t].clone().filter(|s| !s.is_empty()),
             synth_params: self.track_synth_params[t].clone(),
@@ -23759,7 +23769,7 @@ impl App {
         };
         let res = Self::track_template_store().write_json(&name, &tpl);
         self.status = match res {
-            Ok(nm) => format!("track template saved: {nm}"),
+            Ok(nm) => format!("track template saved: {nm}{note}"),
             Err(e) => format!("track template save failed: {e}"),
         };
     }
@@ -26254,89 +26264,46 @@ impl App {
     }
 
     fn harvest_chain_state(&mut self, t: usize, r: usize, w: &mut crate::vstedit::EditorWindow) {
-        // v22: while the editor was open the persistence tick already
-        // mirrored this chunk into `row.state` continuously; what remains
-        // here is the very last harvest plus triggering the rebuild.
-        // v23: the harvest is a full PATCH (chunk + shadow parameter
-        // values) — chunk-only rebuilds reverted every knob move on the
-        // vendors whose chunk omits normalized values (KR-106 et al.).
+        // v22: the persistence tick mirrored the chunk into `row.state`
+        // while the window was open; this is the very last harvest.
+        // v1530: the window belonged to the SOUNDING instance, so there is
+        // nothing to rebuild: persist what it holds.
         let Some(patch) = w.take_patch() else { return };
-        let sr = self.sample_rate.max(1);
-        {
-            let Some(row) = self.fx_rows.get_mut(t).and_then(|rows| rows.get_mut(r)) else {
-                return;
-            };
-            let ChainRow::Vst {
-                path,
-                kind,
-                plugin_id,
-                name,
-                entry,
-                open_rx,
-                state,
-                params,
-                ..
-            } = row
-            else {
-                return;
-            };
-            if patch.chunk.is_empty() {
-                // A refused shadow has no chunk to apply. Its edits are
-                // already in the live cells, including edits made since
-                // the last persistence tick. Keep this instance and state.
-                if let Some(e) = entry {
-                    *params = (0..e.descs().len()).map(|k| e.params().get(k)).collect();
-                    self.save_config();
-                }
-                return;
-            }
-            *state = Some(patch.chunk.clone());
-            if entry.is_some() || open_rx.is_some() {
-                // Cells re-seed from the chunk (saved=None), so the patch's
-                // own parameter values win over the stale config snapshot.
-                *entry = None;
-                *open_rx = Some(crate::vsthost::open_async_pid(
-                    std::path::Path::new(path),
-                    *kind,
-                    plugin_id.as_deref(),
-                    sr,
-                    None,
-                    Some(&patch),
-                ));
-                self.vst_note = format!("{name}: applying preset\u{2026}");
-            }
+        let Some(ChainRow::Vst {
+            entry,
+            state,
+            params,
+            ..
+        }) = self.fx_rows.get_mut(t).and_then(|rows| rows.get_mut(r))
+        else {
+            return;
+        };
+        if !patch.chunk.is_empty() {
+            *state = Some(patch.chunk);
         }
-        self.rebuild_fx(t);
+        if let Some(e) = entry {
+            *params = (0..e.descs().len()).map(|k| e.params().get(k)).collect();
+        }
+        self.save_config();
     }
 
-    /// Synth-binding twin of [`App::harvest_chain_state`]: rebuild the
-    /// binding synchronously from the harvested chunk (opening a synth
-    /// binding always paid this cost; the next note already sounds new).
+    /// Synth-binding twin of [`App::harvest_chain_state`].
     fn harvest_synth_state(&mut self, t: usize, w: &mut crate::vstedit::EditorWindow) {
-        // v23: full patch (chunk + parameter values). `rebuild_track_synth`
-        // applies the chunk first and the values second, so plugins whose
-        // chunk omits normalized params keep the knobs the window moved.
+        // v23: full patch (chunk + parameter values). A LATER rebuild of
+        // this binding applies the chunk first and the values second, so
+        // plugins whose chunk omits normalized params keep their knobs.
         let Some(patch) = w.take_patch() else { return };
-        if patch.chunk.is_empty() {
-            // Parameter-only fallback: persist the live cells without
-            // discarding the sounding instance or replacing its chunk.
-            if let Some(SynthHandle::Vst(e)) = self.track_synth_inst[t].as_deref() {
-                self.track_synth_params[t] = (0..e.descs().len()).map(|k| e.params().get(k)).collect();
-                self.save_config();
-            }
-            return;
+        if !patch.chunk.is_empty() {
+            self.synth_patch_params[t] = patch.params;
+            self.track_synth_state[t] = Some(patch.chunk);
         }
-        self.synth_patch_params[t] = patch.params;
-        self.track_synth_state[t] = Some(patch.chunk);
-        // v33: deliberately SYNCHRONOUS — the next note after an editor
-        // close must already sound like the patch just picked (the plugin
-        // is warm; this open is the fast path).
-        if self.rebuild_track_synth_sync(t) {
-            self.status = format!("{}: preset applied", self.trk_phrase(t));
+        if let Some(SynthHandle::Vst(e)) = self.track_synth_inst[t].as_deref() {
+            self.track_synth_params[t] = (0..e.descs().len()).map(|k| e.params().get(k)).collect();
         }
-        // v22: persist the freshly harvested patch immediately (the tick
-        // also saves while open; this closes the final-instant gap).
+        // v22: persist the freshly harvested patch immediately.
         self.save_config();
+        // v46: poly voice copies follow the values the window left.
+        self.refresh_poly_voices(t);
     }
 
     /// The GUI-side half of a transport flip — ONE home for `Evt::Transport`
@@ -27388,6 +27355,7 @@ impl App {
                 self.rekey_path_state(|k| (k == old_key).then(|| n.clone()));
             }
         }
+        let note = self.refresh_open_editor_patches();
         let pr = self.build_project(name.to_string());
         let pth = project::project_path(&dir, name);
         match project::save(&pth, &pr) {
@@ -27395,7 +27363,7 @@ impl App {
                 self.proj_name = name.to_string();
                 self.show_save_prompt = false;
                 self.status = format!(
-                    "saved project \u{201c}{name}\u{201d} \u{b7} {}",
+                    "saved project \u{201c}{name}\u{201d} \u{b7} {}{note}",
                     pth.display()
                 );
             }
