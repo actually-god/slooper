@@ -62,6 +62,17 @@ greyed-out scan entry instead of a crash. Legacy plugins reporting a VST
 API version below 2.4 (VST 1.0/2.0 era) are accepted by the vendored loader
 (vendored vst2 patch #4, see `vendor/vst2/VENDOR-NOTES.md`).
 
+**Analog Lab V loads but stays silent (Linux, yabridge VST2).** Play a MIDI
+clip on the instrument’s track. If you hear the clip but not the preview
+inside the plugin editor, the silence is limited to the editor. If the clip
+is silent too, check both of these in the **same Wine prefix** that yabridge
+uses for the plugin:
+
+- In Wine Task Manager, look for `ArturiaSoftwareCenterAgent.exe` under
+  **Processes** while the plugin is loaded. Without this licensing agent,
+  you may still be able to browse presets but hear no sound.
+- In Arturia Software Center, check that Analog Lab V is activated.
+
 ### Windows (native plugins — no yabridge, no Wine)
 
 On Windows the `.dll`s ARE the native format: slooper scans them directly,

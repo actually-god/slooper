@@ -95442,7 +95442,7 @@ mod tests {
         for needle in [
             "((gw / BAR_PITCH).floor() as usize).max(1).min(1024)",
             "let j = ((xc / pitch).floor() as usize).min(n_bars - 1);",
-            "(api.rect_filled)(c, x0, gy + gph - h, bar_w, h, r, g, b, 0.45);",
+            "(api.line)(c, x, gy + gph - h, x, gy + gph, bar_w, r, g, b, 0.45);",
         ] {
             assert!(src.contains(needle), "EQ bar-law site missing: {needle}");
         }
