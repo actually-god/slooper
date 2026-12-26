@@ -3198,9 +3198,11 @@ impl Engine {
                 self.aud_gen.fetch_add(1, Ordering::SeqCst);
             }
         }
+        // Idle first: the RT must not report this pool drained, or the UI
+        // would retire it and cut the tail.
+        self.aud_on.store(false, Ordering::Relaxed);
         self.aud_rel
             .store(self.aud_vid.load(Ordering::Relaxed), Ordering::SeqCst);
-        self.aud_on.store(false, Ordering::Relaxed);
     }
 
     pub fn audition_active(&self) -> bool {
