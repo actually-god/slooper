@@ -1813,6 +1813,11 @@ pub fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
 }
 
 impl Config {
+    /// The saved light/dark variant. One rule for the app and the intro.
+    pub(crate) fn light_theme(&self) -> bool {
+        self.theme.trim().eq_ignore_ascii_case("light")
+    }
+
     /// `paths::config_dir()/config.json` — `$XDG_CONFIG_HOME/slooper/`
     /// (or `~/.config/...`) on Linux, `%APPDATA%\slooper\` on Windows
     /// (WINDOWS-PORT W2; resolution lives in [`crate::paths`]).
