@@ -341,7 +341,21 @@ static tresult ec_setParamNormalized(void* s, ParamID id, ParamValue v) {
     return kResultFalse;
 }
 static tresult ec_setComponentHandler(void* s, void* h) { (void)s; (void)h; return kResultOk; }
+#ifdef SLOOPER_FIXTURE_VIEW
+/* v1540 variant: offers a view (the host only releases it) and counts how
+ * often the host builds a component or a view. */
+static int32_t g_creates = 0;
+static int32_t g_views = 0;
+static tresult view_qi(void* s, const uint8_t iid[16], void** obj) { (void)s; (void)iid; if (obj) *obj = 0; return kNoInterface; }
+static uint32_t view_ref(void* s) { (void)s; return 1; }
+static const void* VT_VIEW[3] = { (void*)view_qi, (void*)view_ref, (void*)view_ref };
+static Slot g_view = { VT_VIEW, 0 };
+static void* ec_createView(void* s, const char* name) { (void)s; (void)name; g_views++; return (void*)&g_view; }
+FX_API int32_t FixtureCreateCount(void) { return g_creates; }
+FX_API int32_t FixtureViewCount(void) { return g_views; }
+#else
 static void* ec_createView(void* s, const char* name) { (void)s; (void)name; return 0; }
+#endif
 
 /* ---- IUnitInfo ---- */
 static int32_t ui_getUnitCount(void* s) { (void)s; return 2; }
@@ -503,6 +517,9 @@ static tresult fac_createInstance(void* s, const char* cid, const char* iid, voi
     if (memcmp(cid, CLASS_UID, 16) != 0) return kResultFalse;
     Fixture* f = (Fixture*)calloc(1, sizeof(Fixture));
     if (!f) return kResultFalse;
+#ifdef SLOOPER_FIXTURE_VIEW
+    g_creates++;
+#endif
     f->refs = 1; f->program = 0; f->level = 0.5; f->sample_rate = 44100.0;
     f->comp.vt = VT_COMP; f->comp.self = f;
     f->ap.vt = VT_AP; f->ap.self = f;

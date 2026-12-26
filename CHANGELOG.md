@@ -164,6 +164,10 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **VST3 plugins open faster.** Each open loaded the plugin a second time to
+  read its name and type, and built a throwaway editor view; a plugin that has
+  an editor is now asked only on its first open. The time the plugin spends
+  creating itself is unchanged.
 - **The master spectrum readout stays while you hold the button.** The
   frequency and level readout vanished after about a second, or as soon as the
   pointer moved. It now follows the pointer until you let go.
