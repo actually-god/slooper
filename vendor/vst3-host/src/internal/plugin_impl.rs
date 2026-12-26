@@ -736,16 +736,16 @@ pub struct PluginImpl {
     #[cfg(target_os = "linux")]
     run_loop: Arc<Mutex<RunLoopRegistry>>,
 
-    // VST3 module handle (kept alive). Declared after every plugin-side COM reference above so
-    // those are released while the module's vtables still exist, and before `_host_app` below.
-    _module: Box<dyn VstModule>,
+    // SLOOPER PATCH (v1580): once loaded, a module is never exited or unloaded, not even after
+    // a failed load. Unloading a library that carries its own language runtime corrupts the
+    // heap (docs/AGENT-GUIDE.md, invariant 2), and `ModuleExit` only announces an unload.
+    _module: std::mem::ManuallyDrop<Box<dyn VstModule>>,
 
-    // Host application context passed to initialize() — kept alive for the plugin's lifetime
-    // because the plugin may retain a reference to it. It has to outlive `_module`: the SDK's
+    // Host application context passed to initialize(). The SDK's
     // `CPluginFactory::setHostContext` parks this pointer in a module-global (`gPluginContext`)
-    // without an addRef, and module teardown — static destructors, `DeinitModule` — still reads
-    // it. Rust drops fields in declaration order, so this one is declared last.
-    _host_app: ComWrapper<HostApplication>,
+    // without an addRef, and other instances or static destructors may still read it.
+    // SLOOPER PATCH (v1580): the module now stays loaded, so this has to as well.
+    _host_app: std::mem::ManuallyDrop<ComWrapper<HostApplication>>,
 
     // Thread which initialized the component/controller. Lifecycle-sensitive restart handling
     // and controller cache refresh must return to this thread.
@@ -1741,12 +1741,10 @@ impl PluginImpl {
             log::info!("=== PLUGIN LOADING START ===");
             log::info!("Loading plugin from: {}", path.display());
 
-            // Load the VST3 module using platform-specific loader. Declared first so it drops
-            // LAST: everything below lives in the module's address space, and the COM teardown
-            // (whether via `InitializedComponent` or `Drop for PluginImpl`) must complete before
-            // the module unmaps.
+            // Load the VST3 module using platform-specific loader. SLOOPER PATCH (v1580): kept
+            // loaded for good, see `PluginImpl::_module`.
             log::debug!("Step 1: Loading VST3 module...");
-            let module = load_module(path)?;
+            let module = std::mem::ManuallyDrop::new(load_module(path)?);
             log::debug!("VST3 module loaded successfully");
 
             // Get factory from module
@@ -1767,7 +1765,7 @@ impl PluginImpl {
 
             // Factory3 must receive the host context before any class is instantiated. Keep the
             // same context alive for the complete component/controller lifetime.
-            let host_app = create_host_application();
+            let host_app = std::mem::ManuallyDrop::new(create_host_application());
             let host_ctx = host_app.to_com_ptr::<IHostApplication>();
             let context = host_ctx
                 .as_ref()

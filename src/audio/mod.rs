@@ -1576,10 +1576,10 @@ pub struct Engine {
     track_poly: [AtomicU8; MAX_LOOPS],
     default_synth: std::sync::Mutex<Option<Arc<SynthHandle>>>,
     /// Chain reaper: a chain swap displaces VST slots; the displaced entries
-    /// are *held* in `vst_held` instead of dropping where the swap happened:
-    /// plugin destructors (and the VST3 COM teardown the runner hands off)
-    /// must run on the creating (UI) thread. The UI drains held entries once
-    /// the audio chain cache has caught up (`vst_gen` == `vst_refreshed`).
+    /// are *held* in `vst_held` instead of dropping where the swap happened.
+    /// The UI drains held entries once the audio chain cache has caught up
+    /// (`vst_gen` == `vst_refreshed`). Their destructors run on the vst2-gui
+    /// thread wherever that drop happens (`vsthost::Teardown`).
     vsts_gen: AtomicU64,
     vst_refreshed: AtomicU64,
     vst_held: std::sync::Mutex<Vec<Arc<dyn crate::vsthost::StageEntry>>>,
@@ -2596,9 +2596,8 @@ impl Engine {
     }
 
     /// Replace track `i`'s live effect chain (manager thread). Any VST slot
-    /// displaced by the swap is held for UI-thread teardown (see
-    /// [`Self::drain_vst_held`]) so plugin destructors never run where they
-    /// could race the audio cache swap.
+    /// displaced by the swap is held until the audio thread has let go of it
+    /// (see [`Self::drain_vst_held`]).
     pub fn set_track_fx(&self, i: usize, chain: TrackFx) {
         let mut t = self.fx.lock().unwrap();
         if let Some(old) = t.get(i) {

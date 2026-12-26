@@ -29184,17 +29184,11 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
 
-        // Late VST releases: plugins replaced or removed since the last
-        // tick drop here, so destructors (and the VST3 teardown the runner
-        // hands off) run on the creating thread, never the audio thread.
-        for e in self.backend.engine.drain_vst_held() {
-            // v42: plugin destructors dispatch teardown INTO the library
-            // (effClose / VST3 release) — a dying bridge can throw there.
-            // Parked entry or not, the drop must not take the app down.
-            if let Err(err) = crate::ffiguard::guarded(move || drop(e)) {
-                eprintln!("[slooper] plugin destructor threw (ignored): {err}");
-            }
-        }
+        // Late plugin releases: chain plugins replaced or removed since the
+        // last tick. Dropping an entry only retires it; the vst2-gui thread
+        // runs the destructor (`vsthost::Teardown`), so a slow one never
+        // blocks this frame.
+        drop(self.backend.engine.drain_vst_held());
 
         // v42: a plugin whose C++ throw got caught by the firewall is now
         // parked (RT thread bypassed it — it cannot show UI). Surface it
