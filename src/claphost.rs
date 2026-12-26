@@ -2133,10 +2133,17 @@ struct RtState {
     /// indexing audio_inputs[k] for k >= count read past the host's array =
     /// UB). Sized ONCE at open, never reallocated: entry 0 = the main feed,
     /// entry 1 = the SC feed when the canonical v261 topology was detected,
-    /// every deeper declared port stays the zero-channel null-data silent
-    /// buffer it was initialized to. RT-allocation-free: process_block only
-    /// rewrites entries 0/1 in place.
+    /// every other declared port is silence at its DECLARED channel count
+    /// (v1570). RT-allocation-free: process_block only rewrites entries 0/1
+    /// in place.
     in_ports_arr: Vec<ffi::ClapAudioBuffer>,
+    /// v1570 (card t_122b9557): the one zero block every unfed input channel
+    /// points at, and the pointer table (as wide as the widest declared
+    /// port) every unfed port shares. The host never sums inputs, so one
+    /// block serves any topology. Re-zeroed before each process call: a
+    /// plugin that scribbles on its inputs must not hear itself next block.
+    silence: Vec<f32>,
+    silent_chans: Vec<*mut f32>,
 
     out_buf: ffi::ClapAudioBuffer,
     /// v1023 (card t_18c8b380): the per-block output-port array the process
@@ -2221,6 +2228,46 @@ const EV_POOL_CAP: usize = 2 * 1024;
 /// v750: initial capacity of the queued/due MIDI vectors (RT-alloc-free
 /// first event block; same watermark as the VST twin's `MIDI_PREALLOC`).
 const CLAP_MIDI_PREALLOC: usize = 256;
+
+/// v1570: input layouts past these bounds are refused at open instead of
+/// being presented wrongly. 64 ports is also what `audio_ports_signature`
+/// covers; 256 channels is far past any real bus (7th-order ambisonics = 64).
+const MAX_IN_PORTS: u32 = 64;
+const MAX_IN_CHANNELS: u32 = 256;
+
+/// v1570: the declared channel count of every input port, read once at open.
+/// `None` = the plugin declared the port but could not describe it.
+///
+/// # Safety
+/// `ports_ext` must be the live audio-ports extension of `plugin`, called on
+/// the plugin main thread.
+unsafe fn declared_input_channels(
+    plugin: *const ffi::ClapPlugin,
+    ports_ext: *const ffi::ClapPluginAudioPorts,
+) -> Result<Vec<Option<u32>>, String> {
+    let n = unsafe { ((*ports_ext).count)(plugin, true) };
+    if n > MAX_IN_PORTS {
+        return Err(format!(
+            "CLAP plugin declares {n} audio input ports (at most {MAX_IN_PORTS} supported)"
+        ));
+    }
+    let mut out = Vec::with_capacity(n as usize);
+    for k in 0..n {
+        let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
+        if !unsafe { ((*ports_ext).get)(plugin, k, true, &mut info) } {
+            out.push(None);
+            continue;
+        }
+        if info.channel_count > MAX_IN_CHANNELS {
+            return Err(format!(
+                "CLAP audio input port {k} declares {} channels (at most {MAX_IN_CHANNELS} supported)",
+                info.channel_count
+            ));
+        }
+        out.push(Some(info.channel_count));
+    }
+    Ok(out)
+}
 
 // =========================================================== the entry ====
 
@@ -2666,10 +2713,13 @@ impl ClapStageEntry {
         // ports — and a 3+-port plugin indexing audio_inputs[k] for a
         // declared port k >= count read past the host's array = UB). Entry
         // 0 = the main feed, entry 1 = the side-chain feed when the
-        // canonical v261 topology was detected at open, every deeper
-        // declared port stays the zero-channel null-data silent buffer it
-        // was initialized to. Nothing allocates per block: only entries
-        // 0/1 are rewritten, in place, from buffers that live in RtState.
+        // canonical v261 topology was detected at open, every other
+        // declared port is silence at its declared channel count (v1570: a
+        // zero-channel entry is not a silent port — DPF plugins skip it and
+        // then read the missing channels; the full Cardinal segfaulted).
+        // Nothing allocates per block: only entries 0/1 are rewritten, in
+        // place, from buffers that live in RtState.
+        s.silence.fill(0.0);
         let ib = &s.in_buf;
         if !s.in_ports_arr.is_empty() {
             s.in_ports_arr[0] = ffi::ClapAudioBuffer {
@@ -3600,9 +3650,10 @@ fn open_inner(
     // main flag at 0) stays unfed: guessing port order would misroute audio.
     // v1021 (card t_ce8d56d8): "unfed" is now literal — the process call
     // still presents an entry for EVERY declared input port (count ==
-    // declared, as process.h requires); the unfed ones are zero-channel
-    // null-data silent buffers. Pre-v1021 the count itself lied (1-2, the
-    // fed ports), which a port-indexing plugin reads as UB.
+    // declared, as process.h requires); the unfed ones carry silence at
+    // their declared channel count (v1570). Pre-v1021 the count itself lied
+    // (1-2, the fed ports), which a port-indexing plugin reads as UB.
+    let mut in_channels: Vec<Option<u32>> = Vec::new();
     let mut sc_channels = 0usize;
     let mut out_channels = 2u32;
     // v1023 (card t_18c8b380): the DECLARED output-port count and the
@@ -3616,7 +3667,8 @@ fn open_inner(
     let mut out_ports_declared = 0u32;
     let mut out_extra_chans: Vec<u32> = Vec::new();
     if !ports_ext.is_null() {
-        in_ports = unsafe { ((*ports_ext).count)(plugin, true) };
+        in_channels = unsafe { declared_input_channels(plugin, ports_ext) }?;
+        in_ports = in_channels.len() as u32;
         if in_ports == 2 {
             let mut info: ffi::ClapAudioPortInfo = unsafe { std::mem::zeroed() };
             let main_at_0 = unsafe { ((*ports_ext).get)(plugin, 0, true, &mut info) }
@@ -3625,7 +3677,9 @@ fn open_inner(
                 && unsafe { ((*ports_ext).get)(plugin, 1, true, &mut info) }
                 && (info.flags & ffi::CLAP_AUDIO_PORT_IS_MAIN) == 0
             {
-                sc_channels = info.channel_count.clamp(1, 2) as usize;
+                // v1570: the declared width, not a stereo clamp (a wider
+                // port would read past the pointer table).
+                sc_channels = in_channels[1].unwrap_or(0) as usize;
             }
         }
         let nout = unsafe { ((*ports_ext).count)(plugin, false) };
@@ -3763,19 +3817,11 @@ fn open_inner(
         sc_data: vec![0.0; VST_BLOCK],
         sc_chans: Vec::new(),
         sc_channels,
-        // v1021: one silent entry per DECLARED input port (process.h:
-        // audio_inputs_count == audio-ports->count(true)); process_block
-        // rewrites entries 0/1 per block, the rest stay silent. Sized once
-        // here — the RT thread never grows or reallocates it.
-        in_ports_arr: (0..in_ports)
-            .map(|_| ffi::ClapAudioBuffer {
-                data32: std::ptr::null_mut(),
-                data64: std::ptr::null_mut(),
-                channel_count: 0,
-                latency: 0,
-                constant_mask: 0,
-            })
-            .collect(),
+        // v1021/v1570: wired post-Arc below (one entry per DECLARED input
+        // port; the entries point into `silent_chans`).
+        in_ports_arr: Vec::new(),
+        silence: vec![0.0; VST_BLOCK],
+        silent_chans: Vec::new(),
 
         out_buf: ffi::ClapAudioBuffer {
             data32: std::ptr::null_mut(),
@@ -3853,9 +3899,32 @@ fn open_inner(
         // Mono pipeline: feed the plugin a stereo buffer (L=R) when it
         // declares an input port; take L back out.
         s.in_chans = vec![s.stage_l.as_mut_ptr(), s.stage_r.as_mut_ptr()];
+        // v1570 (card t_122b9557): present every input port at its DECLARED
+        // channel count. A port the plugin cannot describe gets stereo.
+        let widest = in_channels.iter().map(|c| c.unwrap_or(2)).max().unwrap_or(0).max(2);
+        s.silent_chans = vec![s.silence.as_mut_ptr(); widest as usize];
+        let silent_table = s.silent_chans.as_mut_ptr();
+        s.in_ports_arr = in_channels
+            .iter()
+            .map(|c| ffi::ClapAudioBuffer {
+                data32: silent_table,
+                data64: std::ptr::null_mut(),
+                channel_count: c.unwrap_or(2),
+                latency: 0,
+                constant_mask: 0,
+            })
+            .collect();
+        // The main port: L/R in the first two channels, silence in any
+        // further one, L only for a mono port. (0 declared = the historic
+        // stereo feed.)
+        if let Some(&Some(main)) = in_channels.first() {
+            if main > 0 {
+                s.in_chans.resize(main as usize, s.silence.as_mut_ptr());
+            }
+        }
         s.out_chans = vec![s.stage_ol.as_mut_ptr(), s.stage_or.as_mut_ptr()];
         s.in_buf.data32 = s.in_chans.as_mut_ptr();
-        s.in_buf.channel_count = 2;
+        s.in_buf.channel_count = s.in_chans.len() as u32;
         if s.sc_channels > 0 {
             // v261: every SC channel points at the one staged key
             // buffer (read-only duplication; see RtState::sc_data).
@@ -3880,8 +3949,7 @@ fn open_inner(
         // the caller still drains stage_ol). Every extra declared port gets
         // a pre-sized ZERO-FILLED buffer: the plugin WRITES its outputs, so
         // a null-data descriptor would segfault every descriptor-trusting
-        // plugin (the v1021 INPUT side could present null-data because the
-        // plugin only READS there). Ports whose declared info was
+        // plugin. Ports whose declared info was
         // unreadable (get() failed -> chans 0) or that exceed the 256 KiB
         // staging budget stay null-data: a plugin that
         // cannot describe its port cannot be staged for. The host drains
@@ -4223,6 +4291,9 @@ impl std::fmt::Debug for GuiCtl {
 }
 
 // ================================================================= tests =
+
+#[cfg(test)]
+mod v1570_input_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -4670,9 +4741,10 @@ pub(crate) mod tests {
     /// (1-2), so a plugin indexing audio_inputs[k] for a declared port
     /// k >= count read past the host's array (UB). The 3-input fixture
     /// records what the host actually presented: count == 3, the main port
-    /// still fed sample-exactly, and BOTH extra ports presented as
-    /// zero-channel null-data silent buffers (the v1021 contract; the -1
-    /// sentinels make a never-observed fixture fail instead of pass).
+    /// still fed sample-exactly, and NEITHER extra port presented as the
+    /// zero-channel null-data entry v1021 used (v1570: that crashed the full
+    /// Cardinal; channel counts and silence are pinned by the v1570 set).
+    /// The -1 sentinels make a never-observed fixture fail instead of pass.
     #[test]
     fn v1021_clap_audio_inputs_count_matches_declared_ports() {
         let p = v1021_fixture();
@@ -4702,8 +4774,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             e.plug_value(11),
-            Some(2.0),
-            "both extra ports presented zero-channel null-data silent"
+            Some(0.0),
+            "no declared port presented as a zero-channel null-data entry"
         );
     }
 
