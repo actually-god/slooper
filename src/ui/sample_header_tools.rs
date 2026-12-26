@@ -635,11 +635,11 @@ fn adsr_popup(ui: &mut Ui, ed: &mut SampleEdit, data: &[f32], sample_rate: u32, 
     Popup::menu(&r)
         .id(r.id.with(key))
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
+        .show(crate::kit::scrolled(|ui| {
             let (attack, release) = super::se_auto_env(data, sample_rate.max(48_000) as f64, ed);
             sample_envelope_controls::ads(ui, ed, attack);
             sample_envelope_controls::release(ui, ed, release);
-        });
+        }));
     if *ed != before {
         r.mark_changed();
     }
@@ -655,7 +655,7 @@ pub(super) fn picker(app: &mut App, anchor: &Response, right_clicked: bool) {
         .id(egui::Id::new("sample_header_tool_picker"))
         .open_memory(open)
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show(|ui| {
+        .show(crate::kit::scrolled(|ui| {
             crate::kit::caption(ui, "sample tools", false);
             for tool in TOOLS {
                 let mut on = is_enabled(app, tool.id);
@@ -681,7 +681,7 @@ pub(super) fn picker(app: &mut App, anchor: &Response, right_clicked: bool) {
                     );
                 }
             }
-        });
+        }));
 }
 
 #[test]

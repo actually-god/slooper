@@ -9,8 +9,11 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 ### Added
 
 - **Loading intro.** The wireframe sloop takes shape in the main window
-  while samples and scripts load. Click or press a key to skip the 3.7-second
-  animation. If loading takes longer, the finished sloop stays on screen.
+  on your theme's window background while samples and scripts load. Click or
+  press a key to skip the 3.7-second animation. If loading takes longer, the
+  finished sloop stays on screen. The first launch always plays it in full;
+  after that, **Settings ▸ GUI ▸ intro animation** switches it on (the
+  default) or off.
 - **Application icon.** A wireframe sloop on a transparent background replaces
   the plain slate square, with a simplified version at small sizes on Windows and
   in the Linux packages.
@@ -161,6 +164,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 
 ### Fixed
 
+- **The master spectrum readout stays while you hold the button.** The
+  frequency and level readout vanished after about a second, or as soon as the
+  pointer moved. It now follows the pointer until you let go.
+- **Long pop-up menus scroll.** A menu or submenu taller than the window, such
+  as **move to** with many folders, now stays on screen and gets a scrollbar.
+- **No more dark gaps in the Parametric EQ spectrum.** On a graph wider than
+  720 px, every few bars stayed empty. Those bars now read between the
+  neighbouring analyser bands.
 - **The bar.beat position follows time sections.** After a section with its own
   tempo or time signature, the top-bar readout kept counting in the first
   section's grid and disagreed with the ruler. MCP `transport.get` and the
