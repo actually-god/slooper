@@ -52,7 +52,7 @@ fn v1640_route(tag: &str, route: Vec<usize>) {
         assert_eq!(v1640_voices(app), want, "{tag}: {what} ({})", app.status);
     };
     // Press at the first row, visit the rest with the button held, release.
-    let mut gesture = |app: &mut App, x: f32, rows: &[i32], vel: u8, what: &str| {
+    let gesture = |app: &mut App, x: f32, rows: &[i32], vel: u8, what: &str| {
         let p = at(x, rows[0]);
         frame(app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
         check(app, rows[0] as u8, vel, what);
