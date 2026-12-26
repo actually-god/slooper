@@ -20871,4 +20871,29 @@ mod v1530_tests {
         preview.open.store(false, Ordering::Relaxed);
         assert_eq!(peak(), 0.0, "closing the window idles the chain again");
     }
+
+    /// The same for an instrument window: the live instance is heard with
+    /// the transport stopped, also when a poly track's copies carry the notes.
+    #[test]
+    fn v1530_open_instrument_window_is_heard_on_mono_and_poly_tracks() {
+        let preview = |open| Arc::new(Preview { open: AtomicBool::new(open) });
+        for poly in [false, true] {
+            let e = Engine::new();
+            let live = preview(true);
+            e.set_track_synth(0, Some(Arc::new(SynthHandle::Vst(live))));
+            if poly {
+                let copy = Arc::new(SynthHandle::Vst(preview(false)));
+                e.set_track_poly(0, true, vec![Some(copy)]);
+            }
+            let mut p = v117_proc(&e);
+            v117_run_blocks(&mut p, 256, 256);
+            let peak = v117_run_blocks(&mut p, 256, 256)
+                .iter()
+                .fold(0.0f32, |m, v| m.max(v.abs()));
+            // Both fixtures render a constant: the copy alone on a poly
+            // track, plus the live instance behind the window.
+            let want = if poly { 0.4 } else { 0.2 };
+            assert!(peak > want, "poly={poly}: live instance heard, peak {peak}");
+        }
+    }
 }

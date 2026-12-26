@@ -2093,7 +2093,9 @@ impl Editor3 {
                 self.harvest.mark_edit();
             }
         }
-        if !self.harvest.is_changed() {
+        // A window the user could see is harvested even without a reported
+        // edit: a file or preset loaded inside the plugin often reports none.
+        if !(self.harvest.is_changed() || self.shared.painted.load(Ordering::SeqCst)) {
             return;
         }
         if let Some(p) = self.plugin.as_mut() {

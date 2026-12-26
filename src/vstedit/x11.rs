@@ -1926,7 +1926,9 @@ impl Editor3 {
                 self.harvest.mark_edit();
             }
         }
-        if !self.harvest.is_changed() {
+        // A window the user could see is harvested even without a reported
+        // edit: a file or preset loaded inside the plugin often reports none.
+        if !(self.harvest.is_changed() || self.shared.painted.load(Ordering::SeqCst)) {
             return;
         }
         if let Some(p) = self.plugin.as_mut() {
@@ -2875,6 +2877,15 @@ mod tests {
         let rt = sounding.as_any().downcast_ref::<RtStageEntry>().unwrap();
         assert_eq!(bank(&rt.save_state().unwrap()), 42, "the window left the bank alone");
         assert_eq!(rt.chunk(), Some(patch.chunk), "a reopen or save sees the harvested state");
+
+        // A state change the plugin never reports is still saved on close.
+        rt.set_chunk(None);
+        let mut editor = sounding.open_vst3_editor(48_000, "v970 quiet").expect("editor queued");
+        assert!(wait_until(Duration::from_secs(4), &|| editor.painted()));
+        editor.close();
+        let patch = editor.take_patch().expect("an untouched window still saves the state");
+        assert!(patch.params.is_empty(), "no parameter was edited");
+        assert_eq!(bank(&patch.chunk), 42);
     }
 
     /// v1530 (card t_1f167fa5): a preview control inside a VST3 window must

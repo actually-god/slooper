@@ -313,9 +313,8 @@ this project (v10.2):
   heard on that track, also with the transport stopped (mute and solo still
   apply). Knob moves the plugin reports (`IComponentHandler::performEdit`)
   reach the same parameter cells the sliders and automation write, and
-  closing the window keeps the instance as it is: no rebuild. One direction
-  is open-loop: automation or slider moves update the SOUND but do not move
-  knobs inside an already-open VST3 window (close and reopen to see them).
+  closing the window keeps the instance as it is: no rebuild. Slider and
+  automation moves are shown in the open window too.
   The window lives on the shared plugin GUI thread inside the same
   verified-paint X11 container as VST2 editors: refused editors never
   leave a blank panel, WM close always retires the window.

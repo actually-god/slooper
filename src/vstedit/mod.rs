@@ -1666,7 +1666,7 @@ mod harvest_gate_tests {
         for needle in [
             concat!("if self.harvest", ".due() {"),
             concat!("self.harvest", ".commit();"),
-            concat!("if !self.harvest", ".is_changed() {"),
+            concat!("if !(self.harvest", ".is_changed() || self.shared.painted"),
         ] {
             assert!(code.contains(needle), "{os}: harvest wiring lost `{needle}`");
         }
