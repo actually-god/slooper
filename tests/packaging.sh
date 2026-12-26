@@ -6,26 +6,26 @@
 # package name that only exists in some distros' repos (a bare `libjack`
 # package does not exist on CachyOS; JACK comes from pipewire-jack there).
 #
-# The PKGBUILD itself lives in the AUR package repo (not in this source
-# repo), so point the script at your AUR checkout:
+# Checks the in-repo packaging/aur/PKGBUILD by default. The AUR package repo
+# holds the same recipe with a real checksum; set PKGBUILD_PATH to check it.
 #
 # Usage:
-#   PKGBUILD_PATH=~/aur/slooper/PKGBUILD ./tests/packaging.sh
-#                                 fast checks: syntax, metadata, files, deps
-#   ... ./tests/packaging.sh --full
+#   ./tests/packaging.sh          fast checks: syntax, metadata, files, deps
+#   ./tests/packaging.sh --full
 #                                 additionally build the package in a sandbox
 #                                 and verify its contents (takes ~2 min)
-#   (PKGBUILD_PATH defaults to ./PKGBUILD for ad-hoc copies)
+#   PKGBUILD_PATH=~/aur/slooper/PKGBUILD ./tests/packaging.sh
+#                                 check another copy, e.g. an AUR checkout
 #
 # Exits non-zero if any check fails.
 
 set -u
 cd "$(dirname "$0")/.."
 
-PKG="${PKGBUILD_PATH:-PKGBUILD}"
+PKG="${PKGBUILD_PATH:-packaging/aur/PKGBUILD}"
 if [ ! -f "$PKG" ]; then
-  echo "FAIL: PKGBUILD not found at '$PKG' — the PKGBUILD lives in the AUR"
-  echo "      package repo; run with PKGBUILD_PATH=/path/to/aur/checkout/PKGBUILD"
+  echo "FAIL: PKGBUILD not found at '$PKG' (default: packaging/aur/PKGBUILD;"
+  echo "      set PKGBUILD_PATH to check another copy)"
   exit 1
 fi
 
