@@ -955,14 +955,20 @@ impl Instance {
     }
 
     pub fn note_on(&self, ch: u8, note: u8, vel: u8) {
+        #[cfg(test)]
+        test_calls::note("on");
         let _g = InstGuard::enter(self);
         (self.fns.note_on)(self.state, ch, note, vel)
     }
     pub fn note_off(&self, ch: u8, note: u8) {
+        #[cfg(test)]
+        test_calls::note("off");
         let _g = InstGuard::enter(self);
         (self.fns.note_off)(self.state, ch, note)
     }
     pub fn all_off(&self) {
+        #[cfg(test)]
+        test_calls::note("all");
         let _g = InstGuard::enter(self);
         (self.fns.all_off)(self.state)
     }
@@ -1488,6 +1494,18 @@ pub fn seed_values(saved: &[f32], desc: &SynthDesc) -> Vec<f32> {
             }
         })
         .collect()
+}
+
+/// v1630 pins: the note calls scripts received on this thread.
+#[cfg(test)]
+pub(crate) mod test_calls {
+    thread_local!(static LOG: std::cell::RefCell<Vec<&'static str>> = Default::default());
+    pub(crate) fn note(call: &'static str) {
+        LOG.with(|l| l.borrow_mut().push(call));
+    }
+    pub(crate) fn take() -> Vec<&'static str> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
 }
 
 #[cfg(test)]

@@ -862,8 +862,8 @@ new asset:
   effects chain — and fires as soon as a new note lands. Hold the note
   (mouse down) for as long as you want: the preview is an independent
   headless voice, it never starts the transport, never feeds the track's
-  live synth, and goes silent when you release (or stop the
-  playback preview) — no stuck notes, ever. A quick click still sounds for a
+  live synth, and is released when you let go (or cut when you
+  stop the playback preview) — no stuck notes, ever. A quick click still sounds for a
   tenth of a second, so it is never too short to hear.
 - The roll's icon row carries **Quantize notes** (snap every note start onto
   the NEAREST quantize grid line — ties round up — and each length to the

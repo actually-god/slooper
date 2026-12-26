@@ -41,7 +41,6 @@ fn v1630_short_click_sounds_at_every_block_size() {
                     "{ms} ms click, {n} frames, offset {k}/16"
                 );
                 assert_eq!(r.p.aud_held[0], 0, "no stuck note");
-                assert!(r.e.take_aud_drained(), "the UI gets to retire the pool");
                 r.e.stop_audition();
                 v1630_run(&mut r);
                 r.take();
@@ -50,66 +49,110 @@ fn v1630_short_click_sounds_at_every_block_size() {
     }
 }
 
-/// The note-off leaves in the first block at or past 100 ms, on every route:
-/// live plugin, private script copy, default piano.
+const V1630_ROUTES: [&str; 3] = ["plugin", "copy", "default"];
+
+/// Stage a held key on one preview route; returns the instrument behind it.
+fn v1630_press(r: &mut V1313Rig, route: &str, note: u8, own: &Arc<V1313Synth>) -> Arc<V1313Synth> {
+    let inst = Some(Arc::new(SynthHandle::Vst(own.clone())));
+    match route {
+        "plugin" => r.e.play_audition(0, v1520_hold(note), None),
+        "copy" => r.e.play_audition(0, v1520_hold(note), inst),
+        _ => r.e.play_audition(AUD_PV, v1520_hold(note), inst),
+    }
+    if route == "plugin" {
+        r.synth[0].clone()
+    } else {
+        own.clone()
+    }
+}
+
+/// Exactly one note-off and no all-off, in the block holding the 100 ms mark.
 #[test]
-fn v1630_released_key_ends_at_the_minimum_on_every_route() {
-    let n = 1024;
-    let blocks = 4800usize.div_ceil(n);
-    for route in ["plugin", "copy", "default"] {
-        let mut r = v1630_rig(n);
-        let own = Arc::new(V1313Synth::default());
-        let inst = Some(Arc::new(SynthHandle::Vst(own.clone())));
-        match route {
-            "plugin" => r.e.play_audition(0, v1520_hold(60), None),
-            "copy" => r.e.play_audition(0, v1520_hold(60), inst),
-            _ => r.e.play_audition(AUD_PV, v1520_hold(60), inst),
+fn v1630_click_gets_one_note_off_at_the_minimum_on_every_route() {
+    for n in [256usize, 1024, 2048] {
+        for route in V1630_ROUTES {
+            let mut r = v1630_rig(n);
+            let synth = v1630_press(&mut r, route, 60, &Default::default());
+            r.e.release_audition();
+            let due = 4800 / n + 1;
+            for b in 1..=due + 20 {
+                v1630_run(&mut r);
+                let want: &[[u8; 3]] = match b {
+                    1 => &[V1313_ON],
+                    _ if b == due => &[V1630_OFF],
+                    _ => &[],
+                };
+                assert_eq!(synth.take(), want, "{route}, {n} frames, block {b}");
+            }
+            assert_eq!(synth.panics.load(Ordering::Relaxed), 0, "{route}: no all-off");
+            assert!(synth.held.lock().unwrap().is_empty(), "{route}");
         }
-        r.e.release_audition();
-        let synth = if route == "plugin" { r.synth[0].clone() } else { own };
-        for _ in 0..blocks {
+    }
+}
+
+/// A key held past the minimum sustains, then ends in the very next block.
+#[test]
+fn v1630_long_hold_sustains_and_releases_at_once_on_every_route() {
+    for route in V1630_ROUTES {
+        let mut r = v1630_rig(1024);
+        let synth = v1630_press(&mut r, route, 60, &Default::default());
+        for _ in 0..200 {
             v1630_run(&mut r);
         }
-        assert_eq!(synth.take(), vec![V1313_ON], "{route}: still sounding");
-        assert!(synth.held.lock().unwrap().contains(&60), "{route}");
+        assert_eq!(synth.take(), vec![V1313_ON], "{route}: still held");
+        r.e.release_audition();
         v1630_run(&mut r);
-        v1630_run(&mut r);
-        assert!(synth.held.lock().unwrap().is_empty(), "{route}: released");
+        assert_eq!(synth.take(), vec![V1630_OFF], "{route}");
     }
 }
 
-/// A key held past the minimum ends in the very next block, as before.
+/// Drag to another pitch, or Stop, ends the old note in the next block, even
+/// inside the 100 ms.
 #[test]
-fn v1630_long_hold_releases_at_once() {
-    let mut r = v1630_rig(1024);
-    r.e.play_audition(0, v1520_hold(60), None);
-    for _ in 0..20 {
-        v1630_run(&mut r);
+fn v1630_next_pitch_and_stop_end_the_old_note_at_once_on_every_route() {
+    for route in V1630_ROUTES {
+        for released in [false, true] {
+            let mut r = v1630_rig(1024);
+            let own: Arc<V1313Synth> = Default::default();
+            let synth = v1630_press(&mut r, route, 60, &own);
+            v1630_run(&mut r);
+            if released {
+                r.e.release_audition();
+            } else {
+                r.e.stop_audition();
+            }
+            v1630_press(&mut r, route, 64, &own);
+            v1630_run(&mut r);
+            assert!(!synth.held.lock().unwrap().contains(&60), "{route} drag {released}");
+            assert!(synth.held.lock().unwrap().contains(&64), "{route} drag {released}");
+            r.e.stop_audition();
+            v1630_run(&mut r);
+            assert!(synth.held.lock().unwrap().is_empty(), "{route} stop {released}");
+        }
     }
-    r.take();
-    r.e.release_audition();
-    v1630_run(&mut r);
-    assert_eq!(r.take()[0], vec![V1630_OFF]);
 }
 
-/// Another key, or Stop, cuts a released note without waiting.
+/// The real piano rings out after a click, and Stop cuts that tail at once.
 #[test]
-fn v1630_next_key_and_stop_cut_a_released_note() {
-    let mut r = v1630_rig(1024);
-    r.e.play_audition(0, v1520_hold(60), None);
-    v1630_run(&mut r);
-    r.e.release_audition();
-    r.take();
-    r.e.play_audition(0, v1520_hold(64), None);
-    v1630_run(&mut r);
-    assert_eq!(r.take()[0], vec![V1630_OFF, [0x90, 64, 100]]);
-    // The new key is held: releasing the old one never touches it.
-    for _ in 0..10 {
-        v1630_run(&mut r);
+fn v1630_piano_tail_rings_after_the_click_and_stop_cuts_it() {
+    let reg = crate::synth::Registry::open(
+        std::env::temp_dir().join(format!("sp-v1630-{}", std::process::id())),
+    );
+    for track in [0, AUD_PV] {
+        let mut r = v1630_rig(1024);
+        let piano = reg.create_instance("piano", 48000.0, &[]).expect("bundled piano");
+        r.e.play_audition(track, v1520_hold(60), Some(Arc::new(SynthHandle::Script(piano))));
+        r.e.release_audition();
+        let peak = |r: &mut V1313Rig| {
+            v1630_run(r);
+            r.io.l.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+        };
+        for _ in 0..5 {
+            assert!(peak(&mut r) > 0.0, "sounding through the 100 ms");
+        }
+        assert!(peak(&mut r) > 0.0, "release tail");
+        r.e.stop_audition();
+        peak(&mut r);
+        assert_eq!(peak(&mut r), 0.0, "Stop cuts the tail");
     }
-    assert_eq!(r.take()[0], Vec::<[u8; 3]>::new());
-    r.e.release_audition();
-    r.e.stop_audition();
-    v1630_run(&mut r);
-    assert_eq!(r.take()[0], vec![[0x80, 64, 0]]);
 }

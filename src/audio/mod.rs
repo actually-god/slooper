@@ -1683,6 +1683,11 @@ pub struct AudVoiceReq {
 /// one audio block, so ending it on the UI's clock can end it unheard.
 const AUD_MIN_MS: u64 = 100;
 
+/// v1630: a held key, i.e. note-ons at sample 0 and nothing after them.
+fn aud_held_key(req: &AudVoiceReq) -> bool {
+    req.ev.iter().all(|e| e.0 == 0 && e.1 == 3)
+}
+
 /// Held (staged-but-not-yet-off) note count of a voice at cursor `cur`.
 /// Used on voice replacement/purge so a dying audition never leaves a
 /// synth ringing. Sorted-`ev` assumption as in `AudVoiceReq`.
@@ -3179,11 +3184,20 @@ impl Engine {
         self.aud_on.store(false, Ordering::Relaxed);
     }
 
-    /// v1630: the key is up. Every voice staged so far ends as in
-    /// `stop_audition`, but not before it has played [`AUD_MIN_MS`]. The RT
-    /// counts that time, so neither a slow UI nor a closed window can lose or
-    /// stretch the note. The audition reads as inactive from here on.
+    /// v1630: the key is up. Each held key gets one note-off once it has
+    /// played [`AUD_MIN_MS`], and then rings out; the RT counts that time, so
+    /// neither a slow UI nor a closed window can lose or stretch the note.
+    /// Any other voice ends now, as in `stop_audition`. The audition reads as
+    /// inactive from here on.
     pub fn release_audition(&self) {
+        {
+            let mut pool = self.aud_voices.lock().unwrap();
+            if !pool.iter().all(aud_held_key) {
+                let held = pool.iter().filter(|r| aud_held_key(r)).cloned().collect();
+                *pool = Arc::new(held);
+                self.aud_gen.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         self.aud_rel
             .store(self.aud_vid.load(Ordering::Relaxed), Ordering::SeqCst);
         self.aud_on.store(false, Ordering::Relaxed);
@@ -6119,116 +6133,6 @@ impl Proc {
         })
     }
 
-    /// Release what one audition voice still holds as it leaves the pool.
-    fn end_aud_voice(&mut self, req: &crate::audio::AudVoiceReq, cur: u64) {
-        let pend = aud_pending(req.ev.as_ref(), cur);
-        // v1520: a live-instance voice may leave a pedal or wheel
-        // engaged with no note held, so release it regardless.
-        if req.inst.is_none() && req.track < MAX_LOOPS {
-            let left = aud_leftovers(req.ev.as_ref(), cur);
-            aud_queue_release(&mut self.aud_release, req.track, &left);
-        }
-        if pend == 0 {
-            return;
-        }
-        match (&req.inst, req.track < MAX_LOOPS) {
-            // v46 copy voice: its OWN instance dies, never a track
-            // synth — all_off kills the held notes on the copy.
-            (Some(h), true) => {
-                h.all_off();
-                self.aud_i_res[req.track].clear_voices();
-                let t = req.track;
-                self.aud_iheld[t] -= pend.min(self.aud_iheld[t].max(0));
-            }
-            (Some(h), false) => {
-                h.all_off();
-                self.aud_p_res.clear_voices();
-                self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
-            }
-            // Live-instance voice: released note by note above;
-            // an all-off would cut the clips' notes.
-            (None, true) => {
-                self.aud_held[req.track] -= pend.min(self.aud_held[req.track].max(0));
-            }
-            (None, false) => {
-                if let Some(h) = &self.aud_pv_inst {
-                    h.all_off();
-                }
-                self.aud_p_res.clear_voices();
-                self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
-            }
-        }
-    }
-
-    /// v46: THE STUCK-NOTE SWEEP. A held note-outlives its voice
-    /// object (the stream ends at note-on; the held COUNT carries
-    /// the sustain), so `end_aud_voice` can never see
-    /// it — on STOP (empty snapshot) every held note of EVERY kind
-    /// — legacy track synth, headless copy, default-slot piano —
-    /// must die here, or its instance rings until the next loud
-    /// event (the reported "stuck on until you preview something
-    /// else"). All-off, then zero the books.
-    fn sweep_auditions(&mut self) {
-        for t in 0..MAX_LOOPS {
-            self.aud_held[t] = 0;
-            // v250: a gated retire block can leave a staged-but-
-            // never-delivered row behind (see aud_any below); the
-            // rows are owned by `aud_mask`, so zeroing the mask
-            // WITHOUT clearing the rows makes the orphan
-            // untracked — the next audition then appends behind
-            // it and re-releases its fresh voice (the v100/v106
-            // silent-second-round bug). Clear every row the mask
-            // forgets here.
-            self.aud_block[t].clear();
-            self.aud_iblock[t].clear();
-            if self.aud_iheld[t] > 0 || self.aud_isus[t] {
-                if let Some(h) = &self.aud_iinst[t] {
-                    h.all_off();
-                }
-                self.aud_i_res[t].clear_voices();
-                self.aud_iinst[t] = None;
-                self.aud_iheld[t] = 0;
-                self.aud_isus[t] = false;
-                self.aud_iquiet[t] = 0;
-            }
-        }
-        if self.aud_pv_held > 0 || self.aud_pv_sus {
-            if let Some(h) = &self.aud_pv_inst {
-                h.all_off();
-            }
-            self.aud_p_res.clear_voices();
-        }
-        self.aud_pv_held = 0;
-        self.aud_pv_sus = false;
-        self.aud_pv_quiet = 0;
-        self.aud_pv_inst = None;
-        self.aud_pblock.clear();
-        self.aud_mask = 0;
-    }
-
-    /// v1630: end the released voices that have played their minimum time.
-    /// The UI retires the pool when it takes `aud_drained`.
-    fn end_released_auditions(&mut self) {
-        let min = self.sr as u64 * AUD_MIN_MS / 1000;
-        let released = self.engine.aud_rel.load(Ordering::SeqCst);
-        let had = self.aud.len();
-        let mut i = 0;
-        while i < self.aud.len() {
-            if self.aud[i].0.vid <= released && self.aud[i].1 >= min {
-                let (req, cur) = self.aud.remove(i);
-                self.end_aud_voice(&req, cur);
-            } else {
-                i += 1;
-            }
-        }
-        if had > 0 && self.aud.is_empty() {
-            self.sweep_auditions();
-            if self.engine.aud_gen.load(Ordering::Relaxed) == self.aud_seen_gen {
-                self.engine.aud_drained.store(true, Ordering::Relaxed);
-            }
-        }
-    }
-
     /// v1520: stage the queued live-audition releases into this block's rows.
     fn stage_aud_releases(&mut self) {
         let mut q = std::mem::take(&mut self.aud_release);
@@ -9105,19 +9009,98 @@ impl Proc {
             // v40: only voices actually LEAVING the pool — survivors now
             // keep their cursors (no rewind/replay), and their pending
             // held notes are still live, not orphans.
-            let old = std::mem::take(&mut self.aud);
-            for (req, cur) in old.iter() {
-                if !snap.iter().any(|r| r.vid == req.vid) {
-                    self.end_aud_voice(req, *cur);
+            for (req, cur) in self.aud.iter() {
+                if snap.iter().any(|r| r.vid == req.vid) {
+                    continue;
                 }
-            }
-            if snap.is_empty() {
-                self.sweep_auditions();
+                let pend = aud_pending(req.ev.as_ref(), *cur);
+                // v1520: a live-instance voice may leave a pedal or wheel
+                // engaged with no note held, so release it regardless.
+                if req.inst.is_none() && req.track < MAX_LOOPS {
+                    let left = aud_leftovers(req.ev.as_ref(), *cur);
+                    aud_queue_release(&mut self.aud_release, req.track, &left);
+                }
+                if pend == 0 {
+                    continue;
+                }
+                match (&req.inst, req.track < MAX_LOOPS) {
+                    // v46 copy voice: its OWN instance dies, never a track
+                    // synth — all_off kills the held notes on the copy.
+                    (Some(h), true) => {
+                        h.all_off();
+                        self.aud_i_res[req.track].clear_voices();
+                        let t = req.track;
+                        self.aud_iheld[t] -= pend.min(self.aud_iheld[t].max(0));
+                    }
+                    (Some(h), false) => {
+                        h.all_off();
+                        self.aud_p_res.clear_voices();
+                        self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
+                    }
+                    // Live-instance voice: released note by note above;
+                    // an all-off would cut the clips' notes.
+                    (None, true) => {
+                        self.aud_held[req.track] -= pend.min(self.aud_held[req.track].max(0));
+                    }
+                    (None, false) => {
+                        if let Some(h) = &self.aud_pv_inst {
+                            h.all_off();
+                        }
+                        self.aud_p_res.clear_voices();
+                        self.aud_pv_held -= pend.min(self.aud_pv_held.max(0));
+                    }
+                }
             }
             // v40: preserve per-voice cursors keyed by vid — a new voice
             // joining used to reseed EVERY voice at 0, replaying still
             // running auditions from the top on every click (the roll
             // preview "wall of sound").
+            // v46: THE STUCK-NOTE SWEEP. A held note-outlives its voice
+            // object (the stream ends at note-on; the held COUNT carries
+            // the sustain), so the leave-the-pool loop above can never see
+            // it — on STOP (empty snapshot) every held note of EVERY kind
+            // — legacy track synth, headless copy, default-slot piano —
+            // must die here, or its instance rings until the next loud
+            // event (the reported "stuck on until you preview something
+            // else"). All-off, then zero the books.
+            if snap.is_empty() {
+                for t in 0..MAX_LOOPS {
+                    self.aud_held[t] = 0;
+                    // v250: a gated retire block can leave a staged-but-
+                    // never-delivered row behind (see aud_any below); the
+                    // rows are owned by `aud_mask`, so zeroing the mask
+                    // WITHOUT clearing the rows makes the orphan
+                    // untracked — the next audition then appends behind
+                    // it and re-releases its fresh voice (the v100/v106
+                    // silent-second-round bug). Clear every row the mask
+                    // forgets here.
+                    self.aud_block[t].clear();
+                    self.aud_iblock[t].clear();
+                    if self.aud_iheld[t] > 0 || self.aud_isus[t] {
+                        if let Some(h) = &self.aud_iinst[t] {
+                            h.all_off();
+                        }
+                        self.aud_i_res[t].clear_voices();
+                        self.aud_iinst[t] = None;
+                        self.aud_iheld[t] = 0;
+                        self.aud_isus[t] = false;
+                        self.aud_iquiet[t] = 0;
+                    }
+                }
+                if self.aud_pv_held > 0 || self.aud_pv_sus {
+                    if let Some(h) = &self.aud_pv_inst {
+                        h.all_off();
+                    }
+                    self.aud_p_res.clear_voices();
+                }
+                self.aud_pv_held = 0;
+                self.aud_pv_sus = false;
+                self.aud_pv_quiet = 0;
+                self.aud_pv_inst = None;
+                self.aud_pblock.clear();
+                self.aud_mask = 0;
+            }
+            let old = std::mem::take(&mut self.aud);
             self.aud = snap
                 .iter()
                 .map(|r| {
@@ -9130,7 +9113,6 @@ impl Proc {
                 })
                 .collect();
         }
-        self.end_released_auditions();
         {
             // Clear last block's rows first (bounded by aud_mask).
             let mut m = self.aud_mask;
@@ -9169,7 +9151,12 @@ impl Proc {
             } else if copy {
                 self.aud_iinst[req.track] = req.inst.clone();
             }
-            for &(off, kind, ch, d1, d2) in req.ev.iter() {
+            // v1630: a released key's note-offs follow its note-ons through
+            // the same row, AUD_MIN_MS after the start at the earliest.
+            let released = req.vid <= self.engine.aud_rel.load(Ordering::SeqCst) && aud_held_key(req);
+            let off_at = (self.sr as u64 * AUD_MIN_MS / 1000).max(*cur);
+            let offs = req.ev.iter().filter(|_| released).map(|e| (off_at, 0, e.2, e.3, 0));
+            for (off, kind, ch, d1, d2) in req.ev.iter().copied().chain(offs) {
                 if off >= end {
                     done = false;
                     break; // sorted: everything past is future
@@ -9227,7 +9214,9 @@ impl Proc {
             // pitch kept ringing on the shared copy under the new one
             // ("C sounds as Bb"). Staging is unaffected: every event is
             // behind the cursor, so nothing re-stages.
-            if aud_voice_retired(done, req.ev.as_ref(), *cur) {
+            if released && done {
+                self.aud.remove(i); // v1630: its note-offs are staged
+            } else if aud_voice_retired(done, req.ev.as_ref(), *cur) {
                 if req.inst.is_none() && req.track < MAX_LOOPS {
                     let left = aud_leftovers(req.ev.as_ref(), *cur);
                     aud_queue_release(&mut self.aud_release, req.track, &left);

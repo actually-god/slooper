@@ -72,3 +72,29 @@ fn v1630_one_frame_grid_click_sends_one_note_on_and_off() {
     assert_eq!(app.roll_hold, None, "{}", app.status);
     assert_eq!(v1630_heard(&mut pump, &entry), [0x90, 0x80], "{}", app.status);
 }
+
+/// Script-synth route (a ticked track) and default-piano route (none ticked):
+/// the same click, and a roll closed inside the 100 ms, give one note-on, one
+/// note-off and no all-off.
+#[test]
+fn v1630_script_and_piano_clicks_send_one_note_on_and_off() {
+    for (tracks, close) in [(vec![0], false), (vec![0], true), (vec![], false), (vec![], true)] {
+        let what = format!("tracks {tracks:?}, close {close}");
+        let (mut app, ctx, _plugin, key, mut pump) =
+            v1630_app(&format!("v1630-s{}{close}", tracks.len()));
+        app.track_synth_inst[0] = None;
+        app.preview_tracks = tracks;
+        pump(&mut Vec::new());
+        crate::synth::test_calls::take();
+        v1630_click(&mut app, &ctx, key);
+        if close {
+            app.piano_roll = None;
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert_eq!(app.roll_hold, None, "{what}: {}", app.status);
+        for _ in 0..30 {
+            pump(&mut Vec::new());
+        }
+        assert_eq!(crate::synth::test_calls::take(), ["on", "off"], "{what}: {}", app.status);
+    }
+}
