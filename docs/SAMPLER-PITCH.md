@@ -1,5 +1,12 @@
 # Sampler pitch: in-roll per-note pitch curves (sampler-pitch series)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - Drawn curves work on the bundled sampler, and widen a hosted instrument's bend range as needed.
+> - The curve-type selector sits in the piano-roll toolbar, not at the bottom of the canvas.
+> - The right-click menu offers **Clear curve**; the numeric controls apply to legacy glide segments.
+> - The curve fit aims for 4 ¢ but can exceed it at the 16-point cap.
+
 Status: IMPLEMENTED — engine + curve data model (v101, derived-lane
 delivery), in-roll editor UI (v102), scripted-instrument delivery
 (v100 bend ABI v2, v105 poly_at ABI v3). Original spec consumers:

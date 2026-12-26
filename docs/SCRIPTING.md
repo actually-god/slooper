@@ -2,8 +2,8 @@
 
 A `.slscript` file is a list of steps. Each step calls one of the same
 tools the MCP server exposes (see [MCP.md](MCP.md) for the full tool
-reference). slooper runs the steps in order against the live app, stops at
-the first failure, and exits with a code that says why.
+reference). slooper runs the steps in order against the live app, stops at the first failure (unless that call is marked `"optional": true`), and
+exits with a code that says why.
 
 Scripts are data, not code. There are no loops over arbitrary expressions,
 no functions, no clock or random numbers, and no file or network access from
@@ -55,7 +55,7 @@ app's own tool list.
 | set | `{"set":"n","value":"$name.path"}` | Stores a value in a variable. |
 | assert | `{"assert":[{"ref":"$name.path","eq":3}]}` | Checks a captured value without a call. |
 | for | `{"for":"i","range":[0,16]}` … `{"end":true}` | Runs the lines in between once per value. `range` is `[start, end)`. `in` takes a list. |
-| note | `{"note":"text"}` | A comment that shows in the stderr trace only. |
+| note | `{"note":"text"}` | A comment. It is not printed. |
 
 Conditions in `expect`, `until` and `assert` use `path` or `ref` and one of
 `eq ne gt gte lt lte exists`.
@@ -112,13 +112,13 @@ read `<file>.exit` after the run.
 | 5 | The app did not answer in time. The command may still run, so check the project before you retry. |
 | 6 | An `expect`, `assert` or `poll` condition was not met. |
 
-On any non-zero exit, the stderr line gives the script line, for example
+An error tied to a script line names it, for example
 `error: hello.slscript:4: …`.
 
 ## Determinism
 
-- The same script with the same `--var`s on the same project gives
-  byte-identical output with `--log full`.
+- The same script with the same `--var`s on the same project makes the same calls; `--log full` output also carries
+  live results, which can differ between runs.
 - Steps run one at a time, in file order. Loops run in index order.
 - Validation runs before the first call. A typo in line 40 changes nothing.
 - A `poll` is one step in the log, however many times it checked. How many
@@ -153,7 +153,7 @@ Mute tracks 2 through 5. A `for` loop keeps the list in one place.
 
 ### 2. Render stems
 
-Render every track that has clips to its own file. `export.render` returns at
+Render each track that reaches MASTER to its own file. `export.render` returns at
 once, so a `poll` waits for the job to finish.
 
 ```slscript

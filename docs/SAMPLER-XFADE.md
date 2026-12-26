@@ -1,5 +1,11 @@
 # Sampler crossfade curves — design (SAMP-XF-0)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - Loop seams and clip overlaps default to equal-power sine; zone blends still default to linear.
+> - A Custom loop seam uses the track's selected custom curve, or linear if none is active.
+> - Projects with tempo sections or non-default follow modes are now saved as format 4.
+
 Status: **IMPLEMENTED (series closed)** — SAMP-XF-1 v188 (engine curves),
 SAMP-XF-3 v193 (custom curve presets: eval, transport, persistence),
 SAMP-XF-2 v194 (picker + live shape preview), SAMP-LP-3 v195 (loop-seam

@@ -13,12 +13,13 @@
 > amendments): look and decoration of EXISTING controls and surfaces. No
 > audio capability added or removed, no panel moved, no data palette
 > recolored (clip/lane/note colors stay — THEMING.md "Not themable", which the
-> 2026-12-13 overhaul request amends for the MASTER OUT meter + spectrum only;
+> 2026-12-13 overhaul request amends for the MASTER OUT meter + spectrum (instrument displays share
+> that palette);
 > v390 / S6 retones those two — see the `data` row below).
 > Patch cables (v358, ANALOG-2, card `user-feat-20261210-analog-theme-patch-wires`)
 > are documented in [§ Patch cables](#patch-cables-v358-analog-2) below.
 >
-> **Overhaul in progress (2026-12-13):** the surface-by-surface audit of what is merely
+> **Overhaul shipped (planned 2026-12-13):** the surface-by-surface audit of what is merely
 > overlaid vs. replaced vs. untouched (incl. the master spectrum), the target per surface
 > and the slice plan live in [analog-overhaul.md](analog-overhaul.md) — each slice rewrites
 > this table's "alternate path" column as it ships. **v398 (S4):** the fader / pan / master
@@ -39,13 +40,13 @@ trailing fill, no handle growth; Sense, hit-test and ranges untouched).
 | skin / element | what it paints | alternate path (un-skinned look) |
 | --- | --- | --- |
 | warm palette (chrome + visuals tokens) | warm charcoal panels, amber accent, warm state tones; every text-family token runs through `ensure_contrast($t, $bg, 3.0)` | select **built-in** — the cool gray palette returns byte-identically |
-| `skins.fader` (`replace`, v398) | the WHOLE paint of every level control — mix-page vol/gain/pan faders, dock-strip vol/gain/pan sliders, master fader: a printed **scale** on the slider's own travel line (−∞ and +6 end marks + a bright **unity** notch; on pan the same notch is the **centre** mark), a recessed slot whose rim brightens on hover / press, and a **knurled cap** (two grip lines + an index line) riding the base slider's OWN normalized value — the cap lightens on hover and again while dragged. ONE recipe serves both orientations (columns vertical; strips, pan and master horizontal — `$rect` picks the axis) and every size: the marks track the slider's travel at any track height (pin `v398_analog_scale_marks_at_unity`). The base rail, handle and fill are suppressed — none is visible | remove the `skins.fader` block (or built-in) — the base slider returns |
+| `skins.fader` (`replace`, v398) | the WHOLE paint of every level control — mix-page vol/gain/pan faders, dock-strip vol/gain/pan sliders, master fader: a printed **scale** on the slider's own travel line (a mark at each end of the travel + a bright **unity** notch; on pan the same notch is the **centre** mark), a recessed slot whose rim brightens on hover / press, and a **knurled cap** (two grip lines + an index line) riding the base slider's OWN normalized value — the cap lightens on hover and again while dragged. ONE recipe serves both orientations (columns vertical; strips, pan and master horizontal — `$rect` picks the axis) and every size: the marks track the slider's travel at any track height (pin `v398_analog_scale_marks_at_unity`). The base rail, handle and fill are suppressed — none is visible | remove the `skins.fader` block (or built-in) — the base slider returns |
 | `skins.knob` + `chrome.knob_*` (v396, S5) | a knob face on EVERY slider param row — the stock editor's auto grid, hosted PARAMETERS windows and script `tr_slider` rows, through the one shared `fxgui::param_row` seam: a dark square face (`h × h`, at the left end of the row's own slider rect — no layout change) with a 270° ring + pointer in the accent; `replace` removes the slider's own rail/handle (the value box, label and hover text are untouched) and a thin 3 px track + accent fill carries the value to the right of the face. Enum picker rows get no face. The script `tr_knob` faces read the `chrome.knob_*` tokens (face `#16120e`, ring `#4c4133`, hover `#201c17` / `#8a7d68`; needle = accent, 8.36:1). Drag, double-click and right-click automation are the base slider's, unchanged | remove the `skins.knob` block (or built-in) — the base slider row returns byte-identically |
 | `skins.toggle` (`replace`, v398) | the strip + column **mute** and **solo** buttons as lever switches: a slot in the left gutter, a **bat that sits UP at rest and DOWN while engaged**, and a **legend underline that exists only while engaged** — state by SHAPE as well as by the plate's tone step (rest → mute → solo); the plate answers ONLY the button's own state; the rim brightens on hover / press; the base labels ("on"↔"mute", "solo") re-paint over the plate | remove the `skins.toggle` block — the base buttons return |
 | `skins.led` (`replace`, v398) | the REC/STOP **lamp**: a bezel ring (brightens on hover), a lens specular, the lens tone that glows warm red while armed, and a **glow ring that exists only while armed / recording** — lamp state by shape, not tone alone; the STOP label swap re-paints over it | remove the `skins.led` block — the base button returns |
 | `tape_strip` / `tape_head` overlay | the scribble tape: a 3 px band at the strip / column-header top edge in each track's OWN painted color (a read of the palette — the chip, the v330 wash and the label all stay authoritative), screw-head rivets on the strip tape | remove the `overlay` block — no band |
 | `cheeks` overlay | wood-grain end cheeks: 3 px walnut bands + grain lines at the mix-page column edges, clipped to the column | remove the `overlay` block |
-| `data` tokens (v390, S6) | the MASTER OUT **spectrum + meter tones**: amber/cream level ramp (`#a6702f` → `#d9a45f` → `#f6e3b4`, strictly luminance-monotone) on the console groove `#16120e`, cream peak caps, coral keep-peaks hold, amber hairline grid + axis text, sage/amber/vermilion meter bands, cream peak line. TONES ONLY: bar rects (3 px pitch), the dB/frequency mapping and the −12/−3 dB band edges are the engine's and unchanged (pin `v390_spectrum_bars_unchanged_under_analog`); every tone is ≥ 3:1 vs its bed AND the panel (`v390_analog_supplies_the_data_palette`) | remove the `data` block (or built-in) — the cool gray-blue analyzer and green/yellow/red meter return byte-identically |
+| `data` tokens (v390, S6) | the MASTER OUT **spectrum + meter tones**: amber/cream level ramp (`#a6702f` → `#d9a45f` → `#f6e3b4`, strictly luminance-monotone) on the console groove `#16120e`, cream peak caps, coral keep-peaks hold, amber hairline grid + axis text, sage/amber/vermilion meter bands, cream peak line. TONES ONLY: bar rects (3 px pitch), the dB/frequency mapping and the −12/−3 dB band edges are the engine's and unchanged (pin `v390_spectrum_bars_unchanged_under_analog`); the meter and trace tones are ≥ 3:1 vs their bed and panel (grid lines and beds are exempt) (`v390_analog_supplies_the_data_palette`) | remove the `data` block (or built-in) — the cool gray-blue analyzer and green/yellow/red meter return byte-identically |
 | `skins.spectrum` + `skins.meter` (v397, S7) | the MASTER OUT analyzer + meter **housings**: a 1 px walnut bezel ring inside the spectrum panel and the meter face (rect unchanged), the meter's −12 / −3 dB band edges printed as 2 px notches in its left margin, an **LED ladder** (`mask: "ladder"`: 1 px bed-coloured scan rows every 3 px inside each lit bar — POINTS spectrum and the meter) and a **phosphor** afterglow (`trace: "phosphor"`: one 4 px, 25 % alpha stroke under the LINE curve; POINTS never gets one). PAINT ONLY: bar rects, mapping, band edges, hit-tests, hover text and echoes are the engine's (pins `v397_spectrum_ladder_mask_never_alters_bar_rects`, `v397_spectrum_phosphor_second_stroke_only_in_line`, `v397_housing_bezel_inside_panel_clear_of_axis_labels`; cost `v397_master_skins_frame_budget`) | remove the `skins.spectrum` / `skins.meter` blocks (or built-in) — the plain analyzer and meter return byte-identically |
 | `vu_needle` overlay (STRETCH) | needle + hub + scale dome on the MASTER meter face, anchored over the **bar columns only** (v397, defect D3 — it no longer covers the dB scale numbers; pin `v397_vu_needle_clear_of_label_galleys`: needle ink ∩ every label galley = ∅ at three meter heights); reads `$vm.master.level` — the SAME published meter state the bars and numeric readouts use (one source, § 11.8 honesty); the meter bars underneath wear the `data` tones above; the readouts are never replaced | remove the `overlay` block |
 
@@ -59,7 +60,7 @@ and the toggle/led seam sites + the completed fader homes (design § 11.4).
 
 ## Patch cables (v358, ANALOG-2)
 
-Every routing edge the mixer holds is drawn as a sagging patch wire between
+Every routing edge the mixer holds, except routes to Master, is drawn as a sagging patch wire between
 two **jack plates** (one per track: OUT jack + IN jack). The cables are a
 **VIEW over the real routing table** (sidechain sends, per-effect SC picks,
 track→track routes — `docs/MIXER-ROUTING.md` / `docs/SIDECHAIN.md`); they
@@ -85,7 +86,7 @@ normalled track→master route stays on the Route popup. Pins: `v387_*`.
 
 | what | how it reads |
 | --- | --- |
-| jack plate | a dark console plate with two sockets (strips: a vertical plate in the right margin, OUT on top / IN below; mixer columns: a horizontal plate in the blank band under the control stack, OUT left / IN right). The plate is paint-only and recorded for every track |
+| jack plate | a dark console plate with two sockets (strips: a vertical plate in the right margin, OUT on top / IN below; mixer columns: a horizontal plate in the blank band under the control stack, OUT left / IN right). The theme only paints the plate, for every track; the app adds drag targets on visible plates |
 | route cable (track → track) | **cream** `#ece0bf`, **filled disc** plugs |
 | sidechain cable (track keys track) | **coral** `#f07f66`, **ring** plugs |
 | per-effect SC cable (one slot's pick) | **green** `#8fcf9a`, **square** plugs |
@@ -105,7 +106,9 @@ fraction of that; the 64-track frame budget (`FRAME_BUDGET_MS = 2.0`,
 `v358_cables_density_fallback_and_budget`) holds in the CI profile with the
 labels on.
 
-**Scaling with track height (v383).** The jack plate GROWS with its track:
+**Scaling with track height (v383).** The jack plate GROWS with its strip (an
+independent strip keeps a uniform height, so resizing a track in the arranger
+changes the plate only on tied strips):
 strip plate long side = 30 pt x `clamp(track_h / 96, 1, 2)`, column plate =
 30 pt x `clamp(page_h / 362, 1, 2)` (`MIX_JACK_GROW_MAX`; 1.0 at the minimum
 height = the v358 plate exactly). A new anchor key `scale_to: [w, h]` (a 0
@@ -123,8 +126,8 @@ effect names from the same `sc_slot_listeners` read the SC badge uses —
 names never enter the view-model). Labels are queued and placed **hot-first**
 (a cable of the selected/hovered track claims its spot first), then in paint
 order; a label is **dropped** (never moved, never shrunk) when its plate
-overlaps an already-placed plate (2 pt gap), touches an open popup, or does
-not fit wholly inside the mixer viewport. A dropped label leaves the bare
+overlaps an already-placed plate (2 pt gap), touches an open popup, a covering window or a protected control, or does not
+fit wholly inside the mixer viewport. A dropped label leaves the bare
 cable (still readable by color + plug shape). Law 8, measured from the live
 tokens by `v383_cable_label_contrast_floor`: text on plate 14.18:1, text on
 panel 12.89:1 / window 12.02:1, outline vs panel 6.40 (sc) / 12.89 (route) / 9.32 (slot).
@@ -142,7 +145,8 @@ recorded at the virtual position), so the cable runs to the viewport edge
 instead of vanishing. Both renderings (docked strips and the column page) and
 both edge classes are covered. **Popup yield (v383: geometric).** A cable
 never sits on top of an open menu: the cables whose curve (or plug) touches
-an open popup's area are held back until it closes — and ONLY those. (v358
+an open popup's area are held back until it closes — and ONLY those. Floating
+windows over the mixer hide cables the same way. (v358
 yielded the WHOLE layer while ANY popup was open; the Route / SC menus stay
 open for multi-toggle, so a pick made in one — or in any unrelated menu —
 hid every cable, the new one included, until the user dismissed it: "cables
@@ -156,7 +160,7 @@ is the legibility limit of a patch bay — a 64-track rack with every track
 keyed from two others is 128 wires, a hairball, not a view. The full-density
 frame is measured far inside the engine's 2 ms budget
 (`v358_cables_density_fallback_and_budget`). Hard cap: 512 edges
-(`MAX_EDGES`, truncation is a diagnostic).
+(`MAX_EDGES`, later cables are dropped without a warning).
 
 **Limits (stated).** Static curves (no time in the grammar → no cable
 motion/swing; the curve itself is smooth — see Curve); cables never block, reorder or hit-test; no cable for the

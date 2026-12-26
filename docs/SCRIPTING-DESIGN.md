@@ -1,5 +1,7 @@
 # slooper project-automation scripts — design (SCRIPT series spine)
 
+> **Now shipped.** `slooper --run-script` runs these scripts ([SCRIPTING.md](SCRIPTING.md)). The text below is the design record.
+
 Status: **design authority for the SCRIPT series** (card t_154ad410, 2026-12-14).
 No product code ships with this document. Cards of the series
 (`script-runner-a/b/c`, `script-docs-*`, `script-examples`) implement and

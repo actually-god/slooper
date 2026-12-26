@@ -1,5 +1,7 @@
 # Custom-theme framework — design (THEME-1)
 
+> **Now shipped.** The theme engine and custom elements are in the app ([THEMING.md](THEMING.md)). The text below is the design record.
+
 Status: **DESIGN** — no product code in this doc's PR. **THEME-2 engine landed** (v302, card `t_f90cff4d`): `src/theme/`, `themes/theme_schema.jsonc`, `Config.ui_theme`, MCP `ui_theme`, the `ui_root` apply seam and a minimal Settings picker. **THEME-3 wire (v304), THEME-4 minimal (v307) and the THEME-5 guide (`docs/THEMING.md`) have since landed too.** **THEME-6 (T4 custom elements) is DESIGNED in § 11** (2026-12-10, card `t_1d2e9636`, docs-only; engine build = card `t_943c0c14`). Filed by feature-creator
 2026-12-09 from card `t_0b753966`, quoting the user verbatim:
 

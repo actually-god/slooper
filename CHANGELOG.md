@@ -23,8 +23,8 @@ Some existing projects will sound or behave differently:
 - **Piano:** notes above D6 play at the right pitch instead of octaves sharp.
 - **Automation and MIDI bindings on script effects and synths** now cover
   each control's full range. Check any you made earlier.
-- **Overlapping clips on a track's main lane** crossfade instead of adding
-  together. Child lanes still add.
+- **Overlapping clips on the same lane** crossfade instead of adding
+  together. Clips on different lanes still add.
 - **Sidechain send sliders are gone.** You pick sources and levels on the
   receiving track; older projects are converted when they load.
 - **Old MIDI bindings for track volume, gain and pan** made under Settings
@@ -100,6 +100,18 @@ Some existing projects will sound or behave differently:
   [docs/MCP.md](docs/MCP.md) · [docs/SCRIPTING.md](docs/SCRIPTING.md)
 - **Loading animation and a new app icon.** Click or press a key to skip the
   animation, or turn it off in **Settings ▸ GUI** after the first launch.
+- **Keyboard editing.** `Home` and `End` jump to the start and end, `Ctrl+A`
+  selects every mixer track, `Escape` clears a selection or closes the top
+  menu, `Delete` removes what the pointer is on in more places, `Ctrl+X` cuts
+  piano-roll notes, and more commands can be given shortcuts.
+- **More controls.** A piano-roll icon toolbar and a resizable velocity lane,
+  peak hold on the master spectrum, plugin folders in the synth picker, an
+  optional **Audition Asset** toolbar button, and a selection box that spans
+  tracks.
+- **Project assets** have their own section in the rack and stay in the
+  project until you remove them.
+- **More feedback.** The effects chain shows its total plugin latency, and
+  **Settings ▸ AUDIO PORTS** explains a list that holds only dummy devices.
 
 ### Changed
 
@@ -118,6 +130,13 @@ Some existing projects will sound or behave differently:
   you hold the mouse button.
 - **Less CPU use** when idle, in large projects, and in Echo + Reverb,
   Convolver, Vocoder and Overdrive.
+- **Safer editing:** slooper asks before overwriting a save, resetting
+  settings or removing a lane that still has clips.
+- **Windows and pointer:** floating windows no longer let clicks through, a
+  docked window moves only when you release it, `Shift`+wheel pans the mixer,
+  piano-roll zoom stays under the pointer, the cursor changes when a modifier
+  key does something, and the mixer's scrolling can be
+  unlinked from the arranger.
 
 ### Fixed
 
@@ -148,6 +167,31 @@ Some existing projects will sound or behave differently:
 - **Interface:** long menus scroll, the wheel acts on the window under the
   pointer, buttons no longer show empty boxes, and dialogs keep shortcuts
   from reaching the project behind them.
+- **Small windows** scroll, so their controls stay reachable, and many layout
+  and alignment faults are gone.
+- **More plugin fixes:** adding or removing plugins quickly no longer leaves
+  them stuck or freezes the app, CLAP plugins with extra audio ports or that
+  restart themselves keep working, same-named plugins keep their own presets,
+  duplicates from linked folders are gone, VST3 plugins open faster, and the
+  pointer stays visible over Linux plugin windows.
+- **Settings:** one bad value no longer resets the rest, hand-edited files
+  keep their volume levels, and a failed save is reported.
+- **Editing:** sample fade and stretch handles follow the pointer, quantize
+  snaps to the nearest grid line, held preview notes no longer ring on, and
+  exports use the project as it was when they started.
+- **Speed and stability:** importing large folders no longer freezes the
+  window, live MIDI survives a stall, the Granular synth drops fewer grains,
+  and a failing MCP tool returns an error instead of closing slooper.
+- **Also fixed:** repeating an audition stays audible, recording no longer
+  stretches the track row, right-clicking a side mixer volume slider leaves
+  the level alone, removing a rack asset mid-drag keeps the right sample in
+  hand, and overlapping notes of one pitch are trimmed as you edit.
+- **MCP:** plugins can be picked without opening a picker first, up to 128
+  tracks can be set, and opening a synth window on a track with no instrument
+  is an error.
+- **Lighter:** scripts compile faster the first time and importing resampled
+  audio uses less memory.
+
 
 ## [0.24.0] — 2026-11-24
 

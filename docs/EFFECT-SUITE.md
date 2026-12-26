@@ -15,7 +15,7 @@ and what "stereo aware" means concretely in slooper.
 
 An effect is one standalone Rust file with a C ABI (see
 `effects/effect_api.rs` for the contract; `effects/template.rs` is the
-starting point). Three ABI generations coexist:
+starting point). Four ABI generations coexist (v4 adds transport sync and parameter details):
 
 - **v1** — `process(in: f32) -> f32` on the summed mono sample. Simple
   effects that are genuinely mono-safe (compressor, EQ, crusher, …).
@@ -27,17 +27,16 @@ starting point). Three ABI generations coexist:
   Filter and Delay, which follow the key behind an **ext sc** slider (0 =
   ignore the key, exactly the old behavior).
 - **v3** — adds a **stereo lane**: v3 slots run a second entry point
-  `process_stereo(l: f32, r: f32) -> (l, r)` on every block; the summed-mono
-  `process` call is kept only as the fallback path for mono sources and
-  for the offline per-lane render check.
+  `process_st`, which receives both channels and the sidechain key; without
+  it the host calls the mono entry points.
 
 The host enforces the protocol with pins that run in CI
 (`fx::tests::native_suite_*`): every v3 effect must (a) declare it, (b)
 **ring on a stereo tap test** — a one-sample tap with a long feedback loop
 must come out of the *opposite* lane (ping-pong / cross-coupled) or the
 same lane (true per-side processing), and (c) **fold exactly**: feeding
-identical L/R must produce bit-identical L/R, so a mono source never
-becomes fake-stereo and a downmix never changes level.
+identical L/R must produce bit-identical L/R, so a mono source never becomes fake-stereo unless a stereo control asks for it
+(Gater's *spread*, for example).
 
 ## Roster
 
@@ -72,7 +71,7 @@ you can edit — see [USAGE.md](USAGE.md#presets).
 | **Limiter** | `limiter.rs` | Transparent clipper/limiting with three modes, or a per-side hard clipper for parallel-NY chains | mode · threshold dB · ratio · attack (0.05 ms min) · release |
 | **Multiband** | `multiband.rs` | LR-crossover 3-band compressor **or** maximiser with per-band gain and mix | low/mid/high crossover · per-band threshold · per-band gain · ratio · maximise |
 | **Transient** | `transient.rs` | Splits attack vs sustain with two envelopes and re-balances them — more punch or more body, after the fact | detect ms · smooth ms · transient 0–2.5 · sustain 0–2.5 |
-| **Gater** | `gater.rs` | Rhythmic gate (tempo-synced and free LFO shapes) with a per-side phase offset; can duck on the sidechain key | rate · shape · width/decay · smooth ms · phase · spread |
+| **Gater** | `gater.rs` | Rhythmic gate (tempo-synced and free LFO shapes) with a per-side phase offset; ignores the sidechain key itself (the host can still duck it toward dry) | rate · shape · width/decay · smooth ms · phase · spread |
 
 ### Tone & distortion
 
@@ -98,11 +97,11 @@ you can edit — see [USAGE.md](USAGE.md#presets).
 
 - **Dry/wet**: every slot mixes internally; the chain list is ordered
   processing order (top of the FX list = first in the path).
-- **Headroom**: `out` trims are per-slot; the master out window
-  (top bar ▸ Windows) carries the session limiter + meters.
+- **Headroom**: `out` trims are per-slot; the **master out** window (top bar ▸ Windows) has the master fader, meters and an
+  optional chain of script effects. There is no always-on limiter.
 - **Latency**: nothing here adds reported latency; lookahead is zero
-  (the sidechain key is one audio block late by design — ~2.6 ms at
-  48 kHz/128, far under any detector's attack).
+  (the live sidechain key is one audio block late by design — about 2.7 ms at
+  48 kHz/128, which is longer than the fastest attack settings).
 - **Preset format**: one JSON per preset in `user presets/`, named
   `{plugin stem}-{preset name}.json`, values in native units — see
   [USAGE.md](USAGE.md#presets).

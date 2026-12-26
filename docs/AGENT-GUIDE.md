@@ -22,7 +22,7 @@ root `AGENTS.md` file — if your tooling requires one, point it at
   with binary **VST2/VST3 plugins**; group editing + clipboard;
   metronome-based quantize/trim; `.slooper` project files; MIDI + keyboard
   binding; WAV/FLAC/MP3/OGG export incl. current-selection export;
-  23 bundled stereo-aware effect scripts (docs/EFFECT-SUITE.md); MPE;
+  23 bundled effect scripts, mono and stereo (docs/EFFECT-SUITE.md); MPE;
   automation sources; preview bounce + loop record; dock/float window
   system with layout templates; MASTER OUT meters + LUFS + spectrum.
   (v0.1's loop-pedal model — per-loop buffers, overdub,
@@ -41,8 +41,8 @@ root `AGENTS.md` file — if your tooling requires one, point it at
 cargo build --release && ./target/release/slooper
 ```
 
-The app connects to JACK with `NO_START` — it never spawns a server; a running
-PipeWire/jack2 is required, or it logs an error and idles. GUI needs a
+The app connects to JACK with `NO_START` — it never spawns a server; a running PipeWire/jack2 is required, or it logs an error and idles.
+  (Windows uses native WASAPI and needs no JACK.) GUI needs a
 display (X11 or Wayland); native VST2 plugin editor windows additionally
 require an X11 display (XWayland counts).
 
@@ -389,7 +389,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
 
 | Command | Notes |
 | --- | --- |
-| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~22 MB binary |
+| `cargo build --release` | release profile: LTO + `panic = "unwind"` (real unwind tables are load-bearing — the plugin FFI firewall catches C++ throws through Rust frames; see the `ffiguard.rs` entry above); ~26 MB binary |
 | `scripts/test-quick.sh` | **dev-loop gate (tier 1, ~minutes):** fast lib pins (everything NOT `#[ignore = "slow-tier: …"]` and NOT in `scripts/quick-skip.txt`, the ≥ 1 s pins; `SLOOPER_QUICK_ALL=1` includes them) + gnullvm clippy + native clippy-zero. Single process on purpose (shared 16 GiB citest cgroup — never shard). A pin you just wrote that is on the skip list: `cargo test vNN_` it directly. CI + `test-full.sh` still run every pin. |
 | `scripts/test-full.sh` | **release gate (tier 2):** quick tier + the slow tier in its own process (plugin-dlopen/heavy pins — the old 3-chunk deadlock split, now mechanism-based) + live-JACK e2e + doctests + both parity gates + an informational version/CHANGELOG drift report (never fails the gate). Run before a release tag; CI runs the same coverage on every push/PR. |
 | `cargo test -- --test-threads=1` | raw full monolith (everything incl. ignored); the two scripts above are the sanctioned workflow — a monolith risks the known dlopen deadlock class |
@@ -441,7 +441,8 @@ so concurrent additions survive. Do not add new registrations or pin
   JSON per project,
   plus a `<name> audio/` sidecar folder for derived assets at save time
 - Rack folders: `rack_folders: [...]` — **entry 0 is the primary folder**
-  where take WAVs / MREC `.mid` / piano-roll `roll.mid` are recorded
+  (take WAVs, MREC `.mid` and piano-roll `roll.mid` go to the chosen recordings
+  folder, or a default resolved from the rack)
 - Effects folder: `fx::default_effects_dir()` — `<prefix>/share/slooper/effects`
   beside an installed `bin/slooper`, else `<exe>/effects` (dev builds), with
   `~/.local/share/slooper/effects/` as the fallback; configurable, and
@@ -472,7 +473,7 @@ so concurrent additions survive. Do not add new registrations or pin
 3. **`MidiAction::ALL` is position-persistent** — persisted bindings index it
    by slot. New actions may only be APPENDED, never inserted or reordered
    (the table length IS the contract: `N_ACTIONS = MidiAction::ALL.len()`
-   — currently 104). The one sanctioned REMOVAL pattern (v255 retired the
+   — currently 110). The one sanctioned REMOVAL pattern (v255 retired the
    per-track knob trio, 152 → 104): drop a contiguous dead region, remove
    the variants (old config names then deserialize to `Reserved` via
    `#[serde(other)]` and MUST be filtered by the loaders — `idx()`'s
@@ -488,11 +489,8 @@ so concurrent additions survive. Do not add new registrations or pin
    metronome defines the grid and runs on its own free-running clock while
    the transport is stopped (metro on + transport off = click track,
    playhead frozen, clips silent); the click is
-   output-only, never recorded; a take always becomes a rack asset **and**
-   an auto-placed clip, and overlaps open child lanes instead of touching
-   existing clips; quantize is always metronome-based; the primary rack
-   folder is a hard prerequisite for recording (the seeded 808 pack supplies
-   one by default); looping is a user toggle (default on, mode
+   output-only, never recorded; a take with signal becomes a rack asset **and** an auto-placed clip (silent captures are discarded), and overlaps open child lanes instead of touching
+   existing clips; quantize is always metronome-based; takes are written to the chosen recordings folder, or a default resolved from the rack; looping is a user toggle (default on, mode
    *current longest*) with area / longest / whole-song modes — area handles
    drag with snap; paste targets the track nearest the last click at the
    playhead **and scrolls the view to the pasted clips**; group clipboard
@@ -571,8 +569,8 @@ so concurrent additions survive. Do not add new registrations or pin
    continuous fresh-chain pass over the whole render span, then the pan
    fold (`render_tracks`/`render_selection` + `run_chain_over`). Never
    reintroduce per-clip fresh-chain passes: they cut delay/reverb tails at
-   clip ends and reset chain state (pins `v48_export_*`). Routed sidechain
-   sends feed the target's chain the summed dry taps of audible sources.
+   clip ends and reset chain state (pins `v48_export_*`). Routed sidechain sends feed the target's chain the summed dry taps of the selected
+   sources, muted ones included.
 11. **README human header is AGENT-LOCKED**: the block at the top of `README.md`
    between the `BEGIN AGENT-LOCKED HUMAN HEADER` and `END AGENT-LOCKED HUMAN
    HEADER` comments is the maintainer's own words, hand-written. Never edit,
@@ -613,8 +611,7 @@ so concurrent additions survive. Do not add new registrations or pin
   a LOOP take survives the timeline wrap — each wrap commits one pass
   (`mark_take_pending`) and RT restarts capture ~50 ms later
   (`lr_restart`), so passes stack as child clips. STOP clears both.
-  `p` and `l` are mutually exclusive per track (the UI clears the peer
-  flag); a preview takes the TIMELINE loop, must not be armed while
+  Loop recording is the global **LOOP REC** switch (the per-track `l` toggle is gone); a preview takes the TIMELINE loop, must not be armed while
   playing, plays exactly one pass (seek-to-start honored once, then
   self-disarm — never re-arms; `v42_preview_take_arming_snapshots_and_clears`),
   while a loop take RE-ARMS every pass
@@ -627,8 +624,7 @@ so concurrent additions survive. Do not add new registrations or pin
   the summed `rec_sample` capture. Buffers are published manager-side
   (`ensure_dev_bufs` before arm — never allocate in RT).
   `ship_take` fans one `Evt::Take { device: Some(port-name) }` per slot
-  (`input_names()` on `ManagerBackend`), zero slots = one silent clip
-  (slot 0 rides the summed dry). `take_pipeline` names the asset
+  (`input_names()` on `ManagerBackend`), zero slots = the summed dry on slot 0, discarded if silent. `take_pipeline` names the asset
   `[project]-[device]-Track N` (`take_asset_name`, every component
   sanitized, empty parts skipped) with the folder's `-2` unique suffix.
   PREVIEW and LOOP takes keep the summed per-track path untouched. The
@@ -669,7 +665,8 @@ so concurrent additions survive. Do not add new registrations or pin
   + edge drag in `src/ui.rs` (`ClipResize`, signed `new_cut`)
 - MIDI pattern IO: `Pattern::save_mid` / `Pattern::load_mid` (`src/midipat.rs`)
 - Synth bindings: `App::track_synth` + `synth::Registry` (`src/synth.rs`);
-  VSTi bindings encode as `vst2:<abs path>` / `vst3:<abs path>`
+  Plugin instrument bindings encode as `vst2:` / `vst3:` / `clap:<abs path>`, with an
+  optional `#<plugin-id>`
   (`vst_synth_encode`)
 - Mixer chain: `FxSlot` (`src/audio/mod.rs`), `App::fx_rows` / `rebuild_fx` +
   the chain window (`src/ui.rs`), persistence `ChainSave` / `Config::chain`
@@ -714,7 +711,7 @@ effect/synth system). Full how-to, exit codes and a copy-paste prompt:
    the same file SCRIPTING.md embeds and the pin
    `v427_scripting_agent_section_pins_the_skeleton_file` checks.
 3. Validate: `slooper --run-script <file> --dry-run` (offline), then `--live`.
-4. Do not break: validate before the first call; stop at first failure; never
+4. Do not break: validate before the first call; stop at first failure (except calls marked `"optional": true`); never
    retry `-32002`; same script + vars + project = same request bytes; scripts
    cannot touch `mcp_enabled`/`mcp_port`/`mcp_read_only`. Works the same on
    Linux and Windows (`slooper.exe`).

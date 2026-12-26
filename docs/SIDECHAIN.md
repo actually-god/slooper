@@ -1,5 +1,11 @@
 # Sidechain routing (v32 R5; tap semantics v95; per-send levels v97; sender send gain/pan v99 RETIRED by v260; LISTEN-ONLY model + hosted plugin SC bus v260)
 
+> **Changed since this was written** (the text below is the design record):
+>
+> - The live key is one block late (about 2.7 ms at 48 kHz/128); whole-project and stem exports are sample-aligned.
+> - The legacy Sidechain Compressor detects the key alone; *duck* scales the gain reduction.
+> - CLAP plugins now receive exactly the input-port count they declare; unfed ports get silence.
+
 > **RULING 2026-12-14 (user, intake ask 9) supersedes the per-effect `SC`
 > button and the chain-window readout described below. Read
 > [`## Ruling 2026-12-14`](#ruling-2026-12-14) first; paragraphs below that
@@ -477,8 +483,8 @@ plugins without a SC input behave exactly as before (no bus, no key).
   they still deserialize (old files must load) but are IGNORED on load
   and never re-written (v260 migration law, pinned in config.rs); the
   optional `pan` key of older files loads and vanishes harmlessly.
-* The chain window tags effects loaded through the v2 entry so it is
-  visible whether an insert can actually *use* a key.
+* The chain window's `fx:sc` tag marks v2 sidechain scripts; some stereo inserts (the
+  Vocoder, for one) use a key without the tag.
 
 ## Limitations / future work
 
