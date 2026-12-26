@@ -58,6 +58,10 @@ Some existing projects will sound or behave differently:
   selected track, and **COUNT-IN** plays 1, 2 or 4 bars of clicks first.
 - **Sampler.** Loop samples, shape the crossfades between zones, and set an
   envelope per recording. Clicks at sample edges are removed automatically.
+- **Sample editing from the clip.** Reverse, pitch, stretch, fades, envelope
+  and loop controls can sit in the selected clip's row. Right-click its
+  **sample** caption to choose them.
+- **FOLLOW** in the top bar keeps the playhead in view.
 - **Microtonal tuning.** 1–128 equal steps per octave, a root note and an
   adjustable A4, with note labels to match. A 24-EDO notation font is
   included.
