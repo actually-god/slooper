@@ -98923,10 +98923,11 @@ mod tests {
         );
         // The trail loop (always-run, per note) must be allocation-free.
         let a = ui_src.find("let mut prev: Option<egui::Pos2> = None;").expect("trail loop");
-        let loop_body = &ui_src[a..a + 600];
+        let end = ui_src[a..].find("if is_sel {").expect("dots follow the trail loop");
+        let loop_body = &ui_src[a..a + end];
         assert!(loop_body.contains("cents_at"), "grabbed the trail loop");
         assert!(
-            !loop_body.contains("format!") && !loop_body.contains("clone"),
+            !["format!", "clone", "collect", "vec!"].iter().any(|w| loop_body.contains(w)),
             "the trail paint loop must not allocate per frame"
         );
     }
