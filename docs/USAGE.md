@@ -941,12 +941,12 @@ the note body, no separate lane to discover:
   can't be removed; clear the curve instead. `Ctrl + Z` in the roll undoes
   either change.
 - **Shape a segment**: grab a dot and a **curve type** selector (straight /
-  settle / rush) pops up in the roll's toolbar row. The **wheel over the
-  dot** — hovering it or HOLDING it — changes the **curvature amount** of
-  the segment that arrives there, ±0.1 per notch from **−2** to **+2**. At
-  +2 the pitch jumps almost instantly at the start of the segment, at −2
-  almost instantly at its end. Up to ±1 the shapes match the automation
-  manager's nodes, which stop there.
+  settle / rush) pops up in the roll's toolbar row. The
+  **wheel over the dot** — hovering it or HOLDING it — changes the
+  **curvature amount** of the segment that arrives there, ±0.1 per notch
+  from **−2** to **+2**. At +2 the pitch jumps almost instantly at the
+  start of the segment, at −2 almost instantly at its end. Up to ±1 the
+  shapes match the automation manager's nodes, which stop there.
 - **Clear**: **Shift + right-click** clears just the curve and keeps
   the note (the note's right-click menu offers the same).
 - **You hear what you drew**: every commit bakes the curve and
