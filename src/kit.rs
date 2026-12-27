@@ -240,7 +240,9 @@ pub(crate) fn paint_floating_scrollbar(
 /// constructor + one height + the narrow/wide/pick widths.
 pub(crate) const TB_BTN_H: f32 = 20.0;
 pub(crate) const TB_TOGGLE_W: f32 = 58.0;
-/// REC GROUP's label ("STOP GROUP") is the longest in the family.
+/// The wide toggle width. No control uses it since v1720 removed the REC GROUP
+/// button; the value stays frozen (`v513_style_tokens_frozen`).
+#[allow(dead_code)]
 pub(crate) const TB_TOGGLE_WIDE_W: f32 = 84.0;
 /// The 1 / 2 / 4 bars pick buttons (inline picker AND the More... twin).
 pub(crate) const TB_PICK_W: f32 = 24.0;

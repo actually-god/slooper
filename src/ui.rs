@@ -31481,17 +31481,11 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     skip_button_pair(ui, app);
                     follow_playhead_button(ui, app);
                 }
-                // v52 R4: RECORD GROUP master — one click arms every grouped
-                // track with its OWN ticked sources; while any member is
-                // recording it becomes STOP GROUP and bounces them together.
-                // v182: rendered through ONE seam (also shown in the More…
-                // popup when the grid zone folds).
                 // v1061 (card t_e535fb6a): the record cluster reads as ONE
-                // group — [REC GROUP][LOOP REC][COUNT-IN] — left of the
+                // group — [LOOP REC][COUNT-IN] — left of the
                 // playhead label; METRO stays with the grid boxes (same
                 // widgets and seams). v411/v444 own the two buttons.
                 if !fold {
-                    rec_group_button(ui, app);
                     loop_rec_button(ui, app);
                     count_in_button(ui, app, false);
                     ui.label(RichText::new(pos_label(app)).monospace())
@@ -31569,7 +31563,7 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                     // survive focus (v47 trap).
                     if fold {
                         let mresp = ui.button("More\u{2026}").on_hover_text(format!(
-                            "folded controls: grid tempo / beats / REC group / LOOP REC / COUNT-IN / go to start-end / Follow{} \
+                            "folded controls: grid tempo / beats / LOOP REC / COUNT-IN / go to start-end / Follow{} \
                              \u{b7} widen the window to show them inline",
                             if compact {
                                 ", Export"
@@ -31598,7 +31592,6 @@ fn top_bar(ui: &mut egui::Ui, app: &mut App) {
                                 });
                                 // v1061: hub order mirrors the inline row —
                                 // record cluster first, then the playhead.
-                                rec_group_button(ui, app);
                                 loop_rec_button(ui, app);
                                 ui.horizontal(|ui| count_in_button(ui, app, true));
                                 ui.label(RichText::new(pos_label(app)).monospace());
@@ -31720,7 +31713,7 @@ fn follow_playhead_button(ui: &mut egui::Ui, app: &mut App) {
 }
 
 /// v444 (card t_d5e05f6c): the top-bar COUNT-IN control — since v1061 (card
-/// t_e535fb6a) it rides the record cluster beside REC GROUP / LOOP REC (same
+/// t_e535fb6a) it rides the record cluster beside LOOP REC (same
 /// selectable-button family, law 6/7: no new chrome). A lit
 /// toggle (restores the last bars) + a small bars picker. Full tier: the
 /// picker is a popup; inside the More... popup (`nested`) it is a segmented
@@ -32032,75 +32025,6 @@ fn windows_menu_body(ui: &mut egui::Ui, app: &mut App) {
         reset_window_layout(app);
         ui.close();
     }
-}
-
-/// v182 (TS-026): the RECORD GROUP master button (top bar + More… popup).
-/// An EMPTY group reads DISABLED with the reason in the hover — never a
-/// silently inert verb (TS-026 AC1); with members it arms/stops them all.
-fn rec_group_button(ui: &mut egui::Ui, app: &mut App) {
-    let mem: Vec<usize> = app.rec_group.clone();
-    let any_rec = mem
-        .iter()
-        .copied()
-        .any(|j| rec_group_member_active(app, j));
-    let glbl = if any_rec { "STOP GROUP" } else { "REC GROUP" };
-    let g_btn = egui::Button::new(
-        RichText::new(glbl)
-            .color(crate::kit::legible_faded(
-                ui.visuals(),
-                // v317: the EMPTY group paints inside the disabled scope —
-                // egui fades text AND fill, so the effective pair is solved.
-                if mem.is_empty() {
-                    crate::kit::active_palette().muted
-                } else if any_rec {
-                    crate::kit::active_palette().rec_on
-                } else {
-                    crate::kit::active_palette().warn
-                },
-                if mem.is_empty() { ui.visuals().disabled_alpha } else { 1.0 },
-            ))
-            .strong()
-            .small(),
-    )
-    // v514: the group toggle is a TB_BTN_H sibling of METRO / LOOP REC / COUNT-IN
-    // (it was 18 px beside their 20 — min_size height 0 let the small text decide).
-    .min_size(egui::vec2(crate::kit::TB_TOGGLE_WIDE_W, crate::kit::TB_BTN_H));
-    ui.add_enabled_ui(!mem.is_empty(), |ui| {
-        let g_resp = ui
-            .add(g_btn)
-            .on_hover_text(format!(
-                "Record group: {} track(s) joined (use the track \
-                 head menu: 'REC group (selection)' / 'Leave \
-                 group'). Click arms every member at once, each \
-                 with its own ticked sources; while any member \
-                 records, this STOPs them all together.",
-                mem.len()
-            ))
-            .on_disabled_hover_text(
-                "record group is empty \u{b7} join tracks with the \
-                 track head menu: 'REC group (selection)'",
-            );
-        if g_resp.clicked() {
-            // The members only, whatever the track selection holds. Stop
-            // bounces just the members that ARE recording; an idle member
-            // must not get armed by a STOP click.
-            if any_rec {
-                let live: Vec<usize> = mem
-                    .iter()
-                    .copied()
-                    .filter(|&j| rec_group_member_active(app, j))
-                    .collect();
-                app.record_stop(&live);
-            } else {
-                app.record_start(&mem);
-            }
-            app.status = format!(
-                "record group: {} track(s) {}",
-                mem.len(),
-                if any_rec { "stopped" } else { "armed" }
-            );
-        }
-    });
 }
 
 /// v182 (TS-026): the metronome grid boxes (bpm + beats/measure), rendered
@@ -44660,7 +44584,7 @@ fn skip_button(ui: &mut egui::Ui, to_start: bool) -> egui::Response {
 
 /// v1025 (card t_29d2b1d7): the go-to-start/end PAIR rides ONE seam at
 /// both entry points — the top-bar row right of PLAY/STOP and the More…
-/// hub at the fold tier (the v182 rec_group_button idiom, law 6: one
+/// hub at the fold tier (the v182 grid_boxes idiom, law 6: one
 /// renderer, the v206 LIVE-key hover intact at either seat). The caller
 /// supplies the horizontal context: the top-bar row already is one, the
 /// More… hub wraps the pair in ui.horizontal like the count-in row.
@@ -69725,7 +69649,7 @@ mod tests {
     }
 
     /// v411: the ONE global LOOP REC toggle (top bar; since v1061 it sits in
-    /// the record cluster beside REC GROUP). The
+    /// the record cluster beside COUNT-IN). The
     /// click drives the real button; REC on every armed audio track then
     /// feeds `set_rec_loop(i, true)` without any per-track tick; a MIDI-only
     /// track is untouched; hover + status echo + config persistence hold.
@@ -69866,7 +69790,7 @@ mod tests {
     }
 
     /// v1061 (card t_e535fb6a): the record cluster reads as ONE group —
-    /// [REC GROUP][LOOP REC][COUNT-IN] — immediately left of the playhead
+    /// [LOOP REC][COUNT-IN] — immediately left of the playhead
     /// label, with METRO still beside the grid boxes. Order-only change: the
     /// same seams, the same widths, the v182 tail budgets untouched.
     #[test]
@@ -69882,10 +69806,8 @@ mod tests {
             .find(|(t, _)| t.contains("  ") && t.contains(':') && t.starts_with(|c: char| c.is_ascii_digit()))
             .map(|(_, r)| r.center().x)
             .expect("playhead label painted");
-        let rg = x("REC GROUP").expect("REC GROUP painted");
         let lr = x("LOOP REC").expect("LOOP REC painted");
         let ci = x("COUNT-IN").expect("COUNT-IN painted");
-        assert!(rg < lr, "LOOP REC sits right of REC GROUP (record cluster)");
         assert!(lr < ci, "COUNT-IN sits right of LOOP REC (record cluster)");
         assert!(ci < pos, "the cluster closes immediately before the playhead label");
         // METRO stays with the grid boxes, past the playhead.
@@ -69913,7 +69835,6 @@ mod tests {
             .find(|(t, _)| t.contains("  ") && t.contains(':') && t.starts_with(|c: char| c.is_ascii_digit()))
             .map(|(_, r)| r.center().y)
             .expect("playhead label painted in the hub");
-        assert!(y("REC GROUP").unwrap() < y("LOOP REC").unwrap(), "cluster first");
         assert!(y("LOOP REC").unwrap() < y("COUNT-IN").unwrap(), "cluster intact");
         assert!(y("COUNT-IN").unwrap() < pos, "then the playhead, as inline");
         assert!(pos < y("bpm").unwrap(), "then the grid boxes");
@@ -77125,69 +77046,6 @@ mod tests {
     }
 
     // ---- v52 R4: multi-track recording ----------------------------------
-
-    /// Two strips joined via real "grp" clicks; the top-bar "REC GROUP"
-    /// master arms BOTH members at once and flips to "STOP GROUP", which
-    /// bounces them together. (The audio take itself arms engine-side —
-    /// pinned in audio/mod.rs; NULL audio never drains the Cmd queue.)
-    #[test]
-    fn v52_rec_multi_select_master() {
-        let mut app = headless_app("v52rec1");
-        let ctx = egui::Context::default();
-        app.sample_rate = 48_000; // null audio never sends Evt::Ready
-        app.show_master = false; // v171: v94_strip_head band = master closed…
-        clear_canvas(&mut app);
-        for _ in 0..3 {
-            // …+ 3 settle frames before the strip-header read.
-            frame(&mut app, &ctx, vec![]);
-        }
-        app.rec_src[0] = RecSrc {
-            audio: false,
-            preview: false,
-            midi: true,
-            auto: false,
-        };
-        app.rec_src[1] = RecSrc {
-            audio: false,
-            preview: false,
-            midi: true,
-            auto: false,
-        };
-        // v171 retarget: join through REAL UI now that the strip "G"
-        // checkbox is retired — ctrl-add track 2 to the loaded project's
-        // default selection, then the shared head-menu join entry.
-        let p = v94_strip_head(&mut app, &ctx, 2);
-        v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
-        assert_eq!(
-            app.track_sel,
-            vec![0, 1],
-            "track 1 (default) + ctrl-added track 2"
-        );
-        let p = v94_strip_head(&mut app, &ctx, 2);
-        rmb(&mut app, &ctx, p);
-        let item = galley_at_last(&mut app, &ctx, "REC group (selection)")
-            .expect("join entry in the shared head menu");
-        click_pt(&mut app, &ctx, item.center());
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.rec_group, vec![0, 1], "two tracks selected for recording");
-        // The master arms both at once.
-        click_last(&mut app, &ctx, "REC GROUP");
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.midi_rec[0].armed && app.midi_rec[1].armed,
-            "one click must arm every member"
-        );
-        assert!(app.status.contains("armed"), "{}", app.status);
-        // While a member records, the master is STOP GROUP and stops all.
-        let s = galley_centers(&mut app, &ctx, "STOP GROUP", true);
-        assert!(!s.is_empty(), "master flips to STOP GROUP while recording");
-        click_pt(&mut app, &ctx, s[0]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            !app.midi_rec[0].armed && !app.midi_rec[1].armed,
-            "one click must stop every member"
-        );
-    }
 
     /// v423 (retargets the v52 R4 link pin): the per-track loop ("l") chip
     /// and its group link are RETIRED — no "l" galley paints on any strip,
@@ -86625,43 +86483,6 @@ mod tests {
         );
     }
 
-    /// R1: an empty RECORD GROUP is a DISABLED verb with a hover reason —
-    /// clicking it changes nothing and echoes nothing (never silently inert:
-    /// the reason is stated). With members it is the v52 arm/stop echo.
-    #[test]
-    fn v182_rec_group_empty_disabled() {
-        let mut app = headless_app("v182recg");
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        assert!(app.rec_group.is_empty(), "fresh app has no group");
-        let r = painted_text_rect(&ctx, &mut app, "REC GROUP").expect("REC GROUP painted");
-        // The hover states the REASON (disabled arm of the response chain).
-        let texts = hover_until_tip(&mut app, &ctx, r.center(), &["record group is empty"]);
-        assert!(
-            texts.iter().any(|t| t.contains("record group is empty")
-                && t.contains("REC group (selection)")),
-            "empty group must hover its reason; galleys: {texts:?}"
-        );
-        // A click arms NOTHING and echoes nothing.
-        app.status = "sentinel-inert".into();
-        click_pt(&mut app, &ctx, r.center());
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(
-            app.status, "sentinel-inert",
-            "empty group click must not echo (it did something it shows as disabled)"
-        );
-        // With a member: enabled, WARN idle text, real echo (v52 seam).
-        app.rec_group = vec![0];
-        frame(&mut app, &ctx, vec![]);
-        let r = painted_text_rect(&ctx, &mut app, "REC GROUP").expect("REC GROUP painted");
-        click_pt(&mut app, &ctx, r.center());
-        assert!(
-            app.status.contains("record group: 1 track(s) armed"),
-            "member arm echoes: {:?}",
-            app.status
-        );
-    }
-
     /// R5: dock-all / float-all report their verdict on the strip, including
     /// the honest "nothing moved" reading (capture/apply/reset already did).
     #[test]
@@ -86836,12 +86657,11 @@ mod tests {
         let prod = &srcs[..srcs.find("\nmod tests").unwrap_or(srcs.len())];
         let span =
             &prod[prod.find("fn top_bar(").unwrap()..prod.find("/// Playhead position as").unwrap()];
-        const CTLS: [&str; 5] = [
+        const CTLS: [&str; 4] = [
             ".button(",
             ".checkbox(",
             "Button::selectable",
             "TextEdit::singleline",
-            ".add(g_btn)",
         ];
         let mut offenders: Vec<String> = Vec::new();
         for ctl in CTLS {
@@ -86939,8 +86759,8 @@ mod tests {
         let rows = v182_topbar_rows(&mut app2, &ctx, 780.0, vec![], 320.0);
         assert!(rows.iter().any(|(t, _)| t == "bpm"), "popup carries the bpm box");
         assert!(
-            rows.iter().any(|(t, _)| t.contains("REC GROUP")),
-            "popup carries REC GROUP"
+            rows.iter().any(|(t, _)| t == "LOOP REC"),
+            "popup carries LOOP REC"
         );
         assert!(rows.iter().any(|(t, _)| t == "Load"), "compact popup carries Load");
     }
@@ -109347,7 +109167,7 @@ mod tests {
             "the pair is wired at exactly two seats: the inline row + the More… hub"
         );
         // (b) runtime: full tier at 2560 — the glyphs paint INSIDE the
-        // top-bar band, between PLAY and REC GROUP.
+        // top-bar band, between PLAY and LOOP REC.
         let mut app = headless_app("v1025place");
         let ctx = egui::Context::default();
         app.loop_tl = false;
@@ -109362,8 +109182,8 @@ mod tests {
             .1;
         let rec = rows
             .iter()
-            .find(|(t, _)| t.contains("REC GROUP"))
-            .expect("REC GROUP painted")
+            .find(|(t, _)| t == "LOOP REC")
+            .expect("LOOP REC painted")
             .1;
         for (tri, _, _) in &g {
             assert!(
@@ -109372,7 +109192,7 @@ mod tests {
             );
             assert!(
                 tri.center().x > play.max.x && tri.center().x < rec.min.x,
-                "the pair sits between PLAY and REC GROUP: tri {tri:?} play {play:?} rec {rec:?}"
+                "the pair sits between PLAY and LOOP REC: tri {tri:?} play {play:?} rec {rec:?}"
             );
         }
         // (c) the clicks still move the playhead — through the real button.
@@ -112863,7 +112683,6 @@ mod tests {
                 }
             };
             probe("REC", true, 1);
-            probe("REC GROUP", true, 1);
             probe("preview", true, 1);
             probe("AUDIO", true, 1);
             probe("project assets", false, 1);
@@ -131732,7 +131551,7 @@ mod tests {
         let src = include_str!("ui.rs");
         let prod = &src[..src.find("\nmod tests").unwrap_or(src.len())];
         let vb = &prod[prod.find(concat!("fn view_", "buttons(")).unwrap()
-            ..prod.find(concat!("fn rec_group_", "button(")).unwrap()];
+            ..prod.find(concat!("fn grid_", "boxes(")).unwrap()];
         for gone in [concat!(".button(\"Me", "ter\")"), concat!(".button(\"Dr", "ums\")")] {
             assert!(!vb.contains(gone), "view_buttons must not carry {gone}");
         }
