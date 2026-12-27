@@ -7,18 +7,37 @@ use super::{key_display, App, MidiAction, PianoRoll};
 use egui::{pos2, Painter, Popup, PopupCloseBehavior, Rect, Response, SetOpenCommand, Stroke, Ui};
 use std::collections::BTreeMap;
 
-/// `C` is what the tool reads and edits: the app for arranger tools, the open
-/// piano roll for roll tools.
-struct Action<C: 'static = App> {
+/// A toolbar and what its tools read and edit.
+pub(super) trait Bar: 'static {
+    type Cx<'a>;
+}
+
+/// The arranger header.
+impl Bar for App {
+    type Cx<'a> = App;
+}
+
+/// The piano roll's row. The open roll is moved out of `App` while its window
+/// draws, so roll tools get both halves.
+impl Bar for PianoRoll {
+    type Cx<'a> = RollCx<'a>;
+}
+
+pub(super) struct RollCx<'a> {
+    app: &'a mut App,
+    roll: &'a mut PianoRoll,
+}
+
+struct Action<B: Bar = App> {
     // Stable preference key, independent of label, order, and key binding.
     id: &'static str,
     label: &'static str,
     help: &'static str,
     default_visible: bool,
     paint: fn(&Painter, Rect, Stroke),
-    shortcut: fn(&C) -> Option<String>,
-    disabled_reason: fn(&C) -> Option<&'static str>,
-    run: fn(&mut C),
+    shortcut: for<'a> fn(&B::Cx<'a>) -> Option<String>,
+    disabled_reason: for<'a> fn(&B::Cx<'a>) -> Option<&'static str>,
+    run: for<'a> fn(&mut B::Cx<'a>),
 }
 
 const CLIP_COLOR: &str = "clip_color";
@@ -360,7 +379,8 @@ fn paint_quantize_clips(p: &Painter, r: Rect, stroke: Stroke) {
 }
 
 /// The piano roll's row. Note tools only: nothing that acts on arranger clips,
-/// and no roll tool in the arranger bar above.
+/// and no roll tool in the arranger bar above. A command is one entry here;
+/// tools that paste anchor at `roll.playhead_tick`, as Ctrl+V does.
 const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     id: PAINT_NOTES,
     label: "Paint notes",
@@ -378,7 +398,7 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     paint: paint_quantize,
     shortcut: |_| None,
     disabled_reason: |_| None,
-    run: |_| {}, // Needs the app's grid: `roll_toolbar` runs it.
+    run: |cx| cx.app.quantize_roll_notes(cx.roll),
 }, Action {
     id: VEL_CURVE,
     label: "Velocity curve",
@@ -387,16 +407,16 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     paint: paint_vel_curve,
     shortcut: |_| None,
     disabled_reason: |_| None,
-    run: |roll| roll.toolbar_vel_curve = !roll.toolbar_vel_curve,
+    run: |cx| commit_vel_curve(cx.app, cx.app.vel_edit_mode != 1),
 }];
 
 const ROLL_TOGGLES: &[Toggle<PianoRoll>] = &[Toggle {
     id: PAINT_NOTES,
-    active: |roll| roll.toolbar_paint == Some(true),
+    active: |cx| cx.roll.toolbar_paint == Some(true),
     active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click (or Esc) to turn off.",
 }, Toggle {
     id: VEL_CURVE,
-    active: |roll| roll.toolbar_vel_curve,
+    active: |cx| cx.app.vel_edit_mode == 1,
     active_help: "Velocity lane is in curve mode: drag across the lane to draw one freehand curve; on release every bar under the stroke snaps to its height at the bar's midpoint (only selected notes when a selection exists). One undo step per stroke. Click (or Esc) to return to bars.",
 }];
 
@@ -429,9 +449,9 @@ fn paint_audition(p: &Painter, r: Rect, stroke: Stroke) {
 
 /// Selected state for toggle actions, keyed by stable id so adding a toggle
 /// never touches the other actions' literals. Absent id = a plain command.
-struct Toggle<C: 'static = App> {
+struct Toggle<B: Bar = App> {
     id: &'static str,
-    active: fn(&C) -> bool,
+    active: for<'a> fn(&B::Cx<'a>) -> bool,
     /// Hover help while active (the state the click will cause).
     active_help: &'static str,
 }
@@ -601,10 +621,16 @@ fn paint_brush(p: &Painter, r: Rect, stroke: Stroke) {
     paint_strokes(p, r, stroke, crate::kit::BRUSH_STROKES);
 }
 
-fn toggle_paint_notes(roll: &mut PianoRoll) {
-    if let Some(on) = roll.toolbar_paint.as_mut() {
+fn toggle_paint_notes(cx: &mut RollCx) {
+    if let Some(on) = cx.roll.toolbar_paint.as_mut() {
         *on = !*on;
     }
+    cx.app.status = if cx.roll.toolbar_paint == Some(true) {
+        "Paint notes on: drag in the piano roll"
+    } else {
+        "Paint notes off"
+    }
+    .into();
 }
 
 /// Three velocity bars under one freehand stroke.
@@ -612,7 +638,7 @@ fn paint_vel_curve(p: &Painter, r: Rect, stroke: Stroke) {
     paint_strokes(p, r, stroke, crate::kit::VEL_CURVE_STROKES);
 }
 
-/// Velocity curve is a saved preference; the roll only mirrors it for its icon.
+/// Velocity curve is a saved preference, not roll state.
 pub(super) fn commit_vel_curve(app: &mut App, on: bool) {
     app.vel_edit_mode = u8::from(on);
     app.save_config();
@@ -626,7 +652,7 @@ pub(super) fn commit_vel_curve(app: &mut App, on: bool) {
 
 /// Keep only overrides for registry IDs that differ from the action default:
 /// unknown IDs (removed/future tools) are ignored, and the stored map stays sparse.
-fn sanitize_for<C>(actions: &[Action<C>], raw: &BTreeMap<String, bool>) -> BTreeMap<String, bool> {
+fn sanitize_for<B: Bar>(actions: &[Action<B>], raw: &BTreeMap<String, bool>) -> BTreeMap<String, bool> {
     actions
         .iter()
         .filter_map(|a| raw.get(a.id).filter(|&&v| v != a.default_visible).map(|&v| (a.id.to_owned(), v)))
@@ -641,7 +667,7 @@ pub(super) fn sanitize_roll(raw: &BTreeMap<String, bool>) -> BTreeMap<String, bo
     sanitize_for(ROLL_ACTIONS, raw)
 }
 
-impl<C> Action<C> {
+impl<B: Bar> Action<B> {
     fn visible(&self, choices: &BTreeMap<String, bool>) -> bool {
         choices.get(self.id).copied().unwrap_or(self.default_visible)
     }
@@ -783,6 +809,23 @@ fn v1101_toolbar_action_ids_are_unique() {
     }
 }
 
+/// A roll command as a later button would register it: it reads and calls the
+/// app through its entry alone. Drawn by the roll toolbar's own renderer.
+#[cfg(test)]
+pub(super) fn roll_probe_strip(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
+    const PROBE: Action<PianoRoll> = Action {
+        id: "probe_paste",
+        label: "Probe paste",
+        help: "Paste the note clipboard at the playhead",
+        default_visible: true,
+        paint: paint_paste,
+        shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::PasteClips)].map(key_display),
+        disabled_reason: |cx| cx.app.roll_clip.is_none().then_some("Copy notes first."),
+        run: |cx| cx.app.roll_paste_notes(cx.roll, cx.roll.playhead_tick),
+    };
+    roll_strip(ui, app, roll, vec![&PROBE]);
+}
+
 #[cfg(test)]
 pub(super) fn show_all_for_layout_test(app: &mut App) -> Vec<&'static str> {
     ACTIONS.iter().map(|action| {
@@ -793,12 +836,12 @@ pub(super) fn show_all_for_layout_test(app: &mut App) -> Vec<&'static str> {
 
 /// The one toolbar button row: icon, hover help, selected state and
 /// accessibility. `act` gets each response and decides what a click does.
-fn strip<C>(
+fn strip<B: Bar>(
     ui: &mut Ui,
-    cx: &mut C,
-    actions: Vec<&'static Action<C>>,
-    toggles: &'static [Toggle<C>],
-    mut act: impl FnMut(&mut C, &Action<C>, Response),
+    cx: &mut B::Cx<'_>,
+    actions: Vec<&'static Action<B>>,
+    toggles: &'static [Toggle<B>],
+    mut act: impl FnMut(&mut B::Cx<'_>, &Action<B>, Response),
 ) {
     for action in actions {
         let key = (action.shortcut)(cx);
@@ -853,14 +896,14 @@ pub(super) fn action_strip(ui: &mut Ui, app: &mut App) {
 
 /// The right-click show/hide checklist. Returns the tool whose visibility the
 /// user just changed, already written into `choices`.
-fn picker<C>(
+fn picker<B: Bar>(
     band: &Response,
     over_toolbar: bool,
     id: &'static str,
-    actions: &'static [Action<C>],
+    actions: &'static [Action<B>],
     choices: &mut BTreeMap<String, bool>,
     row_help: fn(&str) -> &'static str,
-) -> Option<(&'static Action<C>, bool)> {
+) -> Option<(&'static Action<B>, bool)> {
     let id = egui::Id::new(id);
     // A clipped band checks the layer without registering a click overlay.
     // If a child opened its own menu this frame, it gets first refusal.
@@ -913,11 +956,18 @@ pub(super) fn visibility_picker(app: &mut App, band: &Response, over_toolbar: bo
     }
 }
 
+fn roll_strip(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll, shown: Vec<&'static Action<PianoRoll>>) {
+    strip(ui, &mut RollCx { app, roll }, shown, ROLL_TOGGLES, |cx, action, response| {
+        if response.clicked() {
+            (action.run)(cx);
+        }
+    });
+}
+
 /// The piano roll's own icon row, above its config row; the docked and floating
 /// roll share it. The row keeps one button of height with every tool hidden, so
 /// the right-click that brings them back still has somewhere to land.
 pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
-    roll.toolbar_vel_curve = app.vel_edit_mode == 1;
     let band = ui
         .horizontal_wrapped(|ui| {
             ui.set_min_height(ui.spacing().interact_size.y);
@@ -925,23 +975,7 @@ pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
                 .iter()
                 .filter(|a| a.visible(&app.roll_toolbar_visibility))
                 .collect();
-            strip(ui, roll, shown, ROLL_TOGGLES, |roll, action, response| {
-                if response.clicked() {
-                    (action.run)(roll);
-                    if action.id == QUANTIZE_NOTES {
-                        app.quantize_roll_notes(roll);
-                    } else if action.id == PAINT_NOTES {
-                        app.status = if roll.toolbar_paint == Some(true) {
-                            "Paint notes on: drag in the piano roll"
-                        } else {
-                            "Paint notes off"
-                        }
-                        .into();
-                    } else if action.id == VEL_CURVE {
-                        commit_vel_curve(app, roll.toolbar_vel_curve);
-                    }
-                }
-            });
+            roll_strip(ui, app, roll, shown);
             // The row's unused tail is toolbar too (right-click lands there).
             if ui.available_width().is_finite() {
                 ui.allocate_space(egui::vec2(ui.available_size_before_wrap().x, 0.0));
@@ -958,12 +992,10 @@ pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
         });
     if let Some((action, visible)) = changed {
         // A hidden icon could not show or clear its mode, so hiding disarms it.
-        let disarmed = !visible && ROLL_TOGGLES.iter().any(|t| t.id == action.id && (t.active)(roll));
+        let mut cx = RollCx { app: &mut *app, roll };
+        let disarmed = !visible && ROLL_TOGGLES.iter().any(|t| t.id == action.id && (t.active)(&cx));
         if disarmed {
-            (action.run)(roll);
-            if action.id == VEL_CURVE {
-                commit_vel_curve(app, false);
-            }
+            (action.run)(&mut cx);
         }
         let visibility = if visible { "shown" } else if disarmed { "hidden (mode off)" } else { "hidden" };
         app.status = format!("Roll toolbar: {} {visibility}", action.label);
