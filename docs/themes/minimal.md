@@ -80,10 +80,12 @@ numbers drift).
 
 | surface | built-in (controls / separators) | minimal (controls / separators) |
 |---|---|---|
-| arrangement + topbar | 26 / 7 | 15 / 5 |
+| arrangement + topbar | 25 / 7 | 15 / 5 |
 | mixer | 98 / 18 | 95 / 18 |
 | plugin editor | 28 / 3 | 22 / 3 |
 | piano roll (config rows) | 31 / 78 | 29 / 78 |
+
+_v1720 (card t_0b81ebd1): the top bar's record-group button is gone; arrangement + topbar built-in 26/7→25/7, minimal unchanged (it folds the record cluster into More…)._
 
 _v1350 (card t_2b339fde): the ruler behind the roll now paints section 1's time marker (one tag, one line); piano-roll built-in 30/77→31/78, minimal 28/77→29/78._
 
