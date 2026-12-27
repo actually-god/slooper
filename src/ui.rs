@@ -3385,7 +3385,7 @@ pub struct App {
     theme_tags: Vec<String>,
     theme_names: Vec<Option<String>>,
     /// Timeline loop: wrap the playhead at the loop region's end (mode
-    /// below) vs. park at the project end.
+    /// below) vs. roll on past the project end until STOP (v474).
     loop_tl: bool,
     /// Loop region mode: 0 = area (dragged handles), 1 = current longest
     /// (0 → last clip end), 2 = whole song (0 → project end).
@@ -43598,8 +43598,8 @@ fn grid_toolbar(ui: &mut egui::Ui, app: &mut App) {
         if ui
             .checkbox(&mut lt, "loop")
             .on_hover_text(
-                "Wrap the playhead at the end of the loop region instead of \
-                 parking at the project end",
+                "Wrap the playhead at the end of the loop region. When off, \
+                 playback rolls on past the project end until STOP",
             )
             .changed()
         {
@@ -48298,7 +48298,10 @@ fn chain_win_body(ui: &mut egui::Ui, app: &mut App, loop_i: usize) {
         ) {
             ui.label(crate::kit::dialog_note(t)).on_hover_text(
                 "Total reported latency of this chain's non-bypassed plugins \
-                 (VST2 initialDelay / VST3 / CLAP). Offline renders compensate it.",
+                 (VST2 initialDelay / VST3 / CLAP). Exports compensate it, and so does \
+                 audio clip playback unless the track is routed to or from another \
+                 track or keys a sidechain. Live input and MIDI playback are not \
+                 compensated.",
             );
         }
     });
