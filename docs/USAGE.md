@@ -878,14 +878,19 @@ new asset:
   **Paste notes** (the note clipboard lands at the playhead, in any track's
   roll, same as `Ctrl+V`), **Duplicate notes** (a copy of the selected notes
   goes right after them, same as `Ctrl+D`), **Delete notes** (the selected
-  notes or the selected legacy glide, same as `Delete`) and **Quantize
-  notes** (snap every note start onto the NEAREST quantize grid line — ties
-  round up — and each length to the nearest step, never below one step). The
-  controls row below it carries **preview** (reads **STOP** while
-  auditioning), **clear**, and **save**. The pattern has no length control —
-  it ends at the last note's tail. The status shows `notes · seconds · bpm`
-  — the tempo **is** the metronome's; change the bpm up top and the roll
-  follows.
+  notes or the selected legacy glide, same as `Delete`), **Undo note edit**
+  and **Redo note edit** (one step in this roll's own history, same as
+  `Ctrl+Z` / `Ctrl+Y`; the project's history stays as it is), **Select all
+  notes** (same as `Ctrl+A`), **Deselect notes** (clears the selection; an
+  active tool stays on) and **Quantize notes** (snap every note start onto
+  the NEAREST quantize grid line — ties round up — and each length to the
+  nearest step, never below one step). Right-click the row to add **Invert
+  selection**, which swaps selected and unselected notes (with none
+  selected, it selects them all). The controls row below it carries
+  **preview** (reads **STOP** while auditioning), **clear**, and **save**.
+  The pattern has no length control — it ends at the last note's tail. The
+  status shows `notes · seconds · bpm` — the tempo **is** the metronome's;
+  change the bpm up top and the roll follows.
 - **Same-pitch notes never overlap** (a `.mid` file cannot hold two
   overlapping notes of one pitch): when a **paste**, a **move/resize** drag, an
   **octave nudge** or the `midi.note.set` MCP tool lands a note on top of

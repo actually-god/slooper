@@ -381,6 +381,8 @@ fn paint_quantize_clips(p: &Painter, r: Rect, stroke: Stroke) {
 /// Why a selection tool is off; same words as the right-click menu's rows.
 const NO_NOTES_SELECTED: &str = "no notes selected \u{b7} click a note or ctrl+drag a box first";
 
+const NO_NOTES_IN_PATTERN: &str = "no notes in this pattern";
+
 /// The piano roll's row. Note tools only: nothing that acts on arranger clips,
 /// and no roll tool in the arranger bar above. A command is one entry here;
 /// tools that paste anchor at `roll.playhead_tick`, as Ctrl+V does.
@@ -441,6 +443,55 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     disabled_reason: |cx| (cx.roll.sel_notes.is_empty() && cx.roll.selected_glide().is_none())
         .then_some("nothing selected \u{b7} select notes or a legacy glide first"),
     run: |cx| cx.app.roll_delete(cx.roll),
+}, Action {
+    id: "undo_notes",
+    label: "Undo note edit",
+    help: "Undo the latest edit in this piano roll. The project keeps its own undo.",
+    default_visible: true,
+    paint: paint_undo,
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::Undo)].map(|k| format!("Ctrl+{}", key_display(k))),
+    disabled_reason: |cx| super::roll_undo_unavailable(cx.roll).then_some("nothing to undo in this piano roll"),
+    run: |cx| cx.app.roll_history_step(cx.roll, false),
+}, Action {
+    id: "redo_notes",
+    label: "Redo note edit",
+    help: "Redo the latest undone edit in this piano roll. The project keeps its own redo.",
+    default_visible: true,
+    paint: paint_redo,
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::Redo)].map(|k| format!("Ctrl+{}", key_display(k))),
+    disabled_reason: |cx| super::roll_redo_unavailable(cx.roll).then_some("nothing to redo in this piano roll"),
+    run: |cx| cx.app.roll_history_step(cx.roll, true),
+}, Action {
+    id: "select_all_notes",
+    label: "Select all notes",
+    help: "Select every note in the pattern.",
+    default_visible: true,
+    paint: paint_select_all,
+    shortcut: |_| Some("Ctrl+A".into()),
+    disabled_reason: |cx| cx.roll.pat.notes.is_empty().then_some(NO_NOTES_IN_PATTERN),
+    run: |cx| cx.app.roll_select_all(cx.roll),
+}, Action {
+    id: "deselect_notes",
+    label: "Deselect notes",
+    help: "Clear the selection in the piano roll. Notes and active tools stay as they are; Esc turns an active tool off first.",
+    default_visible: true,
+    paint: paint_empty_marquee,
+    shortcut: |_| Some("Esc".into()),
+    disabled_reason: |cx| (cx.roll.sel_notes.is_empty() && cx.roll.selected_glide().is_none())
+        .then_some("nothing selected"),
+    run: |cx| if let Some(echo) = super::roll_deselect(cx.roll) {
+        cx.app.status = echo;
+    },
+}, Action {
+    id: "invert_notes",
+    label: "Invert selection",
+    help: "Select the notes that are not selected and deselect the rest. With none selected, selects them all.",
+    // Opt-in: the least used of the selection tools.
+    default_visible: false,
+    paint: paint_invert_selection,
+    shortcut: |_| None,
+    disabled_reason: |cx| cx.roll.pat.notes.is_empty().then_some(NO_NOTES_IN_PATTERN),
+    run: |cx| cx.app.roll_invert_selection(cx.roll),
 }, Action {
     id: QUANTIZE_NOTES,
     label: "Quantize notes",
@@ -850,6 +901,19 @@ fn paint_select_all(p: &Painter, r: Rect, stroke: Stroke) {
     let c = r.center();
     p.line_segment([c + egui::vec2(-3.5, -1.5), c + egui::vec2(1.5, -1.5)], stroke);
     p.line_segment([c + egui::vec2(-1.5, 1.5), c + egui::vec2(3.5, 1.5)], stroke);
+}
+
+/// A square split corner to corner, one half shaded: the two halves swap.
+fn paint_invert_selection(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    let at = |x, y| c + egui::vec2(x, y);
+    let square = [at(-5.0, -5.0), at(5.0, -5.0), at(5.0, 5.0), at(-5.0, 5.0), at(-5.0, -5.0)];
+    for edge in square.windows(2) {
+        p.line_segment([edge[0], edge[1]], stroke);
+    }
+    for k in [0.0, 3.5, 7.0] {
+        p.line_segment([at(k - 5.0, 5.0), at(5.0, k - 5.0)], stroke);
+    }
 }
 
 #[test]
