@@ -874,14 +874,18 @@ new asset:
   piano keys at the left of the roll play at 100.
 - The roll's icon row carries **Cut notes** (the selected notes move to the
   note clipboard, same as `Ctrl+X`), **Copy notes** (the selected notes go
-  to the note clipboard and stay in the pattern, same as `Ctrl+C`) and
-  **Quantize notes** (snap every note start onto the NEAREST quantize grid
-  line — ties round up — and each length to the nearest step, never below
-  one step). The controls row below it carries **preview** (reads **STOP**
-  while auditioning), **clear**, and **save**. The pattern has no length
-  control — it ends at the last note's tail. The status shows `notes ·
-  seconds · bpm` — the tempo **is** the metronome's; change the bpm up top
-  and the roll follows.
+  to the note clipboard and stay in the pattern, same as `Ctrl+C`),
+  **Paste notes** (the note clipboard lands at the playhead, in any track's
+  roll, same as `Ctrl+V`), **Duplicate notes** (a copy of the selected notes
+  goes right after them, same as `Ctrl+D`), **Delete notes** (the selected
+  notes or the selected legacy glide, same as `Delete`) and **Quantize
+  notes** (snap every note start onto the NEAREST quantize grid line — ties
+  round up — and each length to the nearest step, never below one step). The
+  controls row below it carries **preview** (reads **STOP** while
+  auditioning), **clear**, and **save**. The pattern has no length control —
+  it ends at the last note's tail. The status shows `notes · seconds · bpm`
+  — the tempo **is** the metronome's; change the bpm up top and the roll
+  follows.
 - **Same-pitch notes never overlap** (a `.mid` file cannot hold two
   overlapping notes of one pitch): when a **paste**, a **move/resize** drag, an
   **octave nudge** or the `midi.note.set` MCP tool lands a note on top of

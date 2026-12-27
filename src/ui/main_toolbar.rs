@@ -412,6 +412,36 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_copy_notes(cx.roll),
 }, Action {
+    id: "paste_notes",
+    label: "Paste notes",
+    help: "Paste the note clipboard at the playhead, including notes copied in another track's roll.",
+    default_visible: true,
+    paint: paint_paste,
+    shortcut: |_| Some("Ctrl+V".into()),
+    disabled_reason: |cx| cx.app.roll_clip.as_ref().is_none_or(|c| c.is_empty())
+        .then_some("note clipboard is empty \u{b7} copy some notes first"),
+    run: |cx| cx.app.roll_paste_notes(cx.roll, cx.roll.playhead_tick),
+}, Action {
+    id: "duplicate_notes",
+    label: "Duplicate notes",
+    help: "Copy the selected notes and place the copy right after them. The originals stay.",
+    default_visible: true,
+    paint: paint_duplicate,
+    shortcut: |_| Some("Ctrl+D".into()),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_duplicate_notes(cx.roll),
+}, Action {
+    id: "delete_notes",
+    label: "Delete notes",
+    help: "Delete the selected notes, or the selected legacy glide. A selected curve point goes before its note.",
+    default_visible: true,
+    paint: paint_delete,
+    shortcut: |_| Some(key_display(egui::Key::Delete)),
+    // A selected curve point always has its note selected.
+    disabled_reason: |cx| (cx.roll.sel_notes.is_empty() && cx.roll.selected_glide().is_none())
+        .then_some("nothing selected \u{b7} select notes or a legacy glide first"),
+    run: |cx| cx.app.roll_delete(cx.roll),
+}, Action {
     id: QUANTIZE_NOTES,
     label: "Quantize notes",
     help: "Snap every note onto the quantize grid",
