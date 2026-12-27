@@ -720,6 +720,48 @@ fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, same: f32) -> Res
     Ok(pi)
 }
 
+/// v1710: is point `pi` of note `ni`'s curve the first or the last one?
+fn roll_curve_end(pat: &Pattern, ni: usize, pi: usize) -> bool {
+    let bend = pat.notes.get(ni).and_then(|n| n.bend);
+    let nb = bend.and_then(|c| pat.note_bends.get(c as usize));
+    pi == 0 || nb.is_none_or(|nb| pi + 1 >= nb.pts.len())
+}
+
+/// v1710: remove one point from note `ni`'s pitch curve (right-click on its
+/// dot, or Delete with the dot selected). The first and last point stay,
+/// because a curve always spans its note. Returns the status line.
+fn roll_remove_curve_point(
+    pat: &mut Pattern,
+    sel_nb_pt: &mut Option<(usize, usize)>,
+    nb_pts: &mut Vec<(usize, usize, egui::Pos2)>,
+    changed: &mut bool,
+    ni: usize,
+    pi: usize,
+) -> String {
+    if roll_curve_end(pat, ni, pi) {
+        return "a curve's end points stay \u{b7} Shift+right-click the note clears the curve".into();
+    }
+    let n = pat.notes[ni];
+    // `roll_curve_end` found the curve and an inner point.
+    let pts = &mut pat.note_bends[n.bend.unwrap() as usize].pts;
+    pts.remove(pi);
+    let left = pts.len();
+    // A selected later point moves down one. Copied notes share a curve, so
+    // compare the curve, not the note.
+    *sel_nb_pt = sel_nb_pt.and_then(|(si, sp)| {
+        if sp < pi || pat.notes.get(si).and_then(|s| s.bend) != n.bend {
+            Some((si, sp))
+        } else {
+            (sp > pi).then(|| (si, sp - 1))
+        }
+    });
+    // The painted dots still carry the old point numbers.
+    nb_pts.clear();
+    pat.bake_bends();
+    *changed = true;
+    format!("removed a curve point from {} \u{b7} {left} left", note_name(n.note))
+}
+
 /// Floating piano-roll editor (the top-bar "Piano roll" window). Notes are
 /// drawn on the metronome grid exactly like the timeline: drag on empty
 /// space draws a note, drag on a note moves its whole selection, drag a
@@ -19096,7 +19138,16 @@ impl App {
                     (i.modifiers.command && i.key_pressed(egui::Key::V))
                         || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))),
                     i.modifiers.command && i.key_pressed(egui::Key::A),
-                    i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace),
+                    // v1710: a held key acts once, so removing a curve point
+                    // never runs on into deleting its note.
+                    i.events.iter().any(|e| {
+                        matches!(e, egui::Event::Key {
+                            key: egui::Key::Delete | egui::Key::Backspace,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        })
+                    }),
                     // v630: Ctrl+D - the grid's duplicate, for notes (the
                     // focused roll swallowed it: handle_shortcuts returns early).
                     i.modifiers.command && i.key_pressed(egui::Key::D),
@@ -19165,10 +19216,25 @@ impl App {
             }
             if a {
                 roll.sel_notes = (0..roll.pat.notes.len()).collect();
+                roll.sel_nb_pt = None;
                 // v38 R6: select-all confirms (was silent).
                 self.status = format!("selected all {} note(s)", roll.sel_notes.len());
             }
-            if d && !roll.sel_notes.is_empty() {
+            if let Some((ni, pi)) = roll.sel_nb_pt.filter(|_| d) {
+                // v1710: the selected curve point answers before its note.
+                let end = roll_curve_end(&roll.pat, ni, pi);
+                self.status = roll_remove_curve_point(
+                    &mut roll.pat, &mut roll.sel_nb_pt, &mut roll.nb_pts,
+                    &mut roll.changed, ni, pi,
+                );
+                // A held grab carries the old point number too, and its
+                // release must not count as a double-click that adds one.
+                roll.gesture = RollGesture::None;
+                roll.note_press = None;
+                if end {
+                    self.status.push_str(" \u{b7} the note's right-click menu deletes the note");
+                }
+            } else if d && !roll.sel_notes.is_empty() {
                 let k = Self::roll_delete_selected(&mut roll);
                 // v38 R6: the delete key answers (was silent — "did my
                 // keypress even do anything?").
@@ -21357,6 +21423,29 @@ impl App {
         let hover_dot = hover.and_then(|p| {
             nb_dot_hit(&roll.pat.notes, &roll.sel_notes, &roll.pat.note_bends, p)
         });
+        // v1710: the curve dot a plain right-click at `p` acts on: the nearest
+        // painted one, within the 8 px a press grabs (dots on one spot: the
+        // selected note's, then the later note's). Off the dot itself, a
+        // note under the pointer keeps its menu: always near an end point,
+        // and near another note's point. So short and touching notes keep it.
+        let rmb_dot = |roll: &PianoRoll, p: egui::Pos2| -> Option<(usize, usize)> {
+            let idle = matches!(roll.gesture, RollGesture::None);
+            if !idle || !mods.is_none() || !rmb_surface(p) || in_bend(p) {
+                return None;
+            }
+            let (ni, pi, d) = roll
+                .nb_pts
+                .iter()
+                .map(|(ni, pi, q)| (*ni, *pi, q.distance(p)))
+                .filter(|(_, _, d)| *d <= 8.0)
+                .min_by_key(|(ni, _, d)| {
+                    let off = !sel_note_set.contains(ni);
+                    ((*d * 1000.0) as u32, off, std::cmp::Reverse(*ni))
+                })?;
+            let under = note_hit(&roll.pat.notes, &roll.pat.note_bends, p);
+            let end = roll_curve_end(&roll.pat, ni, pi);
+            (d <= 4.0 || under.is_none_or(|(i, _, _)| i == ni && !end)).then_some((ni, pi))
+        };
         // v38 R5: MODE CURSOR — say what a press WILL do before
         // it happens: pointing hand over a note body (select /
         // drag; wheel trims velocity), side-arrows on an end cap
@@ -21471,13 +21560,18 @@ impl App {
                         hp + egui::vec2(14.0, 14.0),
                         egui::Align2::LEFT_TOP,
                         format!(
-                            "{} \u{b7} vel {} \u{b7} {} \u{b7} RMB: length{}{}",
+                            "{} \u{b7} vel {} \u{b7} {} \u{b7} {}{}{}",
                             note_name(n.note),
                             n.vel,
                             if roll.wheel_vel.target.as_ref().is_some_and(|(ni, _)| *ni == i) {
                                 "wheel = velocity"
                             } else {
                                 "wheel = scroll"
+                            },
+                            match rmb_dot(roll, hp) {
+                                Some((ni, pi)) if roll_curve_end(&roll.pat, ni, pi) => "end point stays",
+                                Some(_) => "RMB: remove nearest point",
+                                None => "RMB: length",
                             },
                             if curve {
                                 " \u{b7} curve: drag dots \u{b7} double-click adds one \u{b7} Shift+RMB removes the curve"
@@ -21564,6 +21658,8 @@ impl App {
             i.pointer.button_pressed(egui::PointerButton::Primary)
                 && !i.pointer.button_down(egui::PointerButton::Primary)
         });
+        // v1710: this right-click acted on a curve dot, so no menu opens.
+        let mut dot_rmb = false;
         if let Some(pt) = resp
             .interact_pointer_pos()
             .or(if coalesced_press { hover } else { None })
@@ -21645,7 +21741,14 @@ impl App {
                             })
                         })
                         .unwrap_or(pt);
-                    roll.menu_anchor = rmb_surface(press).then_some(press);
+                    if let Some((ni, pi)) = rmb_dot(roll, press) {
+                        self.status = roll_remove_curve_point(
+                            &mut roll.pat, &mut roll.sel_nb_pt, &mut roll.nb_pts,
+                            &mut roll.changed, ni, pi,
+                        );
+                        dot_rmb = true;
+                    }
+                    roll.menu_anchor = (!dot_rmb && rmb_surface(press)).then_some(press);
                 }
             }
             // ---- press decides the gesture + selection ----
@@ -21663,6 +21766,11 @@ impl App {
                 let sec = sec_at(pt.x);
                 let row = (row_at(pt.y).clamp(0, 127)) as u8;
                 let last_press = roll.note_press.take();
+                // v1710: Delete means the selected dot, so pressing anything
+                // else that can be edited deselects it.
+                if !in_ruler(pt) && !in_vel_handle(pt) {
+                    roll.sel_nb_pt = None;
+                }
                 // v296: the ruler band seeks the start marker.
                 if in_ruler(pt) {
                     roll.gesture = RollGesture::Seek;
@@ -21817,10 +21925,11 @@ impl App {
                     roll.gesture = RollGesture::NbPt { idx, pi };
                     // Selecting a dot exposes its curve type in the toolbar.
                     roll.sel_nb_pt = Some((idx, pi));
-                    self.status =
-                        "moving a curve point \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
-                         \u{b7} wheel = amount \u{b7} toolbar = type"
-                            .into();
+                    self.status = format!(
+                        "moving a curve point{} \u{b7} Shift snaps time \u{b7} Ctrl snaps 100 cents \
+                         \u{b7} wheel = amount \u{b7} toolbar = type",
+                        if roll_curve_end(&roll.pat, idx, pi) { "" } else { " \u{b7} Delete removes it" }
+                    );
                     } else if paint_tool {
                         // v386 (card t_e3392369): Shift+LMB and the toolbar
                         // mode share this gesture. The row is LOCKED to the
@@ -22872,9 +22981,11 @@ impl App {
         }
         let mut defer_clip = 0u8;
         let clip_n = self.roll_clip.as_ref().map_or(0, |v| v.len());
-        resp.context_menu(crate::kit::scrolled(|ui| {
-            roll_rmb_menu(ui, roll, &mut self.status, rmb_hit, clip_n, &mut defer_clip)
-        }));
+        if !dot_rmb {
+            resp.context_menu(crate::kit::scrolled(|ui| {
+                roll_rmb_menu(ui, roll, &mut self.status, rmb_hit, clip_n, &mut defer_clip)
+            }));
+        }
         // v64 (S10): the menu's clipboard rows requested an op it cannot
         // perform itself (the note clipboard and the playhead live on the
         // App) — run it now that the closure dropped its borrows.
@@ -78604,6 +78715,7 @@ mod tests {
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
     include!("ui/v1690_roll_add_node_tests.rs");
+    include!("ui/v1710_roll_remove_node_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
     include!("ui/v1681_pitch_curve_range_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
@@ -78921,9 +79033,14 @@ mod tests {
             r.pat.bake_bends();
         }
         frame(&mut app, &ctx, vec![]);
-        let dot = app.piano_roll.as_ref().unwrap().nb_pts[1].2;
-        click_pt(&mut app, &ctx, dot);
-        assert_eq!(app.piano_roll.as_ref().unwrap().sel_nb_pt, Some((0, 1)));
+        let r = app.piano_roll.as_ref().unwrap();
+        let dot = r.nb_pts[1].2;
+        // v1710: select the note by its body; with a dot selected, Delete
+        // acts on the curve point instead.
+        let c = r.canvas_rect.unwrap();
+        click_pt(&mut app, &ctx, egui::pos2(c.min.x + 58.0 + 80.0, v386_row_y(c, 60)));
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!((&r.sel_notes[..], r.sel_nb_pt), (&[0][..], None));
         // Keyboard processing precedes the dot-wheel router in roll_pass.
         // A queued notch over the old dot can't target the surviving curve.
         let mods = egui::Modifiers::NONE;
