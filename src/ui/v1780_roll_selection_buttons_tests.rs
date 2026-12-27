@@ -99,7 +99,7 @@ fn v1780_docked_deselect_button_keeps_notes_and_armed_tools() {
         assert_eq!(v1770_click(&mut app, &ctx, "Deselect notes"), echo);
         let r = v1780_roll(&app);
         assert!(r.sel_notes.is_empty() && r.sel_bend.is_none(), "{echo}");
-        assert_eq!((r.toolbar_paint, app.vel_edit_mode), (Some(true), 1), "both tools stay armed");
+        assert_eq!((r.tool, app.vel_edit_mode), (Some(RollTool::Paint), 1), "both tools stay armed");
         assert_eq!((&r.pat, v1780_hist(&app)), (&pat, hist), "notes and history untouched");
     }
 }

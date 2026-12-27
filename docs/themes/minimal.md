@@ -83,7 +83,9 @@ numbers drift).
 | arrangement + topbar | 25 / 7 | 15 / 5 |
 | mixer | 98 / 18 | 95 / 18 |
 | plugin editor | 28 / 3 | 22 / 3 |
-| piano roll (config rows) | 31 / 127 | 29 / 127 |
+| piano roll (config rows) | 31 / 155 | 29 / 155 |
+
+_v1800 (card t_2ed0aec5): the piano roll's icon row adds the Select, Erase and Pitch curve buttons (vector strokes only); piano-roll built-in 31/127→31/155, minimal 29/127→29/155._
 
 _v1780 (card t_3169d4de): the piano roll's icon row adds the Undo, Redo, Select all and Deselect notes buttons (vector strokes only); piano-roll built-in 31/95→31/127, minimal 29/95→29/127._
 

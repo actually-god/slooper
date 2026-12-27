@@ -802,8 +802,9 @@ struct PianoRoll {
     /// True while the roll owns ordinary edit keys and blocks bare Space
     /// from toggling main transport. Global commands use their own guards.
     focused: bool,
-    /// Main-toolbar paint toggle; None while the roll body is not shown.
-    toolbar_paint: Option<bool>,
+    /// The editing mode armed on the roll's toolbar; None while the roll body
+    /// is not shown.
+    tool: Option<RollTool>,
     /// The playhead in pattern ticks, set once per frame: the one paste
     /// anchor for Ctrl+V, the right-click menu and the toolbar.
     playhead_tick: u32,
@@ -883,6 +884,32 @@ struct RollNoteKey {
     len: u32,
 }
 
+/// What a plain left press on the note grid does (v1800). One value, so the
+/// toolbar's modes exclude each other. Shift, Ctrl and Z gestures keep their
+/// meaning in every mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RollTool {
+    /// No mode armed: empty grid draws a note.
+    Draw,
+    Paint,
+    Select,
+    Erase,
+    PitchCurve,
+}
+
+impl RollTool {
+    /// The toolbar label, also used in status lines.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Draw => "Draw",
+            Self::Paint => "Paint notes",
+            Self::Select => "Select",
+            Self::Erase => "Erase",
+            Self::PitchCurve => "Pitch curve",
+        }
+    }
+}
+
 /// One in-flight piano-roll canvas gesture.
 #[derive(Clone, Copy, Debug)]
 enum RollGesture {
@@ -942,9 +969,9 @@ enum RollGesture {
     /// visited (the drag only ever extends this span, so a step is never
     /// painted twice); `n` = notes laid so far (status echo).
     Paint { row: u8, vlo: i64, vhi: i64, n: u32 },
-    /// Shift+RMB sweep: delete notes or orphan glides intersected by the
-    /// pointer segment from `prev` to the current frame. `n` and `g` are
-    /// the running counts reported on release.
+    /// Shift+RMB or Erase-mode sweep: delete notes or orphan glides
+    /// intersected by the pointer segment from `prev` to the current frame.
+    /// `n` and `g` are the running counts reported on release.
     /// `from` = the press point (the sweep goes live once the pointer is
     /// more than egui's click distance away from it — a stationary
     /// Shift+RMB click keeps the single-delete verbs); `live` = past that.
@@ -1181,13 +1208,18 @@ fn roll_hist_dirty(roll: &PianoRoll) -> bool {
 }
 
 /// The roll half of Escape, shared with its toolbar's **Deselect notes**
-/// (v1780): lets go of the notes, the glide and the curve point. Returns the
-/// status echo, or `None` when nothing was selected.
-fn roll_deselect(roll: &mut PianoRoll) -> Option<String> {
-    let n = roll.sel_notes.len();
-    let glide = roll.sel_bend.take().is_some();
-    let point = roll.sel_nb_pt.take().is_some();
-    roll.sel_notes.clear();
+/// (v1780) and a Select-mode press on empty grid (v1800): lets go of the
+/// notes, the glide and the curve point. Returns the status echo, or `None`
+/// when nothing was selected.
+fn roll_deselect(
+    sel_notes: &mut Vec<usize>,
+    sel_bend: &mut Option<usize>,
+    sel_nb_pt: &mut Option<(usize, usize)>,
+) -> Option<String> {
+    let n = sel_notes.len();
+    let glide = sel_bend.take().is_some();
+    let point = sel_nb_pt.take().is_some();
+    sel_notes.clear();
     (n > 0 || glide || point).then(|| {
         if n == 0 && glide { "deselected the glide".into() } else { format!("deselected {n} note(s)") }
     })
@@ -5596,7 +5628,7 @@ impl App {
                 } else if idle && self.asset_paint {
                     self.set_asset_paint(false);
                 } else if let Some(r) = self.piano_roll.as_mut().filter(|_| idle) {
-                    if let Some(echo) = roll_deselect(r) {
+                    if let Some(echo) = roll_deselect(&mut r.sel_notes, &mut r.sel_bend, &mut r.sel_nb_pt) {
                         self.status = echo;
                     }
                 }
@@ -9861,9 +9893,9 @@ impl App {
         }
         // v1320: so are the roll's tools, with the pointer on an unfocused roll.
         let on_roll = ctx.pointer_hover_pos().is_some_and(|p| {
-            // `toolbar_paint` is None while the roll body is not on screen,
+            // `tool` is None while the roll body is not on screen,
             // when `canvas_rect` still holds where it last painted.
-            let roll = self.piano_roll.as_ref().filter(|r| r.toolbar_paint.is_some());
+            let roll = self.piano_roll.as_ref().filter(|r| r.tool.is_some());
             let canvas = roll.and_then(|r| r.canvas_rect);
             canvas.is_some_and(|r| r.contains(p))
         });
@@ -10740,15 +10772,15 @@ impl App {
         (len > 0).then_some((k as u32, len))
     }
 
-    /// v1320: Escape turns off one armed roll tool, Paint notes first.
+    /// v1320: Escape turns off one armed roll tool, the editing mode first.
     fn escape_roll_tool(&mut self) -> bool {
         let curve = self.vel_edit_mode == 1;
         let Some(r) = self.piano_roll.as_mut() else {
             return false;
         };
-        if r.toolbar_paint == Some(true) {
-            r.toolbar_paint = Some(false);
-            self.status = "Paint notes off".into();
+        if let Some(tool) = r.tool.filter(|t| *t != RollTool::Draw) {
+            r.tool = Some(RollTool::Draw);
+            self.status = format!("{} off", tool.name());
         } else if curve {
             main_toolbar::commit_vel_curve(self, false);
         } else {
@@ -19673,7 +19705,7 @@ impl App {
         curve_echo: &mut Option<String>,
     ) {
         self.roll_painted = true; // v650: the body is on screen this frame
-        roll.toolbar_paint.get_or_insert(false);
+        roll.tool.get_or_insert(RollTool::Draw);
         // v505 (card t_1135b568, UI sweep roll-scroll): below the content's
         // natural size (the window floor is 80x70, far under the toolbar's
         // width and the canvas's 120 px floor) the toolbar's trailing
@@ -21261,13 +21293,26 @@ impl App {
         let (mods, z_down, rmb_down) = ui.input(|i| {
             (i.modifiers, i.key_down(egui::Key::Z), i.pointer.secondary_down())
         });
-        // Shift still arms both keyboard gestures. The toolbar toggle feeds
-        // only primary paint, leaving modified gestures and RMB alone.
+        // Shift still arms both keyboard gestures. The toolbar's modes feed
+        // only the primary button, leaving modified gestures and RMB alone.
         let shift_tool = mods.shift && !mods.command && !mods.alt;
-        let paint_tool = shift_tool || (roll.toolbar_paint == Some(true) && mods.is_none());
+        let armed = |t: RollTool| roll.tool == Some(t);
+        let paint_tool = shift_tool || (armed(RollTool::Paint) && mods.is_none());
+        let select_tool = armed(RollTool::Select);
+        let erase_tool = armed(RollTool::Erase) && mods.is_none();
+        // Alt keeps its Alt+Z meaning (warp the whole curve).
+        let pitch_tool = armed(RollTool::PitchCurve) && !mods.shift && !mods.command;
         let rmb_surface = |p| in_grid(p) && !in_ruler(p) && !in_vel(p);
         let z_note_hit = |notes: &[crate::midipat::Note], bends: &[crate::midipat::NoteBend], p| {
-            if z_down { note_hit(notes, bends, p) } else { None }
+            if z_down || pitch_tool { note_hit(notes, bends, p) } else { None }
+        };
+        // v1800: where a press starts an Erase stroke (Z over a note still
+        // draws its pitch curve).
+        let erases_at = |pat: &Pattern, p| {
+            erase_tool
+                && rmb_surface(p)
+                && !in_vel_handle(p)
+                && z_note_hit(&pat.notes, &pat.note_bends, p).is_none()
         };
         let hover_dot = hover.and_then(|p| {
             nb_dot_hit(&roll.pat.notes, &roll.sel_notes, &roll.pat.note_bends, p)
@@ -21314,6 +21359,9 @@ impl App {
                 }
                 RollGesture::NbPt { .. } => return Some(egui::CursorIcon::Grabbing),
                 RollGesture::VelCurve => return Some(egui::CursorIcon::Crosshair),
+                RollGesture::Marquee { .. } if select_tool => {
+                    return Some(egui::CursorIcon::Crosshair);
+                }
                 _ => {}
             }
             // v1320: a window or menu over the canvas keeps its own cursor.
@@ -21331,6 +21379,8 @@ impl App {
             } else if in_ruler(hp) || matches!(roll.gesture, RollGesture::Seek) {
                 // v296: the main ruler's pointing hand (click/drag to seek).
                 Some(egui::CursorIcon::PointingHand)
+            } else if erases_at(&roll.pat, hp) {
+                Some(ROLL_SWEEP_CURSOR)
             } else if in_grid(hp) {
                 // Same primary priority as the press: lanes first, then
                 // Z over a note, then a curve dot, then paint.
@@ -21422,7 +21472,9 @@ impl App {
                                 Some(_) => "RMB: remove nearest point",
                                 None => "RMB: length",
                             },
-                            if curve {
+                            if pitch_tool {
+                                " \u{b7} drag: draw pitch curve"
+                            } else if curve {
                                 " \u{b7} curve: drag dots \u{b7} double-click adds one \u{b7} Shift+RMB removes the curve"
                             } else {
                                 " \u{b7} Z+drag: draw pitch curve \u{b7} double-click: add a point"
@@ -21633,6 +21685,32 @@ impl App {
                     if self.preview_running() && self.roll_hold.is_none() {
                         *preview = true;
                     }
+                } else if erases_at(&roll.pat, pt) {
+                    // v1800: the Shift+RMB sweep on the left button. The press
+                    // takes the topmost note (or glide) under it, a drag
+                    // everything it crosses from here.
+                    let (mut n, mut g) = (0, 0);
+                    if in_bend(pt) {
+                        if let Some((i, _)) = bend_hit_at(&roll.pat.bend_segs, pt) {
+                            roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, i);
+                            g = 1;
+                        }
+                    } else if let Some((i, _, _)) = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
+                        roll_remove_note_at(
+                            &mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt,
+                            &mut roll.nb_pts, i,
+                        );
+                        roll.pat.bake_bends();
+                        roll.pat.compact_note_bends();
+                        roll.changed = true;
+                        n = 1;
+                    }
+                    roll.gesture = RollGesture::Sweep { from: pt, prev: pt, live: false, n, g };
+                    roll.focused = true; // so Ctrl+Z reaches this buffer
+                    self.status = format!(
+                        "sweep delete \u{b7} {} deleted \u{b7} release to finish",
+                        n + g
+                    );
                 // v52 R6: the expression lanes own their bands.
                 } else if in_bend(pt) {
                     match bend_hit_at(&roll.pat.bend_segs, pt) {
@@ -21716,6 +21794,9 @@ impl App {
                     // warp. The v52 lane-creating Z-drag is retired here.
                     if !roll.sel_notes.contains(&idx) {
                         roll.sel_notes = vec![idx];
+                    }
+                    if pitch_tool {
+                        roll.focused = true; // as for a Paint stroke
                     }
                     let nm = note_name(roll.pat.notes[idx].note);
                     let row = roll.pat.notes[idx].note as i32;
@@ -21904,6 +21985,16 @@ impl App {
                         if mods.command {
                             // Ctrl/Cmd marquee on empty space replaces the selection; Shift paints.
                             roll.gesture = RollGesture::Marquee { from: pt };
+                        } else if select_tool {
+                            // v1800: the same box without Ctrl. The press lets
+                            // go of the old selection, so a click clears it.
+                            roll.focused = true;
+                            if let Some(echo) = roll_deselect(
+                                &mut roll.sel_notes, &mut roll.sel_bend, &mut roll.sel_nb_pt,
+                            ) {
+                                self.status = echo;
+                            }
+                            roll.gesture = RollGesture::Marquee { from: pt };
                         } else {
                             // Draw a new note (drag lengthens it).
                             let st = tick_of(snap(sec));
@@ -21960,7 +22051,7 @@ impl App {
                         // v386: extend to the pointer's snap step, keeping
                         // the pressed row. Preserve the Shift release/pause
                         // rule; the toolbar toggle can also sustain a stroke.
-                        if mods.shift || roll.toolbar_paint == Some(true) {
+                        if mods.shift || roll.tool == Some(RollTool::Paint) {
                             let x = pt.x.clamp(grid_x0, rect.max.x - SB);
                             let k = ((sec_at(x) / paint_step_sec).floor() as i64).max(0);
                             let (mut lo, mut hi) = (vlo, vhi);
@@ -22001,7 +22092,7 @@ impl App {
                         }
                     }
                     RollGesture::Sweep { from, prev, live, n, g } => {
-                        if mods.shift {
+                        if mods.shift || roll.tool == Some(RollTool::Erase) {
                             let a = if live { prev } else { from };
                             let (dn, dg) = sweep_step(
                                 &mut roll.pat,
@@ -22412,7 +22503,7 @@ impl App {
                     // result line. A never-live sweep (no drag) deletes
                     // nothing here — the click path owns that.
                     let (mut dn, mut dg) = (n, g);
-                    if mods.shift {
+                    if mods.shift || roll.tool == Some(RollTool::Erase) {
                         let (a, b) = sweep_step(
                             &mut roll.pat,
                             &mut roll.sel_notes,
@@ -22669,13 +22760,32 @@ impl App {
         }
         if let Some(ic) = hover_icon {
             ui.ctx().set_cursor_icon(ic);
+            let aim = ic == egui::CursorIcon::Crosshair;
             if ic == ROLL_PAINT_CURSOR {
                 self.tool_cursor = Some(crate::kit::ToolCursor::RollPaint);
-            } else if ic == egui::CursorIcon::Crosshair
+            } else if ic == ROLL_SWEEP_CURSOR && roll.tool == Some(RollTool::Erase) {
+                self.tool_cursor = Some(crate::kit::ToolCursor::RollErase);
+            } else if aim
                 && (matches!(roll.gesture, RollGesture::VelCurve)
                     || vel_curve_now && hover.is_some_and(in_vel))
             {
                 self.tool_cursor = Some(crate::kit::ToolCursor::VelCurve);
+            } else if aim
+                && pitch_tool
+                && (matches!(roll.gesture, RollGesture::NbDraw { .. } | RollGesture::NbWarp { .. })
+                    || hover.is_some_and(|p| {
+                        z_note_hit(&roll.pat.notes, &roll.pat.note_bends, p).is_some()
+                    }))
+            {
+                self.tool_cursor = Some(crate::kit::ToolCursor::PitchCurve);
+            } else if aim
+                && select_tool
+                && (matches!(roll.gesture, RollGesture::Marquee { .. })
+                    || !z_down
+                        && matches!(roll.gesture, RollGesture::None)
+                        && hover.is_some_and(rmb_surface))
+            {
+                self.tool_cursor = Some(crate::kit::ToolCursor::RollSelect);
             }
         }
         // v55 (S2): decide the RMB menu's target NOW — the geometry
@@ -23184,7 +23294,7 @@ impl App {
                     canvas_rect: None,
                     wheel_vel: Default::default(),
                     new_vel: 100,
-                    toolbar_paint: None,
+                    tool: None,
                     playhead_tick: 0,
                     sel_notes: Vec::new(),
                     drag_notes: Vec::new(),
@@ -23280,7 +23390,7 @@ impl App {
         rb.wheel_vel.target = None;
         rb.wheel_vel.remainder = 0.0;
         rb.hist.reset(); // v377: a retargeted buffer starts a fresh history
-        rb.toolbar_paint = None;
+        rb.tool = None;
         rb.edit_asset = Some(id);
         rb.changed = false;
         rb.sel_notes.clear();
@@ -30545,11 +30655,12 @@ impl App {
             self.piano_roll_window(ui);
         }
         // An unpainted roll (collapsed or in a background tab) cannot retain
-        // its paint mode; the next body paint brings it back unarmed.
-        if !self.roll_painted
-            && self.piano_roll.as_mut().and_then(|roll| roll.toolbar_paint.take()) == Some(true)
-        {
-            self.status = "Paint notes off: piano roll is not active".into();
+        // its editing mode; the next body paint brings it back unarmed.
+        if !self.roll_painted {
+            let tool = self.piano_roll.as_mut().and_then(|roll| roll.tool.take());
+            if let Some(tool) = tool.filter(|t| *t != RollTool::Draw) {
+                self.status = format!("{} off: piano roll is not active", tool.name());
+            }
         }
         if self.auto_edit.is_some() {
             self.auto_window(ui);
@@ -30732,8 +30843,11 @@ impl App {
             return;
         };
         let stock = match tool {
-            crate::kit::ToolCursor::VelCurve => egui::CursorIcon::Crosshair,
-            _ => ROLL_PAINT_CURSOR,
+            crate::kit::ToolCursor::VelCurve
+            | crate::kit::ToolCursor::RollSelect
+            | crate::kit::ToolCursor::PitchCurve => egui::CursorIcon::Crosshair,
+            crate::kit::ToolCursor::RollErase => ROLL_SWEEP_CURSOR,
+            crate::kit::ToolCursor::ArrangerPaint | crate::kit::ToolCursor::RollPaint => ROLL_PAINT_CURSOR,
         };
         if ctx.output(|o| o.cursor_icon) == stock {
             ctx.set_cursor_image(Some(tool.image()));
@@ -59794,7 +59908,7 @@ mod tests {
             canvas_rect: None,
             wheel_vel: Default::default(),
             new_vel: 100,
-            toolbar_paint: None,
+            tool: None,
             playhead_tick: 0,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
@@ -60069,7 +60183,7 @@ mod tests {
             canvas_rect: None,
             wheel_vel: Default::default(),
             new_vel: 100,
-            toolbar_paint: None,
+            tool: None,
             playhead_tick: 0,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
@@ -78518,6 +78632,7 @@ mod tests {
     include!("ui/v1770_roll_clipboard_buttons_tests.rs");
     include!("ui/v1780_roll_selection_buttons_tests.rs");
     include!("ui/v1790_roll_note_move_buttons_tests.rs");
+    include!("ui/v1800_roll_tool_modes_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
@@ -97985,7 +98100,7 @@ mod tests {
             canvas_rect: None,
             wheel_vel: Default::default(),
             new_vel: 100,
-            toolbar_paint: None,
+            tool: None,
             playhead_tick: 0,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),

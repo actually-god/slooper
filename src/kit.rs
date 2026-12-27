@@ -1521,6 +1521,28 @@ pub(crate) const VEL_CURVE_STROKES: IconStrokes = &[
     &[(-6.0, -1.0), (-3.0, -4.0), (0.0, -5.0), (3.0, -4.0), (6.0, -1.0)],
 ];
 
+/// Box-select corners with an arrow pointer (roll Select).
+pub(crate) const SELECT_STROKES: IconStrokes = &[
+    &[(-6.0, -3.0), (-6.0, -6.0), (-3.0, -6.0)],
+    &[(1.0, -6.0), (4.0, -6.0), (4.0, -3.0)],
+    &[(-6.0, 1.0), (-6.0, 4.0), (-3.0, 4.0)],
+    &[(0.0, 0.0), (6.0, 2.5), (3.2, 3.4), (2.2, 6.0), (0.0, 0.0)],
+];
+
+/// Tilted eraser on a base line (roll Erase), working end down-left.
+pub(crate) const ERASER_STROKES: IconStrokes = &[
+    &[(-6.0, 2.0), (1.0, -5.0), (5.0, -1.0), (-2.0, 6.0), (-6.0, 2.0)],
+    &[(-3.0, -1.0), (1.0, 3.0)],
+    &[(1.5, 6.0), (6.0, 6.0)],
+];
+
+/// A bend between two control points (roll Pitch curve).
+pub(crate) const PITCH_CURVE_STROKES: IconStrokes = &[
+    &[(-6.0, 3.0), (-3.0, 3.0), (-3.0, 6.0), (-6.0, 6.0), (-6.0, 3.0)],
+    &[(-3.0, 4.5), (-1.0, 3.5), (0.0, 0.0), (1.0, -3.5), (3.0, -4.5)],
+    &[(3.0, -6.0), (6.0, -6.0), (6.0, -3.0), (3.0, -3.0), (3.0, -6.0)],
+];
+
 /// The curve pointer's aiming cross (the hotspot is its centre).
 const AIM_STROKES: IconStrokes = &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]];
 
@@ -1535,13 +1557,16 @@ pub(crate) enum ToolCursor {
     ArrangerPaint,
     RollPaint,
     VelCurve,
+    RollSelect,
+    RollErase,
+    PitchCurve,
 }
 
 impl ToolCursor {
     /// The bitmap, built once: the integration dedupes on the `Arc` pointer.
     pub(crate) fn image(self) -> egui::CustomCursorImage {
-        static IMAGES: [std::sync::OnceLock<egui::CustomCursorImage>; 3] =
-            [const { std::sync::OnceLock::new() }; 3];
+        static IMAGES: [std::sync::OnceLock<egui::CustomCursorImage>; 6] =
+            [const { std::sync::OnceLock::new() }; 6];
         IMAGES[self as usize].get_or_init(|| self.draw()).clone()
     }
 
@@ -1551,6 +1576,15 @@ impl ToolCursor {
             Self::RollPaint => (&[(PENCIL_STROKES, (13.0, 18.0), 2.0)], [3, 28]),
             Self::VelCurve => (
                 &[(AIM_STROKES, (8.0, 8.0), 1.2), (VEL_CURVE_STROKES, (20.5, 20.5), 1.4)],
+                [8, 8],
+            ),
+            Self::RollSelect => (
+                &[(AIM_STROKES, (8.0, 8.0), 1.2), (SELECT_STROKES, (20.5, 20.5), 1.4)],
+                [8, 8],
+            ),
+            Self::RollErase => (&[(ERASER_STROKES, (13.0, 17.0), 1.8)], [5, 24]),
+            Self::PitchCurve => (
+                &[(AIM_STROKES, (8.0, 8.0), 1.2), (PITCH_CURVE_STROKES, (20.5, 20.5), 1.4)],
                 [8, 8],
             ),
         };
