@@ -350,9 +350,9 @@ impl NoteBend {
 
     /// Add one point ON the curve at `t`, at the pitch the curve has there,
     /// and return its index. The caller checks [`NB_MAX_PTS`] first. Existing
-    /// points keep their time and pitch. Splitting a shaped segment nearly
-    /// keeps its shape: one half is exact, the other is re-fitted
-    /// ([`part_curvature`]).
+    /// points keep their time and pitch. The shape between them is nearly
+    /// kept: a shaped segment splits into one exact half and one re-fitted
+    /// half ([`part_curvature`]); a smooth curve gets new tangents.
     pub fn add_on_curve(&mut self, t: f32) -> usize {
         debug_assert!(self.pts.len() < NB_MAX_PTS);
         let at = self.pts.partition_point(|p| p.t < t);
@@ -2752,6 +2752,15 @@ mod tests {
         new.add_on_curve(0.4);
         assert!(!new.shaped());
         assert!(max_diff(&old, &new) < 0.01);
+        // A smooth curve bends slightly around the new point, because its
+        // tangents follow the points: under 5% of this 1000 cent swing.
+        let old = NoteBend::new([(0.0, 0.0), (0.3, 700.0), (0.6, -300.0), (1.0, 200.0)]);
+        for i in 1..100 {
+            let mut new = old.clone();
+            new.add_on_curve(i as f32 / 100.0 + 0.002);
+            let d = max_diff(&old, &new);
+            assert!(d < 50.0, "smooth split {i}: {d} cents off");
+        }
     }
 
     /// v265 (card t_0dc36e26): shapes persist through the ADDITIVE

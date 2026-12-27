@@ -690,9 +690,10 @@ fn roll_fix_overlaps(
 
 /// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
 /// the pitch the curve has there. A note without a curve gets a flat one.
-/// `gap` = the closest allowed distance (in `t`) to a note end or another
-/// point. Returns the new point's index, or why nothing was added.
-fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, gap: f32) -> Result<usize, String> {
+/// `same` = how close in `t` counts as the time of an existing point; never
+/// less than the 1/1000 step the file stores. Returns the new point's index,
+/// or why nothing was added.
+fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, same: f32) -> Result<usize, String> {
     let bend = pat.notes.get(idx).ok_or("the note is gone")?.bend.map(|c| c as usize);
     let own = bend.filter(|&c| pat.note_bends.get(c).is_some_and(|nb| nb.active()));
     let mut nb = match own {
@@ -703,8 +704,9 @@ fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, gap: f32) -> Resu
     if nb.pts.len() >= max {
         return Err(format!("this curve already has the maximum of {max} points"));
     }
-    if t < gap || 1.0 - t < gap || nb.pts.iter().any(|p| (p.t - t).abs() < gap) {
-        return Err("too close to a note end or another point, zoom in for more room".into());
+    let t = t.clamp(0.0, 1.0);
+    if nb.pts.iter().any(|p| (p.t - t).abs() < same.max(1e-3)) {
+        return Err("there is already a point at this time".into());
     }
     let pi = nb.add_on_curve(t);
     match own {
@@ -19392,7 +19394,8 @@ impl App {
                     hp.and_then(|h| {
                         roll.nb_pts
                             .iter()
-                            .find(|(_, _, pos)| pos.distance(h) <= 8.0)
+                            .filter(|(_, _, pos)| pos.distance(h) <= 8.0)
+                            .min_by(|a, b| a.2.distance(h).total_cmp(&b.2.distance(h)))
                             .map(|(a, b, _)| (*a, *b))
                     })
                 });
@@ -21228,7 +21231,8 @@ impl App {
                           bends: &[crate::midipat::NoteBend],
                           pt: egui::Pos2|
          -> Option<(usize, usize)> {
-            let scan = |ni: usize| -> Option<(usize, usize)> {
+            // v1690: the NEAREST dot, so dots that overlap stay reachable.
+            let scan = |ni: usize| -> Option<(usize, usize, f32)> {
                 let n = notes.get(ni)?;
                 let ci = n.bend?;
                 let nb = bends.get(ci as usize).filter(|nb| nb.active())?;
@@ -21239,28 +21243,26 @@ impl App {
                 if pt.x < x0 - 8.0 || pt.x > x1 + 8.0 {
                     return None;
                 }
-                for (pi, p) in nb.pts.iter().enumerate() {
-                    let q = egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n.note as i32, p.cents));
-                    if (pt - q).length() <= 8.0 {
-                        return Some((ni, pi));
-                    }
-                }
-                None
+                nb.pts
+                    .iter()
+                    .map(|p| egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n.note as i32, p.cents)))
+                    .map(|q| (pt - q).length())
+                    .enumerate()
+                    .filter(|(_, d)| *d <= 8.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(pi, d)| (ni, pi, d))
             };
-            for &ni in sel.iter().rev() {
-                if let Some(h) = scan(ni) {
-                    return Some(h);
-                }
-            }
-            for ni in (0..notes.len()).rev() {
-                if sel.contains(&ni) {
-                    continue;
-                }
-                if let Some(h) = scan(ni) {
-                    return Some(h);
-                }
-            }
-            None
+            // Selected notes first; a tie goes to the later note.
+            let near = |a: &(usize, usize, f32), b: &(usize, usize, f32)| a.2.total_cmp(&b.2);
+            sel.iter()
+                .rev()
+                .filter_map(|&ni| scan(ni))
+                .min_by(near)
+                .or_else(|| {
+                    let rest = (0..notes.len()).rev().filter(|ni| !sel.contains(ni));
+                    rest.filter_map(scan).min_by(near)
+                })
+                .map(|(ni, pi, _)| (ni, pi))
         };
         // v1002: test the continuous stroke against each note's geometry,
         // not discrete pointer samples. The ruler and expression lanes own
@@ -21800,6 +21802,18 @@ impl App {
                     if !roll.sel_notes.contains(&idx) {
                         roll.sel_notes = vec![idx];
                     }
+                    if mods.is_none() {
+                        // An end dot reaches over a touching note: past its
+                        // own note, the press belongs to the note under it.
+                        let own = roll.pat.notes.get(idx).is_some_and(|n| {
+                            let s0 = t_of(n.start);
+                            (s0..=s0 + t_of(n.len.max(1))).contains(&sec)
+                        });
+                        let under = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt);
+                        let on = under.filter(|_| !own).map_or(idx, |(i, _, _)| i);
+                        let again = last_press.is_some_and(|(i, _)| i == on);
+                        roll.note_press = Some((on, again));
+                    }
                     roll.gesture = RollGesture::NbPt { idx, pi };
                     // Selecting a dot exposes its curve type in the toolbar.
                     roll.sel_nb_pt = Some((idx, pi));
@@ -22212,8 +22226,12 @@ impl App {
                                     } else {
                                         let tmin = nb.pts[pi - 1].t + 1e-3;
                                         let tmax = nb.pts[pi + 1].t - 1e-3;
-                                        nb.pts[pi].t =
-                                            (t as f32).clamp(tmin.min(1.0), tmax.max(0.0));
+                                        // v1690: close neighbours leave no
+                                        // room, so the time stays (`clamp`
+                                        // panics when min > max).
+                                        if tmin <= tmax {
+                                            nb.pts[pi].t = (t as f32).clamp(tmin, tmax);
+                                        }
                                         nb.pts[pi].cents = c;
                                     }
                                     edited = true;
@@ -22639,16 +22657,20 @@ impl App {
             // egui counts a triple when another click came just before.
             if resp.double_clicked() || resp.triple_clicked() {
                 if let Some((idx, true)) = roll.note_press.take() {
-                    let (t, gap) = roll.pat.notes.get(idx).map_or((0.0, 1.0), |n| {
+                    // The same pixel column is the same time.
+                    let (t, same) = roll.pat.notes.get(idx).map_or((0.0, 1.0), |n| {
                         let (s0, dur) = (t_of(n.start), t_of(n.len.max(1)).max(1e-6));
                         let (x0, x1) = note_x_span(s0, dur);
-                        (((sec_at(pt.x) - s0) / dur) as f32, EDGE_PX / (x1 - x0))
+                        (((sec_at(pt.x) - s0) / dur) as f32, 0.5 / (x1 - x0))
                     });
-                    let echo = match roll_add_curve_point(&mut roll.pat, idx, t, gap) {
+                    let echo = match roll_add_curve_point(&mut roll.pat, idx, t, same) {
                         Ok(pi) => {
                             // The dots painted this frame lack the new one.
                             roll.nb_pts.clear();
                             roll.sel_nb_pt = Some((idx, pi));
+                            if !roll.sel_notes.contains(&idx) {
+                                roll.sel_notes = vec![idx];
+                            }
                             roll.changed = true;
                             let n = roll.pat.notes[idx];
                             let cents = n

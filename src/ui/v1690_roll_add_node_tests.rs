@@ -106,8 +106,9 @@ fn v1690_refusals_change_nothing_and_say_why() {
     let three = [(0.0, 600.0), (0.5, 600.0), (1.0, 600.0)];
     for (tag, pts, x, why) in [
         ("full", &full[..], 69.0, "maximum of 16 points"),
-        ("near-point", &three[..], 84.0, "too close"),
-        ("near-end", &three[..], 157.0, "too close"),
+        ("same-time", &three[..], 80.0, "already a point at this time"),
+        ("same-start", &three[..], 0.0, "already a point at this time"),
+        ("same-end", &three[..], 160.0, "already a point at this time"),
     ] {
         let (mut app, ctx, o) = v1690_rig(&format!("v1690-{tag}"), pts);
         let before = v1690_roll(&app).pat.clone();
@@ -122,6 +123,130 @@ fn v1690_refusals_change_nothing_and_say_why() {
             app.status
         );
     }
+}
+
+/// Close to an end or a dot the press starts a resize or a dot grab. As a
+/// double-click it still adds, moves nothing, and undoes in one step.
+#[test]
+fn v1690_double_click_adds_close_to_note_ends_and_points() {
+    let flat = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0)];
+    for (tag, pts, x, at) in [
+        ("plain-start", &flat[..0], 3.0, 1),
+        ("plain-end", &flat[..0], 157.0, 1),
+        ("curve-start", &flat[..], 3.0, 1),
+        ("before-dot", &flat[..], 77.0, 1),
+        ("after-dot", &flat[..], 83.0, 2),
+        ("curve-end", &flat[..], 157.0, 2),
+    ] {
+        let (mut app, ctx, o) = v1690_rig(&format!("v1690-{tag}"), pts);
+        let before = v1690_roll(&app).pat.clone();
+        let p = o + egui::vec2(x, 0.0);
+        v1690_double(&mut app, &ctx, p);
+        let mut got = v1690_pts(&app);
+        assert_eq!(v1690_roll(&app).pat.notes[0].len, 480, "{tag}: not resized");
+        assert_eq!(v1690_roll(&app).pat.notes[0].start, 0, "{tag}: not moved");
+        assert_eq!(v1690_roll(&app).sel_nb_pt, Some((0, at)), "{tag}: {}", app.status);
+        // The next press grabs the new dot, not its closer-to-the-front
+        // neighbour, and drags it.
+        v1690_press(&mut app, &ctx, p, true);
+        let g = v1690_roll(&app).gesture;
+        assert!(matches!(g, RollGesture::NbPt { idx: 0, pi } if pi == at), "{tag}");
+        v1690_press(&mut app, &ctx, p, false);
+        assert_eq!(v1690_pts(&app), got, "{tag}: a click moves no dot");
+        let new = got.remove(at);
+        assert!((new.0 - x / 160.0).abs() < 0.005 && new.1 == 0.0, "{tag}: {new:?}");
+        let rest = if pts.is_empty() { &[(0.0, 0.0), (1.0, 0.0)][..] } else { pts };
+        assert_eq!(got, rest, "{tag}: the others stay");
+        v377_combo(&mut app, &ctx, egui::Key::Z, false);
+        let pat = &v1690_roll(&app).pat;
+        assert_eq!((&pat.notes, &pat.note_bends), (&before.notes, &before.note_bends), "{tag}");
+    }
+}
+
+#[test]
+fn v1690_close_dots_stay_reachable_and_drags_keep_their_meaning() {
+    let flat = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0)];
+    let drag = |app: &mut App, ctx: &egui::Context, p: egui::Pos2, d: egui::Vec2| {
+        v1690_press(app, ctx, p, true);
+        frame(app, ctx, vec![moved(p + d)]);
+        v1690_press(app, ctx, p + d, false);
+    };
+    // A new dot 3 px from an old one: each is grabbed on its own spot.
+    let (mut app, ctx, o) = v1690_rig("v1690-close", &flat);
+    v1690_double(&mut app, &ctx, o + egui::vec2(83.0, 0.0));
+    // The wheel bends the dot under the pointer, not its neighbour.
+    let p = o + egui::vec2(83.0, 0.0);
+    frame(&mut app, &ctx, vec![moved(p)]);
+    frame(&mut app, &ctx, vec![egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let c: Vec<_> = v1690_roll(&app).pat.note_bends[0].pts.iter().map(|p| p.c).collect();
+    assert!(c[1].is_none() && c[2].is_some(), "{c:?} {}", app.status);
+    drag(&mut app, &ctx, o + egui::vec2(80.0, 0.0), egui::vec2(0.0, -33.0));
+    let pts = v1690_pts(&app);
+    assert!((pts[1].1 - 300.0).abs() < 15.0 && pts[2].1 == 0.0, "the old dot: {pts:?}");
+    drag(&mut app, &ctx, o + egui::vec2(83.0, 0.0), egui::vec2(0.0, 33.0));
+    let pts = v1690_pts(&app);
+    assert!((pts[1].1 - 300.0).abs() < 15.0, "{pts:?}");
+    assert!((pts[2].1 + 300.0).abs() < 15.0, "the new dot: {pts:?}");
+
+    // Dragging on the second press moves the dot and adds none.
+    let (mut app, ctx, o) = v1690_rig("v1690-dotdrag", &flat);
+    let p = o + egui::vec2(83.0, 0.0);
+    v1690_press(&mut app, &ctx, p, true);
+    v1690_press(&mut app, &ctx, p, false);
+    drag(&mut app, &ctx, p, egui::vec2(0.0, -33.0));
+    let pts = v1690_pts(&app);
+    assert_eq!(pts.len(), 3, "{pts:?}");
+    assert!((pts[1].1 - 300.0).abs() < 15.0, "{pts:?}");
+
+    // Dragging on the second press at a plain note's end still resizes.
+    let (mut app, ctx, o) = v1690_rig("v1690-resize", &[]);
+    let p = o + egui::vec2(157.0, 0.0);
+    v1690_press(&mut app, &ctx, p, true);
+    v1690_press(&mut app, &ctx, p, false);
+    drag(&mut app, &ctx, p, egui::vec2(80.0, 0.0));
+    let pat = &v1690_roll(&app).pat;
+    assert!(pat.notes[0].len > 480 && pat.note_bends.is_empty(), "{:?}", pat.notes);
+
+    // Neighbours with no room between them: the dot keeps its time.
+    let tight = [(0.0, 0.0), (0.5, 0.0), (0.501, 0.0), (0.502, 0.0), (1.0, 0.0)];
+    let (mut app, ctx, o) = v1690_rig("v1690-tight", &tight);
+    drag(&mut app, &ctx, o + egui::vec2(80.16, 0.0), egui::vec2(20.0, -33.0));
+    let pts = v1690_pts(&app);
+    assert_eq!(pts.len(), 5, "{pts:?}");
+    assert!((pts[2].0 - 0.501).abs() < 2e-4 && pts[2].1 > 250.0, "{pts:?}");
+}
+
+#[test]
+fn v1690_short_and_touching_notes_take_a_point() {
+    // 12 px wide: every spot is near an end.
+    let (mut app, ctx, o) = v1690_rig("v1690-short", &[]);
+    app.piano_roll.as_mut().unwrap().pat.notes[0].len = 36;
+    frame(&mut app, &ctx, vec![]);
+    v1690_double(&mut app, &ctx, o + egui::vec2(6.0, 0.0));
+    let pts = v1690_pts(&app);
+    assert_eq!(pts.len(), 3, "{}", app.status);
+    assert!((pts[1].0 - 0.5).abs() < 0.05, "{pts:?}");
+
+    // The first note's end dot covers the start of the touching second note.
+    let flat = [(0.0, 0.0), (0.5, 0.0), (1.0, 0.0)];
+    let (mut app, ctx, o) = v1690_rig("v1690-touch", &flat);
+    app.piano_roll.as_mut().unwrap().pat.notes.push(v386_note(60, 480, 480));
+    frame(&mut app, &ctx, vec![]);
+    let p = o + egui::vec2(164.0, 0.0);
+    v1690_double(&mut app, &ctx, p);
+    let r = v1690_roll(&app);
+    assert_eq!(r.pat.notes[1].bend, Some(1), "the second note: {}", app.status);
+    assert_eq!(r.pat.note_bends[0].pts.len(), 3, "the first is unchanged");
+    let t = r.pat.note_bends[1].pts[1].t;
+    assert!((t - 4.0 / 160.0).abs() < 0.005, "{t}");
+    assert_eq!(r.sel_nb_pt, Some((1, 1)));
+    v1690_press(&mut app, &ctx, p, true);
+    assert!(matches!(v1690_roll(&app).gesture, RollGesture::NbPt { idx: 1, pi: 1 }));
 }
 
 #[test]
