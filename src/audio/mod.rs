@@ -10579,8 +10579,8 @@ mod tests {
     }
 
     /// v52 R4: two tracks can HOLD takes simultaneously and stopping one
-    /// leaves the other running — the record-group master arms several
-    /// members at once and depends on this engine-side independence.
+    /// leaves the other running — a record press on a multi-selection
+    /// (v1305) arms several tracks at once and depends on this.
     #[test]
     fn v52_two_tracks_record_simultaneously() {
         let e = Engine::new();
@@ -10785,7 +10785,7 @@ mod tests {
                 other => panic!("only progress events expected, got {other:?}"),
             }
         }
-        assert!(seen[0] && seen[1], "both group members streamed");
+        assert!(seen[0] && seen[1], "both tracks streamed");
     }
 
     /// v169: an EMPTY stop discards the take — besides the existing notice it
