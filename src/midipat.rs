@@ -2729,7 +2729,7 @@ mod tests {
                 .map(|t| (a.cents_at(t) - b.cents_at(t)).abs())
                 .fold(0.0f32, f32::max)
         };
-        for c in [-1.0f32, -0.75, -0.3, 0.0, 0.3, 0.75, 1.0] {
+        for c in [-NB_MAX_C, -1.5, -1.0, -0.75, -0.3, 0.0, 0.3, 0.75, 1.0, 1.5, NB_MAX_C] {
             for t in [0.1f32, 0.35, 0.5, 0.65, 0.9] {
                 let old = NoteBend {
                     pts: vec![NBPt::plain(0.0, -200.0), NBPt::shaped(1.0, 800.0, c)],
@@ -2740,10 +2740,11 @@ mod tests {
                 assert_eq!((new.pts[1].t, new.pts[1].cents), (t, old.cents_at(t)));
                 assert_eq!((new.pts[0].t, new.pts[0].cents), (0.0, -200.0));
                 assert_eq!((new.pts[2].t, new.pts[2].cents), (1.0, 800.0));
-                // Under 3% of the 1000 cent change. One curvature cannot fit
-                // a part exactly; the old one would be up to 200 cents off.
+                // Under 5% of the 1000 cent change (3% up to c = 1). One
+                // curvature cannot fit a part exactly; the old one would be
+                // up to 200 cents off (700 past c = 1).
                 let d = max_diff(&old, &new);
-                assert!(d < 30.0, "c {c} split at {t}: {d} cents off");
+                assert!(d < if c.abs() > 1.0 { 50.0 } else { 30.0 }, "c {c} split at {t}: {d} cents off");
             }
         }
         // An unshaped line stays unshaped, and stays the same line.
