@@ -804,8 +804,9 @@ struct PianoRoll {
     focused: bool,
     /// Main-toolbar paint toggle; None while the roll body is not shown.
     toolbar_paint: Option<bool>,
-    /// The roll icon's copy of `App::vel_edit_mode`, synced every frame.
-    toolbar_vel_curve: bool,
+    /// The playhead in pattern ticks, set once per frame: the one paste
+    /// anchor for Ctrl+V, the right-click menu and the toolbar.
+    playhead_tick: u32,
     /// Full window frame (INCLUDING the title bar) from the last painted
     /// frame. `WindowResponse.response.rect` excludes the title bar, so
     /// anything that locates the title bar (tests, close logic) needs this.
@@ -19112,6 +19113,12 @@ impl App {
         let mut curve_echo: Option<String> = None;
         let mut open = true;
 
+        roll.playhead_tick = (playhead as f64 / sr as f64
+            * (roll.pat.bpm.max(20) as f64 / 60.0)
+            * PPQ as f64)
+            .round()
+            .max(0.0) as u32;
+
         // ---- roll keyboard (only while the roll owns the keyboard;
         // `handle_shortcuts` returns early for a focused roll, so these
         // keys cannot double-fire on clips) ----
@@ -19202,12 +19209,8 @@ impl App {
             if v {
                 // Anchor the group's left edge at the playhead (the
                 // same rule as the clip clipboard).
-                let ph = (playhead as f64 / sr as f64
-                    * (roll.pat.bpm.max(20) as f64 / 60.0)
-                    * PPQ as f64)
-                    .round()
-                    .max(0.0) as u32;
                 // v64: ONE paste implementation shared with the RMB menu row.
+                let ph = roll.playhead_tick;
                 self.roll_paste_notes(&mut roll, ph);
             }
             if dup {
@@ -22993,14 +22996,7 @@ impl App {
             1 => self.roll_copy_notes(roll),
             4 => self.roll_cut_notes(roll),
             8 => self.roll_duplicate_notes(roll),
-            2 => {
-                let ph = (playhead as f64 / sr.max(1) as f64
-                    * (roll.pat.bpm.max(20) as f64 / 60.0)
-                    * PPQ as f64)
-                    .round()
-                    .max(0.0) as u32;
-                self.roll_paste_notes(roll, ph);
-            }
+            2 => self.roll_paste_notes(roll, roll.playhead_tick),
             _ => {}
         }
 
@@ -23235,7 +23231,7 @@ impl App {
                     wheel_vel: Default::default(),
                     new_vel: 100,
                     toolbar_paint: None,
-                    toolbar_vel_curve: false,
+                    playhead_tick: 0,
                     sel_notes: Vec::new(),
                     drag_notes: Vec::new(),
                     focused: true,
@@ -59845,7 +59841,7 @@ mod tests {
             wheel_vel: Default::default(),
             new_vel: 100,
             toolbar_paint: None,
-            toolbar_vel_curve: false,
+            playhead_tick: 0,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
@@ -60120,7 +60116,7 @@ mod tests {
             wheel_vel: Default::default(),
             new_vel: 100,
             toolbar_paint: None,
-            toolbar_vel_curve: false,
+            playhead_tick: 0,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: true,
@@ -78569,6 +78565,7 @@ mod tests {
 
     include!("ui/v1120_toolbar_paint_tests.rs");
     include!("ui/v1254_roll_toolbar_tests.rs");
+    include!("ui/v1730_roll_action_app_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
@@ -98194,7 +98191,7 @@ mod tests {
             wheel_vel: Default::default(),
             new_vel: 100,
             toolbar_paint: None,
-            toolbar_vel_curve: false,
+            playhead_tick: 0,
             sel_notes: Vec::new(),
             drag_notes: Vec::new(),
             focused: false,
