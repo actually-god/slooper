@@ -2383,41 +2383,6 @@ fn track_head_menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
         app.status = format!("{} clip crossfade: {}", app.trk_phrase(t), echo);
         ui.close();
     }
-    // v94 (sc-1): the selection replaces one-by-one checkbox joins — every
-    // selected track joins the RECORD GROUP here (ascending order, v52
-    // loop-inherit contract via the shared `rec_group_join` seam).
-    // v171: the strip "G" checkbox is RETIRED (user: multi-track selection
-    // is the way) — the head menu is now the ONLY membership surface:
-    // join AND leave both act on the selection through shared seams.
-    let n_sel = app.track_sel.len();
-    if ui
-        .button("REC group (selection)")
-        .on_hover_text(format!(
-            "join the {} selected track(s) to the record group so they arm \
-             and stop TOGETHER from the top-bar 'REC GROUP' button; leave \
-             with 'Leave group' below",
-            n_sel
-        ))
-        .clicked()
-    {
-        let sel = app.track_sel.clone();
-        app.rec_group_join(&sel);
-        ui.close();
-    }
-    if ui
-        .button("Leave group")
-        .on_hover_text(format!(
-            "remove the {} selected track(s) from the record group \
-             (members only — tracks outside the group are untouched); \
-             membership does NOT depend on the selection otherwise",
-            n_sel
-        ))
-        .clicked()
-    {
-        let sel = app.track_sel.clone();
-        app.rec_group_leave(&sel);
-        ui.close();
-    }
     if ui
         .button("Track templates\u{2026}")
         .on_hover_text(
@@ -3853,11 +3818,6 @@ pub struct App {
     /// replaced by the final `Evt::Take` (or dropped by `Evt::TakeDiscarded`),
     /// and paints as a live "ghost" clip on the track's last lane.
     live_takes: Vec<Option<LiveTake>>,
-    /// v52 R4: tracks joined to the RECORD GROUP, in JOIN ORDER (front =
-    /// oldest). The top-bar "REC GROUP" master arms/stops every member at
-    /// once; every source selector stays per-track (v423: the "l" chip
-    /// and its group link are retired — loop record is the top-bar toggle).
-    rec_group: Vec<usize>,
     /// v29 R7: per-project MIDI-to-value bindings (automation manager
     /// side rack). Session copy lives in config; the project file wins.
     value_binds: Vec<crate::config::ValueBind>,
@@ -4886,7 +4846,6 @@ impl App {
                     }
                 })
                 .collect(),
-            rec_group: Vec::new(),
             value_binds: cfg.value_binds.clone(),
             value_learning: None,
             vb_target: None,
@@ -10060,78 +10019,6 @@ impl App {
                 .min_by_key(|&&j| (j as i64 - old as i64).abs())
                 .unwrap();
         }
-    }
-
-    /// v94 (sc-1): join `ts` to the RECORD GROUP from ONE seam — the
-    /// head-menu join-from-selection is the ONLY caller (v171 retired the
-    /// strip "G" checkbox), so the v52 R4 contract (join order = ascending
-    /// front-oldest; a joiner inherits the LINKED loop selector from the
-    /// front member) cannot drift between entry points. Already-member
-    /// tracks are skipped.
-    fn rec_group_join(&mut self, ts: &[usize]) {
-        let mut ts: Vec<usize> = ts.to_vec();
-        ts.sort_unstable();
-        ts.dedup();
-        let mut joined = Vec::new();
-        for &t in ts.iter() {
-            if t >= self.n_tracks || self.rec_group.contains(&t) {
-                continue;
-            }
-            self.rec_group.push(t);
-            joined.push(t);
-        }
-        if joined.is_empty() {
-            self.status = format!(
-                "record group: already joined \u{b7} {} track(s)",
-                self.rec_group.len()
-            );
-        } else {
-            let who = match joined[..] {
-                [t] => self.trk_phrase(t).into_owned(),
-                _ => self.arr.tracks_phrase(&joined),
-            };
-            self.status = format!(
-                "record group: {} {} \u{2014} {} track(s) selected",
-                who,
-                if joined.len() == 1 { "joins" } else { "join" },
-                self.rec_group.len()
-            );
-        }
-    }
-
-    /// v171: leave mirror of the join seam — removes the GROUP MEMBERS of
-    /// `ts` (tracks outside the group are untouched), keeping join-order
-    /// intact for the survivors. The head menu's "Leave group" (selection)
-    /// is the ONLY caller since the strip "G" checkbox was retired; a
-    /// leave that removes nothing echoes a refusal (goal 1: no silent
-    /// clicks).
-    fn rec_group_leave(&mut self, ts: &[usize]) {
-        let mut ts: Vec<usize> = ts.to_vec();
-        ts.sort_unstable();
-        ts.dedup();
-        let left: Vec<usize> = ts
-            .iter()
-            .copied()
-            .filter(|t| *t < self.n_tracks && self.rec_group.contains(t))
-            .collect();
-        if left.is_empty() {
-            self.status = format!(
-                "record group: no selected track is in the group \u{b7} {} track(s) selected",
-                self.rec_group.len()
-            );
-            return;
-        }
-        self.rec_group.retain(|j| !left.contains(j));
-        let who = match left[..] {
-            [t] => self.trk_phrase(t).into_owned(),
-            _ => self.arr.tracks_phrase(&left),
-        };
-        self.status = format!(
-            "record group: {} {} \u{2014} {} track(s) selected",
-            who,
-            if left.len() == 1 { "leaves" } else { "leave" },
-            self.rec_group.len()
-        );
     }
 
     /// v291 (MCP clips.trim): the edge-resize math of the grid's drag gesture,
@@ -26655,9 +26542,9 @@ impl App {
     /// v1305: would a record press on track `i` stop? (Its button label.)
     fn rec_scope_active(&self, i: usize) -> bool {
         if self.rec_acts_on_selection(i) {
-            self.track_sel.iter().any(|&t| rec_group_member_active(self, t))
+            self.track_sel.iter().any(|&t| track_recording(self, t))
         } else {
-            rec_group_member_active(self, i)
+            track_recording(self, i)
         }
     }
 
@@ -26689,7 +26576,7 @@ impl App {
     /// v1305: the record toggle for track `i` alone, whatever is selected (the
     /// per-track MIDI binding and the MCP arm name one track).
     fn toggle_record_track(&mut self, i: usize) {
-        if rec_group_member_active(self, i) {
+        if track_recording(self, i) {
             self.record_stop(&[i]);
         } else {
             self.record_start(&[i]);
@@ -26701,7 +26588,7 @@ impl App {
         let stopped: Vec<usize> = tracks
             .iter()
             .copied()
-            .filter(|&t| rec_group_member_active(self, t))
+            .filter(|&t| track_recording(self, t))
             .collect();
         let at = self.backend.engine.pos();
         for &t in tracks {
@@ -34244,8 +34131,9 @@ fn mixer_independent(app: &App) -> bool {
     !effective_link(mixer_edge_class(app), app.mixer_follow_tracks)
 }
 /// v52 R4: is ANY record source live on track `j` (audio take / MIDI take /
-/// write automation)? Shared by the record-group master's label + pass.
-fn rec_group_member_active(app: &App, j: usize) -> bool {
+/// write automation)? The record buttons read it for their label and for
+/// what a press does.
+fn track_recording(app: &App, j: usize) -> bool {
     app.backend.engine.rec_state_of(j) == TR_REC
         || app.midi_rec[j].armed
         || app.auto_rec[j].armed
@@ -42674,7 +42562,6 @@ fn mixer_strip(ui: &mut egui::Ui, app: &mut App, t: usize) {
             app.skin_label(ui, rec_resp.rect, rec_lbl);
         }
         // These four compact toggles select which sources REC arms.
-        // Record group membership is managed separately in the track head menu.
         let mut src = app.rec_src[t];
         let mut sf = [src.audio, src.preview, src.midi, src.auto];
         let mut src_chg = false;
@@ -77043,12 +76930,11 @@ mod tests {
 
     // ---- v52 R4: multi-track recording ----------------------------------
 
-    /// v423 (retargets the v52 R4 link pin): the per-track loop ("l") chip
-    /// and its group link are RETIRED — no "l" galley paints on any strip,
-    /// joining the group copies nothing loop-related, and the remaining
-    /// source chips (a/p/m/x) stay per-track (audio is NOT a linked selector).
+    /// v423: the per-track loop ("l") chip is RETIRED — no "l" galley paints
+    /// on any strip — and the source chips (a/p/m/x) stay per-track, also
+    /// while both tracks are selected (one record press then arms both).
     #[test]
-    fn v52_rec_loop_link_inherit() {
+    fn v52_rec_source_ticks_stay_per_track() {
         let mut app = headless_app("v52reclink");
         let ctx = egui::Context::default();
         app.sample_rate = 48_000;
@@ -77059,25 +76945,19 @@ mod tests {
         }
         let p = v94_strip_head(&mut app, &ctx, 2);
         v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
-        let p = v94_strip_head(&mut app, &ctx, 2);
-        rmb(&mut app, &ctx, p);
-        let item = galley_at_last(&mut app, &ctx, "REC group (selection)")
-            .expect("join entry in the shared head menu");
-        click_pt(&mut app, &ctx, item.center());
-        frame(&mut app, &ctx, vec![]);
-        assert!(!app.rec_group.is_empty(), "the join went through");
+        assert_eq!(app.track_sel, vec![0, 1], "both tracks selected");
         assert!(
             galley_centers(&mut app, &ctx, "l", true).is_empty(),
             "the per-track loop chip is retired"
         );
         // An independent selector (audio 'a') must NOT mirror: default mix
-        // is audio-ON, so unticking it on one member leaves the other ON.
+        // is audio-ON, so unticking it on one track leaves the other ON.
         assert!(app.rec_src[0].audio && app.rec_src[1].audio, "default mix: audio on");
         let as_ = galley_centers(&mut app, &ctx, "a", true);
         click_pt(&mut app, &ctx, as_[1]);
         frame(&mut app, &ctx, vec![]);
-        assert!(app.rec_src[0].audio, "member 0 keeps its audio tick");
-        assert!(!app.rec_src[1].audio, "audio is NOT the linked selector");
+        assert!(app.rec_src[0].audio, "track 1 keeps its audio tick");
+        assert!(!app.rec_src[1].audio, "track 2's own tick flips");
     }
 
     // ---- v52 R5: mixer dependent / independent --------------------------
@@ -91784,60 +91664,6 @@ mod tests {
         );
     }
 
-    /// AC5: the shared head menu joins ALL selected tracks to the RECORD
-    /// GROUP through the ONE seam — ascending order (v423: the v52 R4 loop
-    /// inherit is retired with the "l" chip), already-members skipped — and echoes the joiners.
-    #[test]
-    fn v94_rec_group_join_from_selection() {
-        let mut app = headless_app("v94recgrp");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        // Pre-joined front member.
-        app.rec_group.push(0);
-        // Select tracks 1, 3, 5 on the real strips.
-        let p = v94_strip_head(&mut app, &ctx, 1);
-        click_pt(&mut app, &ctx, p);
-        let p = v94_strip_head(&mut app, &ctx, 3);
-        v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
-        let p = v94_strip_head(&mut app, &ctx, 5);
-        v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
-        assert_eq!(app.track_sel, vec![0, 2, 4]);
-        // The shared head menu carries the join-from-selection entry.
-        let p = v94_strip_head(&mut app, &ctx, 3);
-        rmb(&mut app, &ctx, p);
-        let item = galley_at_last(&mut app, &ctx, "REC group (selection)")
-            .expect("join entry in the shared head menu");
-        click_pt(&mut app, &ctx, item.center());
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(
-            app.rec_group,
-            vec![0, 2, 4],
-            "selected tracks joined in ascending order (track 1 already a member — skipped)"
-        );
-        assert!(
-            app.status.contains("tracks 3, 5 join"),
-            "echo names the joiners: {:?}",
-            app.status
-        );
-        // Joining again with the same selection is a no-op with an echo.
-        let p = v94_strip_head(&mut app, &ctx, 5);
-        rmb(&mut app, &ctx, p);
-        let item2 = galley_at_last(&mut app, &ctx, "REC group (selection)")
-            .expect("join entry on the second header too (shared menu)");
-        click_pt(&mut app, &ctx, item2.center());
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.rec_group, vec![0, 2, 4], "no duplicates on re-join");
-        assert!(
-            app.status.contains("already joined"),
-            "re-join echo: {:?}",
-            app.status
-        );
-    }
-
     /// v171 AC1: the strip "G" checkbox is GONE — no exact "G" galley
     /// paints anywhere. Positive controls (the 'a'/'p' source checkboxes
     /// of the SAME strip rows) prove the strips still render, so the
@@ -91863,91 +91689,9 @@ mod tests {
         );
     }
 
-    /// v171 AC4: the head menu's "Leave group" acts on the SELECTION and
-    /// round-trips membership through real UI — join three, ctrl-drop one
-    /// from the selection and leave: the non-selected member SURVIVES
-    /// (membership does not track the selection); then leave the last
-    /// member (singular echo), then a refusal echo with nothing to remove.
-    /// Each menu opens on a DIFFERENT anchor (v50(e) popup re-arm rule).
-    #[test]
-    fn v171_leave_group_roundtrip() {
-        let mut app = headless_app("v171leave");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        // Join tracks 1-3 through the real menu (labels Track 1..3 = idx 0..2).
-        let p = v94_strip_head(&mut app, &ctx, 2);
-        v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
-        let p = v94_strip_head(&mut app, &ctx, 3);
-        v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
-        assert_eq!(app.track_sel, vec![0, 1, 2], "three tracks selected");
-        let p = v94_strip_head(&mut app, &ctx, 3);
-        rmb(&mut app, &ctx, p);
-        let item = galley_at_last(&mut app, &ctx, "REC group (selection)")
-            .expect("join entry in the shared head menu");
-        click_pt(&mut app, &ctx, item.center());
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.rec_group, vec![0, 1, 2], "three selected tracks joined in order");
-        // Ctrl-drop Track 1 from the selection, then leave from Track 2's
-        // menu: tracks 2+3 go, track 1 STAYS (not in the selection).
-        let p = v94_strip_head(&mut app, &ctx, 1);
-        v94_click_mod(&mut app, &ctx, p, v94_mods(true, false));
-        assert_eq!(app.track_sel, vec![1, 2], "track 1 deselected, still a member");
-        let p = v94_strip_head(&mut app, &ctx, 2);
-        rmb(&mut app, &ctx, p);
-        let item = galley_at_last(&mut app, &ctx, "Leave group")
-            .expect("leave entry in the shared head menu");
-        click_pt(&mut app, &ctx, item.center());
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(
-            app.rec_group,
-            vec![0],
-            "only the SELECTED members leave — track 1 survives"
-        );
-        assert!(
-            app.status.contains("tracks 2, 3 leave")
-                && app.status.contains("1 track(s) selected"),
-            "plural leave echo names the leavers: {:?}",
-            app.status
-        );
-        // Leave the last member through a fresh selection + its own menu.
-        let p = v94_strip_head(&mut app, &ctx, 1);
-        click_pt(&mut app, &ctx, p);
-        assert_eq!(app.track_sel, vec![0], "plain click replaces selection");
-        rmb(&mut app, &ctx, p);
-        let item = galley_at_last(&mut app, &ctx, "Leave group")
-            .expect("leave entry on a fresh anchor");
-        click_pt(&mut app, &ctx, item.center());
-        frame(&mut app, &ctx, vec![]);
-        assert!(app.rec_group.is_empty(), "membership fully dropped");
-        assert!(
-            app.status.contains("track 1 leaves"),
-            "singular leave echo: {:?}",
-            app.status
-        );
-        // Refusal: an open group menu with nothing selected that is a
-        // member echoes — membership stays empty, no silent no-op.
-        let p = v94_strip_head(&mut app, &ctx, 4);
-        rmb(&mut app, &ctx, p);
-        let item = galley_at_last(&mut app, &ctx, "Leave group")
-            .expect("leave entry for the refusal pass");
-        click_pt(&mut app, &ctx, item.center());
-        frame(&mut app, &ctx, vec![]);
-        assert!(app.rec_group.is_empty(), "refusal touches nothing");
-        assert!(
-            app.status.contains("no selected track is in the group"),
-            "refusal echo: {:?}",
-            app.status
-        );
-    }
-
     /// v171 AC2/AC5 source scan: the retired G affordance and every stale
-    /// copy referring to it are ABSENT from the production slice; the head
-    /// menu is the ONE caller of each direction, and both membership
-    /// buttons carry their own hover (goal 1, v86 adjacency class).
+    /// copy referring to it are ABSENT from the production slice. v1740: so
+    /// are the record group's state and its join/leave code.
     #[test]
     fn v171_g_affordance_retired_source() {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/ui.rs"))
@@ -91971,24 +91715,7 @@ mod tests {
             0,
             "the strip tooltip copy is retired with its widget"
         );
-        // The head menu is the ONE caller of each direction.
-        assert_eq!(count(".rec_group_join(&"), 1, "single join caller");
-        assert_eq!(count(".rec_group_leave(&"), 1, "single leave caller");
-        // Goal 1: each membership button carries its own hover within the
-        // statement window.
-        let lines: Vec<&str> = prod.lines().collect();
-        for label in ["\"REC group (selection)\"", "\"Leave group\""] {
-            let at = lines
-                .iter()
-                .position(|l| l.contains(label))
-                .unwrap_or_else(|| panic!("{label} button missing from the prod slice"));
-            assert!(
-                lines[at..(at + 6).min(lines.len())]
-                    .iter()
-                    .any(|l| l.contains(".on_hover_text(")),
-                "{label} must carry its own hover text"
-            );
-        }
+        assert_eq!(count("rec_group"), 0, "no record-group state or join/leave code");
     }
 
     /// AC2 (visual): every member paints its header selectable; the ACTIVE
@@ -92117,11 +91844,7 @@ mod tests {
             6,
             "no new bypassing writes to App::selected"
         );
-        // v171: the head menu is the ONE join caller (the strip "G"
-        // checkbox that shared the seam was retired — v171_* pins guard
-        // the absence + the new leave seam).
-        assert_eq!(active(".rec_group_join(&"), 1);
-        // The join entry + the menu itself are the SHARED head menu.
+        // The strip and the mix column open the SHARED head menu.
         assert_eq!(active("track_head_menu(ui, app,"), 2);
         // Internal-version stamp history: v91 rode the series, v108/v110/
         // v115/v128 renumbered per their cards, v130 was the last bump —
@@ -100298,7 +100021,7 @@ mod tests {
             }
         }
         let menu = v86_fn_region(prod, "fn track_head_menu(");
-        assert!(menu.contains("REC group (selection)"), "shared head menu");
+        assert!(menu.contains("Track templates\\u{2026}"), "shared head menu");
         let col = v86_fn_region(prod, "fn track_color_submenu(");
         assert!(
             col.contains("{} color:") && col.contains("color reset"),
@@ -111573,7 +111296,7 @@ mod tests {
         assert!(h.height() > 0.0, "column 2 visible");
         rmb(&mut app, &ctx, h.center());
         assert!(
-            galley_at_last(&mut app, &ctx, "REC group (selection)").is_some(),
+            galley_at_last(&mut app, &ctx, "Track templates\u{2026}").is_some(),
             "the head menu itself opened (control)"
         );
         assert!(
@@ -115669,7 +115392,7 @@ mod tests {
     /// column view — the deterministic rig for the retargeted pins (a
     /// floating window paints every frame: no memo-skip, no dock-band
     /// dependency; the v327 strip-axis idiom).
-    fn v335_float_columns(app: &mut App, rect: [f32; 4]) {
+    pub(super) fn v335_float_columns(app: &mut App, rect: [f32; 4]) {
         app.show_mixer = true;
         app.side_wins.dock[3] = [0, 1, 0]; // float (v47 idiom)
         app.side_wins.mixer = rect;

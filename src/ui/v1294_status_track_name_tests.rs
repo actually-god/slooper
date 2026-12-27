@@ -66,10 +66,6 @@ fn v1294_echoes_read_the_name_and_keep_default_wording() {
     app.select_track_click(0, false, false);
     app.select_track_click(2, false, true);
     assert_eq!(app.status, "Kick\u{2013}track 3 selected (3)");
-    app.rec_group_join(&[0, 1]);
-    assert!(app.status.starts_with("record group: Kick, Snare join "), "{}", app.status);
-    app.rec_group_leave(&[1]);
-    assert!(app.status.starts_with("record group: Snare leaves "), "{}", app.status);
 }
 
 #[test]

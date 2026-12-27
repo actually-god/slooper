@@ -233,15 +233,15 @@ pub(crate) fn paint_floating_scrollbar(
 
 /// v513 (card t_44e4f08a, UI sweep main-style): the main GUI's shared
 /// control-style tokens. Reference = the top bar's METRO toggle (the
-/// bar's lit-while-on button): the three sibling toggles (LOOP REC,
-/// COUNT-IN, REC GROUP) re-spelled its 58x20 / strong+small recipe as
+/// bar's lit-while-on button): its sibling toggles (LOOP REC, COUNT-IN)
+/// re-spelled its 58x20 / strong+small recipe as
 /// four literals, and the count-in bars picker carried a 22 / 24 px twin
 /// pair. Frozen at the historical values (zero visual drift): one text
 /// constructor + one height + the narrow/wide/pick widths.
 pub(crate) const TB_BTN_H: f32 = 20.0;
 pub(crate) const TB_TOGGLE_W: f32 = 58.0;
-/// The wide toggle width. No control uses it since v1720 removed the REC GROUP
-/// button; the value stays frozen (`v513_style_tokens_frozen`).
+/// The wide toggle width. No control uses it since v1720; the value stays
+/// frozen (`v513_style_tokens_frozen`).
 #[allow(dead_code)]
 pub(crate) const TB_TOGGLE_WIDE_W: f32 = 84.0;
 /// The 1 / 2 / 4 bars pick buttons (inline picker AND the More... twin).
