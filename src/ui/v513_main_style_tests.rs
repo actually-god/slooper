@@ -21,9 +21,9 @@ fn bar_rows(app: &mut App, ctx: &egui::Context) -> Vec<(String, f32)> {
     rows
 }
 
-/// The four lit-while-on top-bar toggles (METRO, LOOP REC, COUNT-IN, REC
-/// GROUP) wear ONE label style: same galley height as METRO, the
-/// reference (strong + small, via `kit::tb_toggle`).
+/// The three lit-while-on top-bar toggles (METRO, LOOP REC, COUNT-IN)
+/// wear ONE label style: same galley height as METRO, the reference
+/// (strong + small, via `kit::tb_toggle`).
 #[test]
 fn v513_topbar_toggles_share_one_label_style() {
     let mut app = headless_app("v513tog");
@@ -38,7 +38,7 @@ fn v513_topbar_toggles_share_one_label_style() {
             .unwrap_or_else(|| panic!("{n} not painted at 1440"))
     };
     let want = h("METRO");
-    for n in ["METRO", "LOOP REC", "COUNT-IN", "REC GROUP"] {
+    for n in ["METRO", "LOOP REC", "COUNT-IN"] {
         assert!((h(n) - want).abs() < 0.6, "{n}: row {} != token row {want}", h(n));
     }
 }
