@@ -493,6 +493,61 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     disabled_reason: |cx| cx.roll.pat.notes.is_empty().then_some(NO_NOTES_IN_PATTERN),
     run: |cx| cx.app.roll_invert_selection(cx.roll),
 }, Action {
+    id: "nudge_notes_earlier",
+    label: "Nudge notes earlier",
+    help: "Move the selected notes one snap step earlier (1 tick with snap off). Shift+key moves one beat.",
+    // Opt-in, like the other five note-movement tools below.
+    default_visible: false,
+    paint: |p, r, stroke| paint_nudge(p, r, stroke, -1.0),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeLeft)].map(key_display),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_nudge(cx.roll, -1, 0, false),
+}, Action {
+    id: "nudge_notes_later",
+    label: "Nudge notes later",
+    help: "Move the selected notes one snap step later (1 tick with snap off). Shift+key moves one beat.",
+    default_visible: false,
+    paint: |p, r, stroke| paint_nudge(p, r, stroke, 1.0),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeRight)].map(key_display),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_nudge(cx.roll, 1, 0, false),
+}, Action {
+    id: "transpose_notes_down",
+    label: "Transpose down",
+    help: "Move the selected notes one row (a semitone) down.",
+    default_visible: false,
+    paint: |p, r, stroke| paint_pitch_step(p, r, stroke, 1.0, false),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeDown)].map(key_display),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_nudge(cx.roll, 0, -1, false),
+}, Action {
+    id: "transpose_notes_up",
+    label: "Transpose up",
+    help: "Move the selected notes one row (a semitone) up.",
+    default_visible: false,
+    paint: |p, r, stroke| paint_pitch_step(p, r, stroke, -1.0, false),
+    shortcut: |cx| cx.app.short_keys[MidiAction::idx(MidiAction::NudgeUp)].map(key_display),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_nudge(cx.roll, 0, 1, false),
+}, Action {
+    id: "octave_notes_down",
+    label: "Octave down",
+    help: "Move the selected notes an octave (12 rows) down. A note with no room below stays where it is.",
+    default_visible: false,
+    paint: |p, r, stroke| paint_pitch_step(p, r, stroke, 1.0, true),
+    shortcut: |_| Some(key_display(egui::Key::PageDown)),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_octave(cx.roll, -12),
+}, Action {
+    id: "octave_notes_up",
+    label: "Octave up",
+    help: "Move the selected notes an octave (12 rows) up. A note with no room above stays where it is.",
+    default_visible: false,
+    paint: |p, r, stroke| paint_pitch_step(p, r, stroke, -1.0, true),
+    shortcut: |_| Some(key_display(egui::Key::PageUp)),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_octave(cx.roll, 12),
+}, Action {
     id: QUANTIZE_NOTES,
     label: "Quantize notes",
     help: "Snap every note onto the quantize grid",
@@ -629,6 +684,19 @@ fn paint_nudge(p: &Painter, r: Rect, stroke: Stroke, dir: f32) {
     p.line_segment([at(-6.0, 0.0), at(6.0, 0.0)], stroke);
     p.line_segment([at(6.0, 0.0), at(2.0, -4.0)], stroke);
     p.line_segment([at(6.0, 0.0), at(2.0, 4.0)], stroke);
+}
+
+/// The nudge arrow stood upright (`dir` 1 = down, -1 = up). An octave gets a
+/// second arrowhead.
+fn paint_pitch_step(p: &Painter, r: Rect, stroke: Stroke, dir: f32, octave: bool) {
+    let c = r.center();
+    let at = |x, y: f32| pos2(c.x + x, c.y + dir * y);
+    p.line_segment([at(0.0, -6.0), at(0.0, 6.0)], stroke);
+    for tip in [6.0, 1.5].into_iter().take(1 + usize::from(octave)) {
+        for x in [-4.0, 4.0] {
+            p.line_segment([at(0.0, tip), at(x, tip - 4.0)], stroke);
+        }
+    }
 }
 
 fn paint_select_all_tracks(p: &Painter, r: Rect, stroke: Stroke) {
