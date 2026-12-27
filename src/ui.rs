@@ -1162,6 +1162,37 @@ fn roll_hist_observe(roll: &mut PianoRoll, pointer_down: bool, force: bool) {
     }
 }
 
+/// True when the roll's Undo has nothing to step back to; an edit not yet
+/// committed counts as a step (the command commits it first).
+fn roll_undo_unavailable(roll: &PianoRoll) -> bool {
+    roll.hist.undo_len() == 0 && !roll_hist_dirty(roll)
+}
+
+/// True when the roll's Redo has nothing to replay; committing a pending edit
+/// drops the redo stack.
+fn roll_redo_unavailable(roll: &PianoRoll) -> bool {
+    roll.hist.redo_len() == 0 || roll_hist_dirty(roll)
+}
+
+/// An edit `roll_hist_observe` has not committed yet. Only valid after it ran
+/// this frame: that is what lines the base's tempo and length up.
+fn roll_hist_dirty(roll: &PianoRoll) -> bool {
+    roll.hist.base().is_some_and(|b| *b != roll.pat)
+}
+
+/// The roll half of Escape, shared with its toolbar's **Deselect notes**
+/// (v1780): lets go of the notes, the glide and the curve point. Returns the
+/// status echo, or `None` when nothing was selected.
+fn roll_deselect(roll: &mut PianoRoll) -> Option<String> {
+    let n = roll.sel_notes.len();
+    let glide = roll.sel_bend.take().is_some();
+    let point = roll.sel_nb_pt.take().is_some();
+    roll.sel_notes.clear();
+    (n > 0 || glide || point).then(|| {
+        if n == 0 && glide { "deselected the glide".into() } else { format!("deselected {n} note(s)") }
+    })
+}
+
 /// Number of bindable actions — one keyboard slot per entry of
 /// [`MidiAction::ALL`].
 pub const N_ACTIONS: usize = MidiAction::ALL.len();
@@ -5564,15 +5595,9 @@ impl App {
                 if idle && self.escape_roll_tool() {
                 } else if idle && self.asset_paint {
                     self.set_asset_paint(false);
-                } else if let Some(r) = self.piano_roll.as_mut() {
-                    if idle
-                        && (!r.sel_notes.is_empty() || r.sel_bend.is_some() || r.sel_nb_pt.is_some())
-                    {
-                        let n = r.sel_notes.len();
-                        r.sel_notes.clear();
-                        r.sel_bend = None;
-                        r.sel_nb_pt = None;
-                        self.status = format!("deselected {n} note(s)");
+                } else if let Some(r) = self.piano_roll.as_mut().filter(|_| idle) {
+                    if let Some(echo) = roll_deselect(r) {
+                        self.status = echo;
                     }
                 }
             }
@@ -19058,30 +19083,7 @@ impl App {
             // ROLL's stack (note edits are buffer-local until SAVE), never
             // the project's — `handle_shortcuts` returned early for us.
             if let Some(redo) = undo_combo(ui.ctx(), &self.short_keys) {
-                roll_hist_observe(&mut roll, true, true);
-                let step = if redo { roll.hist.redo() } else { roll.hist.undo() }.cloned();
-                match step {
-                    Some(p) => {
-                        let bpm = roll.pat.bpm;
-                        roll.pat = p;
-                        roll.pat.bpm = bpm;
-                        roll.changed = true;
-                        roll.sel_notes.clear();
-                        roll.drag_notes.clear();
-                        roll.gesture = RollGesture::None;
-                        roll.sel_bend = None;
-                        roll.sel_nb_pt = None;
-                        self.status = format!(
-                            "roll {} \u{b7} {} step(s) left",
-                            if redo { "redo" } else { "undo" },
-                            roll.hist.undo_len()
-                        );
-                    }
-                    None => {
-                        self.status =
-                            format!("roll: nothing to {}", if redo { "redo" } else { "undo" })
-                    }
-                }
+                self.roll_history_step(&mut roll, redo);
             }
             if c {
                 // v64: ONE copy implementation shared with the RMB menu row.
@@ -19112,10 +19114,7 @@ impl App {
                 self.roll_duplicate_notes(&mut roll);
             }
             if a {
-                roll.sel_notes = (0..roll.pat.notes.len()).collect();
-                roll.sel_nb_pt = None;
-                // v38 R6: select-all confirms (was silent).
-                self.status = format!("selected all {} note(s)", roll.sel_notes.len());
+                self.roll_select_all(&mut roll);
             }
             if d {
                 self.roll_delete(&mut roll);
@@ -22929,6 +22928,53 @@ impl App {
         roll.pat.bake_bends();
         roll.pat.compact_note_bends();
         k
+    }
+
+    /// The roll's undo/redo keys and its toolbar's pair (v1780): one step on
+    /// the ROLL's stack, never the project's.
+    fn roll_history_step(&mut self, roll: &mut PianoRoll, redo: bool) {
+        roll_hist_observe(roll, true, true);
+        let step = if redo { roll.hist.redo() } else { roll.hist.undo() }.cloned();
+        match step {
+            Some(p) => {
+                let bpm = roll.pat.bpm;
+                roll.pat = p;
+                roll.pat.bpm = bpm;
+                roll.changed = true;
+                roll.sel_notes.clear();
+                roll.drag_notes.clear();
+                roll.gesture = RollGesture::None;
+                roll.sel_bend = None;
+                roll.sel_nb_pt = None;
+                self.status = format!(
+                    "roll {} \u{b7} {} step(s) left",
+                    if redo { "redo" } else { "undo" },
+                    roll.hist.undo_len()
+                );
+            }
+            None => self.status = format!("roll: nothing to {}", if redo { "redo" } else { "undo" }),
+        }
+        // Line the new base up with today's tempo (this never commits), so
+        // the toolbar's buttons read the right state in this same frame.
+        roll_hist_observe(roll, true, false);
+    }
+
+    /// The roll's Ctrl+A and its toolbar's **Select all notes** (v1780).
+    fn roll_select_all(&mut self, roll: &mut PianoRoll) {
+        roll.sel_notes = (0..roll.pat.notes.len()).collect();
+        roll.sel_nb_pt = None;
+        // v38 R6: select-all confirms (was silent).
+        self.status = format!("selected all {} note(s)", roll.sel_notes.len());
+    }
+
+    /// The roll toolbar's **Invert selection** (v1780). The selected curve
+    /// point goes with its note, which this always deselects.
+    fn roll_invert_selection(&mut self, roll: &mut PianoRoll) {
+        let total = roll.pat.notes.len();
+        let was: std::collections::HashSet<usize> = roll.sel_notes.drain(..).collect();
+        roll.sel_notes = (0..total).filter(|i| !was.contains(i)).collect();
+        roll.sel_nb_pt = None;
+        self.status = format!("selection inverted \u{b7} {} of {total} note(s) selected", roll.sel_notes.len());
     }
 
     /// The roll's Delete/Backspace and its toolbar's **Delete notes** (v1770).
@@ -78463,6 +78509,7 @@ mod tests {
     include!("ui/v1750_roll_cut_button_tests.rs");
     include!("ui/v1760_roll_copy_button_tests.rs");
     include!("ui/v1770_roll_clipboard_buttons_tests.rs");
+    include!("ui/v1780_roll_selection_buttons_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
