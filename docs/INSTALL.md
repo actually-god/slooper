@@ -12,22 +12,23 @@ notes see [AGENT-GUIDE.md](AGENT-GUIDE.md).
 
 ## Arch Linux (and Arch derivatives, e.g. CachyOS/Manjaro)
 
-**AUR package: pending publication.** Once it is live, slooper installs
-from the **AUR** like any other package:
+slooper is **not on the AUR yet**: AUR new-account registration is currently
+closed, and the maintainer plans to upload the package once it reopens. Until
+then there are two ways to install:
+
+- **Prebuilt:** use the release tarball in the next section, plus
+  `pipewire-jack` (or `jack2`) and `rust` from the official repos.
+- **As a pacman package, from v0.25.0 on:** build the in-repo
+  [PKGBUILD](../packaging/aur/PKGBUILD) (needs `git` and `base-devel`). It
+  downloads that release's source, so it fails until v0.25.0 is out.
 
 ```sh
-yay -S slooper        # or: paru -S slooper
+git clone https://github.com/actually-god/slooper
+cd slooper/packaging/aur
+makepkg -si
 ```
 
-Until then, Arch users install the prebuilt tarball from
-[the GitHub Releases page](https://github.com/actually-god/slooper/releases)
-(next section) — it lands the same binary, desktop entry and icon, and
-its only runtime need (`libjack.so`, via `pipewire-jack`) is in the
-official repos.
-
-When published, the package will live at
-`https://aur.archlinux.org/slooper.git` — it is **not** kept in this
-source repo. Notes about the PKGBUILD:
+Notes about the PKGBUILD:
 
 - It builds from the GitHub **tag tarball** `v<version>`, so the package always
   matches a released version (this is not a `-git` package).
@@ -36,7 +37,9 @@ source repo. Notes about the PKGBUILD:
   implementation on you.
 - `rust` is a required dependency, installed with the package: every effect and
   synth script, the bundled ones included, is compiled with `rustc` at runtime.
-- `optdepends`: `ffmpeg` (only for MP3/OGG export).
+- `optdepends`: `ffmpeg` (MP3/OGG export), `xdg-desktop-portal` or `zenity`
+  (file dialogs), `libpulse` (switched-off sound cards), `yabridge` (Windows
+  VST plugins).
 
 ## Any Linux distro — prebuilt binary
 
@@ -56,9 +59,9 @@ sudo rm /usr/bin/slooper /usr/share/applications/slooper.desktop \
         /usr/share/icons/hicolor/*/apps/slooper.png
 ```
 
-Per-distro runtime packages (see the contract below; Arch users: the
-tarball above is the install path until the AUR package lands). The two
-hard deps are the same everywhere; only the JACK-provider name varies:
+Per-distro runtime packages (see the contract below; for Arch, see the
+section above). The two hard deps are the same everywhere; only the
+JACK-provider name varies:
 
 ```sh
 # Debian 12 / Ubuntu 24.04+ (pipewire-jack provides libjack.so.0):
