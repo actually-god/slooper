@@ -150,6 +150,8 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   note; drag a dot (Shift = snap t to grid, Ctrl = snap cents to 100).
   Double-click a note = add one dot at that time, at the curve's current
   pitch (a note without a curve gets a flat one; the cap is `NB_MAX_PTS`).
+  Right-click a dot = remove it; **Delete** removes the selected dot, not
+  the note. The first and last dot stay (the curve spans its note).
   `Alt+Z` + drag on the note = whole-curve magnitude warp (mirrors
   septabee's Alt+Z curve adjust). Right-click note = menu: *clear pitch
   curve*, *numeric editor* (replaces the v52 glide numeric rows; reuse
