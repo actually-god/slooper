@@ -83,7 +83,9 @@ numbers drift).
 | arrangement + topbar | 25 / 7 | 15 / 5 |
 | mixer | 98 / 18 | 95 / 18 |
 | plugin editor | 28 / 3 | 22 / 3 |
-| piano roll (config rows) | 31 / 78 | 29 / 78 |
+| piano roll (config rows) | 31 / 80 | 29 / 80 |
+
+_v1750 (card t_09a24be8): the piano roll's icon row adds the Cut notes button (two scissor strokes); piano-roll built-in 31/78→31/80, minimal 29/78→29/80._
 
 _v1720 (card t_0b81ebd1): the top bar's record-group button is gone; arrangement + topbar built-in 26/7→25/7, minimal unchanged (it folds the record cluster into More…)._
 
