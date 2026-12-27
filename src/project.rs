@@ -127,11 +127,6 @@ pub struct ProjTrack {
     pub chain: Vec<crate::config::ChainSave>,
     /// Lane 0 = the track itself, lanes 1.. = child tracks.
     pub lanes: Vec<Vec<ProjClip>>,
-    /// v46: per-track mono/poly synth mode (absent = false: every child
-    /// lane feeds the track's ONE synth). True = each child lane renders
-    /// through its own copy of the configured synth.
-    #[serde(default)]
-    pub poly: bool,
     /// v34 R4: the track's grid-block height in points as the user left
     /// it (`0` = automatic). A project's own heights used to be dropped
     /// on load while the SESSION heights from config leaked in, so a
@@ -583,7 +578,6 @@ mod tests {
                 on: true,
                 solo: false, // v215 field (fixture default)
                 chain_on: true, // v402 field (fixture default)
-                poly: false,
                 color: None,
                 name: None,
                 clip_xf: 1,          // v219 field (fixture default: sine)
@@ -897,7 +891,6 @@ mod tests {
                 fx: Vec::new(),
                 chain: Vec::new(),
                 lanes: vec![vec![clip]],
-                poly: false,
                 h: 0.0,
                 color: Some(3),
                 name: None,

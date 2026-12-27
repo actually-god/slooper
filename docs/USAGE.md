@@ -715,16 +715,6 @@ track again; it is saved and used after the next launch until then. A track
 with no instrument previews on the default piano. Audio samples and drum pads
 still audition straight at the master output.
 
-**Mono / poly synth mode** — the strip's `mono` / `poly` toggle decides how
-a track's lanes use its instrument. **Monophonic** (default, historic):
-every child lane feeds the track's ONE synth instance. **Polyphonic**: every
-child lane renders through its OWN exact copy of that instrument (script
-copies stay param-synced with the configured one; plugin copies are private
-instances opened with the same settings), and all copies sum into the SAME
-track effect chain. Extra lanes past 12 share the last copy. Exported tracks
-honour the mode: a poly track bounces exactly as the sum of its per-lane
-renders.
-
 ## Clip merging (`Ctrl+M`)
 
 Select two or more clips of ONE kind (all audio, or all MIDI) and press
@@ -1502,7 +1492,7 @@ track whose instrument should play them. The entry stays visible while a
 choice is set, so you can turn it **Off** after removing the plugin.
 
 - Notes and their velocities are sent, not pitch bend or controllers.
-- Nothing is sent while the source track is muted or in poly mode.
+- Nothing is sent while the source track is muted.
 - A choice that would feed notes back to their source is greyed.
 - Held notes are released when you stop, seek, mute the source or change
   the choice.
