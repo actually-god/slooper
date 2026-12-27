@@ -64,7 +64,7 @@ pub(super) fn menu(ui: &mut egui::Ui, app: &mut App, t: usize) {
     .response
     .on_hover_text(
         "play the notes this track's plugin generates (sequencer, arpeggiator) on another \
-         track's instrument \u{b7} not sent while this track is muted or in poly mode",
+         track's instrument \u{b7} not sent while this track is muted",
     );
     ui.separator();
 }

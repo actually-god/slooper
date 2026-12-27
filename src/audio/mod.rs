@@ -1570,15 +1570,6 @@ pub struct Engine {
     /// (bundled piano) used by unbound tracks.
     synths: std::sync::Mutex<Arc<[Option<Arc<SynthHandle>>; MAX_LOOPS]>>,
     synths_gen: AtomicU64,
-    /// v46: per-track mono/poly synth mode. The copy table IS the flag:
-    /// an empty row = monophonic (every child lane merges into the track's
-    /// one synth, the historic behaviour); a non-empty row = polyphonic —
-    /// child lane `li` renders through copy `li` (lanes past the row share
-    /// copy 0), and the copies' outputs sum before the SAME track chain.
-    /// Spawned on the UI thread (`spawn_synth_copy`), published gen-swap.
-    poly_voices: std::sync::Mutex<PolyTable>,
-    poly_gen: AtomicU64,
-    track_poly: [AtomicU8; MAX_LOOPS],
     default_synth: std::sync::Mutex<Option<Arc<SynthHandle>>>,
     /// Chain reaper: a chain swap displaces VST slots; the displaced entries
     /// are *held* in `vst_held` instead of dropping where the swap happened.
@@ -1836,9 +1827,6 @@ impl Engine {
             solo: core::array::from_fn(|_| AtomicU8::new(0)),
             chain_on: core::array::from_fn(|_| AtomicU8::new(1)),
             solo_n: AtomicU64::new(0),
-            poly_voices: std::sync::Mutex::new(Arc::new(Vec::new())),
-            poly_gen: AtomicU64::new(0),
-            track_poly: core::array::from_fn(|_| AtomicU8::new(0)),
             vol: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
             trk_gain: core::array::from_fn(|_| AtomicU32::new(1.0f32.to_bits())),
             sc_send_lo: core::array::from_fn(|_| AtomicU64::new(0)),
@@ -2920,39 +2908,6 @@ impl Engine {
         self.synths_gen.load(Ordering::Relaxed)
     }
 
-    /// v46: publish track `i`'s POLY copy row (spawned UI-side; see
-    /// [`spawn_synth_copy`]). `on` false (or an empty row) restores the
-    /// monophonic merge. The write is `try_lock` like every other table:
-    /// the RT thread snapshots it on the gen bump and never blocks.
-    pub fn set_track_poly(&self, i: usize, on: bool, voices: PolyRow) {
-        if i >= MAX_LOOPS {
-            return;
-        }
-        let row = if on { voices } else { Vec::new() };
-        if let Ok(mut g) = self.poly_voices.try_lock() {
-            let mut next = g.clone();
-            let v = Arc::make_mut(&mut next);
-            while v.len() < MAX_LOOPS {
-                v.push(Vec::new());
-            }
-            v[i] = row;
-            *g = next;
-        }
-        self.track_poly[i].store(on as u8, Ordering::Relaxed);
-        self.poly_gen.fetch_add(1, Ordering::Relaxed);
-    }
-    pub fn poly_on(&self, i: usize) -> bool {
-        self.track_poly
-            .get(i)
-            .map(|a| a.load(Ordering::Relaxed) != 0)
-            .unwrap_or(false)
-    }
-    pub fn poly_voices(&self) -> PolyTable {
-        self.poly_voices.lock().unwrap().clone()
-    }
-    pub fn poly_gen(&self) -> u64 {
-        self.poly_gen.load(Ordering::Relaxed)
-    }
     pub fn set_default_synth(&self, synth: Option<Arc<SynthHandle>>) {
         *self.default_synth.lock().unwrap() = synth;
         // The RT handler snapshots `default_synth` inside its `synths_gen`
@@ -3361,13 +3316,11 @@ impl Engine {
                 route: self.track_route(t),
                 master: self.track_route_master(t),
                 sc_send: self.sc_send(t),
-                poly_on: self.poly_on(t),
                 note_dest: self.note_dest(t),
             }),
             sc_recv: self.sc_recv.iter().map(|a| f32::from_bits(a.load(Ordering::Relaxed))).collect(),
             synths: self.synths(),
             default_synth: self.default_synth(),
-            poly_voices: self.poly_voices(),
         }
     }
 }
@@ -3396,7 +3349,6 @@ struct OfflineTrack {
     route: u128,
     master: bool,
     sc_send: u128,
-    poly_on: bool,
     note_dest: Option<usize>,
 }
 
@@ -3411,7 +3363,6 @@ pub(crate) struct OfflineRender {
     sc_recv: Vec<f32>,
     synths: Arc<[Option<Arc<SynthHandle>>; MAX_LOOPS]>,
     default_synth: Option<Arc<SynthHandle>>,
-    poly_voices: PolyTable,
 }
 
 impl OfflineRender {
@@ -3465,10 +3416,6 @@ impl OfflineRender {
         render_host_transport(p.tempo.as_deref(), self.sample_rate(), p.bpm, p.beats, pos)
     }
 
-    fn is_poly(&self, t: usize) -> bool {
-        self.tracks[t].poly_on && self.poly_voices.get(t).is_some_and(|r| !r.is_empty())
-    }
-
     /// v1670: the notes other tracks' plugins send to track `t` over
     /// `[from, from + len)`, the live rules run offline: each source plays
     /// `own` (its clips' events) plus what it receives itself, on a private
@@ -3487,7 +3434,7 @@ impl OfflineRender {
         }
         let mut notes = Vec::new();
         for (s, src) in self.tracks.iter().enumerate() {
-            if src.note_dest != Some(t) || self.is_poly(s) || !(src.on || selection) {
+            if src.note_dest != Some(t) || !(src.on || selection) {
                 continue;
             }
             let Some(h) = self.synth_for(s) else { continue };
@@ -3629,42 +3576,9 @@ impl OfflineRender {
             if has_midi {
                 let h = self.synth_for(t).expect("checked above");
                 let mut buf = vec![0.0f32; len.max(1)];
-                // v46: POLY mode exports like the mix sounds: every child
-                // lane renders through its own copy (holes merge into copy
-                // 0 like the live path), sums to one track row.
-                let poly_row = self.poly_voices.get(t).cloned().unwrap_or_default();
-                if self.tracks[t].poly_on && !poly_row.is_empty() {
-                    let n_cp = poly_row.len().min(32);
-                    for (li, lane) in arr.tracks[t].lanes.iter().enumerate() {
-                        let ci = li.min(n_cp - 1);
-                        let hh = match poly_row.get(ci).cloned().flatten() {
-                            Some(x) => x,
-                            None if ci == 0 => h.clone(),
-                            None => continue,
-                        };
-                        let mut lev: Vec<(u64, u8, u8, u8, u8)> = Vec::new();
-                        for cl in &lane.clips {
-                            if let Some(Some(pat)) = midi.get(cl.asset as usize) {
-                                stage_midi_events(pat, cl, sr, tc, &mut lev);
-                            }
-                        }
-                        if li == 0 {
-                            lev.extend_from_slice(&routed); // copy 0, like live
-                        }
-                        if lev.is_empty() {
-                            continue;
-                        }
-                        let mut lbuf = vec![0.0f32; len.max(1)];
-                        render_midi_any(&hh, &mut lev, 0, len.max(1), &mut lbuf, sr, &self.host_transport(0));
-                        for (k, x) in lbuf.into_iter().enumerate() {
-                            buf[k] += x;
-                        }
-                    }
-                } else {
-                    let mut ev = clip_events(t);
-                    ev.extend_from_slice(&routed);
-                    render_midi_any(&h, &mut ev, 0, len.max(1), &mut buf, sr, &self.host_transport(0));
-                }
+                let mut ev = clip_events(t);
+                ev.extend_from_slice(&routed);
+                render_midi_any(&h, &mut ev, 0, len.max(1), &mut buf, sr, &self.host_transport(0));
                 for (k, x) in buf.into_iter().enumerate() {
                     trk[k] += x * scale;
                 }
@@ -4881,14 +4795,9 @@ fn spawn_entry_private(
 /// v46: an EXACT headless copy of a track's configured synth — scripts
 /// clone through `spawn_fresh` (same script, current slider values), VSTi
 /// reload the same plugin at its current parameter values. This is what
-/// roll auditions and POLY child-lane synths render through. NEVER call it
+/// roll auditions render through. NEVER call it
 /// on the realtime thread: the VST branch loads a plugin (under the
 /// process-wide loader lock).
-/// v46: a track's poly voice row and the published whole-table snapshot.
-pub type PolyRow = Vec<Option<Arc<SynthHandle>>>;
-/// The gen-swapped poly table: one [`PolyRow`] per track.
-pub type PolyTable = std::sync::Arc<Vec<PolyRow>>;
-
 pub fn spawn_synth_copy(h: &SynthHandle, sr: u32) -> Option<Arc<SynthHandle>> {
     match h {
         SynthHandle::Script(i) => i.spawn_fresh().map(|n| Arc::new(SynthHandle::Script(n))),
@@ -5518,7 +5427,7 @@ fn drive_script_events(
 }
 
 /// v361 (REF-FIND t_af6231d4): SINGLE SOURCE for the "prime, then drive"
-/// pair every scripted-instrument render leg shares (live MIDI pass, poly
+/// pair every scripted-instrument render leg shares (live MIDI
 /// pass, per-track audition, default-slot audition). `prime` = the block
 /// carries events: a zero-length `process_into` BEFORE the first event
 /// lets a sampler sync its asset buffer + root param (a note staged at
@@ -5541,7 +5450,7 @@ fn prime_drive_script(
 }
 
 /// v361: scripted-instrument arm that ADDS its block into a shared track
-/// row (live MIDI pass + poly pass). `scratch` is the caller's reusable
+/// row (live MIDI pass). `scratch` is the caller's reusable
 /// mono block — cleared + resized to `block_n` here (capacity persists, so
 /// no steady-state allocation). `row.len() >= block_n` (caller-seeded).
 #[inline]
@@ -6062,9 +5971,6 @@ fn slot_is_vst(
 /// events too (one merged stream per plugin instance; see
 /// `render_midi_block`). Kind order puts offs (0) before ons (3) at equal
 /// offsets so a retrigger never kills its own note.
-/// v46: `only_lane = Some(li)` stages that child lane ALONE (poly mode
-/// renders every child through its own synth copy; see the poly pass in
-/// `render_midi_block`).
 #[allow(clippy::too_many_arguments)]
 fn stage_track_events(
     t: usize,
@@ -6083,14 +5989,10 @@ fn stage_track_events(
     tc: crate::tempo::TickCtx,
     ev: &mut Vec<(usize, u8, u8, u8, u8)>,
     ring: &mut u64,
-    only_lane: Option<usize>,
 ) {
-    for (li, l) in arr.tracks[t].lanes.iter().enumerate() {
+    for l in arr.tracks[t].lanes.iter() {
         if !pattern_run {
             break;
-        }
-        if only_lane.is_some_and(|w| w != li) {
-            continue;
         }
         for cl in l.clips.iter() {
             let Some(Some(pat)) = midi_cache.get(cl.asset as usize) else {
@@ -6222,11 +6124,7 @@ impl Proc {
         let Some(mine) = handle(t) else {
             return false;
         };
-        // Poly strips play their copies, never the live instance.
-        let shares = |x: usize| {
-            !self.engine.poly_on(x)
-                && (x == t || handle(x).is_some_and(|o| Arc::ptr_eq(o, mine)))
-        };
+        let shares = |x: usize| x == t || handle(x).is_some_and(|o| Arc::ptr_eq(o, mine));
         let keys = self.live_routes.key[(ch & 0x0F) as usize][(note & 0x7F) as usize];
         if (0..MAX_LOOPS).any(|x| (keys >> x) & 1 != 0 && shares(x)) {
             return true;
@@ -6401,22 +6299,6 @@ impl Proc {
                         self.edo_res.iter_mut().for_each(EdoRes::clear_voices);
                     }
                 }
-                // Lane copies own separate plugin note queues. Spare lane 0
-                // when it is playing the keyboard or an audition, as above.
-                for (t, row) in self.poly_cache.iter().enumerate() {
-                    if !self.engine.poly_on(t) {
-                        continue;
-                    }
-                    for (ci, copy) in row.iter().enumerate() {
-                        if ci == 0 && (self.live_notes[t] > 0 || self.aud_held[t] > 0 || kept(t)) {
-                            continue;
-                        }
-                        if let Some(h) = copy {
-                            h.all_off();
-                            self.edo_res[t].clear_voices();
-                        }
-                    }
-                }
             }
             for t in (0..MAX_LOOPS).filter(|t| !kept(*t)) {
                 self.midi_sustain[t] = false;
@@ -6460,18 +6342,10 @@ impl Proc {
             (self.engine.track_on(t)
                 || (((self.aud_mask | self.aud_tail) >> t) & 1) != 0
                 || self.aud_held[t] > 0)
-                && (slot_is_vst(
+                && slot_is_vst(
                     self.synths_cache.get(t).and_then(|o| o.as_ref()),
                     self.dflt_synth.as_ref(),
                 )
-                    // v46: a poly track's live instance may be silent while
-                    // its copies (which can be plugins) run every block.
-                    || (self.engine.poly_on(t)
-                        && self.poly_cache.get(t).is_some_and(|row| {
-                            row.iter().any(|c| {
-                                matches!(c.as_deref(), Some(SynthHandle::Vst(_)))
-                            })
-                        })))
         });
         if render_gate_blocked(block_n, pattern_run, live_any || aud_any, vst_open) {
             return false;
@@ -6502,9 +6376,6 @@ impl Proc {
             curve_regions,
             sil,
             evq,
-            mono2,
-            poly_pg,
-            poly_cache,
             own,
             owner,
             live_ev,
@@ -6539,23 +6410,6 @@ impl Proc {
         own.clear();
         owner.fill(0xFF);
         for (t, owner_slot) in owner.iter_mut().enumerate() {
-            // v46: a POLY track never feeds its live instance (its copies
-            // render below), so it must not join the shared-handle
-            // ownership math — otherwise it would claim the shared
-            // default piano as "owner" and stage nothing into it.
-            // v1520: except to play a hosted-plugin preview, which goes
-            // to the live instance (only it holds the loaded preset).
-            if engine.poly_on(t) && matches!(poly_cache.get(t), Some(row) if !row.is_empty()) {
-                let previewing = (((*aud_mask | *aud_tail) >> t) & 1) != 0 || aud_held[t] > 0;
-                // (A lane-0 copy that failed to spawn already falls back to
-                // the live instance in the poly pass.)
-                if !previewing
-                    || poly_cache[t].first().is_none_or(Option::is_none)
-                    || !slot_is_vst(synths_cache[t].as_ref(), dflt.as_ref())
-                {
-                    continue;
-                }
-            }
             // v38 R1: an audition target renders even with its play flag
             // OFF — auditioning must answer on ANY track, that is the
             // whole point ("place a note, hear the instrument").
@@ -6594,11 +6448,6 @@ impl Proc {
                 if *owner_slot != 0xFF || (sc_src >> t) & 1 == 0 {
                     continue; // already participating / not a sender
                 }
-                if engine.poly_on(t)
-                    && matches!(poly_cache.get(t), Some(row) if !row.is_empty())
-                {
-                    continue; // poly rows render their own copies
-                }
                 let Some(h) = synths_cache
                     .get(t)
                     .cloned()
@@ -6618,13 +6467,9 @@ impl Proc {
         // v1670: settle which plugins feed which instruments this block, and
         // release whatever a route that ended still holds.
         let live_inst = |t: usize| synths_cache[t].as_ref().or(dflt.as_ref());
-        let poly_row = |t: usize| {
-            poly_cache.get(t).filter(|row| engine.poly_on(t) && !row.is_empty())
-        };
         let id = |h: &Arc<SynthHandle>| Arc::as_ptr(h) as usize;
         let want: [Option<note_route::Want>; MAX_LOOPS] = core::array::from_fn(|t| {
-            // A poly strip's copies would each send the same notes.
-            if note_dest[t] == note_route::NONE || !engine.track_on(t) || poly_row(t).is_some() {
+            if note_dest[t] == note_route::NONE || !engine.track_on(t) {
                 return None;
             }
             let h = live_inst(t)?;
@@ -6641,17 +6486,12 @@ impl Proc {
             &want,
             owner,
             |d| {
-                if let Some(row) = poly_row(d) {
-                    let h = row[0].as_ref().or_else(|| live_inst(d))?;
-                    return Some(note_route::Target { inst: id(h), owner: note_route::NONE });
-                }
                 let h = live_inst(d).filter(|_| owner[d] != note_route::NONE)?;
                 Some(note_route::Target { inst: id(h), owner: owner[d] })
             },
             |d, inst| {
                 // Not rendering (muted, unbound): it rests when it returns.
-                let copies = poly_cache.get(d).into_iter().flatten().flatten();
-                for h in synths_cache.iter().flatten().chain(dflt.as_ref()).chain(copies) {
+                for h in synths_cache.iter().flatten().chain(dflt.as_ref()) {
                     if id(h) == inst {
                         h.all_off();
                         break;
@@ -6683,12 +6523,8 @@ impl Proc {
             // the live feed runs regardless of transport) — and exactly
             // once per instance.
             for t2 in (0..MAX_LOOPS).filter(|x| owner[*x] == t as u8) {
-                // A poly sharer brings only its preview. A switched-off
-                // track is here for its preview, not its clips.
-                let poly2 = engine.poly_on(t2)
-                    && matches!(poly_cache.get(t2), Some(row) if !row.is_empty());
+                // A switched-off track is here for its preview, not its clips.
                 let clips = pattern_run
-                    && !poly2
                     && (engine.track_on(t2) || (sc_src >> t2) & 1 != 0);
                 stage_track_events(
                     t2,
@@ -6696,7 +6532,7 @@ impl Proc {
                     midi_cache,
                     curve_regions,
                     live_ev,
-                    live_on && !poly2,
+                    live_on,
                     clips,
                     p0,
                     span_end,
@@ -6705,7 +6541,6 @@ impl Proc {
                     crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
                     midi_ev,
                     &mut ring,
-                    None,
                 );
                 // v38 R1: this track's due audition events ride the SAME
                 // merged per-instance stream (the sort/dedup below places
@@ -6713,9 +6548,7 @@ impl Proc {
                 if !aud_block[t2].is_empty() {
                     midi_ev.extend_from_slice(&aud_block[t2]);
                 }
-                if !poly2 {
-                    note_routes.stage(t2, midi_ev);
-                }
+                note_routes.stage(t2, midi_ev);
             }
             // (offset, kind) ordering puts offs (kind 0) before ons (kind
             // 3) at the same sample, so a retrigger never kills its own
@@ -6817,214 +6650,8 @@ impl Proc {
             // Quiet-tail decay runs only once nothing is held physically:
             // a key-down must never time out mid-press (v32). v38: a held
             // audition note counts the same way.
-            // (A poly strip's tail is counted once, in the poly pass.)
-            let poly = engine.poly_on(t) && poly_cache.get(t).is_some_and(|r| !r.is_empty());
-            if !poly && !routed && ring <= span_end && live_notes[t].max(0) == 0 && aud_held[t] <= 0 {
-                let peak = row[..block_n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
-                if peak < MIDI_SILENCE_FLOOR {
-                    midi_quiet[t] = midi_quiet[t].saturating_add(1);
-                    if midi_quiet[t] >= MIDI_QUIET_BLOCKS {
-                        midi_sustain[t] = false;
-                        midi_quiet[t] = 0;
-                    }
-                } else {
-                    midi_quiet[t] = 0;
-                }
-            }
-        }
-        // =============== v46 POLY: one synth copy per child lane =========
-        // A poly track bypasses the shared-instance map above entirely:
-        // every child lane renders through its own headless copy of the
-        // configured instrument, and the copies' mono outputs sum into
-        // the track's scratch row — so the track's chain, gain, pan and
-        // metering are untouched. Lanes past the copy row share copy 0
-        // (the historic merged stream); the live keyboard feed and legacy
-        // audition events land on copy 0. The live instance is never fed.
-        for t in 0..MAX_LOOPS {
-            if !engine.poly_on(t) {
-                continue;
-            }
-            let Some(copies) = poly_cache.get(t).filter(|row| !row.is_empty()) else {
-                continue;
-            };
-            // Keep script copies honest: the LIVE instance owns the
-            // sliders, so push its param generation onto every copy
-            // (cheap atomic pushes; VST copies resync from their own
-            // host-visible mirrors at spawn and on rebinding).
-            if let Some(live_h) = synths_cache
-                .get(t)
-                .cloned()
-                .flatten()
-                .or_else(|| dflt.clone())
-            {
-                if let SynthHandle::Script(live_i) = live_h.as_ref() {
-                    let g = live_i.param_gen();
-                    if g != poly_pg[t] {
-                        let mut pv = [0.0f32; crate::synth::MAX_PARAMS];
-                        live_i.read_params(&mut pv);
-                        for c in copies.iter().flatten() {
-                            if let SynthHandle::Script(ci) = c.as_ref() {
-                                for (k, v) in pv.iter().enumerate() {
-                                    ci.set_param(k, *v);
-                                }
-                            }
-                        }
-                        poly_pg[t] = g;
-                    }
-                }
-            }
-            let n_cp = copies.len().min(32);
-            let n_lanes = arr.tracks[t].lanes.len();
-            let routed = (note_routes.down >> t) & 1 != 0;
-            let holding = routed || (live_on && live_notes[t] > 0) || aud_held[t] > 0;
-            let always = copies
-                .iter()
-                .any(|c| matches!(c.as_deref(), Some(SynthHandle::Vst(_))));
-            let mut ring = 0u64;
-            let mut has_ev = false;
-            let row = &mut midi_scratch[t];
-            if row.len() < block_n {
-                row.clear();
-                row.resize(block_n, 0.0);
-            }
-            for (ci, copy) in copies.iter().take(n_cp).enumerate() {
-                midi_ev.clear();
-                let mut cring = 0u64;
-                if pattern_run {
-                    for li in 0..n_lanes {
-                        let target = if li < n_cp { li } else { 0 };
-                        if target != ci {
-                            continue;
-                        }
-                        stage_track_events(
-                            t,
-                            &arr,
-                            midi_cache,
-                            curve_regions,
-                            &[],
-                            false,
-                            true,
-                            p0,
-                            span_end,
-                            block_n,
-                            sr,
-                            crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
-                            midi_ev,
-                            &mut cring,
-                            Some(li),
-                        );
-                    }
-                }
-                if ci == 0 {
-                    if live_on {
-                        stage_track_events(
-                            t, &arr, midi_cache, curve_regions, live_ev, true, false, p0,
-                            span_end, block_n, sr,
-                            crate::tempo::TickCtx::new(tempo_cache.as_deref(), sr),
-                            midi_ev, &mut cring, None,
-                        );
-                    }
-                    // v1520: a preview the main pass owns is not repeated here.
-                    if owner[t] == 0xFF && !aud_block[t].is_empty() {
-                        midi_ev.extend_from_slice(&aud_block[t]);
-                    }
-                    note_routes.stage(t, midi_ev);
-                }
-                let cp_ev = !midi_ev.is_empty();
-                has_ev |= cp_ev;
-                ring = ring.max(cring);
-                if !cp_ev && !always && !midi_sustain[t] && !holding {
-                    continue;
-                }
-                let handle = match copy.clone().or_else(|| {
-                    // Only copy 0 may fall back to the live handle (a
-                    // spawn failure keeps the lane audible as a merged
-                    // stream); a SECOND copy rendering through the live
-                    // instance would stage its events twice.
-                    if ci == 0 {
-                        synths_cache
-                            .get(t)
-                            .cloned()
-                            .flatten()
-                            .or_else(|| dflt.clone())
-                    } else {
-                        None
-                    }
-                }) {
-                    Some(h) => h,
-                    None => continue,
-                };
-                midi_ev.sort_unstable();
-                midi_ev.dedup();
-                match handle.as_ref() {
-                    SynthHandle::Script(inst) => {
-                        let gen = inst.param_gen();
-                        if gen != synth_pg[t] {
-                            inst.read_params(synth_p);
-                            synth_pg[t] = gen;
-                        }
-                        render_script_arm(inst, midi_ev, synth_p, cp_ev, mono, block_n, row);
-                    }
-                    SynthHandle::Vst(e) => {
-                        sil.clear();
-                        sil.resize(block_n, 0.0);
-                        mono2.clear();
-                        mono2.resize(block_n, 0.0);
-                        evq.clear();
-                        for &(_off, kind, ch, d1, d2) in midi_ev.iter() {
-                            stage_edo(
-                                evq,
-                                (_off).min(block_n),
-                                kind,
-                                ch,
-                                d1,
-                                d2,
-                                &mut edo_res[t],
-                                e.tune_mode(),
-                            );
-                        }
-                        e.set_transport(&htp);
-                        e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], evq);
-                        for (r, m) in row[..block_n].iter_mut().zip(mono2[..block_n].iter()) {
-                            *r += *m;
-                        }
-                    }
-                }
-            }
-            // v1530: a poly track's copies carry the notes, but the plugin
-            // window belongs to the live instance: keep it sounding.
-            // Once per block: a preview (v1520) or another strip sharing the
-            // instance may have rendered it already.
-            let live = synths_cache.get(t).and_then(|s| s.as_ref());
-            let ptr = live.map_or(0, |h| Arc::as_ptr(h) as usize);
-            if let Some(SynthHandle::Vst(e)) = live.map(|h| h.as_ref()) {
-                if e.editor_open()
-                    && copies.first().is_some_and(|c| c.is_some())
-                    && own.iter().all(|(p, _)| *p != ptr)
-                {
-                    own.push((ptr, t));
-                    sil.clear();
-                    sil.resize(block_n, 0.0);
-                    mono2.clear();
-                    mono2.resize(block_n, 0.0);
-                    e.set_transport(&htp);
-                    e.process_with_midi(&sil[..block_n], &mut mono2[..block_n], &[]);
-                    for (r, m) in row[..block_n].iter_mut().zip(mono2[..block_n].iter()) {
-                        *r += *m;
-                    }
-                }
-            }
-            let peak = row[..block_n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            if has_ev || midi_sustain[t] || holding || peak >= MIDI_SILENCE_FLOOR {
-                midi_live[t] = true;
-                any = true;
-            }
-            midi_ring_to[t] = ring;
-            if has_ev {
-                midi_sustain[t] = true;
-                midi_quiet[t] = 0;
-            }
             if !routed && ring <= span_end && live_notes[t].max(0) == 0 && aud_held[t] <= 0 {
+                let peak = row[..block_n].iter().fold(0.0f32, |m, x| m.max(x.abs()));
                 if peak < MIDI_SILENCE_FLOOR {
                     midi_quiet[t] = midi_quiet[t].saturating_add(1);
                     if midi_quiet[t] >= MIDI_QUIET_BLOCKS {
@@ -7470,7 +7097,7 @@ struct Proc {
     midi_scratch: Vec<Vec<f32>>,
     /// v164: last-note EDO residual currency (semitones) per (track, ch)
     /// for `stage_edo`'s lane-bend composition (see its doc). One row per
-    /// FEED CONTEXT: `edo_res` serves the shared live/poly instances,
+    /// FEED CONTEXT: `edo_res` serves the shared live instances,
     /// `aud_i_res` the headless audition copies (separate instances — a
     /// preview must not poison the live currency and vice versa),
     /// `aud_p_res` the default-audition pseudo-slot.
@@ -7493,17 +7120,6 @@ struct Proc {
     synth_pg: [u64; MAX_LOOPS],
     /// Reusable mono render buffer for one track's synth block.
     mono: Vec<f32>,
-    /// v46: second mono buffer — the POLY pass renders one synth copy at
-    /// a time into it and sums into the track row.
-    mono2: Vec<f32>,
-    /// v46: per-track snapshot of the LIVE instance's script param
-    /// generation; when it moves, every script copy of that track gets
-    /// the new values pushed (copies stay honest to the patch you dialed).
-    poly_pg: [u64; MAX_LOOPS],
-    /// v46: RT snapshot of the engine's per-track poly copy rows
-    /// (refreshed on `poly_gen`, gen-swap like every other table).
-    poly_cache: PolyTable,
-    poly_cache_gen: u64,
     /// Reusable zero input for driving a VSTi with no audio side-chain.
     sil: Vec<f32>,
     /// v33: (block offset, status message) stream encoded for
@@ -7758,10 +7374,6 @@ fn new_proc(
         synth_p: [0.0f32; crate::synth::MAX_PARAMS],
         synth_pg: [0u64; MAX_LOOPS],
         mono: Vec::new(),
-        mono2: Vec::new(),
-        poly_pg: [0u64; MAX_LOOPS],
-        poly_cache: engine.poly_voices(),
-        poly_cache_gen: engine.poly_gen(),
         sil: Vec::new(),
         evq: Vec::with_capacity(4 * note_route::NOTES_PER_BLOCK),
         own: Vec::with_capacity(MAX_LOOPS),
@@ -8830,14 +8442,6 @@ impl Proc {
                     .and_then(|d| d.clone());
             }
         }
-        // v46: poly copy rows ride the same gen-swap discipline.
-        let pg = self.engine.poly_gen();
-        if pg != self.poly_cache_gen {
-            if let Ok(p) = self.engine.poly_voices.try_lock() {
-                self.poly_cache = p.clone();
-                self.poly_cache_gen = pg;
-            }
-        }
         self.refresh_tempo_cache();
         let mg = self.engine.midi_gen();
         if mg != self.midi_cache_gen {
@@ -9150,14 +8754,6 @@ impl Proc {
             self.aud_p_res.clear_voices();
             for inst in self.synths_cache.iter().flatten() {
                 inst.all_off();
-            }
-            // Poly lanes play separate instances, not the live track binding.
-            for (t, row) in self.poly_cache.iter().enumerate() {
-                if self.engine.poly_on(t) {
-                    for inst in row.iter().flatten() {
-                        inst.all_off();
-                    }
-                }
             }
             if let Some(d) = &self.dflt_synth {
                 d.all_off();
@@ -9507,8 +9103,8 @@ impl Proc {
         // then the roll's stop button flips back on the next UI frame.
         self.host_tp_instr = self.host_tp_for(&self.sync_for(p0, transport));
         let has_midi = self.render_midi_block(p0, block_n, midi_live_on);
-        // Observe the final per-track synth sum (including poly voices and
-        // track audition) before clips, gain, routing or effects can touch it.
+        // Observe the final per-track synth sum (including track
+        // audition) before clips, gain, routing or effects can touch it.
         if let Some((request, t)) = self.engine.synth_output.target() {
             let samples = if self.midi_live[t] {
                 &self.midi_scratch[t][..block_n]
@@ -12077,7 +11673,6 @@ mod tests {
                 crate::tempo::TickCtx::legacy(),
                 &mut ev,
                 &mut ring,
-                None,
             );
             n7 += ev.iter().filter(|x| x.1 == 7).count();
             total += ev.len();
@@ -12585,11 +12180,9 @@ mod tests {
         let mut ring = 0u64;
         stage_track_events(
             0, &arr, &cache, &[], &live_ev, true, true, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
-            None,
         );
         stage_track_events(
             1, &arr, &cache, &[], &live_ev, true, false, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
-            None,
         );
         ev.sort_unstable();
         let doubled = ev.len();
@@ -12608,7 +12201,6 @@ mod tests {
         let mut ev = Vec::new();
         stage_track_events(
             4, &arr, &cache, &[], &held, true, false, 0, 512, 512, 48_000, crate::tempo::TickCtx::legacy(), &mut ev, &mut ring,
-            None,
         );
         assert_eq!(ev, vec![(9, 3, 2, 70, 90)]);
     }
@@ -12793,158 +12385,6 @@ mod tests {
             e.audition_snapshot().is_empty(),
             "ONE stop purges every routed voice"
         );
-    }
-
-    /// Helper for the v46 poly pins: a 2-lane / 2-note arrangement.
-    fn v46_poly_arrangement(second_lane_only: Option<bool>) -> crate::arrange::Arrangement {
-        use crate::arrange::{Clip, Lane};
-        let mut arr = crate::arrange::Arrangement::new();
-        let clip = |a: u32| Clip::new(a, 0);
-        match second_lane_only {
-            Some(true) => {
-                arr.tracks[0].lanes = vec![Lane {
-                    clips: vec![clip(1)],
-                }];
-            }
-            Some(false) => {
-                arr.tracks[0].lanes = vec![Lane {
-                    clips: vec![clip(0)],
-                }];
-            }
-            None => {
-                arr.tracks[0].lanes = vec![
-                    Lane {
-                        clips: vec![clip(0)],
-                    },
-                    Lane {
-                        clips: vec![clip(1)],
-                    },
-                ];
-            }
-        }
-        arr
-    }
-
-    /// v46: a fresh master instance of the bundled piano, bound as track
-    /// 0's instrument (a bare Engine has no default synth).
-    fn v46_piano_master() -> Arc<SynthHandle> {
-        let reg = crate::synth::Registry::open(crate::synth::default_dir());
-        Arc::new(SynthHandle::Script(
-            reg.create_instance("piano", 44100.0, &[])
-                .expect("bundled piano must compile and load"),
-        ))
-    }
-
-    fn poly_row(e: &Engine, t: usize) -> usize {
-        e.poly_voices().get(t).map(|r| r.len()).unwrap_or(0)
-    }
-
-    fn v46_poly_patterns() -> Arc<Vec<Option<Arc<crate::midipat::Pattern>>>> {
-        use crate::midipat::{Note, Pattern};
-        let mut pa = Pattern::new(120);
-        pa.len_ticks = 480;
-        pa.notes.push(Note {
-            ch: 0,
-            note: 48,
-            vel: 100,
-            press: 0,
-            start: 0,
-            len: 240,
-        bend: None,});
-        let mut pb = Pattern::new(120);
-        pb.len_ticks = 480;
-        pb.notes.push(Note {
-            ch: 0,
-            note: 55,
-            vel: 90,
-            press: 0,
-            start: 0,
-            len: 240,
-        bend: None,});
-        Arc::new(vec![Some(Arc::new(pa)), Some(Arc::new(pb))])
-    }
-
-    /// v46: the per-track poly mode flag + copy row publish atomically,
-    /// keep published handles, and die with the mode.
-    #[test]
-    fn v46_poly_row_publishes_and_clears() {
-        let e = Engine::new();
-        assert!(!e.poly_on(0) && poly_row(&e, 0) == 0, "mono by default");
-        let master = v46_piano_master();
-        e.set_track_synth(0, Some(master.clone()));
-        let copies: Vec<Option<Arc<SynthHandle>>> =
-            (0..2).map(|_| spawn_synth_copy(&master, 44100)).collect();
-        let keep = copies[0].clone();
-        e.set_track_poly(0, true, copies);
-        assert!(e.poly_on(0));
-        assert_eq!(poly_row(&e, 0), 2, "one copy per child lane");
-        e.set_project(
-            Arc::new(vec![]),
-            Arc::new(v46_poly_arrangement(None)),
-            22050,
-        );
-        assert!(
-            std::sync::Arc::ptr_eq(
-                e.poly_voices()[0][0].as_ref().unwrap(),
-                keep.as_ref().unwrap()
-            ),
-            "re-publishing the project keeps the copies (no respawn churn)"
-        );
-        e.set_track_poly(0, false, Vec::new());
-        assert!(!e.poly_on(0) && poly_row(&e, 0) == 0, "mono clears the row");
-    }
-
-    /// v46 R2: exporting a POLY track must equal the per-lane renders
-    /// summed (each lane through its own synth), while the monophonic
-    /// export keeps the historic single-instance merged rendering.
-    #[test]
-    fn v46_poly_export_equals_sum_of_lane_renders() {
-        let n = 22050usize;
-        let e = Engine::new();
-        e.set_midi_assets(v46_poly_patterns());
-        e.set_track_on(0, true);
-        let master = v46_piano_master();
-        e.set_track_synth(0, Some(master.clone()));
-        // Per-lane references (monophonic renders).
-        e.set_project(
-            Arc::new(vec![]),
-            Arc::new(v46_poly_arrangement(Some(false))),
-            n as u64,
-        );
-        let a = e.render_tracks(Some(0), n).expect("lane A renders");
-        e.set_project(
-            Arc::new(vec![]),
-            Arc::new(v46_poly_arrangement(Some(true))),
-            n as u64,
-        );
-        let b = e.render_tracks(Some(0), n).expect("lane B renders");
-        // Both lanes, monophonic: one shared instance (historic).
-        e.set_project(
-            Arc::new(vec![]),
-            Arc::new(v46_poly_arrangement(None)),
-            n as u64,
-        );
-        let mono = e.render_tracks(Some(0), n).expect("mono renders");
-        // POLY: two fresh copies render one lane each; the sum must match
-        // A + B (the synth is linear, so lane renders add exactly).
-        let master = v46_piano_master();
-        e.set_track_synth(0, Some(master.clone()));
-        let copies: Vec<Option<Arc<SynthHandle>>> =
-            (0..2).map(|_| spawn_synth_copy(&master, 44100)).collect();
-        e.set_track_poly(0, true, copies);
-        let poly = e.render_tracks(Some(0), n).expect("poly renders");
-        assert_eq!(poly.len(), mono.len());
-        let mut max = 0.0f32;
-        let mut drift = 0.0f32;
-        for i in 0..n {
-            max = max.max(mono[i].abs()).max(poly[i].abs());
-            drift = drift.max((poly[i] - (a[i] + b[i])).abs());
-        }
-        assert!(
-            drift < 1e-4 * (1.0 + max),
-            "poly export drift {drift} (max {max})"
-        );
-        assert!(max > 0.01, "the renders must actually sound");
     }
 
     #[test]
@@ -16461,7 +15901,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             "drive_script_events: def + prime_drive_script + the offline render_midi_events bounce"
         );
         assert_eq!(active(concat!("prime_drive_script", "(")), 4, "def + render_script_arm + 2 audition legs");
-        assert_eq!(active(concat!("render_script_arm", "(")), 3, "def + live + poly legs");
+        assert_eq!(active(concat!("render_script_arm", "(")), 2, "def + live leg");
         // Export legs: raw run_chain_over remains only for master/bus (&[] rows)
         // and the helper itself; the four track legs fold via chain_fold_into.
         assert_eq!(active(concat!("chain_fold_into", "(")), 5, "def + 4 export legs");
@@ -16492,6 +15932,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1630_short_click_tests.rs");
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
+    include!("v1700_one_instrument_tests.rs");
 }
 
 #[cfg(test)]
@@ -17936,7 +17377,7 @@ mod w12g_tests {
 
     /// The scripted-instrument dispatch match + scan loop must exist ONCE
     /// (apply_script_event / drive_script_events); every RT drain — offline
-    /// bounce, owner-map, v46 poly-lane, audition-copy, pseudo-slot — must
+    /// bounce, owner-map, audition-copy, pseudo-slot — must
     /// call the shared driver. A 6th hand-rolled window, or a drain that
     /// diverges from the helper, trips this pin.
     #[test]
@@ -19870,7 +19311,7 @@ mod v420_tests {
             let mut ev = Vec::new();
             stage_track_events(
                 0, &arr, &cache, &[], &[], false, true, p0 as u64, (p0 + BLOCK) as u64, BLOCK,
-                SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring, None,
+                SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring,
             );
             for e in ev.iter().filter(|e| e.1 == 3) {
                 abs.push(p0 as u64 + e.0 as u64);
@@ -20165,7 +19606,7 @@ mod v429_tests {
                 let mut ev = Vec::new();
                 stage_track_events(
                     0, &arr, &cache, &[], &[], false, true, p0 as u64, (p0 + BLOCK) as u64, BLOCK,
-                    SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring, None,
+                    SR, TickCtx::new(Some(&c), SR), &mut ev, &mut ring,
                 );
                 for e in ev.iter().filter(|e| e.1 == 3) {
                     abs[i].push(p0 as u64 + e.0 as u64);
@@ -20759,7 +20200,7 @@ mod v520_tests {
                 );
             }
         }
-        assert_eq!(instr, 5, "five live VSTi arms (clips, poly, poly editor window, audition, audition-preview)");
+        assert_eq!(instr, 3, "three live VSTi arms (clips, audition, audition-preview)");
         assert!(
             active.iter().any(|l| l.contains(concat!("e.set_transport(", "host_tp);"))),
             "chain Vst arm pushes the block transport"
@@ -21365,43 +20806,27 @@ mod v1530_tests {
         assert_eq!(peak(), 0.0, "closing the window idles the chain again");
     }
 
-    /// The same for an instrument window: the live instance is heard with
-    /// the transport stopped, also when a poly track's copies carry the notes.
+    /// The same for an instrument window.
     #[test]
-    fn v1530_open_instrument_window_is_heard_on_mono_and_poly_tracks() {
-        let preview = |open| Arc::new(Preview { open: AtomicBool::new(open), calls: Default::default() });
-        for poly in [false, true] {
-            let e = Engine::new();
-            let live = preview(true);
-            e.set_track_synth(0, Some(Arc::new(SynthHandle::Vst(live))));
-            if poly {
-                let copy = Arc::new(SynthHandle::Vst(preview(false)));
-                e.set_track_poly(0, true, vec![Some(copy)]);
-            }
-            let mut p = v117_proc(&e);
-            v117_run_blocks(&mut p, 256, 256);
-            let peak = v117_run_blocks(&mut p, 256, 256)
-                .iter()
-                .fold(0.0f32, |m, v| m.max(v.abs()));
-            // Both fixtures render a constant: the copy alone on a poly
-            // track, plus the live instance behind the window.
-            let want = if poly { 0.4 } else { 0.2 };
-            assert!(peak > want, "poly={poly}: live instance heard, peak {peak}");
-        }
+    fn v1530_open_instrument_window_is_heard_with_the_transport_stopped() {
+        let e = Engine::new();
+        let live = Arc::new(Preview { open: AtomicBool::new(true), calls: Default::default() });
+        e.set_track_synth(0, Some(Arc::new(SynthHandle::Vst(live))));
+        let mut p = v117_proc(&e);
+        v117_run_blocks(&mut p, 256, 256);
+        let peak = v117_run_blocks(&mut p, 256, 256).iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak > 0.2, "live instance heard, peak {peak}");
     }
 
-    /// One block of audio is one process call: a poly track's preview renders
-    /// the live instance in the main pass, so its open window must not run it
-    /// again, and neither must a second strip bound to the same instance.
+    /// One block of audio is one process call: neither a preview nor a second
+    /// strip bound to the same instance may run it again.
     #[test]
     fn v1530_open_window_processes_the_live_instance_once_per_block() {
         for (preview, shared) in [(true, false), (false, true), (false, false)] {
             let e = Engine::new();
             let live = Arc::new(Preview { open: AtomicBool::new(true), calls: Default::default() });
-            let copy = Arc::new(Preview { open: AtomicBool::new(false), calls: Default::default() });
             let handle = Arc::new(SynthHandle::Vst(live.clone()));
             e.set_track_synth(0, Some(handle.clone()));
-            e.set_track_poly(0, true, vec![Some(Arc::new(SynthHandle::Vst(copy.clone())))]);
             if shared {
                 e.set_track_synth(1, Some(handle));
             }
@@ -21410,13 +20835,7 @@ mod v1530_tests {
                 e.play_audition(0, vec![(0, 3, 0, 60, 100)].into(), None);
             }
             v117_run_blocks(&mut p, 1024, 256);
-            let blocks = copy.calls.load(Ordering::Relaxed);
-            assert!(blocks > 0);
-            assert_eq!(
-                live.calls.load(Ordering::Relaxed),
-                blocks,
-                "preview={preview} shared={shared}"
-            );
+            assert_eq!(live.calls.load(Ordering::Relaxed), 4, "preview={preview} shared={shared}");
         }
     }
 }

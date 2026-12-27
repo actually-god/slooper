@@ -198,7 +198,6 @@ Everything runs on the realtime thread with zero allocations and no locks:
   cannot be rendered for the key while muted without leaking their
   notes through the audible owner's row — a known limitation: route
   from an audible track or give the sender its own instrument.
-  (Poly tracks, whose copies render independently, key regardless.)
 
 ## Script ABI v4 (sidechain key; v2 legacy)
 
