@@ -3,6 +3,8 @@
 > **Changed since this was written** (the text below is the design record):
 >
 > - Drawn curves work on the bundled sampler, and widen a hosted instrument's bend range as needed.
+> - Hosted plugins receive a curve as MIDI pitch bend. One that uses the wheel for something else
+>   (Delay Lama: vowel) does not change pitch.
 > - The curve-type selector sits in the piano-roll toolbar, not at the bottom of the canvas.
 > - The right-click menu offers **Clear curve**; the numeric controls apply to legacy glide segments.
 > - The curve fit aims for 4 ¢ but can exceed it at the 16-point cap.
