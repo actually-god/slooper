@@ -88865,9 +88865,9 @@ mod tests {
             offenders.join("\n")
         );
         assert!(
-            checked >= 29,
-            // v980 floor retarget: the picker's duplicate "Rescan Plugins"
-            // removal dropped one affordance (was exactly 30); the floor
+            checked >= 28,
+            // Floor retargets: v980 removed the picker's duplicate "Rescan
+            // Plugins", v1700 the strip's mono/poly button; the floor
             // stays a broken-scan detector, not a contract count.
             "scan found only {checked} plugin affordances \u{b7} broken scan"
         );
