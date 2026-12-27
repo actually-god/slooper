@@ -78447,6 +78447,7 @@ mod tests {
     include!("ui/v1254_roll_toolbar_tests.rs");
     include!("ui/v1730_roll_action_app_tests.rs");
     include!("ui/v1750_roll_cut_button_tests.rs");
+    include!("ui/v1760_roll_copy_button_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
