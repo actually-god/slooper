@@ -3,7 +3,7 @@
 //! doctrine - tokens live in `kit.rs` (TB_BTN_H, CLIP_ROW_H, CLIP_SLIDER_H).
 //!
 //! Row groups (measured at 1440x853, y of the centre line, before -> after):
-//!  * top bar toggles   REC GROUP btn h 18 -> 20 (= METRO/LOOP REC/COUNT-IN); centre 24.38 both
+//!  * top bar toggles   METRO/LOOP REC/COUNT-IN btn h 20; centre 24.38
 //!  * grid toolbar      split/zoom/skip centre 61.5 -> 61.0 (= every other cell)
 //!  * clip props strip  centres 83.0/84.0/84.5/84.75/83.88 (spread 1.75) -> 82.00 x5 (spread 0)
 use super::*;
@@ -163,7 +163,7 @@ fn v514_main_rows_share_one_centre_line() {
         }
         if full {
             let play = cy(&s, "PLAY").unwrap();
-            for n in ["REC GROUP", "METRO", "LOOP REC", "COUNT-IN"] {
+            for n in ["METRO", "LOOP REC", "COUNT-IN"] {
                 let fr = frame_of(&s, n);
                 assert!(
                     (fr.height() - crate::kit::TB_BTN_H).abs() < 0.6,
@@ -215,7 +215,7 @@ fn v514_main_align_completeness_audit() {
     };
     for needle in [
         concat!("ui.set_row_height(crate::kit::", "CLIP_ROW_H)"),
-        concat!("min_size(egui::vec2(crate::kit::TB_TOGGLE_WIDE_W, crate::kit::", "TB_BTN_H))"),
+        concat!("[crate::kit::TB_TOGGLE_W, crate::kit::", "TB_BTN_H]"),
         concat!("egui::vec2(22.0, ui.spacing().", "interact_size.y)"),
     ] {
         assert!(active(needle), "alignment seam lost: {needle}");

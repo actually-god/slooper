@@ -180,3 +180,6 @@
 
 // v1700: poly mode removed; old projects still open.
 #[path = "v1700_no_poly_mode_tests.rs"] mod v1700_no_poly_mode_pins;
+
+// v1720: the top bar has no record-group button.
+#[path = "v1720_no_rec_group_button_tests.rs"] mod v1720_no_rec_group_button_pins;
