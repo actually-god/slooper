@@ -148,6 +148,8 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   808-style note-to-note slides one gesture.)
 - **Edit**: selecting a note reveals its control points as dots on the
   note; drag a dot (Shift = snap t to grid, Ctrl = snap cents to 100).
+  Double-click a note = add one dot at that time, at the curve's current
+  pitch (a note without a curve gets a flat one; the cap is `NB_MAX_PTS`).
   `Alt+Z` + drag on the note = whole-curve magnitude warp (mirrors
   septabee's Alt+Z curve adjust). Right-click note = menu: *clear pitch
   curve*, *numeric editor* (replaces the v52 glide numeric rows; reuse
