@@ -452,11 +452,8 @@ pub(crate) fn dialog_label(ui: &mut Ui, text: impl Into<egui::WidgetText>, col_w
 /// v174: dim caption / bright readout header chrome of the MASTER OUT panel.
 pub(crate) const CAPTION: Color32 = Color32::from_rgb(150, 150, 158);
 pub(crate) const READOUT: Color32 = Color32::from_rgb(178, 178, 186);
-/// v174: automation-active label tint (mixer strips + mix columns) and
-/// the mono/poly synth-mode state text on the strip device row.
+/// v174: automation-active label tint (mixer strips + mix columns).
 pub(crate) const AUTO: Color32 = Color32::from_rgb(120, 210, 140);
-pub(crate) const MODE_ON: Color32 = Color32::from_rgb(150, 220, 150);
-pub(crate) const MODE_OFF: Color32 = Color32::from_rgb(150, 150, 150);
 /// v174: the master meter + spectrum console chrome (paint_stereo_meters
 /// and paint_spectrum — the MASTER OUT panel's painters).
 pub(crate) const METER_BG: Color32 = Color32::from_rgb(30, 30, 34);
@@ -1784,8 +1781,6 @@ mod tests {
         assert_eq!(CAPTION, Color32::from_rgb(150, 150, 158));
         assert_eq!(READOUT, Color32::from_rgb(178, 178, 186));
         assert_eq!(AUTO, Color32::from_rgb(120, 210, 140));
-        assert_eq!(MODE_ON, Color32::from_rgb(150, 220, 150));
-        assert_eq!(MODE_OFF, Color32::from_rgb(150, 150, 150));
         assert_eq!(METER_BG, Color32::from_rgb(30, 30, 34));
         assert_eq!(METER_GREEN, Color32::from_rgb(60, 200, 90));
         assert_eq!(METER_YELLOW, Color32::from_rgb(224, 204, 70));

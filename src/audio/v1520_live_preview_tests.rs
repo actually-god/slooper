@@ -124,23 +124,6 @@ fn v1520_multi_track_preview_sounds_every_live_instance() {
     r.assert_sounding(&[], "both released");
 }
 
-/// Poly tracks preview the live instance too, not a lane copy.
-#[test]
-fn v1520_poly_track_previews_the_live_instance() {
-    let mut r = v1313_rig();
-    let copy = Arc::new(V1313Synth::default());
-    r.e.set_track_poly(1, true, vec![Some(Arc::new(SynthHandle::Vst(copy.clone())))]);
-    r.e.play_audition(1, v1520_hold(60), None);
-    r.run(&[]);
-    assert_eq!(r.take()[1], vec![V1313_ON]);
-    assert!(copy.take().is_empty(), "the lane copy is not the preview's instrument");
-    r.assert_sounding(&[1], "held");
-    r.e.stop_audition();
-    r.run(&[]);
-    assert_eq!(r.take()[1], vec![V1520_OFF]);
-    r.assert_sounding(&[], "released");
-}
-
 /// Previewing a switched-off track while the transport runs plays the
 /// preview note only, never that track's clips.
 #[test]
@@ -154,14 +137,12 @@ fn v1520_preview_on_a_switched_off_track_skips_its_clips() {
     assert_eq!(r.take()[0], vec![[0x90, 64, 100]]);
 }
 
-/// A poly track sharing its instance with another strip: one stream, and
+/// A track sharing its instance with another strip: one stream, and
 /// the preview reaches it once.
 #[test]
-fn v1520_shared_poly_preview_processes_the_instance_once() {
+fn v1520_shared_preview_processes_the_instance_once() {
     let mut r = v1313_rig();
     r.e.set_track_synth(1, r.e.synths()[0].clone());
-    let copy = Arc::new(V1313Synth::default());
-    r.e.set_track_poly(1, true, vec![Some(Arc::new(SynthHandle::Vst(copy)))]);
     r.e.play_audition(1, v1520_hold(60), None);
     r.run(&[]);
     assert_eq!(r.take()[0], vec![V1313_ON]);

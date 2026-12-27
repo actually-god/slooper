@@ -138,6 +138,12 @@ Some existing projects will sound or behave differently:
   key does something, and the mixer's scrolling can be
   unlinked from the arranger.
 
+### Removed
+
+- **The mixer strip's mono/poly button.** Every track plays all its lanes
+  through its one instrument. Projects saved in poly mode open and play as
+  mono.
+
 ### Fixed
 
 - **Plugins:** they follow the project tempo; VST3 instruments receive pitch

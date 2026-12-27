@@ -43,7 +43,7 @@ pub(super) struct Want {
 pub(super) struct Target {
     /// Identity of the receiving instance.
     pub inst: usize,
-    /// Track whose main-pass render feeds it; `NONE` = the later poly pass.
+    /// Track whose main-pass render feeds it.
     pub owner: u8,
 }
 
@@ -131,7 +131,7 @@ impl NoteRoutes {
             return;
         }
         let mut waits = [0u8; MAX_LOOPS];
-        for (_, to, _) in edges.iter().filter(|e| e.1 != NONE) {
+        for (_, to, _) in edges {
             waits[*to as usize] += 1;
         }
         let mut placed = 0u128;
@@ -145,7 +145,7 @@ impl NoteRoutes {
                 placed |= 1u128 << t;
                 self.order[k] = t as u8;
                 k += 1;
-                for (s, to, _) in edges.iter().filter(|e| e.1 != NONE) {
+                for (s, to, _) in edges {
                     if owner[*s as usize] as usize == t {
                         waits[*to as usize] -= 1;
                     }
@@ -162,7 +162,7 @@ impl NoteRoutes {
         }
         let mut next = [OFF; MAX_LOOPS];
         for (s, to, link) in edges {
-            let ok = |t: u8| t == NONE || (placed >> t) & 1 != 0;
+            let ok = |t: u8| (placed >> t) & 1 != 0;
             if ok(owner[*s as usize]) && ok(*to) {
                 next[*s as usize] = *link;
             }

@@ -82,7 +82,7 @@ fn v1670_generated_notes_sound_on_the_chosen_track() {
 fn v1670_nothing_hangs_when_the_source_stops_sending() {
     let n = crate::vsthost::VST_BLOCK;
     type Act = fn(&Engine, &mut Proc);
-    let cases: [(&str, Act); 9] = [
+    let cases: [(&str, Act); 8] = [
         ("stop", |e, _| e.set_transport(false)),
         // Held keys keep both instruments out of the stop sweep, so only the
         // ledger can end the sequencer's note.
@@ -95,7 +95,6 @@ fn v1670_nothing_hangs_when_the_source_stops_sending() {
         ("route off", |e, _| assert!(e.set_note_dest(1, None))),
         ("reroute", |e, _| assert!(e.set_note_dest(1, Some(2)))),
         ("unbind source", |e, _| e.set_track_synth(1, None)),
-        ("source to poly", |e, _| e.set_track_poly(1, true, vec![Some(v1670_seq(60))])),
         ("mute both", |e, _| { e.set_track_on(0, false); e.set_track_on(1, false); }),
     ];
     for (what, act) in cases {
@@ -158,7 +157,7 @@ fn v1670_routing_does_not_allocate_on_the_audio_thread() {
 
 #[test]
 #[ignore = "slow-tier: loads three cross-platform VST3 fixtures"]
-fn v1670_chains_poly_strips_and_shared_instances() {
+fn v1670_chains_and_shared_instances() {
     let n = crate::vsthost::VST_BLOCK;
     // 1 -> 2 -> 0: the middle fixture repeats what it gets an octave up.
     let (e, synth) = v1670_rig();
@@ -168,17 +167,6 @@ fn v1670_chains_poly_strips_and_shared_instances() {
     e.set_transport(true);
     v1670_run(&mut p, n, 20);
     assert_eq!((v1670_notes(&*synth), v1650_observe(&*synth)[5]), ([1, 1], 72), "one octave up");
-
-    // A poly strip plays routed notes on its first voice.
-    let (e, _) = v1670_rig();
-    let voice = v1650_open(crate::vsthost::VstKind::V3);
-    e.set_track_poly(0, true, vec![Some(Arc::new(SynthHandle::Vst(voice.clone())))]);
-    let mut p = v117_proc(&e);
-    e.set_transport(true);
-    assert!(v1670_run(&mut p, n, 4) > 0.05);
-    e.set_track_on(1, false);
-    v1670_run(&mut p, n, 3);
-    assert_eq!(v1670_notes(&*voice), [1, 1], "poly voice played and released");
 
     // Tracks 1 and 2 share a sequencer, track 2 sends back to its own
     // instance: that is a loop the setter cannot see. It must not feed back.

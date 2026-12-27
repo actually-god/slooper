@@ -3693,11 +3693,6 @@ pub struct App {
     /// Live handles (mirrors `track_synth`; also pushed into the engine).
     /// VST instruments are first-class synths, so this holds both kinds.
     track_synth_inst: Vec<Option<Arc<crate::audio::SynthHandle>>>,
-    /// v46: per-track mono/poly synth mode (default false = monophonic:
-    /// every child lane feeds the track's ONE synth). ON = each child lane
-    /// renders through its own headless copy (published RT-side by
-    /// `refresh_poly_voices`); same track chain either way.
-    track_poly: Vec<bool>,
     /// Track whose synth sliders window is open.
     synth_win: Option<usize>,
     synth_output: instrument_output::InstrumentOutput,
@@ -4785,7 +4780,6 @@ impl App {
             track_synth,
             track_synth_params,
             track_synth_inst,
-            track_poly: vec![false; MAX_LOOPS],
             synth_win: None,
             synth_output: Default::default(),
             drum_output: Default::default(),
@@ -9664,61 +9658,6 @@ impl App {
         self.vel_lane_h = h.clamp(VEL_LANE_MIN_H, VEL_LANE_MAX_H);
     }
 
-    /// v46: (re)publish track `t`'s POLY copy row: one exact headless copy
-    /// of its configured synth per child lane (cap 12 — lanes beyond the
-    /// row share copy 0, the historic merged behaviour). Scripts respawn
-    /// cheaply and stay param-synced RT-side; VST copies are private
-    /// plugin instances opened with the host-visible params.
-    fn refresh_poly_voices(&mut self, t: usize) {
-        if t >= MAX_LOOPS {
-            return;
-        }
-        if !self.track_poly.get(t).copied().unwrap_or(false) {
-            self.backend.engine.set_track_poly(t, false, Vec::new());
-            return;
-        }
-        let sr = self.sample_rate.max(1);
-        let handle = self
-            .track_synth_inst
-            .get(t)
-            .cloned()
-            .flatten()
-            .or_else(|| self.backend.engine.default_synth());
-        let n = self.arr.tracks[t].lanes.len().clamp(1, 12);
-        let voices: Vec<Option<Arc<crate::audio::SynthHandle>>> = match handle.as_ref() {
-            Some(h) => (0..n)
-                .map(|_| crate::audio::spawn_synth_copy(h, sr))
-                .collect(),
-            None => Vec::new(),
-        };
-        if voices.iter().any(|v| v.is_some()) {
-            self.backend.engine.set_track_poly(t, true, voices);
-        } else {
-            // Nothing could be spawned: keep the mono path, don't
-            // publish a row of holes.
-            self.backend.engine.set_track_poly(t, false, Vec::new());
-        }
-    }
-
-    /// v46: make every poly track's published copy row match its current
-    /// instrument + lane count (spawn only when the shape actually moved —
-    /// a script spawn compiles source).
-    fn poly_reconcile(&mut self) {
-        let snap = self.backend.engine.poly_voices();
-        for t in 0..self.n_tracks.min(MAX_LOOPS) {
-            let poly = self.track_poly.get(t).copied().unwrap_or(false);
-            let have = snap.get(t).map(|r| r.len()).unwrap_or(0);
-            let want = if poly {
-                self.arr.tracks[t].lanes.len().clamp(1, 12)
-            } else {
-                0
-            };
-            if have != want || poly != (have > 0) {
-                self.refresh_poly_voices(t);
-            }
-        }
-    }
-
     /// Samplers address these settings by the same asset index as their PCM.
     fn sampler_asset_edits(&self) -> crate::synth::SamplerAssetEdits {
         let edits = self.assets.iter().map(|a| self.sample_edits.get(a.path.to_string_lossy().as_ref()));
@@ -9773,9 +9712,6 @@ impl App {
         }
         // "current longest" / "whole song" regions follow the arrangement.
         self.send_loop_region();
-        // v46: child lanes may have moved; poly copy rows follow the
-        // arrangement shape (no-op when nothing diverged).
-        self.poly_reconcile();
     }
 
     // ---- selection + clipboard ------------------------------------------------
@@ -13958,9 +13894,6 @@ impl App {
             synth: inst.clone(),
         });
         self.track_synth_inst[t] = inst;
-        // v46: poly copies are copies OF this instrument — rebinding
-        // re-copies them (no-op when the track is monophonic).
-        self.refresh_poly_voices(t);
     }
 
     /// Rebuild the synth synchronously, then queue the new audio handle.
@@ -14036,7 +13969,6 @@ impl App {
             synth: inst.clone(),
         });
         self.track_synth_inst[t] = inst;
-        self.refresh_poly_voices(t);
         // v51: a fresh instance starts mapless — replay the saved key map.
         self.push_sampler_map(t);
         true
@@ -26434,8 +26366,6 @@ impl App {
         }
         // v22: persist the freshly harvested patch immediately.
         self.save_config();
-        // v46: poly voice copies follow the values the window left.
-        self.refresh_poly_voices(t);
     }
 
     /// The GUI-side half of a transport flip — ONE home for `Evt::Transport`
@@ -27205,7 +27135,6 @@ impl App {
                 // (custom name travels; resolution happens at publish).
                 clip_xf: self.track_xf[t].0,
                 clip_xf_name: self.track_xf[t].1.clone(),
-                poly: self.track_poly.get(t).copied().unwrap_or(false),
                 fx: self.fx_rows[t]
                     .iter()
                     .filter_map(|r| match r {
@@ -27644,11 +27573,6 @@ impl App {
                 // synth-setup section (below) so a `custom` name resolves
                 // against the freshly loaded preset store.
                 self.track_xf[t] = (pt.clip_xf, pt.clip_xf_name.clone());
-                // v46: mono/poly synth mode (copies get (re)spawned once
-                // the patch section has bound the instrument — the rebind
-                // hook does; a stale-free no-op until then).
-                self.track_poly[t] = pt.poly;
-                self.refresh_poly_voices(t);
             }
             // v1282: the name is arrangement content, not a mixer setting.
             arr.set_track_name(t, pt.name.as_deref().unwrap_or_default());
@@ -40432,7 +40356,6 @@ const MIX_STRIP_SC_W: f32 = 24.0;
 const MIX_STRIP_GUI_W: f32 = 26.0;
 const MIX_STRIP_LANE_W: f32 = 16.0;
 const MIX_STRIP_RESET_W: f32 = 15.0;
-const MIX_STRIP_POLY_W: f32 = 38.0;
 /// v218: reserved slot of the strip synth chip ("♪ <name>"): the button
 /// re-sizes with its label would reflow every neighbour (v32 law), so
 /// long device names clip inside this slot (v87 pre-paint probe +
@@ -43012,42 +42935,6 @@ fn strip_synth_row(ui: &mut egui::Ui, app: &mut App, t: usize, h: f32) {
                 ui.close();
             }
         }));
-        // v46: mono/poly synth mode. MONO (default, the historic
-        // behaviour): every child lane feeds the track's ONE synth.
-        // POLY: every child lane renders through its OWN exact copy of
-        // this instrument (copies stay param-synced; the summed output
-        // still runs through the SAME track effect chain).
-        let poly = app.track_poly.get(t).copied().unwrap_or(false);
-        let ptxt = if poly { "poly" } else { "mono" };
-        let pbtn = egui::Button::new(RichText::new(ptxt).color(if poly {
-            crate::kit::MODE_ON
-        } else {
-            crate::kit::MODE_OFF
-        }))
-        .small();
-        if ui
-            .add_sized([MIX_STRIP_POLY_W, h], pbtn)
-            .on_hover_text(
-                "Synth mode: mono = every child lane feeds the track's ONE synth \
-                 (default). poly = every child lane gets its OWN copy of this \
-                 instrument; the copies sum and still run through this track's \
-                 effect chain. Extra lanes past 12 share the last copy.",
-            )
-            .clicked()
-        {
-            app.track_poly[t] = !poly;
-            app.refresh_poly_voices(t);
-            app.push_project();
-            app.status = format!(
-                "{} synth: {}",
-                app.trk_phrase(t),
-                if !poly {
-                    "POLYPHONIC \u{b7} one synth copy per child lane"
-                } else {
-                    "monophonic \u{b7} one shared synth for all lanes"
-                }
-            );
-        }
     }
 }
 
@@ -51164,7 +51051,7 @@ mod tests {
             .clone()
     }
 
-    fn clear_canvas(app: &mut App) {
+    pub(in crate::ui) fn clear_canvas(app: &mut App) {
         app.show_rack = false;
         app.show_midi = false;
         app.show_binds = false;
@@ -74523,57 +74410,6 @@ mod tests {
         assert_eq!(n_clips, 2, "the selection survived the refusal");
     }
 
-    /// v46: turning POLY on a track publishes one headless copy of its
-    /// instrument per lane; the copy row follows lane changes through
-    /// `poly_reconcile` and dies with the mode.
-    #[test]
-    fn v46_app_poly_row_follows_lanes_and_mode() {
-        use crate::audio::SynthHandle;
-        use crate::synth::Registry;
-        let mut app = headless_app("v46poly1");
-        app.backend.engine.set_sample_rate(44100);
-        let reg = Registry::open(crate::synth::default_dir());
-        let inst = reg
-            .create_instance("piano", 44100.0, &[])
-            .expect("bundled piano must compile and load");
-        app.track_synth_inst[0] = Some(std::sync::Arc::new(SynthHandle::Script(inst)));
-        let row_len = |app: &App| {
-            app.backend
-                .engine
-                .poly_voices()
-                .first()
-                .map(|r| r.len())
-                .unwrap_or(0)
-        };
-        // MONO (default): nothing published.
-        assert_eq!(row_len(&app), 0, "monophonic publishes nothing");
-        // POLY with three lanes: three exact copies.
-        while app.arr.tracks[0].lanes.len() < 3 {
-            app.arr.tracks[0].add_lane();
-        }
-        app.track_poly[0] = true;
-        app.refresh_poly_voices(0);
-        assert_eq!(row_len(&app), 3, "one copy per lane");
-        // Reconciling an unchanged shape must not respawn (compile churn).
-        let before = app.backend.engine.poly_voices()[0][0].clone();
-        app.poly_reconcile();
-        assert!(
-            std::sync::Arc::ptr_eq(
-                app.backend.engine.poly_voices()[0][0].as_ref().unwrap(),
-                before.as_ref().unwrap()
-            ),
-            "unchanged shape keeps the copies"
-        );
-        // A new lane grows the row on the next reconcile.
-        app.arr.tracks[0].add_lane();
-        app.poly_reconcile();
-        assert_eq!(row_len(&app), 4, "the row follows the lane count");
-        // Flipping back to mono clears the row.
-        app.track_poly[0] = false;
-        app.poly_reconcile();
-        assert_eq!(row_len(&app), 0, "mono clears the copy row");
-    }
-
     // ---- v47: tabbed dock groups, layout templates, command palette ----
 
     /// Float the bindings window at a KNOWN rect clear of every docked
@@ -80518,7 +80354,7 @@ mod tests {
     }
 
     /// Every text galley painted by a fresh frame.
-    fn painted_texts(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+    pub(in crate::ui) fn painted_texts(app: &mut App, ctx: &egui::Context) -> Vec<String> {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -89029,9 +88865,9 @@ mod tests {
             offenders.join("\n")
         );
         assert!(
-            checked >= 29,
-            // v980 floor retarget: the picker's duplicate "Rescan Plugins"
-            // removal dropped one affordance (was exactly 30); the floor
+            checked >= 28,
+            // Floor retargets: v980 removed the picker's duplicate "Rescan
+            // Plugins", v1700 the strip's mono/poly button; the floor
             // stays a broken-scan detector, not a contract count.
             "scan found only {checked} plugin affordances \u{b7} broken scan"
         );

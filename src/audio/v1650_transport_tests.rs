@@ -55,16 +55,12 @@ fn v1650_song(entry: Arc<dyn crate::vsthost::StageEntry>, notes: &[(u32, u8)], c
 }
 
 // Use the plugin block size without a new geometry-like constant.
-fn v1650_check_transport(kind: crate::vsthost::VstKind, poly: bool) {
+fn v1650_check_transport(kind: crate::vsthost::VstKind) {
     let n = crate::vsthost::VST_BLOCK / 2; // two backend callbacks per plugin block
     let entry = v1650_open(kind);
     // At 48k/120 BPM one tick is 50 samples. The destination note lands at
     // sample 350 of the plugin block, 94 samples into the SECOND callback.
     let e = v1650_song(entry.clone(), &[(0, 60), (1447, 65)], true);
-    if poly {
-        e.set_track_synth(0, None);
-        e.set_track_poly(0, true, vec![Some(Arc::new(SynthHandle::Vst(entry.clone())))]);
-    }
     let mut p = v117_proc(&e);
     let io = V117Io { out: vec![0.0; n] };
     let mut input = Vec::new();
@@ -98,25 +94,19 @@ fn v1650_check_transport(kind: crate::vsthost::VstKind, poly: bool) {
 #[test]
 #[ignore = "slow-tier: loads the cross-platform VST2 fixture"]
 fn v1650_vst2_transport_releases_notes() {
-    v1650_check_transport(crate::vsthost::VstKind::V2, false);
+    v1650_check_transport(crate::vsthost::VstKind::V2);
 }
 
 #[test]
 #[ignore = "slow-tier: loads the cross-platform VST3 fixture"]
 fn v1650_vst3_transport_releases_notes() {
-    v1650_check_transport(crate::vsthost::VstKind::V3, false);
+    v1650_check_transport(crate::vsthost::VstKind::V3);
 }
 
 #[test]
 #[ignore = "slow-tier: loads the cross-platform CLAP fixture"]
 fn v1650_clap_transport_releases_notes() {
-    v1650_check_transport(crate::vsthost::VstKind::Clap, false);
-}
-
-#[test]
-#[ignore = "slow-tier: loads the cross-platform VST3 fixture"]
-fn v1650_poly_copy_transport_releases_notes() {
-    v1650_check_transport(crate::vsthost::VstKind::V3, true);
+    v1650_check_transport(crate::vsthost::VstKind::Clap);
 }
 
 #[test]

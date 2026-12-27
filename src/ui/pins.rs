@@ -177,3 +177,6 @@
 
 // v1500: the master spectrum readout holds while the left button is down.
 #[path = "v1500_spectrum_hold_tests.rs"] mod v1500_spectrum_hold_pins;
+
+// v1700: poly mode removed; old projects still open.
+#[path = "v1700_no_poly_mode_tests.rs"] mod v1700_no_poly_mode_pins;
