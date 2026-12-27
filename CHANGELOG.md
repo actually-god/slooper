@@ -4,7 +4,7 @@ All notable changes to slooper are documented here, newest first.
 Versions are the git tags (`v<X.Y.Z>`); builds live on
 [the releases page](https://github.com/actually-god/slooper/releases).
 
-## [Unreleased]
+## [Unreleased] — v0.25.0
 
 The **mixing and arranging release**: route any track anywhere, key
 sidechains from the mixer, give the master its own effect chain, change
