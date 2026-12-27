@@ -348,6 +348,30 @@ impl NoteBend {
         !self.pts.is_empty()
     }
 
+    /// Add one point ON the curve at `t`, at the pitch the curve has there,
+    /// and return its index. The caller checks [`NB_MAX_PTS`] first. Existing
+    /// points keep their time and pitch. Splitting a shaped segment nearly
+    /// keeps its shape: one half is exact, the other is re-fitted
+    /// ([`part_curvature`]).
+    pub fn add_on_curve(&mut self, t: f32) -> usize {
+        debug_assert!(self.pts.len() < NB_MAX_PTS);
+        let at = self.pts.partition_point(|p| p.t < t);
+        let mut new = NBPt::plain(t, self.cents_at(t));
+        if at > 0 && at < self.pts.len() {
+            if let Some(c) = self.pts[at].c {
+                let s = (t - self.pts[at - 1].t) / (self.pts[at].t - self.pts[at - 1].t);
+                new.c = Some(c);
+                if c > 0.0 {
+                    new.c = Some(part_curvature(c, 0.0, s));
+                } else if c < 0.0 {
+                    self.pts[at].c = Some(part_curvature(c, s, 1.0));
+                }
+            }
+        }
+        self.pts.insert(at, new);
+        at
+    }
+
     /// v167 (pbc-1, card t_879a77ef): exact |cents| bound of the curve.
     /// PCHIP is monotone and never overshoots its control values, so the
     /// bound is simply the largest |point| — the engine uses it to size the
@@ -355,6 +379,33 @@ impl NoteBend {
     pub fn max_cents_abs(&self) -> f32 {
         self.pts.iter().fold(0.0f32, |a, p| a.max(p.cents.abs()))
     }
+}
+
+/// Curvature that makes a whole segment follow the part `a..b` of a segment
+/// curved by `c`. Matched where that part is halfway through its change, and
+/// evaluated through [`NoteBend::cents_at`] so it uses the playback law.
+/// Rounded to the 1/1000 step the file stores.
+fn part_curvature(c: f32, a: f32, b: f32) -> f32 {
+    let law = |c: f32, s: f32| {
+        NoteBend { pts: vec![NBPt::plain(0.0, 0.0), NBPt::shaped(1.0, 1.0, c)] }.cents_at(s)
+    };
+    // The value in lo..hi where `below` stops holding.
+    let bisect = |mut lo: f32, mut hi: f32, below: &dyn Fn(f32) -> bool| {
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if below(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    let half = 0.5 * (law(c, a) + law(c, b));
+    let u = (bisect(a, b, &|s| law(c, s) < half) - a) / (b - a);
+    // A part is never more curved than the whole, so scale `c` by 0..1.
+    let k = bisect(0.0, 1.0, &|m| (law(m * c, u) < 0.5) == (c > 0.0));
+    (k * c * 1000.0).round() / 1000.0
 }
 
 /// A timed polyphonic aftertouch (0xA) message, v42/MPE: pressure for ONE
@@ -2666,6 +2717,41 @@ mod tests {
         };
         wild.sanitize();
         assert_eq!(wild.pts[1].c, Some(2.0), "c clamped to +-NB_MAX_C");
+    }
+
+    /// v1690 (card t_3da04092): a point added on the curve sits on it, leaves
+    /// the other points alone and keeps the shape on both sides of it.
+    #[test]
+    fn v1690_split_keeps_the_shape() {
+        let max_diff = |a: &NoteBend, b: &NoteBend| {
+            (0..=1000)
+                .map(|i| i as f32 / 1000.0)
+                .map(|t| (a.cents_at(t) - b.cents_at(t)).abs())
+                .fold(0.0f32, f32::max)
+        };
+        for c in [-1.0f32, -0.75, -0.3, 0.0, 0.3, 0.75, 1.0] {
+            for t in [0.1f32, 0.35, 0.5, 0.65, 0.9] {
+                let old = NoteBend {
+                    pts: vec![NBPt::plain(0.0, -200.0), NBPt::shaped(1.0, 800.0, c)],
+                };
+                let mut new = old.clone();
+                assert_eq!(new.add_on_curve(t), 1);
+                assert_eq!(new.pts.len(), 3);
+                assert_eq!((new.pts[1].t, new.pts[1].cents), (t, old.cents_at(t)));
+                assert_eq!((new.pts[0].t, new.pts[0].cents), (0.0, -200.0));
+                assert_eq!((new.pts[2].t, new.pts[2].cents), (1.0, 800.0));
+                // Under 3% of the 1000 cent change. One curvature cannot fit
+                // a part exactly; the old one would be up to 200 cents off.
+                let d = max_diff(&old, &new);
+                assert!(d < 30.0, "c {c} split at {t}: {d} cents off");
+            }
+        }
+        // An unshaped line stays unshaped, and stays the same line.
+        let old = NoteBend::new([(0.0, 0.0), (1.0, 300.0)]);
+        let mut new = old.clone();
+        new.add_on_curve(0.4);
+        assert!(!new.shaped());
+        assert!(max_diff(&old, &new) < 0.01);
     }
 
     /// v265 (card t_0dc36e26): shapes persist through the ADDITIVE

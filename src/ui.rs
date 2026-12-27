@@ -688,6 +688,36 @@ fn roll_fix_overlaps(
     fix.echo()
 }
 
+/// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
+/// the pitch the curve has there. A note without a curve gets a flat one.
+/// `gap` = the closest allowed distance (in `t`) to a note end or another
+/// point. Returns the new point's index, or why nothing was added.
+fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, gap: f32) -> Result<usize, String> {
+    let bend = pat.notes.get(idx).ok_or("the note is gone")?.bend.map(|c| c as usize);
+    let own = bend.filter(|&c| pat.note_bends.get(c).is_some_and(|nb| nb.active()));
+    let mut nb = match own {
+        Some(c) => pat.note_bends[c].clone(),
+        None => crate::midipat::NoteBend::new([(0.0, 0.0), (1.0, 0.0)]),
+    };
+    let max = crate::midipat::NB_MAX_PTS;
+    if nb.pts.len() >= max {
+        return Err(format!("this curve already has the maximum of {max} points"));
+    }
+    if t < gap || 1.0 - t < gap || nb.pts.iter().any(|p| (p.t - t).abs() < gap) {
+        return Err("too close to a note end or another point, zoom in for more room".into());
+    }
+    let pi = nb.add_on_curve(t);
+    match own {
+        Some(c) => pat.note_bends[c] = nb,
+        None => {
+            pat.note_bends.push(nb);
+            pat.notes[idx].bend = Some((pat.note_bends.len() - 1) as u32);
+        }
+    }
+    pat.bake_bends();
+    Ok(pi)
+}
+
 /// Floating piano-roll editor (the top-bar "Piano roll" window). Notes are
 /// drawn on the metronome grid exactly like the timeline: drag on empty
 /// space draws a note, drag on a note moves its whole selection, drag a
@@ -769,6 +799,10 @@ struct PianoRoll {
     /// The menu targets THIS point (grid v20 R4 anchor pattern), not the
     /// drifting pointer. Cleared when the menu closes.
     menu_anchor: Option<egui::Pos2>,
+    /// v1690: note under the last plain primary press, and whether the press
+    /// before it landed on the same note. A double-click adds a curve point
+    /// only when both did: on empty grid the first click places the note.
+    note_press: Option<(usize, bool)>,
     /// v296 (card t_4b38360f): the preview START MARKER in pattern ticks —
     /// where the roll's preview (button / SPACE) begins and where the bar
     /// rests while stopped. Set by clicking/dragging the roll's ruler band.
@@ -21444,9 +21478,9 @@ impl App {
                                 "wheel = scroll"
                             },
                             if curve {
-                                " \u{b7} curve: drag dots \u{b7} Shift+RMB removes it"
+                                " \u{b7} curve: drag dots \u{b7} double-click adds one \u{b7} Shift+RMB removes the curve"
                             } else {
-                                " \u{b7} Z+drag: draw pitch curve"
+                                " \u{b7} Z+drag: draw pitch curve \u{b7} double-click: add a point"
                             },
                             dot_txt
                         ),
@@ -21626,6 +21660,7 @@ impl App {
             if press_now && matches!(roll.gesture, RollGesture::None) && in_grid(pt) {
                 let sec = sec_at(pt.x);
                 let row = (row_at(pt.y).clamp(0, 127)) as u8;
+                let last_press = roll.note_press.take();
                 // v296: the ruler band seeks the start marker.
                 if in_ruler(pt) {
                     roll.gesture = RollGesture::Seek;
@@ -21814,6 +21849,10 @@ impl App {
                     } else {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
                     Some((idx, n0, n1)) => {
+                        if mods.is_none() {
+                            let again = last_press.is_some_and(|(i, _)| i == idx);
+                            roll.note_press = Some((idx, again));
+                        }
                         let x1p = x_of(n1);
                         let x0p = x_of(n0);
                         if (x1p - pt.x).abs() <= EDGE_PX || (x0p - pt.x).abs() <= EDGE_PX {
@@ -22595,6 +22634,43 @@ impl App {
                 // would invalidate every selection index. Sorting
                 // happens at save (SMF write) only.
             }
+            // v1690: double-click on a note adds a point to its pitch curve.
+            // It runs on the release, so press-and-drag still moves the note.
+            // egui counts a triple when another click came just before.
+            if resp.double_clicked() || resp.triple_clicked() {
+                if let Some((idx, true)) = roll.note_press.take() {
+                    let (t, gap) = roll.pat.notes.get(idx).map_or((0.0, 1.0), |n| {
+                        let (s0, dur) = (t_of(n.start), t_of(n.len.max(1)).max(1e-6));
+                        let (x0, x1) = note_x_span(s0, dur);
+                        (((sec_at(pt.x) - s0) / dur) as f32, EDGE_PX / (x1 - x0))
+                    });
+                    let echo = match roll_add_curve_point(&mut roll.pat, idx, t, gap) {
+                        Ok(pi) => {
+                            // The dots painted this frame lack the new one.
+                            roll.nb_pts.clear();
+                            roll.sel_nb_pt = Some((idx, pi));
+                            roll.changed = true;
+                            let n = roll.pat.notes[idx];
+                            let cents = n
+                                .bend
+                                .and_then(|c| roll.pat.note_bends.get(c as usize))
+                                .map_or(0.0, |nb| nb.pts[pi].cents);
+                            format!(
+                                "added a curve point on {} \u{b7} {cents:+.0} cents \u{b7} drag it to bend",
+                                note_name(n.note)
+                            )
+                        }
+                        Err(why) => format!("no curve point added \u{b7} {why}"),
+                    };
+                    // A click that fits in one frame still has its audition
+                    // line to come; `curve_echo` keeps both.
+                    if audition.is_some() {
+                        *curve_echo = Some(echo);
+                    } else {
+                        self.status = echo;
+                    }
+                }
+            }
             // v46: PRESS (not click) starts a piano-key hold — the note
             // sustains while the button stays down; the release watchdog
             // in `roll_pass` ends it. v1630: a press and release landing in
@@ -23039,6 +23115,7 @@ impl App {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
                     menu_anchor: None,
+                    note_press: None,
                     start_tick: 0,
                     hist: Default::default(),
                 }));
@@ -59724,6 +59801,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            note_press: None,
             start_tick: 0,
             hist: Default::default(),
         }));
@@ -59998,6 +60076,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            note_press: None,
             start_tick: 0,
             hist: Default::default(),
         }));
@@ -78502,6 +78581,7 @@ mod tests {
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
+    include!("ui/v1690_roll_add_node_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
     include!("ui/v1681_pitch_curve_range_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
@@ -98168,6 +98248,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            note_press: None,
             start_tick: 0,
             hist: Default::default(),
         }
