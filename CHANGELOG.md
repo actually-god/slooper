@@ -146,6 +146,10 @@ Some existing projects will sound or behave differently:
 - **The mixer strip's mono/poly button.** Every track plays all its lanes
   through its one instrument. Projects saved in poly mode open and play as
   mono.
+- **Record groups**, with the top bar's **REC GROUP** button and the track
+  menu's **REC group (selection)** and **Leave group**. Select the tracks
+  instead and press REC on any of them: every one with a source ticked
+  records, and STOP ends them together.
 
 ### Fixed
 
