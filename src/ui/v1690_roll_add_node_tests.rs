@@ -213,12 +213,12 @@ fn v1690_close_dots_stay_reachable_and_drags_keep_their_meaning() {
     assert!(pat.notes[0].len > 480 && pat.note_bends.is_empty(), "{:?}", pat.notes);
 
     // Neighbours with no room between them: the dot keeps its time.
-    let tight = [(0.0, 0.0), (0.5, 0.0), (0.501, 0.0), (0.502, 0.0), (1.0, 0.0)];
+    let tight = [(0.0, 0.0), (0.5, 0.0), (0.5006, 0.0), (0.5012, 0.0), (1.0, 0.0)];
     let (mut app, ctx, o) = v1690_rig("v1690-tight", &tight);
-    drag(&mut app, &ctx, o + egui::vec2(80.16, 0.0), egui::vec2(20.0, -33.0));
+    drag(&mut app, &ctx, o + egui::vec2(80.1, 0.0), egui::vec2(20.0, -33.0));
     let pts = v1690_pts(&app);
     assert_eq!(pts.len(), 5, "{pts:?}");
-    assert!((pts[2].0 - 0.501).abs() < 2e-4 && pts[2].1 > 250.0, "{pts:?}");
+    assert!((pts[2].0 - 0.5006).abs() < 1e-5 && pts[2].1 > 250.0, "{pts:?}");
 }
 
 #[test]
