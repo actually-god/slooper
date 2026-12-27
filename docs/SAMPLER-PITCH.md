@@ -158,14 +158,19 @@ septabee's). The glide lane strip is REPLACED by on-note curves.
   `automation::CURVE_TYPES` presets 0 / +0.75 / −0.75) pops up on a
   band at the window's bottom (canvas bottom edge, above the scrollbar
   — the strategic blank spot). The AMOUNT is the wheel over the point —
-  hover, or HOLDING it — ±0.1 per notch, clamp ±1, verbatim the
-  automation `Node::c` law (see src/automation.rs). Storage: each point
+  hover, or HOLDING it — ±0.1 per notch, clamp ±2. Up to ±1 this is the
+  automation `Node::c` law (exponent `1 + 2|c|`, see src/automation.rs);
+  from 1 to 2 the exponent of a roll pitch curve grows geometrically from
+  3 to 384, so at +2 almost the whole change happens in the first 1% of
+  the segment and at −2 in the last 1%. Automation curves stay at ±1, and
+  the stroke fit ladder stays within ±1. Storage: each point
   may carry an optional curvature `NBPt::c` shaping the segment that
   ARRIVES there; all-unshaped curves keep evaluating with the exact
   v105 PCHIP, once any point is shaped the curve evaluates as per-segment
   warp interpolation. Persistence: shapes ride the additive
   `slooper-npbc` meta — readers before v264 ignore it wholesale, so old
   projects load bit-identically and old builds simply play unshaped.
+  Builds without the wider range clamp a saved amount beyond ±1 to ±1.
 - **Visual**: note body grows a curve trail (cents ↕, note row = 0).
   v267 (card t_f6379199): ONE mapping law — the painted curve IS the
   audio. The keyboard grid IS the curve axis: px-per-cent = row_h / 100

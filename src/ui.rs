@@ -19336,8 +19336,8 @@ impl App {
         }
         // v264 (card t_0dc36e26): a curve DOT beats the note body for the
         // wheel — hover, or HOLD the point's drag — and bends that point's
-        // curvature AMOUNT +-0.1 per notch, clamp +-1 (verbatim the
-        // automation-manager node law, docs/SAMPLER-PITCH.md § 4). The
+        // curvature AMOUNT +-0.1 per notch, clamp +-NB_MAX_C (wider than
+        // the automation node law, docs/SAMPLER-PITCH.md § 4). The
         // registered centers are the ones PAINTED last frame; the held
         // gesture targets its own point even mid-drag.
         let mut dot_bent = false;
@@ -19368,7 +19368,11 @@ impl App {
                     let bend = if let Some(nb) = roll.pat.note_bends.get_mut(ci as usize) {
                         if let Some(p) = nb.pts.get_mut(pi) {
                             let cur = p.c.unwrap_or(0.0);
-                            let nc = (cur + wheel_dy.signum() * 0.1).clamp(-1.0, 1.0);
+                            let max = crate::midipat::NB_MAX_C;
+                            // Rounded to the saved 1/1000 step, so notches
+                            // land on exact tenths and reach the ends.
+                            let nc = ((cur + wheel_dy.signum() * 0.1) * 1000.0).round() / 1000.0;
+                            let nc = nc.clamp(-max, max);
                             p.c = Some(nc);
                             roll.sel_nb_pt = Some((ni, pi));
                             roll.changed = true;
@@ -20181,7 +20185,7 @@ impl App {
                             if ui
                                 .selectable_label(w == *name, *name)
                                 .on_hover_text(format!(
-                                    "{tip} \u{b7} amount: wheel over the point, or HOLD it and wheel (\u{b1}0.1 per notch, \u{b1}1 = strongest)"
+                                    "{tip} \u{b7} amount: wheel over the point, or HOLD it and wheel (\u{b1}0.1 per notch, up to \u{b1}2 = near-instant)"
                                 ))
                                 .clicked()
                             {
@@ -20637,7 +20641,16 @@ impl App {
                     COL_NOTE_CURVE
                 };
                 let mut prev: Option<egui::Pos2> = None;
-                let mut tx = x0.max(grid_x0);
+                // Sample every 3 px, plus every control point and the note
+                // end: a steep segment changes between two grid samples.
+                let start = x0.max(grid_x0);
+                let mut knots = nb
+                    .pts
+                    .iter()
+                    .map(|p| x_of(s0 + p.t as f64 * dur))
+                    .filter(|&k| k > start && k < x1)
+                    .peekable();
+                let (mut tx, mut grid) = (start, start);
                 while tx <= x1 {
                     let t = ((sec_at(tx) - s0) / dur).clamp(0.0, 1.0);
                     let q = egui::pos2(tx, y_of_c(n, nb.cents_at(t as f32)));
@@ -20645,7 +20658,15 @@ impl App {
                         painter.line_segment([p, q], egui::Stroke::new(1.6f32, tcol));
                     }
                     prev = Some(q);
-                    tx += 3.0;
+                    if tx >= x1 {
+                        break;
+                    }
+                    if let Some(k) = knots.next_if(|&k| k < grid + 3.0) {
+                        tx = k;
+                    } else {
+                        grid += 3.0;
+                        tx = grid.min(x1);
+                    }
                 }
                 if is_sel {
                     for (k, p) in nb.pts.iter().enumerate() {
@@ -67885,7 +67906,7 @@ mod tests {
     /// interaction law — grabbing a dot SELECTS the point, a curve TYPE
     /// strip pops up on the canvas bottom band (straight / settle / rush
     /// = the automation::CURVE_TYPES values), the wheel over a dot bends
-    /// its AMOUNT +-0.1 per notch (hover, or HOLDING it), clamp +-1, the
+    /// its AMOUNT +-0.1 per notch (hover, or HOLDING it), clamp +-2, the
     /// dot wheel no longer trims velocity, and the strip follows the
     /// selection away.
     #[test]
@@ -67946,8 +67967,8 @@ mod tests {
             assert_eq!(r.pat.notes[0].vel, vel_before, "dot wheel must NOT trim velocity");
         }
         assert!(app.status.contains("bent (wheel)"), "wheel echoes: {}", app.status);
-        // Clamp at -1: more down-notches stop at the wall.
-        for _ in 0..5 {
+        // Clamp at -2: more down-notches stop at the wall.
+        for _ in 0..16 {
             frame(
                 &mut app,
                 &ctx,
@@ -67967,8 +67988,8 @@ mod tests {
             let ci = r.pat.notes[0].bend.unwrap() as usize;
             assert_eq!(
                 r.pat.note_bends[ci].pts[1].c,
-                Some(-1.0),
-                "wheel-hold amount clamps at +-1 (status {})",
+                Some(-2.0),
+                "wheel-hold amount clamps at +-2 (status {})",
                 app.status
             );
         }
@@ -67995,7 +68016,7 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             let ci = r.pat.notes[0].bend.unwrap() as usize;
             let c1 = r.pat.note_bends[ci].pts[1].c;
-            assert!((c1.unwrap() + 0.9).abs() < 1e-4, "wheel while HOLDING bends: {c1:?}");
+            assert!((c1.unwrap() + 1.9).abs() < 1e-4, "wheel while HOLDING bends: {c1:?}");
         }
         frame(&mut app, &ctx, vec![btn(pdot, egui::PointerButton::Primary, false)]);
         // Deselecting the note prunes the point selection and the strip.
@@ -78482,6 +78503,7 @@ mod tests {
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
+    include!("ui/v1681_pitch_curve_range_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
     include!("ui/v1311_shift_erase_tests.rs");
     include!("ui/v1320_tool_cursor_tests.rs");
@@ -98737,10 +98759,11 @@ mod tests {
         );
         // The trail loop (always-run, per note) must be allocation-free.
         let a = ui_src.find("let mut prev: Option<egui::Pos2> = None;").expect("trail loop");
-        let loop_body = &ui_src[a..a + 600];
+        let end = ui_src[a..].find("if is_sel {").expect("dots follow the trail loop");
+        let loop_body = &ui_src[a..a + end];
         assert!(loop_body.contains("cents_at"), "grabbed the trail loop");
         assert!(
-            !loop_body.contains("format!") && !loop_body.contains("clone"),
+            !["format!", "clone", "collect", "vec!"].iter().any(|w| loop_body.contains(w)),
             "the trail paint loop must not allocate per frame"
         );
     }

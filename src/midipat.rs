@@ -175,11 +175,12 @@ pub struct NoteBend {
 
 /// One control point of a per-note pitch curve: note-fraction `t`,
 /// pitch offset `cents`, and the OPTIONAL curvature `c` of the segment
-/// arriving here (−1..=1, same family as [`crate::automation::Node::c`]).
+/// arriving here (±[`NB_MAX_C`], same family as [`crate::automation::Node::c`]
+/// up to ±1 and steeper beyond it).
 /// `None` = "unshaped": while EVERY point is unshaped the curve evaluates
 /// with the exact v105 PCHIP (bit-identical); once ANY point carries a c
 /// the curve evaluates as per-segment warp interpolation
-/// (`automation::warp(c, s)` between the endpoint values — monotone,
+/// (`automation::warp_wide(c, s)` between the endpoint values — monotone,
 /// never overshooting, and c = 0 reproduces the straight lerp).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NBPt {
@@ -211,6 +212,8 @@ impl From<(f32, f32)> for NBPt {
 pub const NB_MAX_PTS: usize = 16;
 /// Full deflection of a note curve in cents (spec range decision).
 pub const NB_MAX_CENTS: f32 = 2400.0;
+/// Widest curvature of a note-curve segment (±2 = near-instant).
+pub const NB_MAX_C: f32 = 2.0;
 
 impl NoteBend {
     /// Sanitize + wrap a control-point list (what the UI/API hands in).
@@ -232,7 +235,7 @@ impl NoteBend {
         for p in self.pts.iter_mut() {
             p.t = p.t.clamp(0.0, 1.0);
             p.cents = p.cents.clamp(-NB_MAX_CENTS, NB_MAX_CENTS);
-            p.c = p.c.map(|c| c.clamp(-1.0, 1.0));
+            p.c = p.c.map(|c| c.clamp(-NB_MAX_C, NB_MAX_C));
         }
         self.pts
             .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
@@ -247,7 +250,7 @@ impl NoteBend {
     /// `c = None` — the whole v105/v168 corpus): exact PCHIP, hold-first /
     /// hold-last outside the point span, empty = 0 = no bend. Shaped
     /// curves: per-segment warp interpolation between the endpoint values
-    /// (`automation::warp(c, s)` on the segment ARRIVING at each point;
+    /// (`automation::warp_wide(c, s)` on the segment ARRIVING at each point;
     /// unshaped segments use the straight lerp). Both are monotone and
     /// never overshoot the control values.
     pub fn cents_at(&self, t: f32) -> f32 {
@@ -271,7 +274,7 @@ impl NoteBend {
                     let h = p[k + 1].t - p[k].t;
                     let s = ((t - p[k].t) / h).clamp(0.0, 1.0);
                     let sp = match p[k + 1].c {
-                        Some(c) => crate::automation::warp(c, s),
+                        Some(c) => crate::automation::warp_wide(c, s),
                         None => s,
                     };
                     (p[k].cents + (p[k + 1].cents - p[k].cents) * sp)
@@ -686,7 +689,10 @@ impl Pattern {
             let te = nb.pts[nb.pts.len() - 1].t;
             let t0 = (ns as f32 + ts * len).round() as u32;
             let t1 = ((ns as f32 + te * len).round() as u32).max(t0 + 1);
-            let steps = ((t1 - t0) / 8).max(1);
+            // Past |c| = 1 a segment can change within a few ticks: bake
+            // those curves on every tick so the lane keeps the shape.
+            let steep = nb.pts.iter().any(|p| p.c.is_some_and(|c| c.abs() > 1.0));
+            let steps = ((t1 - t0) / if steep { 1 } else { 8 }).max(1);
             for i in 0..=steps {
                 let s = i as f32 / steps as f32;
                 let at = t0 + ((t1 - t0) as f64 * s as f64).round() as u32;
@@ -695,6 +701,11 @@ impl Pattern {
                 put(&mut lane, at, ns, st_to_bend(nb.cents_at(tn) * 0.01));
             }
             let r_end = ns + nl.max(1);
+            // A steep rush into the note end arrives inside the last tick,
+            // and the hand-back below takes the end tick itself.
+            if te >= 1.0 && nb.pts.last().and_then(|p| p.c).is_some_and(|c| c < -1.0) {
+                put(&mut lane, r_end - 1, ns, st_to_bend(nb.cents_at(1.0) * 0.01));
+            }
             if nb.cents_at(1.0) != 0.0 && !owned.iter().any(|&(s, e)| s < r_end && r_end < e)
             {
                 put(&mut lane, r_end, ns, st_to_bend(0.0));
@@ -1001,7 +1012,7 @@ impl Pattern {
         // OWN text record so readers before v264 ignore it wholesale
         // (their curves load unshaped, exactly the pre-v264 audio). One
         // entry per shaped point: <ch>:<pitch>:<start>:<pt-i>,<c>x1000
-        // — c in 1/1000 of the ±1 curvature range.
+        // — c in 1/1000 curvature units, ±NB_MAX_C.
         {
             let mut s = String::new();
             for n in &self.notes {
@@ -1426,7 +1437,7 @@ impl Pattern {
                 if lch == ch && lpitch == pitch && lstart == start {
                     if let Some(nb) = pat.note_bends.get_mut(lidx as usize) {
                         if let Some(p) = nb.pts.get_mut(pi) {
-                            p.c = Some(c.clamp(-1.0, 1.0));
+                            p.c = Some(c.clamp(-NB_MAX_C, NB_MAX_C));
                         }
                     }
                 }
@@ -2654,7 +2665,7 @@ mod tests {
             pts: vec![NBPt::shaped(0.0, 0.0, 0.0), NBPt::shaped(1.0, 500.0, 5.0)],
         };
         wild.sanitize();
-        assert_eq!(wild.pts[1].c, Some(1.0), "c clamped to +-1");
+        assert_eq!(wild.pts[1].c, Some(2.0), "c clamped to +-NB_MAX_C");
     }
 
     /// v265 (card t_0dc36e26): shapes persist through the ADDITIVE
