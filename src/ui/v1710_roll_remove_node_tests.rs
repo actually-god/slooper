@@ -43,7 +43,7 @@ fn v1710_right_click_removes_only_that_point_and_one_undo_restores_it() {
         assert_eq!(v1690_pts(&app), v1710_without(i), "{tag}");
         assert_eq!(v1690_roll(&app).pat.notes, before.notes, "{tag}: the note stays");
         assert!(app.status.contains("removed a curve point from C4"), "{tag}: {}", app.status);
-        assert!(!v1710_menu(&mut app, &ctx), "{tag}: no note menu");
+        assert!(!egui::Popup::is_any_open(&ctx), "{tag}: no menu");
         assert_eq!(v1690_roll(&app).hist.undo_len(), steps + 1, "{tag}: one history step");
         v377_combo(&mut app, &ctx, egui::Key::Z, false);
         assert_eq!(v1690_roll(&app).pat.note_bends, before.note_bends, "{tag}: undo");
@@ -88,7 +88,7 @@ fn v1710_end_points_stay_and_say_how_to_clear_the_curve() {
         };
         rmb(&mut app, &ctx, p);
         same(&app, "right-click");
-        assert!(!v1710_menu(&mut app, &ctx), "end {i}: no note menu");
+        assert!(!egui::Popup::is_any_open(&ctx), "end {i}: no menu");
         v1710_click(&mut app, &ctx, p);
         assert_eq!(v1690_roll(&app).sel_nb_pt, Some((0, i)));
         app.status.clear();
@@ -113,7 +113,7 @@ fn v1710_right_click_elsewhere_still_opens_the_menu() {
         assert!(v1690_roll(&app).menu_anchor.is_some(), "{tag}: a menu is open");
         // The bent body reaches the pointer at "near" too, so every spot
         // here is on the note.
-        assert!(v1710_menu(&mut app, &ctx), "{tag}: {}", app.status);
+        assert!(egui::Popup::is_any_open(&ctx) && v1710_menu(&mut app, &ctx), "{tag}: {}", app.status);
         assert_eq!(v1690_roll(&app).pat.note_bends, before.note_bends, "{tag}");
         assert_eq!(v1690_roll(&app).pat.notes, before.notes, "{tag}");
     }
@@ -238,7 +238,7 @@ fn v1710_right_click_on_a_dot_closes_an_open_menu() {
     // Left of the menu, so the click reaches the canvas.
     rmb(&mut app, &ctx, v1710_dot(o, V1710_PTS[1]));
     frame(&mut app, &ctx, vec![]);
-    assert!(!v1710_menu(&mut app, &ctx), "{}", app.status);
+    assert!(!egui::Popup::is_any_open(&ctx), "{}", app.status);
     assert_eq!(v1690_pts(&app), v1710_without(1), "{}", app.status);
 }
 
