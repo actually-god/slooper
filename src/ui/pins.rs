@@ -183,3 +183,6 @@
 
 // v1720: the top bar has no record-group button.
 #[path = "v1720_no_rec_group_button_tests.rs"] mod v1720_no_rec_group_button_pins;
+
+// v1740: the track head menu has no record-group entries.
+#[path = "v1740_no_rec_group_menu_tests.rs"] mod v1740_no_rec_group_menu_pins;
