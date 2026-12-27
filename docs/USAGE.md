@@ -70,7 +70,7 @@ run live and in export.
 
 | Region | Contents |
 | --- | --- |
-| **Top bar** | ☰ settings · **PLAY/STOP** (transport) · **REC GROUP** master (grey until a record group is joined) · **LOOP REC** and **COUNT-IN** ([recording](#recording-takes)) · **FOLLOW** · bar.beat position · **METRO** button + bpm + beats/measure · **+ time** ([time sections](#time-sections)) · status messages and diagnostics (they sit to the right of the playhead, so changing text never moves it; hover for the full line) · **Windows** menu · **Load / Save as / Save / Export** — look in **More…** if a top-bar control is missing in a narrow window |
+| **Top bar** | ☰ settings · **PLAY/STOP** (transport) · **LOOP REC** and **COUNT-IN** ([recording](#recording-takes)) · **FOLLOW** · bar.beat position · **METRO** button + bpm + beats/measure · **+ time** ([time sections](#time-sections)) · status messages and diagnostics (they sit to the right of the playhead, so changing text never moves it; hover for the full line) · **Windows** menu · **Load / Save as / Save / Export** — look in **More…** if a top-bar control is missing in a narrow window |
 | **Left panel** | the [asset rack](#the-asset-rack); ☰ docks the **settings panel to its left**, ☰ again closes it |
 | **Grid toolbar** | **loop** toggle + mode dropdown (see [Transport & playhead](#transport--playhead)), auto-quantize checkbox, **quantize** subdivision, **snap** on/off checkbox + subdivision, **Automation** ([automation manager](#automation-and-value-automation)), **MIX** mixer-layout flip ([mixer layouts](#the-mixer-layouts-f9)), **♫ Piano roll** (opens the [note editor](#piano-roll)), zoom slider, then the icon tools (**Split** and **Clip color** to start; right-click the toolbar to show or hide these and the others) |
 | **Timeline** | **ruler pinned above the tracks** (bar numbers; click/drag scrubs) + one **seamless block per track** — one tall lane strip per lane, a **high-contrast divider at every child-lane boundary**, hairline separators between tracks (no gaps between lanes), one continuous red playhead line drawn across every track, and the **loop region** tinted between its draggable handles; MIDI clips draw their **notes** right on the grid |
@@ -601,16 +601,6 @@ transport) to end it; the take cap ends it too. **LOOP REC** covers every
 track, and the status line tells you if the loop toggle is off. It captures
 the raw input like a normal take. A ~50 ms hand-off gap at each wrap is
 normal — it is the asset being written between passes.
-
-### Record groups
-
-Join several tracks so ONE master arms and stops them together: select the
-tracks, use the track **head menu → REC group (selection)** (a later
-selection can **Leave group** without dissolving the rest). The top-bar
-**REC GROUP** button then arms every member at once — each with its own
-ticked sources — and flips to **STOP GROUP** while any member records,
-stopping them together. Source toggles stay per-track. With an empty group
-the button is greyed and says why on hover.
 
 ## MIDI recording (MREC)
 
