@@ -40,6 +40,8 @@ fn v1710_right_click_removes_only_that_point_and_one_undo_restores_it() {
         let steps = v1690_roll(&app).hist.undo_len();
         let p = v1710_dot(o, V1710_PTS[i]) + egui::vec2(off, 0.0);
         rmb(&mut app, &ctx, p);
+        // The roll records its undo step on the next frame.
+        frame(&mut app, &ctx, vec![]);
         assert_eq!(v1690_pts(&app), v1710_without(i), "{tag}");
         assert_eq!(v1690_roll(&app).pat.notes, before.notes, "{tag}: the note stays");
         assert!(app.status.contains("removed a curve point from C4"), "{tag}: {}", app.status);
