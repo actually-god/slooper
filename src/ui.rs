@@ -857,6 +857,13 @@ struct PianoRoll {
     hist: crate::history::History<Pattern>,
 }
 
+impl PianoRoll {
+    /// The selected legacy glide, if it still exists.
+    fn selected_glide(&self) -> Option<usize> {
+        self.sel_bend.filter(|i| *i < self.pat.bend_segs.len())
+    }
+}
+
 /// Wheel intent belongs to the pointer, not to notes scrolling beneath it.
 #[derive(Default)]
 struct RollVelocityWheel {
@@ -19110,33 +19117,8 @@ impl App {
                 // v38 R6: select-all confirms (was silent).
                 self.status = format!("selected all {} note(s)", roll.sel_notes.len());
             }
-            if let Some((ni, pi)) = roll.sel_nb_pt.filter(|_| d) {
-                // v1710: the selected curve point answers before its note.
-                let end = roll_curve_end(&roll.pat, ni, pi);
-                self.status = roll_remove_curve_point(
-                    &mut roll.pat, &mut roll.sel_nb_pt, &mut roll.nb_pts,
-                    &mut roll.changed, ni, pi,
-                );
-                // A held grab carries the old point number too, and its
-                // release must not count as a double-click that adds one.
-                roll.gesture = RollGesture::None;
-                roll.note_press = None;
-                if end {
-                    self.status.push_str(" \u{b7} the note's right-click menu deletes the note");
-                }
-            } else if d && !roll.sel_notes.is_empty() {
-                let k = Self::roll_delete_selected(&mut roll);
-                // v38 R6: the delete key answers (was silent — "did my
-                // keypress even do anything?").
-                self.status = format!("deleted {k} note(s)");
-            } else if d {
-                // v365 (card t_7cc00c74): no selected notes — the SELECTED
-                // glide (legacy lane) answers Delete/Backspace through the
-                // same body as Shift+RMB / the menu row.
-                if let Some(gi) = roll.sel_bend.filter(|i| *i < roll.pat.bend_segs.len()) {
-                    roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, gi);
-                    self.status = "glide deleted".into();
-                }
+            if d {
+                self.roll_delete(&mut roll);
             }
             // v52 R6: Page Up / Page Down = octave nudge on the whole
             // selection (rows are semitones \u{2014} \u{b1}12), clamped
@@ -19774,10 +19756,13 @@ impl App {
     ) {
         let marker_meter = roll_meter.unwrap_or(RollMeter::FOUR_FOUR);
         // ---- toolbar ----
+        // The icon row runs first: its Delete can remove the glide or curve
+        // point that the config row below reads.
+        main_toolbar::roll_toolbar(ui, self, roll);
         // v52 R6: numeric start/end/curve edits for the selected glide
         // ("easy start and end point edits and curvature amounts").
         let mut rbake = false;
-        let sel_si = roll.sel_bend.filter(|i| *i < roll.pat.bend_segs.len());
+        let sel_si = roll.selected_glide();
         // v463 (card t_bc486faa, UI sweep roll-overlap): the per-point curve
         // TYPE strip (selected curve point's straight/settle/rush + amount)
         // used to FLOAT as an overlay band on the canvas bottom, painted over
@@ -19795,7 +19780,6 @@ impl App {
                 .map(|p| p.c.unwrap_or(0.0))
         });
         let mut nb_picked: Option<(&'static str, f32)> = None;
-        main_toolbar::roll_toolbar(ui, self, roll);
         ui.horizontal(|ui| {
                     // DAW-style routing: pick the TRACK whose instrument AND
                     // mixer chain previews this pattern.
@@ -22945,6 +22929,36 @@ impl App {
         roll.pat.bake_bends();
         roll.pat.compact_note_bends();
         k
+    }
+
+    /// The roll's Delete/Backspace and its toolbar's **Delete notes** (v1770).
+    fn roll_delete(&mut self, roll: &mut PianoRoll) {
+        if let Some((ni, pi)) = roll.sel_nb_pt {
+            // v1710: the selected curve point answers before its note.
+            let end = roll_curve_end(&roll.pat, ni, pi);
+            self.status = roll_remove_curve_point(
+                &mut roll.pat, &mut roll.sel_nb_pt, &mut roll.nb_pts,
+                &mut roll.changed, ni, pi,
+            );
+            // A held grab carries the old point number too, and its
+            // release must not count as a double-click that adds one.
+            roll.gesture = RollGesture::None;
+            roll.note_press = None;
+            if end {
+                self.status.push_str(" \u{b7} the note's right-click menu deletes the note");
+            }
+        } else if !roll.sel_notes.is_empty() {
+            let k = Self::roll_delete_selected(roll);
+            // v38 R6: the delete key answers (was silent — "did my
+            // keypress even do anything?").
+            self.status = format!("deleted {k} note(s)");
+        } else if let Some(gi) = roll.selected_glide() {
+            // v365 (card t_7cc00c74): no selected notes — the SELECTED
+            // glide (legacy lane) answers Delete/Backspace through the
+            // same body as Shift+RMB / the menu row.
+            roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, gi);
+            self.status = "glide deleted".into();
+        }
     }
 
     /// v359: ONE source for the roll's Ctrl+X (keyboard path, Event::Cut and
@@ -46370,7 +46384,7 @@ fn roll_clipboard_rows(ui: &mut egui::Ui, clip_n: usize, has_sel: bool, defer: &
         if ui
             .button("Duplicate notes  (Ctrl+D)")
             .on_hover_text(
-                "Copy the selected note(s) and paste them at the playhead \u{b7} \
+                "Copy the selected note(s) and place the copy right after them \u{b7} \
                  the originals stay",
             )
             .on_disabled_hover_text("no notes selected \u{b7} click a note or ctrl+drag a box first")
@@ -78448,6 +78462,7 @@ mod tests {
     include!("ui/v1730_roll_action_app_tests.rs");
     include!("ui/v1750_roll_cut_button_tests.rs");
     include!("ui/v1760_roll_copy_button_tests.rs");
+    include!("ui/v1770_roll_clipboard_buttons_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
