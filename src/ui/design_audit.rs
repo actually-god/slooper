@@ -684,6 +684,7 @@ const GEOM_BASE: &[(&str, &str, usize)] = &[
     ("audio/mod.rs", "pub const MAX_LOOPS: usize = 128;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
     ("synth.rs", "pub const MAX_MAP_SLOTS: usize = 64;", 1), // non-UI file synth.rs: ABI/plumbing const
     ("audio/mod.rs", "pub const MAX_SLOTS: usize = 16;", 1), // non-UI file audio/mod.rs: ABI/plumbing const
+    ("midipat.rs", "pub const NB_MAX_C: f32 = 2.0;", 1), // non-UI file midipat.rs: curvature range of a note curve (v1681), not a layout size
     ("midipat.rs", "pub const NB_MAX_CENTS: f32 = 2400.0;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("midipat.rs", "pub const NB_MAX_PTS: usize = 16;", 1), // non-UI file midipat.rs: ABI/plumbing const
     ("vsthost.rs", "pub const PRESET_KIND_FILE: u32 = 0;", 1), // non-UI file vsthost.rs: ABI/plumbing const

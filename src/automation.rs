@@ -212,14 +212,24 @@ impl Automation {
 /// monotonic for every `c`; c = ±1 are the legacy Slow/Fast cubics exactly,
 /// c = 0 is the identity.
 pub fn warp(c: f32, u: f32) -> f32 {
+    warp_wide(c.clamp(-1.0, 1.0), u)
+}
+
+/// The one warp body, over the WIDE range −2..=+2 that only piano-roll
+/// pitch curves use (`NBPt::c`; automation goes through [`warp`]).
+/// Up to |c| = 1 the exponent is `1 + 2|c|`. From 1 to 2 it grows
+/// geometrically from 3 to 384, so ±2 is a near-instant change.
+pub fn warp_wide(c: f32, u: f32) -> f32 {
     let u = u.clamp(0.0, 1.0);
-    let c = c.clamp(-1.0, 1.0);
+    let c = c.clamp(-2.0, 2.0);
+    let m = c.abs();
+    let e = if m <= 1.0 { 1.0 + 2.0 * m } else { 3.0 * (7.0 * (m - 1.0)).exp2() };
     if c >= 0.0 {
-        // ease-out family: slope (1+2c) at u=0, settling into the node.
-        1.0 - (1.0 - u).powf(1.0 + 2.0 * c)
+        // ease-out family: slope `e` at u=0, settling into the node.
+        1.0 - (1.0 - u).powf(e)
     } else {
         // ease-in family: creeping away, rushing into the node.
-        u.powf(1.0 - 2.0 * c)
+        u.powf(e)
     }
 }
 
