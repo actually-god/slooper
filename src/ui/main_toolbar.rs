@@ -378,6 +378,9 @@ fn paint_quantize_clips(p: &Painter, r: Rect, stroke: Stroke) {
     }
 }
 
+/// Why a selection tool is off; same words as the right-click menu's rows.
+const NO_NOTES_SELECTED: &str = "no notes selected \u{b7} click a note or ctrl+drag a box first";
+
 /// The piano roll's row. Note tools only: nothing that acts on arranger clips,
 /// and no roll tool in the arranger bar above. A command is one entry here;
 /// tools that paste anchor at `roll.playhead_tick`, as Ctrl+V does.
@@ -390,6 +393,15 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     shortcut: |_| None,
     disabled_reason: |_| None,
     run: toggle_paint_notes,
+}, Action {
+    id: "cut_notes",
+    label: "Cut notes",
+    help: "Copy the selected notes to the note clipboard, then remove them. Paste works in any track's roll.",
+    default_visible: true,
+    paint: paint_cut,
+    shortcut: |_| Some("Ctrl+X".into()),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_cut_notes(cx.roll),
 }, Action {
     id: QUANTIZE_NOTES,
     label: "Quantize notes",
