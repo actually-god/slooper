@@ -115133,10 +115133,12 @@ mod tests {
         // reads sel_notes membership once per event, same per-event idiom.
         // t_1919f193 retired the dead Marquee{add} arm (its `!sel_notes.contains`
         // was unreachable — every marquee replaces the selection): 12 -> 11.
+        // v1690 (card t_3da04092) adds one: a double-click that adds a curve
+        // point selects its note, once per double-click: 11 -> 12.
         assert_eq!(
             prod.matches(concat!("roll.sel_notes.", "contains(")).count(),
-            11,
-            "the per-event linear sites survive as-is (13 minus the 2 paint loops, plus v265's prune, minus the retired Marquee add arm)"
+            12,
+            "the per-event linear sites survive as-is (13 minus the 2 paint loops, plus v265's prune, minus the retired Marquee add arm, plus v1690's curve-point add)"
         );
     }
 
