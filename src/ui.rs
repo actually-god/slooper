@@ -19132,31 +19132,7 @@ impl App {
                 }
             });
             if octave != 0 && !roll.sel_notes.is_empty() {
-                let ids = roll.sel_notes.clone();
-                let mut edge = false;
-                let mut moved = 0usize;
-                for s in ids {
-                    if let Some(n) = roll.pat.notes.get_mut(s) {
-                        let v = n.note as i32 + octave;
-                        if (0..=127).contains(&v) {
-                            n.note = v as u8;
-                            moved += 1;
-                        } else {
-                            edge = true;
-                        }
-                    }
-                }
-                roll.changed = true;
-                let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &nw) };
-                self.status = format!(
-                    "octave {} \u{b7} {} note(s){}",
-                    if octave > 0 { "up" } else { "down" },
-                    moved,
-                    if edge { " \u{b7} clamped at the keybed" } else { "" }
-                );
-                if !adj.is_empty() {
-                    self.status.push_str(&format!(" \u{b7} {adj}"));
-                }
+                self.roll_octave(&mut roll, octave);
             }
             // v363 (card t_07fb45bd): arrow nudge on the selected notes.
             for (dx, dy, coarse) in self.nudge_presses(ui.ctx()) {
@@ -22965,6 +22941,37 @@ impl App {
         roll.sel_nb_pt = None;
         // v38 R6: select-all confirms (was silent).
         self.status = format!("selected all {} note(s)", roll.sel_notes.len());
+    }
+
+    /// The roll's PageUp/PageDown and its toolbar's **Octave** pair (v1790):
+    /// the whole selection by `octave` semitones. A note with no room on the
+    /// keybed stays where it is; the others still move.
+    fn roll_octave(&mut self, roll: &mut PianoRoll, octave: i32) {
+        let ids = roll.sel_notes.clone();
+        let mut edge = false;
+        let mut moved = 0usize;
+        for s in ids {
+            if let Some(n) = roll.pat.notes.get_mut(s) {
+                let v = n.note as i32 + octave;
+                if (0..=127).contains(&v) {
+                    n.note = v as u8;
+                    moved += 1;
+                } else {
+                    edge = true;
+                }
+            }
+        }
+        roll.changed = true;
+        let adj = { let nw = roll.sel_notes.clone(); roll_fix_overlaps(&mut roll.pat, &mut roll.sel_notes, &mut roll.sel_nb_pt, &mut roll.nb_pts, &mut roll.drag_notes, &mut roll.changed, &nw) };
+        self.status = format!(
+            "octave {} \u{b7} {} note(s){}",
+            if octave > 0 { "up" } else { "down" },
+            moved,
+            if edge { " \u{b7} clamped at the keybed" } else { "" }
+        );
+        if !adj.is_empty() {
+            self.status.push_str(&format!(" \u{b7} {adj}"));
+        }
     }
 
     /// The roll toolbar's **Invert selection** (v1780). The selected curve
@@ -78510,6 +78517,7 @@ mod tests {
     include!("ui/v1760_roll_copy_button_tests.rs");
     include!("ui/v1770_roll_clipboard_buttons_tests.rs");
     include!("ui/v1780_roll_selection_buttons_tests.rs");
+    include!("ui/v1790_roll_note_move_buttons_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
