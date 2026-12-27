@@ -904,8 +904,18 @@ new asset:
   move the selected notes one snap step, same as `ArrowLeft` /
   `ArrowRight`; **Transpose down** / **up** move them one semitone, same as
   `ArrowDown` / `ArrowUp`; **Octave down** / **up** move them an octave,
-  same as `PageDown` / `PageUp`. The controls row below it carries
-  **preview** (reads **STOP** while auditioning), **clear**, and **save**.
+  same as `PageDown` / `PageUp`; **Split notes** cuts the selected notes at
+  the playhead (the start marker while stopped), or every note it crosses
+  when none is selected, and each half keeps its part of the pitch curve;
+  **Join notes** makes one note out of the selected notes of each pitch, from
+  the first start to the last end, with the first note's velocity and pitch
+  curve (it leaves a pitch alone when an unselected note of that pitch lies
+  between them); **Legato** makes each selected note (or every note) end
+  where the next one starts, or at an unselected note of the same pitch if
+  that comes first, and the last ones keep their length; **Zoom to fit**
+  zooms and scrolls to the selected notes, or to all of them. The controls
+  row below it carries **preview** (reads **STOP** while auditioning),
+  **clear**, and **save**.
   The pattern has no length control — it ends at the last note's tail. The
   status shows `notes · seconds · bpm` — the tempo **is** the metronome's;
   change the bpm up top and the roll follows.

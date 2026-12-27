@@ -88,6 +88,8 @@ mod cable_drag;
 mod coverage_audit;
 mod design_audit;
 mod main_toolbar;
+mod roll_commands;
+use roll_commands::{ROLL_ROW_ZOOM, ROLL_TIME_ZOOM};
 mod paint_erase;
 mod instrument_output;
 mod note_routing;
@@ -19268,7 +19270,7 @@ impl App {
                 // x_of: keep t(pointer) fixed while px_per_sec changes. At
                 // a ppb clamp nothing moved, so scroll must not drift.
                 let old = roll.px_per_beat;
-                let new = (old * tz.exp()).clamp(30.0, 400.0);
+                let new = (old * tz.exp()).clamp(*ROLL_TIME_ZOOM.start(), *ROLL_TIME_ZOOM.end());
                 roll.px_per_beat = new;
                 if new != old {
                     if let (Some(cv), Some(p)) = (roll.canvas_rect, hover) {
@@ -19289,7 +19291,7 @@ impl App {
                 // n_cont*r'. The clamp bound mirrors roll_inner's v_max
                 // so the anchor holds to the true edge.
                 let old = roll.row_h;
-                let new = (old * rz.exp()).clamp(6.0, 22.0);
+                let new = (old * rz.exp()).clamp(*ROLL_ROW_ZOOM.start(), *ROLL_ROW_ZOOM.end());
                 roll.row_h = new;
                 if new != old {
                     if let (Some(cv), Some(p)) = (roll.canvas_rect, hover) {
@@ -22903,7 +22905,7 @@ impl App {
                     let bz0 = roll.px_per_beat;
                     cell(ui, &mut |ui| {
                         let rz = ui.add(
-                            Slider::new(&mut roll.px_per_beat, 30.0..=400.0).text("zoom time"),
+                            Slider::new(&mut roll.px_per_beat, ROLL_TIME_ZOOM).text("zoom time"),
                         )
                         .on_hover_text("Horizontal zoom (pixels per beat) \u{b7} ctrl+wheel over the grid does this too");
                         let _ = p_changed(&rz, bz0, &mut roll.px_per_beat);
@@ -22911,7 +22913,7 @@ impl App {
                     let br0 = roll.row_h;
                     cell(ui, &mut |ui| {
                         let rr = ui.add(
-                            Slider::new(&mut roll.row_h, 6.0..=22.0).text("zoom rows"),
+                            Slider::new(&mut roll.row_h, ROLL_ROW_ZOOM).text("zoom rows"),
                         )
                         .on_hover_text("Vertical zoom (pixels per semitone row) \u{b7} alt+wheel over the grid does this too");
                         let _ = p_changed(&rr, br0, &mut roll.row_h);
@@ -78633,6 +78635,7 @@ mod tests {
     include!("ui/v1780_roll_selection_buttons_tests.rs");
     include!("ui/v1790_roll_note_move_buttons_tests.rs");
     include!("ui/v1800_roll_tool_modes_tests.rs");
+    include!("ui/v1810_roll_advanced_commands_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");

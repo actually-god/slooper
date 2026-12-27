@@ -212,6 +212,9 @@ impl From<(f32, f32)> for NBPt {
 pub const NB_MAX_PTS: usize = 16;
 /// Full deflection of a note curve in cents (spec range decision).
 pub const NB_MAX_CENTS: f32 = 2400.0;
+/// Two points closer than this in `t` could be stored at the same time: the
+/// file keeps 1/1000 steps. The rest is room for f32 rounding.
+const NB_MIN_DT: f32 = 1.001e-3;
 /// Widest curvature of a note-curve segment (±2 = near-instant).
 pub const NB_MAX_C: f32 = 2.0;
 
@@ -355,6 +358,10 @@ impl NoteBend {
     /// half ([`part_curvature`]); a smooth curve gets new tangents.
     pub fn add_on_curve(&mut self, t: f32) -> usize {
         debug_assert!(self.pts.len() < NB_MAX_PTS);
+        self.insert_on_curve(t)
+    }
+
+    fn insert_on_curve(&mut self, t: f32) -> usize {
         let at = self.pts.partition_point(|p| p.t < t);
         let mut new = NBPt::plain(t, self.cents_at(t));
         if at > 0 && at < self.pts.len() {
@@ -370,6 +377,94 @@ impl NoteBend {
         }
         self.pts.insert(at, new);
         at
+    }
+
+    /// Cut the curve at `t` (inside 0..1) for a note cut in two there. Each
+    /// half is its own part of the curve, stretched to 0..=1. A straight part
+    /// is exact; a curved one gets extra points where it would be more than
+    /// 4 cents off, as far as [`NB_MAX_PTS`] allows.
+    pub fn split_at(&self, t: f32) -> [NoteBend; 2] {
+        let mut all = self.clone();
+        let cut = all.insert_on_curve(t);
+        let end = all.pts.len() - 1;
+        let mut left = all.pts[..=cut].to_vec();
+        for p in &mut left {
+            p.t /= t;
+        }
+        let mut right = all.pts[cut..].to_vec();
+        for p in &mut right {
+            p.t = (p.t - t) / (1.0 - t);
+        }
+        // Outside its points the curve holds, so a cut there adds no point.
+        // Neither does a cut the file could not tell from the point next to
+        // it: that point moves onto the cut.
+        if cut > 0 && cut == end {
+            left.pop();
+        } else if cut > 0 && 1.0 - left[cut - 1].t < NB_MIN_DT {
+            left.pop();
+            left[cut - 1].t = 1.0;
+        }
+        if cut == 0 && end > 0 {
+            right.remove(0);
+        } else if cut < end && right[1].t < NB_MIN_DT {
+            right.remove(0);
+            right[0].t = 0.0;
+        }
+        right[0].c = None;
+        let half = |pts: Vec<NBPt>, want: &dyn Fn(f32) -> f32| {
+            let mut nb = NoteBend { pts };
+            if nb.pts.len() == 1 {
+                // The roll draws and edits curves of two points or more.
+                let cents = nb.pts[0].cents;
+                nb.pts = vec![NBPt::plain(0.0, cents), NBPt::plain(1.0, cents)];
+            }
+            nb.keep_straight(self);
+            nb.refine(want);
+            nb
+        };
+        [half(left, &|u| self.cents_at(u * t)), half(right, &|u| self.cents_at(t + u * (1.0 - t)))]
+    }
+
+    /// The same curve on a note that got longer: `k` = old length / new
+    /// length. It keeps its timing, then holds its last value. Points closer
+    /// than the file can store give way to the later one.
+    pub fn squeezed(&self, k: f32) -> NoteBend {
+        let mut pts: Vec<NBPt> = Vec::with_capacity(self.pts.len());
+        for p in &self.pts {
+            let mut p = NBPt { t: p.t * k, ..*p };
+            if pts.len() > 1 && p.t - pts[pts.len() - 1].t < NB_MIN_DT {
+                pts.pop();
+            }
+            if let Some(q) = pts.last() {
+                p.t = p.t.max(q.t + NB_MIN_DT);
+            }
+            pts.push(p);
+        }
+        let mut nb = NoteBend { pts };
+        nb.keep_straight(self);
+        nb
+    }
+
+    /// One shaped point makes every other segment straight instead of smooth.
+    /// Keep it so in a part of `whole` that lost its shaped points.
+    fn keep_straight(&mut self, whole: &NoteBend) {
+        if whole.shaped() && !self.shaped() && self.pts.len() > 2 {
+            self.pts[1].c = Some(0.0);
+        }
+    }
+
+    /// Add points until the curve is within 4 cents of `want`.
+    fn refine(&mut self, want: &dyn Fn(f32) -> f32) {
+        while self.pts.len() < NB_MAX_PTS {
+            let worst = (1..200)
+                .map(|i| i as f32 / 200.0)
+                .filter(|t| self.pts.iter().all(|p| (p.t - t).abs() > NB_MIN_DT))
+                .map(|t| (t, (self.cents_at(t) - want(t)).abs()))
+                .max_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((t, _)) = worst.filter(|w| w.1 > 4.0) else { return };
+            let i = self.insert_on_curve(t);
+            self.pts[i].cents = want(t);
+        }
     }
 
     /// v167 (pbc-1, card t_879a77ef): exact |cents| bound of the curve.
@@ -2761,6 +2856,61 @@ mod tests {
             new.add_on_curve(i as f32 / 100.0 + 0.002);
             let d = max_diff(&old, &new);
             assert!(d < 50.0, "smooth split {i}: {d} cents off");
+        }
+    }
+
+    /// v1810 (card t_4a9e8844): cutting a note keeps each half's own part of
+    /// its curve, with points the file can tell apart.
+    #[test]
+    fn v1810_split_curve_halves_match_the_whole() {
+        let mut curves = vec![
+            NoteBend::new([(0.0, 0.0), (1.0, 300.0)]),
+            NoteBend::new([(0.0, 0.0), (0.3, 700.0), (0.6, -300.0), (1.0, 200.0)]),
+            NoteBend::new([(0.2, 100.0), (0.7, 500.0)]),
+            NoteBend::new([(0.5, 250.0)]),
+            // Straight segments, then a curved one.
+            NoteBend::new([NBPt::plain(0.0, 0.0), NBPt::plain(0.3, 600.0), NBPt::plain(0.5, 0.0), NBPt::shaped(1.0, 900.0, 0.75)]),
+            // A full table.
+            NoteBend::new((0..16).map(|i| (i as f32 / 15.0, if i % 2 == 0 { 0.0 } else { 120.0 }))),
+        ];
+        for c in [-NB_MAX_C, -1.0, -0.3, 0.0, 0.3, 1.0, NB_MAX_C] {
+            curves.push(NoteBend::new([NBPt::plain(0.0, -200.0), NBPt::shaped(1.0, 800.0, c)]));
+        }
+        for (k, whole) in curves.iter().enumerate() {
+            for cut in [0.1f32, 0.2, 0.2996, 0.3, 0.5, 0.65, 0.7003, 0.9] {
+                for (half, (a, b)) in whole.split_at(cut).iter().zip([(0.0, cut), (cut, 1.0)]) {
+                    let n = half.pts.len();
+                    assert!((2..=NB_MAX_PTS).contains(&n), "curve {k} at {cut}: {half:?}");
+                    assert!(half.pts.windows(2).all(|w| w[1].t - w[0].t >= 0.99e-3), "curve {k} at {cut}: {half:?}");
+                    // A full half has no room for the points that fix its shape.
+                    let max = if n == NB_MAX_PTS { 12.0 } else { 4.5 };
+                    for i in 1..100 {
+                        let u = i as f32 / 100.0;
+                        let d = (half.cents_at(u) - whole.cents_at(a + u * (b - a))).abs();
+                        assert!(d < max, "curve {k} at {cut}, {a}..{b}: {d} cents off at {u}: {half:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// v1810: a joined note's curve keeps its timing, then holds, and no two
+    /// points land on one storage step.
+    #[test]
+    fn v1810_squeezed_curve_keeps_its_timing_then_holds() {
+        let old = NoteBend::new([(0.0, 0.0), (0.3, 700.0), (0.6, -300.0), (1.0, 200.0)]);
+        let new = old.squeezed(0.25);
+        assert_eq!(new.pts.len(), 4);
+        for i in 0..=100 {
+            let t = i as f32 / 100.0;
+            assert!((new.cents_at(t * 0.25) - old.cents_at(t)).abs() < 0.01);
+            assert_eq!(new.cents_at(0.25 + 0.75 * t), 200.0);
+        }
+        let wide = NoteBend::new((0..16).map(|i| NBPt::shaped(i as f32 / 15.0, i as f32 * 10.0, 0.5)));
+        for k in [0.01, 0.0005] {
+            let nb = wide.squeezed(k);
+            assert!(nb.pts.len() >= 2 && nb.pts.windows(2).all(|w| w[1].t - w[0].t >= 0.99e-3), "{k}: {nb:?}");
+            assert_eq!((nb.pts[0].cents, nb.pts.last().unwrap().cents), (0.0, 150.0), "{k}: both ends stay");
         }
     }
 
