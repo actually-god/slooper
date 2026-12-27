@@ -831,6 +831,20 @@ new asset:
   is **one undo step**. The cursor turns into a pencil while the tool is on
   (icon or Shift), and `Esc` in the focused roll turns the icon off. This replaces the old Shift-click range select — **Ctrl/Cmd** is the
   only select modifier now.
+- **Toolbar modes** — **Paint notes**, **Select**, **Erase** and **Pitch
+  curve** at the start of the icon row change what a plain left press on the
+  grid does. Only one is on at a time. Click its icon again, press `Esc` or
+  hide the icon to return to normal drawing. The pointer shows which mode is
+  on, and the Shift, Ctrl and Z gestures work the same in every mode.
+  - **Select**: drag a box over empty grid to select the notes it touches,
+    with no Ctrl. Click empty grid to clear the selection. Notes still move
+    and resize as usual.
+  - **Erase**: click a note to delete it, or drag to delete every note you
+    cross. Each stroke is one undo step, and the status line counts the
+    notes. It is the sweep-delete below on the left button.
+  - **Pitch curve**: drag across a note to draw its
+    [pitch curve](#pitch-curves-on-the-notes) without holding **Z**. The
+    velocity lane keeps its own mode.
 - **Sweep-delete** — hold **Shift** and drag with the **right** button: every
   note the pointer crosses is deleted (the stroke is checked along the whole
   path, so a fast flick cannot skip a note), as one undo step; the cursor
@@ -927,7 +941,8 @@ new asset:
 Every note can carry its own **pitch curve** — a glide drawn right ON
 the note body, no separate lane to discover:
 
-- **Draw**: hold **Z** and drag across the note. The stroke becomes the
+- **Draw**: hold **Z** and drag across the note, or turn on **Pitch curve**
+  on the roll's toolbar and drag without the key. The stroke becomes the
   curve — along the note's length in time, cents off the note's row in
   height. Release the stroke over **another note** and the slide lands
   exactly on that note's pitch: an 808-style note-to-note slide in one
@@ -1329,7 +1344,7 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `Ctrl` + `Z` | undo — clip edits, clear-track, lane add/remove, binding clears (a drag is one step; last 100 steps; cleared by project load / asset removal) |
 | `Ctrl` + `Y` (or `Ctrl+Shift+Z`) | redo (both rebindable rows under Settings ▸ editing: *undo* / *redo*) |
 | `Ctrl+A` | select all clips — with the pointer on the mixer, select every track instead (the focused piano roll selects its notes) |
-| `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off Paint notes, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
+| `Esc` | let go of the selection under the pointer: the mixer's extra tracks, the rack's selected asset, the sampler map's selected lane, else the grid's clips (a turned-on tool goes first; the focused piano roll turns off its toolbar mode, then Velocity curve, then clears its notes). An open menu, dialog, palette or text field takes the `Esc` first |
 | `Ctrl+C` | copy the selection (or the selected rack asset) |
 | `Ctrl+V` | paste at the playhead, on the track nearest your last click |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` with the pointer on the **automation curve canvas** | copy / cut / paste the selected **node** (paste lands at the pointer; the last node never leaves via cut). They never touch the grid clips behind the window |

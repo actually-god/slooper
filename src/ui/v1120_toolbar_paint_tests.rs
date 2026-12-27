@@ -122,7 +122,7 @@ fn v1120_toolbar_paint_hidden_or_unavailable_never_arms_shift_still_paints() {
     v1120_toggle_visibility(&mut app, &ctx, row);
     assert!(v1120_paint_icon(&mut app, &ctx).is_none(), "hiding removes the button");
     assert_eq!(app.status, "Roll toolbar: Paint notes hidden (mode off)");
-    assert_eq!(app.piano_roll.as_ref().unwrap().toolbar_paint, Some(false));
+    assert_eq!(app.piano_roll.as_ref().unwrap().tool, Some(RollTool::Draw));
     let a = egui::pos2(c.min.x + 58.0 + 10.0, v386_row_y(c, 60));
     assert_ne!(v386_frame_cursor(&mut app, &ctx, vec![moved(a)]), ROLL_PAINT_CURSOR);
     frame(&mut app, &ctx, vec![v386_shift(true), moved(a)]);
@@ -139,5 +139,5 @@ fn v1120_toolbar_paint_hidden_or_unavailable_never_arms_shift_still_paints() {
     app.dock_collapsed[idx] = true;
     frame(&mut app, &ctx, vec![]);
     assert!(v1120_paint_icon(&mut app, &ctx).is_none(), "a collapsed roll shows no toolbar");
-    assert_ne!(app.piano_roll.as_ref().unwrap().toolbar_paint, Some(true), "and is not an armed paint target");
+    assert_ne!(app.piano_roll.as_ref().unwrap().tool, Some(RollTool::Paint), "and is not an armed paint target");
 }
