@@ -79033,9 +79033,14 @@ mod tests {
             r.pat.bake_bends();
         }
         frame(&mut app, &ctx, vec![]);
-        let dot = app.piano_roll.as_ref().unwrap().nb_pts[1].2;
-        click_pt(&mut app, &ctx, dot);
-        assert_eq!(app.piano_roll.as_ref().unwrap().sel_nb_pt, Some((0, 1)));
+        let r = app.piano_roll.as_ref().unwrap();
+        let dot = r.nb_pts[1].2;
+        // v1710: select the note by its body; with a dot selected, Delete
+        // acts on the curve point instead.
+        let c = r.canvas_rect.unwrap();
+        click_pt(&mut app, &ctx, egui::pos2(c.min.x + 58.0 + 80.0, v386_row_y(c, 60)));
+        let r = app.piano_roll.as_ref().unwrap();
+        assert_eq!((&r.sel_notes[..], r.sel_nb_pt), (&[0][..], None));
         // Keyboard processing precedes the dot-wheel router in roll_pass.
         // A queued notch over the old dot can't target the surviving curve.
         let mods = egui::Modifiers::NONE;

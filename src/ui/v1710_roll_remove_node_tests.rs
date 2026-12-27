@@ -213,6 +213,24 @@ fn v1710_delete_during_a_dot_drag_ends_the_drag() {
 }
 
 #[test]
+fn v1710_a_wheel_notch_with_the_delete_bends_no_other_point() {
+    let (mut app, ctx, o) = v1690_rig("v1710-wheel", &V1710_PTS);
+    let p = v1710_dot(o, V1710_PTS[1]);
+    v1710_click(&mut app, &ctx, p);
+    let mut ev = v124_tap(egui::Key::Delete);
+    ev.extend([moved(p), egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 1.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    frame_keys(&mut app, &ctx, ev);
+    assert_eq!(v1690_pts(&app), v1710_without(1));
+    let pts = &v1690_roll(&app).pat.note_bends[0].pts;
+    assert!(pts.iter().all(|p| p.c.is_none()), "{pts:?}");
+}
+
+#[test]
 fn v1710_right_click_on_a_dot_closes_an_open_menu() {
     let (mut app, ctx, o) = v1690_rig("v1710-reopen", &V1710_PTS);
     rmb(&mut app, &ctx, o + egui::vec2(80.0, 0.0));
