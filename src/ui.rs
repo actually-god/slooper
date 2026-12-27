@@ -688,6 +688,38 @@ fn roll_fix_overlaps(
     fix.echo()
 }
 
+/// v1690: add one point to note `idx`'s pitch curve at note-fraction `t`, at
+/// the pitch the curve has there. A note without a curve gets a flat one.
+/// `same` = how close in `t` counts as the time of an existing point; never
+/// less than the 1/1000 step the file stores. Returns the new point's index,
+/// or why nothing was added.
+fn roll_add_curve_point(pat: &mut Pattern, idx: usize, t: f32, same: f32) -> Result<usize, String> {
+    let bend = pat.notes.get(idx).ok_or("the note is gone")?.bend.map(|c| c as usize);
+    let own = bend.filter(|&c| pat.note_bends.get(c).is_some_and(|nb| nb.active()));
+    let mut nb = match own {
+        Some(c) => pat.note_bends[c].clone(),
+        None => crate::midipat::NoteBend::new([(0.0, 0.0), (1.0, 0.0)]),
+    };
+    let max = crate::midipat::NB_MAX_PTS;
+    if nb.pts.len() >= max {
+        return Err(format!("this curve already has the maximum of {max} points"));
+    }
+    let t = t.clamp(0.0, 1.0);
+    if nb.pts.iter().any(|p| (p.t - t).abs() < same.max(1e-3)) {
+        return Err("there is already a point at this time".into());
+    }
+    let pi = nb.add_on_curve(t);
+    match own {
+        Some(c) => pat.note_bends[c] = nb,
+        None => {
+            pat.note_bends.push(nb);
+            pat.notes[idx].bend = Some((pat.note_bends.len() - 1) as u32);
+        }
+    }
+    pat.bake_bends();
+    Ok(pi)
+}
+
 /// Floating piano-roll editor (the top-bar "Piano roll" window). Notes are
 /// drawn on the metronome grid exactly like the timeline: drag on empty
 /// space draws a note, drag on a note moves its whole selection, drag a
@@ -769,6 +801,10 @@ struct PianoRoll {
     /// The menu targets THIS point (grid v20 R4 anchor pattern), not the
     /// drifting pointer. Cleared when the menu closes.
     menu_anchor: Option<egui::Pos2>,
+    /// v1690: note under the last plain primary press, and whether the press
+    /// before it landed on the same note. A double-click adds a curve point
+    /// only when both did: on empty grid the first click places the note.
+    note_press: Option<(usize, bool)>,
     /// v296 (card t_4b38360f): the preview START MARKER in pattern ticks —
     /// where the roll's preview (button / SPACE) begins and where the bar
     /// rests while stopped. Set by clicking/dragging the roll's ruler band.
@@ -19358,7 +19394,8 @@ impl App {
                     hp.and_then(|h| {
                         roll.nb_pts
                             .iter()
-                            .find(|(_, _, pos)| pos.distance(h) <= 8.0)
+                            .filter(|(_, _, pos)| pos.distance(h) <= 8.0)
+                            .min_by(|a, b| a.2.distance(h).total_cmp(&b.2.distance(h)))
                             .map(|(a, b, _)| (*a, *b))
                     })
                 });
@@ -21194,7 +21231,8 @@ impl App {
                           bends: &[crate::midipat::NoteBend],
                           pt: egui::Pos2|
          -> Option<(usize, usize)> {
-            let scan = |ni: usize| -> Option<(usize, usize)> {
+            // v1690: the NEAREST dot, so dots that overlap stay reachable.
+            let scan = |ni: usize| -> Option<(usize, usize, f32)> {
                 let n = notes.get(ni)?;
                 let ci = n.bend?;
                 let nb = bends.get(ci as usize).filter(|nb| nb.active())?;
@@ -21205,28 +21243,26 @@ impl App {
                 if pt.x < x0 - 8.0 || pt.x > x1 + 8.0 {
                     return None;
                 }
-                for (pi, p) in nb.pts.iter().enumerate() {
-                    let q = egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n.note as i32, p.cents));
-                    if (pt - q).length() <= 8.0 {
-                        return Some((ni, pi));
-                    }
-                }
-                None
+                nb.pts
+                    .iter()
+                    .map(|p| egui::pos2(x_of(s0 + p.t as f64 * dur), y_of_c(n.note as i32, p.cents)))
+                    .map(|q| (pt - q).length())
+                    .enumerate()
+                    .filter(|(_, d)| *d <= 8.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(pi, d)| (ni, pi, d))
             };
-            for &ni in sel.iter().rev() {
-                if let Some(h) = scan(ni) {
-                    return Some(h);
-                }
-            }
-            for ni in (0..notes.len()).rev() {
-                if sel.contains(&ni) {
-                    continue;
-                }
-                if let Some(h) = scan(ni) {
-                    return Some(h);
-                }
-            }
-            None
+            // Selected notes first; a tie goes to the later note.
+            let near = |a: &(usize, usize, f32), b: &(usize, usize, f32)| a.2.total_cmp(&b.2);
+            sel.iter()
+                .rev()
+                .filter_map(|&ni| scan(ni))
+                .min_by(near)
+                .or_else(|| {
+                    let rest = (0..notes.len()).rev().filter(|ni| !sel.contains(ni));
+                    rest.filter_map(scan).min_by(near)
+                })
+                .map(|(ni, pi, _)| (ni, pi))
         };
         // v1002: test the continuous stroke against each note's geometry,
         // not discrete pointer samples. The ruler and expression lanes own
@@ -21444,9 +21480,9 @@ impl App {
                                 "wheel = scroll"
                             },
                             if curve {
-                                " \u{b7} curve: drag dots \u{b7} Shift+RMB removes it"
+                                " \u{b7} curve: drag dots \u{b7} double-click adds one \u{b7} Shift+RMB removes the curve"
                             } else {
-                                " \u{b7} Z+drag: draw pitch curve"
+                                " \u{b7} Z+drag: draw pitch curve \u{b7} double-click: add a point"
                             },
                             dot_txt
                         ),
@@ -21626,6 +21662,7 @@ impl App {
             if press_now && matches!(roll.gesture, RollGesture::None) && in_grid(pt) {
                 let sec = sec_at(pt.x);
                 let row = (row_at(pt.y).clamp(0, 127)) as u8;
+                let last_press = roll.note_press.take();
                 // v296: the ruler band seeks the start marker.
                 if in_ruler(pt) {
                     roll.gesture = RollGesture::Seek;
@@ -21765,6 +21802,18 @@ impl App {
                     if !roll.sel_notes.contains(&idx) {
                         roll.sel_notes = vec![idx];
                     }
+                    if mods.is_none() {
+                        // An end dot reaches over a touching note: past its
+                        // own note, the press belongs to the note under it.
+                        let own = roll.pat.notes.get(idx).is_some_and(|n| {
+                            let s0 = t_of(n.start);
+                            (s0..=s0 + t_of(n.len.max(1))).contains(&sec)
+                        });
+                        let under = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt);
+                        let on = under.filter(|_| !own).map_or(idx, |(i, _, _)| i);
+                        let again = last_press.is_some_and(|(i, _)| i == on);
+                        roll.note_press = Some((on, again));
+                    }
                     roll.gesture = RollGesture::NbPt { idx, pi };
                     // Selecting a dot exposes its curve type in the toolbar.
                     roll.sel_nb_pt = Some((idx, pi));
@@ -21814,6 +21863,10 @@ impl App {
                     } else {
                 match note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
                     Some((idx, n0, n1)) => {
+                        if mods.is_none() {
+                            let again = last_press.is_some_and(|(i, _)| i == idx);
+                            roll.note_press = Some((idx, again));
+                        }
                         let x1p = x_of(n1);
                         let x0p = x_of(n0);
                         if (x1p - pt.x).abs() <= EDGE_PX || (x0p - pt.x).abs() <= EDGE_PX {
@@ -22173,8 +22226,12 @@ impl App {
                                     } else {
                                         let tmin = nb.pts[pi - 1].t + 1e-3;
                                         let tmax = nb.pts[pi + 1].t - 1e-3;
-                                        nb.pts[pi].t =
-                                            (t as f32).clamp(tmin.min(1.0), tmax.max(0.0));
+                                        // v1690: close neighbours leave no
+                                        // room, so the time stays (`clamp`
+                                        // panics when min > max).
+                                        if tmin <= tmax {
+                                            nb.pts[pi].t = (t as f32).clamp(tmin, tmax);
+                                        }
                                         nb.pts[pi].cents = c;
                                     }
                                     edited = true;
@@ -22594,6 +22651,47 @@ impl App {
                 // NOTE: the pattern is NOT re-sorted here — sorting
                 // would invalidate every selection index. Sorting
                 // happens at save (SMF write) only.
+            }
+            // v1690: double-click on a note adds a point to its pitch curve.
+            // It runs on the release, so press-and-drag still moves the note.
+            // egui counts a triple when another click came just before.
+            if resp.double_clicked() || resp.triple_clicked() {
+                if let Some((idx, true)) = roll.note_press.take() {
+                    // The same pixel column is the same time.
+                    let (t, same) = roll.pat.notes.get(idx).map_or((0.0, 1.0), |n| {
+                        let (s0, dur) = (t_of(n.start), t_of(n.len.max(1)).max(1e-6));
+                        let (x0, x1) = note_x_span(s0, dur);
+                        (((sec_at(pt.x) - s0) / dur) as f32, 0.5 / (x1 - x0))
+                    });
+                    let echo = match roll_add_curve_point(&mut roll.pat, idx, t, same) {
+                        Ok(pi) => {
+                            // The dots painted this frame lack the new one.
+                            roll.nb_pts.clear();
+                            roll.sel_nb_pt = Some((idx, pi));
+                            if !roll.sel_notes.contains(&idx) {
+                                roll.sel_notes = vec![idx];
+                            }
+                            roll.changed = true;
+                            let n = roll.pat.notes[idx];
+                            let cents = n
+                                .bend
+                                .and_then(|c| roll.pat.note_bends.get(c as usize))
+                                .map_or(0.0, |nb| nb.pts[pi].cents);
+                            format!(
+                                "added a curve point on {} \u{b7} {cents:+.0} cents \u{b7} drag it to bend",
+                                note_name(n.note)
+                            )
+                        }
+                        Err(why) => format!("no curve point added \u{b7} {why}"),
+                    };
+                    // A click that fits in one frame still has its audition
+                    // line to come; `curve_echo` keeps both.
+                    if audition.is_some() {
+                        *curve_echo = Some(echo);
+                    } else {
+                        self.status = echo;
+                    }
+                }
             }
             // v46: PRESS (not click) starts a piano-key hold — the note
             // sustains while the button stays down; the release watchdog
@@ -23039,6 +23137,7 @@ impl App {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
                     menu_anchor: None,
+                    note_press: None,
                     start_tick: 0,
                     hist: Default::default(),
                 }));
@@ -59724,6 +59823,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            note_press: None,
             start_tick: 0,
             hist: Default::default(),
         }));
@@ -59998,6 +60098,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            note_press: None,
             start_tick: 0,
             hist: Default::default(),
         }));
@@ -78502,6 +78603,7 @@ mod tests {
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
+    include!("ui/v1690_roll_add_node_tests.rs");
     include!("ui/v1275_paint_sweep_delete_tests.rs");
     include!("ui/v1681_pitch_curve_range_tests.rs");
     include!("ui/v1310_shift_paint_tests.rs");
@@ -98168,6 +98270,7 @@ mod tests {
             sel_nb_pt: None,
             nb_pts: Vec::new(),
             menu_anchor: None,
+            note_press: None,
             start_tick: 0,
             hist: Default::default(),
         }
@@ -115030,10 +115133,12 @@ mod tests {
         // reads sel_notes membership once per event, same per-event idiom.
         // t_1919f193 retired the dead Marquee{add} arm (its `!sel_notes.contains`
         // was unreachable — every marquee replaces the selection): 12 -> 11.
+        // v1690 (card t_3da04092) adds one: a double-click that adds a curve
+        // point selects its note, once per double-click: 11 -> 12.
         assert_eq!(
             prod.matches(concat!("roll.sel_notes.", "contains(")).count(),
-            11,
-            "the per-event linear sites survive as-is (13 minus the 2 paint loops, plus v265's prune, minus the retired Marquee add arm)"
+            12,
+            "the per-event linear sites survive as-is (13 minus the 2 paint loops, plus v265's prune, minus the retired Marquee add arm, plus v1690's curve-point add)"
         );
     }
 
