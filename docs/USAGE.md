@@ -683,7 +683,8 @@ whether docked or floating.
 
 **Bend range (hosted instruments)** — pitch bends from a hardware wheel
 and pitch curves drawn in the roll are written in **semitones**, and a
-hosted instrument bends *exactly* as far as you draw: slooper programs
+hosted instrument whose pitch wheel changes pitch bends as far as you draw
+([some don't](#pitch-curves-on-the-notes)): slooper programs
 its MIDI pitch-bend sensitivity (the standard RPN 0 message) to match
 and rescales the raw wheel to the same width. The **bend range** row in
 the instrument's PARAMETERS window (right-click the strip's **♪ / GUI**
@@ -847,7 +848,7 @@ new asset:
   Shift + right-**click** (no drag) still removes just the note under the
   pointer — or just its pitch curve first, if it has one. In the legacy glide
   strip the same sweep deletes glides. A plain right-click still opens the
-  note menu.
+  note menu, except on a [pitch-curve point](#pitch-curves-on-the-notes).
 - **Velocity lane** — along the bottom of the note grid every note is
   mirrored as a bar (height = velocity): drag a bar to set that note's
   velocity; selected notes highlight gold. The bars always map the FULL
@@ -933,10 +934,19 @@ the note body, no separate lane to discover:
   (up to 16 points, ±2 octaves of deflection) — drag a dot; **Shift**
   snaps its time to the grid, **Ctrl** snaps its pitch to 100-cent
   steps. **Alt + Z** + drag warps the whole curve's magnitude at once.
-  Grab a dot and a **curve type** selector (straight / settle / rush)
-  pops up in the roll's toolbar row, and the **wheel over the dot** —
-  hovering it or HOLDING it — bends its **curvature amount** ±0.1 per
-  notch (same law as the automation manager's nodes).
+- **Add a point**: **double-click** the note. The point lands on the curve
+  at that time, ready to drag; a note without a curve gets a flat one.
+- **Remove a point**: **right-click** its dot, or click the dot and press
+  **Delete** (or Backspace). The note stays. The first and last points
+  can't be removed; clear the curve instead. `Ctrl + Z` in the roll undoes
+  either change.
+- **Shape a segment**: grab a dot and a **curve type** selector (straight /
+  settle / rush) pops up in the roll's toolbar row. The **wheel over the
+  dot** — hovering it or HOLDING it — changes the **curvature amount** of
+  the segment that arrives there, ±0.1 per notch from **−2** to **+2**. At
+  +2 the pitch jumps almost instantly at the start of the segment, at −2
+  almost instantly at its end. Up to ±1 the shapes match the automation
+  manager's nodes, which stop there.
 - **Clear**: **Shift + right-click** clears just the curve and keeps
   the note (the note's right-click menu offers the same).
 - **You hear what you drew**: every commit bakes the curve and
@@ -945,6 +955,9 @@ the note body, no separate lane to discover:
   playback, the roll preview, MIDI export, and every instrument kind —
   scripted synths, VSTi and CLAP alike. A two-point curve is exactly
   the old straight glide, to the bit.
+- **Known limitation**: hosted plugins receive a curve as MIDI pitch bend.
+  An instrument that uses the pitch wheel for something else does not
+  change pitch. Delay Lama, for example, changes its vowel.
 - **Legacy glide strip**: glides drawn in the old separate lane
   migrate onto their notes automatically on load. The strip itself
   only appears for projects that still hold glides drawn in *gaps*
@@ -1323,7 +1336,8 @@ in **any** text box; auto-repeat never re-fires an action, except the arrow nudg
 | `ArrowUp` / `ArrowDown` | piano roll: selected notes one semitone up / down (**Shift** = an octave; `PageUp`/`PageDown` still jump an octave); automation: the selected node's value 1 % of the range (**Shift** = 10 %); inert on the grid |
 
 While the **piano roll has focus**, `Ctrl + A/C/X/V` and `Delete` edit notes
-instead — `Ctrl+X` cuts the selected notes (copy, then delete; an empty selection
+instead (with a pitch-curve point selected, `Delete` removes that point) —
+`Ctrl+X` cuts the selected notes (copy, then delete; an empty selection
 answers in the status line) — and `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note
 edits (the roll keeps its own history, separate from the project's). `Space` stays
 the roll's own preview play/stop until focus leaves the roll; `Home` / `End` still

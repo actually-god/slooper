@@ -56,6 +56,9 @@ Some existing projects will sound or behave differently:
 - **Piano roll.** Paint and sweep-delete notes with Shift, draw a velocity
   curve across many notes, start playback from a movable bar, and draw pitch
   curves that are reduced to a few editable points.
+- **Pitch-curve points.** Double-click a note to add a point, right-click a
+  point to remove it, and turn the wheel over a point to shape the bend into
+  it, from straight to an almost instant jump.
 - **Snap and nudge.** Save your own `1/N` snap fractions, and move clips, notes
   and automation points with the arrow keys.
 - **Automation.** Hold `Z` and drag to draw a curve, pick each segment's curve
@@ -161,7 +164,8 @@ Some existing projects will sound or behave differently:
   take.
 - **Piano roll:** quick clicks are heard, previews use the selected track's
   instrument and the note's own velocity, scrolling no longer changes
-  velocities, and pitch bends no longer leak into the next note.
+  velocities, pitch bends no longer leak into the next note, and dragging a
+  curve point between two very close ones no longer crashes.
 - **Sampler and drums:** releasing a key stops only that note, and pads on
   the same step play together.
 - **Sample editor:** lengthening a sample with **Keep pitch** on gives the
@@ -197,6 +201,12 @@ Some existing projects will sound or behave differently:
   is an error.
 - **Lighter:** scripts compile faster the first time and importing resampled
   audio uses less memory.
+
+### Known limitations
+
+- **Pitch curves on some hosted instruments.** Plugins receive piano-roll
+  pitch curves as MIDI pitch bend. An instrument that uses the pitch wheel
+  for something else does not change pitch: Delay Lama changes its vowel.
 
 
 ## [0.24.0] — 2026-11-24
