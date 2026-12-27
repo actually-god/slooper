@@ -884,9 +884,13 @@ new asset:
   notes** (same as `Ctrl+A`), **Deselect notes** (clears the selection; an
   active tool stays on) and **Quantize notes** (snap every note start onto
   the NEAREST quantize grid line — ties round up — and each length to the
-  nearest step, never below one step). Right-click the row to add **Invert
-  selection**, which swaps selected and unselected notes (with none
-  selected, it selects them all). The controls row below it carries
+  nearest step, never below one step). Right-click the row to add more
+  tools: **Invert selection** swaps selected and unselected notes (with
+  none selected, it selects them all); **Nudge notes earlier** / **later**
+  move the selected notes one snap step, same as `ArrowLeft` /
+  `ArrowRight`; **Transpose down** / **up** move them one semitone, same as
+  `ArrowDown` / `ArrowUp`; **Octave down** / **up** move them an octave,
+  same as `PageDown` / `PageUp`. The controls row below it carries
   **preview** (reads **STOP** while auditioning), **clear**, and **save**.
   The pattern has no length control — it ends at the last note's tail. The
   status shows `notes · seconds · bpm` — the tempo **is** the metronome's;
