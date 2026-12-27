@@ -403,6 +403,15 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_cut_notes(cx.roll),
 }, Action {
+    id: "copy_notes",
+    label: "Copy notes",
+    help: "Copy the selected notes to the note clipboard. Paste works in any track's roll.",
+    default_visible: true,
+    paint: paint_copy,
+    shortcut: |_| Some("Ctrl+C".into()),
+    disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
+    run: |cx| cx.app.roll_copy_notes(cx.roll),
+}, Action {
     id: QUANTIZE_NOTES,
     label: "Quantize notes",
     help: "Snap every note onto the quantize grid",

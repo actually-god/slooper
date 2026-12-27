@@ -31,6 +31,11 @@ fn v1120_roll_icon(
                 egui::Shape::LineSegment { points, .. } => {
                     vector |= points.iter().all(|p| rect.contains(*p) && cs.clip_rect.contains(*p));
                 }
+                // An outline well inside the button (Copy's squares), not its frame.
+                egui::Shape::Rect(r) if r.fill == egui::Color32::TRANSPARENT && r.stroke.width > 0.0
+                    && rect.shrink(2.0).contains_rect(r.rect) => {
+                    vector |= cs.clip_rect.contains_rect(r.rect);
+                }
                 egui::Shape::Rect(r) if (r.rect.center() - rect.center()).length() < 1.0 => {
                     selected_fill |= r.fill == fill && (r.rect.size() - rect.size()).length() < 5.0;
                 }
