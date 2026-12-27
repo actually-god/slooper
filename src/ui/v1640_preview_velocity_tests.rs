@@ -78,7 +78,7 @@ fn v1640_route(tag: &str, route: Vec<usize>) {
     assert_eq!((last.note, last.vel), (29, 20), "{tag}: stored note");
 
     app.piano_roll.as_mut().unwrap().new_vel = 55;
-    app.piano_roll.as_mut().unwrap().toolbar_paint = Some(true);
+    app.piano_roll.as_mut().unwrap().tool = Some(RollTool::Paint);
     gesture(&mut app, gx0 + 100.0, &[33], 55, "paint a note");
 }
 

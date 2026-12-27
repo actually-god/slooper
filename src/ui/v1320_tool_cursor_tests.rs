@@ -3,6 +3,11 @@
 
 use crate::kit::ToolCursor;
 
+const V1320_TOOLS: [ToolCursor; 6] = [
+    ToolCursor::ArrangerPaint, ToolCursor::RollPaint, ToolCursor::VelCurve,
+    ToolCursor::RollSelect, ToolCursor::RollErase, ToolCursor::PitchCurve,
+];
+
 /// `Some(tool)` when the frame asked for that tool's bitmap, plus the stock
 /// icon (the fallback, and what every non-tool surface shows alone).
 fn v1320_cursor(
@@ -16,7 +21,7 @@ fn v1320_cursor(
     }, |ui| app.ui_root(ui));
     out.textures_delta.clear();
     let tool = out.platform_output.cursor_image.as_ref().map(|image| {
-        [ToolCursor::ArrangerPaint, ToolCursor::RollPaint, ToolCursor::VelCurve]
+        V1320_TOOLS
             .into_iter()
             .find(|t| t.image() == *image)
             .expect("a registry bitmap")
@@ -51,7 +56,7 @@ fn v1320_click_roll_icon(app: &mut App, ctx: &egui::Context, label: &str) {
 
 #[test]
 fn v1320_bitmaps_are_distinct_and_hot_on_their_ink() {
-    let all = [ToolCursor::ArrangerPaint, ToolCursor::RollPaint, ToolCursor::VelCurve];
+    let all = V1320_TOOLS;
     for (i, tool) in all.iter().enumerate() {
         let image = tool.image();
         assert_eq!(image.rgba.len(), image.size[0] as usize * image.size[1] as usize * 4);
@@ -132,7 +137,7 @@ fn v1320_roll_paint_cursor_until_turned_off() {
     assert_eq!(v1320_hover(&mut app, &ctx, vel).1, None, "paint does not act on the velocity lane");
     v1320_hover(&mut app, &ctx, grid);
     v1320_esc(&mut app, &ctx);
-    assert_eq!(app.piano_roll.as_ref().unwrap().toolbar_paint, Some(false), "Esc: {}", app.status);
+    assert_eq!(app.piano_roll.as_ref().unwrap().tool, Some(RollTool::Draw), "Esc: {}", app.status);
     assert_eq!(app.status, "Paint notes off");
     assert_eq!(v1320_hover(&mut app, &ctx, grid), plain, "Esc restores");
 
@@ -188,7 +193,7 @@ fn v1320_escape_drops_one_roll_tool_before_the_note_selection() {
     v1320_hover(&mut app, &ctx, grid);
     let state = |app: &App| {
         let roll = app.piano_roll.as_ref().unwrap();
-        (roll.toolbar_paint == Some(true), app.vel_edit_mode, roll.sel_notes.len())
+        (roll.tool == Some(RollTool::Paint), app.vel_edit_mode, roll.sel_notes.len())
     };
     assert_eq!(state(&app), (true, 1, 1));
     for want in [(false, 1, 1), (false, 0, 1), (false, 0, 0)] {
@@ -204,12 +209,12 @@ fn v1320_escape_reaches_tools_whatever_has_focus() {
     app.piano_roll.as_mut().unwrap().focused = false;
     v1320_hover(&mut app, &ctx, grid);
     v1320_esc(&mut app, &ctx);
-    assert_eq!(app.piano_roll.as_ref().unwrap().toolbar_paint, Some(false), "{}", app.status);
+    assert_eq!(app.piano_roll.as_ref().unwrap().tool, Some(RollTool::Draw), "{}", app.status);
 
     // A roll that is not on screen keeps its velocity preference.
     app.vel_edit_mode = 1;
     let roll = app.piano_roll.as_mut().unwrap();
-    roll.toolbar_paint = None;
+    roll.tool = None;
     v1320_esc(&mut app, &ctx);
     assert_eq!(app.vel_edit_mode, 1, "stale canvas rect: {}", app.status);
     app.vel_edit_mode = 0;

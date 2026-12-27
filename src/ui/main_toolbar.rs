@@ -3,7 +3,7 @@
 //! and one show/hide checklist, with separate saved choices. The checklist
 //! never runs a command; hiding an armed editing mode also clears that mode.
 
-use super::{key_display, App, MidiAction, PianoRoll};
+use super::{key_display, App, MidiAction, PianoRoll, RollTool};
 use egui::{pos2, Painter, Popup, PopupCloseBehavior, Rect, Response, SetOpenCommand, Stroke, Ui};
 use std::collections::BTreeMap;
 
@@ -42,6 +42,9 @@ struct Action<B: Bar = App> {
 
 const CLIP_COLOR: &str = "clip_color";
 const PAINT_NOTES: &str = "paint_notes";
+const SELECT_NOTES: &str = "select_notes";
+const ERASE_NOTES: &str = "erase_notes";
+const PITCH_CURVE: &str = "pitch_curve";
 const PAINT: &str = "paint";
 const QUANTIZE_NOTES: &str = "quantize_notes";
 const VEL_CURVE: &str = "vel_curve";
@@ -388,13 +391,40 @@ const NO_NOTES_IN_PATTERN: &str = "no notes in this pattern";
 /// tools that paste anchor at `roll.playhead_tick`, as Ctrl+V does.
 const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     id: PAINT_NOTES,
-    label: "Paint notes",
+    label: RollTool::Paint.name(),
     help: "Paint notes by dragging along a piano-roll row. Shift+drag also works with this mode off.",
     default_visible: true,
     paint: paint_pencil,
     shortcut: |_| None,
     disabled_reason: |_| None,
-    run: toggle_paint_notes,
+    run: |cx| toggle_roll_tool(cx, RollTool::Paint),
+}, Action {
+    id: SELECT_NOTES,
+    label: RollTool::Select.name(),
+    help: "Drag a box over empty grid to select notes. Click empty grid to clear the selection. Notes still move and resize. Ctrl+drag also works with this mode off.",
+    default_visible: true,
+    paint: |p, r, stroke| paint_strokes(p, r, stroke, crate::kit::SELECT_STROKES),
+    shortcut: |_| None,
+    disabled_reason: |_| None,
+    run: |cx| toggle_roll_tool(cx, RollTool::Select),
+}, Action {
+    id: ERASE_NOTES,
+    label: RollTool::Erase.name(),
+    help: "Click a note to delete it, or drag to delete every note you cross. Shift+right-drag also works with this mode off.",
+    default_visible: true,
+    paint: |p, r, stroke| paint_strokes(p, r, stroke, crate::kit::ERASER_STROKES),
+    shortcut: |_| None,
+    disabled_reason: |_| None,
+    run: |cx| toggle_roll_tool(cx, RollTool::Erase),
+}, Action {
+    id: PITCH_CURVE,
+    label: RollTool::PitchCurve.name(),
+    help: "Drag across a note to draw its pitch curve, using the continuous / simple setting below. Z+drag also works with this mode off.",
+    default_visible: true,
+    paint: |p, r, stroke| paint_strokes(p, r, stroke, crate::kit::PITCH_CURVE_STROKES),
+    shortcut: |_| None,
+    disabled_reason: |_| None,
+    run: |cx| toggle_roll_tool(cx, RollTool::PitchCurve),
 }, Action {
     id: "cut_notes",
     label: "Cut notes",
@@ -479,8 +509,11 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     shortcut: |_| Some("Esc".into()),
     disabled_reason: |cx| (cx.roll.sel_notes.is_empty() && cx.roll.selected_glide().is_none())
         .then_some("nothing selected"),
-    run: |cx| if let Some(echo) = super::roll_deselect(cx.roll) {
-        cx.app.status = echo;
+    run: |cx| {
+        let r = &mut *cx.roll;
+        if let Some(echo) = super::roll_deselect(&mut r.sel_notes, &mut r.sel_bend, &mut r.sel_nb_pt) {
+            cx.app.status = echo;
+        }
     },
 }, Action {
     id: "invert_notes",
@@ -569,8 +602,20 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
 
 const ROLL_TOGGLES: &[Toggle<PianoRoll>] = &[Toggle {
     id: PAINT_NOTES,
-    active: |cx| cx.roll.toolbar_paint == Some(true),
+    active: |cx| cx.roll.tool == Some(RollTool::Paint),
     active_help: "Paint notes is on. Drag along a piano-roll row to paint, or click (or Esc) to turn off.",
+}, Toggle {
+    id: SELECT_NOTES,
+    active: |cx| cx.roll.tool == Some(RollTool::Select),
+    active_help: "Select is on. Drag a box over notes, click empty grid to clear the selection, or click here (or Esc) to turn off.",
+}, Toggle {
+    id: ERASE_NOTES,
+    active: |cx| cx.roll.tool == Some(RollTool::Erase),
+    active_help: "Erase is on. Click or drag over notes to delete them, or click here (or Esc) to turn off.",
+}, Toggle {
+    id: PITCH_CURVE,
+    active: |cx| cx.roll.tool == Some(RollTool::PitchCurve),
+    active_help: "Pitch curve is on. Drag across a note to draw its curve. Click here (or Esc) to turn off, then drag the curve's points to edit it.",
 }, Toggle {
     id: VEL_CURVE,
     active: |cx| cx.app.vel_edit_mode == 1,
@@ -791,16 +836,22 @@ fn paint_brush(p: &Painter, r: Rect, stroke: Stroke) {
     paint_strokes(p, r, stroke, crate::kit::BRUSH_STROKES);
 }
 
-fn toggle_paint_notes(cx: &mut RollCx) {
-    if let Some(on) = cx.roll.toolbar_paint.as_mut() {
-        *on = !*on;
-    }
-    cx.app.status = if cx.roll.toolbar_paint == Some(true) {
-        "Paint notes on: drag in the piano roll"
+/// Arm a roll editing mode in place of the current one, or turn it off.
+fn toggle_roll_tool(cx: &mut RollCx, tool: RollTool) {
+    let Some(current) = cx.roll.tool.as_mut() else { return };
+    let on = *current != tool;
+    *current = if on { tool } else { RollTool::Draw };
+    cx.app.status = if on {
+        let how = match tool {
+            RollTool::Select => "drag a box over notes",
+            RollTool::Erase => "click or drag over notes to delete them",
+            RollTool::PitchCurve => "drag across a note",
+            RollTool::Paint | RollTool::Draw => "drag in the piano roll",
+        };
+        format!("{} on: {how}", tool.name())
     } else {
-        "Paint notes off"
-    }
-    .into();
+        format!("{} off", tool.name())
+    };
 }
 
 /// Three velocity bars under one freehand stroke.
@@ -1170,6 +1221,9 @@ pub(super) fn roll_toolbar(ui: &mut Ui, app: &mut App, roll: &mut PianoRoll) {
     let changed = picker(&band, over, "roll_toolbar_tool_picker", ROLL_ACTIONS,
         &mut app.roll_toolbar_visibility, |id| match id {
             PAINT_NOTES => "Show or hide this toolbar icon. Hiding it turns off Paint notes.",
+            SELECT_NOTES => "Show or hide this toolbar icon. Hiding it turns off Select.",
+            ERASE_NOTES => "Show or hide this toolbar icon. Hiding it turns off Erase.",
+            PITCH_CURVE => "Show or hide this toolbar icon. Hiding it turns off Pitch curve.",
             VEL_CURVE => "Show or hide this toolbar icon. Hiding it returns the velocity lane to bars.",
             _ => "Show or hide this toolbar icon. Does not run the action.",
         });
