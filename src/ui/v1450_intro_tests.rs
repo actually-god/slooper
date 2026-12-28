@@ -249,7 +249,23 @@ fn v1450_intro_gate_is_gui_launch_only() {
     assert!(!active.iter().any(|l| l.contains("ui::App::new(backend)")), "blocking App::new before first paint");
     let bi = at("slooper::ui::Startup::new(backend)");
     let rn = at("let out = eframe::run_native");
-    assert!(bi > rn, "the intro arms inside the run_native closure");
+    // The app is built by a creator that a renderer runs, not by main: the
+    // construction sits in the creator's boxed closure, and every launch
+    // attempt (OpenGL, then Direct3D 12 on Windows) gets it from there.
+    let make = at("let creator = || -> eframe::AppCreator<'static>");
+    let boxed = at("Box::new(move |cc|");
+    assert!(
+        make < boxed && boxed < bi && bi < rn,
+        "the intro arms inside the creator closure run_native calls"
+    );
+    let launches: Vec<&&str> = active
+        .iter()
+        .filter(|l| l.contains("eframe::run_native("))
+        .collect();
+    assert!(!launches.is_empty());
+    for l in &launches {
+        assert!(l.contains(", creator())"), "launch bypasses the creator: {l}");
+    }
     for exit in [
         "--mcp-bridge",
         "--run-script",
@@ -257,7 +273,7 @@ fn v1450_intro_gate_is_gui_launch_only() {
         "slooper_probe_invocation",
     ] {
         assert!(
-            at(exit) < rn,
+            at(exit) < make && at(exit) < rn,
             "{exit} must exit before any window can show the intro"
         );
     }

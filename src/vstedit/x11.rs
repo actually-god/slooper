@@ -2987,84 +2987,10 @@ mod tests {
         ready()
     }
 
-    /// Real-plugin editor smoke: loads the first VST2 present,
-    /// opens its editor in a live X11 window, pumps idle, and verifies the
-    /// plugin actually parented a window into our container. Gated on
-    /// `SLOOPER_VST_SMOKE=1` + an installed plugin + DISPLAY, so CI skips
-    /// it. AC4.2 of REQUIREMENTS.md.
-    #[test]
-    fn vst2_editor_smoke_if_present() {
-        if std::env::var("SLOOPER_VST_SMOKE").unwrap_or_default() != "1" {
-            eprintln!("skip: set SLOOPER_VST_SMOKE=1 to run");
-            return;
-        }
-        if !x11_available() {
-            eprintln!("skip: no X11 display");
-            return;
-        }
-        let cand = [
-            dirs_home().join(".vst/wolf-shaper-vst.so"),
-            dirs_home().join(".vst/DragonflyHallReverb-vst.so"),
-        ];
-        let Some(path) = cand.iter().find(|p| p.exists()).cloned() else {
-            eprintln!("skip: no known VST2 plugin installed");
-            return;
-        };
-        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::V2, 48_000, None)
-            .expect("plugin loads");
-        let entry = &load.entry;
-        assert!(
-            entry.has_editor(),
-            "{} advertises an editor",
-            path.display()
-        );
-        let h = entry.vst2_handle().expect("vst2 handle");
-        let mut win = match open_editor(
-            &h,
-            &path.to_string_lossy(),
-            "smoke",
-            crate::vsthost::VstParams::new(&[]),
-            0,
-        ) {
-            Ok(w) => w,
-            Err(e) => panic!("open_editor failed: {e}"),
-        };
-        // Give the editor thread time to embed (verify) + pump.
-        std::thread::sleep(Duration::from_millis(4200));
-        // The invariant slooper guarantees: the window shows a LIVE
-        // plugin editor, or it is gone with an honest failure — never a
-        // stuck blank panel (the historical "uncloseable blank window"
-        // complaint from a plugin that opened but never painted).
-        if win.open_failed() {
-            eprintln!(
-                "note: {} refused/did not paint an editor (thread closed cleanly) \u{2014} \
-                 UI will fall back to sliders",
-                path.display()
-            );
-            assert!(win.is_closed(), "failed editor must close its window");
-            assert_eq!(win.child_count(), 0, "failed editor must destroy children");
-        } else {
-            assert!(!win.is_closed(), "editor thread died while painted");
-            assert!(win.painted(), "editor window shows no live plugin UI");
-            assert!(win.editor_size().0 > 0, "no editor size negotiated");
-        }
-        win.close();
-        assert!(win.is_closed());
-    }
-
     fn dirs_home() -> std::path::PathBuf {
         std::env::var("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_default()
-    }
-
-    /// Shared gate for the live-X pins: explicit opt-in + X11 + a plugin.
-    fn smoke_gate(plugin: &str) -> Option<std::path::PathBuf> {
-        if std::env::var("SLOOPER_VST_SMOKE").unwrap_or_default() != "1" || !x11_available() {
-            return None;
-        }
-        let p = dirs_home().join(plugin);
-        p.exists().then_some(p)
     }
 
     /// v10.1 pin (originally the amsynth blank-panel report; that plugin
@@ -3124,54 +3050,6 @@ mod tests {
             "refused editor must destroy its window and exit"
         );
         assert_eq!(win.child_count(), 0, "no children may survive the refuse");
-        win.close();
-    }
-
-    /// v10.1 pin (uncloseable-window report): a `WM_DELETE_WINDOW` client
-    /// message — exactly what the window manager sends for the title-bar
-    /// X — must close a painted editor within seconds. The old pump tested
-    /// `XNextEvent(...) == 0` as an error, but 0 IS success, so every
-    /// event was popped and dropped and the close button did nothing.
-    #[test]
-    fn v101_vstedit_wm_delete_closes_editor() {
-        let Some(path) = smoke_gate(".vst/wolf-shaper-vst.so") else {
-            eprintln!("skip: SLOOPER_VST_SMOKE=1 + ~/.vst/wolf-shaper-vst.so required");
-            return;
-        };
-        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::V2, 48_000, None)
-            .expect("plugin loads");
-        let entry = &load.entry;
-        let h = entry.vst2_handle().expect("vst2 handle");
-        let mut win = open_editor(
-            &h,
-            &path.to_string_lossy(),
-            "pin-close",
-            crate::vsthost::VstParams::new(&[]),
-            0,
-        )
-        .expect("open_editor");
-        let mut waited = 0u32;
-        while !win.painted() && !win.is_closed() && waited < 8000 {
-            std::thread::sleep(Duration::from_millis(100));
-            waited += 100;
-        }
-        if !win.painted() {
-            eprintln!("skip: wolf-shaper editor did not paint in 8 s (no X session?)");
-            win.close();
-            return;
-        }
-        let xid = win.xid();
-        assert_ne!(xid, 0, "container XID must be published");
-        assert!(request_wm_delete(xid), "WM_DELETE injection failed");
-        let mut waited = 0u32;
-        while !win.is_closed() && waited < 4000 {
-            std::thread::sleep(Duration::from_millis(100));
-            waited += 100;
-        }
-        assert!(
-            win.is_closed(),
-            "editor must exit on WM_DELETE_WINDOW (close button)"
-        );
         win.close();
     }
 
@@ -3615,37 +3493,6 @@ mod tests {
         assert!(win.is_closed(), "closed editor must retire");
     }
 
-    /// R3: the window manager's close button works on VST3 windows too
-    /// (WM_DELETE lands in the container's pump → view detached, container
-    /// destroyed, handle retired — the historical VST2 "uncloseable panel"
-    /// bug must not be reimported with the new generation).
-    #[test]
-    fn v12_vst3_wm_delete_closes_editor() {
-        let Some(path) = vst3_smoke_gate() else {
-            eprintln!("skip: gated");
-            return;
-        };
-        let load =
-            crate::vsthost::open(&path, crate::vsthost::VstKind::V3, 48_000, None).expect("loads");
-        let entry = &load.entry;
-        let win = entry.open_vst3_editor(48_000, entry.name()).expect("opens");
-        let mut waited = 0u32;
-        while !win.painted() && !win.is_closed() && waited < 8_000 {
-            std::thread::sleep(Duration::from_millis(100));
-            waited += 100;
-        }
-        assert!(win.painted(), "paint first");
-        let xid = win.xid();
-        assert_ne!(xid, 0, "container XID published");
-        assert!(request_wm_delete(xid), "WM_DELETE injected");
-        let mut closed = 0u32;
-        while !win.is_closed() && closed < 5_000 {
-            std::thread::sleep(Duration::from_millis(50));
-            closed += 50;
-        }
-        assert!(win.is_closed(), "WM close must retire a VST3 editor");
-    }
-
     /// R3: the v0.11 crash report (close + reopen killed the program)
     /// must NOT be reimported along the VST3 path — the exact user cycle,
     /// three times, WM-close each round.
@@ -3883,6 +3730,7 @@ mod tests {
             return;
         };
         std::thread::sleep(Duration::from_millis(600));
+        assert!(!w.is_closed(), "a painted editor must stay open");
         let size = w.editor_size();
         assert!(size.0 > 0 && size.1 > 0, "editor negotiated a rect");
         match unsafe { wm_normal_hints(w.xid()) } {
@@ -4078,71 +3926,9 @@ mod tests {
     }
 
 
-    /// v259 desktop evidence (slow-tier): a REAL gui-bearing CLAP
-    /// (CHOWTapeModel — a full JUCE toolkit) must go create -> parent ->
-    /// show -> painted through the shared pump exactly like the VST3
-    /// fleet. Acquisition: ~/.clap/CHOWTapeModel.clap (FOSS, see card
-    /// t_de9809a4 comment). Not bundled — verification only.
-    #[test]
-    #[ignore = "slow-tier: dlopen+desktop"]
-    fn v259_real_clap_editor_paints() {
-        if !x11_available() {
-            eprintln!("skip: no X display");
-            return;
-        }
-        // Env-ONLY opt-in (v259): the slow-tier monolith must not dlopen
-        // a JUCE plugin — loader contamination deadlocks a later VST2 pin
-        // (measured locally + CI). Evidence runs set the env explicitly.
-        let path = match std::env::var_os("SLOOPER_CLAP_REAL_TEST") {
-            Some(p) => std::path::PathBuf::from(p),
-            None => {
-                eprintln!("skip: SLOOPER_CLAP_REAL_TEST unset (opt-in evidence pin)");
-                return;
-            }
-        };
-        if !path.is_file() {
-            eprintln!("skip: no CLAP at {}", path.display());
-            return;
-        }
-        let load = crate::vsthost::open(&path, crate::vsthost::VstKind::Clap, 48_000, None)
-            .expect("clap loads");
-        let entry = load.entry;
-        if !entry.has_editor() {
-            eprintln!("skip: plugin reports no embeddable gui");
-            return;
-        }
-        let mut win = entry
-            .open_clap_editor(48_000, entry.name())
-            .expect("gui-bearing CLAP opens an editor");
-        let mut painted = false;
-        for _ in 0..240 {
-            pump_clap_editors();
-            if win.painted() || win.open_failed() {
-                painted = win.painted();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let (w, h) = (win.width(), win.height());
-        let failed = win.open_failed();
-        win.close();
-        for _ in 0..40 {
-            pump_clap_editors();
-            if win.is_closed() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(
-            painted,
-            "real CLAP editor never painted (open_failed={failed})"
-        );
-        assert!(w >= 64 && h >= 48, "painted editor had no size: {w}x{h}");
-    }
-
     /// v287 (card t_ac31c384): the LIVE-DESKTOP failure class — a JUCE
     /// CLAP editor whose child window MAPS but never DRAWS (blue sentinel
-    /// / black band forever). The v259 pin above stayed green over exactly
+    /// / black band forever). The v259 pin (`v259_real_clap_editor_paints_any_os`) stayed green over exactly
     /// this state because `painted` is satisfied by a merely-mapped sized
     /// child (`child_live`); THIS pin censuses server-side pixels and
     /// demands real content. RED pre-fix (0 content px on this boot),

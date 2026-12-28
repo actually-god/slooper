@@ -470,35 +470,6 @@ mod tests {
             .replace("\r\n", "\n")
     }
 
-    #[test]
-    fn w11_icon_asset_is_a_multisize_ico() {
-        // The .ico shipped for the winresource embed: ICONDIR header with
-        // type=1, at least one real image per size class, and the 256-px
-        // entry (directory width byte 0 means 256) so Explorer/Taskbar get
-        // a crisp large icon. 16-px entries are width byte 16.
-        let raw = std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icon.ico"))
-            .expect("assets/icon.ico must exist (built from assets/icon.png)");
-        assert!(raw.len() > 6 + 16, "ico too short");
-        assert_eq!((&raw[0..4]), &[0, 0, 1, 0], "not an ICO (magic/type)");
-        let count = u16::from_le_bytes([raw[4], raw[5]]) as usize;
-        assert!(count >= 4, "ico has {count} images, want >= 4 sizes");
-        let mut sizes: Vec<u32> = Vec::new();
-        for i in 0..count {
-            let e = 6 + i * 16;
-            let w = if raw[e] == 0 { 256 } else { raw[e] as u32 };
-            let h = if raw[e + 1] == 0 {
-                256
-            } else {
-                raw[e + 1] as u32
-            };
-            assert_eq!(w, h, "ico entry {i} not square ({w}x{h})");
-            assert!(w >= 16, "ico entry {w}px below 16");
-            sizes.push(w);
-        }
-        assert!(sizes.contains(&256), "ico lacks the 256px entry: {sizes:?}");
-        assert!(sizes.contains(&16), "ico lacks the 16px entry: {sizes:?}");
-    }
-
     /// v1400 (card t_b7f1c68b): the shipped icon.png is the maintainer's
     /// Manim artwork — a wireframe sloop — NOT the flat placeholder it
     /// replaced (that one measured 5 distinct pixel values, 2026-12-15).

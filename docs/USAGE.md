@@ -623,11 +623,11 @@ instrument at once (Ctrl- or Shift-click selects more than one), plus any track
 armed with **MREC**. A release, sustain pedal or wheel returning to rest follows
 its key to the tracks it started on, even if you change the selection first:
 
-- **default (piano)** — a bundled **modelled piano**: every note is computed
-  from a struck-string model across the full keyboard, with no recorded
-  samples. Harder hits are brighter as well as louder, and the damper and
-  sustain pedal work as on a real piano. Any track without an explicit
-  binding falls back to it.
+- **default (piano)** — a bundled **modelled piano**. It computes the sound of
+  struck strings across the full keyboard and uses no recorded samples. Harder
+  hits are brighter as well as louder, held notes fade out on their own, and
+  the damper and sustain pedal work as on a real piano. **tone** goes from soft
+  to bright. Any track without an explicit binding falls back to it.
 - **drums** — a bundled analog drum kit driven straight from MIDI keys:
   kick (C1), snare (D1), closed/open hats (F#1/G#1, the open hat chokes on
   note-off), tom, crash, clap, ride, and a pitched tom on any other key.
@@ -1013,11 +1013,18 @@ the note body, no separate lane to discover:
   change pitch. Delay Lama, for example, changes its vowel.
 - **Legacy glide strip**: glides drawn in the old separate lane
   migrate onto their notes automatically on load. The strip itself
-  only appears for projects that still hold glides drawn in *gaps*
-  (no owning note) — those keep baking and playing exactly as before,
-  never silently rewritten. Select a legacy glide to see its numeric
+  only appears for a recorded pitch wheel (below) and for projects that
+  still hold glides drawn in *gaps* (no owning note) or in chains — those
+  keep baking and playing exactly as before, never silently rewritten.
+  Select a legacy glide to see its numeric
   controls in the toolbar. Press **Delete** with the glide selected and
   no notes selected, or **Shift + right-click** the glide to remove it.
+- **Recorded pitch wheel**: a wheel ride from a MIDI take or an imported
+  file shows in the same strip, labelled *recorded pitch wheel*. It plays and
+  saves exactly as recorded, separate from the curves on the notes. Inside a
+  note that has its own curve, the curve plays instead. Drag a dot to turn the
+  whole ride into glides you can edit. **Shift + right-click** the line to
+  delete it. A ride on several MIDI channels (MPE) plays but is not shown.
 
 <!-- UI sweep: #481 (v447), #486 (v452), #496 (v463), #508 (v505). -->
 

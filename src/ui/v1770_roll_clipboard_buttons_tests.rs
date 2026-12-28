@@ -52,7 +52,7 @@ fn v1770_same_as_key(
         assert_eq!(undo_len(app), undo + 1, "{label}: one undo step");
         v377_combo(app, ctx, egui::Key::Z, false);
         let undone = v1770_state(app).0;
-        assert_eq!((&undone.notes, &undone.bend_segs, &undone.bends), (&before.notes, &before.bend_segs, &before.bends));
+        assert_eq!((&undone.notes, &undone.bend_segs, &undone.glide_bends), (&before.notes, &before.bend_segs, &before.glide_bends));
         assert_eq!(undo_len(app), undo, "{label}: one Ctrl+Z restores the pattern");
         (after, status)
     };

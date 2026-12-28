@@ -378,6 +378,7 @@ fn v405_script_runner_source_never_pokes_state_around_the_dispatcher() {
     let live: Vec<&str> = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
     let joined = live.join("\n");
     assert_eq!(joined.matches("rpc::dispatch(").count(), 0, "the runner never calls the dispatcher itself; the test transport above is the one in-process site");
+    assert_eq!(joined.matches("sleeper.sleep_ms(").count(), 1, "exactly one pacing site, through the injected sleeper");
     for banned in ["app.arr", "app.assets", ".execute(", "SystemTime", "Instant::now", "std::env::var", "thread::sleep", "std::fs"] {
         assert!(!joined.contains(banned), "script.rs must not use `{banned}`");
     }
@@ -668,17 +669,6 @@ fn v417_script_poll_through_real_dispatcher_and_in_loop() {
     assert_eq!(r.calls().len(), 3);
     assert_eq!(r.poll_attempts, vec![(3, 1), (3, 1), (3, 1)]);
     assert!(naps.0.is_empty(), "a poll that holds immediately never sleeps");
-}
-
-#[test]
-fn v417_script_runner_source_sleeps_only_through_the_injected_sleeper() {
-    let src = include_str!("../script.rs");
-    let code = src; // script.rs holds no test code (v860: InProcess moved here)
-    let joined: String = code.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
-    assert_eq!(joined.matches("sleeper.sleep_ms(").count(), 1, "exactly one pacing site");
-    for banned in ["thread::sleep", "Instant::now", "SystemTime"] {
-        assert!(!joined.contains(banned), "script.rs must not use `{banned}`");
-    }
 }
 
 // ── v426: the shipped example scripts (card t_0079bf17) ─────────────────
@@ -978,15 +968,6 @@ fn v436_scripting_doc_section_tempos_recipe_runs_through_dispatcher() {
     assert_eq!(l["sections"][2]["bpm"], json!(140));
 }
 
-#[test]
-fn v427_scripting_doc_is_linked_from_readme_and_agent_guide() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
-    let guide = std::fs::read_to_string(root.join("docs").join("AGENT-GUIDE.md")).expect("AGENT-GUIDE.md");
-    assert!(readme.contains("docs/SCRIPTING.md"), "README docs list links SCRIPTING.md");
-    assert!(guide.contains("SCRIPTING.md"), "AGENT-GUIDE docs map links SCRIPTING.md");
-}
-
 /// t_9ccb5ab4: the agent section of docs/SCRIPTING.md and the AGENT-GUIDE
 /// docs map point to ONE skeleton file; the skeleton is the one the guide
 /// embeds, and it plans offline through the real planner.
@@ -997,6 +978,8 @@ fn v427_scripting_agent_section_pins_the_skeleton_file() {
         .expect("docs/scripting/skeleton.slscript exists");
     let guide = std::fs::read_to_string(root.join("docs/SCRIPTING.md")).expect("docs/SCRIPTING.md");
     let agent = std::fs::read_to_string(root.join("docs/AGENT-GUIDE.md")).expect("docs/AGENT-GUIDE.md");
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md");
+    assert!(readme.contains("docs/SCRIPTING.md"), "README docs list must link SCRIPTING.md");
     assert!(guide.contains("docs/scripting/skeleton.slscript"), "agent section must name the skeleton file");
     assert!(agent.contains("SCRIPTING.md"), "AGENT-GUIDE docs map must list SCRIPTING.md");
     assert!(agent.contains("## Writing slooper scripts (for agents)"), "AGENT-GUIDE lost its agent scripting section");

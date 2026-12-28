@@ -7478,16 +7478,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("v37-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // Killer 1: dies during dlopen (constructor trap).
+        // Compile OUTSIDE the scanned folder: a killer built inside it is
+        // scanned a second time, and each hang costs the full timeout.
+        let build = std::env::temp_dir().join(format!("v37-build-{}", std::process::id()));
+        std::fs::create_dir_all(&build).unwrap();
+        // Killer 1: dies during dlopen (constructor trap). It opts out of
+        // core dumps first (4 = PR_SET_DUMPABLE): the parent cannot reap it
+        // until the dump of the whole test process has been written.
         std::fs::write(
             dir.join("crash-vst2.so"),
-            compile_probe_fixture(&dir, "crash", "__builtin_trap();"),
+            compile_probe_fixture(
+                &build,
+                "crash",
+                "extern int prctl(int, ...); prctl(4, 0L, 0L, 0L, 0L); __builtin_trap();",
+            ),
         )
         .unwrap();
         // Killer 2: hangs inside dlopen forever (constructor spins).
         std::fs::write(
             dir.join("hang-vst2.so"),
-            compile_probe_fixture(&dir, "hang", "for(;;){ volatile int k=0; k++; }"),
+            compile_probe_fixture(&build, "hang", "for(;;){ volatile int k=0; k++; }"),
         )
         .unwrap();
         // Innocent: the CLAP fixture (v259 grew it to THREE descriptors —
@@ -7496,7 +7506,8 @@ mod tests {
         // descriptor scans like the others).
         std::fs::copy(&fixture, dir.join("good.clap")).unwrap();
 
-        std::env::set_var("SLOOPER_PROBE_TIMEOUT_SECS", "4");
+        // The hang always runs to this limit; a healthy probe takes ~5 ms.
+        std::env::set_var("SLOOPER_PROBE_TIMEOUT_SECS", "2");
         let found = scan_with(std::slice::from_ref(&dir), true);
         std::env::remove_var("SLOOPER_PROBE_TIMEOUT_SECS");
 
@@ -7520,7 +7531,10 @@ mod tests {
             "multi-descriptor CLAP must survive the isolated probe: {found:?}"
         );
         assert!(goods.iter().all(|e| e.error.is_none()));
+        // One row per killer: no stray fixture was probed (and waited for).
+        assert_eq!(found.len(), 5, "unexpected extra rows: {found:?}");
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&build);
     }
 
     #[cfg(unix)] // W6: builds .so killers with cc; only the v37 unix pin uses it

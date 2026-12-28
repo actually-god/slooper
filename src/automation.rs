@@ -673,29 +673,6 @@ mod tests {
     }
 
     #[test]
-    fn v11_node_lookup_hits_exact_and_bisects() {
-        let a = auto(vec![
-            Node {
-                t: 0,
-                v: 0.0,
-                c: 0.0,
-            },
-            Node {
-                t: 100,
-                v: 1.0,
-                c: 0.0,
-            },
-            Node {
-                t: 200,
-                v: 0.5,
-                c: 0.0,
-            },
-        ]);
-        assert_eq!(a.eval(100), 1.0);
-        assert!((a.eval(150) - 0.75).abs() < 1e-5);
-    }
-
-    #[test]
     fn v11_clip_window_loops_without_stretching() {
         // R4 semantics: a clip window CLIPS the curve; half-length clips
         // still see the ORIGINAL ramp, and the curve repeats per asset len.

@@ -376,6 +376,8 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
                 UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
+                PITCH-BEND-DESIGN.md (drawn pitch curves without the plugin's
+                wheel: design and probe results, not built yet),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
                 (series design spines — binding law for their card series;
                 INTER-INSTANCE = the multi-instance routing-graph series),
@@ -652,7 +654,9 @@ so concurrent additions survive. Do not add new registrations or pin
   per-device `ChannelStrategy::Mpe` — zone 0 channel 1 is OMNI for
   non-MPE sources, zone 1+ own channels 2..16; expression rides the
   pattern lanes (per-note `press`, per-note `poly`, per-note channel
-  pitch-bend `bends`) and round-trips through SMF.
+  pitch-bend `bends`) and round-trips through SMF. `bends` is the recorded
+  wheel only; baked glides live in `glide_bends`, and playback reads both
+  through `Pattern::lane_bends`.
 - GL backend (v45, crash forensics attempt #4): `main()` forces
   `LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe) by default — policy fn
   `gl_force_software`, pinned `v45_*` x3. WHY: Mesa 26.2.x `abort()`s the
