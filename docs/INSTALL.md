@@ -18,9 +18,9 @@ then there are two ways to install:
 
 - **Prebuilt:** use the release tarball in the next section, plus
   `pipewire-jack` (or `jack2`) and `rust` from the official repos.
-- **As a pacman package, from v0.25.0 on:** build the in-repo
+- **As a pacman package:** build the in-repo
   [PKGBUILD](../packaging/aur/PKGBUILD) (needs `git` and `base-devel`). It
-  downloads that release's source, so it fails until v0.25.0 is out.
+  downloads the v0.25.0 source.
 
 ```sh
 git clone https://github.com/actually-god/slooper
