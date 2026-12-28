@@ -910,10 +910,6 @@ mod tests {
             .join("\n")
     }
 
-    /// The installer's upgrade cleanup of a file older versions installed:
-    /// the one place that may still name the retired license text.
-    const V1880_CLEANUP: &str = concat!(r#"Delete "$INSTDIR\LICENSE-GPL-"#, r#"2.0.txt""#);
-
     #[test]
     fn v1880_release_files_name_no_retired_piano_license() {
         let gone = concat!("LICENSE-GPL-", "2.0.txt");
@@ -932,9 +928,6 @@ mod tests {
             "README.md",
         ] {
             for (i, l) in w11_repo_file(rel).lines().enumerate() {
-                if l.trim() == V1880_CLEANUP {
-                    continue;
-                }
                 for needle in [concat!("Tim", "GM"), concat!("GPL", "-2")] {
                     assert!(!l.contains(needle), "{rel}:{} still says {needle}: {l}", i + 1);
                 }
@@ -1061,7 +1054,6 @@ mod tests {
         assert_eq!(n.matches(page).count(), 1, "one license page: slooper's own");
         assert!(n[at(page)..].lines().next().unwrap().ends_with(r#"\LICENSE""#));
         assert!(at(page) < at("!insertmacro MUI_PAGE_DIRECTORY"), "license page precedes the directory page");
-        assert!(at(V1880_CLEANUP) < at("WriteUninstaller"), "the upgrade cleanup runs on install");
     }
 
     /// v940 (t_003e6fe2): tests/e2e.rs carries `#[ignore = "slow-tier: …"]`

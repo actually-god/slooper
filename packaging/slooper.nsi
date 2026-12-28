@@ -77,9 +77,6 @@ Section "slooper"
   File "${SLOOPER_SRC}\LICENSE"
   File "${SLOOPER_SRC}\THIRD-PARTY-NOTICES.md"
   File "${SLOOPER_SRC}\LICENSE-OFL-EdoAccidentals.txt"
-  ; Upgrade cleanup: 0.25 and older installed this file. Left behind, it would
-  ; describe samples that are gone and keep uninstall from removing $INSTDIR.
-  Delete "$INSTDIR\LICENSE-GPL-2.0.txt"
 
   CreateDirectory "$SMPROGRAMS\slooper"
   CreateShortcut "$SMPROGRAMS\slooper\slooper.lnk" "$INSTDIR\slooper.exe" "" "$INSTDIR\slooper.exe" 0
