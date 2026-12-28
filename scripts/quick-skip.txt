@@ -46,7 +46,6 @@ ui::tests::v1038_export_scroll_extent_covers_content
 ui::tests::v1038_load_scroll_extent_covers_content
 ui::tests::v1038_small_file_forms_need_no_scroll
 ui::tests::v1040_file_dialog_controls_share_one_style
-ui::tests::v1067_vel_curve_sits_after_vel_step_before_draw_mode
 ui::tests::v1079_apply_all_writes_every_recording_and_publishes
 ui::tests::v1085_columns_captions_and_readouts_centre_on_trays
 ui::tests::v1085_strip_rows_share_label_value_and_reset_columns

@@ -539,9 +539,11 @@ plugins without a SC input behave exactly as before (no bus, no key).
   audible unrouted, drops >30 % when the send is armed, and recovers
   after the send is cleared. Sabotage-tested: removing the routing makes
   the pin fail.
-* `e2e_v95_sc_muted_sender_still_ducks` / `e2e_v95_sc_zero_volume_sender_ducks`:
-  the same rig — then mute (play switch) / fader-to-zero the SENDER: the
-  duck must NOT move. `e2e_v95_sc_sender_vol_move_keeps_duck_depth`:
+* `e2e_v95_sc_zero_volume_sender_ducks`: the same rig — then fader-to-zero
+  the SENDER: the duck must NOT move. Mute (play switch) is pinned by
+  `v260_sc_slot_and_track_rows_share_the_tap` (`audio/mod.rs`) and
+  `e2e_v260_sc_recv_levels_shape_both_targets_live`.
+  `e2e_v95_sc_sender_vol_move_keeps_duck_depth`:
   a 20 dB sender fader move leaves the duck depth unchanged.
 * `v95_sc_export_muted_sender_still_keys` / `v95_sc_export_tap_tracks_gain_pan`:
   the offline mirror — exact duck values prove the export tap is
