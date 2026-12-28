@@ -27,35 +27,47 @@ the pack) and as `LICENSE-OFL-EdoAccidentals.txt` in every release
 artifact (tarball, .deb, .rpm, win64 zip, NSIS installer); the AUR package
 builds from this repo, which carries the font + license under `assets/`.
 
-## TimGM6mb soundfont — the recorded piano samples
+## fan455_piano_synthesis — the bundled piano's string model
 
-`slooper/synths/piano.rs` embeds a PCM multisample blob (built by
-`tools/build_piano.py`) derived from:
-
-> **TimGM6mb.sf2** — a compact General-MIDI soundfont by Tim Brechbill,
-> taken from Debian upstream:
-> http://deb.debian.org/debian/pool/main/t/timgm6mb-soundfont/
-> (timgm6mb-soundfont 1.3, `TimGM6mb.sf2`)
-
-The blob contains resampled grand-piano zones (pitch-verified per key)
-from that soundfont; the zone selection, loop points and player code are
-slooper's own. The soundfont is licensed under the GNU GPL version 2 (see
-the `debian/copyright` file of the upstream source package for the
-authoritative notice); the sample data shipped inside `piano.rs` is
-therefore covered by GPL-2 as well. The full GPL-2 text ships in this
-repo as `LICENSE-GPL-2.0.txt`
-(https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt) — every release
-artifact (tarball, .deb, .rpm, win64 zip, NSIS installer) carries this
-notice plus that text on-media.
-
-## fan455_piano_synthesis — model of earlier releases (≤ 0.7)
-
-Versions up to 0.7 bundled a modal-synthesis piano translated from the
-open-source project:
+`slooper/synths/piano.rs` adapts the modal string model of:
 
 > **fan455_piano_synthesis** — piano sound synthesis using physical
-> modelling. Copyright (c) 2024 fan455
+> modelling.
 > https://github.com/fan455/fan455_piano_synthesis (arXiv:2409.03481)
 
-That model (MIT-licensed) is no longer shipped; the notice remains for
-historical accuracy of those releases.
+It keeps that project's sum of decaying partials, damping that grows with
+the mode number, roughly 1/n amplitudes and alternating initial phases. The
+velocity response, string stretch, register decay times, damper, pedal,
+bend, pressure and tuning are slooper's own. No recorded samples are
+included.
+
+fan455_piano_synthesis is licensed under the MIT License:
+
+    MIT License
+
+    Copyright (c) 2024 fan455
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+## TimGM6mb soundfont — piano samples of earlier releases (0.8 to 0.25)
+
+Releases 0.8 to 0.25 embedded grand-piano samples derived from
+**TimGM6mb.sf2** by Tim Brechbill (Debian package timgm6mb-soundfont 1.3),
+licensed under the GNU GPL version 2; `LICENSE-GPL-2.0.txt` is that license.
+The current piano contains none of that sample data.
