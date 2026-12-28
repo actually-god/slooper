@@ -1735,6 +1735,25 @@ mod tests {
         assert_eq!(EDGE, Color32::from_gray(58));
         assert_eq!(TEXT, Color32::from_gray(170));
         assert_eq!(MUTED, Color32::from_gray(110));
+        assert_eq!(DANGER, Color32::from_rgb(220, 120, 120));
+        assert_eq!(DESTROY, Color32::from_rgb(255, 120, 120));
+        assert_eq!(REC_ON, Color32::from_rgb(255, 90, 90));
+        assert_eq!(WARN, Color32::from_rgb(220, 180, 120));
+        assert_eq!(CLIP_LED, Color32::from_rgb(235, 60, 50));
+        assert_eq!(CAPTION, Color32::from_rgb(150, 150, 158));
+        assert_eq!(READOUT, Color32::from_rgb(178, 178, 186));
+        assert_eq!(AUTO, Color32::from_rgb(120, 210, 140));
+        assert_eq!(METER_BG, Color32::from_rgb(30, 30, 34));
+        assert_eq!(METER_GREEN, Color32::from_rgb(60, 200, 90));
+        assert_eq!(METER_YELLOW, Color32::from_rgb(224, 204, 70));
+        assert_eq!(METER_HOT, Color32::from_rgb(232, 84, 60));
+        assert_eq!(METER_TRACK, Color32::from_rgb(20, 20, 24));
+        assert_eq!(METER_HOLD, Color32::from_rgb(130, 130, 138));
+        assert_eq!(SPEC_BG, Color32::from_rgb(24, 24, 29));
+        assert_eq!(SPEC_GRID, Color32::from_rgb(58, 58, 66));
+        assert_eq!(SPEC_TXT, Color32::from_rgb(120, 120, 128));
+        assert_eq!(SPEC_TRACE, Color32::from_rgb(220, 220, 220));
+        assert_eq!(SPEC_PK_HOLD, Color32::from_rgb(255, 190, 80));
     }
 
     #[test]
@@ -2267,15 +2286,16 @@ mod tests {
             ("kick".to_string(), 84.0, TextStyle::Button, None), // fits -> plain
             (long.clone(), 84.0, TextStyle::Button, Some(400.0)), // max_h arm: wraps, fits tall row
             (long.clone(), 1000.0, TextStyle::Button, None), // roomy slot: fits one line
+            ("kick".to_string(), 84.0, TextStyle::Button, Some(24.0)), // short row, max_h arm
         ];
         assert_eq!(
             v244_probe(&ctx, "v252ca1", &calls),
-            vec![true, false, false, false],
+            vec![true, false, false, false, false],
             "frame 1 (miss + insert)"
         );
         assert_eq!(
             v244_probe(&ctx, "v252ca2", &calls),
-            vec![true, false, false, false],
+            vec![true, false, false, false, false],
             "frame 2 (memo hits agree cross-frame)"
         );
     }

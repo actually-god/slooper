@@ -4329,6 +4329,20 @@ pub(crate) mod tests {
             owner, me,
             "jobs must run ON the owner thread, not the poster's"
         );
+        // The three jobs above can drain in one pass. A job posted after
+        // their reply proves the owner loop is still alive and that a
+        // value makes the round trip.
+        let (tx, rx) = std::sync::mpsc::channel();
+        clap_owner_tx()
+            .send(Box::new(move || {
+                let _ = tx.send(6u32 + 7);
+            }))
+            .expect("owner queue open");
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(13),
+            "the owner must take a later job and return its value"
+        );
     }
 
     /// v266 (card t_f7c0d075): `clap_call` returns the job's value and
@@ -4835,6 +4849,12 @@ pub(crate) mod tests {
             .find(|e| e.plugin_id.as_deref() == Some("com.slooper.fixture-sine"))
             .unwrap();
         assert!(sine.instrument, "note-effect scans as an instrument");
+        let gain = entries
+            .iter()
+            .find(|e| e.plugin_id.as_deref() == Some("com.slooper.fixture-gain"))
+            .unwrap();
+        assert!(!gain.instrument, "audio-effect scans as an effect");
+        assert_eq!(gain.name, "Fixture Gain");
         assert!(
             !entries[0].path.to_string_lossy().ends_with('#'),
             "path stays clean of the #id tail"
@@ -6193,6 +6213,16 @@ pub(crate) mod tests {
                 block.contains(want),
                 "the 0xA0-arm comment must document the engine-side split \u{2014} \
                  {want:?} missing (v106/card t_a4df161f state)"
+            );
+        }
+        // The two v104-era sentences that called the gap open must not return.
+        let stale1 = format!("still have no poly-{} callback", "AT");
+        let stale2 = format!("follow-up feature card, not {}", "here");
+        for stale in [stale1.as_str(), stale2.as_str()] {
+            assert!(
+                !block.contains(stale),
+                "the fill_events 0xA0-arm comment re-claims a CLOSED gap ({stale:?}): \
+                 v106 gave scripted synths poly-AT via SynthInfoV3"
             );
         }
     }

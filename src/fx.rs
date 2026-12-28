@@ -6485,6 +6485,10 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // actually meets, not just the source needles. The Windows
         // polarity of the desc check executes on the windows-native CI
         // suite (same pin, cfg split).
+        // No peak promise may survive anywhere in the script either.
+        for stale in ["peak-normalized", "peak normalized"] {
+            assert!(!v146_convolver_src().contains(stale), "convolver.rs still says {stale:?}");
+        }
         if !rustc_available() {
             return;
         }
@@ -7221,8 +7225,8 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let dir = temp_dir("v226gold");
         let mut reg = Registry::open(dir.clone());
         reg.rescan();
-        // Same bright preset as v14_space_echo_snap_glitch (width stays at
-        // its PARAMS default 1.0, as in the pre-tier-5 arrays).
+        // Brightest flavor (tone 8000, damp 15000, decay 0.9, verb 0.65);
+        // width stays at its PARAMS default 1.0, as in the pre-tier-5 arrays.
         let bright = [
             0.38f32, 0.62, 8000.0, 0.35, 0.55, 0.9, 15000.0, 1.9, 0.65, 0.3, 1.0,
         ];
@@ -7257,6 +7261,22 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
                 (t.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / t.len() as f64).sqrt();
             20.0 * rms.max(1e-12).log10()
         };
+        // v14 user report: bright presets answered every drum hit with
+        // high-pitched glitches. First-difference (HF) energy after each
+        // snap measured -67.9 / -34.4 dBFS in the broken build and
+        // -77.7 / -40.4 fixed; the limits sit between.
+        let hf_db = |a: usize, b: usize| -> f64 {
+            let t = &out[a..b];
+            let e = t.windows(2).map(|w| (w[1] as f64 - w[0] as f64).powi(2)).sum::<f64>()
+                / (t.len() - 1) as f64;
+            10.0 * e.max(1e-18).log10()
+        };
+        for &h in &hits[1..] {
+            let early = hf_db(h + sr / 100, h + sr * 6 / 100);
+            let plateau = hf_db(h + sr * 15 / 100, h + sr * 3 / 10);
+            assert!(early < -73.0, "post-snap fizz 10-60 ms too bright: {early:.1} dBFS");
+            assert!(plateau < -38.5, "snap plateau 150-300 ms too bright: {plateau:.1} dBFS");
+        }
         // (hit index, open ms, close ms, dBFS) — hit 0 skipped (cold room).
         let golden: [(usize, usize, usize, f64); 8] = [
             (1, 20, 100, -72.222),

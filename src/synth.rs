@@ -1773,6 +1773,11 @@ mod tests {
             unsafe { inst.process_into(&mut out, &p) };
             let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
             assert!(peak > 1e-4, "{stem} must make sound (peak {peak})");
+            if stem == "piano" || stem == "sampler" {
+                // These two have no slow attack: a late start is a defect.
+                let onset = out[..2048].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                assert!(onset > 1e-4, "{stem} must sound within 2048 samples (peak {onset})");
+            }
             assert!(
                 out.iter().all(|x| x.is_finite()),
                 "{stem} produced non-finite output"
@@ -1787,7 +1792,7 @@ mod tests {
             );
             tested += 1;
         }
-        assert!(tested >= 8, "expected 8 bundled synths, tested {tested}");
+        assert!(tested >= 9, "expected 9 bundled synths, tested {tested}");
     }
 
     /// v0.8 item 2: "the sampler doesn't currently work" — beyond making
@@ -3654,6 +3659,9 @@ mod tests {
         // MEASURED ladder: end window averages 0.725x (window mean of a
         // down-ramp, not the endpoint math) — flat regression = 1.0.
         assert!(ec / ef < 0.80, "END must fall below flat (~0.72x measured): got {:.3}", ec / ef);
+        // The SHAPE: a bake that ignored the middle control point would not
+        // drop from MID to END like this up-and-down curve does.
+        assert!(ec / mc < 0.45, "END must fall well below MID (dome shape): got {:.3}", ec / mc);
     }
 
     #[test]
@@ -6965,9 +6973,11 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         let linear = render(0, &[]);
         let empty255 = render(255, &[]);
         let s255 = render(255, &v193_s_curve());
+        let unknown = render(7, &[]);
         set_host_loops(Arc::new(vec![]));
         assert_eq!(empty255, linear, "255 + empty table degrades to linear bit-exact");
         assert_ne!(s255, linear, "255 + a published table must follow the table");
+        assert_eq!(unknown, linear, "unknown ids must degrade to linear bit-exact");
     }
 
     /// v449 (card t_33832842): the outgoing asset table is freed AFTER the

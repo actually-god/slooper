@@ -9099,7 +9099,8 @@ mod tests {
     }
 
     /// Behavior through the REAL v66 VST3 fixture (4 programs): finite
-    /// mirror edits adopt exactly as the v66 relay pin showed, a
+    /// mirror edits (a hosted editor relaying a program change, or the
+    /// combo) adopt on the next refresh and not before it, a
     /// non-finite cell resolves to a DEFINED program 0 (no poison, no
     /// panic), and the select -> mirror -> refresh round-trip holds for
     /// every program — writer and reader agree.
@@ -9114,6 +9115,9 @@ mod tests {
             .iter()
             .position(|d| d.program_change)
             .expect("program cell");
+        // A relayed editor edit waits for the refresh tick.
+        e.params().set(k, 1.0 / 3.0);
+        assert_eq!(e.current_program(), Some(0), "not adopted before a refresh tick");
         for &(v, want) in &[
             (0.0f32, 0usize),
             (1.0 / 3.0, 1),
@@ -9430,6 +9434,15 @@ mod tests {
         assert_eq!(bend_rescale(5462, 2), 1, "deeper bends clamp down");
         // -4 st with R=8: quarter deflection = 8192 - round(4/8*8191) = 4097.
         assert_eq!(bend_rescale(5462, 8), 4097, "negative depth preserved");
+        // The user-visible ceiling: audible depth is min(|st|, range), and
+        // roll space itself ends at ±12 st. (Z-drawn curves are not on this
+        // ladder: see v167_curve_hosted_full_range.)
+        let st = crate::midipat::st_to_bend;
+        assert_eq!(bend_rescale(st(12.0), 12), 16383, "range 12: wheel top = plugin full");
+        assert_eq!(bend_rescale(st(-12.0), 12), 1, "range 12: wheel bottom = plugin floor");
+        assert_eq!(bend_rescale(st(6.0), 12), 12288, "range 12: +6 st is half deflection");
+        assert_eq!(bend_rescale(st(12.0), 2), 16383, "range 2: wheel saturates");
+        assert_eq!(st(13.0), st(12.0), "roll space ends at ±12 st");
     }
 
     #[test]
@@ -9814,6 +9827,16 @@ mod tests {
             .expect("v66 fixture opens");
         let e = &load.entry;
         let rt = rt(e);
+        // Fresh instance, before any block: the legacy program/level prefix
+        // parses and nothing has been observed. Read later, a wrong start
+        // could be hidden by the events below.
+        let fresh = rt.save_state().expect("fixture state save");
+        assert_eq!(v66_state(&fresh), Some(0), "program/level prefix intact");
+        assert_eq!(
+            v165_midi_state(&fresh),
+            Some([0i32; 13]),
+            "fresh instance has observed nothing"
+        );
         let inp = vec![0.0f32; VST_BLOCK];
         let mut outp = vec![0.0f32; VST_BLOCK];
         // Block 0: bare process — the v103 wire's eager ch0 RPN0 burst
@@ -10234,6 +10257,9 @@ mod tests {
     #[test]
     fn v227_retry_budget_counts_drops() {
         let mut r = V227Rig::open();
+        // Read before the first block: any uncontended block resets it.
+        let retries = unsafe { &*r.rt().state.get() }.midi_retries;
+        assert_eq!(retries, 0, "v227: a fresh entry has its whole retry budget");
         r.block();
         let init = r.observe();
         let hold_e = r.load.entry.clone();
