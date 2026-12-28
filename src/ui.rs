@@ -97695,6 +97695,8 @@ mod tests {
                 t0.duration_since(t_start).as_secs_f64() * 1e3,
             ));
         }
+        // Count a freeze that is still going on when the run ends.
+        gaps.push((last_change.elapsed().as_secs_f64() * 1e3, secs * 1e3));
         stop.store(true, A::Relaxed);
         prod.join().unwrap();
         // Warm-up exclusion: the first 3 s (cold start, first quanta).
