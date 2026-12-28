@@ -19,8 +19,12 @@
 //            spectral envelope at the same frequencies up to 4 kHz, overall
 //            level removed: small = same vowel. The `scale` lines say what a
 //            figure is worth.
+use slooper::arrange::Clip;
+use slooper::audio::bent_note::BentNote;
 use slooper::audio::{stage_edo_probe, EdoRes};
-use slooper::midipat::{NBPt, NoteBend};
+use slooper::hosttransport::HostTransport;
+use slooper::midipat::{NBPt, Note, NoteBend, Pattern};
+use slooper::tempo::TickCtx;
 use slooper::vsthost::{open, StageEntry, VstKind};
 use std::f64::consts::TAU;
 use std::path::Path;
@@ -450,9 +454,17 @@ fn main() {
     let pos = tape_pos(LEN, &st);
     drain(&*e);
     let src = play(&*e, key, pos[LEN] as usize, pos[LEN] as usize + 64, &[]);
+    // Tape is slooper's own renderer. LEN is 7,680 ticks at 120 BPM.
+    let mut pat = Pattern::new(120);
+    pat.len_ticks = 7_680;
+    pat.notes = vec![Note { ch: 0, note: key, vel: 100, press: 0, start: 0, len: 7_680, bend: Some(0) }];
+    pat.note_bends = vec![nb.clone()];
     let t = Instant::now();
-    let taped: Vec<f32> = (0..LEN).map(|i| sinc(&src, pos[i], (-st(i) / 12.0).exp2().min(1.0)) as f32).collect();
-    println!("shift cost per second of note: {method} {g_ms:.1} ms, tape {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / (LEN / SR) as f64);
+    let note = BentNote::new(&pat, &Clip::new(0, 0), 0, SR as u32, TickCtx::legacy()).expect("the clip plays it");
+    let mut taped = note.render(&*e, &HostTransport::idle()).expect("the plugin crashed");
+    let tape_ms = t.elapsed().as_secs_f64() * 1e3 / (LEN / SR) as f64;
+    println!("cost per second of note: {method} {g_ms:.1} ms, tape {tape_ms:.1} ms with its plugin render, {:.2} s of release", (taped.len() - LEN) as f64 / SR as f64);
+    taped.resize(LEN, 0.0);
 
     // The same curve as slooper sends it before the design: kind 7 -> wheel.
     let (mut res, mut raw, mut last) = (EdoRes::default(), Vec::new(), i16::MIN);
