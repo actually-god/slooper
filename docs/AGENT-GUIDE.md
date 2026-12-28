@@ -17,7 +17,7 @@ root `AGENTS.md` file — if your tooling requires one, point it at
   metronome-defined bar grid; asset-rack drag & drop; additive child lanes;
   audio takes **and MIDI takes (MREC)** → asset + auto-placed clip; clip
   edge trimming (cut / silent extension); a full piano-roll editor;
-  per-track **synths** (bundled recorded grand piano, sampler script, scanned VSTi);
+  per-track **synths** (bundled modelled piano, sampler script, scanned VSTi);
   one **mixer chain** per track mixing runtime-compiled Rust effect scripts
   with binary **VST2/VST3 plugins**; group editing + clipboard;
   metronome-based quantize/trim; `.slooper` project files; MIDI + keyboard
