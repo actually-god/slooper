@@ -109,7 +109,6 @@ ui::tests::v67_preset_report_status_echo
 ui::tests::v680_dialogs_swallow_transport_keys
 ui::tests::v76_rack_ops_echo
 ui::tests::v77_delete_exact_file
-ui::tests::v77_preset_bar_parity
 ui::tests::v780_roll_grid_dense_steps_stay_bounded
 ui::tests::v82_params_filter_echo_and_empty_state
 ui::tests::v950_roll_rmb_never_acts_through_velocity_lane_or_ruler
