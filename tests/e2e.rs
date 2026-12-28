@@ -1506,14 +1506,13 @@ fn e2e_selected_loop_monitoring() {
 
 // ------------------------------------------------------------------- vst ---
 
-/// VST inserts on the export path. A constant burst on a track carrying a
-/// real reverb plugin must produce a tail after the clip end — exactly where
+/// VST inserts on the offline track render. A constant burst on a track
+/// carrying a real reverb plugin must produce a tail after the clip end — exactly where
 /// the same render without the insert is silent — proving the private-copy
 /// render path opens, processes, and parameterises real VST2/VST3 binaries.
 /// Skips itself when no plugin is installed (CI).
 #[test]
 fn e2e_vst_insert_export() {
-    use slooper::audio_io::ExportFormat;
     use slooper::vsthost::{open, VstKind};
     let home = std::env::var("HOME").unwrap_or_default();
     let plugin = [
@@ -1544,40 +1543,31 @@ fn e2e_vst_insert_export() {
         len: 16_000,
     });
 
-    let dir = std::env::temp_dir().join(format!("slooper-e2e-vst-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let export = |name: &str| {
-        b.cmd(Cmd::ExportTrack {
-            i: 0,
-            path: dir.join(name),
-            fmt: ExportFormat::Wav,
-        });
-        let got = wait_for(
-            &b,
-            |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
-            Duration::from_secs(5),
-        );
-        assert!(got.is_some(), "no export Notice ({name})");
-        slooper::audio_io::decode_to_mono(&dir.join(format!("{name}.wav")), sr)
-            .expect("exported wav decodes")
+    // `render_track` reads the engine directly, past the command queue: wait
+    // until the manager has applied each change before rendering.
+    wait_until(
+        || b.engine.proj_len() == 16_000, // stored after assets + arrangement
+        Duration::from_secs(5),
+        "SetProject applied",
+    );
+    let set_chain = |chain: TrackFx| {
+        let g = b.engine.fx_gen();
+        b.cmd(Cmd::SetTrackEffects { i: 0, chain });
+        wait_until(|| b.engine.fx_gen() > g, Duration::from_secs(5), "SetTrackEffects applied");
     };
+    let render = || b.engine.render_track(0).expect("track 0 has a clip");
 
-    let dry = export("dry");
+    let dry = render();
     let energy = |x: &[f32]| x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     assert!(energy(&dry[8_000..]) < 1e-9, "dry tail must be silence");
 
-    // Attach the reverb (same open path the UI uses) and export again.
+    // Attach the reverb (same open path the UI uses) and render again.
     let load = open(&plugin, kind, sr, None).expect("open reverb plugin");
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx {
-            slots: Arc::new(vec![FxSlot::vst(load.entry.clone())]),
-        },
+    set_chain(TrackFx {
+        slots: Arc::new(vec![FxSlot::vst(load.entry.clone())]),
     });
-    // Same command queue: the export below necessarily runs after the swap.
 
-    let wet = export("wet");
+    let wet = render();
     assert!(wet.iter().all(|v| v.is_finite()), "non-finite samples");
     assert!(energy(&wet[..4_000]) > 1e-4, "wet body must carry audio");
     assert!(
@@ -1585,13 +1575,10 @@ fn e2e_vst_insert_export() {
         "reverb insert must leave a tail where the dry render is silent"
     );
 
-    // Removing the insert restores the dry export.
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx::default(),
-    });
+    // Removing the insert restores the dry render.
+    set_chain(TrackFx::default());
     drop(load);
-    let back = export("back");
+    let back = render();
     assert!(
         energy(&back[8_000..]) < 1e-9,
         "tail gone after removing insert"
@@ -1602,7 +1589,6 @@ fn e2e_vst_insert_export() {
         arr: Arc::new(Arrangement::new()),
         len: 4_800,
     });
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ------------------------------------------------------------- midi sustain --
@@ -2630,15 +2616,14 @@ fn e2e_sidechain_ducks_target_track() {
 
 // --------------------------------------------- native-suite tier 2 live --
 
-/// Native-suite tier 2: the four new bundled synths (tri_osc, pluck, fm,
-/// granular) and the new Convolver must work through the exact public
-/// command queue the UI uses. Synths come from the SEEDED user folder
+/// Native-suite tier 2: the Convolver must work through the exact public
+/// command queue the UI uses. tri_osc comes from the SEEDED user folder
 /// (same registry path every other e2e uses); the convolver from the
 /// repo's `effects/` — the identical source that gets embedded and
-/// seeded. Proof has two halves: (a) each synth carries a sustained note
-/// through the production preview bounce, (b) tri_osc + Convolver on the
-/// live RT thread produce audio at the master out while the transport
-/// runs — real dlopen of the scripted cdylib, real process() per block.
+/// seeded. tri_osc + Convolver on the live RT thread must produce audio at
+/// the master out while the transport runs — real dlopen of the scripted
+/// cdylib, real process() per block. The tier's synths each have their own
+/// sound check in `synth::tests::all_bundled_synths_render_sound`.
 #[test]
 fn e2e_tier2_new_bundled_plugins_live() {
     let Some((_g, b, _client_name, sr)) = e2e_backend() else {
@@ -2649,65 +2634,18 @@ fn e2e_tier2_new_bundled_plugins_live() {
     let ring = cap.ring.clone();
     let widx = cap.widx.clone();
 
-    // A real CONSTANT-ENERGY asset. Granular maps note number to a
-    // playhead position (and scan drifts it), so the buffer must carry
-    // energy EVERYWHERE: a sine leaves zero-crossing neighborhoods where
-    // 40 ms grains genuinely render silence (measured body = 0). Noise
-    // with a tonal carrier is what a granular source really is.
-    let n = (sr as usize) * 2;
-    let sample: Arc<[f32]> = Arc::from(
-        (0..n)
-            .map(|i| {
-                let t = i as f32 / sr as f32;
-                let tone = (2.0 * std::f32::consts::PI * 220.0 * t).sin();
-                // deterministic "noise" (integer-multiply LCG, no rand dep)
-                let h = (i as u32).wrapping_mul(2654435761);
-                let noise = (h as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                (tone * 0.5 + noise * 0.5) * 0.5
-            })
-            .collect::<Vec<f32>>(),
-    );
+    // The clip's audio is silent: only the MIDI pattern can sound.
+    let sample: Arc<[f32]> = Arc::from(vec![0.0f32; (sr as usize) * 2]);
     let mut arr = Arrangement::new();
     arr.insert(0, 0, Clip::new(0, 0));
     b.cmd(Cmd::SetProject {
-        assets: Arc::new(vec![sample.clone()]),
+        assets: Arc::new(vec![sample]),
         arr: arr.into(),
         len: (sr as u64) * 4,
     });
 
-    // (a) every tier-2 synth carries a held note through the UI preview path.
     let sreg = slooper::synth::Registry::open(slooper::synth::default_dir());
-    for name in ["tri_osc", "pluck", "fm", "granular"] {
-        let inst = sreg
-            .create_instance(name, sr as f64, &[])
-            .unwrap_or_else(|| panic!("{name}: bundled synth must compile and load"));
-        let sg = b.engine.synths_gen();
-        b.cmd(Cmd::SetTrackSynth {
-            i: 0,
-            synth: Some(Arc::new(slooper::audio::SynthHandle::Script(inst))),
-        });
-        wait_until(
-            || b.engine.synths_gen() > sg,
-            Duration::from_secs(2),
-            "SetTrackSynth applied (manager tick)",
-        );
-        let mut ev = vec![
-            (0u64, 3u8, 0u8, 57u8, 110u8),
-            ((sr as u64) * 3 / 2, 0, 0, 57, 0),
-        ];
-        let buf = b
-            .engine
-            .bounce_track_preview(0, &mut ev, (sr as usize) * 3)
-            .unwrap_or_else(|| panic!("{name}: preview bounce"));
-        assert!(buf.iter().all(|v| v.is_finite()), "{name}: non-finite");
-        let body = rms(&buf[(sr as usize) / 2..(sr as usize) / 2 + sr as usize / 4]);
-        assert!(
-            body > 1e-3,
-            "{name}: held note must carry audio at 0.5 s (rms {body})"
-        );
-    }
-
-    // (b) convolver on the live RT thread: tri_osc through the scripted
+    // Convolver on the live RT thread: tri_osc through the scripted
     // insert, notes firing, master out non-silent while PLAYING.
     let mut freg = slooper::fx::Registry::open(
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("effects"),

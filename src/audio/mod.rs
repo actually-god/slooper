@@ -623,28 +623,6 @@ pub enum Cmd {
     /// Set the fallback synth (bundled piano) used by tracks with no
     /// explicit binding.
     SetDefaultSynth(Option<Arc<SynthHandle>>),
-    /// Write a track's rendered contribution (all its lanes, engine-rate
-    /// mixdown of the current project) to `path` in format `fmt`. Runs on
-    /// the manager thread; a Notice/Error event reports the outcome.
-    ExportTrack {
-        i: usize,
-        path: std::path::PathBuf,
-        fmt: crate::audio_io::ExportFormat,
-    },
-    /// Render and write the whole project (every sounding track, all lanes,
-    /// mixer trims, pans and effects) to `path`.
-    ExportProject {
-        path: std::path::PathBuf,
-        fmt: crate::audio_io::ExportFormat,
-    },
-    /// Render and write ONLY the listed clips — `(track, lane, clip index)`
-    /// into the current arrangement snapshot — time-aligned so the first
-    /// clip starts at sample 0. Selected tracks need not be sounding.
-    ExportSelection {
-        path: std::path::PathBuf,
-        fmt: crate::audio_io::ExportFormat,
-        items: Vec<(usize, usize, usize)>,
-    },
     /// The GUI replaced track `i`'s effect chain (order = audio order). The
     /// slots hold refcounted effect instances created on the GUI thread; the
     /// audio thread picks the new table up on the next cycle without locking.
@@ -813,8 +791,7 @@ pub enum Evt {
     /// labels — this exact list is what `Cmd::SetMidiInputs` accepts back).
     /// Never sent on Linux; the JACK path reports `Evt::MidiSources`.
     MidiInputs(Vec<String>),
-    /// A non-error status message worth showing in the top bar (e.g. a
-    /// finished export).
+    /// A non-error status message worth showing in the top bar.
     Notice(String),
     /// v1294: a top-bar message about one track. It reads `lead`, then the
     /// track's label (the GUI owns the names), then `rest`.
@@ -1633,9 +1610,9 @@ pub struct Engine {
     audio_activity: AtomicU64,
     /// v38 R1: piano-roll AUDITION voice pool (see `play_audition`). Each
     /// voice stages `(relative sample, kind, ch, d1, d2)` events through a
-    /// track's LIVE synth + chain — the offline `bounce_track_preview`
-    /// path re-instantiated the plugin per click (lag, lost clicks, and
-    /// the leaked-instance churn behind "the roll kills the app after a
+    /// track's LIVE synth + chain — an offline bounce per click
+    /// re-instantiated the plugin (lag, lost clicks, and the
+    /// leaked-instance churn behind "the roll kills the app after a
     /// while"). Interactive auditions NEVER instantiate plugins anymore.
     aud_voices: std::sync::Mutex<Arc<Vec<AudVoiceReq>>>,
     aud_vid: AtomicU64,
@@ -2935,15 +2912,6 @@ impl Engine {
         }
     }
 
-    /// The synth a track actually renders through (binding, else default).
-    fn synth_for(&self, t: usize) -> Option<Arc<SynthHandle>> {
-        self.synths()
-            .get(t)
-            .cloned()
-            .flatten()
-            .or_else(|| self.default_synth())
-    }
-
     pub fn set_sample_rate(&self, sr: u32) {
         self.sample_rate.store(sr, Ordering::Relaxed);
         let assets = self.assets();
@@ -3249,33 +3217,6 @@ impl Engine {
         let mut project = self.published_offline_project();
         project.len = len as u64;
         self.offline_render(project).render_tracks(only)
-    }
-
-    /// Render staged MIDI events through a track's instrument AND its full
-    /// mixer chain — the piano roll's "preview through this track" voice,
-    /// so auditioning hears the same synth + effects the clip will play
-    /// through. Mono; the gain law mirrors the live order (track gain into
-    /// the chain; fader/pan belong to the mix, not the audition).
-    pub fn bounce_track_preview(
-        &self,
-        t: usize,
-        ev: &mut [(u64, u8, u8, u8, u8)],
-        len: usize,
-    ) -> Option<Vec<f32>> {
-        let h = self.synth_for(t)?;
-        let sr = self.sample_rate().max(1);
-        let n = len.max(1);
-        let mut buf = vec![0.0f32; n];
-        render_midi_any(&h, ev, 0, n, &mut buf, sr, &offline_host_tp(self, sr, 0));
-        let tamp = self.loop_vol(t) * self.loop_gain(t);
-        if (tamp - 1.0).abs() > f32::EPSILON {
-            for x in buf.iter_mut() {
-                *x *= tamp;
-            }
-        }
-        let chain = self.fx.lock().unwrap()[t].clone();
-        run_chain_over(&chain, sr, &mut buf, &offline_sync(self, sr, 0), &[], &[]);
-        Some(buf)
     }
 
     /// Render ONLY the listed clips from the engine's current project.
@@ -4397,9 +4338,8 @@ fn pump_live_takes(engine: &Engine, tx: &EvtTx, sent: &mut [(u64, u64); MAX_LOOP
 }
 
 /// Backend-neutral manager-thread contract (WINDOWS-PORT W5): drains the
-/// GUI command queue, dispatches engine state, claims finished takes,
-/// serves exports, and polls the backend's idle tick. THE loop body is
-/// identical for every OS — anything device-specific lives behind
+/// GUI command queue, dispatches engine state, claims finished takes, and
+/// polls the backend's idle tick. THE loop body is identical for every OS — anything device-specific lives behind
 /// [`ManagerBackend`], never in a copy of this loop. Exits on
 /// `Cmd::Quit`/channel loss (`ManagerExit::Quit`) or `Cmd::SwitchBackend`
 /// (`ManagerExit::Switch`, W12g); the caller then runs backend teardown
@@ -4492,73 +4432,6 @@ fn manager_loop(
                 engine.set_track_synth(i.min(MAX_LOOPS - 1), synth)
             }
             Ok(Cmd::SetDefaultSynth(s)) => engine.set_default_synth(s),
-            Ok(Cmd::ExportTrack { i, path, fmt }) => {
-                let i = i.min(MAX_LOOPS - 1);
-                match engine.render_track(i) {
-                    Some(samples) => {
-                        match crate::audio_io::export(&path, sample_rate, &samples, fmt) {
-                            Ok(()) => {
-                                let _ = evt_tx.send(Evt::TrackNotice {
-                                    lead: "exported ",
-                                    track: i,
-                                    rest: format!(" ({} samples) → {}", samples.len(), path.display()),
-                                });
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(Evt::Error(format!("export: {e}")));
-                            }
-                        }
-                    }
-                    None => {
-                        let _ = evt_tx.send(Evt::TrackNotice {
-                            lead: "export: ",
-                            track: i,
-                            rest: " has no placed clips".into(),
-                        });
-                    }
-                }
-            }
-            Ok(Cmd::ExportProject { path, fmt }) => match engine.render_project() {
-                Some(samples) => match crate::audio_io::export(&path, sample_rate, &samples, fmt) {
-                    Ok(()) => {
-                        let _ = evt_tx.send(Evt::Notice(format!(
-                            "exported project ({} samples) → {}",
-                            samples.len(),
-                            path.display()
-                        )));
-                    }
-                    Err(e) => {
-                        let _ = evt_tx.send(Evt::Error(format!("export: {e}")));
-                    }
-                },
-                None => {
-                    let _ = evt_tx.send(Evt::Error("export: no clips placed in any track".into()));
-                }
-            },
-            Ok(Cmd::ExportSelection { path, fmt, items }) => {
-                match engine.render_selection(&items) {
-                    Some((_from, samples)) => {
-                        match crate::audio_io::export(&path, sample_rate, &samples, fmt) {
-                            Ok(()) => {
-                                let _ = evt_tx.send(Evt::Notice(format!(
-                                    "exported selection of {} clip(s) ({} samples) → {}",
-                                    items.len(),
-                                    samples.len(),
-                                    path.display()
-                                )));
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(Evt::Error(format!("export: {e}")));
-                            }
-                        }
-                    }
-                    None => {
-                        let _ = evt_tx.send(Evt::Error(
-                            "export: nothing to export (empty selection?)".into(),
-                        ));
-                    }
-                }
-            }
             Ok(Cmd::SetTrackEffects { i, chain }) => {
                 engine.set_track_fx(i.min(MAX_LOOPS - 1), chain);
             }
@@ -4807,10 +4680,6 @@ pub fn spawn_synth_copy(h: &SynthHandle, sr: u32) -> Option<Arc<SynthHandle>> {
 /// as "transport running"; `pos0` is where `buf[0]` sits on the timeline
 /// (per-clip passes are fed the clip's own start, whole-project renders 0).
 /// Scripts self-advance between pushes, so one push covers the whole pass.
-fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
-    render_sync(engine.tempo_map().as_deref(), sr, engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed), pos0)
-}
-
 fn render_sync(map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
     if let Some(m) = map.filter(|m| m.len() > 1 && m.sample_rate() == sr) {
         let (mb, bq, pq) = m.sync_at(pos0.max(0) as u64);
@@ -4827,15 +4696,8 @@ fn render_sync(map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats
 }
 
 /// v520 (card t_d2de8ad2): the hosted-plugin transport for an offline pass
-/// whose first sample sits at timeline `pos0` — [`offline_sync`] widened
+/// whose first sample sits at timeline `pos` — [`render_sync`] widened
 /// with the exact signature / bar edge from the tempo map (same map gate).
-fn offline_host_tp(engine: &Engine, sr: u32, pos0: i64) -> crate::vsthost::HostTransport {
-    render_host_transport(
-        engine.tempo_map().as_deref(), sr,
-        engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed), pos0,
-    )
-}
-
 fn render_host_transport(
     map: Option<&crate::tempo::CompiledMap>, sr: u32, bpm: u32, beats: u32, pos: i64,
 ) -> crate::vsthost::HostTransport {
@@ -10392,6 +10254,23 @@ impl Proc {
             self.engine.audio_activity.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+// Test-only: the live engine's sync and transport for an offline pass (renders
+// use `OfflineRender::sync` / `host_transport`). Kept down here because the
+// source pins read everything above the first top-level test attribute as
+// production code.
+#[cfg(test)]
+fn offline_sync(engine: &Engine, sr: u32, pos0: i64) -> crate::fx::SyncInfoV1 {
+    render_sync(engine.tempo_map().as_deref(), sr, engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed), pos0)
+}
+
+#[cfg(test)]
+fn offline_host_tp(engine: &Engine, sr: u32, pos0: i64) -> crate::vsthost::HostTransport {
+    render_host_transport(
+        engine.tempo_map().as_deref(), sr,
+        engine.metro_bpm.load(Ordering::Relaxed), engine.metro_num.load(Ordering::Relaxed), pos0,
+    )
 }
 
 #[cfg(test)]
