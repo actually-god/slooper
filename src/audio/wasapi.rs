@@ -44,12 +44,12 @@ use std::sync::Arc;
 
 use midir::{MidiInput, MidiInputConnection, MidiOutput};
 
-use windows::core::{w, BSTR, GUID, PCWSTR};
+use windows::core::{w, Owned, BSTR, GUID, PCWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_FAILED, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
-    IMMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
+    IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
     WAVEFORMATEXTENSIBLE,
 };
@@ -72,10 +72,6 @@ use super::*;
 /// feature set exports).
 const KSSUBTYPE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00AA_0038_9B71);
 const KSSUBTYPE_PCM: GUID = GUID::from_u128(0x0000_0001_0000_0010_8000_00AA_0038_9B71);
-/// `CLSID_MMDeviceEnumerator` from mmdeviceapi.h — windows-rs generates no
-/// CLSIDs for plain COM classes, so it is pinned here (verified against
-/// the SDK header).
-const CLSID_MMDEVICE_ENUMERATOR: GUID = GUID::from_u128(0xbc14880d_95a3_4c1c_a2f6_6cf308c8d50d);
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
@@ -132,11 +128,12 @@ impl Sample {
     }
 }
 
-/// Owned copy of the device mix format. `Initialize` gets a pointer to the
-/// inner `WAVEFORMATEX` copy (never to a freed CoTaskMem block).
+/// Owned copy of the device mix format. `Initialize` gets a pointer to this
+/// copy (never to a freed CoTaskMem block). It must be the whole
+/// `WAVEFORMATEXTENSIBLE`: Windows reads `cbSize` bytes past the base struct.
 #[derive(Clone, Copy)]
 struct Mix {
-    fmt: WAVEFORMATEX,
+    fmt: WAVEFORMATEXTENSIBLE,
     sub: GUID,
     sample: Sample,
     ch: u16,
@@ -171,16 +168,21 @@ fn mix_of(client: &IAudioClient) -> Result<Mix, String> {
         let cb = plain.cbSize;
         let is_ext = tag == WAVE_FORMAT_EXTENSIBLE && cb >= 22;
         let mut m = Mix {
-            fmt: plain,
+            fmt: WAVEFORMATEXTENSIBLE {
+                Format: plain,
+                ..Default::default()
+            },
             sub: KSSUBTYPE_FLOAT,
             sample: Sample::F32,
             ch: chn.max(1),
             sr: rate,
         };
         if is_ext {
-            let ext = *(raw as *const WAVEFORMATEXTENSIBLE);
-            m.sub = ext.SubFormat;
+            m.fmt = *(raw as *const WAVEFORMATEXTENSIBLE);
+            m.sub = m.fmt.SubFormat;
         }
+        // Never promise more trailing bytes than this copy holds.
+        m.fmt.Format.cbSize = if is_ext { 22 } else { 0 };
         CoTaskMemFree(Some(raw as *const core::ffi::c_void));
         if bal != 0
             && (bal as usize) != m.ch as usize * sample_of_bits(bits).map(sample_bytes).unwrap_or(0)
@@ -248,6 +250,11 @@ fn friendly_name(dev: &IMMDevice, id: &str) -> String {
         }
     }
     id.to_string()
+}
+
+/// The root of every endpoint lookup. COM must be initialized.
+fn device_enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
 }
 
 /// Enumerate ACTIVE endpoints of one flow with parsed mix formats.
@@ -338,7 +345,8 @@ struct Stream {
     client: IAudioClient,
     mix: Mix,
     ring: usize,
-    ev: HANDLE,
+    /// Closed on drop, after the client that signals it (field order).
+    ev: Owned<HANDLE>,
 }
 
 fn open_stream(en: &IMMDeviceEnumerator, id: &str) -> Result<Stream, String> {
@@ -347,7 +355,7 @@ fn open_stream(en: &IMMDeviceEnumerator, id: &str) -> Result<Stream, String> {
     let client = unsafe { dev.Activate::<IAudioClient>(CLSCTX_ALL, None) }
         .map_err(|e| format!("activate: {e}"))?;
     let mix = mix_of(&client)?;
-    let ev = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
+    let ev = unsafe { CreateEventW(None, false, false, PCWSTR::null()).map(|h| Owned::new(h)) }
         .map_err(|e| format!("CreateEventW: {e}"))?;
     // Shared mode, event callback, driver-chosen buffer/period (0,0): the
     // canonical cpal/MSDN activation for a latency-insensitive DAW clock.
@@ -359,12 +367,12 @@ fn open_stream(en: &IMMDeviceEnumerator, id: &str) -> Result<Stream, String> {
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                 0,
                 0,
-                &fmt as *const WAVEFORMATEX,
+                (&raw const fmt).cast::<WAVEFORMATEX>(),
                 None,
             )
             .map_err(|e| format!("Initialize: {e}"))?;
         client
-            .SetEventHandle(ev)
+            .SetEventHandle(*ev)
             .map_err(|e| format!("SetEventHandle: {e}"))?;
     }
     let ring = unsafe { client.GetBufferSize() }.unwrap_or(1024) as usize;
@@ -468,12 +476,10 @@ fn from_f32(v: f32, s: Sample, dst: &mut [u8]) {
 /// rings feeding each slot's input plane.
 struct CapStream {
     id: String,
-    /// Liveness anchor: the capture service is only valid while its
-    /// audio client lives; never called through.
-    #[allow(dead_code)]
+    /// Keeps the capture service alive; the RT thread starts it.
     client: SendIf<IAudioClient>,
     svc: SendIf<IAudioCaptureClient>,
-    ev: SendIf<HANDLE>,
+    ev: SendIf<Owned<HANDLE>>,
     mix: Mix,
     slots: Vec<(usize, usize)>,
     /// Scratch: one frame-major deinterleave block + one channel column.
@@ -593,7 +599,7 @@ struct RtCfg {
     stop: SendIf<HANDLE>,
     render: SendIf<IAudioClient>,
     render_svc: SendIf<IAudioRenderClient>,
-    render_ev: SendIf<HANDLE>,
+    render_ev: SendIf<Owned<HANDLE>>,
     render_mix: Mix,
     /// (slot, channel) on the render endpoint.
     render_slots: Vec<(usize, usize)>,
@@ -616,6 +622,19 @@ struct RtCfg {
 
 impl RtCfg {
     fn run(mut self) {
+        self.serve();
+        // Every exit lands here, including a start that failed half way.
+        // Stopping a client that never started is a harmless no-op.
+        unsafe {
+            let _ = self.render.0.Stop();
+            for c in &self.capture {
+                let _ = c.client.0.Stop();
+            }
+        }
+    }
+
+    /// Start the streams, then serve blocks until the stop event or a fault.
+    fn serve(&mut self) {
         // W12a: RT scheduling for this thread's whole life (reverted on
         // drop — no exit path, including the `break`s below, skips it).
         let _boost = boost_rt_thread();
@@ -623,9 +642,24 @@ impl RtCfg {
         // W12b: per-cycle scratch — the drained events' WinMM µs stamps,
         // positionally paired with `evs` (both reused, no RT allocation).
         let mut midi_ts: Vec<u64> = Vec::new();
+        // An initialized client is silent and never signals its event until
+        // it is started: inputs first, then the render clock.
+        let started = self
+            .capture
+            .iter()
+            .try_for_each(|c| unsafe { c.client.0.Start() })
+            .and_then(|()| unsafe { self.render.0.Start() });
+        if let Err(e) = started {
+            let f = rt_fault(e);
+            self.fault.store(f.code, Ordering::SeqCst);
+            let _ = self
+                .tx
+                .try_send(Evt::Error(format!("WASAPI stream did not start: {}", f.msg)));
+            return;
+        }
         loop {
-            let mut handles: Vec<HANDLE> = vec![self.stop.0, self.render_ev.0];
-            handles.extend(self.capture.iter().map(|c| c.ev.0));
+            let mut handles: Vec<HANDLE> = vec![self.stop.0, *self.render_ev.0];
+            handles.extend(self.capture.iter().map(|c| *c.ev.0));
             let got = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
             if got == WAIT_FAILED {
                 // A handle we own died — count it as device loss. MUST be
@@ -661,9 +695,6 @@ impl RtCfg {
                     }
                 }
             }
-        }
-        unsafe {
-            let _ = self.render.0.Stop();
         }
     }
 
@@ -770,10 +801,7 @@ pub fn run(
         return ManagerExit::Quit;
     }
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let en = unsafe {
-        CoCreateInstance::<_, IMMDeviceEnumerator>(&CLSID_MMDEVICE_ENUMERATOR, None, CLSCTX_ALL)
-    };
-    let Ok(en) = en else {
+    let Ok(en) = device_enumerator() else {
         let _ = evt_tx.send(Evt::Unavailable(
             "No WASAPI device enumerator (COM failure)".into(),
         ));
@@ -1192,9 +1220,6 @@ impl ManagerBackend for WasapiSession {
         let rsvc = unsafe { rstream.client.GetService::<IAudioRenderClient>() };
         let Ok(rsvc) = rsvc else {
             let _ = tx.try_send(Evt::Error("render GetService failed".into()));
-            unsafe {
-                let _ = CloseHandle(rstream.ev);
-            }
             return;
         };
 
@@ -1276,14 +1301,6 @@ impl ManagerBackend for WasapiSession {
         let stop_ev = unsafe { CreateEventW(None, true, false, PCWSTR::null()) };
         let Ok(stop_ev) = stop_ev else {
             let _ = tx.try_send(Evt::Error("CreateEventW(stop) failed".into()));
-            for c in cap_streams {
-                unsafe {
-                    let _ = CloseHandle(c.ev.0);
-                }
-            }
-            unsafe {
-                let _ = CloseHandle(rstream.ev);
-            }
             return;
         };
         self.rt_stop = Some(SendIf(stop_ev));
@@ -1318,6 +1335,9 @@ impl ManagerBackend for WasapiSession {
             sr: rstream.mix.sr,
             fault: self.fault.clone(),
         };
+        // Clear the slot BEFORE the thread exists: a stream that fails to
+        // start stores its fault at once, and `idle` must still see it.
+        self.fault.store(rt_recovery::FAULT_NONE, Ordering::SeqCst);
         self.rt = Some(
             std::thread::Builder::new()
                 .name("slooper-wasapi-rt".into())
@@ -1327,7 +1347,6 @@ impl ManagerBackend for WasapiSession {
         // W12a: arm recovery for the stream that just came up. The budget
         // is NOT touched here — recovery-initiated Applies must not refill
         // it (idle resets it only for a stream that SURVIVED).
-        self.fault.store(rt_recovery::FAULT_NONE, Ordering::SeqCst);
         self.last_patch = Some((ins.to_vec(), outs.to_vec()));
         self.rt_spawn = Some(std::time::Instant::now());
         self.engine.set_sample_rate(rstream.mix.sr);
@@ -1531,6 +1550,114 @@ mod v438_graph_tests {
         let labels = midi_out_labels().expect("WinMM output enumeration must work with zero devices");
         for (i, a) in labels.iter().enumerate() {
             assert!(!a.is_empty() && !labels[i + 1..].contains(a), "unique, non-empty: {a:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod v1870_stream_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The class id `run` creates must be registered on the machine: a wrong
+    /// one leaves every Windows install with no audio engine. Needs no sound
+    /// device, so it holds on headless runners too.
+    #[test]
+    fn v1870_device_enumerator_can_be_created() {
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let failure = device_enumerator().err();
+        if com_ok {
+            unsafe { CoUninitialize() }
+        }
+        assert!(failure.is_none(), "no WASAPI device enumerator: {failure:?}");
+    }
+
+    fn wait(mut ready: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if ready() {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Apply the first two inputs and outputs. `None` = no output device.
+    /// Otherwise (all applied, blocks served, playhead moved, blocks served
+    /// again after a second Apply replaced the running stream).
+    fn drive(backend: &Backend) -> Option<(bool, bool, bool, bool)> {
+        let mut ins: Vec<String> = Vec::new();
+        let mut outs: Vec<(String, u8)> = Vec::new();
+        wait(|| {
+            while let Ok(evt) = backend.evt_rx.try_recv() {
+                if let Evt::Ports { ins: found, outs: ports } = evt {
+                    ins = found.iter().take(2).map(|p| p.name.clone()).collect();
+                    outs = ports.iter().take(2).map(|p| (p.name.clone(), 3)).collect();
+                    return true;
+                }
+            }
+            false
+        });
+        if outs.is_empty() {
+            return None;
+        }
+        // Never route a live microphone to the speakers from a test.
+        backend.cmd(Cmd::SetMonitor(false));
+        let want = (ins.len(), outs.len());
+        let apply = || {
+            backend.cmd(Cmd::Apply { ins: ins.clone(), outs: outs.clone() });
+            wait(|| {
+                while let Ok(evt) = backend.evt_rx.try_recv() {
+                    match evt {
+                        Evt::Applied { ins, outs } => return (ins, outs) == want,
+                        Evt::Error(m) => eprintln!("error: {m}"),
+                        _ => {}
+                    }
+                }
+                false
+            })
+        };
+        let serves = || {
+            let from = backend.rt.blocks.load(Ordering::Relaxed);
+            wait(|| backend.rt.blocks.load(Ordering::Relaxed) > from + 4)
+        };
+        let applied = apply();
+        let served = serves();
+        backend.cmd(Cmd::PlayAll);
+        let moved = wait(|| backend.engine.pos() > 0);
+        backend.cmd(Cmd::StopAll);
+        let again = apply() && serves();
+        eprintln!("WASAPI-LIVE (inputs, outputs) = {want:?}");
+        Some((applied, served, moved, again))
+    }
+
+    /// Applying an output must actually run the stream: blocks get served and
+    /// the playhead moves. Silent (empty project). Skips on a machine with no
+    /// output device, e.g. a hosted CI runner.
+    #[test]
+    fn v1870_applied_output_serves_blocks() {
+        let saved = ["SLOOPER_NULL_AUDIO", "SLOOPER_AUDIO_BACKEND"].map(|k| (k, std::env::var_os(k)));
+        std::env::remove_var("SLOOPER_NULL_AUDIO");
+        std::env::set_var("SLOOPER_AUDIO_BACKEND", "wasapi");
+        let backend = Backend::start();
+        let outcome = drive(&backend);
+        drop(backend);
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        match outcome {
+            None => eprintln!("skipped: no output device"),
+            Some(got) => assert_eq!(
+                got,
+                (true, true, true, true),
+                "(all applied, served, playhead moved, served after re-apply)"
+            ),
         }
     }
 }

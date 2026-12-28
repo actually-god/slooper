@@ -5117,11 +5117,10 @@ fn stage_midi_events(
     // v42/MPE lanes: bends (kind 5, 14-bit split) and per-note AT (kind 4).
     // v167 (pbc-1): events inside an owned note curve's tick window are
     // SKIPPED — the drawn curve is the carrier there (materialized below as
-    // sample-accurate kind-7 events, full ±2400¢). The baked lane keeps
-    // carrying orphan segments and hand-imported bends, and `bake_bends`
-    // still writes it as the SMF-export/legacy shape.
+    // sample-accurate kind-7 events, full ±2400¢). The lane carries orphan
+    // segments and the recorded or imported wheel.
     let regs = pat.curve_regions();
-    for m in pat.bends.iter() {
+    for m in pat.lane_bends() {
         if crate::midipat::Pattern::in_curve_region(&regs, m.at) {
             continue;
         }
@@ -6058,7 +6057,7 @@ fn stage_track_events(
                 .get(cl.asset as usize)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            for m in pat.bends.iter() {
+            for m in pat.lane_bends() {
                 if crate::midipat::Pattern::in_curve_region(regs, m.at) {
                     continue;
                 }
@@ -15933,6 +15932,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
     include!("v1700_one_instrument_tests.rs");
+    include!("v1860_wheel_lane_tests.rs");
 }
 
 #[cfg(test)]
@@ -16417,17 +16417,46 @@ mod w12a_tests {
     #[test]
     fn w12a_fault_is_classified_at_every_error_exit() {
         let src = wasapi();
-        // render + capture arms each store the CLASSIFIED code...
+        // the start, render and capture exits each store the CLASSIFIED code...
         assert_eq!(
             src.matches("self.fault.store(f.code, Ordering::SeqCst);")
                 .count(),
-            2
+            3
         );
         // ...from the one-HRESULT classifier (exact call-site shape: a bare
         // substring check sabotage-PASSES vacuously — proven this session).
         assert!(src.contains("let code = if e.code() == AUDCLNT_E_DEVICE_INVALIDATED {"));
         // The RT config receives the shared fault slot (Arc clone, w9-style).
         assert_eq!(src.matches("fault: self.fault.clone(),").count(), 1);
+    }
+
+    /// v1870: an initialized client never signals its event until `Start`,
+    /// and a start that fails half way must be stopped and recoverable.
+    #[test]
+    fn v1870_streams_start_before_the_wait_and_stop_on_every_exit() {
+        let src: String = wasapi()
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let at = |needle: &str| {
+            assert_eq!(src.matches(needle).count(), 1, "want exactly one `{needle}`");
+            src.find(needle).unwrap()
+        };
+        // Inputs first, then the render clock, all before the first wait.
+        let capture = at("c.client.0.Start()");
+        let render = at("self.render.0.Start()");
+        assert!(capture < render && render < at("WaitForMultipleObjects(&handles"));
+        // Both stops sit in `run` after `serve` returns, so no exit skips them.
+        let serve = at("self.serve();");
+        let body_end = at("fn serve(&mut self)");
+        for stop in ["self.render.0.Stop()", "c.client.0.Stop()"] {
+            assert!((serve..body_end).contains(&at(stop)), "`{stop}` left `run`");
+        }
+        // A start failure can land before `spawn` even returns: clearing the
+        // slot after it would erase the fault and disable recovery.
+        let clear = at("self.fault.store(rt_recovery::FAULT_NONE, Ordering::SeqCst);");
+        assert!(clear < at(".spawn(move || cfg.run())"));
     }
 
     #[test]

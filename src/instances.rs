@@ -436,20 +436,6 @@ mod tests {
         .is_some());
     }
 
-    #[test]
-    fn v298_registry_pid_reuse_guard() {
-        // The recorded start time IS /proc/self/stat's starttime, so the
-        // self-probe must agree exactly (within clock rounding).
-        let t = self_start_ms().expect("self starttime readable");
-        assert!(pid_alive(std::process::id(), t));
-        // A start time far off (pid reuse) marks the entry stale even
-        // while the pid exists.
-        assert!(!pid_alive(std::process::id(), t.saturating_sub(10 * 60_000)));
-        assert!(!pid_alive(std::process::id(), t.saturating_add(10 * 60_000)));
-        // A recorded start of 0 means "never recorded" (corrupt entry):
-        // with a real starttime on file it can never match -> stale.
-        assert!(!pid_alive(std::process::id(), 0));
-    }
     // ---------------- v318 (IGRAPH-3, card t_d73a6666) ----------------
     //
     // Windows adaptation: sibling detection through the registry for the
@@ -486,13 +472,15 @@ mod tests {
 
     /// Liveness on the REAL OS probe (unix /proc, Windows OpenProcess):
     /// this very process is alive against its own start time, dead against
-    /// a start time minutes off (pid reuse), and an impossible pid is dead.
+    /// a start time minutes off (pid reuse) or never recorded (0), and an
+    /// impossible pid is dead.
     #[test]
     fn v318_pid_alive_probe_is_real_on_both_os() {
         let t = self_start_ms().expect("own start time readable on this OS");
         assert!(pid_alive(std::process::id(), t), "self is alive");
         assert!(!pid_alive(std::process::id(), t.saturating_sub(10 * 60_000)), "reused (older record)");
         assert!(!pid_alive(std::process::id(), t.saturating_add(10 * 60_000)), "reused (newer record)");
+        assert!(!pid_alive(std::process::id(), 0), "a start of 0 (never recorded) is dead");
         assert!(!pid_alive(0x7FFF_FFFE, t), "impossible pid is dead");
         // The recorded start of a live process is wall-clock-sane (after
         // 2020, not in the future): a mis-scaled FILETIME would fail this.

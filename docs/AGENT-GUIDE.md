@@ -91,8 +91,8 @@ src/            application source (Rust 2021 edition)
                   abort, loudly.
   synth.rs        scripted synth plugins (rust-script): ABI v1 + optional v2/v3
                 companion tables (bend; poly_at) + host
-                  vtable, global-Mutex compile cache, bundled piano (recorded
-                  physical model) + sampler seeded/updated-in-place in the
+                  vtable, global-Mutex compile cache, bundled piano (modelled
+                  strings, no samples) + sampler seeded/updated-in-place in the
                   synths folder (SLOOPER_SYNTHS_DIR override)
   synth_api.rs    the synth-script ABI contract — the ONE copy lives in
                   synths/ (compiled via #[path] + embedded via include_str!
@@ -651,7 +651,9 @@ so concurrent additions survive. Do not add new registrations or pin
   per-device `ChannelStrategy::Mpe` — zone 0 channel 1 is OMNI for
   non-MPE sources, zone 1+ own channels 2..16; expression rides the
   pattern lanes (per-note `press`, per-note `poly`, per-note channel
-  pitch-bend `bends`) and round-trips through SMF.
+  pitch-bend `bends`) and round-trips through SMF. `bends` is the recorded
+  wheel only; baked glides live in `glide_bends`, and playback reads both
+  through `Pattern::lane_bends`.
 - GL backend (v45, crash forensics attempt #4): `main()` forces
   `LIBGL_ALWAYS_SOFTWARE=1` (llvmpipe) by default — policy fn
   `gl_force_software`, pinned `v45_*` x3. WHY: Mesa 26.2.x `abort()`s the

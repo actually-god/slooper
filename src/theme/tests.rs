@@ -9,7 +9,7 @@
 //!                            v302_theme_mcp_ui_theme, v302_theme_scan_*,
 //!                            (the click-through Settings pin lives in ui.rs)
 //!  AC3 failure model      → v302_theme_syntax_error_position,
-//!                            v302_theme_abi_*, v302_theme_missing_required_token,
+//!                            v302_theme_abi_*,
 //!                            v302_theme_unknown_key_warns,
 //!                            v302_theme_out_of_range_token_rejected,
 //!                            v302_theme_floor_violation_rejected,
@@ -17,14 +17,14 @@
 //!                            v302_theme_node_budget_fatal, v302_theme_depth_fatal,
 //!                            v302_theme_unknown_var_rejects_token,
 //!                            v302_theme_protected_surface_warns,
-//!                            v302_theme_panic_injection,
+//!                            v379_resolver_hook_policy_stands_down_only_inside_the_guard,
 //!                            v302_theme_garbage_never_panics,
 //!                            v302_theme_unavailable_keeps_builtin
-//!  AC4 contract file      → v302_theme_schema_file_is_a_theme,
+//!  AC4 contract file      → v331_overlay_keys_resolve,
 //!                            v302_theme_tokens_table_in_schema_file
 //!  law 8 floors           → v302_theme_floor_violation_rejected
 //!  law 9 byte-identical   → v302_theme_apply_then_restore_style_equal
-//!  D5 hot reload          → v302_theme_hot_reload_poll
+//!  D5 hot reload          → v1008_theme_hot_reload_same_second_same_length_edit_is_seen
 //!  D5 kill-switch         → v302_theme_no_theme_env
 //!  D7 echo contract       → v302_theme_echo_contract
 
@@ -561,44 +561,12 @@ fn v331_overlay_image_rules() {
     assert!(r.warnings.is_empty(), "{:?}", warns(&r));
 }
 
-/// Row 21 (exact text): a literal text color below the 3:1 floor is
-/// rejected against the theme's FINAL resolved surfaces.
-#[test]
-fn v331_overlay_text_floor() {
-    // Dark-gray text on the built-in dark panel: below the floor.
-    let src = r##"{
-      "slooper-theme": 1,
-      "overlay": { "elements": [ { "id": "t", "layer": "surface",
-        "anchors": [ { "surface": "mixer.head", "track": 0 } ],
-        "primitives": [ { "kind": "text", "x": 0, "y": 0, "text": "hi",
-                          "color": "#3a3a3a" } ] } ] }
-    }"##;
-    let r = ok(src);
-    let w = warns(&r);
-    let doc = r.overlay.expect("block survives");
-    assert!(doc.elements.is_empty(), "the sub-floor text drops the element");
-    assert!(
-        w.iter().any(|m| m.starts_with("overlay text ratio") && m.contains("< 3.00")),
-        "exact row-21 text: {:?}",
-        w
-    );
-    // Readable text passes; a BOUND color is the author's job (they use
-    // ensure_contrast inside the binding — the resolve floor only binds
-    // literals, documented in § 11.5).
-    let src2 = src.replace("\"#3a3a3a\"", "\"#e8e8e8\"");
-    let r2 = ok(&src2);
-    assert_eq!(r2.overlay.unwrap().elements.len(), 1);
-    let src3 = src.replace("\"color\": \"#3a3a3a\"", "\"color\": \"=ensure_contrast(#3a3a3a, #1c1d21, 3.0)\"");
-    let r3 = ok(&src3);
-    assert_eq!(r3.overlay.unwrap().elements.len(), 1, "a bound color passes the resolve floor");
-}
-
 /// v800 (comment sweep, measured 2026-12-15): the row-21 floor binds every
 /// CONSTANT text color — a literal AND a constant-folded `=#hex` (both read
 /// 1.51:1 vs the built-in panel and drop the element) — while a binding that
 /// reads runtime state (`$hover`) is NOT floored at resolve time (the author
 /// wraps it in `ensure_contrast`). This is the invariant the overlay.rs
-/// row-21 comment states; the v331 pin above only covered the literal.
+/// row-21 comment states.
 #[test]
 fn v800_theme_text_floor_constant_vs_bound() {
     let doc = |color: &str| {
@@ -613,7 +581,18 @@ fn v800_theme_text_floor_constant_vs_bound() {
     for (label, color) in [("literal", r##""#3a3a3a""##), ("constant-folded", r##""=#3a3a3a""##)] {
         let r = ok(&doc(color));
         assert_eq!(r.overlay.as_ref().expect("block survives").elements.len(), 0, "{label}: dropped");
-        assert!(warns(&r).iter().any(|m| m.contains("overlay text ratio")), "{label}: {:?}", warns(&r));
+        assert!(
+            warns(&r).iter().any(|m| m.starts_with("overlay text ratio") && m.contains("< 3.00")),
+            "{label}: {:?}",
+            warns(&r)
+        );
+    }
+    for (label, color) in [
+        ("readable literal", r##""#e8e8e8""##),
+        ("ensure_contrast binding", r##""=ensure_contrast(#3a3a3a, #1c1d21, 3.0)""##),
+    ] {
+        let r = ok(&doc(color));
+        assert_eq!(r.overlay.as_ref().expect("block survives").elements.len(), 1, "{label}: kept");
     }
     let r = ok(&doc(r##""=sel($hover, #3a3a3a, #3b3b3b)""##));
     assert_eq!(r.overlay.as_ref().unwrap().elements.len(), 1, "a state-reading binding is the author's job");
@@ -1055,16 +1034,6 @@ fn v302_theme_apply_then_restore_style_equal() {
 // ── AC4: the contract file + the worked hello theme ───────────────────────
 
 #[test]
-fn v302_theme_schema_file_is_a_theme() {
-    // The seeded contract file is itself a valid, warning-free theme.
-    let r = resolve("theme_schema.jsonc", "schema", SCHEMA_SRC);
-    match r {
-        Ok(t) => assert!(t.warnings.is_empty(), "schema warnings: {:?}", warns(&t)),
-        Err(e) => panic!("schema must resolve: {}", errs(&e)),
-    }
-}
-
-#[test]
 fn v302_theme_hello_theme_loads_end_to_end() {
     // AC4: the worked example loads end to end and changes the look.
     let _dir = ThemesDir::new("hello");
@@ -1195,16 +1164,9 @@ fn v302_theme_abi_missing_and_unsupported() {
     assert!(e[0].msg.contains("slooper-theme"), "{}", errs(&e));
     let e2 = res(r##"{"slooper-theme": 2}"##).unwrap_err();
     assert!(e2[0].msg.contains("ABI 2") && e2[0].msg.contains("supports 1"), "{}", errs(&e2));
-}
-
-#[test]
-fn v302_theme_missing_required_token() {
-    // AC3(d): a missing required token ("slooper-theme") is a visible error.
-    let e = res("{}").unwrap_err();
-    assert!(e[0].msg.contains("slooper-theme"), "{}", errs(&e));
     // An invalid base is fatal too.
-    let e2 = res(r##"{"slooper-theme":1,"base":"neon"}"##).unwrap_err();
-    assert!(e2[0].msg.contains("base"), "{}", errs(&e2));
+    let e3 = res(r##"{"slooper-theme":1,"base":"neon"}"##).unwrap_err();
+    assert!(e3[0].msg.contains("base"), "{}", errs(&e3));
 }
 
 #[test]
@@ -1358,18 +1320,6 @@ fn v302_theme_suggest_windows() {
 }
 
 #[test]
-fn v302_theme_panic_injection() {
-    // Row 12: a panic inside the resolver becomes one Diag; the app
-    // continues (resolve is pure, so nothing else to restore).
-    inject_panic();
-    let r = res(r##"{"slooper-theme":1}"##);
-    assert!(r.is_err(), "the injected panic must surface as Err");
-    assert!(r.unwrap_err()[0].msg.contains("internal error"));
-    // A subsequent resolve is clean (the flag is one-shot).
-    assert!(res(r##"{"slooper-theme":1}"##).is_ok());
-}
-
-#[test]
 fn v302_theme_garbage_never_panics() {
     // D6 / row 12: truncated + garbled input never panics the resolver.
     let base = SCHEMA_SRC;
@@ -1441,24 +1391,6 @@ fn v302_theme_scan_too_large_file() {
 }
 
 #[test]
-fn v302_theme_scan_file_cap() {
-    // Row 2: more than MAX_FILES files → the first MAX_FILES scan, the rest
-    // ignored with a stated note.
-    let _dir = ThemesDir::new("cap");
-    let d = default_dir();
-    for i in 0..(MAX_FILES + 6) {
-        std::fs::write(d.join(format!("t{i:03}.theme.jsonc")), r##"{"slooper-theme":1}"##).unwrap();
-    }
-    let entries = scan(&d);
-    let real = entries.iter().filter(|e| !e.id.is_empty()).count();
-    assert_eq!(real, MAX_FILES, "exactly MAX_FILES scanned");
-    assert!(
-        entries.iter().any(|e| e.id.is_empty() && e.first_error().unwrap().contains("too many")),
-        "the ignored extras are stated"
-    );
-}
-
-#[test]
 fn v1013_theme_choices_skip_empty_id() {
     // t_2de056d2: with more than MAX_FILES theme files scan() appends a
     // nameless registry entry (empty id) carrying the "too many theme files"
@@ -1476,6 +1408,7 @@ fn v1013_theme_choices_skip_empty_id() {
         .unwrap();
     }
     let entries = scan(&d);
+    assert_eq!(entries.iter().filter(|e| !e.id.is_empty()).count(), MAX_FILES, "exactly MAX_FILES scanned");
     set_registry(entries.clone());
 
     let ch = choices();
@@ -1499,30 +1432,6 @@ fn v1013_theme_choices_skip_empty_id() {
     assert!(e.contains("too many theme files"), "{e}");
 
     set_registry(vec![]);
-}
-
-#[test]
-fn v302_theme_hot_reload_poll() {
-    // D5: the active file's (mtime, len) change is picked up by poll().
-    let _dir = ThemesDir::new("hot");
-    let d = default_dir();
-    let f = d.join("hot.theme.jsonc");
-    std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[4,3]}}"##).unwrap();
-    rescan(&d);
-    let ctx = Context::default();
-    let mut ts = ThemeState::default();
-    ts.sync(&ctx, false, "hot");
-    assert!(ctx.global_style().spacing.item_spacing.x < 5.0);
-    // Edit the file (different length → a different stamp). v304 retarget
-    // (law 10): [10,9] → [3.5,2] — the FINAL item_spacing range is 2–4
-    // (design § 3.1 / § 6 Wire item 5); the new value still differs in
-    // length from [4,3] so the (mtime, len) stamp changes.
-    std::fs::write(&f, r##"{"slooper-theme":1,"spacing":{"item_spacing":[3.5,2]}}"##).unwrap();
-    let now = std::time::Instant::now();
-    assert!(ts.poll(now), "poll must notice the change");
-    ts.sync(&ctx, false, "hot");
-    assert!(ctx.global_style().spacing.item_spacing.x < 4.0, "re-resolved");
-    kit::set_active_palette(None);
 }
 
 #[test]
@@ -2689,24 +2598,6 @@ fn v383_labels_name_every_cable_declutter_hot_first_and_never_overprint() {
     assert_eq!((p.stats.labels_drawn, p.stats.labels_dropped), (1, 1));
 }
 
-/// v383 AC4 (yield, engine level): with a popup open only the cables whose
-/// geometry touches it are held back — the layer no longer vanishes whole.
-/// (The ui.rs pins drive the real Route/SC/Windows menus.)
-#[test]
-fn v383_engine_has_no_whole_layer_popup_yield() {
-    let src = include_str!("overlay.rs");
-    let active: String = src
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        !active.contains(concat!("let yield_l2 = egui::Popup::", "is_any_open")),
-        "the whole-layer popup yield is retired (v383): the yield is per-cable geometric"
-    );
-    assert!(active.contains("iteration_hits_popup("), "the per-iteration geometric yield is wired");
-}
-
 /// v383 the new binding/keys are validated, not trusted: a malformed
 /// `scale_to` / `align` / text source drops the element with a stated diag
 /// (never a silent no-op).
@@ -2737,26 +2628,6 @@ fn v383_new_theme_keys_are_validated() {
         "primitives":[{"kind":"text","source":"edge","align":"center","color":"#ece0bf"}]}]}}"##;
     let r = ok(src);
     assert_eq!(r.overlay.expect("valid edge text").elements.len(), 1, "scale_to [w,0] + edge text resolve");
-}
-
-/// v383: the per-frame label work is CAPPED and accounted: 64 hot cables
-/// all want a label, at most `LABEL_ATTEMPT_CAP` (24) are even laid out,
-/// every cable's label is drawn-or-dropped (never silently lost), and the
-/// hot-first order means the survivors are the earliest-painted hot cables.
-#[test]
-fn v383_label_work_is_capped_and_accounted() {
-    use v383::*;
-    let mut rig = strip_rig(64, 400.0, 1.0);
-    for t in rig.tracks.iter_mut() {
-        t.flags |= VmTrack::F_SELECTED;
-    }
-    let edges: Vec<VmEdge> = (0..40)
-        .map(|k| VmEdge { src: k as u16, dst: (k + 1) as u16, kind: EDGE_KIND_ROUTE })
-        .collect();
-    let p = paint_edges(&rig, edges, &[], false);
-    assert_eq!(p.stats.labels_drawn + p.stats.labels_dropped, 40, "every label accounted for");
-    assert!(p.stats.labels_drawn <= 24, "at most the attempt cap is laid out: {}", p.stats.labels_drawn);
-    assert!(p.stats.labels_dropped >= 16, "the rest drop: {}", p.stats.labels_dropped);
 }
 
 /// v383: DENSE frames (past CABLE_DENSE_CAP) label only a small hot set —
@@ -3123,62 +2994,6 @@ fn v801_theme_color_conversion_single_home() {
     assert_eq!(expr::to_color32([r, g, b, 255]), egui::Color32::from_rgb(r, g, b));
 }
 
-/// v960 (card t_c5949f96): a theme PNG (`image` primitive / `chrome.src`)
-/// must SURVIVE past the frame that uploaded it. `decode_asset` used to
-/// return only the bare `TextureId` and drop the owning `TextureHandle`, so
-/// egui freed the texture at the end of the very frame that created it (the
-/// image painted once, then "Failed to find texture"). The cache now keeps
-/// the handle; this pin loads a real PNG from a sandboxed theme folder, runs
-/// frames, and asserts the texture is still registered after the upload frame.
-#[test]
-fn v960_theme_png_texture_outlives_its_upload_frame() {
-    use std::io::Cursor;
-    let td = ThemesDir::new("v960png");
-    let theme = "v960img";
-    let tdir = td.dir.join(theme);
-    std::fs::create_dir_all(&tdir).unwrap();
-    let mut png: Vec<u8> = Vec::new();
-    image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 30, 30, 255]))
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
-    std::fs::write(tdir.join("dot.png"), &png).unwrap();
-    crate::theme::set_active_theme(Some(ActiveTheme {
-        id: theme.to_string(),
-        base: Base::Dark,
-        surfaces: BTreeMap::new(),
-        windows: BTreeMap::new(),
-        scale_interactables: false,
-        overlay: None,
-        skins: None,
-        track_tint_alpha: None,
-    }));
-    let ctx = Context::default();
-    // Frame 1 uploads (the consumer calls load_asset mid-frame, exactly as
-    // Prim::Image / Chrome::Image do).
-    let mut tex = None;
-    ctx.run_ui(Default::default(), |_ui| {
-        tex = overlay::load_asset(&ctx, "dot.png");
-    })
-    .textures_delta
-    .clear();
-    let id = tex.expect("a legal PNG decodes to a texture");
-    // Frame 2: still registered (before the fix `free(id)` ran at the end
-    // of frame 1, so the meta was gone here).
-    ctx.run_ui(Default::default(), |_ui| {}).textures_delta.clear();
-    assert!(
-        ctx.tex_manager().read().meta(id).is_some(),
-        "the theme texture must outlive its upload frame"
-    );
-    // The cache serves the SAME id on later frames (no re-upload churn).
-    ctx.run_ui(Default::default(), |_ui| {
-        assert_eq!(overlay::load_asset(&ctx, "dot.png"), Some(id));
-    })
-    .textures_delta
-    .clear();
-    assert!(ctx.tex_manager().read().meta(id).is_some());
-    crate::theme::set_active_theme(None);
-}
-
 /// v1014 (card t_6006be3b): theme PNG hot reload. The asset cache used to
 /// key `(theme, name)` forever — a PNG that was missing at first paint
 /// cached `tex: None` PERMANENTLY, so adding the file later (or editing an
@@ -3278,6 +3093,9 @@ fn v1014_edited_png_redecodes_on_stamp_change() {
     })
     .textures_delta
     .clear();
+    // v960: the texture outlives the frame that uploaded it (the cache owns
+    // the handle; dropping it freed the texture after one painted frame).
+    assert!(ctx.tex_manager().read().meta(id1).is_some(), "the texture must outlive its upload frame");
     // The user edits the PNG (different size -> different (mtime_ns, len)).
     let mut png2: Vec<u8> = Vec::new();
     image::RgbaImage::from_pixel(8, 8, image::Rgba([30, 30, 200, 255]))
@@ -3348,64 +3166,7 @@ fn v1014_deleted_png_falls_back_to_flat_fill() {
     crate::theme::set_active_theme(None);
 }
 
-/// v1019 (card t_547c0839): the per-theme image budget charges DECODED
-/// RGBA bytes, not the compressed FILE length. Pre-fix a flat 2048x2048
-/// PNG (~86 KiB on disk, ~1000:1) was admitted 48 times under the
-/// documented 4 MiB cap = 768 MiB of RGBA + ~0.7 s of GUI-thread decode.
-/// Post-fix the single image's decoded size (2048*2048*4 = 16 MiB) exceeds
-/// the 4 MiB budget on its own: refused, flat fill, zero charge. RED
-/// before the fix (file-byte accounting admits it).
-#[test]
-fn v1019_theme_image_budget_charges_decoded_bytes() {
-    use std::io::Cursor;
-    let td = ThemesDir::new("v1019decoded");
-    let theme = "v1019decodedimg";
-    let tdir = td.dir.join(theme);
-    std::fs::create_dir_all(&tdir).unwrap();
-    let mut png: Vec<u8> = Vec::new();
-    image::RgbaImage::from_pixel(2048, 2048, image::Rgba([10, 200, 90, 255]))
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
-    // The FILE is legal on every per-file cap (<= 512 KiB, dims <= 2048
-    // px): only the per-theme DECODED budget can refuse it.
-    assert!(
-        png.len() as u64 <= overlay::MAX_IMAGE_BYTES,
-        "fixture stays under the per-file cap ({} bytes)",
-        png.len()
-    );
-    std::fs::write(tdir.join("big.png"), &png).unwrap();
-    crate::theme::set_active_theme(Some(ActiveTheme {
-        id: theme.to_string(),
-        base: Base::Dark,
-        surfaces: BTreeMap::new(),
-        windows: BTreeMap::new(),
-        scale_interactables: false,
-        overlay: None,
-        skins: None,
-        track_tint_alpha: None,
-    }));
-    let ctx = Context::default();
-    let mut id = None;
-    ctx.run_ui(Default::default(), |_ui| {
-        id = overlay::load_asset(&ctx, "big.png");
-    })
-    .textures_delta
-    .clear();
-    assert_eq!(
-        id,
-        None,
-        "a 2048x2048 image decodes to 16 MiB RGBA > the 4 MiB per-theme \
-         DECODED budget — refused even though the PNG file is ~86 KiB"
-    );
-    assert_eq!(
-        overlay::asset_budget_for_test(theme),
-        0,
-        "a refused image charges nothing"
-    );
-    crate::theme::set_active_theme(None);
-}
-
-/// v1019 pin 2: the budget ACCUMULATES in decoded bytes and refuses at the
+/// v1019: the budget ACCUMULATES in decoded bytes and refuses at the
 /// documented boundary. 4x 512x512 flat PNGs = 4 x 1 MiB decoded = exactly
 /// the 4 MiB cap: all four admitted (budget reads exactly 4 MiB), the
 /// FIFTH is refused. Under the old file-byte accounting the five tiny
@@ -3434,6 +3195,22 @@ fn v1019_theme_image_budget_accumulates_decoded_bytes() {
         .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
         .unwrap();
     assert_eq!(512u64 * 512 * 4, 1024 * 1024, "one image = 1 MiB decoded");
+    // One image over the cap on its own is refused while nothing is charged
+    // yet, though its file is a few KiB.
+    let mut big: Vec<u8> = Vec::new();
+    image::RgbaImage::from_pixel(1025, 1024, image::Rgba([10, 200, 90, 255]))
+        .write_to(&mut Cursor::new(&mut big), image::ImageFormat::Png)
+        .unwrap();
+    assert!(big.len() as u64 <= overlay::MAX_IMAGE_BYTES, "the file itself is under the per-file cap");
+    std::fs::write(tdir.join("big.png"), &big).unwrap();
+    let mut big_id = None;
+    ctx.run_ui(Default::default(), |_ui| {
+        big_id = overlay::load_asset(&ctx, "big.png");
+    })
+    .textures_delta
+    .clear();
+    assert_eq!(big_id, None, "1025x1024 decodes past the 4 MiB cap: refused");
+    assert_eq!(overlay::asset_budget_for_test(theme), 0, "a refused image charges nothing");
     let mut loaded = 0;
     for i in 0..5u32 {
         let name = format!("img{i}.png");

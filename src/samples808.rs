@@ -334,23 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn embedded_pack_is_valid_wav_audio() {
-        assert_eq!(FILES.len(), 24);
-        for (name, data) in FILES {
-            assert!(name.starts_with("808-") && name.ends_with(".wav"), "{name}");
-            assert!(data.len() > 44, "{name}: truncated");
-            assert_eq!(&data[0..4], b"RIFF", "{name}: not a RIFF file");
-            assert_eq!(&data[8..12], b"WAVE", "{name}: not a WAVE file");
-            // Every entry distinct (no accidentally duplicated asset).
-            assert_eq!(
-                FILES.iter().filter(|(_, d)| *d == *data).count(),
-                1,
-                "{name}: duplicate content"
-            );
-        }
-    }
-
-    #[test]
     fn v81_pack_files_complete() {
         // R1: 24 entries, unique names, uniform 16-bit/44.1 kHz/mono
         // PCM, and every peak inside the absolute level window.
@@ -360,6 +343,10 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), 24, "duplicate file name");
         for (name, data) in FILES {
+            assert!(name.starts_with("808-") && name.ends_with(".wav"), "{name}");
+            assert_eq!(&data[0..4], b"RIFF", "{name}: not a RIFF file");
+            assert_eq!(&data[8..12], b"WAVE", "{name}: not a WAVE file");
+            assert_eq!(FILES.iter().filter(|(_, d)| d == data).count(), 1, "{name}: duplicate content");
             let (fmt, ch, rate, bits) = wav_fmt(data).unwrap_or_else(|| panic!("{name}: no fmt chunk"));
             assert_eq!((fmt, ch, rate, bits), (1, 1, 44100, 16), "{name}: not 16-bit/44.1k/mono PCM");
             let db = wav_peak_dbfs(data).unwrap_or_else(|| panic!("{name}: no data chunk"));
@@ -400,6 +387,7 @@ mod tests {
         std::env::set_var("XDG_DATA_HOME", &base);
         std::env::set_var(crate::paths::DATA_DIR_ENV, base.join("slooper"));
         let dir = seed_pack();
+        assert_eq!(dir, base.join("slooper").join("samples").join("808"));
         // All 24 land BYTE-IDENTICAL (content, not just size).
         for (name, data) in FILES {
             let on = std::fs::read(dir.join(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -490,43 +478,6 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         seed_stock_kit();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), want, "missing kit restored");
-        let _ = std::fs::remove_dir_all(&base);
-        std::env::remove_var("XDG_DATA_HOME");
-        std::env::remove_var(crate::paths::DATA_DIR_ENV);
-    }
-
-    #[test]
-    fn pack_dir_follows_xdg() {
-        let dir = pack_dir();
-        assert!(dir.ends_with("samples/808"));
-    }
-
-    #[test]
-    fn seeds_into_a_scratch_xdg_home() {
-        // Redirect the data root so the test never touches the real data
-        // dir. XDG is Unix-only; the OS-neutral sandbox is SLOOPER_DATA_DIR
-        // (W2), pointed at what XDG would resolve (`base/slooper`) so the
-        // assertions below are IDENTICAL on both OSes (W14, WINDOWS-PORT —
-        // on Windows the XDG var alone was inert and the pack seeded into
-        // the real %LOCALAPPDATA%).
-        let base = std::env::temp_dir().join(format!("sp-pack-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::env::set_var("XDG_DATA_HOME", &base);
-        std::env::set_var(crate::paths::DATA_DIR_ENV, base.join("slooper"));
-        let dir = seed_pack();
-        assert_eq!(dir, base.join("slooper").join("samples").join("808"));
-        for (name, data) in FILES {
-            let p = dir.join(name);
-            let on = std::fs::read(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(on.len(), data.len());
-        }
-        // Idempotent re-seed keeps files (content matches → no rewrite
-        // churn).
-        seed_pack();
-        // A deleted file comes back.
-        std::fs::remove_file(dir.join("808-kick.wav")).unwrap();
-        seed_pack();
-        assert!(dir.join("808-kick.wav").exists());
         let _ = std::fs::remove_dir_all(&base);
         std::env::remove_var("XDG_DATA_HOME");
         std::env::remove_var(crate::paths::DATA_DIR_ENV);

@@ -4,6 +4,39 @@ All notable changes to slooper are documented here, newest first.
 Versions are the git tags (`v<X.Y.Z>`); builds live on
 [the releases page](https://github.com/actually-god/slooper/releases).
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows:** slooper now starts on machines without OpenGL 2.0 (virtual
+  machines, Remote Desktop, no GPU driver) by drawing with Direct3D 12. It
+  used to exit at launch without any message; a startup failure now shows one.
+### Before you update
+
+- **The default piano sounds different**, including in existing projects that
+  use it. It is now synthesized instead of played from recordings, so it sounds
+  more synthetic. Held notes stay louder for the first few seconds, then keep
+  fading instead of settling into a quiet loop. Check any mix that uses it.
+
+### Changed
+
+- **Piano license.** The new piano is MIT-licensed, like slooper itself. Its
+  string model is adapted from
+  [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis).
+  It replaces the GPL-2 TimGM6mb samples, and slooper no longer bundles any
+  recorded piano samples.
+- **Windows:** WASAPI audio now works. A wrong system class ID, a rejected
+  device format and a stream that was never started each left it silent, with
+  the playhead stuck.
+- **A recorded pitch wheel survives saving and reloading.** After two reloads
+  most of the ride was gone: it became glides, then one short pitch curve. It
+  now stays as recorded, also when you edit notes or curves in the same
+  pattern. Files saved by 0.25.0 get the recording back if only that first
+  conversion had happened.
+- **A saved pitch curve no longer adds pitch-wheel messages.** One was left at
+  the end of the note after a reload, and it reached the plugin.
+- **Merging MIDI clips keeps each note's pitch curve.**
+
 ## [0.25.0] — 2026-12-28
 
 The **mixing and arranging release**: route any track anywhere, key

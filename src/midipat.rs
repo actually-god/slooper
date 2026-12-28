@@ -525,16 +525,21 @@ pub struct Pattern {
     pub ccs: Vec<Cc>,
     pub press: Vec<Press>,
     /// v42/MPE lanes: 14-bit bends and per-note aftertouch. Round-trip
-    /// through the SMF file like every other lane.
+    /// through the SMF file like every other lane. `bends` holds ONLY
+    /// recorded or imported wheel messages, never something slooper baked.
     pub bends: Vec<Bend>,
     pub polys: Vec<Poly>,
-    /// v52 R6: editable pitch-bend glides (the SOURCE; `bends` is their
-    /// baked playback form — hand-written `bends` from an import survive
-    /// until the first segment edit re-bakes the lane).
+    /// v52 R6: editable pitch-bend glides (the SOURCE; `glide_bends` is
+    /// their baked playback form).
     /// v101 (pb-2): after load-time migration [`migrate_bend_segs`] these
-    /// hold ONLY ORPHAN segments (no owning note — glides drawn into
-    /// gaps); owned glides live on their note as [`Pattern::note_bends`].
+    /// hold ONLY segments one note curve cannot carry (glides drawn into
+    /// gaps, chains); the rest live on their note as [`Pattern::note_bends`].
     pub bend_segs: Vec<BendSeg>,
+    /// The baked form of `bend_segs`, rebuilt by [`Pattern::bake_bends`].
+    pub glide_bends: Vec<Bend>,
+    /// MIDI channel the glides play on: 0, or the channel of the recorded
+    /// wheel they were made from ([`Pattern::wheel_to_glides`]).
+    pub glide_ch: u8,
     /// v101 (pb-2): in-roll per-note pitch curves (spec § 5). Table is
     /// INDEXED BY `Note::bend`; an entry left unowned by a note removal
     /// never sounds or exports (bake/export/save all iterate NOTES, pin
@@ -556,6 +561,8 @@ impl Pattern {
             bends: Vec::new(),
             polys: Vec::new(),
             bend_segs: Vec::new(),
+            glide_bends: Vec::new(),
+            glide_ch: 0,
             note_bends: Vec::new(),
         }
     }
@@ -584,6 +591,9 @@ impl Pattern {
         out.press.extend(other.press.iter().copied());
         out.bends.extend(other.bends.iter().copied());
         out.polys.extend(other.polys.iter().copied());
+        if out.bend_segs.is_empty() {
+            out.glide_ch = other.glide_ch;
+        }
         out.bend_segs.extend(other.bend_segs.iter().copied());
         out.notes.sort_by_key(|n| (n.start, n.note));
         out.ccs.sort_by_key(|c| (c.at, c.num));
@@ -591,6 +601,7 @@ impl Pattern {
         out.bends.sort_by_key(|b| (b.at, b.ch));
         out.polys.sort_by_key(|p| (p.at, p.note));
         out.bend_segs.sort_by_key(|s| s.t0);
+        out.bake_bends();
         out.len_ticks = out.len_ticks.max(other.len_ticks);
         out
     }
@@ -609,36 +620,51 @@ impl Pattern {
     /// shape; values beyond the note end CLAMP (per-note curves have no
     /// empty-time — documented edge). ORPHAN segs (no owning note, glides
     /// into gaps) stay in `bend_segs` untouched — the legacy strip keeps
-    /// them and they keep sounding. NEVER touches the `bends` lane, so a
-    /// migrated load renders EXACTLY the old audio until the first edit.
+    /// them and they keep sounding. So do glides one curve cannot hold:
+    /// several on one note, or a chain of them (a recorded wheel that
+    /// v0.25.0 turned into glides). NEVER touches the baked lane.
     /// Idempotent: run again after a migration it is a no-op.
     pub fn migrate_bend_segs(&mut self) {
         if self.bend_segs.is_empty() {
             return;
         }
+        // Owner = LAST note (max start) whose body contains t0.
+        let owner = |seg: &BendSeg| {
+            self.notes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| (n.start as i64 - 1..=(n.start + n.len) as i64 + 1).contains(&(seg.t0 as i64)))
+                .max_by_key(|(_, n)| n.start)
+                .map(|(i, _)| i)
+        };
+        let owners: Vec<Option<usize>> = self.bend_segs.iter().map(owner).collect();
+        let mut per_note = vec![0usize; self.notes.len()];
+        for &oi in owners.iter().flatten() {
+            per_note[oi] += 1;
+        }
+        // Where glides start and end: (tick, cents).
+        let key = |t: u32, v: f32| (t, (v * 100.0).round() as i32);
+        type Points = std::collections::HashSet<(u32, i32)>;
+        let starts: Points = self.bend_segs.iter().map(|g| key(g.t0, g.v0)).collect();
+        let ends: Points = self.bend_segs.iter().map(|g| key(g.t1, g.v1)).collect();
         let mut keep: Vec<BendSeg> = Vec::new();
         let mut owned = 0usize;
-        for seg in self.bend_segs.iter().copied() {
-            // Owner = LAST note (max start) whose body contains t0.
-            let owner = self
-                .notes
-                .iter()
-                .filter(|n| (n.start as i64 - 1..=(n.start + n.len) as i64 + 1).contains(&(seg.t0 as i64)))
-                .max_by_key(|n| n.start)
-                .copied();
-            let Some(on) = owner else {
+        for (seg, oi) in self.bend_segs.iter().copied().zip(owners) {
+            let Some(oi) = oi else {
                 keep.push(seg); // orphan — legacy strip territory
                 continue;
             };
-            let oi = self
-                .notes
-                .iter()
-                .position(|n| n.start == on.start && n.note == on.note && n.ch == on.ch && n.len == on.len)
-                .unwrap();
+            let chained =
+                ends.contains(&key(seg.t0, seg.v0)) || starts.contains(&key(seg.t1, seg.v1));
+            if per_note[oi] > 1 || chained {
+                keep.push(seg);
+                continue;
+            }
+            let on = self.notes[oi];
             if self.notes[oi].bend.is_some() {
-                // Note already carries a curve (file had both meta layers
-                // — only hand-edited files do); curve wins, seg retires.
-                owned += 1;
+                // The note already has a curve, which plays instead of the
+                // glide for as long as the note lasts.
+                keep.push(seg);
                 continue;
             }
             let len = on.len.max(1) as f64;
@@ -704,7 +730,7 @@ impl Pattern {
 
     /// v167 (pbc-1, card t_879a77ef): merged (start, end) TICK windows of
     /// notes owning an active pitch curve, sorted and disjoint. Playback
-    /// staging SKIPS baked [`Pattern::bends`] lane events inside these
+    /// staging SKIPS [`Pattern::lane_bends`] events inside these
     /// windows — the CURVE is the carrier then (evaluated per sample by the
     /// audio layer, full ±2400¢ range); the lane copy stays the export and
     /// legacy-editor shape only.
@@ -758,13 +784,18 @@ impl Pattern {
         }
     }
 
-    /// v52 R6: rebuild the raw `bends` lane from the editable segments
-    /// (segments are then authoritative). Call after ANY seg edit.
+    /// Every wheel message playback sends: the recorded wheel, then the
+    /// baked glides. RT-safe.
+    pub fn lane_bends(&self) -> impl Iterator<Item = &Bend> {
+        self.bends.iter().chain(&self.glide_bends)
+    }
+
+    /// v52 R6: rebuild the baked `glide_bends` lane from the editable
+    /// segments. Call after ANY seg edit. Never touches the recorded wheel.
     /// v101 (pb-2): per-note [`NoteBend`] curves joined this lane.
     /// v167 (pbc-1, card t_879a77ef) RETARGETED: the AUDIBLE lane carries
-    /// the LEGACY shape only (orphan segments + anything imported until
-    /// the first edit). Owned note curves play as sample-accurate kind-7
-    /// sidecar events evaluated on the audio thread — a ±12 st 14-bit
+    /// the LEGACY shape only (orphan segments). Owned note curves play as
+    /// sample-accurate kind-7 sidecar events evaluated on the audio thread — a ±12 st 14-bit
     /// lane could never carry ±2400¢ anyway. The SMF-export shape lives
     /// in [`Pattern::bake_bends_for_export`]. v105's empty-source lane
     /// clear survives: no segments -> the rebuilt lane is empty.
@@ -773,8 +804,11 @@ impl Pattern {
         for seg in self.bend_segs.iter() {
             bake_seg(seg, 8, &mut out);
         }
+        for b in &mut out {
+            b.ch = self.glide_ch;
+        }
         out.sort_by_key(|b| b.at);
-        self.bends = out;
+        self.glide_bends = out;
     }
 
     /// v167 (pbc-1): the SMF-EXPORT bend shape = the stored lane (legacy
@@ -784,26 +818,23 @@ impl Pattern {
     /// is ±12 st full scale, so curve points beyond clamp on EXPORT —
     /// documented lossy interop; playback never sees this shape (it
     /// evaluates the raw curve). Stored lane entries are seeded with an
-    /// unbeatable onset, so a v101-saved project (whose lane still holds
-    /// the old curve bake) re-exports BIT-IDENTICALLY, and hand-imported
-    /// bends survive every export.
+    /// unbeatable onset, so recorded and imported bends survive every export.
     pub fn bake_bends_for_export(&self) -> Vec<Bend> {
         if !self.has_note_bends() {
-            return self.bends.clone();
+            return self.lane_bends().copied().collect();
         }
-        // tick -> (onset of the winning source, raw 14-bit value).
-        let mut lane: std::collections::BTreeMap<u32, (u32, u16)> = Default::default();
-        for b in self.bends.iter() {
-            lane.insert(b.at, (u32::MAX, b.val)); // unbeatable: seed wins ties
+        // (tick, channel) -> (onset of the winning source, raw 14-bit value).
+        // Curves share channel 0; stored messages keep their own.
+        type Lane = std::collections::BTreeMap<(u32, u8), (u32, u16)>;
+        let mut lane = Lane::new();
+        for b in self.lane_bends() {
+            lane.insert((b.at, b.ch), (u32::MAX, b.val)); // unbeatable: seed wins ties
         }
-        let put = |lane: &mut std::collections::BTreeMap<u32, (u32, u16)>,
-                       at: u32,
-                       onset: u32,
-                       val: u16| {
-            match lane.get(&at) {
+        let put = |lane: &mut Lane, at: u32, onset: u32, val: u16| {
+            match lane.get(&(at, 0)) {
                 Some(&(o, _)) if o > onset => {} // earlier onset never trumps later
                 _ => {
-                    lane.insert(at, (onset, val));
+                    lane.insert((at, 0), (onset, val));
                 }
             }
         };
@@ -858,30 +889,65 @@ impl Pattern {
             }
         }
         lane.into_iter()
-            .map(|(at, (_, v))| Bend { ch: 0, val: v, at })
+            .map(|((at, ch), (_, val))| Bend { ch, val, at })
             .collect()
     }
 
-    /// v52 R6: an imported file's raw bends (no `slooper-bnd` meta)
-    /// become a polyline of curve-0 segments so the lane can display and
-    /// edit them. Bends are left untouched until the first edit re-bakes.
-    pub fn segs_from_bends(&mut self) {
-        let mut bs = self.bends.clone();
-        bs.sort_by_key(|b| b.at);
-        let mut segs = Vec::new();
-        for w in bs.windows(2) {
-            if w[0].at == w[1].at {
-                continue;
-            }
-            segs.push(BendSeg {
+    /// Straight glides through a run of wheel messages, sorted by time.
+    pub fn glides_through(bends: &[Bend]) -> Vec<BendSeg> {
+        bends
+            .windows(2)
+            .filter(|w| w[0].at < w[1].at)
+            .map(|w| BendSeg {
                 t0: w[0].at,
                 v0: bend_to_st(w[0].val),
                 t1: w[1].at,
                 v1: bend_to_st(w[1].val),
                 curve: 0.0,
-            });
+            })
+            .collect()
+    }
+
+    /// Are the glides exactly the line through the wheel messages (at the
+    /// file's 1/100 st)? A drawn glide of 16 ticks or more has more messages
+    /// than that. A single shorter one could be either, so it stays a glide.
+    fn glides_trace_wheel(&self) -> bool {
+        let key = |g: &BendSeg| (g.t0, (g.v0 * 100.0).round() as i32, g.t1, (g.v1 * 100.0).round() as i32);
+        (self.bend_segs.len() > 1 || self.bend_segs.iter().any(|g| g.t1.saturating_sub(g.t0) >= 16))
+            && self.bend_segs.iter().all(|g| g.curve == 0.0)
+            && Pattern::glides_through(&self.bends).iter().map(key).eq(self.bend_segs.iter().map(key))
+    }
+
+    /// What the roll's glide strip shows: the glides or, without any, the
+    /// recorded wheel drawn as glides. Drawing it changes nothing; only
+    /// [`Pattern::wheel_to_glides`] does. Empty for a wheel on several
+    /// channels (MPE), which one line cannot show.
+    pub fn strip_segs(&self) -> std::borrow::Cow<'_, [BendSeg]> {
+        if !self.bend_segs.is_empty() {
+            return (&self.bend_segs[..]).into();
         }
+        if self.bends.windows(2).any(|w| w[0].ch != w[1].ch) {
+            return Vec::new().into();
+        }
+        let mut wheel = self.bends.clone();
+        wheel.sort_by_key(|b| b.at);
+        Pattern::glides_through(&wheel).into()
+    }
+
+    /// The user edits the recorded wheel in the strip: it becomes glides,
+    /// with the same indices [`Pattern::strip_segs`] showed.
+    pub fn wheel_to_glides(&mut self) {
+        if !self.bend_segs.is_empty() {
+            return;
+        }
+        let segs = self.strip_segs().into_owned();
+        if segs.is_empty() {
+            return;
+        }
+        self.glide_ch = self.bends[0].ch;
         self.bend_segs = segs;
+        self.bends.clear();
+        self.bake_bends();
     }
 
     /// True when nothing sounds.
@@ -1105,6 +1171,25 @@ impl Pattern {
                     g.curve.round() as i32,
                 ));
             }
+            // Not five fields, so v0.25 and older skip it.
+            if self.glide_ch != 0 {
+                s.push_str(&format!(" ch:{}", self.glide_ch & 0xF));
+            }
+            tr.extend_from_slice(&vlq(0));
+            tr.push(0xFF);
+            tr.push(0x01);
+            tr.extend_from_slice(&vlq(s.len() as u32));
+            tr.extend_from_slice(s.as_bytes());
+        }
+        // The recorded wheel, message by message (<ch>:<val>:<tick>), when
+        // the 0xE events below also carry baked glides or curves; written
+        // even when empty, so the loader never has to guess. Without those
+        // the 0xE events ARE the recorded wheel.
+        if !self.bend_segs.is_empty() || self.has_note_bends() {
+            let mut s = String::from("slooper-whl");
+            for b in &self.bends {
+                s.push_str(&format!(" {}:{}:{}", b.ch & 0xF, b.val & 0x3FFF, b.at));
+            }
             tr.extend_from_slice(&vlq(0));
             tr.push(0xFF);
             tr.push(0x01);
@@ -1229,7 +1314,8 @@ impl Pattern {
         for p in &self.polys {
             ev.push((p.at, vec![0xA0 | p.ch & 0xF, p.note & 0x7F, p.val & 0x7F]));
         }
-        ev.sort_by_key(|(t, b)| (*t, b[0] >> 4, b[1]));
+        // Wheel messages on one tick keep their order: the last one holds.
+        ev.sort_by_key(|(t, b)| (*t, b[0] >> 4, if b[0] >> 4 == 0xE { 0 } else { b[1] }));
         let mut last = 0u32;
         for (t, b) in ev {
             let t = t.max(last);
@@ -1270,6 +1356,8 @@ impl Pattern {
         let mut nb_links: Vec<(u8, u8, u32, u32)> = Vec::new();
         // v264 (card t_0dc36e26): deferred (ch,pitch,start,pt_i,curvature).
         let mut nb_shapes: Vec<(u8, u8, u32, usize, f32)> = Vec::new();
+        // The recorded wheel, when the file keeps it apart (`slooper-whl`).
+        let mut wheel: Option<Vec<Bend>> = None;
         let mut pos = 14usize;
         for tk in 0..ntrk {
             if pos + 8 > b.len() || &b[pos..pos + 4] != b"MTrk" {
@@ -1328,6 +1416,9 @@ impl Pattern {
                                 // v52 R6: editable bend segments.
                                 for g in rest.split_whitespace() {
                                     let f: Vec<&str> = g.split(':').collect();
+                                    if let ["ch", ch] = f[..] {
+                                        pat.glide_ch = ch.parse::<u8>().unwrap_or(0) & 0xF;
+                                    }
                                     if f.len() == 5 {
                                         if let (Ok(t0), Ok(v0), Ok(t1), Ok(v1), Ok(cv)) = (
                                             f[0].parse::<u32>(),
@@ -1344,6 +1435,20 @@ impl Pattern {
                                                 curve: cv as f32,
                                             });
                                         }
+                                    }
+                                }
+                            } else if let Some(rest) = txt.strip_prefix("slooper-whl") {
+                                let lane = wheel.get_or_insert_default();
+                                for g in rest.split_whitespace() {
+                                    let mut f = g.split(':').map(str::parse::<u32>);
+                                    if let (Some(Ok(ch)), Some(Ok(val)), Some(Ok(at))) =
+                                        (f.next(), f.next(), f.next())
+                                    {
+                                        lane.push(Bend {
+                                            ch: (ch & 0xF) as u8,
+                                            val: (val & 0x3FFF) as u16,
+                                            at,
+                                        });
                                     }
                                 }
                             } else if let Some(rest) = txt.strip_prefix("slooper-npbc") {
@@ -1589,21 +1694,37 @@ impl Pattern {
                 }
             }
         }
-        // v52 R6: file finalization — an editable meta layer is
-        // authoritative (re-baked from segments); a foreign file's raw
-        // bends get polyline segments so the lane can display/edit them.
-        // v101 (pb-2, spec § 6): slooper-native segment layers migrate
-        // ONCE into per-note curves here (orphans stay); the bake then
-        // reproduces the SAME 14-bit lane (2-pt PCHIP == the old lerp on
-        // the same 8-tick grid), so old projects load audio-identical.
-        // A native CURVE file (slooper-npb) is also NOT a foreign
-        // import: its raw 0xE lane is its own baked form — no polyline.
-        if !pat.bend_segs.is_empty() {
-            pat.migrate_bend_segs();
-            pat.bake_bends();
-        } else if !pat.bends.is_empty() && pat.note_bends.is_empty() {
-            pat.segs_from_bends();
+        // The 0xE events of a file with glides or curves are (also) their
+        // baked form, which must not come back as a recorded wheel.
+        if let Some(w) = wheel {
+            pat.bends = w;
+        } else if pat.glides_trace_wheel() {
+            // v0.25 and older turned a recorded wheel into glides on load.
+            // Nobody edited these, so the messages are still the original.
+            pat.bend_segs.clear();
+        } else if !pat.bend_segs.is_empty() {
+            pat.bends.clear();
+        } else {
+            // Curves without a wheel record: slooper baked only inside the
+            // curve notes, plus one message on their end tick (center, or
+            // the curve's last value up to v0.24). Files older than the
+            // record may hold a real wheel around those.
+            let regs = pat.curve_regions();
+            let mut ends: Vec<(u32, u16)> = Vec::new();
+            for n in &pat.notes {
+                if let Some(nb) = n.bend.and_then(|i| pat.note_bends.get(i as usize)) {
+                    let end = n.start.saturating_add(n.len.max(1));
+                    ends.extend([(end, st_to_bend(0.0)), (end, st_to_bend(nb.cents_at(1.0) * 0.01))]);
+                }
+            }
+            pat.bends.retain(|b| {
+                !ends.contains(&(b.at, b.val)) && !Pattern::in_curve_region(&regs, b.at)
+            });
         }
+        // v101 (pb-2, spec § 6): glides on a note migrate ONCE into its
+        // curve (orphans stay); the rest are baked for playback.
+        pat.migrate_bend_segs();
+        pat.bake_bends();
         pat.sort();
         if pat.len_ticks == 0
             || pat.len_ticks < pat.notes.iter().map(|n| n.start + n.len).max().unwrap_or(0)
@@ -1906,11 +2027,11 @@ mod tests {
             curve: 0.0,
         });
         pat.bake_bends();
-        assert!(!pat.bends.is_empty());
-        assert_eq!(pat.bends.first().unwrap().val, st_to_bend(0.0));
-        assert_eq!(pat.bends.last().unwrap().val, st_to_bend(6.0));
+        assert!(!pat.glide_bends.is_empty());
+        assert_eq!(pat.glide_bends.first().unwrap().val, st_to_bend(0.0));
+        assert_eq!(pat.glide_bends.last().unwrap().val, st_to_bend(6.0));
         let at = |p: &Pattern, t: u32| {
-            p.bends
+            p.glide_bends
                 .iter()
                 .min_by_key(|b| (b.at as i64 - t as i64).abs())
                 .unwrap()
@@ -1933,7 +2054,7 @@ mod tests {
             "curve -100 must sag, got {:.2} st",
             bend_to_st(at(&late, 120))
         );
-        for w in early.bends.windows(2) {
+        for w in early.glide_bends.windows(2) {
             assert!(w[1].val >= w[0].val, "bake must stay monotonic");
         }
     }
@@ -1972,7 +2093,7 @@ mod tests {
         assert!(g.v0.abs() < 0.011 && (g.v1 + 3.5).abs() < 0.011);
         assert!((g.curve - 65.0).abs() < 0.51);
         // The meta is authoritative: the playback lane re-bakes equal.
-        assert_eq!(q.bends.len(), p.bends.len(), "rebaked lane matches");
+        assert_eq!(q.glide_bends.len(), p.glide_bends.len(), "rebaked lane matches");
         // And a seg that LIVES INSIDE a note now arrives as a curve.
         let mut p2 = Pattern::new(120);
         p2.notes.push(Note {
@@ -2002,7 +2123,7 @@ mod tests {
         // lane — the curve itself is the playback carrier (sample-accurate
         // kind-7 events); old-app/foreign readers still receive the baked
         // 0xE lane through the EXPORT bake (file shape unchanged there).
-        assert!(q2.bends.is_empty(), "v167: audible lane excludes owned curves");
+        assert!(q2.lane_bends().next().is_none(), "v167: audible lane excludes owned curves");
         assert!(
             crate::audio::pattern_curve_events(&q2, 48_000)
                 .iter()
@@ -2013,10 +2134,9 @@ mod tests {
     }
 
     #[test]
-    fn v52_bend_import_raw_bends_become_polyline_segs() {
-        // A foreign file's raw 0xE events (no slooper-bnd meta) load as
-        // curve-0 polyline segments — editable immediately, and the
-        // PLAYBACK lane keeps the ORIGINAL events until an edit re-bakes.
+    fn v52_bend_import_raw_bends_show_as_polyline_segs() {
+        // A foreign file's raw 0xE events (no slooper-bnd meta) stay a
+        // wheel lane; the strip shows them as straight glides (v1860).
         let mut p = Pattern::new(120);
         p.notes.push(Note {
             ch: 0,
@@ -2040,8 +2160,9 @@ mod tests {
         p.save_mid(&f).unwrap();
         let q = Pattern::load_mid(&f).unwrap();
         assert_eq!(q.bends.len(), 2, "raw bends untouched");
-        assert_eq!(q.bend_segs.len(), 1, "raw bends became one polyline seg");
-        let g = &q.bend_segs[0];
+        assert!(q.bend_segs.is_empty(), "a wheel is not a glide until edited");
+        assert_eq!(q.strip_segs().len(), 1, "shown as one polyline seg");
+        let g = q.strip_segs()[0];
         assert_eq!((g.t0, g.t1), (96, 192));
         assert!((bend_to_st(st_to_bend(2.0)) - g.v0).abs() < 0.01);
         assert!((g.v1 + 1.0).abs() < 0.011);
@@ -2149,7 +2270,7 @@ mod tests {
         n.bend = Some(0);
         p.notes.push(n);
         p.bake_bends();
-        assert!(p.bends.is_empty(), "v167: the audible lane EXCLUDES owned curves");
+        assert!(p.lane_bends().next().is_none(), "v167: the audible lane EXCLUDES owned curves");
         assert_eq!(p.curve_regions(), vec![(0, 480)], "the curve owns its note window");
         let lane = p.bake_bends_for_export();
         assert!(!lane.is_empty(), "curve must populate the EXPORT lane");
@@ -2263,9 +2384,9 @@ mod tests {
             curve: 100.0,
         });
         p.bake_bends();
-        let lane_before = p.bends.clone();
+        let lane_before = p.glide_bends.clone();
         p.migrate_bend_segs();
-        assert_eq!(p.bends, lane_before, "migration NEVER touches the audio lane");
+        assert_eq!(p.glide_bends, lane_before, "migration NEVER touches the audio lane");
         assert_eq!(p.bend_segs.len(), 1, "orphan seg survives in the legacy strip");
         assert_eq!(p.bend_segs[0].t0, 300);
         assert!(p.notes[0].bend.is_some(), "owning note gained the curve");
@@ -2313,7 +2434,7 @@ mod tests {
             curve: 0.0,
         });
         p.bake_bends();
-        let mut legacy_lane = p.bends.clone();
+        let mut legacy_lane = p.glide_bends.clone();
         assert_eq!(legacy_lane.len(), 61);
         p.migrate_bend_segs();
         p.bake_bends();
@@ -2323,7 +2444,7 @@ mod tests {
         // that is what foreign MIDI consumers still receive.
         // v214 (card t_924382a8): +the center hand-back at the note-end
         // tick (the lane's final entry) — everything else stays exact.
-        assert!(p.bends.is_empty(), "v167: owned curve left the audible lane");
+        assert!(p.lane_bends().next().is_none(), "v167: owned curve left the audible lane");
         legacy_lane.last_mut().unwrap().val = st_to_bend(0.0);
         assert_eq!(
             p.bake_bends_for_export(),
@@ -2365,7 +2486,7 @@ mod tests {
         p.bake_bends();
         // v167 (pbc-1): the audible lane is empty (owned curves excluded);
         // what crosses the .mid wire is the EXPORT bake.
-        assert!(p.bends.is_empty(), "v167: lane excludes owned curves");
+        assert!(p.lane_bends().next().is_none(), "v167: lane excludes owned curves");
         let before = p.bake_bends_for_export();
         assert!(!before.is_empty());
         let f = std::env::temp_dir().join(format!("sp-v101rt-{}.mid", std::process::id()));
@@ -2385,7 +2506,8 @@ mod tests {
         assert_eq!(n55.bend, Some(0), "curve re-linked to its author note");
         assert_eq!(n57.bend, None, "plain note stays plain");
         assert!(q.bend_segs.is_empty(), "native curve file is NOT a foreign import (no polyline bloat)");
-        assert_eq!(q.bends, before, "lane is stable across the round-trip");
+        assert!(q.lane_bends().next().is_none(), "the baked curve does not come back as a wheel");
+        assert_eq!(q.bake_bends_for_export(), before, "the export is stable across the round trip");
         // And the meta is INVISIBLE to bend-less patterns (back-compat).
         let mut r = Pattern::new(120);
         r.notes.push(Note {
@@ -2444,7 +2566,7 @@ mod tests {
         m.bake_bends();
         // v167 (pbc-1): the audible lane stays EMPTY (owned curves play as
         // kind-7 events); last-onset-wins survives as the EXPORT law.
-        assert!(m.bends.is_empty(), "v167: lane excludes owned curves");
+        assert!(m.lane_bends().next().is_none(), "v167: lane excludes owned curves");
         // Last-onset-wins on total overlap: equal onsets, sorted-stable
         // later entry (n64) takes the lane — just prove BOTH curves'
         // values appear and the export lane is sound.
@@ -2495,7 +2617,7 @@ mod tests {
             "remapped handle still resolves to the SURVIVOR'S curve"
         );
         p.bake_bends();
-        assert!(p.bends.is_empty(), "v167: audible lane excluded curves all along");
+        assert!(p.lane_bends().next().is_none(), "v167: audible lane excluded curves all along");
         // Export lost the -600 region entirely: every export sample is the
         // +900 st level now (sabotage: forgetting the delete leaves -600
         // tails).
@@ -2530,7 +2652,7 @@ mod tests {
         let mut direct = Vec::new();
         bake_seg(&p.bend_segs[0], 8, &mut direct);
         direct.sort_by_key(|b| b.at);
-        assert_eq!(p.bends, direct, "legacy path must not change AT ALL");
+        assert_eq!(p.glide_bends, direct, "legacy path must not change AT ALL");
     }
 
     // ---- v167 (card t_879a77ef): curve-carrier migration & export laws ----
@@ -2563,7 +2685,7 @@ mod tests {
         assert_eq!(p.curve_regions(), vec![(0, 480)], "curve owns its note window");
         assert_eq!(p.curve_demand_st(), 6, "RPN0 demand == widest curve (st)");
         p.bake_bends();
-        assert!(p.bends.is_empty(), "migrated owned curves left the audible lane");
+        assert!(p.lane_bends().next().is_none(), "migrated owned curves left the audible lane");
         let ev = crate::audio::pattern_curve_events(&p, 48_000);
         assert!(!ev.is_empty() && ev.iter().all(|e| e.1 == crate::audio::KIND_CURVE));
         // SMF consumers get the OLD shape, bit-identically — with ONE
@@ -2638,7 +2760,7 @@ mod tests {
         });
         p.note_bends.push(NoteBend::new(vec![(0.0, -2400.0), (1.0, 2400.0)]));
         p.bake_bends();
-        assert!(p.bends.is_empty(), "audible lane untouched by the export law");
+        assert!(p.lane_bends().next().is_none(), "audible lane untouched by the export law");
         let lane = p.bake_bends_for_export();
         assert!(!lane.is_empty(), "curve must populate the export lane");
         // Hard wire clamp: beyond full scale the bake lands on the raw
@@ -2756,10 +2878,10 @@ mod tests {
         let mut direct = Vec::new();
         bake_seg(&p.bend_segs[0], 8, &mut direct);
         direct.sort_by_key(|b| b.at);
-        assert_eq!(p.bends, direct, "legacy lane law byte-identical");
+        assert_eq!(p.glide_bends, direct, "legacy lane law byte-identical");
         assert!(p.curve_regions().is_empty(), "no notes, no regions");
         assert_eq!(p.curve_demand_st(), 0, "no curve, no RPN0 demand");
-        assert_eq!(p.bake_bends_for_export(), p.bends, "curve-free: export lane == audible lane");
+        assert_eq!(p.bake_bends_for_export(), p.glide_bends, "curve-free: export lane == audible lane");
     }
 
     /// v265 (card t_0dc36e26): per-point curvature — the all-unshaped path

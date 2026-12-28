@@ -551,7 +551,7 @@ plugins without a SC input behave exactly as before (no bus, no key).
 * v97 receive levels: `v97_engine_sc_recv_defaults_and_clamp` (unity
   table, clamping, per-pair independence); `v97_sc_export_recv_gain_scales_pair`
   (two senders, exact duck math per pair level, unity = pre-v97 blend);
-  `v97_config_sc_recv_gain_old_files_unity_roundtrip` (sparse persistence);
+  `v260_sc_config_selfpair_deserializes` (sparse persistence);
   `v97_ui_send_level_slider_paints_drag_and_echoes` +
   `v97_ui_send_level_hover_copy_present` (paints, drags, echoes, persists);
   `e2e_v97_sc_send_gain_scales_duck` (live bus: 0 un-keys, 0.5 shallows,
