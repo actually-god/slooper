@@ -27,15 +27,14 @@ pub(crate) fn keep_off_account(dir: PathBuf, kind: &str) -> PathBuf {
         .join(kind)
 }
 
-/// Cargo runs unit and integration tests from `target/*/deps/<name>-<hash>`.
+/// Cargo names unit and integration test binaries `<name>-<16 hex>`; the
+/// app has no such suffix. The folder is not checked because it differs
+/// between cargo versions (`deps/`, or `build/<package>/<hash>/out/`).
 fn is_test_binary(exe: &Path) -> bool {
-    let in_deps = exe.parent().and_then(Path::file_name) == Some("deps".as_ref());
-    let hashed = exe
-        .file_stem()
+    exe.file_stem()
         .and_then(|s| s.to_str())
         .and_then(|s| s.rsplit_once('-'))
-        .is_some_and(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()));
-    in_deps && hashed
+        .is_some_and(|(_, h)| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 /// The data and config folders of the environment this process started
@@ -98,8 +97,12 @@ mod tests {
 
     #[test]
     fn v1900_only_test_binaries_are_redirected() {
-        let yes = ["t/citest/deps/slooper-1eb11f5f48bab1c2", "t/debug/deps/e2e-df86e1fd58455bcd.exe"];
-        let no = ["/usr/bin/slooper", "t/release/slooper", "t/release/examples/plugin_audit", "deps/slooper"];
+        let yes = [
+            "t/citest/deps/slooper-1eb11f5f48bab1c2",
+            "t/debug/deps/e2e-df86e1fd58455bcd.exe",
+            "t/citest/build/slooper/c67aa79c7b7422ff/out/slooper-c67aa79c7b7422ff",
+        ];
+        let no = ["/usr/bin/slooper", "t/release/slooper", "bin/slooper-bin", "t/release/examples/plugin_audit"];
         assert!(yes.iter().all(|p| is_test_binary(Path::new(p))));
         assert!(!no.iter().any(|p| is_test_binary(Path::new(p))));
     }
