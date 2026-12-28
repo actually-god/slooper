@@ -1,6 +1,7 @@
 # Pitch curves that work on every instrument: design
 
-Status: **design only**, nothing here is built yet. Card t_12d994b1, 2026-12-28.
+Status: steps 1 and 2 are built, curves still go out as pitch bend. Card
+t_12d994b1, 2026-12-28.
 Probe: `examples/bent_note_probe.rs`.
 
 User report: *"The piano roll pitch bends don't work properly for some
@@ -285,8 +286,8 @@ Both must be fixed first, because this design depends on them.
    loading and reaches the plugin.
 2. **Private copies lose state.** `spawn_entry_private` copies parameter values,
    and saved state only for VST3. A VST2 program or state chunk and CLAP state
-   are left out. From the code, such a patch would also export with the wrong
-   sound today; this was not tested.
+   are left out. Such a patch also exported with the wrong sound (reproduced on
+   fixtures). **Fixed in v1890**: `StageEntry::live_patch`.
 
 ## 9. Rejected
 

@@ -2191,8 +2191,7 @@ struct RtState {
     /// first input sample on the absolute clock).
     call_n: i64,
     transport_ev: ffi::ClapEventTransport,
-    /// Param mirror: last delivered normalized values + param generation.
-    last_vals: Vec<f32>,
+    /// Param generation last delivered (the values: `VstParams::pending`).
     last_pg: u64,
     /// (v1026: the started/stopped flag moved to `HostSlot::processing` — a
     /// `request_restart` must stop + re-start processing across a
@@ -2417,11 +2416,10 @@ impl ClapStageEntry {
                 if !self.descs[i].writable {
                     continue;
                 }
-                let v = self.params.get(i);
-                if (v - s.last_vals[i]).abs() <= f32::EPSILON {
+                let Some(v) = self.params.pending(i) else {
                     continue;
-                }
-                s.last_vals[i] = v;
+                };
+                self.params.mark_sent(i, v);
                 let plain = self.norm_to_plain(i, v);
                 let id = self.ids[i];
                 self.push_param_value(s, id, plain);
@@ -3180,6 +3178,29 @@ impl StageEntry for ClapStageEntry {
         ok.then_some(buf)
     }
 
+    fn live_patch(&self) -> (Vec<f32>, Option<crate::vsthost::VstPatch>) {
+        if self.is_dead() {
+            return (self.params.values(), None);
+        }
+        let unsent = self.params.unsent();
+        // SAFETY: `clap_call` returns only after the closure is done.
+        let me: &'static Self = unsafe { &*(self as *const Self) };
+        let (chunk, now) = clap_call(move || {
+            let chunk = me.chunk();
+            let _loader = vst_loader_lock();
+            let now = crate::ffiguard::guarded(|| unsafe {
+                current_values(me.plugin, me.params_ext, &me.ids, &me.ranges)
+            });
+            (chunk, now)
+        });
+        let values = match now {
+            Ok(now) => self.params.merged(&unsent, &now),
+            Err(_) => self.params.values(),
+        };
+        let patch = chunk.map(|chunk| crate::vsthost::VstPatch { chunk, ..Default::default() });
+        (values, patch)
+    }
+
     fn process(&self, input: &[f32], output: &mut [f32]) {
         self.process_sc(input, &[], output)
     }
@@ -3525,7 +3546,6 @@ fn open_inner(
     let mut descs = Vec::new();
     let mut ranges = Vec::new();
     let mut ids = Vec::new();
-    let mut cur_vals = Vec::new();
     if !params_ext.is_null() {
         let n = unsafe { ((*params_ext).count)(plugin) };
         for i in 0..n.min(4096) {
@@ -3544,12 +3564,6 @@ fn open_inner(
             } else {
                 0.0
             };
-            // Honest current value (fresh instance == its own defaults;
-            // NEVER write values into a fresh-opened plugin — v17).
-            let mut cur = info.default_value;
-            unsafe {
-                ((*params_ext).get_value)(plugin, info.id, &mut cur);
-            }
             ids.push(info.id);
             // v74: bridge-kit metadata. The ABI hands us the PLAIN range
             // (with the documented linear default normalization), and
@@ -3603,7 +3617,6 @@ fn open_inner(
                 enum_labels,
             });
             ranges.push((info.min_value, info.max_value));
-            cur_vals.push(default_from_plain(cur, &info));
         }
     }
 
@@ -3775,10 +3788,13 @@ fn open_inner(
     }
 
     // ---- seed cells: plugin-current values, chain-row values override ----
-    let params = match saved {
-        Some(v) => VstParams::with_values(&descs, v),
-        None => VstParams::with_values(&descs, &cur_vals),
-    };
+    // v1890: read AFTER the state load, and only a saved value that differs is
+    // sent (v17: NEVER write a plugin's own values back into it).
+    let current = unsafe { current_values(plugin, params_ext, &ids, &ranges) };
+    let current: Vec<f32> =
+        current.iter().zip(&descs).map(|(v, d)| if v.is_finite() { *v } else { d.default }).collect();
+    let params = VstParams::with_values(&descs, &current);
+    crate::vsthost::apply_saved(&params, &descs, saved);
 
     let name = unsafe { cstr_to_string((*desc).name) };
     let plugin_id = Some(unsafe { cstr_to_string((*desc).id) });
@@ -3854,8 +3870,7 @@ fn open_inner(
         tp: None,
         call_n: 0,
         transport_ev: ffi::ClapEventTransport::zeroed(),
-        last_vals: vec![0.0; descs.len()],
-        last_pg: u64::MAX, // force first-block sync of every cell
+        last_pg: u64::MAX, // the first block sends what `saved` changed
         err_streak: 0,
         dead: AtomicBool::new(false),
         note_id: 0,
@@ -4020,13 +4035,24 @@ fn clap_enum_steps(min: f64, max: f64) -> u32 {
     span as u32 + 1
 }
 
-fn default_from_plain(cur: f64, info: &ffi::ClapParamInfo) -> f32 {
-    let span = info.max_value - info.min_value;
-    if span.abs() > f64::EPSILON {
-        ((cur - info.min_value) / span) as f32
-    } else {
-        0.0
-    }
+/// The plugin's own parameter values, normalized; NaN where it refuses to
+/// answer. [main-thread] per ext/params.h.
+unsafe fn current_values(
+    plugin: *const ffi::ClapPlugin,
+    params_ext: *const ffi::ClapPluginParams,
+    ids: &[u32],
+    ranges: &[(f64, f64)],
+) -> Vec<f32> {
+    ids.iter()
+        .zip(ranges)
+        .map(|(&id, &(min, max))| {
+            let mut v = 0.0;
+            if !unsafe { ((*params_ext).get_value)(plugin, id, &mut v) } {
+                return f32::NAN;
+            }
+            if (max - min).abs() > f64::EPSILON { ((v - min) / (max - min)) as f32 } else { 0.0 }
+        })
+        .collect()
 }
 
 // ================================================================= gui ===

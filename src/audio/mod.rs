@@ -4769,18 +4769,16 @@ fn vst_chunk(e: Option<&dyn crate::vsthost::StageEntry>, chunk: &mut [f32], sc: 
 /// v1670: routed notes per receiving track, worked out once per render.
 type NoteMemo = std::cell::RefCell<std::collections::HashMap<usize, Arc<Vec<MidiEv>>>>;
 
-/// Reopen a *private* copy of a loaded plugin for offline rendering: same
-/// path/kind, current slider values, and for VST3 the last known state (a
-/// sequencer's pattern is in no parameter). The live entry is never touched (the
-/// audio thread owns it), so exports and the running mix cannot interfere.
+/// Reopen a *private* copy of a loaded plugin for offline rendering, with the
+/// patch the live one plays now (`StageEntry::live_patch`: a preset, or a
+/// sequencer's pattern, is in no parameter). The live entry only answers
+/// questions, so exports and the running mix cannot interfere.
 fn spawn_entry_private(
     e: &dyn crate::vsthost::StageEntry,
     sr: u32,
 ) -> Option<Arc<dyn crate::vsthost::StageEntry>> {
     let (path, kind) = e.spec().clone();
-    let params: Vec<f32> = (0..e.params().len()).map(|k| e.params().get(k)).collect();
-    let state = (kind == crate::vsthost::VstKind::V3).then(|| e.chunk()).flatten();
-    let patch = state.map(|chunk| crate::vsthost::VstPatch { chunk, ..Default::default() });
+    let (params, patch) = e.live_patch();
     crate::vsthost::open_pid(&path, kind, e.plugin_id(), sr.max(1), Some(&params), patch.as_ref())
         .ok()
         .map(|l| {
@@ -15565,6 +15563,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1630_short_click_tests.rs");
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
+    include!("v1890_private_copy_tests.rs");
     include!("v1700_one_instrument_tests.rs");
     include!("v1860_wheel_lane_tests.rs");
 }
