@@ -1875,6 +1875,7 @@ mod tests {
             (180, 180, 240, 240), // tie len rounds up too
             (959, 959, 960, 960),
             (0, 0, 0, 120), // zero length never below one step
+            (1920, 100, 1920, 120), // ends inside bar 2
         ];
         let mut p = Pattern::new(120);
         for &(s, l, _, _) in &cases {
@@ -1884,11 +1885,8 @@ mod tests {
         for (n, &(s, l, es, el)) in p.notes.iter().zip(cases.iter()) {
             assert_eq!((n.start, n.len), (es, el), "start {s} len {l}");
         }
-        // bar round-up unchanged: furthest end 1920 = exactly one 4/4 bar
-        // at 480 PPQ is NOT assumed here — derive from the snapped notes.
-        let end = p.notes.iter().map(|n| n.start + n.len).max().unwrap();
-        let bar = 4 * PPQ as u32;
-        assert_eq!(p.len_ticks, end.div_ceil(bar).max(1) * bar);
+        // The pattern grows to whole 4/4 bars: 2040 ticks -> two bars.
+        assert_eq!(p.len_ticks, 2 * 4 * PPQ as u32);
         // snap=false leaves notes alone
         let mut q = Pattern::new(120);
         q.notes.push(Note { ch: 0, note: 60, vel: 90, press: 0, start: 110, len: 100, bend: None });
