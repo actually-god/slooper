@@ -2499,6 +2499,11 @@ fn e2e_no_click_gain_steps() {
     let _ = active;
 }
 
+/// Unkeyed level of the 0.02 DC target in the sidechain rigs (measured
+/// 0.0200). The key played on the target track by mistake reads 0.212, so
+/// a plain "audible" floor cannot tell a wrong target clip from the tone.
+const SC_TONE_OPEN: std::ops::RangeInclusive<f32> = 0.018..=0.022;
+
 /// v32 R5: sidechaining works end to end. Track 0 plays a quiet 110 Hz
 /// key; track 1 plays a steady tone through the stock ABI-v2 Sidechain
 /// Compressor. With the send routed (bit 0 of track 1's mask) the mixed
@@ -2543,7 +2548,7 @@ fn e2e_sidechain_ducks_target_track() {
     let tone: Arc<[f32]> = Arc::from(vec![0.02f32; n]);
     let mut arr = Arrangement::new();
     arr.insert(0, 0, Clip::new(0, 0)); // key on track 0
-    arr.insert(1, 0, Clip::new(0, 1)); // tone on track 1 (the target)
+    arr.insert(1, 0, Clip::new(1, 0)); // tone on track 1 (the target)
     b.cmd(Cmd::SetProject {
         assets: Arc::new(vec![key, tone]),
         arr: Arc::new(arr),
@@ -2585,8 +2590,8 @@ fn e2e_sidechain_ducks_target_track() {
     std::thread::sleep(Duration::from_millis(150));
     let open = rms(200);
     assert!(
-        open > 0.005,
-        "tone must ride the probe bus unkeyed (got {open})"
+        SC_TONE_OPEN.contains(&open),
+        "the 0.02 tone must ride the probe bus unkeyed (got {open})"
     );
 
     // Route the key: track 0 now keys track 1's chain (bit 0).
@@ -2596,8 +2601,8 @@ fn e2e_sidechain_ducks_target_track() {
     let ducked = rms(200);
     b.cmd(Cmd::StopAll);
 
-    // Key sits 20 dB over threshold: ratio 4 puts the steady-state gain
-    // near 0.1x. Anything past a 30% drop can only be real ducking.
+    // Key sits ~16 dB over threshold: ratio 4 puts the steady-state gain
+    // near 0.25x (measured). Anything past a 30% drop is real ducking.
     assert!(
         ducked < open * 0.7,
         "SC routing must attenuate the target: open rms {open}, ducked rms {ducked}"
@@ -3372,7 +3377,7 @@ fn v95_sc_setup(tag: &str) -> Option<V95Rig> {
     let tone: Arc<[f32]> = Arc::from(vec![0.02f32; n]);
     let mut arr = Arrangement::new();
     arr.insert(0, 0, Clip::new(0, 0)); // key on track 0
-    arr.insert(1, 0, Clip::new(0, 1)); // tone on track 1 (the target)
+    arr.insert(1, 0, Clip::new(1, 0)); // tone on track 1 (the target)
     b.cmd(Cmd::SetProject {
         assets: Arc::new(vec![key, tone]),
         arr: Arc::new(arr),
@@ -3421,7 +3426,10 @@ fn v95_sc_duck_baseline(
     );
     std::thread::sleep(Duration::from_millis(150));
     let open = rms(200);
-    assert!(open > 0.005, "tone must ride the probe bus (got {open})");
+    assert!(
+        SC_TONE_OPEN.contains(&open),
+        "the 0.02 tone must ride the probe bus unkeyed (got {open})"
+    );
     b.engine.set_sc_send(1, 1 << 0);
     std::thread::sleep(Duration::from_millis(400));
     let ducked = rms(200);
