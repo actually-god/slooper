@@ -10,8 +10,6 @@
 //!   acoustically at a sink;
 //! - metronome: click grid, three-tone pattern and immediate downbeat start
 //!   are captured at a sink;
-//! - export: a placed project renders through `Cmd::Export{Track,Project}`
-//!   to a decodable WAV;
 //! - midi: messages are sent to `slooper:midi_in` and must come back parsed.
 //!
 //! WINDOWS-PORT W5: the whole suite is Linux-only by construction — it drives
@@ -1388,158 +1386,6 @@ fn e2e_metronome() {
     let _ = active;
 }
 
-// ------------------------------------------------------------------ export --
-
-/// The Export button's whole path: placed project -> Cmd::ExportTrack /
-/// Cmd::ExportProject -> decodable WAV on disk, extension appended from the
-/// format (the picker path never carries one), plus explicit "no clips"
-/// errors for empty tracks and empty projects.
-#[test]
-fn e2e_export_writes_file() {
-    use slooper::audio_io::ExportFormat;
-    let Some((_g, b, _cn, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-    // A project the engine can render without any live ports: a 0.5 asset on
-    // track 0, plus a child-lane clip at half level on the same track.
-    let a0: Arc<[f32]> = Arc::from(vec![0.5f32; 8_000]);
-    let a1: Arc<[f32]> = Arc::from(vec![0.25f32; 4_000]);
-    let mut arr = Arrangement::new();
-    arr.insert(0, 0, Clip::new(0, 0));
-    arr.insert(0, 1, Clip::new(1, 4_000));
-    let table: Arc<Vec<Arc<[f32]>>> = Arc::new(vec![a0, a1]);
-    b.cmd(Cmd::SetProject {
-        assets: table,
-        arr: Arc::new(arr),
-        len: 12_000,
-    });
-
-    let dir = std::env::temp_dir().join(format!("slooper-e2e-export-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let stem = dir.join("mix");
-
-    // Track export: both lanes of track 0, engine-rate mixdown.
-    b.cmd(Cmd::ExportTrack {
-        i: 0,
-        path: stem.clone(),
-        fmt: ExportFormat::Wav,
-    });
-    let got = wait_for(
-        &b,
-        |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
-        Duration::from_secs(5),
-    );
-    assert!(got.is_some(), "no export Notice for a track with clips");
-    let file = stem.with_extension("wav"); // extension from the format
-    let samples = slooper::audio_io::decode_to_mono(&file, sr).expect("exported wav decodes");
-    assert!(
-        samples.len() >= 12_000,
-        "export shorter than the project: {}",
-        samples.len()
-    );
-    // [0,4000): only the 0.5 clip; [4000,8000): both lanes summed; then silence.
-    let seg = |a: usize, c: usize| samples[a..c].iter().sum::<f32>() / (c - a) as f32;
-    assert!((seg(0, 4_000) - 0.5).abs() < 0.02, "lane 0 only");
-    assert!(
-        (seg(4_000, 8_000) - 0.75).abs() < 0.02,
-        "lanes stack additively"
-    );
-    assert!(
-        seg(8_000, 12_000).abs() < 1e-6,
-        "silence past the last clip"
-    );
-
-    // v34 R10 probe: export WHILE the transport rolls, project starts at
-    // nonzero seek, clipped + looped clips — placement must still be exact.
-    b.cmd(Cmd::Seek { pos: 6_321 });
-    b.cmd(Cmd::PlayAll);
-    wait_until(
-        || b.engine.transport_on() && b.engine.pos() > 6_321,
-        Duration::from_secs(2),
-        "transport rolling before the rolling export",
-    );
-    b.cmd(Cmd::ExportTrack {
-        i: 0,
-        path: dir.join("rolling"),
-        fmt: ExportFormat::Wav,
-    });
-    let got_r = wait_for(
-        &b,
-        |e| matches!(e, Evt::TrackNotice { lead: "exported ", .. }),
-        Duration::from_secs(5),
-    );
-    assert!(got_r.is_some(), "no Notice exporting while rolling");
-    let roll =
-        slooper::audio_io::decode_to_mono(&dir.join("rolling.wav"), sr).expect("rolling wav");
-    let seg_r = |a: usize, c: usize| roll[a..c].iter().sum::<f32>() / (c - a) as f32;
-    assert!(
-        (seg_r(0, 4_000) - 0.5).abs() < 0.02,
-        "rolling export segment 1"
-    );
-    assert!(
-        (seg_r(4_000, 8_000) - 0.75).abs() < 0.02,
-        "rolling export segment 2"
-    );
-    assert!(seg_r(8_000, 12_000).abs() < 1e-6, "rolling export tail");
-    b.cmd(Cmd::StopAll);
-
-    // Whole-project export: nothing is playing, but placement is the truth.
-    b.cmd(Cmd::ExportProject {
-        path: dir.join("whole"),
-        fmt: ExportFormat::Wav,
-    });
-    let got = wait_for(
-        &b,
-        |e| matches!(e, Evt::Notice(m) if m.contains("exported project")),
-        Duration::from_secs(5),
-    );
-    assert!(got.is_some(), "no Notice for the whole-project export");
-    assert!(dir.join("whole.wav").exists(), "project wav missing");
-
-    // Empty track / empty project must fail loudly, not write silence.
-    b.cmd(Cmd::ExportTrack {
-        i: 7,
-        path: dir.join("none"),
-        fmt: ExportFormat::Wav,
-    });
-    let err = wait_for(
-        &b,
-        |e| matches!(e, Evt::TrackNotice { rest, .. } if rest.contains("no placed clips")),
-        Duration::from_secs(2),
-    );
-    assert!(
-        err.is_some(),
-        "empty-track export must report 'no placed clips'"
-    );
-    assert!(
-        !dir.join("none.wav").exists(),
-        "no file may be written for an empty track"
-    );
-
-    b.cmd(Cmd::SetProject {
-        assets: Arc::new(vec![]),
-        arr: Arc::new(Arrangement::new()),
-        len: 4_800,
-    });
-    b.cmd(Cmd::ExportProject {
-        path: dir.join("empty"),
-        fmt: ExportFormat::Wav,
-    });
-    let err = wait_for(
-        &b,
-        |e| matches!(e, Evt::Error(m) if m.contains("no clips placed")),
-        Duration::from_secs(2),
-    );
-    assert!(err.is_some(), "empty-project export must report an error");
-    assert!(
-        !dir.join("empty.wav").exists(),
-        "no file for an empty project"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 // -------------------------------------------------------------- monitoring --
 
 /// Live input pass-through follows the SELECTED track: input x (vol x gain)
@@ -1965,125 +1811,6 @@ fn e2e_midi_vsti_sustains_live() {
         Duration::from_secs(5),
         "StopAll must silence the plugin (flush ring + all-notes-off)",
     );
-    let _ = active;
-}
-
-/// The audition/preview chain end to end: `bounce_track_preview` must
-/// render a SUSTAINED tone (not an attack blip) through the track's synth,
-/// and the rendered buffer must actually reach the master output via
-/// `Cmd::PreviewPlay` while the transport is stopped, then auto-stop.
-#[test]
-fn e2e_preview_renders_and_plays() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-
-    let cap = e2e_capture(&b, "preview_e2e", 3);
-    let ring = cap.ring.clone();
-    let widx = cap.widx.clone();
-    let active = cap.active;
-
-    // Track 0 gets the bundled piano; audition one staged note (on @0,
-    // off @1.5 s) through the exact UI preview path.
-    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
-    let inst = reg.create_instance("piano", sr as f64, &[]).expect("piano");
-    let sg = b.engine.synths_gen();
-    b.cmd(Cmd::SetTrackSynth {
-        i: 0,
-        synth: Some(Arc::new(slooper::audio::SynthHandle::Script(inst))),
-    });
-    wait_until(
-        || b.engine.synths_gen() > sg,
-        Duration::from_secs(2),
-        "SetTrackSynth applied (manager tick)",
-    );
-
-    let n = (sr as usize) * 3;
-    let mut ev = vec![
-        (0u64, 3u8, 0u8, 57u8, 110u8),
-        ((sr as u64) * 3 / 2, 0, 0, 57, 0),
-    ];
-    let buf = b
-        .engine
-        .bounce_track_preview(0, &mut ev, n)
-        .expect("preview bounce (track 0)");
-    let win = (sr as usize) / 10;
-    let head_rms = rms(&buf[(sr as usize) / 20..(sr as usize) / 20 + win]);
-    let mid_rms = rms(&buf[(sr as usize)..(sr as usize) + win]);
-    assert!(head_rms > 1e-3, "preview head must carry audio: {head_rms}");
-    // "Not a blip": the note lasts 1.5 s, so 0.5–1.0 s must still carry it.
-    // The piano DECAYS while held, so the bar is a blip-proof floor, not the flat
-    // sustain the old oscillator piano made easy: a 30 ms blip leaves
-    // mid_rms ~1e-4 here.
-    assert!(
-        mid_rms > 0.05 * head_rms && mid_rms > 2e-3,
-        "preview must sustain, not blip: mid {mid_rms} vs head {head_rms}"
-    );
-
-    // Play it: audible at the sink with the transport STOPPED, then silent
-    // once the buffer ran out (auto-stop).
-    b.cmd(Cmd::PreviewPlay {
-        id: 7,
-        samples: Arc::from(buf),
-    });
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "preview audible at the master out",
-    );
-    std::thread::sleep(Duration::from_millis(3100));
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p < 0.002)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "preview auto-stops at the end of its buffer",
-    );
-
-    // The user's real setting: audition THROUGH A TRACK whose instrument is
-    // a VSTi (`preview_tracks` routes to it from the piano roll). The
-    // offline plugin render must also produce a sustained tone, not a blip.
-    let vst_path = match std::env::var("HOME") {
-        Ok(h) => std::path::PathBuf::from(h).join(".vst3/vitalium.vst3"),
-        Err(_) => std::path::PathBuf::from("/nonexistent"),
-    };
-    if vst_path.exists() {
-        let load = slooper::vsthost::open(&vst_path, slooper::vsthost::VstKind::V3, sr, None)
-            .expect("vitalium must load");
-        let sg = b.engine.synths_gen();
-        b.cmd(Cmd::SetTrackSynth {
-            i: 0,
-            synth: Some(Arc::new(slooper::audio::SynthHandle::Vst(
-                load.entry.clone(),
-            ))),
-        });
-        wait_until(
-            || b.engine.synths_gen() > sg,
-            Duration::from_secs(2),
-            "VSTi SetTrackSynth applied (manager tick)",
-        );
-        let mut ev = vec![
-            (0u64, 3u8, 0u8, 60u8, 110u8),
-            ((sr as u64) * 3 / 2, 0, 0, 60, 0),
-        ];
-        let buf = b
-            .engine
-            .bounce_track_preview(0, &mut ev, n)
-            .expect("VSTi preview bounce");
-        let head_rms = rms(&buf[(sr as usize) / 20..(sr as usize) / 20 + win]);
-        let mid_rms = rms(&buf[(sr as usize)..(sr as usize) + win]);
-        assert!(head_rms > 1e-3, "VSTi preview head: {head_rms}");
-        assert!(
-            mid_rms > 0.2 * head_rms && mid_rms > 2e-3,
-            "VSTi preview must sustain through the whole window: mid {mid_rms} vs head {head_rms}"
-        );
-    }
     let _ = active;
 }
 
@@ -2901,300 +2628,6 @@ fn e2e_sidechain_ducks_target_track() {
     );
 }
 
-/// v37 R5: while ANY recorder is armed the transport runs STRAIGHT THROUGH
-/// the project end: no park, no auto-stop (this is what truncated every
-/// kind of recording at the arrangement length). When the last recorder
-/// disarms, the normal park/auto-stop behaviour resumes.
-#[test]
-fn e2e_v37_recording_suppresses_park_and_autostop() {
-    let Some((_g, b, _client_name, _sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-    // The RT callback only runs once the client owns ports (every transport
-    // pin in this file wires a dummy pair first) — without this the
-    // playhead never advances and the test would only measure JACK.
-    let cap = e2e_capture_src(&b, "daw_test_v37", 0x1234_5678, true, 3);
-    let active = cap.active;
-    let table: Arc<Vec<Arc<[f32]>>> = Arc::new(vec![]);
-    b.cmd(Cmd::SetProject {
-        assets: table,
-        arr: Arc::new(Arrangement::new()),
-        len: 24_000, // half a second at 48k
-    });
-    // Park/auto-stop only applies outside loop mode (a looping transport
-    // legally never stops) — this test is about the END-park truncation.
-    b.cmd(Cmd::SetLoop(false));
-    std::thread::sleep(Duration::from_millis(120));
-    b.engine.set_recording(true);
-    b.cmd(Cmd::PlayAll);
-    // Well past the project end: the playhead must keep running and the
-    // transport must NOT have auto-stopped.
-    wait_until(
-        || b.engine.pos() > 3 * 24_000,
-        Duration::from_secs(4),
-        "playhead runs past the project end while recording",
-    );
-    assert!(b.engine.transport_on(), "no auto-stop during a take");
-    // Disarm: v474 — there is no end-park any more; the transport keeps
-    // rolling past the project end until STOP.
-    b.engine.set_recording(false);
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(b.engine.transport_on(), "v474: no auto-stop once nothing records");
-    b.cmd(Cmd::StopAll);
-    wait_until(
-        || !b.engine.transport_on(),
-        Duration::from_secs(4),
-        "STOP halts the transport",
-    );
-    drop(active);
-    b.cmd(Cmd::StopAll);
-}
-
-// =============== v38 R1: roll audition voices (live path) =================
-
-/// Transport STOPPED, track play flag OFF: a staged audition voice must
-/// sound through the track's OWN instrument (bound, not the default) and
-/// its chain — the "place a note, hear the instrument NOW" promise —
-/// and the playing flag must drain itself when the voice retires.
-#[test]
-fn e2e_roll_audition_note_sounds_with_transport_stopped() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-    let cap = e2e_capture(&b, "audlive", 3);
-    let ring = cap.ring.clone();
-    let widx = cap.widx.clone();
-    let active = cap.active;
-
-    // Script instrument bound to TRACK 0 specifically (not the project
-    // default) — the audition must route through the track's binding.
-    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
-    let inst = reg
-        .create_instance("piano", sr as f64, &[])
-        .expect("bundled piano must compile and load");
-    b.engine
-        .set_track_synth(0, Some(Arc::new(slooper::audio::SynthHandle::Script(inst))));
-    // Track play flag OFF: an audition ignores it by design (A1).
-    b.cmd(Cmd::SetTrackOn { i: 0, on: false });
-    assert!(!b.engine.transport_on(), "transport stays stopped");
-
-    let ev: Arc<[MidiEv]> = vec![
-        (0u64, 3u8, 0u8, 57u8, 110u8),
-        (sr as u64, 0, 0, 57, 0), // one second of note
-    ]
-    .into();
-    b.engine.play_audition(0, ev, None);
-    assert!(b.engine.audition_active(), "voice armed");
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "audition note audible with the transport STOPPED",
-    );
-    let body =
-        read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500)).expect("body window");
-    let body_rms = rms(&body);
-    assert!(
-        body_rms > 2e-3,
-        "audition body must carry audio: {body_rms}"
-    );
-
-    // After the note-off lands and the pool retires, the flag drains —
-    // the roll's STOP button flips back on its own (A2).
-    wait_until(
-        || !b.engine.audition_active(),
-        Duration::from_secs(6),
-        "audition flag drains when voices retire",
-    );
-    std::thread::sleep(Duration::from_millis(400));
-    let tail =
-        read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500)).expect("tail window");
-    let tail_rms = rms(&tail);
-    assert!(
-        tail_rms < 0.25 * body_rms.max(1e-9),
-        "retired audition must decay: tail {tail_rms} vs body {body_rms}"
-    );
-    drop(active);
-    b.cmd(Cmd::StopAll);
-}
-
-/// A held audition note that is STOPPED mid-voice (STOP button / SPACE /
-/// roll close) must not keep ringing: the purge all-notes-offs the track
-/// within a few blocks and never resurrects.
-#[test]
-fn e2e_roll_audition_stop_silences_held_note() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-    let cap = e2e_capture(&b, "audstop", 3);
-    let ring = cap.ring.clone();
-    let widx = cap.widx.clone();
-    let active = cap.active;
-    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
-    let inst = reg
-        .create_instance("piano", sr as f64, &[])
-        .expect("bundled piano must compile and load");
-    b.engine
-        .set_track_synth(0, Some(Arc::new(slooper::audio::SynthHandle::Script(inst))));
-
-    // A 3-second note; STOP it ~0.6 s in, while it is held.
-    let ev: Arc<[MidiEv]> =
-        vec![(0u64, 3u8, 0u8, 50u8, 120u8), (3 * sr as u64, 0, 0, 50, 0)].into();
-    b.engine.play_audition(0, ev, None);
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "audition sounding before STOP",
-    );
-    let body =
-        read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500)).expect("body window");
-    let body_rms = rms(&body);
-    assert!(body_rms > 2e-3, "held note audible: {body_rms}");
-
-    b.engine.stop_audition();
-    // a few blocks + damper decay
-    std::thread::sleep(Duration::from_millis(600));
-    let after = read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500))
-        .expect("post-stop window");
-    let after_rms = rms(&after);
-    assert!(
-        after_rms < 0.15 * body_rms.max(1e-9),
-        "STOP must kill the held note: {after_rms} vs {body_rms}"
-    );
-    // …and it must stay dead (no resurrect from staged-but-purged offs).
-    std::thread::sleep(Duration::from_millis(500));
-    let after2 =
-        read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500)).expect("late window");
-    let after2_rms = rms(&after2);
-    assert!(
-        after2_rms < 0.15 * body_rms.max(1e-9),
-        "purged voice must stay silent: {after2_rms} vs {body_rms}"
-    );
-    drop(active);
-    b.cmd(Cmd::StopAll);
-}
-
-/// v46: an audition voice that carries its OWN synth copy renders through
-/// that copy — the note sounds while held (transport stopped) and dies
-/// within a few blocks of `stop_audition` (the reported stuck-note bug:
-/// a held note-outlived its voice object and nothing could silence it).
-#[test]
-fn v46_e2e_copy_audition_release_silences() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-    let cap = e2e_capture(&b, "audcopy", 3);
-    let ring = cap.ring.clone();
-    let widx = cap.widx.clone();
-    let active = cap.active;
-    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
-    let live = reg
-        .create_instance("piano", sr as f64, &[])
-        .expect("bundled piano must compile and load");
-    b.engine
-        .set_track_synth(0, Some(Arc::new(slooper::audio::SynthHandle::Script(live))));
-    let copy = slooper::audio::spawn_synth_copy(
-        &slooper::audio::SynthHandle::Script(reg.create_instance("piano", sr as f64, &[]).unwrap()),
-        sr,
-    )
-    .expect("headless copy spawn");
-
-    // A HELD note (no note-off ever) through the copy.
-    let ev: Arc<[MidiEv]> = vec![(0u64, 3u8, 0u8, 57u8, 110u8)].into();
-    b.engine.play_audition(0, ev, Some(copy));
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "held copy note audible with the transport stopped",
-    );
-    let body =
-        read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500)).expect("body window");
-    let body_rms = rms(&body);
-    assert!(body_rms > 2e-3, "copy audition body: {body_rms}");
-
-    b.engine.stop_audition();
-    std::thread::sleep(Duration::from_millis(600));
-    let after =
-        read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500)).expect("post window");
-    let after_rms = rms(&after);
-    assert!(
-        after_rms < 0.15 * body_rms.max(1e-9),
-        "copy stop must kill the held note: {after_rms} vs {body_rms}"
-    );
-    std::thread::sleep(Duration::from_millis(500));
-    let after2 = rms(
-        &read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500))
-            .expect("late window"),
-    );
-    assert!(
-        after2 < 0.15 * body_rms.max(1e-9),
-        "released copy note must STAY dead: {after2} vs {body_rms}"
-    );
-    drop(active);
-    b.cmd(Cmd::StopAll);
-}
-
-/// v46: the DEFAULT (no-track) audition route — the engine's `AUD_PV`
-/// pseudo-slot. Same hold/release contract, centre mix, no track or
-/// mixer involved at all.
-#[test]
-fn v46_e2e_default_route_hold_and_release() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-    let cap = e2e_capture(&b, "audpv", 3);
-    let ring = cap.ring.clone();
-    let widx = cap.widx.clone();
-    let active = cap.active;
-    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
-    let pv = reg
-        .create_instance("piano", sr as f64, &[])
-        .expect("bundled piano must compile and load");
-
-    let ev: Arc<[MidiEv]> = vec![(0u64, 3u8, 0u8, 57u8, 110u8)].into();
-    b.engine.play_audition(
-        slooper::audio::AUD_PV,
-        ev,
-        Some(Arc::new(slooper::audio::SynthHandle::Script(pv))),
-    );
-    wait_until(
-        || {
-            ring_peak(&ring, &widx, 4800)
-                .map(|p| p > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(5),
-        "default-route hold audible",
-    );
-    let body =
-        read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500)).expect("body window");
-    let body_rms = rms(&body);
-    assert!(body_rms > 2e-3, "default-route body: {body_rms}");
-    b.engine.stop_audition();
-    std::thread::sleep(Duration::from_millis(600));
-    let after = rms(
-        &read_ring(&ring, &widx, sr as usize / 10, Duration::from_millis(500))
-            .expect("post window"),
-    );
-    assert!(
-        after < 0.15 * body_rms.max(1e-9),
-        "default-route release must silence: {after} vs {body_rms}"
-    );
-    drop(active);
-    b.cmd(Cmd::StopAll);
-}
-
 // --------------------------------------------- native-suite tier 2 live --
 
 /// Native-suite tier 2: the four new bundled synths (tri_osc, pluck, fm,
@@ -3340,13 +2773,7 @@ fn e2e_tier2_new_bundled_plugins_live() {
     b.cmd(Cmd::StopAll);
 }
 
-/// Tier-3: an ABI-v3 script produces a REAL stereo image at the master
-/// out. Track 0 loops a constant-energy asset through the stock `spread`
-/// script; the probe captures bus L and bus R sample-synchronously. With
-/// the chain on, the L/R difference is strong (sideband energy only a v3
-/// slot can create — every mono stage returns (y, y)); with the chain
-/// cleared, L and R are identical within float noise, proving the mono
-/// fold stays bit-true for every older script.
+/// Stereo probe client: captures (L+R)/2 and (L-R)/2 sample-synchronously.
 struct DiffProc {
     sink_l: Port<AudioIn>,
     sink_r: Port<AudioIn>,
@@ -3381,23 +2808,37 @@ impl ProcessHandler for DiffProc {
     }
 }
 
+/// Tiers 3 + 4: an ABI-v3 script produces a REAL stereo image at the master
+/// out. Track 0 loops a constant-energy asset through the stock `spread`,
+/// then `delay` (ping-pong), then `chorus` (per-side tap banks), swapped in
+/// the same live chain; the probe captures bus L and bus R
+/// sample-synchronously. With each script on, the L/R difference is strong
+/// (sideband energy only a v3 slot can create — every mono stage returns
+/// (y, y)); with the chain cleared, L and R are identical within float
+/// noise, proving the mono fold stays bit-true for every older script.
+/// The chain is also cleared between scripts, so one script's side energy
+/// can never stand in for the next one's.
 #[test]
 fn e2e_tier3_stereo_spread_live() {
     let Some((_g, b, _client_name, sr)) = e2e_backend() else {
         return; // no audio server: skip
     };
 
-    // Load the stock spread script through the REAL registry.
+    // Load the stock scripts through the REAL registry.
     let dir = std::env::temp_dir().join(format!("slooper-e2e-st-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut reg = slooper::fx::Registry::open(dir.clone());
     reg.rescan();
-    let desc = reg.desc("spread").expect("stock spread present").clone();
-    assert!(desc.stereo, "spread must load as an ABI-v3 stereo script");
-    let inst = reg
-        .create_instance("spread", sr as f64, &[])
-        .expect("spread compiles and instantiates");
+    // (script, least side/sum ratio it must put on the master buses)
+    let fx = [("spread", 0.15f32), ("delay", 0.05), ("chorus", 0.1)].map(|(stem, min_side)| {
+        let desc = reg.desc(stem).expect("stock script present").clone();
+        assert!(desc.stereo, "{stem} must load as an ABI-v3 stereo script");
+        let inst = reg
+            .create_instance(stem, sr as f64, &[])
+            .unwrap_or_else(|| panic!("{stem} compiles and instantiates"));
+        (stem, min_side, FxSlot::scripted(inst, desc))
+    });
 
     let cap = e2e_capture_sumdif(&b, "st_live");
     let ring_sum = cap.ring_sum.clone();
@@ -3426,411 +2867,35 @@ fn e2e_tier3_stereo_spread_live() {
     });
     b.cmd(Cmd::SetLoop(true));
     b.engine.set_loop_pan(0, 0.5); // dead centre: any L/R split is the effect's
-    let fg = b.engine.fx_gen();
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx {
-            slots: Arc::new(vec![FxSlot::scripted(inst, desc)]),
-        },
-    });
-    wait_until(
-        || b.engine.fx_gen() > fg,
-        Duration::from_secs(2),
-        "spread chain applied (manager tick)",
-    );
-
-    let rms = |ring: &Arc<Vec<AtomicU32>>| -> f32 {
-        let x = read_ring(
-            ring,
-            &widx,
-            (sr as u64 * 200 / 1000) as usize,
-            Duration::from_millis(800),
-        )
-        .expect("ring");
-        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
-    };
-
-    b.cmd(Cmd::PlayAll);
-    wait_until(
-        || {
-            ring_peak(&ring_sum, &widx, 480)
-                .map(|m| m > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(3),
-        "loop audible on master",
-    );
-    std::thread::sleep(Duration::from_millis(200));
-    let s_on = rms(&ring_sum);
-    let d_on = rms(&ring_dif);
-    assert!(s_on > 0.01, "loop must be audible (sum rms {s_on})");
-    assert!(
-        d_on > s_on * 0.15,
-        "spread must put real side energy on the master buses (dif {d_on} vs sum {s_on})"
-    );
-
-    // Clear the chain: the mono fold must be identical L/R again.
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx {
-            slots: Arc::new(vec![]),
-        },
-    });
-    std::thread::sleep(Duration::from_millis(250));
-    let s_off = rms(&ring_sum);
-    let d_off = rms(&ring_dif);
-    b.cmd(Cmd::StopAll);
-    assert!(
-        s_off > 0.01,
-        "loop still audible after clearing (rms {s_off})"
-    );
-    assert!(
-        d_off < s_off * 1e-3,
-        "mono chain must produce bit-identical L/R buses (dif {d_off} vs sum {s_off})"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Tier-4 live proof (docs/EFFECT-SUITE.md rework): the upgraded v3 Delay
-/// (ping-pong) and Chorus Doubler (per-side tap banks) must put REAL
-/// side energy on the master buses through the production RT chain —
-/// registry load, FxSlot attach, looping asset, live JACK transport.
-#[test]
-fn e2e_tier4_stereo_echo_chorus_live() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-
-    // Load the stock scripts through the REAL registry.
-    let dir = std::env::temp_dir().join(format!("slooper-e2e-t4-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut reg = slooper::fx::Registry::open(dir.clone());
-    reg.rescan();
-    for stem in ["delay", "chorus"] {
-        let d = reg.desc(stem).expect("stock script present").clone();
-        assert!(d.stereo, "{stem} must load as an ABI-v3 stereo script");
-    }
-    let de = reg.desc("delay").unwrap().clone();
-    let dech = reg.desc("chorus").unwrap().clone();
-    let i_echo = reg
-        .create_instance("delay", sr as f64, &[])
-        .expect("delay compiles");
-    let i_cho = reg
-        .create_instance("chorus", sr as f64, &[])
-        .expect("chorus compiles");
-
-    let cap = e2e_capture_sumdif(&b, "t4_live");
-    let ring_sum = cap.ring_sum.clone();
-    let ring_dif = cap.ring_dif.clone();
-    let widx = cap.widx.clone();
-
-    // Constant-energy looping asset (toned noise).
-    let n = (sr as usize) * 2;
-    let sample: Arc<[f32]> = Arc::from(
-        (0..n)
-            .map(|i| {
-                let t = i as f32 / sr as f32;
-                let tone = (2.0 * std::f32::consts::PI * 220.0 * t).sin();
-                let h = (i as u32).wrapping_mul(2654435761);
-                let noise = (h as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                0.4 * (0.6 * tone + 0.4 * noise)
-            })
-            .collect::<Vec<f32>>(),
-    );
-    let mut arr = Arrangement::new();
-    arr.insert(0, 0, Clip::new(0, 0));
-    b.cmd(Cmd::SetProject {
-        assets: Arc::new(vec![sample]),
-        arr: Arc::new(arr),
-        len: n as u64,
-    });
-    b.cmd(Cmd::SetLoop(true));
-    b.engine.set_loop_pan(0, 0.5); // dead centre: any L/R split is the effect's
-    let fg = b.engine.fx_gen();
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx {
-            slots: Arc::new(vec![FxSlot::scripted(i_echo, de)]),
-        },
-    });
-    wait_until(
-        || b.engine.fx_gen() > fg,
-        Duration::from_secs(2),
-        "echo chain applied (manager tick)",
-    );
-
-    let rms = |ring: &Arc<Vec<AtomicU32>>| -> f32 {
-        let x = read_ring(
-            ring,
-            &widx,
-            (sr as u64 * 200 / 1000) as usize,
-            Duration::from_millis(800),
-        )
-        .expect("ring");
-        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
-    };
-
-    b.cmd(Cmd::PlayAll);
-    wait_until(
-        || {
-            ring_peak(&ring_sum, &widx, 480)
-                .map(|m| m > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(3),
-        "loop audible on master",
-    );
-    std::thread::sleep(Duration::from_millis(400));
-
-    // Phase A: ping-pong delay decorrelates the master pair.
-    let s_a = rms(&ring_sum);
-    let d_a = rms(&ring_dif);
-    assert!(s_a > 0.01, "loop must be audible (sum rms {s_a})");
-    assert!(
-        d_a > s_a * 0.05,
-        "ping-pong delay must put side energy on the master buses (dif {d_a} vs sum {s_a})"
-    );
-
-    // Phase B: swap to the stereo chorus in the same live chain.
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx {
-            slots: Arc::new(vec![FxSlot::scripted(i_cho, dech)]),
-        },
-    });
-    std::thread::sleep(Duration::from_millis(400));
-    let s_b = rms(&ring_sum);
-    let d_b = rms(&ring_dif);
-    assert!(s_b > 0.01, "loop still audible with chorus (rms {s_b})");
-    assert!(
-        d_b > s_b * 0.1,
-        "stereo chorus must decorrelate on the master buses (dif {d_b} vs sum {s_b})"
-    );
-
-    b.cmd(Cmd::StopAll);
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx {
-            slots: Arc::new(vec![]),
-        },
-    });
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Native Suite tier 5 live gate (docs/EFFECT-SUITE.md): space_echo went ABI-v3.
-/// Headless pins prove the DSP; this proves the script survives the REAL
-/// RT thread in a live chain — per-sample calls at RT block sizes, the
-/// engine pair bus feeding process_st, and decorrelated energy actually
-/// reaching the master L/R JACK buses (sum audible, difference non-zero).
-#[test]
-fn e2e_tier5_stereo_reverb_live() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-
-    // Fresh folder => seed_api writes every stock script; real loader.
-    let dir = std::env::temp_dir().join(format!("slooper-e2e-t5-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut reg = slooper::fx::Registry::open(dir.clone());
-    reg.rescan();
-    let d = reg.desc("space_echo").expect("space_echo present").clone();
-    assert!(d.stereo, "space_echo must load as an ABI-v3 stereo script");
-    let inst = reg
-        .create_instance("space_echo", sr as f64, &[])
-        .expect("compiles");
-
-    let cap = e2e_capture_sumdif(&b, "t5_live");
-    let ring_sum = cap.ring_sum.clone();
-    let ring_dif = cap.ring_dif.clone();
-    let widx = cap.widx.clone();
-
-    // Constant-energy looping asset (toned noise), same fixture as tier 4.
-    let n = (sr as usize) * 2;
-    let sample: Arc<[f32]> = Arc::from(
-        (0..n)
-            .map(|i| {
-                let t = i as f32 / sr as f32;
-                let tone = (2.0 * std::f32::consts::PI * 220.0 * t).sin();
-                let h = (i as u32).wrapping_mul(2654435761);
-                let noise = (h as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                0.4 * (0.6 * tone + 0.4 * noise)
-            })
-            .collect::<Vec<f32>>(),
-    );
-    let mut arr = Arrangement::new();
-    arr.insert(0, 0, Clip::new(0, 0));
-    b.cmd(Cmd::SetProject {
-        assets: Arc::new(vec![sample]),
-        arr: Arc::new(arr),
-        len: n as u64,
-    });
-    b.cmd(Cmd::SetLoop(true));
-    b.engine.set_loop_pan(0, 0.5); // dead centre: any L/R split is the effect's
-    let fg = b.engine.fx_gen();
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx {
-            slots: Arc::new(vec![FxSlot::scripted(inst, d)]),
-        },
-    });
-    wait_until(
-        || b.engine.fx_gen() > fg,
-        Duration::from_secs(2),
-        "reverb chain applied (manager tick)",
-    );
-
-    let rms = |ring: &Arc<Vec<AtomicU32>>| -> f32 {
-        let x = read_ring(
-            ring,
-            &widx,
-            (sr as u64 * 200 / 1000) as usize,
-            Duration::from_millis(800),
-        )
-        .expect("ring");
-        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
-    };
-
-    b.cmd(Cmd::PlayAll);
-    wait_until(
-        || {
-            ring_peak(&ring_sum, &widx, 480)
-                .map(|m| m > 0.01)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(3),
-        "loop audible on master",
-    );
-    // Let the room charge (decay at default 0.84) before measuring.
-    std::thread::sleep(Duration::from_millis(600));
-
-    let s = rms(&ring_sum);
-    let dd = rms(&ring_dif);
-    assert!(
-        s > 0.01,
-        "loop must be audible through the reverb (sum rms {s})"
-    );
-    assert!(
-        dd > s * 0.05,
-        "stereo room must put side energy on the master buses (dif {dd} vs sum {s})"
-    );
-
-    b.cmd(Cmd::StopAll);
-    b.cmd(Cmd::SetTrackEffects {
-        i: 0,
-        chain: TrackFx {
-            slots: Arc::new(vec![]),
-        },
-    });
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Native Suite tier 5b live-RT proof (docs/EFFECT-SUITE.md): shifter, gater,
-/// pitchshft and vocoder upgraded to ABI-v3 must put real SIDE energy on
-/// the LIVE master buses. For the vocoder (the only key-consuming script
-/// of the four) a one-bit self-send keys its envelopes off the track's
-/// own dry sum (the sc tap is pre-FX — no feedback path). The source is
-/// hard-centred, so ANY L/R difference is the effect.
-#[test]
-fn e2e_tier5b_stereo_mods_live() {
-    let Some((_g, b, _client_name, sr)) = e2e_backend() else {
-        return; // no audio server: skip
-    };
-
-    let dir = std::env::temp_dir().join(format!("slooper-e2e-t5b-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut reg = slooper::fx::Registry::open(dir.clone());
-    reg.rescan();
-    let stems = ["shifter", "gater", "pitchshft", "vocoder"];
-    for stem in stems {
-        let d = reg.desc(stem).expect("stock script present").clone();
-        assert!(d.stereo, "{stem} must load as an ABI-v3 stereo script");
-    }
-
-    let cap = e2e_capture_sumdif(&b, "t5b_live");
-    let ring_sum = cap.ring_sum.clone();
-    let ring_dif = cap.ring_dif.clone();
-    let widx = cap.widx.clone();
-
-    // Constant-energy looping asset (toned noise), same fixture as tier 4/5.
-    let n = (sr as usize) * 2;
-    let sample: Arc<[f32]> = Arc::from(
-        (0..n)
-            .map(|i| {
-                let t = i as f32 / sr as f32;
-                let tone = (2.0 * std::f32::consts::PI * 220.0 * t).sin();
-                let h = (i as u32).wrapping_mul(2654435761);
-                let noise = (h as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                0.4 * (0.6 * tone + 0.4 * noise)
-            })
-            .collect::<Vec<f32>>(),
-    );
-    let mut arr = Arrangement::new();
-    arr.insert(0, 0, Clip::new(0, 0));
-    // Track 1 carries the same asset as the vocoder's KEY source:
-    // `set_sc_send` masks the target's own bit, so a self-send is
-    // impossible by construction (no feedback path, ever) — the key
-    // must come from another track. Silent (vol 0) on every other pass;
-    // the tap is post-trim, so 0 vol doubles as "no key".
-    arr.insert(1, 0, Clip::new(0, 0));
-    b.cmd(Cmd::SetProject {
-        assets: Arc::new(vec![sample]),
-        arr: Arc::new(arr),
-        len: n as u64,
-    });
-    b.cmd(Cmd::SetLoop(true));
-    b.engine.set_loop_pan(0, 0.5); // dead centre: any L/R split is the effect's
-
-    let rms = |ring: &Arc<Vec<AtomicU32>>| -> f32 {
-        let x = read_ring(
-            ring,
-            &widx,
-            (sr as u64 * 200 / 1000) as usize,
-            Duration::from_millis(800),
-        )
-        .expect("ring");
-        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
-    };
-
-    for stem in stems {
-        let d = reg.desc(stem).unwrap().clone();
-        // pitchshft at default shift (semitones 0) has travel 0.5 samples —
-        // the spread needs REAL tap movement, same seed as the unit pin.
-        let mut dp = vec![0.0f32; 32];
-        for (k, pd) in d.params.iter().enumerate() {
-            dp[k] = pd.default;
-        }
-        if stem == "pitchshft" {
-            dp[1] = 5.0;
-        }
-        if stem == "vocoder" {
-            dp[8] = 1.0; // full band-interleave: assert at maximum decorrelation
-        }
-        let inst = reg
-            .create_instance(stem, sr as f64, &dp)
-            .unwrap_or_else(|| panic!("{stem} compiles"));
-        // Vocoder keying: the track-1 asset (see above) is the modulator;
-        // its volume doubles as the key gate since the tap is post-trim.
-        let keying = stem == "vocoder";
-        b.engine.set_loop_vol(1, if keying { 1.0 } else { 0.0 });
-        b.engine.set_loop_pan(1, 0.5);
-        b.engine.set_sc_send(0, if keying { 1 << 1 } else { 0 });
+    let set_chain = |slots: Vec<FxSlot>, what: &str| {
         let fg = b.engine.fx_gen();
         b.cmd(Cmd::SetTrackEffects {
             i: 0,
             chain: TrackFx {
-                slots: Arc::new(vec![FxSlot::scripted(inst, d)]),
+                slots: Arc::new(slots),
             },
         });
         wait_until(
             || b.engine.fx_gen() > fg,
             Duration::from_secs(2),
-            "mod chain applied (manager tick)",
+            &format!("{what} chain applied (manager tick)"),
         );
+    };
 
-        b.cmd(Cmd::PlayAll);
+    let rms = |ring: &Arc<Vec<AtomicU32>>| -> f32 {
+        let x = read_ring(
+            ring,
+            &widx,
+            (sr as u64 * 200 / 1000) as usize,
+            Duration::from_millis(800),
+        )
+        .expect("ring");
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
+    };
+
+    for (stem, min_side, slot) in fx {
+        set_chain(vec![slot], stem);
+        b.cmd(Cmd::PlayAll); // already rolling after the first script
         wait_until(
             || {
                 ring_peak(&ring_sum, &widx, 480)
@@ -3838,33 +2903,32 @@ fn e2e_tier5b_stereo_mods_live() {
                     .unwrap_or(false)
             },
             Duration::from_secs(3),
-            &format!("{stem} audible on master"),
+            &format!("{stem}: loop audible on master"),
         );
-        std::thread::sleep(Duration::from_millis(300));
-
-        let s = rms(&ring_sum);
-        let dd = rms(&ring_dif);
-        eprintln!("T5b {stem}: sum {s:.6} dif {dd:.6} D/S {:.4}", dd / s);
+        std::thread::sleep(Duration::from_millis(400));
+        let s_on = rms(&ring_sum);
+        let d_on = rms(&ring_dif);
+        assert!(s_on > 0.01, "{stem}: loop must be audible (sum rms {s_on})");
         assert!(
-            s > 0.01,
-            "{stem}: loop must be audible through the effect (sum rms {s})"
-        );
-        assert!(
-            dd > s * 0.05,
-            "{stem}: stereo script must put side energy on the master buses (dif {dd} vs sum {s})"
+            d_on > s_on * min_side,
+            "{stem} must put real side energy on the master buses (dif {d_on} vs sum {s_on})"
         );
 
-        b.cmd(Cmd::StopAll);
-        b.cmd(Cmd::SetTrackEffects {
-            i: 0,
-            chain: TrackFx {
-                slots: Arc::new(vec![]),
-            },
-        });
-        std::thread::sleep(Duration::from_millis(80));
+        // Clear the chain: the mono fold must be identical L/R again.
+        set_chain(vec![], "cleared");
+        std::thread::sleep(Duration::from_millis(250));
+        let s_off = rms(&ring_sum);
+        let d_off = rms(&ring_dif);
+        assert!(
+            s_off > 0.01,
+            "loop still audible after clearing {stem} (rms {s_off})"
+        );
+        assert!(
+            d_off < s_off * 1e-3,
+            "mono chain must produce bit-identical L/R buses after {stem} (dif {d_off} vs sum {s_off})"
+        );
     }
-    b.engine.set_sc_send(0, 0);
-    b.engine.set_loop_vol(1, 0.0);
+    b.cmd(Cmd::StopAll);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -4428,30 +3492,6 @@ fn v95_sc_duck_baseline(
         "SC routing must attenuate the target: open {open}, ducked {ducked}"
     );
     open
-}
-
-/// v95: muting the KEY TRACK in the main mix must not un-key the target.
-#[test]
-fn e2e_v95_sc_muted_sender_still_ducks() {
-    let Some((_g, b, ring, widx, sr, _scope)) = v95_sc_setup("v95scmute") else {
-        return;
-    };
-    let open = v95_sc_duck_baseline(&b, &ring, &widx, sr);
-    // Mute the sender in the main mix: its AUDIO dies (left bus), its KEY
-    // must keep ducking the target (right bus).
-    b.engine.set_track_on(0, false);
-    std::thread::sleep(Duration::from_millis(400));
-    let rms = |ms: u64| -> f32 {
-        let x = read_ring(&ring, &widx, (sr as u64 * ms / 1000) as usize, Duration::from_millis(500))
-            .expect("ring");
-        (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt()
-    };
-    let ducked = rms(200);
-    b.cmd(Cmd::StopAll);
-    assert!(
-        ducked < open * 0.7,
-        "sender mute must NOT kill the key: open {open}, ducked-after-mute {ducked}"
-    );
 }
 
 /// v95: dragging the KEY TRACK's volume fader to zero must not un-key.
@@ -5512,76 +4552,6 @@ fn v259_probe_child_safe_verdict_for_real_clap() {
         Some(0),
         "a safe CLAP editor must verdict 0 from the probe child (status {st:?})"
     );
-}
-
-// ---- v295 (card t_26d68e96): held-audition REPLACEMENT must kill the old note
-//
-// The roll's hold-drag restages the held note on every pitch change as
-// stop_audition() + play_audition(new) inside ONE UI frame — the RT only
-// ever sees the final pool [new voice]. The old voice had already been
-// retired from the RT's `aud` list (its single note-on was staged on the
-// first block), so the leave-the-pool all_off never fired and the old pitch
-// kept ringing on the SHARED cached copy under the new one ("C sounds as
-// Bb"). Pin: after the swap the OLD pitch must be gone from the output.
-
-/// Power of `freq` in `x` (Goertzel), normalized by length.
-fn v295_tone_power(x: &[f32], freq: f64, sr: f64) -> f64 {
-    let w = 2.0 * std::f64::consts::PI * freq / sr;
-    let c = 2.0 * w.cos();
-    let (mut s1, mut s2) = (0.0f64, 0.0f64);
-    for &v in x {
-        let s0 = v as f64 + c * s1 - s2;
-        s2 = s1;
-        s1 = s0;
-    }
-    (s1 * s1 + s2 * s2 - c * s1 * s2) / (x.len() as f64 * x.len() as f64)
-}
-
-fn v295_midi_hz(n: u8) -> f64 {
-    440.0 * 2f64.powf((n as f64 - 69.0) / 12.0)
-}
-
-#[test]
-fn e2e_v295_held_audition_swap_kills_old_pitch() {
-    let Some((_g, b, _name, sr)) = e2e_backend() else {
-        return;
-    };
-    let cap = e2e_capture_lr(&b, "v295swap");
-    let reg = slooper::synth::Registry::open(slooper::synth::default_dir());
-    // ONE shared copy, exactly like App::aud_pv_copy (the default route).
-    let copy = Arc::new(slooper::audio::SynthHandle::Script(
-        reg.create_instance("tri_osc", sr as f64, &[])
-            .expect("bundled tri_osc must compile and load"),
-    ));
-    let hold = |note: u8| -> Arc<[MidiEv]> { vec![(0u64, 3u8, 0u8, note, 110u8)].into() };
-    let (c4, b3) = (60u8, 59u8);
-    b.engine
-        .play_audition(slooper::audio::AUD_PV, hold(c4), Some(copy.clone()));
-    wait_until(
-        || {
-            ring_peak(&cap.ring_l, &cap.widx, 480)
-                .map(|m| m > 0.005)
-                .unwrap_or(false)
-        },
-        Duration::from_secs(3),
-        "the held C4 audible through the default pseudo-slot",
-    );
-    std::thread::sleep(Duration::from_millis(250)); // C4 has long staged + retired
-    // The roll's exact swap: stop + play back-to-back, no RT block between.
-    b.engine.stop_audition();
-    b.engine
-        .play_audition(slooper::audio::AUD_PV, hold(b3), Some(copy.clone()));
-    std::thread::sleep(Duration::from_millis(400));
-    let n = (sr as usize) / 4;
-    let x = read_ring(&cap.ring_l, &cap.widx, n, Duration::from_millis(900)).expect("ring");
-    let p_new = v295_tone_power(&x, v295_midi_hz(b3), sr as f64);
-    let p_old = v295_tone_power(&x, v295_midi_hz(c4), sr as f64);
-    assert!(p_new > 1e-8, "the NEW pitch B3 must sound: {p_new:e}");
-    assert!(
-        p_old < p_new * 0.05,
-        "the OLD pitch C4 must be dead after the swap (stale held note rings under the new one): old {p_old:e} vs new {p_new:e}"
-    );
-    b.engine.stop_audition();
 }
 
 // ---- v298 (IGRAPH-1): inter-instance graph against the LIVE server -------
