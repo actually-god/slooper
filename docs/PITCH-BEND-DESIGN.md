@@ -62,8 +62,8 @@ The single-reader misses are reading errors, not wrong pitch:
   reverse.
 
 **Grain does have a real flaw at -24 st.** Neighbouring periods come out unequal,
-which is heard as roughness: at key 60 the level halfway between harmonics rises
-from about -25 dB to as much as -2 dB. With the plugin's echo turned off, two
+which should sound rough (nobody has listened yet): at key 60 the level halfway
+between harmonics rises from about -25 dB to as much as -2 dB. With the plugin's echo turned off, two
 points there (5.95 and 5.98 s) are missed by both readers, so the pitch itself is
 wrong at those two. Step 4 has to fix this.
 
