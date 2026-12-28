@@ -63,9 +63,10 @@ The single-reader misses are reading errors, not wrong pitch:
 
 **Grain does have a real flaw at -24 st.** Neighbouring periods come out unequal,
 which should sound rough (nobody has listened yet): at key 60 the level halfway
-between harmonics rises from about -25 dB to as much as -2 dB. With the plugin's echo turned off, two
-points there (5.95 and 5.98 s) are missed by both readers, so the pitch itself is
-wrong at those two. Step 4 has to fix this.
+between harmonics rises from about -25 dB to as much as -2 dB. In a run with the plugin's
+echo turned off, neither reader finds the drawn pitch at two points there (5.95
+and 5.98 s), and they disagree about what is there instead (170 and 1,063 cents
+off), so the audio is irregular at those points. Step 4 has to fix this.
 
 Vowel change, as dB between the bent note's harmonics and the unbent note's
 spectral envelope (lower = same vowel). The same render is the reference, so an
@@ -80,8 +81,9 @@ unchanged note reads 0:
 | wheel, where the curve is not 0 | 11.2 to 21.6 |
 | tape, where the curve is not 0 | 15.0 to 29.6 |
 
-So with grain the pitch follows the curve, and the vowel changes no more than it
-does when the plugin plays the same note twice.
+So with grain the pitch follows the curve, and every vowel figure is below the
+smallest one from a 0.10 turn of the Vowel knob. Key for key it can be a little
+above the plugin's own repeats (5.9 against 4.2 at key 60).
 
 ### Other instruments, default patches, key 60 (Nekobi: 48)
 
@@ -141,7 +143,8 @@ offsets must match, or a bent note drifts against its neighbours:
   amount.
 
 **CPU.** The audio thread only adds finished samples. On the worker, per second
-of note (probe code, not optimised):
+of note (probe code, not optimised; averages over the whole -24 to +24 st test
+curve):
 
 | Work | Measured |
 |---|---|
@@ -202,6 +205,9 @@ On Delay Lama that changes the vowel of every note, the same fault as the curves
 - **Live keys** cannot be rendered ahead, so they keep the wheel. This limit
   stays, and must be in the user docs.
 - Plugins with per-note tuning (CLAP, VST3) keep it for unbent notes.
+- **Recorded wheel lanes and the hardware wheel** stay raw MIDI. For pattern
+  notes slooper adds no tuning offset to them once step 8 is in; live keys keep
+  today's sum of wheel and offset.
 
 ## 8. Two faults found on the way
 
