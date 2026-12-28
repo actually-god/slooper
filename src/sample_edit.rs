@@ -1056,15 +1056,16 @@ mod tests {
 
     #[test]
     fn v187_sampleedit_old_json_defaults() {
-        // A project saved before v187: no loop fields at all. It must
-        // load as OFF (serde defaults), never error, never loop.
-        let old = r#"{"reverse":true,"pingpong":false,"pitch_cents":100.0,
+        // A project saved before v187: no loop or trim (v190) fields at
+        // all. It must load as OFF (serde defaults), never error, never loop.
+        let old = r#"{"reverse":true,"pingpong":true,"pitch_cents":100.0,
             "bend_start_cents":0.0,"bend_end_cents":0.0,"stretch":1.0,
             "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
             "fade_out_ms":0.0,"fade_out":"Sin"}"#;
         let e: SampleEdit = serde_json::from_str(old).unwrap();
-        assert!(e.reverse && (e.pitch_cents - 100.0).abs() < 1e-6, "old fields kept");
+        assert!(e.reverse && e.pingpong && (e.pitch_cents - 100.0).abs() < 1e-6, "old fields kept");
         assert!(!e.loop_on && e.loop_start_ms == 0.0 && e.loop_end_ms == 0.0, "old project = OFF");
+        assert!(e.attack_offset_ms == 0.0 && e.tail_cut_ms == 0.0, "old project = untrimmed");
     }
 
     #[test]
@@ -1112,24 +1113,6 @@ mod tests {
         for needle in ["\"attack_offset_ms\":3.5", "\"tail_cut_ms\":12.25", "\"loop_on\":true"] {
             assert!(j.contains(needle), "JSON lacks {needle}: {j}");
         }
-    }
-
-    #[test]
-    fn v190_sampleedit_old_json_defaults() {
-        // A project saved before v190 (and even before v187): no trim or
-        // loop fields. It must load them as 0 = untouched, never error.
-        let old = r#"{"reverse":false,"pingpong":true,"pitch_cents":-50.0,
-            "bend_start_cents":0.0,"bend_end_cents":0.0,"stretch":1.0,
-            "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
-            "fade_out_ms":0.0,"fade_out":"Sin"}"#;
-        let e: SampleEdit = serde_json::from_str(old).unwrap();
-        assert!(e.pingpong && (e.pitch_cents + 50.0).abs() < 1e-6, "old fields kept");
-        assert!(
-            e.attack_offset_ms == 0.0 && e.tail_cut_ms == 0.0,
-            "old project = untouched: {} {}",
-            e.attack_offset_ms,
-            e.tail_cut_ms
-        );
     }
 
     #[test]

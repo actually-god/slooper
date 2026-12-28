@@ -548,9 +548,8 @@ plugins without a SC input behave exactly as before (no bus, no key).
 * `v95_sc_export_muted_sender_still_keys` / `v95_sc_export_tap_tracks_gain_pan`:
   the offline mirror — exact duck values prove the export tap is
   mute/fader-independent and gain/pan-preserving (depth ∝ gain, hard
-  pan × 1/√2, volume has zero effect). `v48_export_sidechain_ducks_target`
-  re-targeted to the new contract in the same commit.
-* v97 receive levels: `v97_engine_sc_recv_defaults_and_clamp` (unity
+  pan × 1/√2, volume has zero effect).
+* v97 receive levels: `v260_sc_engine_listen_row_defaults` (unity
   table, clamping, per-pair independence); `v97_sc_export_recv_gain_scales_pair`
   (two senders, exact duck math per pair level, unity = pre-v97 blend);
   `v260_sc_config_selfpair_deserializes` (sparse persistence);

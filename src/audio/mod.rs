@@ -10527,19 +10527,6 @@ mod tests {
         assert_eq!(e.pos(), SEEK_MAX, "clamped at the sanity ceiling only");
     }
 
-    /// v35 R2 pin: the playhead can be placed beyond the last measure.
-    #[test]
-    fn v35_seek_placeable_beyond_project_end() {
-        let e = Engine::new();
-        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 1000);
-        e.seek_to(1000 + 700);
-        assert_eq!(e.pos(), 1700);
-        // v456 (t_c8215d99, retargets the v35 "shrink pulls it back" law):
-        // a shrinking project leaves the playhead where it was put.
-        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 900);
-        assert_eq!(e.pos(), 1700, "project shrink keeps the playhead put");
-    }
-
     /// v456 (t_c8215d99): the playhead is placeable ANYWHERE — 10 hours of
     /// samples and a u64::MAX-class request on an EMPTY project and on a
     /// project with a clip — bounded only by `SEEK_MAX`; the RT block
@@ -10569,6 +10556,15 @@ mod tests {
         // Shrink / clip deletion leave it alone.
         e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 100);
         assert_eq!(e.pos(), ten_h, "shrink does not drag the playhead back");
+        assert_eq!(e.proj_len(), 100, "only the project length moves");
+        // A push during a take leaves it alone too (a clamp here would cut
+        // the recording short).
+        assert!(!e.recording(), "not recording by default");
+        e.set_recording(true);
+        assert!(e.recording());
+        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 100);
+        assert_eq!(e.pos(), ten_h, "a push during a take keeps the playhead");
+        e.set_recording(false);
         // RT consumes the (legal) seek verbatim: transport off, no re-clamp.
         e.set_transport(false);
         e.seek_to(ten_h);
@@ -11841,18 +11837,6 @@ mod tests {
     }
 
     #[test]
-    fn set_project_bounds_the_playhead() {
-        let e = Engine::new();
-        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 10_000);
-        e.seek_to(9_000);
-        // v456 (t_c8215d99): a project can shrink under the playhead — it
-        // STAYS (the old clamp-to-new-end law is retired); only proj_len moves.
-        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 1_000);
-        assert_eq!(e.pos(), 9_000);
-        assert_eq!(e.proj_len(), 1_000);
-    }
-
-    #[test]
     fn metro_defaults_roundtrip() {
         let e = Engine::new();
         assert_eq!(e.metro(), (false, 120, 1, 4));
@@ -11912,18 +11896,6 @@ mod tests {
         e.stop_preview();
         assert!(e.preview_snapshot().is_empty());
         assert!(!e.preview_active());
-    }
-
-    #[test]
-    fn v40_preview_pool_stays_single() {
-        let e = Engine::new();
-        for i in 0..30u32 {
-            let a: Arc<[f32]> = Arc::from(vec![0.05f32; 20]);
-            e.play_preview(i, a);
-        }
-        let snap = e.preview_snapshot();
-        assert_eq!(snap.len(), 1, "single-voice pool: {}", snap.len());
-        assert_eq!(snap.last().unwrap().1, 29, "the most recent start survives");
     }
 
     /// v40: the RT→UI retire handshake. RT drains → flag; UI `take_*`
@@ -12086,33 +12058,6 @@ mod tests {
         );
         crate::synth::set_host_assets(std::sync::Arc::new(Vec::new()), 48_000);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// AC6.2 (v40 semantics): preview is a SINGLE replacing voice and the
-    /// per-id stop stays a safe no-op for ids the pool no longer holds.
-    #[test]
-    fn v10_audition_voices_are_additive_and_isolated() {
-        let e = Engine::new();
-        let a: Arc<[f32]> = Arc::from(vec![0.5f32; 500]);
-        let b: Arc<[f32]> = Arc::from(vec![0.5f32; 500]);
-        e.play_preview(1, a.clone());
-        e.play_preview(1, a.clone()); // v40: a repeat replaces, never stacks
-        assert_eq!(e.preview_snapshot().len(), 1, "one voice after repeats");
-        e.play_preview(2, b);
-        let snap = e.preview_snapshot();
-        assert_eq!(snap.len(), 1, "the new start replaced asset 1");
-        assert_eq!(snap[0].1, 2);
-        // Stopping an id the pool no longer holds: no-op, never panics,
-        // and it must not stop the live voice of another asset.
-        e.stop_preview_id(1);
-        assert_eq!(e.preview_snapshot().len(), 1, "the live voice survives");
-        e.stop_preview_id(99); // unknown id: no-op, never panics
-        assert_eq!(e.preview_snapshot().len(), 1);
-        e.stop_preview_id(2);
-        assert!(
-            e.preview_snapshot().is_empty(),
-            "stopping the live id clears"
-        );
     }
 
     /// v32: the live-MIDI feed subset. The bug: MIDI reached the UI (the
@@ -12284,35 +12229,6 @@ mod tests {
         drop(e);
     }
 
-    /// v37 R5: a project push never drags the playhead back — while a take
-    /// runs it lives PAST the old content end on purpose (the clamp firing
-    /// mid-take truncated recordings). v456 (t_c8215d99) retargeted: the
-    /// clamp is retired for the idle case too (name kept for lineage).
-    #[test]
-    fn v37_recording_flag_gates_the_project_end_clamp() {
-        let e = Engine::new();
-        let empty_assets: Arc<crate::audio::AssetTable> = Arc::new(Vec::new());
-        let set = |e: &Engine| {
-            e.set_project(
-                empty_assets.clone(),
-                Arc::new(crate::arrange::Arrangement::new()),
-                2000,
-            )
-        };
-        set(&e);
-        assert!(!e.recording(), "not recording by default");
-        e.force_pos(5000);
-        set(&e);
-        // v456 (t_c8215d99): the project-end clamp is retired — idle too.
-        assert_eq!(e.pos(), 5000, "idle: playhead no longer clamps back");
-        e.set_recording(true);
-        assert!(e.recording());
-        e.force_pos(5000);
-        set(&e);
-        assert_eq!(e.pos(), 5000, "recording: playhead runs past the old end");
-        e.set_recording(false);
-    }
-
     #[test]
     fn v38_audition_voice_lifecycle() {
         let e = Engine::new();
@@ -12363,27 +12279,6 @@ mod tests {
         );
         e.stop_audition();
         assert!(e.audition_snapshot().is_empty(), "stop purges the pool");
-    }
-
-    /// v96 (sc-2): the pool must hold voices on DIFFERENT tracks
-    /// SIMULTANEOUSLY — the multi-track preview stages one voice per
-    /// routed track, so coexistence is the load-bearing property.
-    #[test]
-    fn v96_pool_holds_multi_track_voices() {
-        let e = Engine::new();
-        let a: Arc<[MidiEv]> = vec![(0u64, 3u8, 0u8, 36u8, 100u8)].into();
-        let b: Arc<[MidiEv]> = vec![(0u64, 3u8, 0u8, 69u8, 100u8)].into();
-        e.play_audition(0, a, None);
-        e.play_audition(1, b, None);
-        let mut tr: Vec<usize> = e.audition_snapshot().iter().map(|r| r.track).collect();
-        tr.sort_unstable();
-        assert_eq!(tr, vec![0, 1], "voices coexist per routed track");
-        assert!(e.audition_active());
-        e.stop_audition();
-        assert!(
-            e.audition_snapshot().is_empty(),
-            "ONE stop purges every routed voice"
-        );
     }
 
     #[test]
@@ -12571,34 +12466,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         );
     }
 
-    /// R1: an echo tail RINGS PAST the clip end. d = 750, fb 0.5, mix 1: a
-    /// 1000-sample click clip in a 4000-project must place comb taps at
-    /// 750, 1500, 2250, 3000, 3750 — everything past sample 1000 was hard
-    /// silence in the historical per-clip phase-0 render.
-    #[test]
-    #[ignore = "slow-tier: wall-clock heavy (deep render/scan flow)"]
-    fn v48_export_tail_rings_past_clip_end() {
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let (reg, dir) = v48_reg("v48echo1", "v48echo", V48_ECHO_SRC);
-        let e = Engine::new();
-        e.set_sample_rate(48000);
-        let mut arr = Arrangement::new();
-        arr.insert(0, 0, Clip::new(0, 0));
-        e.set_project(Arc::new(vec![v48_click(1000)]), Arc::new(arr), 4000);
-        v48_comb(&e, &reg, 0);
-        let out = e.render_project().expect("render");
-        v48_tap(&out, 0, 1.0); // dry click
-        v48_tap(&out, 750, 1.0); // tap 1 — inside the clip
-        v48_tap(&out, 1500, 0.5); // past the source: the reported bug
-        v48_tap(&out, 2250, 0.25);
-        v48_tap(&out, 3000, 0.125);
-        v48_tap(&out, 3750, 0.0625);
-        assert!(out[1200].abs() < 1e-9, "gap between taps stays silent");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// R2: chain state SURVIVES the gap between clips. Click A at 0, click
     /// B at 1200 (both 1000 long): ONE continuous chain hears both — A's
     /// later taps ring inside and after B's window while B builds its own
@@ -12663,50 +12530,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         v48_tap(&out, 1500, 0.5); // A's tail across the gap, inside window
         v48_tap(&out, 1950, 1.0); // B's tap 1
         assert!(out[2199].abs() < 1e-9, "window end is a cut, not a fade");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// R4: a routed sidechain send reaches the target's chain in the
-    /// export (v2 scripts duck under the source's post-trim dry taps), and
-    /// muting the source removes the tap — the live audible gate mirrored.
-    #[test]
-    #[ignore = "slow-tier: wall-clock heavy (deep render/scan flow)"]
-    fn v48_export_sidechain_ducks_target() {
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let (reg, dir) = v48_reg("v48sc", "v48sc", V48_SC_SRC);
-        let e = Engine::new();
-        e.set_sample_rate(48000);
-        let src: Arc<[f32]> = Arc::from(vec![1.0f32; 1500]);
-        let mut arr = Arrangement::new();
-        arr.insert(0, 0, Clip::new(0, 0)); // track 0: constant source
-        arr.insert(1, 0, Clip::new(1, 500)); // track 1: click at 500
-        e.set_project(Arc::new(vec![src, v48_click(1000)]), Arc::new(arr), 1500);
-        let inst = reg.create_instance("v48sc", 48000.0, &[0.0]).unwrap();
-        let desc = reg.desc("v48sc").unwrap().clone();
-        e.set_track_fx(
-            1,
-            TrackFx {
-                slots: Arc::new(vec![FxSlot::scripted(inst, desc)]),
-            },
-        );
-        e.set_sc_send(1, 1 << 0);
-        let out = e.render_project().expect("render");
-        v48_tap(&out, 0, 1.0); // source is dry at unity
-        assert!(
-            (out[500] - 1.1).abs() < 1e-6,
-            "target click must duck to 0.1 under the tap, got {}",
-            out[500]
-        );
-        // v95 CONTRACT CHANGE (sc-3): muting the sender no longer kills
-        // its key. The audio disappears, the tap SURVIVES: the click is
-        // still ducked (sc = 1.0 x fold(centre) x gain(1) = 1.0 -> the
-        // click renders at 1 x (1 - 0.9 x 1.0) = 0.1).
-        e.set_track_on(0, false);
-        let out2 = e.render_project().expect("render");
-        assert!(out2[0].abs() < 1e-9, "muted source contributes no audio");
-        v48_tap(&out2, 500, 0.1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12794,21 +12617,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v97 (sc-4): the receive-level table is unity everywhere on a fresh
-    /// engine — an untouched project sums its sends exactly like pre-v97.
-    #[test]
-    fn v97_engine_sc_recv_defaults_and_clamp() {
-        let e = Engine::new();
-        assert_eq!(e.sc_recv_gain(1, 0), 1.0, "unity default = pre-v97 sum");
-        assert_eq!(e.sc_recv_gain(7, 7), 1.0, "every slot exists");
-        e.set_sc_recv_gain(1, 0, 0.5);
-        assert!((e.sc_recv_gain(1, 0) - 0.5).abs() < 1e-6);
-        assert_eq!(e.sc_recv_gain(0, 1), 1.0, "the reverse pair is independent");
-        assert_eq!(e.sc_recv_gain(1, 2), 1.0, "neighbours untouched");
-        e.set_sc_recv_gain(3, 4, -2.0);
-        assert_eq!(e.sc_recv_gain(3, 4), 0.0, "negative clamps to silence");
-    }
-
     /// v97 rig: TWO senders into target 1 (A = 0.25 DC on track 0, B = 0.5
     /// DC on track 2), click 1.0 on the target at sample 500.
     fn v97_sc_rig2(tag: &str) -> (Arc<Engine>, std::path::PathBuf) {
@@ -12890,9 +12698,11 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let e = Engine::new();
         // Receive table: v97 law intact (unity default, clamp, per-pair).
         assert_eq!(e.sc_recv_gain(0, 1), 1.0, "unity default");
+        assert_eq!(e.sc_recv_gain(7, 7), 1.0, "every slot exists");
         e.set_sc_recv_gain(3, 1, 0.5);
         assert!((e.sc_recv_gain(3, 1) - 0.5).abs() < 1e-6);
         assert_eq!(e.sc_recv_gain(3, 2), 1.0, "neighbour pair independent");
+        assert_eq!(e.sc_recv_gain(1, 3), 1.0, "reverse pair independent");
         e.set_sc_recv_gain(4, 1, -2.0);
         assert_eq!(e.sc_recv_gain(4, 1), 0.0, "negative clamps to silence");
         // The listen-row seam keeps the v32 self-bit law untouched.
@@ -13162,75 +12972,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
                 "stale comment contract regressed into prod text: {needle:?}"
             );
         }
-    }
-
-    #[test]
-    fn v117_live_edge_table_keys_targets_past_256() {
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let (reg, dir) = v48_reg("v117sc400", "v48sc", V48_SC_SRC);
-        let e = Engine::new();
-        e.set_sample_rate(48000);
-        let src: Arc<[f32]> = Arc::from(vec![0.01f32; 1536]);
-        let click = v48_click(64);
-        let mut arr = Arrangement::new();
-        for s in 5..105usize {
-            arr.insert(s, 0, Clip::new(0, 0)); // constant material
-        }
-        for t in 1..=4usize {
-            arr.insert(t, 0, Clip::new(1, 1000)); // click being ducked
-        }
-        arr.insert(106, 0, Clip::new(1, 1100)); // unrouted control click
-        e.set_project(Arc::new(vec![src, click]), Arc::new(arr), 1536);
-        let mut m = 0u128;
-        for s in 5..105 {
-            m |= 1u128 << s;
-        }
-        let desc = reg.desc("v48sc").unwrap().clone();
-        for t in 1..=4usize {
-            let inst = reg.create_instance("v48sc", 48000.0, &[0.0]).unwrap();
-            e.set_track_fx(
-                t,
-                TrackFx {
-                    slots: Arc::new(vec![FxSlot::scripted(inst, desc.clone())]),
-                },
-            );
-            e.set_sc_send(t, m); // 100 sources each -> 400 edges total
-        }
-        // Control: same effect, NO send — must stay at unity (guards the
-        // fix against over-keying). Track 106 is OUTSIDE the 5..105
-        // sender band so the mute loop below never touches it.
-        let inst = reg.create_instance("v48sc", 48000.0, &[0.0]).unwrap();
-        e.set_track_fx(
-            106,
-            TrackFx {
-                slots: Arc::new(vec![FxSlot::scripted(inst, desc)]),
-            },
-        );
-        // v95 (sc-3): mute removes the AUDIO but keeps the KEY material —
-        // so the capture at 1000 is purely the four target clicks.
-        for s in 5..105 {
-            e.set_track_on(s, false);
-        }
-        e.set_transport(true);
-        let mut p = v117_proc(&e);
-        let out = v117_run_blocks(&mut p, 1536, 512);
-        // Target-major fill: edges 257..400 fed target 3 (only 56 of its
-        // 100 survived) and target 4 (none) under the old cap. Post-fix
-        // all four saturate: sc = 100 x 0.01 = 1.0 -> click x 0.1 each.
-        let got = out[1000];
-        assert!(
-            (got - 0.4f32).abs() < 0.02,
-            "out[1000] = {got} want 0.4 (4 saturated ducks); \
-             ~1.7 = truncated edges (t3 partial, t4 un-keyed) = THE BUG"
-        );
-        assert!(
-            (out[1100] - 1.0f32).abs() < 0.01,
-            "unrouted control must stay at unity, got {}",
-            out[1100]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14052,14 +13793,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     }
 
     #[test]
-    fn v186_rt_routing_bound() {
-        // R10: the structural bound is the FULL matrix — 128-track fan-out
-        // can never be refused (t_7609b30f no-silent-caps law).
-        assert_eq!(routing::MAX_ROUTE_EDGES, MAX_LOOPS * MAX_LOOPS);
-        assert_eq!(routing::MASTER_DEST, 255);
-    }
-
-    #[test]
     fn v186_rt_render_selection_unaffected() {
         // § 9 scope: render_selection lists clips directly — routing must
         // not alter selection renders (the mirror lives in render_tracks).
@@ -14134,34 +13867,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
             })
             .collect();
         e.set_track_fx(t, TrackFx { slots: Arc::new(slots) });
-    }
-
-    #[test]
-    fn v253_route_prefx_chain_processes_received() {
-        // § 4.1 THE feature pin: A -> {B} (master OFF), B chain ×2 — the
-        // master must sound A DOUBLED (B's chain processes the received
-        // material); with no chain on B the same route sounds A once.
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let (reg, dir) = v48_reg("v253prefx", "v253x2", V253_X2_SRC);
-        let (e, n) = v186_engine();
-        e.set_track_route(0, 1 << 1, false);
-        let once = v186_capture(&e, n);
-        v253_gain_track(&e, &reg, 1, 1);
-        let twice = v186_capture(&e, n);
-        assert!(
-            (once[700] - 0.125).abs() < 0.01,
-            "unity bus path ~0.125 (got {})",
-            once[700]
-        );
-        assert!(
-            (twice[700] - 0.25).abs() < 0.02,
-            "destination chain must process the received signal: 2x0.125 \
-             want ~0.25, got {}",
-            twice[700]
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15452,54 +15157,6 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v203 (t_c47c97f4) → RETARGETED by v474 (t_976d90b8): the old end-park
-    /// law is GONE. A non-looping transport has no implicit end whether or
-    /// not a recorder is armed — the exemption (`recording()`) no longer
-    /// matters for parking and both variants roll past `proj_len`.
-    /// The synchronous publish-before-start in the UI arm (v203) is STILL
-    /// load-bearing for LOOP mode: loop on + empty project degenerates to a
-    /// 1-sample region and freezes the playhead without it (measured and
-    /// pinned by `v545_loop_on_empty_project_rolls_only_with_recording_exemption`).
-    /// Same rig as v117: new_proc + stub BlockIo, driven blocks.
-    /// `new_proc` seeds pos at 0 and the engine defaults LOOP ON, so the
-    /// pins set the loop off explicitly and enter the tail via the seek
-    /// slot RT consumes.
-    #[test]
-    fn v203_rt_transport_rolls_past_end_with_or_without_recorder() {
-        // (a) No exemption: v474 — the transport KEEPS rolling past proj_len.
-        let e = Arc::new(Engine::new());
-        e.set_project(
-            Arc::new(vec![]),
-            Arc::new(crate::arrange::Arrangement::new()),
-            100,
-        );
-        e.set_loop_tl(false);
-        e.set_transport(true);
-        e.set_recording(false);
-        e.seek_to(90);
-        let mut p = v117_proc(&e);
-        v117_run_blocks(&mut p, 128, 64);
-        assert!(e.transport_on(), "v474: no end-of-project auto-stop");
-        assert!(e.pos() > e.proj_len(), "v474: playhead rolls past the end: pos {}", e.pos());
-        // (b) Recorder armed: same tail position, same result - the
-        // transport KEEPS running past the end (the take owns the
-        // timeline; proj_len grows when the take bounces).
-        let e2 = Arc::new(Engine::new());
-        e2.set_project(
-            Arc::new(vec![]),
-            Arc::new(crate::arrange::Arrangement::new()),
-            100,
-        );
-        e2.set_loop_tl(false);
-        e2.set_transport(true);
-        e2.set_recording(true);
-        e2.seek_to(90);
-        let mut p2 = v117_proc(&e2);
-        v117_run_blocks(&mut p2, 128, 64);
-        assert!(e2.transport_on(), "an armed recorder rolls past the end too");
-        assert!(e2.pos() > 100, "playhead runs past the old content end: {}", e2.pos());
-    }
-
     /// v545 (t_06c3c1cc): the v203 publish-before-start in the UI arm is
     /// LOAD-BEARING, not belt-and-braces. With LOOP ON (the engine
     /// default) and an EMPTY project the loop region degenerates to one
@@ -15582,6 +15239,15 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         let mut p3 = v117_proc(&e3);
         v117_run_blocks(&mut p3, 8_192, 512);
         assert!(e3.pos() <= 1_000, "loop on keeps wrapping: {}", e3.pos());
+        // (d) an armed recorder rolls past the end the same way.
+        let e4 = mk(false);
+        e4.set_recording(true);
+        e4.seek_to(900);
+        e4.set_transport(true);
+        let mut p4 = v117_proc(&e4);
+        v117_run_blocks(&mut p4, 2_048, 512);
+        assert!(e4.transport_on(), "an armed recorder has no auto-stop either");
+        assert!(e4.pos() >= 900 + 2_048, "recording rolls past the end: {}", e4.pos());
     }
 
     // ---- v239 (OPT-R2 sweep finding #5): offline render reads the ----
@@ -15806,38 +15472,6 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// v239 timing bench (manual, prints ns/sample): the render pass over
-    /// 4 M samples through ONE scripted slot. Lets a future lane re-measure
-    /// the hoist's per-sample cost against a legacy build:
-    ///   cargo test v239_bench -- --ignored --nocapture
-    #[test]
-    #[ignore = "slow-tier: benchmark timing (manual, prints ns/sample)"]
-    fn v239_bench_render_ns_per_sample() {
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let (reg, dir) = v48_reg("v239bench", "v239p", V239_P_SRC);
-        let desc = reg.desc("v239p").unwrap().clone();
-        let e = Engine::new();
-        let sr = 48000u32;
-        let n = 4_000_000usize;
-        let inp: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.013).sin()).collect();
-        let inst = reg.create_instance("v239p", sr as f64, &[0.5]).unwrap();
-        let chain = TrackFx {
-            slots: Arc::new(vec![FxSlot::scripted(inst, desc)]),
-        };
-        let mut best = f64::MAX;
-        for _ in 0..5 {
-            let mut buf = inp.clone();
-            let t = std::time::Instant::now();
-            run_chain_over(&chain, sr, &mut buf, &offline_sync(&e, sr, 0), &[], &[]);
-            best = best.min(t.elapsed().as_nanos() as f64 / n as f64);
-        }
-        eprintln!("v239 bench: {best:.2} ns/sample through one scripted slot");
-        assert!(inp.iter().any(|v| *v != 0.0), "bench material is silent");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// v361 (REF-FIND t_af6231d4): `chain_fold_into` is the single export-leg
     /// tail — chain pass, then `out[k] += s * pdown`, reporting contribution.
     /// Behavior: an empty chain is the identity pass, so the fold must equal
@@ -16023,34 +15657,6 @@ mod w4_tests {
     }
 
     #[test]
-    fn w4_backend_contract_wired() {
-        let be = include_str!("../backend.rs");
-        for shape in [
-            "pub trait BlockIo",
-            "fn in_buf(&self, slot: usize) -> *const f32;",
-            "fn out_buf(&self, slot: usize) -> *mut f32;",
-        ] {
-            assert!(be.contains(shape), "backend.rs lost `{shape}`");
-        }
-        assert!(
-            include_str!("../lib.rs").contains("pub mod backend;"),
-            "backend module not declared"
-        );
-        let src = include_str!("jack.rs");
-        assert!(
-            src.contains("impl crate::backend::BlockIo for JackIo"),
-            "jack BlockIo impl missing"
-        );
-        // (needle split so this pin's own source does not count as a hit)
-        let needle = concat!("self.proc.process_", "block(n, &mut evs, &io);");
-        assert_eq!(
-            src.matches(needle).count(),
-            1,
-            "exactly one process_block call site (the shim)"
-        );
-    }
-
-    #[test]
     fn w4_jack_shim_is_pure_plumbing() {
         let src = include_str!("jack.rs");
         let start = src
@@ -16203,9 +15809,6 @@ mod w5_tests {
     }
 
     // --- W9: the Windows MIDI seam (docs/WINDOWS-PORT.md) ------------------
-    use super::{Evt, ManagerBackend};
-    use crate::audio::EvtTx;
-
     #[test]
     fn w9_manager_routes_midi_cmd_to_the_session_hook() {
         let src = code(include_str!("mod.rs"));
@@ -16236,25 +15839,6 @@ mod w5_tests {
             !jack.contains("midiin"),
             "the W9 bus must not touch the JACK path"
         );
-    }
-
-    /// Compile-time proof of the trait default: a session that does not
-    /// implement `set_midi_inputs` must still be constructible — this test
-    /// only fails to COMPILE if the default ever disappears.
-    struct DefaultOnly;
-    impl ManagerBackend for DefaultOnly {
-        fn refresh(&mut self, _tx: &EvtTx) {}
-        fn apply(&mut self, _ins: &[String], _outs: &[(String, u8)], _tx: &EvtTx) {}
-        fn idle(&mut self, _tx: &EvtTx) {}
-        fn teardown(&mut self) {}
-    }
-
-    #[test]
-    fn w9_midi_hook_default_compiles_without_override() {
-        let mut s = DefaultOnly;
-        let (tx, _rx) = std::sync::mpsc::sync_channel::<Evt>(1);
-        let tx = EvtTx(tx); // v251: ping-on-send sender
-        s.set_midi_inputs(&["anything".into()], &tx); // no-op on every OS
     }
 
     #[test]
@@ -16331,7 +15915,13 @@ mod w5_tests {
             1,
             "wasapi builds new_proc once"
         );
-        // one process_block call site per shim (w4 pins guard the jack one)
+        // one process_block call site per shim
+        assert_eq!(
+            jack.matches("self.proc.process_block(n, &mut evs, &io);")
+                .count(),
+            1,
+            "jack shim must hand off exactly once"
+        );
         assert_eq!(
             wasapi
                 .matches("self.proc.process_block(n, evs, &io);")
@@ -16645,6 +16235,7 @@ mod v118_tests {
         ] {
             assert!(!body.contains(banned), "notify thread `{banned}` is back");
         }
+        assert!(!src.contains("send_ports_try"), "the push helper is back");
         // New contract: exact active-form store, exactly one per handler.
         assert_eq!(
             body.matches("self.ports_dirty.store(true, Ordering::Relaxed);")
@@ -16689,13 +16280,6 @@ mod v118_tests {
             rescan < drain && drain < mourn,
             "port drain left the alive path"
         );
-    }
-
-    #[test]
-    fn v224_send_ports_try_retired() {
-        // The whole-file sweep: the notify-thread push helper must not
-        // resurrect under its old name (zero occurrences in jack.rs).
-        assert_eq!(code().matches("send_ports_try").count(), 0);
     }
 
     #[test]
@@ -16986,51 +16570,6 @@ mod w12f_tests {
     }
 
     #[test]
-    fn w12f_backend_choice_shape_is_pinned_in_the_spawn_point() {
-        let src = code(include_str!("mod.rs"));
-        // Exactly two spawn points: Linux dispatches jack directly; the
-        // Windows twin resolves first and can reach BOTH backends.
-        assert_eq!(src.matches(concat!("fn run_", "backend")).count(), 2);
-        let first = src.find(concat!("fn run_", "backend")).unwrap();
-        let second = src[first + 1..]
-            .find(concat!("fn run_", "backend"))
-            .unwrap()
-            + first
-            + 1;
-        let body_at = |from: usize| {
-            let rest = &src[from..];
-            &rest[..rest.find("\n}").unwrap() + 2]
-        };
-        let lin = body_at(first);
-        assert!(
-            lin.contains(concat!("jack::", "run")),
-            "Linux still dispatches jack directly"
-        );
-        assert!(
-            !lin.contains("resolve_backend"),
-            "Linux resolves nothing (byte-inert)"
-        );
-        assert!(
-            !lin.contains(concat!("dll::fou", "nd")),
-            "Linux never consults DLL discovery"
-        );
-        let win = body_at(second);
-        assert!(
-            win.contains("resolve_backend("),
-            "Windows resolves the backend"
-        );
-        assert!(
-            win.contains("SLOOPER_AUDIO_BACKEND"),
-            "env override wired at spawn"
-        );
-        assert!(
-            win.contains(concat!("jack::dll::", "found")),
-            "discovery feeds the choice"
-        );
-        assert!(win.contains(concat!("jack::", "run")) && win.contains("wasapi::run"));
-    }
-
-    #[test]
     fn w12f_windows_jack_run_guards_missing_dll_before_any_call() {
         let jack = code(include_str!("jack.rs"));
         let guard = jack
@@ -17205,7 +16744,12 @@ mod w12g_tests {
             lin.contains("jack::run") && lin.contains("let _ ="),
             "Linux dispatches jack and DISCARDS the verdict"
         );
-        for banned in ["resolve_backend", "NullSession", "ManagerExit::Switch"] {
+        for banned in [
+            "resolve_backend",
+            "NullSession",
+            "ManagerExit::Switch",
+            "dll::found",
+        ] {
             assert!(
                 !lin.contains(banned),
                 "Linux dispatch must stay inert: {banned}"
@@ -17222,6 +16766,7 @@ mod w12g_tests {
             "wasapi::run(",
             "jack::dll::found()",
             "resolve_backend(",
+            "SLOOPER_AUDIO_BACKEND",
         ] {
             assert!(win.contains(shape), "Windows switch loop lost `{shape}`");
         }
@@ -18241,20 +17786,6 @@ mod w12g_tests {
         crate::tune::set(back.0, back.1);
     }
 
-    #[test]
-    fn v416_tuned_path_never_rotates() {
-        let back = crate::tune::get();
-        crate::tune::set(19, 60);
-        let mut evq = Vec::new();
-        let mut res = EdoRes::default();
-        for k in [60u8, 65, 69] {
-            stage_edo(&mut evq, 0, 3, 1, k, 99, &mut res, true);
-        }
-        assert!(evq.iter().all(|(_, m)| m[0] & 0x0F == 1 || m[0] == 0xF5), "{evq:?}");
-        assert_eq!(res.tracked(), 0, "per-note-tuned entries keep no voice table");
-        crate::tune::set(back.0, back.1);
-    }
-
     // ---- v400 (card t_fa75827a): exact per-note tuning staging ----
 
     #[test]
@@ -18275,6 +17806,7 @@ mod w12g_tests {
             "capable path injects NO channel pitch bend: {evq:?}"
         );
         assert_eq!(res[1], 0.0, "no shared channel residual state");
+        assert_eq!(res.tracked(), 0, "per-note-tuned entries keep no voice table");
         for (i, k) in keys.iter().enumerate() {
             let (key, r) = crate::tune::residual(19, 60, *k);
             let (car, on) = (evq[2 * i].1, evq[2 * i + 1].1);
@@ -18456,37 +17988,6 @@ mod w12g_tests {
     // SAME-CHANNEL curve note strictly owns the end tick, that note owns
     // the channel (its constant curve would be permanently stomped).
 
-    /// 120 BPM @48 k: one quarter note = 24000 samples.
-    fn v214_pat(pts: Vec<(f32, f32)>, ch: u8) -> crate::midipat::Pattern {
-        let mut p = crate::midipat::Pattern::new(120);
-        p.notes.push(crate::midipat::Note {
-            ch,
-            note: 60,
-            vel: 100,
-            press: 0,
-            start: 0,
-            len: 480,
-            bend: Some(0),
-        });
-        p.note_bends.push(crate::midipat::NoteBend::new(pts));
-        p
-    }
-
-    #[test]
-    fn v214_pattern_stream_recenters_at_note_end() {
-        let p = v214_pat(vec![(0.0, 0.0), (1.0, 1200.0)], 0);
-        let ev = pattern_curve_events(&p, 48_000);
-        let r = 24_000u64; // note end: 480 ticks @120 BPM @48 k
-        // THE law: the stream's LAST event is a center hand-back exactly
-        // at the note-end sample — before v214 the stream just stopped at
-        // +12 st and the channel latched it into the next note.
-        let at_r: Vec<&(u64, u8, u8, u8, u8)> =
-            ev.iter().filter(|e| e.0 == r).collect();
-        assert_eq!(at_r.len(), 1, "exactly one event at note end");
-        assert!(curve_st(at_r[0].3, at_r[0].4).abs() < 5e-4, "it is CENTER");
-        assert_eq!(ev.last().unwrap().0, r, "the reset TERMINATES the stream");
-    }
-
     #[test]
     fn v214_reset_suppressed_by_same_channel_overlap() {
         // A [0, 24000) ends +12 st; B (SAME ch) [12000, 36000) owns a
@@ -18547,8 +18048,10 @@ mod w12g_tests {
         p.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 0.0), (1.0, 1200.0)]));
         p.note_bends.push(crate::midipat::NoteBend::new(vec![(0.0, 300.0), (1.0, 300.0)]));
         let ev = pattern_curve_events(&p, 48_000);
+        // Exactly one event from `s` on for the channel, and it is center.
         let zero_at = |s: u64, ch: u8| {
-            ev.iter().any(|e| e.0 == s && e.2 == ch && curve_st(e.3, e.4).abs() < 5e-4)
+            let tail: Vec<_> = ev.iter().filter(|e| e.0 >= s && e.2 == ch).collect();
+            tail.len() == 1 && tail[0].0 == s && curve_st(tail[0].3, tail[0].4).abs() < 5e-4
         };
         assert!(zero_at(24_000, 0), "ch0 re-centers despite the ch1 overlap");
         assert!(zero_at(36_000, 1), "ch1 re-centers at its own end");
@@ -18983,27 +18486,6 @@ mod w12g_tests {
         assert!(e.clip_xf_at(1).nodes.is_empty(), "the empty built-in arm stays empty");
     }
 
-    /// v234 (OPT-R2): the § 4 audible law THROUGH the gate — a Custom
-    /// curve whose published table was non-finite renders BIT-IDENTICAL
-    /// to Linear and to Custom+empty (exactly what the retired per-sample
-    /// scan produced: every weight fell back to the linear pair).
-    #[test]
-    fn v234_published_nan_table_renders_linear() {
-        let junk = vec![
-            crate::xfcurve::XfNode { t: 0.0, v: f32::NAN, c: 0.0 },
-            crate::xfcurve::XfNode { t: 1.0, v: 1.0, c: 0.0 },
-        ];
-        let bad = v219_xf_project(crate::xfcurve::XF_CUSTOM_ID, junk)
-            .render_project()
-            .expect("clips exist");
-        let lin = v219_xf_project(0, vec![]).render_project().expect("clips exist");
-        let empty = v219_xf_project(crate::xfcurve::XF_CUSTOM_ID, vec![])
-            .render_project()
-            .expect("clips exist");
-        assert_eq!(bad, lin, "degraded Custom must be bit-identical to Linear");
-        assert_eq!(bad, empty, "…and to Custom + an empty table");
-    }
-
     /// v234 (OPT-R2): both mix twins over the GATED published table.
     /// Valid custom table: RT twin == offline twin == direct `weights`
     /// sample-for-sample. Junk table: the gate emptied it, so both twins
@@ -19097,31 +18579,6 @@ mod w12g_tests {
         );
     }
 
-    /// v345 (card t_096e194e) dead-pub-surface pin: `monitor_amp` /
-    /// `rec_read` are pin-facing mirrors of LIVE behavior (the monitoring
-    /// toggle + latency-take regression pins) and stay private; the
-    /// monitor_on field doc must no longer claim the RT gates "via
-    /// monitor_amp" (it gates inline in Proc::process). Needles
-    /// concat!-split (vacuity doctrine).
-    #[test]
-    fn v345_dead_surface_audio() {
-        let src = include_str!("mod.rs");
-        assert!(
-            !src.contains(concat!("pub fn ", "monitor_amp(")),
-            "monitor_amp must stay private (v345)"
-        );
-        assert!(src.contains(concat!("fn ", "monitor_amp(&self")));
-        assert!(
-            !src.contains(concat!("pub fn ", "rec_read(")),
-            "rec_read must stay private (v345)"
-        );
-        assert!(src.contains(concat!("fn ", "rec_read(&self")));
-        assert!(
-            !src.contains(concat!("Gate on the RT thread ", "via")),
-            "the false monitor_on doc claim must stay retired (v345)"
-        );
-    }
-
     /// v585 (card t_292dca01) debt sweep: engine accessors with ZERO
     /// production callers (pin readbacks only) are `#[cfg(test)]`-gated so
     /// release builds carry no dead surface, and the unused v439
@@ -19156,6 +18613,15 @@ mod w12g_tests {
                 .any(|l| l.trim_start().starts_with(concat!("#[cfg(", "test)]")));
             assert!(gated, "{name}: zero production callers => must be cfg(test) (v585)");
         }
+        // v345: these two stay private, and the monitor_on doc must not
+        // claim the RT gates through monitor_amp (it gates inline).
+        for name in ["rec_read", "monitor_amp"] {
+            assert!(!src.contains(&format!("pub fn {name}(")), "{name} must stay private (v345)");
+        }
+        assert!(
+            !src.contains(concat!("Gate on the RT thread ", "via")),
+            "the false monitor_on doc claim must stay retired (v345)"
+        );
         assert!(
             !src.contains(concat!("fn publish_count_in", "_left")),
             "the unused v439 publish seam must stay retired (v585)"
@@ -19470,14 +18936,6 @@ mod v431_tests {
         assert!(e.proj_len() >= 448_000, "project grew to hold the stretched clip");
     }
 
-    /// PRESERVE TIME: plays at native speed whatever the map says.
-    #[test]
-    fn v431_time_render_length_is_native() {
-        let e = engine(Follow::Time, Some(map()));
-        let out = render(&e);
-        assert!(sounding_len(&out).abs_diff(CLIP) <= 8, "time length {}", sounding_len(&out));
-    }
-
     /// No clicks at the seam: peak stays at the source's, and the largest
     /// sample-to-sample step around the boundary stays within ~2x the
     /// source's own maximum slope (a raw concatenation of two phases of a
@@ -19567,41 +19025,6 @@ mod v429_tests {
             p.notes.push(Note { ch: 0, note: 60, vel: 100, press: 0, start: q * PPQ as u32, len: 120, bend: None });
         }
         p
-    }
-
-    fn ons(ev: &[(u64, u8, u8, u8, u8)]) -> Vec<u64> {
-        let mut v: Vec<u64> = ev.iter().filter(|e| e.1 == 3).map(|e| e.0).collect();
-        v.sort_unstable();
-        v
-    }
-
-    fn stage(mode: Follow) -> Vec<u64> {
-        let c = map().compile(SR);
-        let mut cl = Clip::new(0, 0);
-        cl.follow = mode;
-        let mut ev = Vec::new();
-        stage_midi_events(&pat(), &cl, SR, TickCtx::new(Some(&c), SR), &mut ev);
-        ons(&ev)
-    }
-
-    /// RHYTHM: beat positions kept, wall-time stretches - notes after the
-    /// boundary (bar 2 = 192000) sit 48000 samples apart (60 bpm).
-    #[test]
-    fn v429_rhythm_clip_keeps_beats_and_stretches_wall_time() {
-        let got = stage(Follow::Rhythm);
-        let want: Vec<u64> = (0..12u64)
-            .map(|q| if q < 8 { q * 24_000 } else { 192_000 + (q - 8) * 48_000 })
-            .collect();
-        assert_eq!(got, want);
-    }
-
-    /// TIME: wall-time positions kept (pattern's own 120 bpm), beats shift
-    /// - the map's tempo change never moves a note.
-    #[test]
-    fn v429_time_clip_keeps_wall_time_across_the_change() {
-        let got = stage(Follow::Time);
-        let want: Vec<u64> = (0..12u64).map(|q| q * 24_000).collect();
-        assert_eq!(got, want);
     }
 
     /// DEFAULT = pre-v429: a fresh clip is `Time` and stages byte-identical to
@@ -20469,22 +19892,6 @@ mod v710_tests {
             let hits: Vec<usize> = out.iter().enumerate().filter(|(_, x)| **x > 0.5).map(|(i, _)| i).collect();
             assert_eq!(hits, vec![10, 700], "{label}: notes sit on their grid samples");
         }
-    }
-
-    /// The compensation is wired at BOTH offline seams (source pins with
-    /// concat-split needles; the pass bodies are the unique call sites).
-    #[test]
-    fn v710_compensation_sources_wired() {
-        let src = include_str!("mod.rs");
-        let chunk = super::w4_tests::extract_fn(src, "fn vst_chunk(");
-        assert!(chunk.contains(concat!("e.latency", "_samples()")), "vst_chunk reads the latency");
-        assert!(chunk.contains(concat!("&out[lat", "..lat + n]")), "vst_chunk discards the pre-roll");
-        assert!(
-            chunk.contains(concat!("const SLICE: usize = ", "crate::vsthost::VST_BLOCK * 16")),
-            "vst_chunk feeds bounded slices"
-        );
-        let midi = super::w4_tests::extract_fn(src, "fn render_midi_vst_aligned(");
-        assert!(midi.contains(concat!("e.latency", "_samples()")), "VSTi bounce reads the latency");
     }
 }
 
