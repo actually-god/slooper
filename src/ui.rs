@@ -54196,6 +54196,8 @@ mod tests {
         assert!(app.status.contains("velocity") && app.status.ends_with("83"), "{}", app.status);
         assert!(v1620_wheel_hint(&v168_probe(&mut app, &ctx, vec![]), "wheel = velocity"),
             "the note's hover readout advertises the armed trim");
+        frame(&mut app, &ctx, vec![moved(note), v1620_wheel(egui::MouseWheelUnit::Line, 1.0)]);
+        assert_eq!(v1620_velocity_and_scroll(&app), (100, scroll), "one notch up adds the same raw step");
     }
 
     #[test]
@@ -63996,10 +63998,14 @@ mod tests {
             hits.is_empty(),
             "the overlay pass must never wake the repaint loop: {hits:?}"
         );
+        // The skin seam helpers in ui.rs are wake-free too.
+        let ui_src = include_str!("ui.rs");
+        let seam = &ui_src[ui_src.find("fn skin_seam(").expect("skin_seam")
+            ..ui_src.find("pub fn ui_root(").expect("ui_root")];
+        assert!(!seam.contains("request_repaint"), "the seam helpers must not wake");
         // (b) the pass call site exists, is ACTIVE, and is the GUARDED
         // entry (v355, row 22 — the needle is concat-split: this file's
         // own literal never spells it whole).
-        let ui_src = include_str!("ui.rs");
         let needle = concat!("crate::theme::overlay::", "paint_guarded(&");
         let active = ui_src
             .lines()
@@ -78940,7 +78946,7 @@ mod tests {
             // AC2: painted bar top == the v127 law, per bar.
             let want_top = bot - 2.0 - *v as f32 / 127.0 * 26.0;
             assert!(
-                (fills[k].1 - want_top).abs() <= 0.75,
+                (fills[k].1 - want_top).abs() < 0.6,
                 "bar v={v}: painted top {} vs law {want_top}",
                 fills[k].1
             );
@@ -82624,6 +82630,9 @@ mod tests {
                     .collect();
                 assert!(zone.iter().any(|(t, _, _)| t.ends_with('s') && t.contains("0.")), "{tag}: grid captions painted");
                 assert!(zone.iter().any(|(t, _, _)| t.starts_with("source ")), "{tag}: strip source caption painted");
+                if ed.stretch != 1.0 {
+                    assert!(zone.iter().any(|(t, _, _)| t.contains('\u{d7}')), "{tag}: strip readout painted");
+                }
                 for (t, r, clip) in &zone {
                     assert!(cv.contains_rect(*r) || st.contains_rect(*r), "{tag}: caption {t:?} {r:?} leaves canvas {cv:?} / strip {st:?}");
                     assert!(clip.contains_rect(*r), "{tag}: caption {t:?} {r:?} is clipped by the window clip {clip:?}");
@@ -82640,6 +82649,10 @@ mod tests {
                     .filter(|(c, _, _)| c.y > cv.min.y - 10.0 && c.y < st.max.y + 3.0)
                     .cloned()
                     .collect();
+                if name == "fades" {
+                    let rings = dots.iter().filter(|(_, r, _)| (*r - 6.5).abs() < 0.01).count();
+                    assert!(rings >= 2, "{tag}: fade-in + fade-out rings painted");
+                }
                 for (c, rad, clip) in &dots {
                     let r = egui::Rect::from_center_size(*c, egui::vec2(rad * 2.0, rad * 2.0));
                     assert!(cv.contains_rect(r) || st.contains_rect(r), "{tag}: dot {c:?} r{rad} leaves canvas {cv:?} / strip {st:?}");
@@ -84239,6 +84252,7 @@ mod tests {
             "status echoed: {:?}",
             app.status
         );
+        assert_eq!(app.mixer_view.side, MixerView::Columns, "the flip is remembered for side docks");
         // The grid SURVIVES the flip (the takeover is retired).
         assert!(
             galley_at(&mut app, &ctx, "T1 track").is_some(),
@@ -84251,9 +84265,11 @@ mod tests {
             "first column painted"
         );
         assert_eq!(app.mix_geom.fader.len(), app.n_tracks, "one column per track");
+        assert!(app.mix_geom.fader.iter().any(|r| r.height() > 0.0), "column faders painted");
         click_exact(&mut app, &ctx, "MIX");
         frame(&mut app, &ctx, vec![]);
         assert!(app.status.contains("mixer: strips"));
+        assert_eq!(app.mixer_view.side, MixerView::Strip, "toggled back");
         assert!(
             galley_at(&mut app, &ctx, "T1 track").is_some(),
             "grid still there"
@@ -95796,8 +95812,15 @@ mod tests {
         };
         let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, true));
         out.textures_delta.clear();
+        assert!(
+            !out.shapes.iter().any(|cs| matches!(cs.shape, egui::epaint::Shape::CubicBezier(_))),
+            "the curve renderer must not emit per-segment bezier shapes"
+        );
         let curves = v329_curve_meshes(&out);
         assert_eq!(curves.len(), 2, "trace + hold batched meshes");
+        for m in &curves {
+            assert_eq!(m.vertices.len(), (npts - 1) * (BEZIER_SUBDIV + 1) * 2, "one batch covers every cell pair");
+        }
         // Identification: the hold curve is the ONE mesh whose every
         // vertex carries the kit constant; the trace is the other (the
         // spec_color gradient never reaches SPEC_TRACE's grey).
@@ -107292,6 +107315,8 @@ mod tests {
         rmb(&mut app, &ctx, kb);
         click_label(&mut app, &ctx, "use for recordings");
         assert_eq!(app.record_dir(), samples.join("kit-b"), "menu sets the target");
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(galley_centers(&mut app, &ctx, "- kit-b (1) *", true).len(), 1, "the target folder carries the '*' marker");
         v205_commit_take(&mut app);
         let landed = samples.join("kit-b/Set-Mic 1-Track 1.wav");
         assert!(landed.exists(), "the take must land in the selected folder");
@@ -107581,14 +107606,23 @@ mod tests {
         assert_eq!(app.goto_pos, Some(0), "Home jumps the playhead to the project start");
     }
 
-    /// AC2 (populated): same keys against a project with clips — whole
-    /// project unselected, selection scope when clips are selected.
+    /// AC2: on a fresh config Home/End jump through the real shortcut
+    /// pipeline: on an empty project, on one with clips (whole project), and
+    /// to the selection's edges when clips are selected.
     #[test]
     fn v206_home_end_defaults_fire_populated_project() {
         let mut app = headless_app("v206keys1");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
         frame_keys(&mut app, &ctx, vec![]);
+        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoStart)], Some(egui::Key::Home));
+        assert_eq!(app.short_keys[MidiAction::idx(MidiAction::GotoEnd)], Some(egui::Key::End));
+        app.loop_tl = false;
+        app.send_loop_region();
+        for (key, want) in [(egui::Key::End, app.total_len()), (egui::Key::Home, 0)] {
+            frame_keys(&mut app, &ctx, vec![key_ev(key, egui::Modifiers::NONE), key_up(key, egui::Modifiers::NONE)]);
+            assert_eq!(app.goto_pos, Some(want), "{key:?} on an empty project");
+        }
         let kick = app.rack[0].files[0].path.clone();
         let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
         let alen = app.asset_len(a);
@@ -107848,6 +107882,7 @@ mod tests {
         assert_eq!(app.goto_what, "project");
         v206_click(&mut app, &ctx, g[1].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
         assert_eq!(app.goto_pos, Some(end), "go-to-end click jumps to the project end");
+        assert_eq!(app.goto_what, "project");
         // (d) the hover keeps the v206 LIVE key at the DEFAULT viewport
         // (the pair rides the top bar there too — no wrapped-strip death).
         // PARK THE POINTER FIRST (measured this pass): a frame WITHOUT a
@@ -109547,6 +109582,15 @@ mod tests {
                 && (r.height() - h[3]).abs() < 1.5
         });
         assert!(ring, "source-slot ring on the carried dock rect: thin={thin:?}");
+        // Released off-band, the window returns to its slot unchanged.
+        frame(&mut app, &ctx, vec![btn(mid, egui::PointerButton::Primary, false)]);
+        for _ in 0..2 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.free_drag.is_none(), "carry ended");
+        assert!(is_docked(&app, 1), "mid-screen release stayed docked");
+        assert_eq!(app.side_wins.dock, pre_dock, "dock table unchanged after release");
+        assert_eq!(app.side_wins.binds, pre_pocket, "saved rect unchanged after release");
     }
 
     #[test]
@@ -109646,7 +109690,7 @@ mod tests {
     }
 
     /// v243 (DOCK-GHOST-FAIRSHARE): the ghost slot IS the slot you get.
-    /// Same drag as v213_release_edge_reorders, onto the OVERSUBSCRIBED
+    /// The rack is dragged from the left edge onto the OVERSUBSCRIBED
     /// default right stack (MIXER + MASTER OUT recorded taller than the
     /// strip can hold). The ghost loop used to run the pre-v98 equal-share
     /// cascade: it predicted 236.7..429.3 while the landing was
@@ -109688,6 +109732,14 @@ mod tests {
         let (thick, _thin, _t) = v213_carry_probe(&mut app, &ctx, dst, "ASSET RACK");
         assert_eq!(thick.len(), 1, "exactly one predicted slot: {thick:?}");
         let g = thick[0];
+        assert!(
+            g.max.x > 1435.0 && g.width() > 150.0 && g.width() < 700.0,
+            "right-edge slot hugs the border: {g:?}"
+        );
+        assert!(
+            g.min.y > 44.0 && g.max.y < 853.0 && g.height() > 100.0 && g.height() < 700.0,
+            "a sized share inside the band: {g:?}"
+        );
         frame(
             &mut app,
             &ctx,
@@ -109700,6 +109752,7 @@ mod tests {
             is_docked(&app, 0) && dock_edge(&app, 0) == 1 && dock_order(&app, 0) == 1,
             "landed back in the right stack at rank 1"
         );
+        assert_eq!(dock_order(&app, 3), 0, "the mixer keeps the outer slot");
         let d = {
             let r = app.dock_rects[0];
             egui::Rect::from_min_max(
@@ -109707,7 +109760,7 @@ mod tests {
                 egui::pos2(r[0] + r[2], r[1] + r[3]),
             )
         };
-        assert!(d.height() > 48.0, "landed slot painted: {d:?}");
+        assert!(d.width() > 8.0 && d.height() > 48.0, "landed slot painted: {d:?}");
         let gc = (g.min.y + g.max.y) * 0.5;
         let dc = (d.min.y + d.max.y) * 0.5;
         // DIAG (kept): a failure must name both rects, not just the delta.
@@ -113552,6 +113605,7 @@ mod tests {
         // NOT asserted — the allocator legitimately recycles freed tables).
         let d3 = asset_wave(&mut app, a, 800).expect("rebuilt after edit");
         assert_eq!(d3.len(), 800);
+        assert!(d3.iter().any(|[lo, hi]| hi > lo), "columns carry the waveform");
     }
 
     /// R3: the cache is bounded and evicts the LEAST-recently-USED variant.
@@ -114637,6 +114691,10 @@ mod tests {
         assert!(
             g.y < panel.min.y,
             "the toggle left the body panel (paints ABOVE it): {g:?} vs {panel:?}"
+        );
+        assert!(
+            g.x > panel.min.x && g.x < panel.max.x,
+            "the toggle stays inside the panel's x range: {g:?} vs {panel:?}"
         );
     }
 
@@ -116700,6 +116758,13 @@ mod tests {
             "meter movement must keep the smooth tier — a 1 s UI refresh \
              while the master meter is live is the reported freeze"
         );
+        // No new movement: only the decay tail holds the fast tier here.
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 20, "the decay tail holds the fast tier");
+        // Age the tail instead of sleeping: the safety net returns.
+        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 1000, "silence after the tail returns to the 1 s safety net");
     }
 
     #[test]
@@ -116846,9 +116911,12 @@ mod tests {
         // "Paint-tier law"): the focused-quiet row FLIPS — the v257-era
         // assert (false,false,Some(true)) == 1000 was the overruled v251
         // law and IS the reported ~1 fps focused crawl; a focused window
-        // with a dead scene rides the active tier ALWAYS. The full focused
-        // law is pinned by v269_focused_always_active_tier.
+        // with a dead scene rides the active tier ALWAYS.
         assert_eq!(paint_tier_ms(false, false, Some(true)), 20);
+        assert_eq!(paint_tier_ms(false, true, Some(true)), 20);
+        // Focus unknown keeps the v251 rows: only `active` counts.
+        assert_eq!(paint_tier_ms(true, true, None), 20);
+        assert_eq!(paint_tier_ms(false, true, None), 1000);
     }
 
     #[test]
@@ -116916,6 +116984,8 @@ mod tests {
             app.paint_tick_ms, 20,
             "v269: focused + dead-quiet scene still rides the active tier"
         );
+        v251_logic_pass(&mut app, &ctx);
+        assert_eq!(app.paint_tick_ms, 20, "and it stays there on the next quiet frame");
     }
 
     #[test]
@@ -118985,11 +119055,13 @@ mod tests {
         ];
         // The dock band: viewport minus the 44 px top bar; the realized
         // strips carry panel margins inside it, so the edge tests get a
-        // 20 px tolerance (the v299 pins' own margins).
-        const TOP: f32 = 44.0 + 20.0;
-        const BOT: f32 = 853.0 - 20.0;
-        const LEF: f32 = 20.0;
-        const RIG: f32 = 1440.0 - 20.0;
+        // 12 px tolerance (the v299 pins' own margins).
+        const TOP: f32 = 44.0 + 12.0;
+        const BOT: f32 = 853.0 - 12.0;
+        const LEF: f32 = 12.0;
+        const RIG: f32 = 1440.0 - 12.0;
+        let mut across0 = None;
+        let mut ends0 = std::collections::HashMap::new();
         for mask in 0..16u32 {
             let corners = [
                 if mask & 1 != 0 { 3 } else { 0 },
@@ -119016,6 +119088,27 @@ mod tests {
             let r = v299_strip_rect(&app, 1).expect("right strip");
             let b = v299_strip_rect(&app, 2).expect("bottom strip");
             let t = v299_strip_rect(&app, 3).expect("top strip");
+            if mask == 0b1001 {
+                assert_eq!(dock_reserve_order(&app), [1, 3, 0, 2], "the pinwheel break is deterministic");
+            }
+            // A corner change moves only that corner: thickness and position
+            // across the strip never change, and each strip end depends only
+            // on who owns its corner.
+            assert!(t.min.y <= TOP, "mask {mask:04b}: the top strip starts at the bar: {t:?}");
+            let across = [l.min.x, l.max.x, r.min.x, r.max.x, b.min.y, b.max.y, t.min.y, t.max.y];
+            let base = *across0.get_or_insert(across);
+            assert!(
+                across.iter().zip(&base).all(|(a, b)| (a - b).abs() < 2.0),
+                "mask {mask:04b}: a strip's thickness changed: {base:?} -> {across:?}"
+            );
+            let ends = [[l.min.y, t.min.x], [r.min.y, t.max.x], [l.max.y, b.min.x], [r.max.y, b.max.x]];
+            for (c, end) in ends.iter().enumerate() {
+                let first = *ends0.entry((c, owners[c])).or_insert(*end);
+                assert!(
+                    (end[0] - first[0]).abs() < 2.0 && (end[1] - first[1]).abs() < 2.0,
+                    "mask {mask:04b} corner {c}: moved without an owner change: {first:?} -> {end:?}"
+                );
+            }
             for (c, own) in owners.iter().enumerate() {
                 let own = *own;
                 assert_eq!(
@@ -119030,37 +119123,37 @@ mod tests {
                     0 => {
                         if c == 0 {
                             assert!(l.min.y <= TOP, "mask {mask:04b}: left owns TL (full height): {l:?}");
-                            assert!(t.min.x >= l.max.x - 20.0, "mask {mask:04b}: TL: top inset by left: {t:?} {l:?}");
+                            assert!(t.min.x >= l.max.x - 12.0, "mask {mask:04b}: TL: top inset by left: {t:?} {l:?}");
                         } else {
                             assert!(l.max.y >= BOT, "mask {mask:04b}: left owns BL (full height): {l:?}");
-                            assert!(b.min.x >= l.max.x - 20.0, "mask {mask:04b}: BL: bottom inset by left: {b:?} {l:?}");
+                            assert!(b.min.x >= l.max.x - 12.0, "mask {mask:04b}: BL: bottom inset by left: {b:?} {l:?}");
                         }
                     }
                     1 => {
                         if c == 1 {
                             assert!(r.min.y <= TOP, "mask {mask:04b}: right owns TR (full height): {r:?}");
-                            assert!(t.max.x <= r.min.x + 20.0, "mask {mask:04b}: TR: top inset by right: {t:?} {r:?}");
+                            assert!(t.max.x <= r.min.x + 12.0, "mask {mask:04b}: TR: top inset by right: {t:?} {r:?}");
                         } else {
                             assert!(r.max.y >= BOT, "mask {mask:04b}: right owns BR (full height): {r:?}");
-                            assert!(b.max.x <= r.min.x + 20.0, "mask {mask:04b}: BR: bottom inset by right: {b:?} {r:?}");
+                            assert!(b.max.x <= r.min.x + 12.0, "mask {mask:04b}: BR: bottom inset by right: {b:?} {r:?}");
                         }
                     }
                     2 => {
                         if c == 2 {
                             assert!(b.min.x <= LEF, "mask {mask:04b}: bottom owns BL (corner-to-corner): {b:?}");
-                            assert!(l.max.y <= b.min.y + 20.0, "mask {mask:04b}: BL: left inset by bottom: {l:?} {b:?}");
+                            assert!(l.max.y <= b.min.y + 12.0, "mask {mask:04b}: BL: left inset by bottom: {l:?} {b:?}");
                         } else {
                             assert!(b.max.x >= RIG, "mask {mask:04b}: bottom owns BR (corner-to-corner): {b:?}");
-                            assert!(r.max.y <= b.min.y + 20.0, "mask {mask:04b}: BR: right inset by bottom: {r:?} {b:?}");
+                            assert!(r.max.y <= b.min.y + 12.0, "mask {mask:04b}: BR: right inset by bottom: {r:?} {b:?}");
                         }
                     }
                     _ => {
                         if c == 0 {
                             assert!(t.min.x <= LEF, "mask {mask:04b}: top owns TL (corner-to-corner): {t:?}");
-                            assert!(l.min.y >= t.max.y - 20.0, "mask {mask:04b}: TL: left inset by top: {l:?} {t:?}");
+                            assert!(l.min.y >= t.max.y - 12.0, "mask {mask:04b}: TL: left inset by top: {l:?} {t:?}");
                         } else {
                             assert!(t.max.x >= RIG, "mask {mask:04b}: top owns TR (corner-to-corner): {t:?}");
-                            assert!(r.min.y >= t.max.y - 20.0, "mask {mask:04b}: TR: right inset by top: {r:?} {t:?}");
+                            assert!(r.min.y >= t.max.y - 12.0, "mask {mask:04b}: TR: right inset by top: {r:?} {t:?}");
                         }
                     }
                 }
@@ -127455,6 +127548,16 @@ mod tests {
         k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
         assert_eq!(starts(&app), vec![0], "clamped at the pattern start");
         assert!(app.status.contains("already at the pattern start"), "echo: {}", app.status);
+        // An off-grid note heals onto the next line, then walks the lines.
+        app.piano_roll.as_mut().unwrap().pat.notes[0].start = 480;
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![549], "healed onto 1/7 line 2");
+        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![274], "back to 1/7 line 1");
+        (app.snap_custom, app.snap_sub) = (None, 3);
+        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
+        assert_eq!(starts(&app), vec![360], "built-in 1/16 line 3");
+        app.snap_custom = Some(7);
         // AC4: a selection keeps its spacing — one uniform dt from the
         // earliest note (240-tick gap survives the 274-tick line step).
         let _c = v52_roll_rig(&mut app, &ctx);
@@ -128032,6 +128135,14 @@ mod tests {
         assert_eq!(snap.snap_custom_presets, vec![9], "gone from Config");
         assert_eq!((snap.snap_custom, snap.q_custom, snap.auto_snap_custom), (None, None, None));
         assert!(galley_centers(&mut app, &ctx, "1/7", true).is_empty(), "row gone next frame");
+        // The last saved fraction can go too, and leaves the saved list empty.
+        app.snap_custom = Some(9);
+        let x = galley_centers(&mut app, &ctx, "\u{d7}", true);
+        assert_eq!(x.len(), 1, "one delete button left: {x:?}");
+        click_pt(&mut app, &ctx, x[0]);
+        frame(&mut app, &ctx, vec![]);
+        let snap = app.config_snapshot();
+        assert!(snap.snap_custom_presets.is_empty() && snap.snap_custom.is_none());
     }
 
     #[test]
@@ -130946,6 +131057,12 @@ mod tests {
             // never hide behind it (the v385 dy lesson).
             app.hscroll = 300.0;
             let (z0, h0) = (app.px_per_sec, app.hscroll);
+            // v580: Ctrl+wheel over the panel leaves zoom and pan alone. ONE
+            // notch only: an in-then-out pair returns to the start.
+            v580_notch(&mut app, &ctx, v580_ctrl(), p, 1.0);
+            assert_eq!(app.px_per_sec, z0, "{name}: ctrl+wheel over the docked panel zoomed the timeline");
+            assert_eq!(app.hscroll, h0, "{name}: ctrl+wheel must not pan the timeline either");
+            assert_eq!(ctx.zoom_factor(), app.gui_scale, "{name}: ctrl+wheel must never touch egui's interface zoom");
             v580_notch(&mut app, &ctx, shift, p, -3.0);
             assert_eq!(
                 app.hscroll, h0,
@@ -130970,6 +131087,8 @@ mod tests {
                 app.hscroll, h0,
                 "{name}: shift+wheel over the grid still pans (control)"
             );
+            v580_notch(&mut app, &ctx, v580_ctrl(), gp, 1.0);
+            assert!(app.px_per_sec > z0, "{name}: ctrl+wheel over the grid zooms (control)");
         }
     }
 
