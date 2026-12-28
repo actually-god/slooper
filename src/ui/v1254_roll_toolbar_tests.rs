@@ -33,7 +33,7 @@ fn v1254_paint_notes_left_the_arranger_toolbar() {
     assert!(!labels.contains(&"Paint notes"), "{labels:?}");
     assert!(v1120_paint_icon(&mut app, &ctx).is_none(), "no roll open: no Paint notes button anywhere");
     open_arranger_tool_picker(&mut app, &ctx);
-    assert!(painted_text_rect(&ctx, &mut app, "Split").is_some(), "arranger checklist is up");
+    assert!(painted_text_rect(&ctx, &mut app, "Clip color").is_some(), "arranger checklist is up");
     assert!(painted_text_rect(&ctx, &mut app, "Paint notes").is_none(), "and doesn't list the roll tool");
     // A choice saved while the tool lived in the header is dropped, not revived.
     let old = std::collections::BTreeMap::from([("paint_notes".to_owned(), true)]);
@@ -52,7 +52,7 @@ fn v1254_roll_toolbar_picker_lists_roll_tools_and_persists_apart() {
     assert!(!egui::Popup::is_any_open(&ctx), "primary click on the blank row opens nothing");
     v1120_open_roll_picker(&mut app, &ctx, row);
     assert!(!egui::Popup::is_id_open(&ctx, egui::Id::new("main_toolbar_tool_picker")));
-    assert!(painted_text_rect(&ctx, &mut app, "Split").is_none(), "no arranger tools in the roll checklist");
+    assert!(painted_text_rect(&ctx, &mut app, "Clip color").is_none(), "no arranger tools in the roll checklist");
     v377_press(&mut app, &ctx, egui::Key::Escape);
     frame(&mut app, &ctx, vec![]);
     v1120_toggle_visibility(&mut app, &ctx, row);

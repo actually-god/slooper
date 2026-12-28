@@ -3,6 +3,7 @@
 //! and one show/hide checklist, with separate saved choices. The checklist
 //! never runs a command; hiding an armed editing mode also clears that mode.
 
+use super::roll_commands::{join_blocker, split_blocker};
 use super::{key_display, App, MidiAction, PianoRoll, RollTool};
 use egui::{pos2, Painter, Popup, PopupCloseBehavior, Rect, Response, SetOpenCommand, Stroke, Ui};
 use std::collections::BTreeMap;
@@ -382,9 +383,9 @@ fn paint_quantize_clips(p: &Painter, r: Rect, stroke: Stroke) {
 }
 
 /// Why a selection tool is off; same words as the right-click menu's rows.
-const NO_NOTES_SELECTED: &str = "no notes selected \u{b7} click a note or ctrl+drag a box first";
+pub(super) const NO_NOTES_SELECTED: &str = "no notes selected \u{b7} click a note or ctrl+drag a box first";
 
-const NO_NOTES_IN_PATTERN: &str = "no notes in this pattern";
+pub(super) const NO_NOTES_IN_PATTERN: &str = "no notes in this pattern";
 
 /// The piano roll's row. Note tools only: nothing that acts on arranger clips,
 /// and no roll tool in the arranger bar above. A command is one entry here;
@@ -581,6 +582,35 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     disabled_reason: |cx| cx.roll.sel_notes.is_empty().then_some(NO_NOTES_SELECTED),
     run: |cx| cx.app.roll_octave(cx.roll, 12),
 }, Action {
+    id: "split_notes",
+    label: "Split notes",
+    help: "Cut the selected notes in two at the playhead, or every note it crosses when none is selected. Each half keeps its part of the pitch curve.",
+    // Opt-in, like Join, Legato and Zoom to fit below.
+    default_visible: false,
+    paint: paint_split,
+    shortcut: |_| None,
+    // A moving playhead would make the button flicker; the click answers then.
+    disabled_reason: |cx| if cx.app.preview_running() { None } else { split_blocker(cx.roll) },
+    run: |cx| cx.app.roll_split_notes(cx.roll),
+}, Action {
+    id: "join_notes",
+    label: "Join notes",
+    help: "Join the selected notes of the same pitch into one, gaps included. Velocity and pitch curve come from the first note.",
+    default_visible: false,
+    paint: paint_merge,
+    shortcut: |_| None,
+    disabled_reason: |cx| join_blocker(cx.roll),
+    run: |cx| cx.app.roll_join_notes(cx.roll),
+}, Action {
+    id: "legato_notes",
+    label: "Legato",
+    help: "Make each selected note end where the next one starts, or every note when none is selected. The last notes keep their length.",
+    default_visible: false,
+    paint: paint_legato,
+    shortcut: |_| None,
+    disabled_reason: |cx| cx.roll.pat.notes.is_empty().then_some(NO_NOTES_IN_PATTERN),
+    run: |cx| cx.app.roll_legato(cx.roll),
+}, Action {
     id: QUANTIZE_NOTES,
     label: "Quantize notes",
     help: "Snap every note onto the quantize grid",
@@ -598,6 +628,15 @@ const ROLL_ACTIONS: &[Action<PianoRoll>] = &[Action {
     shortcut: |_| None,
     disabled_reason: |_| None,
     run: |cx| commit_vel_curve(cx.app, cx.app.vel_edit_mode != 1),
+}, Action {
+    id: "zoom_fit",
+    label: "Zoom to fit",
+    help: "Zoom and scroll so the selected notes fill the grid, or every note when none is selected.",
+    default_visible: false,
+    paint: paint_zoom_fit,
+    shortcut: |_| None,
+    disabled_reason: |cx| cx.roll.pat.notes.is_empty().then_some(NO_NOTES_IN_PATTERN),
+    run: |cx| cx.app.roll_zoom_to_fit(cx.roll),
 }];
 
 const ROLL_TOGGLES: &[Toggle<PianoRoll>] = &[Toggle {
@@ -827,6 +866,26 @@ fn paint_quantize(p: &Painter, r: Rect, stroke: Stroke) {
         let block = [at(-6.0, top), at(right, top), at(right, top + 3.0), at(-6.0, top + 3.0)];
         for edge in block.windows(2) {
             p.line_segment([edge[0], edge[1]], stroke);
+        }
+    }
+}
+
+/// Two notes end to end under a slur.
+fn paint_legato(p: &Painter, r: Rect, stroke: Stroke) {
+    paint_strokes(p, r, stroke, &[
+        &[(-6.0, 1.0), (0.0, 1.0), (0.0, 5.0), (-6.0, 5.0), (-6.0, 1.0)],
+        &[(0.0, 1.0), (6.0, 1.0), (6.0, 5.0), (0.0, 5.0)],
+        &[(-4.0, -2.0), (-2.0, -4.0), (2.0, -4.0), (4.0, -2.0)],
+    ]);
+}
+
+/// Four arrows from the middle out to the corners.
+fn paint_zoom_fit(p: &Painter, r: Rect, stroke: Stroke) {
+    let c = r.center();
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let at = |dx: f32, dy: f32| pos2(c.x + x * dx, c.y + y * dy);
+        for from in [at(1.5, 1.5), at(2.5, 6.0), at(6.0, 2.5)] {
+            p.line_segment([from, at(6.0, 6.0)], stroke);
         }
     }
 }
