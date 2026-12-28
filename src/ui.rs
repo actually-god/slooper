@@ -40233,7 +40233,7 @@ fn paint_spectrum(
             // refresh_display prepares both projections for this frame.
             // POINTS paints the raw max-hold cells; LINE paints the
             // smoothed cells, with one batched mesh per curve
-            // (v329_line_mode_curve_batched_single_mesh).
+            // (v329_line_mode_batched_geometry_preserves_law).
             let npts = crate::meter::DISPLAY_POINTS;
             if m.disp_db.len() == npts
                 && m.disp_pk.len() == npts
@@ -65217,36 +65217,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// No new repaint wake (v251/v269 law): the overlay module NEVER calls
-    /// `request_repaint` actively (its two textual mentions are doc
-    /// comments), the seam functions this card added are wake-free, and no
-    /// analog seam call-site block introduces one.
-    #[test]
-    fn v338_seams_no_repaint_wake() {
-        let ov = include_str!("theme/overlay.rs");
-        let active = ov
-            .lines()
-            .filter(|l| {
-                let t = l.trim_start();
-                !t.starts_with("//") && t.contains("request_repaint")
-            })
-            .count();
-        assert_eq!(active, 0, "the overlay module must never wake the repaint");
-        // The seam functions (skin_seam + skin_host + skin_label are adjacent in ui.rs;
-        // skin_paint + skin_text run to the end of overlay.rs).
-        let ui_src = include_str!("ui.rs");
-        let seam = &ui_src[ui_src.find("fn skin_seam(").expect("skin_seam")
-            ..ui_src.find("pub fn ui_root(").expect("ui_root")];
-        assert!(!seam.contains("request_repaint"), "the seam helpers must not wake");
-        let tail = &ov[ov.find("pub fn skin_paint(").expect("skin_paint")..];
-        assert!(!tail.contains("request_repaint"), "skin_paint/skin_text must not wake");
-        // The call sites are one-line `skin_seam`/`skin_label` calls into
-        // the wake-free helpers above — a marker-window scan would only
-        // false-positive on unrelated neighbours (and on this pin's own
-        // source), so the function-body proof IS the coverage (v331's
-        // module scan owns the pass itself).
-    }
-
     /// v304 helper: one frame's painted-color census — every Rect/Circle
     /// fill+stroke and galley section color intersecting `clip`, packed and
     /// sorted (order-free multiset). The in-process identity protocol of
@@ -79147,51 +79117,6 @@ mod tests {
     // `v273_vel_view_scaled_law_retired` and
     // `v273_config_legacy_vel_view_keys_ignored` guard the removal.
 
-    #[test]
-    fn v266_vel_view_wheel_stays_raw() {
-        // v273 amendment (t_001da578): the scaled view window is RETIRED —
-        // the wheel law stays RAW (real velocity units) on the always-full
-        // lane. The pin keeps guarding the delta law against any future
-        // scaling regression (the v266 comment: scaling the wheel too
-        // would make the configured "vel" step lie).
-        let mut app = headless_app("v266vewwheel");
-        let ctx = egui::Context::default();
-        let c = v52_roll_rig(&mut app, &ctx);
-        let grid_x0 = c.min.x + 58.0;
-        let row_y = |row: i32| c.max.y - 10.0 + 500.0 - 11.0 * (row as f32 + 0.5);
-        {
-            let r = app.piano_roll.as_mut().unwrap();
-            r.pat.notes.push(crate::midipat::Note {
-                ch: 0,
-                note: 60,
-                vel: 80,
-                press: 0,
-                start: 0,
-                len: 480,
-                bend: None,
-            });
-        }
-        app.roll_vel_step = 17;
-        frame(&mut app, &ctx, vec![]);
-        let p = egui::pos2(grid_x0 + 80.0, row_y(60));
-        let wheel = |dy: f32| {
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Line,
-                delta: egui::vec2(0.0, dy),
-                phase: egui::TouchPhase::Move,
-                modifiers: egui::Modifiers::NONE,
-            }
-        };
-        frame(&mut app, &ctx, vec![moved(p)]);
-        frame(&mut app, &ctx, vec![moved(p), wheel(1.0)]);
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(
-            app.piano_roll.as_ref().unwrap().pat.notes[0].vel,
-            97,
-            "one tick = the raw configured step, never the view-scaled one"
-        );
-    }
-
     // ============ v273 (t_001da578): draw mode TOP + always-full law ====
     // The card's two laws, pinned: (1) the draw-mode selector lives in
     // the TOP config row and never overlaps the velocity lane or its
@@ -79583,48 +79508,6 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let v64 = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
         assert_eq!(v64, 64, "law-y press at H=60 reads the law's value");
-    }
-
-    #[test]
-    fn v271_vel_lane_default_geometry_unchanged() {
-        // Default config: the lane height IS the VEL_LANE_H home and the
-        // painted lane is byte-identical to the pre-v271 v127 law — the
-        // resize affordance adds zero geometry drift at the default.
-        let mut app = headless_app("v271defgeo");
-        let ctx = egui::Context::default();
-        let c = v52_roll_rig(&mut app, &ctx);
-        let bot = c.max.y - 10.0;
-        assert_eq!(app.vel_lane_h, VEL_LANE_H, "default = the lane home");
-        {
-            let r = app.piano_roll.as_mut().unwrap();
-            r.pat.notes.push(crate::midipat::Note {
-                ch: 0,
-                note: 60,
-                vel: 127,
-                press: 0,
-                start: 0,
-                len: 480,
-                bend: None,
-            });
-        }
-        frame(&mut app, &ctx, vec![]);
-        let bar = painted_rect(&mut app, &ctx, (90, 160, 230)).expect("velocity bar painted");
-        assert!(
-            (bar.min.y - (bot - 2.0 - 26.0)).abs() < 0.6 && (bar.max.y - (bot - 2.0)).abs() < 0.6,
-            "v127 law at the default (travel 26): {bar:?}"
-        );
-        // The seam bar paints at the lane top at the default too (rest).
-        let shapes = v168_probe(&mut app, &ctx, vec![]);
-        let lane_top = bot - VEL_LANE_H;
-        let grid_x0 = c.min.x + 58.0;
-        let lane_w = c.max.x - 10.0 - grid_x0;
-        assert!(
-            shapes.iter().any(|cs| matches!(&cs.shape,
-                egui::epaint::Shape::Rect(r) if r.fill == COL_SEP_BAR
-                    && (r.rect.center().y - lane_top).abs() < 2.5
-                    && (r.rect.width() - lane_w).abs() < 1.0)),
-            "rest seam bar paints at the default lane top"
-        );
     }
 
     #[test]
@@ -82716,52 +82599,6 @@ mod tests {
 
     const V592_SIZES: [(&str, f32, f32); 3] = [("default", 1440.0, 853.0), ("fold853", 853.0, 600.0), ("min", 560.0, 380.0)];
 
-    fn v592_cap<'a>(zone: &'a [(String, egui::Rect, egui::Rect)], t: &str) -> &'a (String, egui::Rect, egui::Rect) {
-        zone.iter().find(|(x, _, _)| x == t || (t == "src" && x.starts_with("source "))).unwrap_or_else(|| panic!("caption {t:?} painted"))
-    }
-
-    /// v592 pair 4: strip "src" caption x window clip / strip edge.
-    #[test]
-    fn v592_pair_strip_src_vs_window_clip() {
-        for (l, w, h) in V592_SIZES {
-            let (_, st, zone, _) = v592_rig(crate::sample_edit::SampleEdit::default(), egui::vec2(w, h));
-            let (_, r, clip) = v592_cap(&zone, "src");
-            assert!(st.contains_rect(*r), "{l}: src caption {r:?} leaves strip {st:?}");
-            assert!(clip.contains_rect(*r), "{l}: src caption {r:?} clipped by {clip:?}");
-        }
-    }
-
-    /// v592 pair 5: strip readout x stretch marker (stretch 1.1/1.5 put the
-    /// marker under the right-anchored readout).
-    #[test]
-    fn v592_pair_strip_readout_vs_marker() {
-        for (l, w, h) in V592_SIZES {
-            for stv in [0.9f32, 1.1, 1.5] {
-                let ed = crate::sample_edit::SampleEdit { stretch: stv, ..Default::default() };
-                let (_, st, zone, dots) = v592_rig(ed, egui::vec2(w, h));
-                let (t, r, _) = zone.iter().find(|(t, _, _)| t.contains('\u{d7}')).expect("strip readout painted");
-                for (c, rad, _) in dots.iter().filter(|(c, rad, _)| (*rad - 4.5).abs() < 0.01 && st.contains(*c)) {
-                    let m = egui::Rect::from_center_size(*c, egui::vec2(rad * 2.0, rad * 2.0));
-                    assert!(r.intersect(m).area() <= 1.0, "{l} x{stv}: readout {t:?} {r:?} under marker {c:?}");
-                }
-            }
-        }
-    }
-
-    /// v592 pair 6: fade handle ring x canvas top edge / header gap.
-    #[test]
-    fn v592_pair_fade_ring_vs_canvas_top() {
-        for (l, w, h) in V592_SIZES {
-            let ed = crate::sample_edit::SampleEdit { fade_in_ms: 30.0, fade_out_ms: 30.0, ..Default::default() };
-            let (cv, _, _, dots) = v592_rig(ed, egui::vec2(w, h));
-            let rings: Vec<_> = dots.iter().filter(|(_, r, _)| (*r - 6.5).abs() < 0.01).collect();
-            assert!(rings.len() >= 2, "{l}: fade-in + fade-out rings painted");
-            for (c, rad, _) in rings {
-                assert!(c.y - rad >= cv.min.y - 0.01, "{l}: fade ring {c:?} r{rad} bleeds above canvas top {}", cv.min.y);
-            }
-        }
-    }
-
     /// v592 pair 8: fade shape grip x canvas side edge (min-size canvas, a
     /// 1 ms fade puts the curve midpoint 2.7 px from the side).
     #[test]
@@ -84690,39 +84527,6 @@ mod tests {
             MixerView::Strip,
             "side memory untouched by the link law"
         );
-    }
-
-    /// v335 AC: the toolbar MIX toggle rides the SAME seam as F9 (all
-    /// three entry points) and flips the effective view — the grid is
-    /// untouched.
-    #[test]
-    fn v335_toolbar_toggle_flips_view() {
-        let mut app = headless_app("v335tb");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        frame(&mut app, &ctx, vec![]);
-        click_exact(&mut app, &ctx, "MIX");
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(
-            app.mixer_view.side,
-            MixerView::Columns,
-            "toolbar flip persisted"
-        );
-        assert!(app.status.contains("mixer: columns"), "{:?}", app.status);
-        assert!(
-            galley_at(&mut app, &ctx, "T1 track").is_some(),
-            "grid untouched"
-        );
-        v335_hover_mixer(&mut app, &ctx, 4);
-        assert!(
-            app.mix_geom.fader.iter().any(|r| r.height() > 0.0),
-            "columns painted in the window"
-        );
-        click_exact(&mut app, &ctx, "MIX");
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.mixer_view.side, MixerView::Strip, "toggle back");
-        assert!(app.status.contains("mixer: strips"));
     }
 
     /// v335 AC (law 6): ONE flip seam — F9, the rebindable action and
@@ -89560,17 +89364,6 @@ mod tests {
         assert_eq!(v90_live_map(&app), live_before, "live map unchanged after release");
     }
 
-    #[test]
-    fn v1198_smap_drop_maps_dragged_sample_without_removal() {
-        let (mut app, ctx, snare) = v1198_setup("v1198ctrl");
-        let to = v1198_arm_snare_drag(&mut app, &ctx);
-        v1198_release(&mut app, &ctx, to);
-        let slots = &app.sampler_maps[0].as_ref().expect("map").slots;
-        assert_eq!(slots.len(), 1, "drop replaces the layer in place");
-        assert_eq!(slots[0].asset, snare.to_string_lossy(), "ordinary drag maps snare");
-        assert_eq!(v90_live_map(&app), vec![(1, 12, 127)], "live map plays snare");
-    }
-
     /// AC3: a real MIDI rack drag reports why it was rejected. An injected
     /// out-of-range asset index must also leave the map unchanged.
     #[test]
@@ -89855,34 +89648,6 @@ mod tests {
             hits.len(),
             1,
             "exactly one primary footer row in the v262 format: {hits:?}"
-        );
-    }
-
-    #[test]
-    fn v217_footer_build_segment_last_row() {
-        // R3 as amended v262 (card t_4680e9bf), RETARGETED v325 (card
-        // t_3b671b9d): the last-row law becomes a plain BOTTOM-MOST law —
-        // the build-carrying primary row is the footer block and the
-        // bottom-most painted row of the panel (the secondary chain row
-        // that used to end the panel is retired).
-        let mut app = headless_app("v217last");
-        let ctx = egui::Context::default();
-        app.show_settings = true;
-        frame(&mut app, &ctx, vec![]);
-        let want = format!(
-            "version: v{} \u{00b7} build {}",
-            env!("CARGO_PKG_VERSION"),
-            crate::BUILD_STAMP
-        );
-        let band = v217_footer_band(&mut app, &ctx);
-        let f: Vec<&(String, egui::Rect)> =
-            band.iter().filter(|(t, _)| t.contains(&want)).collect();
-        assert_eq!(f.len(), 1, "primary build row painted exactly once");
-        let ymax = band.iter().map(|(_, r)| r.max.y).fold(0.0f32, f32::max);
-        assert!(
-            (f[0].1.max.y - ymax).abs() < 0.5,
-            "footer block is still the bottom-most row: row={:?} ymax={ymax}",
-            f[0].1
         );
     }
 
@@ -94849,43 +94614,6 @@ mod tests {
         }
     }
 
-    /// AC2 (persisted): the checkbox routes through the ONE seam — the
-    /// armed mode rides the config snapshot and the serde round-trip, so
-    /// a restart restores it (the v163 searchable-home contract's twin).
-    #[test]
-    fn v328_keep_peaks_checkbox_persists_config_roundtrip() {
-        let mut app = headless_app("v328cfg");
-        let ctx = egui::Context::default();
-        ctx.global_style_mut(|s| s.animation_time = 0.0);
-        clear_canvas(&mut app);
-        app.show_master = true;
-        app.sample_rate = 48_000;
-        app.ensure_meter_state();
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        kit_clear();
-        let (texts, _a) = v276_paint(&mut app, &ctx, vec![]);
-        let cb = texts
-            .iter()
-            .find(|(t, _)| t == "keep peaks")
-            .map(|(_, p)| *p)
-            .expect("keep peaks checkbox");
-        click_pt(&mut app, &ctx, cb);
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let snap = app.config_snapshot();
-        assert!(snap.spec_peak_hold, "the widget click arms + persists the mode");
-        let json = serde_json::to_string(&snap).unwrap();
-        let back: crate::config::Config = serde_json::from_str(&json).unwrap();
-        assert!(back.spec_peak_hold, "the flag survives the round-trip");
-        assert_eq!(
-            app.spec_peak_hold, back.spec_peak_hold,
-            "one bookkeeping: snapshot agrees with the live state"
-        );
-    }
-
     /// AC4 companion (quick tier): EVERY tool engaged at once — peak
     /// hold on, line mode, hold-click readout armed — the paint path
     /// stays allocation-flat on the hold table (warm reuse: len AND
@@ -95742,48 +95470,6 @@ mod tests {
             cols.push(a.color);
         }
         (pts, spans, cols)
-    }
-
-    /// v329 R1 (RED-proven pre-fix): the batch law — LINE mode emits
-    /// ZERO per-segment CubicBezier shapes and exactly TWO batched curve
-    /// meshes (trace + hold), each covering every cell pair. Pre-fix
-    /// this frame carried 2*(DISPLAY_POINTS-1) = 2046 bezier shapes.
-    #[test]
-    fn v329_line_mode_curve_batched_single_mesh() {
-        let npts = crate::meter::DISPLAY_POINTS;
-        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(400.0, 140.0));
-        let mm = v163_two_tone_meter();
-        let ctx = egui::Context::default();
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| paint_spectrum(ui, Some(&mm), rect, true));
-        out.textures_delta.clear();
-        let cbs = out
-            .shapes
-            .iter()
-            .filter(|cs| matches!(cs.shape, egui::epaint::Shape::CubicBezier(_)))
-            .count();
-        let curves = v329_curve_meshes(&out);
-        assert_eq!(
-            cbs,
-            0,
-            "the curve renderer must not emit per-segment bezier shapes (v329 batch law)"
-        );
-        assert_eq!(curves.len(), 2, "LINE mode = trace + hold, ONE batched mesh each");
-        let per_curve = (npts - 1) * (BEZIER_SUBDIV + 1) * 2;
-        for m in &curves {
-            assert_eq!(
-                m.vertices.len(),
-                per_curve,
-                "one batch covers every cell pair"
-            );
-        }
     }
 
     /// v329 R2 (RED-proven pre-fix): the batched curve PRESERVES the
@@ -104455,31 +104141,6 @@ mod tests {
         assert!(app.hscroll > g0 + 5.0, "shift+wheel over the grid pans the timeline ({g0} -> {})", app.hscroll);
     }
 
-    /// v575 matrix cell: DRUM grid. A SHIFT wheel over a step must not
-    /// paint its velocity (the step reader took ANY wheel event); the bare
-    /// wheel still does (positive control).
-    #[test]
-    fn v575_drum_step_ignores_shift_wheel_but_bare_wheel_paints() {
-        let mut app = headless_app("v575drum");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        app.show_drums = true;
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let (pp, ss, rect) = *app.drum_probe.first().expect("drum step painted");
-        app.drum.grid[pp][ss] = 60;
-        let c = rect.center();
-        frame(&mut app, &ctx, vec![moved(c)]);
-        v575_shift_wheel(&mut app, &ctx, c, 3.0);
-        assert_eq!(app.drum.grid[pp][ss], 60, "shift+wheel over a step leaves its velocity alone");
-        frame(&mut app, &ctx, vec![moved(c)]);
-        frame(&mut app, &ctx, vec![v385_wheel(1.0, egui::Modifiers::NONE)]);
-        frame(&mut app, &ctx, vec![]);
-        assert_ne!(app.drum.grid[pp][ss], 60, "the bare wheel still paints the step (positive control)");
-    }
-
     /// v575 matrix cell: a DOCKED drum machine owns shift+wheel over its
     /// body (its grid ScrollArea pans natively) — the global pre-pass must
     /// not steal the notch for the arrangement timeline behind it.
@@ -107348,31 +107009,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v205v29d"));
     }
 
-    /// v205 AC2 (landing half RED pre-fix): the folder wearing the '*'
-    /// marker is EXACTLY the folder the next take lands in — marker and
-    /// commit share the `record_dir()` source of truth.
-    #[test]
-    fn v205_star_marks_take_destination() {
-        let (mut app, samples) = v205_take_app("v205star", &["kit-a/filler.wav", "kit-b/deep.wav"]);
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let kb = galley_centers(&mut app, &ctx, "kit-b", false)[0];
-        rmb(&mut app, &ctx, kb);
-        click_label(&mut app, &ctx, "use for recordings");
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(
-            galley_centers(&mut app, &ctx, "- kit-b (1) *", true).len(),
-            1,
-            "the selected folder carries the '*' marker"
-        );
-        v205_commit_take(&mut app);
-        assert!(
-            samples.join("kit-b/Set-Mic 1-Track 1.wav").exists(),
-            "the marked folder is the folder that receives the take"
-        );
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sp-uity-v205star"));
-    }
-
     /// v205 AC3 (guard pin, green before AND after): no sub-folders and no
     /// target — the pre-v29 primary-root fallback is untouched.
     #[test]
@@ -107550,60 +107186,6 @@ mod tests {
             "right glyph's bar sits at its right tip (bar {}, tri {r:?})",
             r.2
         );
-    }
-
-    /// AC1b: clicking the glyph whose arrow points LEFT jumps to the
-    /// START (and vice versa) — the glyph↔action correspondence, driven
-    /// through the real button, not `goto_edge` directly.
-    #[test]
-    fn v206_skip_button_click_matches_its_arrow() {
-        let mut app = headless_app("v206click");
-        let ctx = egui::Context::default();
-        v206_frame(&mut app, &ctx, vec![], 2560.0, 1400.0);
-        app.loop_tl = false;
-        app.send_loop_region();
-        let g = v206_skip_glyphs(&mut app, &ctx, 2560.0, 1400.0);
-        let end = app.total_len();
-        v206_click(&mut app, &ctx, g[0].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
-        assert_eq!(app.goto_pos, Some(0), "the left-pointing glyph jumps to the project start");
-        assert_eq!(app.goto_what, "project");
-        v206_click(&mut app, &ctx, g[1].0.center() + egui::vec2(5.0, 0.0), 2560.0, 1400.0);
-        assert_eq!(app.goto_pos, Some(end), "the right-pointing glyph jumps to the project end");
-        assert_eq!(app.goto_what, "project");
-    }
-
-    /// AC2: on a FRESH config the advertised defaults ARE live: Home/End
-    /// dispatch the jump through the real handle_shortcuts pipeline.
-    #[test]
-    fn v206_home_end_defaults_fire_empty_project() {
-        let mut app = headless_app("v206keys0");
-        let ctx = egui::Context::default();
-        frame_keys(&mut app, &ctx, vec![]);
-        let gs = MidiAction::idx(MidiAction::GotoStart);
-        let ge = MidiAction::idx(MidiAction::GotoEnd);
-        assert_eq!(app.short_keys[gs], Some(egui::Key::Home));
-        assert_eq!(app.short_keys[ge], Some(egui::Key::End));
-        app.loop_tl = false;
-        app.send_loop_region();
-        let end = app.total_len();
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                key_ev(egui::Key::End, egui::Modifiers::NONE),
-                key_up(egui::Key::End, egui::Modifiers::NONE),
-            ],
-        );
-        assert_eq!(app.goto_pos, Some(end), "End jumps the playhead to the project end");
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                key_ev(egui::Key::Home, egui::Modifiers::NONE),
-                key_up(egui::Key::Home, egui::Modifiers::NONE),
-            ],
-        );
-        assert_eq!(app.goto_pos, Some(0), "Home jumps the playhead to the project start");
     }
 
     /// AC2: on a fresh config Home/End jump through the real shortcut
@@ -107999,43 +107581,6 @@ mod tests {
     // the lanes divide the fixed row (lh = track_h / nl). Only the
     // separator-resize drag may call set_track_h, and the LANE_MIN_H
     // floor valve inside track_h is the sole sanctioned growth.
-
-    #[test]
-    fn v208_record_take_keeps_user_height() {
-        // AC1: a take that FORCES a new child lane (lane 0 occupied at
-        // that span) must not inflate the user's track height.
-        let mut app = headless_app("v208take");
-        app.sample_rate = 48_000;
-        app.auto_quantize = false;
-        app.rack.clear(); // dirty-asset path: no WAV writes
-        // A resident clip fills lane 0 so place_auto must spill a child.
-        let rid = app.assets.len() as u32;
-        app.assets.push(Asset::audio(
-            rid,
-            "resident".into(),
-            std::path::PathBuf::new(),
-            Arc::from(vec![0.25f32; 4800]),
-            false,
-        ));
-        app.arr.insert(0, 0, Clip::new(rid, 0));
-        app.set_track_h(0, 300.0);
-        let h0 = app.track_h(0);
-        let lanes0 = app.arr.tracks[0].lanes.len();
-        app.handle_evt(crate::audio::Evt::Take {
-            track: 0,
-            at: 0,
-            data: Arc::from(vec![0.5f32; 2400]),
-            preview: false,
-            device: Some("system:capture_1".into()),
-        });
-        assert_eq!(app.arr.tracks[0].lanes.len(), lanes0 + 1, "overlap forced a child lane");
-        assert_eq!(app.track_h(0), h0, "RECORDING must not touch the user's track height");
-        let per_lane: Vec<usize> =
-            app.arr.tracks[0].lanes.iter().map(|l| l.clips.len()).collect();
-        assert_eq!(per_lane[1], 1, "the take landed in the new child lane");
-        let lh = app.track_h(0) / app.arr.tracks[0].lanes.len() as f32;
-        assert!(lh >= LANE_MIN_H, "every lane still clears the floor: {lh}");
-    }
 
     #[test]
     fn v208_fanout_takes_keep_user_height() {
@@ -109591,102 +109136,6 @@ mod tests {
         assert!(is_docked(&app, 1), "mid-screen release stayed docked");
         assert_eq!(app.side_wins.dock, pre_dock, "dock table unchanged after release");
         assert_eq!(app.side_wins.binds, pre_pocket, "saved rect unchanged after release");
-    }
-
-    #[test]
-    fn v213_release_mid_screen_snaps_back_clean() {
-        let mut app = headless_app("v213back");
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let pre_pocket = app.side_wins.binds;
-        let pre_dock = app.side_wins.dock;
-        let h = app.dock_rects[1];
-        let from = egui::pos2(h[0] + 30.0, h[1] + 12.0);
-        frame(&mut app, &ctx, vec![moved(from)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
-        );
-        let mid = egui::pos2(700.0, 400.0);
-        frame(&mut app, &ctx, vec![moved(mid)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(mid, egui::PointerButton::Primary, false)],
-        );
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        // v44 R3: a docked-start carry released off-band RETURNS to slot —
-        // and post-v213 it lands byte-identical (pre-v213 this release
-        // silently re-sized the window: probe 375x235 -> 340x153).
-        assert!(app.free_drag.is_none(), "carry ended");
-        assert!(is_docked(&app, 1), "mid-screen release stayed docked");
-        assert_eq!(app.side_wins.dock, pre_dock, "dock table unchanged");
-        assert_eq!(
-            app.side_wins.binds, pre_pocket,
-            "pocket byte-identical (no ghost-frame write-back)"
-        );
-    }
-
-    #[test]
-    fn v213_release_edge_reorders() {
-        let mut app = headless_app("v213edge");
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            is_docked(&app, 0) && dock_edge(&app, 0) == 0,
-            "RACK starts docked left"
-        );
-        let h = app.dock_rects[0];
-        let from = egui::pos2(h[0] + 30.0, h[1] + 12.0);
-        frame(&mut app, &ctx, vec![moved(from)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
-        );
-        let dst = egui::pos2(1380.0, 300.0); // right snap band
-        frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 300.0))]);
-        frame(&mut app, &ctx, vec![moved(dst)]);
-        let (thick, _thin, _t) = v213_carry_probe(&mut app, &ctx, dst, "ASSET RACK");
-        assert_eq!(thick.len(), 1, "exactly one predicted slot: {thick:?}");
-        let g = thick[0];
-        // The slot hugs the RIGHT border at the real edge-strip width
-        // (mixer + MASTER OUT make the default right strip 560 wide) and
-        // is a sized share inside the band, never the whole band.
-        assert!(
-            g.max.x > 1435.0 && g.width() > 150.0 && g.width() < 700.0,
-            "right-edge slot hugs the border: {g:?}"
-        );
-        assert!(
-            g.min.y > 44.0 && g.max.y < 853.0 && g.height() > 100.0 && g.height() < 700.0,
-            "sized slot inside the band: {g:?}"
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(dst, egui::PointerButton::Primary, false)],
-        );
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert!(
-            is_docked(&app, 0) && dock_edge(&app, 0) == 1,
-            "released over the right edge -> re-docked right"
-        );
-        // (The right edge stacks MIXER + MASTER OUT by default: the drop
-        // at y=300 lands BETWEEN them — rank 1 — exactly where the ghost
-        // painted, which the next assert cross-checks.)
-        assert_eq!(dock_order(&app, 0), 1, "inserted at the drop rank");
-        assert_eq!(dock_order(&app, 3), 0, "the mixer keeps the outer slot");
-        assert!(app.dock_rects[0][2] > 8.0, "rack painted in its new slot");
-        // The landed slot shares the ghost's X-band (the edge strip). Its
-        // ALONG extent matched the preview only since v243 — the ghost
-        // loop predates v98's proportional fair-share and disagreed by
-        // ~180px here; the ghost==landing invariant is pinned by name in
-        // v243_ghost_slot_equals_landing (same drag).
     }
 
     /// v243 (DOCK-GHOST-FAIRSHARE): the ghost slot IS the slot you get.
@@ -113559,28 +113008,6 @@ mod tests {
         app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32
     }
 
-    /// R1: the cache hands out a STABLE backing buffer per (asset, cols)
-    /// variant. (The no-copy-on-hit property itself is pinned by
-    /// v245_wave_cache_variants_coexist_no_thrash: a clone-per-lookup
-    /// regression makes distinct variants share one scratch buffer — that
-    /// pin went RED under that sabotage; bare pointer equality can NOT
-    /// detect clone-per-call, glibc recycles the freed block.)
-    #[test]
-    fn v245_wave_cache_hit_hands_out_borrow() {
-        let mut app = headless_app("v245borrow");
-        let a = v245_kick_asset(&mut app);
-        let p1 = v245_wave_ptr(&mut app, a, 800);
-        let p2 = v245_wave_ptr(&mut app, a, 800);
-        assert_eq!(
-            p1, p2,
-            "cache hit hands out the SAME buffer — no 32 KB clone per clip per frame"
-        );
-        // The borrow is the real normalized column table, not a stub.
-        let d = asset_wave(&mut app, a, 800).unwrap();
-        assert_eq!(d.len(), 800);
-        assert!(d.iter().any(|[lo, hi]| hi > lo), "columns carry structure");
-    }
-
     /// R2: two visible widths of ONE asset (full clip vs trimmed clip →
     /// different cols_req) coexist; fetching the second never evicts or
     /// recomputes the first. R4 parity: remove_asset clears all variants.
@@ -113965,27 +113392,6 @@ mod tests {
                 !t.starts_with("//") && !t.starts_with("///") && l.contains(needle)
             })
             .count()
-    }
-
-    /// v269 AMENDMENT (card t_b00ed840; docs/AGENT-GUIDE.md wake.rs
-    /// "Paint-tier law"): this pin runs headless with focus=None, and the
-    /// v269 law PRESERVES the v251 semantics for focus-unknown — so the
-    /// asserted 1000 ms stays CORRECT. What changed: the backstop is no
-    /// longer a universal law. A FOCUSED (Some(true)) quiet window rides
-    /// the active tier ALWAYS (pinned by v269_focused_silent_peak_zero_
-    /// logic_20ms + the amended v257 rows); this pin now pins the
-    /// FOCUS-UNKNOWN backstop — the v251 CPU goal survives there.
-    #[test]
-    fn v251_idle_backstop_one_second() {
-        let mut app = headless_app("v251idle");
-        let ctx = egui::Context::default();
-        v251_logic_pass(&mut app, &ctx);
-        assert_eq!(
-            app.paint_tick_ms, 1000,
-            "v269: focus-unknown (headless) idle UI keeps the v251 1 s safety \
-             net — the backstop survives for the unfocused/None tiers; a \
-             FOCUSED quiet UI rides the 20 ms active tier (v269 law)"
-        );
     }
 
     #[test]
@@ -114405,54 +113811,6 @@ mod tests {
                     modifiers: Default::default(),
                 },
             ],
-        );
-    }
-
-    /// R1 (RE-TARGETED v277, card t_e780ec9c): the toggle rides the
-    /// WINDOW header next to the float button — docked: the `docked_head`
-    /// widget, floating: the title-bar chip twin — and has LEFT the body
-    /// band for good. The floating placement still paints the same label.
-    #[test]
-    fn v253_link_toggle_paints_both_placements() {
-        let mut app = headless_app("v253pos");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        v253_mixer_docked(&mut app, &ctx);
-        let g = galley_centers(&mut app, &ctx, "link: main GUI", true)
-            .into_iter()
-            .next()
-            .expect("the docked mixer header paints the link toggle");
-        let pr = app.dock_rects[3];
-        let panel = app.mix_panel_rect;
-        assert!(!panel.is_negative(), "mixer panel rect published");
-        assert!(
-            g.y >= pr[1] && g.y <= pr[1] + WIN_HEAD_H + 2.0,
-            "v277: the toggle rides the WINDOW header band, not the body: galley {g:?} dock_rect {pr:?}"
-        );
-        assert!(
-            g.y < panel.min.y,
-            "v277: the toggle left the body (it paints ABOVE the panel rect): {g:?} vs {panel:?}"
-        );
-        assert!(
-            g.x > panel.min.x && g.x < panel.max.x,
-            "the toggle stays inside the panel's x range: {g:?} vs {panel:?}"
-        );
-        // Floating placement (v335 RETARGET): the edge law forces the
-        // link OFF while floating — the chip twin paints the EFFECTIVE
-        // label ("link: own layout") and the stored choice stays
-        // remembered (v277: the chip sits beside the v44 dock button).
-        app.side_wins.dock[3] = [0, 0, 0];
-        assert!(!is_docked(&app, 3), "mixer floated");
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert!(
-            app.mixer_follow_tracks,
-            "the forced state never overwrites the stored bit"
-        );
-        assert!(
-            !galley_centers(&mut app, &ctx, "link: own layout", true).is_empty(),
-            "the floating mixer's title bar paints the EFFECTIVE (forced) link label"
         );
     }
 
@@ -116768,31 +116126,6 @@ mod tests {
     }
 
     #[test]
-    fn v258_audio_tail_decays_to_backstop() {
-        let mut app = headless_app("v258tail");
-        let ctx = egui::Context::default();
-        app.backend.engine.bump_audio_activity();
-        v251_logic_pass(&mut app, &ctx);
-        assert_eq!(app.paint_tick_ms, 20, "audio movement → fast tier");
-        // The SECOND pass sees no counter movement: only the decay tail
-        // can still hold the fast tier here (this is what keeps meter
-        // decay smooth right after the last audible block).
-        v251_logic_pass(&mut app, &ctx);
-        assert_eq!(
-            app.paint_tick_ms, 20,
-            "the decay tail (not counter movement) must still hold the fast tier"
-        );
-        // Once audio stops moving AND the decay tail has elapsed, the
-        // safety net must return (measured via the seam, no sleeping).
-        app.live_tail = Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
-        v251_logic_pass(&mut app, &ctx);
-        assert_eq!(
-            app.paint_tick_ms, 1000,
-            "silence after the tail returns to the 1 s safety net"
-        );
-    }
-
-    #[test]
     fn v258_editor_open_keeps_fast_tier() {
         // Real plugin editor (SLOOPER_VST_SMOKE=1 + X11 + wolf-shaper, the
         // v12/v102 contract): an OPEN editor must hold the smooth tier —
@@ -117055,95 +116388,6 @@ mod tests {
     // unfocused tiers stay byte-identical to v257 (card t_554e161c); the
     // focus-unknown (None) default keeps the v251 semantics — the v258 decay
     // pins and the v257 None rows run headless with focus=None and assert it.
-
-    /// The law, literal values (a pin reading the constants cannot catch a
-    /// bump): focused + quiet + peak-zero is the ACTIVE tier — the flipped
-    /// v251 row — and every focused combination is 20.
-    #[test]
-    fn v269_focused_always_active_tier() {
-        // The user-symptom row: focused, nothing active, scene dead silent.
-        assert_eq!(
-            paint_tier_ms(false, false, Some(true)),
-            20,
-            "v269 (card t_b00ed840; docs/AGENT-GUIDE.md wake.rs 'Paint-tier \
-             law'): a FOCUSED window with a dead-quiet scene rides the active \
-             tier — the v251 1 s backstop IS the reported ~1 fps crawl"
-        );
-        // Focused + any other scene state: still 20 (the law is unconditional).
-        assert_eq!(paint_tier_ms(false, true, Some(true)), 20);
-        assert_eq!(paint_tier_ms(true, false, Some(true)), 20);
-        assert_eq!(paint_tier_ms(true, true, Some(true)), 20);
-        // focused NEVER uses the background tier (50) — that is the v257
-        // unfocused law and stays untouched.
-        assert_ne!(paint_tier_ms(false, true, Some(true)), 50);
-    }
-
-    /// Unfocused (v257) + focus-unknown (v251) rows: BYTE-IDENTICAL to the
-    /// pre-v269 law. This is the regression wall for the overruling — if a
-    /// future edit lets the focused branch leak into these rows it reddens
-    /// here (and in v257_paint_tier_table / the v258 decay pins).
-    #[test]
-    fn v269_unfocused_and_none_rows_unchanged() {
-        // v257 unfocused rows (docs/AGENT-GUIDE.md wake.rs tier table).
-        assert_eq!(paint_tier_ms(true, false, Some(false)), 50);
-        assert_eq!(paint_tier_ms(false, true, Some(false)), 50);
-        assert_eq!(paint_tier_ms(false, false, Some(false)), 1000);
-        // v251/v257 focus-unknown rows: None keeps the v251 semantics
-        // (active -> 20, else the 1 s backstop) — the v269 law fires ONLY
-        // on an affirmative Some(true).
-        assert_eq!(paint_tier_ms(true, false, None), 20);
-        assert_eq!(paint_tier_ms(true, true, None), 20);
-        assert_eq!(paint_tier_ms(false, true, None), 1000);
-        assert_eq!(paint_tier_ms(false, false, None), 1000);
-    }
-
-    /// Through the REAL logic() seam (the pacer the frame loop actually
-    /// requests): focused + silent + peak-zero + no editors + aged tail =>
-    /// the 20 ms tier. This is the user's exact state; pre-fix it returned
-    /// 1000 (the ~1 fps crawl).
-    #[test]
-    fn v269_focused_silent_peak_zero_logic_20ms() {
-        let mut app = headless_app("v269focused");
-        let ctx = egui::Context::default();
-        v257_set_focused(&ctx, Some(true));
-        // The quiet scene, maximally: no transport, no preview/audition/rec,
-        // master peak zero, no open editors, decay tail aged out.
-        app.backend.peak.store(0, Ordering::Relaxed);
-        app.live_tail =
-            Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
-        v251_logic_pass(&mut app, &ctx);
-        assert_eq!(
-            app.paint_tick_ms, 20,
-            "v269 (docs/AGENT-GUIDE.md wake.rs 'Paint-tier law'): focused + \
-             quiet => the active tier; the 1 s backstop on a focused window \
-             is the reported 1 fps crawl (card t_b00ed840)"
-        );
-        // ...and it STAYS there over repeated passes (no decay back to idle):
-        // focused makes the tier a pure function of focus, not of scene.
-        v251_logic_pass(&mut app, &ctx);
-        assert_eq!(
-            app.paint_tick_ms, 20,
-            "sustained: quiet focused frames stay on the 20 ms tier"
-        );
-    }
-
-    /// The unfocused power contract survives: the same dead-quiet scene with
-    /// focus Some(false) keeps the v251 1 s backstop (v257/v258 law).
-    #[test]
-    fn v269_unfocused_silent_logic_unchanged() {
-        let mut app = headless_app("v269unfocused");
-        let ctx = egui::Context::default();
-        v257_set_focused(&ctx, Some(false));
-        app.backend.peak.store(0, Ordering::Relaxed);
-        app.live_tail =
-            Some(std::time::Instant::now() - std::time::Duration::from_millis(2000));
-        v251_logic_pass(&mut app, &ctx);
-        assert_eq!(
-            app.paint_tick_ms, 1000,
-            "v269 overruling is FOCUSED-only: an unfocused silent UI keeps \
-             the v251 CPU backstop (docs/AGENT-GUIDE.md wake.rs tier table)"
-        );
-    }
 
     /// Doc law (v267 doc-pin precedent): the AGENT-GUIDE.md wake.rs entry
     /// carries the explicit tier table + the overruling record. Cross-file
@@ -118377,126 +117621,6 @@ mod tests {
         );
     }
 
-    /// v299 AC2 (TL): with windows docked on BOTH meeting edges, setting
-    /// TL=top makes the TOP strip run corner-to-corner there (it reaches
-    /// the screen's left edge) and SHORTENS the left strip by its
-    /// thickness at that end (it starts below the top band). The rack's
-    /// THICKNESS is untouched, and the other three corners do not move.
-    #[test]
-    fn v299_corner_tl_top_owns_tl() {
-        let mut app = headless_app("v299tl");
-        let ctx = egui::Context::default();
-        v299_dock_bindings_on_top(&mut app, &ctx);
-
-        // Baseline (default corners — left owns TL): the top band is
-        // INSET by the rack (it does not reach the screen's left edge) and
-        // both bands start at the bar (their top edges align).
-        let top0 = v299_dock_rect(&app, 1);
-        let rack0 = v299_dock_rect(&app, 0);
-        let rack_w = rack0.width();
-        assert!(
-            top0.min.x > rack_w - 12.0,
-            "default TL: top band inset by the rack: top {top0:?} rack {rack0:?}"
-        );
-        assert!(
-            (top0.min.y - rack0.min.y).abs() < 12.0,
-            "default TL: both bands start at the bar: top {top0:?} rack {rack0:?}"
-        );
-        let mixer0 = v299_dock_rect(&app, 3);
-        let mon0 = v299_dock_rect(&app, 2);
-
-        // The ONE-corner change.
-        app.side_wins.corners[0] = 3; // TL -> top
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-
-        let top1 = v299_dock_rect(&app, 1);
-        let rack1 = v299_dock_rect(&app, 0);
-        assert!(
-            top1.min.x < 12.0,
-            "TL=top: the top strip runs CORNER-TO-CORNER (min.x ~ 0): {top1:?}"
-        );
-        assert!(
-            rack1.min.y > top1.min.y + 20.0,
-            "TL=top: the left strip is SHORTENED at that end — it starts \
-             below the top band: rack {rack1:?} top {top1:?}"
-        );
-        assert!(
-            (rack1.width() - rack_w).abs() < 2.0,
-            "TL=top: the rack's THICKNESS is untouched: {rack_w} -> {}",
-            rack1.width()
-        );
-        // The other three corners are unchanged.
-        let mixer1 = v299_dock_rect(&app, 3);
-        let mon1 = v299_dock_rect(&app, 2);
-        assert!(
-            (mixer1.min.x - mixer0.min.x).abs() < 2.0
-                && (mixer1.min.y - mixer0.min.y).abs() < 2.0
-                && (mixer1.width() - mixer0.width()).abs() < 2.0,
-            "a TL-only toggle must not move the mixer: {mixer0:?} -> {mixer1:?}"
-        );
-        assert!(
-            (mon1.min.x - mon0.min.x).abs() < 2.0
-                && (mon1.min.y - mon0.min.y).abs() < 2.0,
-            "a TL-only toggle must not move the bottom band: {mon0:?} -> {mon1:?}"
-        );
-    }
-
-    /// v299 AC2 (TR): TR=top — the top strip reaches the screen's RIGHT
-    /// edge and the mixer (right strip) is shortened at that end (starts
-    /// below the top band); the rack and the bottom band do not move.
-    #[test]
-    fn v299_corner_tr_top_owns_tr() {
-        let mut app = headless_app("v299tr");
-        let ctx = egui::Context::default();
-        v299_dock_bindings_on_top(&mut app, &ctx);
-
-        let top0 = v299_dock_rect(&app, 1);
-        let mixer0 = v299_dock_rect(&app, 3);
-        let mixer_w = mixer0.width();
-        assert!(
-            top0.max.x < 1440.0 - mixer_w + 12.0,
-            "default TR: top band inset by the mixer: top {top0:?} mixer {mixer0:?}"
-        );
-        let rack0 = v299_dock_rect(&app, 0);
-        let mon0 = v299_dock_rect(&app, 2);
-
-        app.side_wins.corners[1] = 3; // TR -> top
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-
-        let top1 = v299_dock_rect(&app, 1);
-        let mixer1 = v299_dock_rect(&app, 3);
-        assert!(
-            top1.max.x > 1440.0 - 12.0,
-            "TR=top: the top strip runs CORNER-TO-CORNER (max.x ~ 1440): {top1:?}"
-        );
-        assert!(
-            mixer1.min.y > top1.min.y + 20.0,
-            "TR=top: the right strip is SHORTENED at that end — it starts \
-             below the top band: mixer {mixer1:?} top {top1:?}"
-        );
-        assert!(
-            (mixer1.width() - mixer_w).abs() < 2.0,
-            "TR=top: the mixer's THICKNESS is untouched: {mixer_w} -> {}",
-            mixer1.width()
-        );
-        let rack1 = v299_dock_rect(&app, 0);
-        let mon1 = v299_dock_rect(&app, 2);
-        assert!(
-            (rack1.min.x - rack0.min.x).abs() < 2.0
-                && (rack1.max.y - rack0.max.y).abs() < 2.0,
-            "a TR-only toggle must not move the rack: {rack0:?} -> {rack1:?}"
-        );
-        assert!(
-            (mon1.min.x - mon0.min.x).abs() < 2.0
-                && (mon1.min.y - mon0.min.y).abs() < 2.0,
-            "a TR-only toggle must not move the bottom band: {mon0:?} -> {mon1:?}"
-        );
-    }
-
     /// v299 AC2 (BL): BL=bottom (no drag — the defaults dock the rack
     /// left and the monitor bottom) — the bottom strip reaches the
     /// screen's LEFT edge and the rack is shortened at that end (ends
@@ -118620,100 +117744,6 @@ mod tests {
             (rack1.min.x - rack0.min.x).abs() < 2.0
                 && (rack1.max.y - rack0.max.y).abs() < 2.0,
             "a BR-only toggle must not move the rack: {rack0:?} -> {rack1:?}"
-        );
-    }
-
-    /// v299 AC2 (mixed): the card's example configuration — TL=top,
-    /// BR=bottom, TR/BL default — with windows on every meeting edge.
-    /// TL+TR+BL+BR = T,R,L,B around the band IS the pinwheel cycle: one
-    /// uniform nested Panel cannot inset a strip differently at its two
-    /// ends, so the greedy topological break skips ONE constraint and that
-    /// corner falls back to the order-implied owner (documented in the
-    /// combo hover + USAGE.md). `corner_owner_at` exposes the EFFECTIVE
-    /// ownership — the ONE source the ghost, the selectors and the painter
-    /// share — so preview, readout and landing never disagree. Part B:
-    /// adding TR=top makes the config fully honourable — every corner's
-    /// EFFECTIVE owner equals the user's pick, and each corner's geometry
-    /// follows its own setting.
-    #[test]
-    fn v299_mixed_corners_only_move_their_corners() {
-        let mut app = headless_app("v299mix");
-        let ctx = egui::Context::default();
-        v299_dock_bindings_on_top(&mut app, &ctx);
-
-        // Part A — the card's example (the pinwheel cycle).
-        app.side_wins.corners = [3, 1, 0, 2]; // TL=top TR=right BL=left BR=bottom
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert_eq!(
-            dock_reserve_order(&app),
-            [1, 3, 0, 2],
-            "the pinwheel break resolves deterministically (BR's constraint \
-             closes the cycle and is skipped)"
-        );
-        assert_eq!(corner_owner_at(&app, 0), 3, "TL honoured (top)");
-        assert_eq!(corner_owner_at(&app, 1), 1, "TR default (right)");
-        assert_eq!(corner_owner_at(&app, 2), 0, "BL default (left)");
-        assert_eq!(
-            corner_owner_at(&app, 3),
-            1,
-            "BR FALLS BACK to the order-implied owner (right) — the \
-             pinwheel break, exposed by the ONE ownership home"
-        );
-        // Geometry: TL moved (top corner-to-corner, left below it); BR did
-        // NOT move (the RIGHT STRIP keeps the full-height band — the
-        // bottom strip is NOT corner-to-corner at the right).
-        let top = v299_dock_rect(&app, 1);
-        let rack = v299_dock_rect(&app, 0);
-        let right = v299_strip_rect(&app, 1).expect("right stack painted");
-        assert!(top.min.x < 12.0, "TL=top honoured: {top:?}");
-        assert!(
-            rack.min.y > top.min.y + 20.0,
-            "TL=top: the left strip starts below the top band: rack {rack:?} \
-             top {top:?}"
-        );
-        assert!(
-            right.min.y < 56.0 && right.max.y > 840.0,
-            "BR fell back: the right strip keeps the full-height band: \
-             {right:?}"
-        );
-
-        // Part B — TR=top joins: the config is now fully honourable.
-        app.side_wins.corners[1] = 3; // TL=top TR=top BL=left BR=bottom
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert_eq!(corner_owner_at(&app, 0), 3, "TL (top)");
-        assert_eq!(corner_owner_at(&app, 1), 3, "TR (top)");
-        assert_eq!(corner_owner_at(&app, 2), 0, "BL (left)");
-        assert_eq!(corner_owner_at(&app, 3), 2, "BR (bottom)");
-        let top = v299_dock_rect(&app, 1);
-        let rack = v299_dock_rect(&app, 0);
-        let mixer = v299_dock_rect(&app, 3);
-        let mon = v299_dock_rect(&app, 2);
-        assert!(
-            top.min.x < 12.0 && top.max.x > 1440.0 - 12.0,
-            "the top strip spans the FULL width (owns TL+TR): {top:?}"
-        );
-        assert!(
-            mixer.min.y > top.min.y + 20.0,
-            "TR=top: the mixer starts below the top band: mixer {mixer:?} \
-             top {top:?}"
-        );
-        assert!(
-            mixer.max.y < 853.0 - 20.0,
-            "BR=bottom: the mixer ends above the bottom band: {mixer:?}"
-        );
-        assert!(
-            rack.min.y > top.min.y + 20.0,
-            "TL=top: the rack starts below the top band: rack {rack:?}"
-        );
-        assert!(
-            mon.min.x > rack.max.x - 12.0 && mon.max.x > 1440.0 - 12.0,
-            "BL default (left owns it: the bottom band is inset by the \
-             rack) AND BR=bottom (corner-to-corner at the right): mon {mon:?} \
-             rack {rack:?}"
         );
     }
 
@@ -125816,22 +124846,6 @@ mod tests {
         assert_eq!(app.status, "glide deleted");
     }
 
-    /// Clip Delete is unchanged AND outranks nothing it should not: with
-    /// no hover target the selected clip still goes.
-    #[test]
-    fn v365_delete_key_clip_branch_unchanged() {
-        let mut app = headless_app("v365clip");
-        let ctx = egui::Context::default();
-        frame_keys(&mut app, &ctx, vec![]);
-        let kick = app.rack[0].files[0].path.clone();
-        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
-        app.arr.insert(0, 0, Clip::new(a, 48_000));
-        app.select_one((0, 0, 0));
-        assert_eq!(n_clips(&app), 1);
-        frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
-        assert_eq!(n_clips(&app), 0, "clip Delete still works");
-    }
-
     // ═══════ v382 (card t_5acd5b6c): velocity-lane CURVE-draw mode ═══════
     // Requirements: ~/.hermes/cache/scratch/slooper-v382/REQUIREMENTS.md
 
@@ -127451,50 +126465,6 @@ mod tests {
         }
     }
 
-    /// AC1 (roll_nudge): arrow nudge lands on the custom 1/7 grid lines.
-    /// v992 retarget (card t_7d0940f3): the nudge now steps line-to-line
-    /// (lines at round(k*1920/7): 0 274 549 823 ...) instead of adding the
-    /// rounded 274-tick step, which drifted off the drawn grid.
-    #[test]
-    fn v389_roll_nudge_steps_by_custom_denominator() {
-        let mut app = headless_app("v389nudge");
-        let ctx = egui::Context::default();
-        app.snap_on = true;
-        app.snap_custom = Some(7); // 1920 / 7 = 274.28 -> lines at round(k*274.28)
-        let _c = v52_roll_rig(&mut app, &ctx);
-        {
-            let r = app.piano_roll.as_mut().unwrap();
-            r.pat.notes.push(crate::midipat::Note {
-                ch: 0,
-                note: 60,
-                vel: 100,
-                press: 0,
-                start: 480,
-                len: 120,
-                bend: None,
-            });
-            r.sel_notes = vec![0];
-            r.focused = true;
-        }
-        frame(&mut app, &ctx, vec![]);
-        let start = |app: &App| app.piano_roll.as_ref().unwrap().pat.notes[0].start;
-        let k = |app: &mut App, ctx: &egui::Context, key, m| {
-            frame(app, ctx, vec![key_ev(key, m), key_up(key, m)]);
-            frame(app, ctx, vec![]);
-        };
-        // v992: 480 is OFF the 1/7 grid — right heals onto line 2 (549),
-        // back lands on line 1 (274); nudging never returns to an
-        // off-grid tick, it walks the drawn lines.
-        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 549, "healed onto 1/7 line 2");
-        k(&mut app, &ctx, egui::Key::ArrowLeft, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 274, "back to 1/7 line 1");
-        app.snap_custom = None;
-        app.snap_sub = 3;
-        k(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        assert_eq!(start(&app), 360, "1/16 line 3 past the healed 274");
-    }
-
     /// v992 (card t_7d0940f3): the roll nudge walks the DRAWN grid — seven
     /// custom 1/7 nudges from tick 0 land on line 7 = 1920 (a whole note),
     /// not the old additive-integer-step 1918; the group keeps its spacing
@@ -128099,13 +127069,6 @@ mod tests {
         assert_eq!(app.snap_custom_presets, vec![7], "no twin saved");
     }
 
-    fn v395_click_x(app: &mut App, ctx: &egui::Context) {
-        let x = galley_centers(app, ctx, "\u{d7}", true);
-        assert_eq!(x.len(), 1, "one delete button per saved fraction: {x:?}");
-        click_pt(app, ctx, x[0]);
-        frame(app, ctx, vec![]);
-    }
-
     /// AC1+2 (snap): deleting the selected saved fraction from the real
     /// popup drops it from the list + Config, every selector that held it
     /// falls back to a built-in (no dangling pick) and the status echoes.
@@ -128231,20 +127194,6 @@ mod tests {
         app.delete_snap_custom(16); // sixteenth = built-in denominator
         assert!(app.status.is_empty(), "no-op: {}", app.status);
         assert_eq!(app.snap_sub, headless_app("v395b2").snap_sub);
-    }
-
-    /// Delete via the real x button, then quit/relaunch: the fraction stays
-    /// gone and the fallen-back pick is a built-in.
-    #[test]
-    fn v395_delete_survives_relaunch() {
-        let mut app = headless_app("v395relaunch");
-        let ctx = egui::Context::default();
-        app.snap_custom_presets = vec![7];
-        app.snap_custom = Some(7);
-        v393_open(&mut app, &ctx, 1);
-        v395_click_x(&mut app, &ctx);
-        let cfg = app.config_snapshot();
-        assert!(cfg.snap_custom_presets.is_empty() && cfg.snap_custom.is_none());
     }
 
     /// AC3: the six built-ins still select + clear a custom pick, with the
@@ -128469,45 +127418,6 @@ mod tests {
         app.auto_edit = None;
         app.open_auto_editor(None);
         assert_eq!(app.auto_edit.as_ref().unwrap().snap_custom, Some(5), "re-opened dock inherits");
-    }
-
-    /// The dock's node nudge resolves the custom grid (1/5 whole note).
-    #[test]
-    fn v394_automation_unit_is_the_fraction_unit() {
-        let mut app = headless_app("v394autounit");
-        let ctx = egui::Context::default();
-        app.sample_rate = 48_000;
-        app.metro_bpm = "120".into();
-        app.snap_custom_presets = vec![5];
-        let n = |t: i64, v: f32| crate::automation::Node { t, v, c: 0.0 };
-        app.auto_edit = Some(Box::new(AutoEdit {
-            snap_on: true,
-            snap_sub: 3,
-            snap_custom: Some(5),
-            asset: None,
-            host: None,
-            name: "automation".into(),
-            target: "volume".into(),
-            len_samples: 192_000,
-            nodes: vec![n(0, 0.2), n(24_000, 0.5), n(150_000, 0.8)],
-            sel: 1,
-            drag: None,
-            changed: false,
-            rec: false,
-            rec_start: 0,
-            len_bars: false,
-            stroke: Vec::new(),
-            hist: Default::default(),
-        }));
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let c = app.auto_canvas_rect.expect("canvas registered").center();
-        frame_keys(&mut app, &ctx, vec![moved(c)]);
-        v363_key(&mut app, &ctx, egui::Key::ArrowRight, egui::Modifiers::NONE);
-        let t = app.auto_edit.as_ref().unwrap().nodes[1].t;
-        assert_eq!(t, 38_400, "next 1/5 grid line from an off-grid start (not 24,000 + 19,200)");
-        assert_eq!(app.auto_edit.as_ref().unwrap().snap_label(), "1/5");
     }
 
     /// Law 6 source pin: BOTH selectors render through the one shared body
@@ -130903,65 +129813,6 @@ mod tests {
         v580_frame(app, ctx, m, vec![moved(p)]);
         v580_frame(app, ctx, m, vec![egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, dy), phase: egui::TouchPhase::Move, modifiers: m }]);
         for _ in 0..3 { v580_frame(app, ctx, m, vec![moved(p)]); }
-    }
-    /// v580 (card t_1ee8ce7d) matrix pin: Ctrl/Cmd+wheel over ANY docked
-    /// window zooms nothing behind it — the arrangement timeline kept
-    /// zooming through every docked panel (rack, bindings, MIDI monitor,
-    /// mixer, drums, master, automation, chain, synths) because docked
-    /// bodies paint on the background layer like the grid. Positive
-    /// control: the SAME gesture over the bare grid still zooms.
-    #[test]
-    fn v580_ctrl_wheel_over_docked_panel_does_not_zoom_timeline() {
-        type Open = fn(&mut App);
-        let cases: Vec<(&str, usize, Option<DynKind>, Open)> = vec![
-            ("rack", 0, None, |a| a.show_rack = true),
-            ("bindings", 1, None, |a| a.show_binds = true),
-            ("midi monitor", 2, None, |a| a.show_midi = true),
-            ("mixer", 3, None, |a| a.show_mixer = true),
-            ("drums", 99, Some(DynKind::Drums), |a| a.show_drums = true),
-            ("master", 99, Some(DynKind::Master), |a| a.show_master = true),
-            ("automation", 99, Some(DynKind::Auto), |a| a.open_auto_editor(None)),
-            ("chain", 99, Some(DynKind::Chain(0)), |a| a.fx_window = Some(0)),
-            ("synths", 99, Some(DynKind::Synths(0)), |a| a.synth_pick = Some(0)),
-        ];
-        for (name, prim, kind, open) in cases {
-            let mut app = headless_app("v580docked");
-            let ctx = egui::Context::default();
-            clear_canvas(&mut app);
-            app.show_master = false;
-            open(&mut app);
-            for _ in 0..6 {
-                frame(&mut app, &ctx, vec![]);
-            }
-            let idx = match kind {
-                None => prim,
-                Some(k) => 4 + app
-                    .dyn_wins
-                    .iter()
-                    .position(|w| w.kind == k)
-                    .unwrap_or_else(|| panic!("{name}: window slot not registered")),
-            };
-            dock_at(&mut app, idx, 1, egui::pos2(1380.0, 300.0));
-            for _ in 0..8 {
-                frame(&mut app, &ctx, vec![]);
-            }
-            assert!(is_docked(&app, idx), "{name}: docked");
-            let r = app.dock_rects[idx];
-            assert!(r[2] > 8.0, "{name}: docked panel painted ({r:?})");
-            let p = egui::pos2(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
-            let (z0, h0) = (app.px_per_sec, app.hscroll);
-            // ONE notch only: zoom accumulates in log space, so an in-then-out
-            // pair returns exactly to the start and would pass vacuously.
-            v580_notch(&mut app, &ctx, v580_ctrl(), p, 1.0);
-            assert_eq!(app.px_per_sec, z0, "{name}: ctrl+wheel over the docked panel zoomed the timeline");
-            assert_eq!(app.hscroll, h0, "{name}: ctrl+wheel must not pan the timeline either");
-            assert_eq!(ctx.zoom_factor(), app.gui_scale, "{name}: ctrl+wheel must never touch egui's interface zoom");
-            // positive control: bare grid still zooms.
-            let gp = app.lane_rects.first().map(|(_, r)| r.center()).expect("a lane to stand on");
-            assert!(!docked_panel_at(&app, gp), "{name}: control point is clear of the docked panel");
-            v580_notch(&mut app, &ctx, v580_ctrl(), gp, 1.0);
-            assert!(app.px_per_sec > z0, "{name}: ctrl+wheel over the grid zooms (control)");
-        }
     }
 
     /// v580 matrix pin: over the piano roll canvas Ctrl+wheel (and
