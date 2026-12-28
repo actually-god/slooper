@@ -34,10 +34,11 @@ fn v1196_live_take_peaks_follow_timeline_when_panning() {
         let (_, lane) = app.lane_rects.iter().find(|(id, _)| *id == (0, 0))
             .expect("base lane is laid out");
         let budget = ((lane.width() / 2.0).floor() as usize).clamp(1, 4096);
-        assert!(!columns.is_empty() && columns.len() <= budget,
+        assert!(columns.len() <= budget,
             "{} peaks for {}pt (budget {budget})", columns.len(), lane.width());
         (*lane, columns)
     };
+    assert!(peaks(&mut app).1.is_empty(), "no live take, no peaks");
 
     let at = u64::from(app.sample_rate) / 2;
     let half = 30 * app.sample_rate as usize;
@@ -48,6 +49,7 @@ fn v1196_live_take_peaks_follow_timeline_when_panning() {
     });
     append(&mut app, 0.0);
     let (lane, before) = peaks(&mut app);
+    assert!(!before.is_empty(), "a running take paints peaks");
     let quiet_height = before.iter().map(|&(_, h)| h).fold(0.0_f32, f32::max);
     append(&mut app, 1.0);
     let (_, origin) = peaks(&mut app);

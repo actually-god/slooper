@@ -624,10 +624,10 @@ armed with **MREC**. A release, sustain pedal or wheel returning to rest follows
 its key to the tracks it started on, even if you change the selection first:
 
 - **default (piano)** — a bundled **modelled piano**. It computes the sound of
-  struck strings and uses no recorded samples. Harder hits are brighter as well
-  as louder, held notes fade out on their own, and the sustain pedal works.
-  **tone** goes from soft to bright. Any track without an explicit binding
-  falls back to it.
+  struck strings across the full keyboard and uses no recorded samples. Harder
+  hits are brighter as well as louder, held notes fade out on their own, and
+  the damper and sustain pedal work as on a real piano. **tone** goes from soft
+  to bright. Any track without an explicit binding falls back to it.
 - **drums** — a bundled analog drum kit driven straight from MIDI keys:
   kick (C1), snare (D1), closed/open hats (F#1/G#1, the open hat chokes on
   note-off), tom, crash, clap, ride, and a pitched tom on any other key.

@@ -23,6 +23,12 @@ fn v1114_toolbar_visibility_config_serde_contract() {
     assert_eq!(c.main_toolbar_visibility.get("split"), Some(&false));
     let tree = serde_json::to_value(&c).unwrap();
     assert_eq!(tree["main_toolbar_visibility"]["split"], false);
+    // Toolbar IDs live in their own key, never in another preference's storage.
+    for (k, v) in tree.as_object().unwrap() {
+        if k != "main_toolbar_visibility" {
+            assert!(!v.to_string().contains("\"split\""), "{k} must not carry toolbar IDs");
+        }
+    }
     // Default writes the (empty) home, so a fresh save carries the key.
     assert!(serde_json::to_value(Config::default()).unwrap()["main_toolbar_visibility"]
         .as_object()
@@ -89,18 +95,4 @@ fn v1114_toolbar_old_and_unknown_config_load_safely() {
     app3.save_config();
     let saved = Config::load().main_toolbar_visibility;
     assert_eq!(saved.keys().map(String::as_str).collect::<Vec<_>>(), vec!["split"]);
-}
-
-#[test]
-fn v1114_toolbar_visibility_is_separate_from_sample_header_prefs() {
-    // Stable registry IDs live in their own Config key, never inside another
-    // preference's storage.
-    let tree = serde_json::to_value(Config::default()).unwrap();
-    let obj = tree.as_object().unwrap();
-    assert!(obj.contains_key("main_toolbar_visibility"));
-    for (k, v) in obj {
-        if k != "main_toolbar_visibility" {
-            assert!(!v.to_string().contains("\"split\""), "{k} must not carry toolbar IDs");
-        }
-    }
 }

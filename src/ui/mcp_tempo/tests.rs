@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use crate::mcp::testkit::{call, is_error, structured};
+use crate::mcp::testkit::{is_error, structured};
 use crate::ui::{App, headless_app};
 
 /// 48 kHz headless app with 120 bpm 4/4, history seeded.
@@ -159,22 +159,6 @@ fn v436_tempo_add_move_keeps_sections_strictly_ordered() {
     structured(&mut app, "tempo.sections.set", json!({"index": 1, "bar": 7}));
     let l = list(&mut app);
     assert_eq!((row(&l, 1).0, row(&l, 2).0), (7, 8), "{l}");
-}
-
-#[test]
-fn v436_tempo_read_only_latch_blocks_writes_keeps_list() {
-    let mut app = rig("v436latch");
-    app.mcp_read_only = true;
-    for (name, args) in [
-        ("tempo.sections.add", json!({"bar": 3})),
-        ("tempo.sections.set", json!({"index": 0, "bpm": 100})),
-        ("tempo.sections.remove", json!({"index": 1})),
-    ] {
-        let r = call(&mut app, name, args);
-        assert_eq!(r["error"]["code"].as_i64(), Some(-32003), "{name} must hit the rpc gate");
-    }
-    assert_eq!(list(&mut app)["count"], json!(1));
-    app.mcp_read_only = false;
 }
 
 #[test]

@@ -7,9 +7,9 @@ pkgrel=1
 pkgdesc="Clip-based DAW for JACK/PipeWire with MIDI, live effects and VST/CLAP plugins"
 arch=(x86_64)
 url="https://github.com/actually-god/slooper"
-# slooper is MIT; the embedded piano samples are GPL-2.0-only and the embedded
-# notation font is OFL-1.1 (synths/THIRD-PARTY-NOTICES.md).
-license=('MIT AND GPL-2.0-only AND OFL-1.1')
+# slooper and its piano model are MIT; the embedded notation font is OFL-1.1
+# (synths/THIRD-PARTY-NOTICES.md).
+license=('MIT AND OFL-1.1')
 # Only glibc, libgcc, libstdc++ and libx11 are linked. JACK, GL, Wayland and the
 # other X11 libraries are dlopen'd, so namcap reports them as unneeded.
 # libjack.so is provided by both pipewire-jack and jack2.
@@ -51,7 +51,7 @@ package() {
   install -Dm644 slooper.desktop -t "${pkgdir}/usr/share/applications/"
   install -d "${pkgdir}/usr/share/icons"
   cp -R assets/icons/hicolor "${pkgdir}/usr/share/icons/"
-  install -Dm644 LICENSE LICENSE-GPL-2.0.txt synths/THIRD-PARTY-NOTICES.md \
+  install -Dm644 LICENSE synths/THIRD-PARTY-NOTICES.md \
     -t "${pkgdir}/usr/share/licenses/${pkgname}/"
   install -Dm644 assets/edo-fonts/24edo-standard/OFL.txt \
     "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-OFL-EdoAccidentals.txt"

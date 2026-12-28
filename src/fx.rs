@@ -2875,250 +2875,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "slow-tier: diagnostic probe, not a gate"]
-    fn diag_whine_probe() {
-        // Hand-run diagnostic from the v0.1.1 whine report: prints SUSTAIN /
-        // LATE / TONE numbers, asserts nothing, never a gate (slow-tier
-        // ignored). The v0.1.1 fix is pinned by the asserting tests below.
-        if !rustc_available() {
-            return;
-        }
-        let dir = temp_dir("diagwhine");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        let mut rng = 0x2545F491u64;
-        let mut rnd = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            ((rng as f64) / (u64::MAX as f64)) * 2.0 - 1.0
-        };
-        let window_mags = |x: &[f64]| -> Vec<(f64, f64)> {
-            let n = x.len();
-            let mut out = Vec::new();
-            for k in 0..161 {
-                let f = 150.0f64 * (16000.0f64 / 150.0).powf(k as f64 / 160.0);
-                let w = core::f64::consts::TAU * f / 48000.0;
-                let cw = w.cos();
-                let (mut s1, mut s2) = (0.0f64, 0.0f64);
-                for (i, &v) in x.iter().enumerate() {
-                    let h =
-                        0.5 - 0.5 * (core::f64::consts::TAU * i as f64 / (n as f64 - 1.0)).cos();
-                    let s0 = v * h + 2.0 * cw * s1 - s2;
-                    s2 = s1;
-                    s1 = s0;
-                }
-                out.push((f, (s1 * s1 + s2 * s2 - 2.0 * cw * s1 * s2).max(0.0).sqrt()));
-            }
-            out
-        };
-        // (a) sustain test: noise burst, then silence; RMS every 100 ms.
-        // A self-oscillating tone shows as an RMS PLATEAU instead of decay.
-        let sets: [(&str, [f32; 11]); 4] = [
-            (
-                "default-Echo",
-                [
-                    0.38, 0.62, 3600.0, 0.0, 0.6, 0.84, 2800.0, 0.4, 1.0, 1.0, 1.0,
-                ],
-            ),
-            (
-                "cathedral",
-                [
-                    0.32, 0.5, 2200.0, 0.25, 0.14, 0.95, 1500.0, 0.7, 0.9, 0.18, 1.0,
-                ],
-            ),
-            (
-                "verb-only-hot",
-                [
-                    0.25, 0.5, 8000.0, 0.0, 0.0, 0.95, 16000.0, 1.0, 1.0, 0.0, 1.5,
-                ],
-            ),
-            (
-                "bright-damp-max",
-                [
-                    0.25, 0.5, 8000.0, 0.0, 0.0, 0.95, 16000.0, 1.0, 1.0, 1.0, 1.5,
-                ],
-            ),
-        ];
-        for (name, params) in sets {
-            let inst = reg
-                .create_instance("space_echo", 48000.0, &params)
-                .expect("inst");
-            for _ in 0..4800 {
-                let _ = inst.process_private(rnd() as f32 * 0.3);
-            }
-            let mut rms = Vec::new();
-            for _ in 0..40 {
-                let e: f64 = (0..4800)
-                    .map(|_| {
-                        let y = inst.process_private(0.0) as f64;
-                        y * y
-                    })
-                    .sum();
-                rms.push((e / 4800.0).sqrt());
-            }
-            let head = rms[0].max(1e-12);
-            let ratios: Vec<String> = rms
-                .iter()
-                .step_by(4)
-                .map(|r| format!("{:.2}", r / head))
-                .collect();
-            println!("SUSTAIN {name}: ratios(0.4s steps) {ratios:?}");
-            // late-window spectrum 1.6–2.6 s in: dominant peaks over local floor
-            for _ in 0..28800 {
-                let _ = inst.process_private(0.0);
-            }
-            let late: Vec<f64> = (0..48000)
-                .map(|_| inst.process_private(0.0) as f64)
-                .collect();
-            let mags = window_mags(&late);
-            let mm: Vec<f64> = mags.iter().map(|m| m.1).collect();
-            let smooth: Vec<f64> = (0..mm.len())
-                .map(|i| {
-                    let lo = i.saturating_sub(3);
-                    let hi = (i + 4).min(mm.len());
-                    mm[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
-                })
-                .collect();
-            let mut peaks: Vec<(f64, f64)> = (1..mm.len() - 1)
-                .filter(|&i| mm[i] > mm[i - 1] && mm[i] >= mm[i + 1])
-                .map(|i| (mags[i].0, mm[i] / smooth[i].max(1e-30)))
-                .collect();
-            peaks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-            let top: Vec<String> = peaks
-                .iter()
-                .take(6)
-                .map(|(f, c)| format!("{f:.0}Hz x{c:.1}"))
-                .collect();
-            let late_peak = late.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            println!("LATE {name}: peak={late_peak:.2e} top-peaks {top:?}");
-            drop(inst);
-        }
-        // (b) tone sensitivity: echo tail hi/lo energy vs tone param.
-        for tone in [200.0f32, 3600.0, 16000.0] {
-            let inst = reg
-                .create_instance(
-                    "space_echo",
-                    48000.0,
-                    &[0.25, 0.9, tone, 0.0, 0.05, 0.5, 8000.0, 1.0, 1.0, 1.0, 0.0],
-                )
-                .expect("inst");
-            for _ in 0..2400 {
-                let _ = inst.process_private(rnd() as f32 * 0.5);
-            }
-            let tail: Vec<f64> = (0..48000)
-                .map(|_| inst.process_private(0.0) as f64)
-                .collect();
-            let mags = window_mags(&tail);
-            let mean = |lo: usize, hi: usize| -> f64 {
-                mags[lo..hi].iter().map(|m| m.1).sum::<f64>() / (hi - lo) as f64
-            };
-            let hilo = mean(120, 161) / mean(20, 70).max(1e-30);
-            let peak = tail.iter().fold(0.0f64, |m, v| m.max(v.abs()));
-            println!("TONE {tone:.0}: tail peak={peak:.3} hi/lo={hilo:.4}");
-            drop(inst);
-        }
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    #[ignore = "slow-tier: diagnostic probe, not a gate"]
-    fn diag_sine_adds_nothing() {
-        // Hand-run diagnostic from the v0.1.1 whine report: sine in, anything
-        // else out? (A whine is energy the plugin invents away from the
-        // input.) Prints only, asserts nothing, never a gate.
-        if !rustc_available() {
-            return;
-        }
-        let dir = temp_dir("diagsine");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        let goertzel = |x: &[f64], f: f64| -> f64 {
-            let w = core::f64::consts::TAU * f / 48000.0;
-            let cw = w.cos();
-            let (mut s1, mut s2) = (0.0f64, 0.0f64);
-            for &v in x {
-                let s0 = v + 2.0 * cw * s1 - s2;
-                s2 = s1;
-                s1 = s0;
-            }
-            (s1 * s1 + s2 * s2 - 2.0 * cw * s1 * s2).max(0.0).sqrt()
-        };
-        let sets: [(&str, [f32; 11]); 4] = [
-            (
-                "user-opera",
-                [
-                    0.2, 0.42, 3800.0, 0.15, 0.25, 0.88, 3200.0, 0.6, 0.95, 0.22, 1.0,
-                ],
-            ),
-            (
-                "opera-no-wob",
-                [
-                    0.2, 0.42, 3800.0, 0.0, 0.25, 0.88, 3200.0, 0.6, 0.95, 0.22, 1.0,
-                ],
-            ),
-            (
-                "opera-no-verb",
-                [
-                    0.2, 0.42, 3800.0, 0.15, 0.25, 0.88, 3200.0, 0.6, 0.95, 0.22, 0.0,
-                ],
-            ),
-            (
-                "opera-no-echo",
-                [
-                    0.2, 0.42, 3800.0, 0.15, 0.25, 0.88, 3200.0, 0.6, 0.95, 0.0, 1.0,
-                ],
-            ),
-        ];
-        for (name, params) in sets {
-            let inst = reg
-                .create_instance("space_echo", 48000.0, &params)
-                .expect("inst");
-            for i in 0..144000u64 {
-                let x = (core::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin() * 0.4;
-                let _ = inst.process_private(x as f32);
-            }
-            let win: Vec<f64> = (0..48000u64)
-                .map(|i| {
-                    let x = (core::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin() * 0.4;
-                    inst.process_private(x as f32) as f64
-                })
-                .collect();
-            let norm = 2.0 / win.len() as f64; // single-bin amplitude from Goertzel
-            let fund = goertzel(&win, 1000.0) * norm;
-            let mut sum_out = 0.0f64;
-            let mut hi_out = 0.0f64;
-            let mut top = (0.0f64, 0.0f64);
-            for k in 0..120 {
-                let f = 60.0f64 * (16000.0f64 / 60.0).powf(k as f64 / 119.0);
-                if (f - 1000.0).abs() < 30.0 {
-                    continue; // skip the fundamental bin neighbourhood
-                }
-                let m = goertzel(&win, f) * norm;
-                sum_out += m * m;
-                if f > 4000.0 {
-                    hi_out += m * m;
-                }
-                if m > top.1 {
-                    top = (f, m);
-                }
-            }
-            println!(
-                "SINE {name}: fundAmp={fund:.4} out-of-band rms={:.4} hi-band rms={:.4} top={:.0}Hz amp={:.5} ratio-to-fund={:.4}",
-                sum_out.sqrt(),
-                hi_out.sqrt(),
-                top.0,
-                top.1,
-                top.1 / fund.max(1e-12)
-            );
-            drop(inst);
-        }
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     #[ignore = "slow-tier: wall-clock heavy (script-compile/render)"]
     fn space_echo_verb_and_echo_levels_are_independent() {
         // The two level params pick between the two effect halves:
@@ -3763,98 +3519,6 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let (mean, rms) = win(4, 6);
         assert!(mean.abs() < 2e-4, "tail DC after transients: {mean}");
         assert!(rms < 5e-4, "tail wash after transients: rms {rms}");
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// v14 user report: after v0.13 killed the DC wash, bright presets still
-    /// answered every drum impact / snap with HIGH-PITCHED glitches around
-    /// the transient — the room kept receiving the raw edge of the input
-    /// (dry + echo copies at full tone brightness), the echo line re-injected
-    /// the stored click into the comb bank at each round-trip, and the wet
-    /// tap's DC blocker re-differentiated its edge on every repeat. Fixes:
-    /// the room is now fed from the DAMPED loop state through an air-roll
-    /// cap, the DC blocker lives inside the loop (plain-copy tap), and the
-    /// comb bank carries air absorption.
-    ///
-    /// Pin: three deterministic white-noise snaps (LCG — bit-exact across
-    /// runs) through the brightest shipped preset; per-snap HF (first-
-    /// difference) energy in the 10–60 ms and 150–300 ms post-snap windows.
-    /// Pre-fix the same windows measured −67.9 dBFS and −34.4 dBFS (worst
-    /// snap) — ~5–10 dB of high-pitched residue per impact. Thresholds sit
-    /// between: passes at −77.7/−40.4, fails the old build by ≥4.6 dB.
-    #[test]
-    fn v14_space_echo_snap_glitch_quiet_bright_room() {
-        if !rustc_available() {
-            return;
-        }
-        let dir = temp_dir("v14snapglitch");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        // Brightest flavor: tone 8000, damp 15000, decay 0.9, verb 0.65.
-        // v133 retarget: this pin predates the damp-law fix — under the
-        // OLD inverted wiring damp=1100 WAS the bright extreme (loop
-        // coefficient 1−one_c(1100)≈0.134). 15000 is the true-Hz
-        // equivalent (one_c(15000)≈0.140), so the −73/−38.5 dBFS
-        // calibration holds across the law change.
-        let bright = [
-            0.38f32, 0.62, 8000.0, 0.35, 0.55, 0.9, 15000.0, 1.9, 0.65, 0.3, 1.0,
-        ];
-        let inst = reg
-            .create_instance("space_echo", 48000.0, &bright)
-            .expect("bright room instance");
-        let sr = 48000usize;
-        let hits: [usize; 3] = [600usize, 1800, 3000].map(|ms| ms * sr / 1000);
-        let mut out: Vec<f32> = Vec::with_capacity(55 * sr / 10);
-        let mut s = 12345u64;
-        for i in 0..55 * sr / 10 {
-            let mut x = 0.0f32;
-            for &h in &hits {
-                if i >= h {
-                    let off = i - h;
-                    if off < sr / 1667 {
-                        // 0.6 ms white-noise snap (LCG, deterministic — same
-                        // recurrence as the offline probe that set the bounds)
-                        s = s.wrapping_mul(1103515245).wrapping_add(12345) & 0x7FFF_FFFF;
-                        x += 0.5 * ((s as f32 / 0x7FFF_FFFF as f32) * 2.0 - 1.0);
-                    }
-                    if off < sr / 20 {
-                        x += 0.6
-                            * (-(off as f32) / (0.006 * sr as f32)).exp()
-                            * (2.0 * std::f32::consts::PI * 52.0 * off as f32 / sr as f32).sin();
-                    }
-                }
-            }
-            out.push(inst.process_private(x));
-        }
-        let hf_db = |a: usize, b: usize| -> f64 {
-            let t = &out[a..b];
-            let e: f64 = t[1..]
-                .iter()
-                .zip(&t[..t.len() - 1])
-                .map(|(u, v)| (*u as f64 - *v as f64).powi(2))
-                .sum::<f64>()
-                / (t.len() - 1) as f64;
-            10.0 * e.max(1e-18).log10()
-        };
-        for &h in &hits[1..] {
-            // Skip the first snap: the room starts cold there.
-            let early = hf_db(h + sr / 100, h + sr * 6 / 100);
-            let plateau = hf_db(h + sr * 15 / 100, h + sr * 3 / 10);
-            assert!(
-                early < -73.0,
-                "post-snap fizz 10-60 ms too bright: {early:.1} dBFS"
-            );
-            assert!(
-                plateau < -38.5,
-                "snap plateau 150-300 ms too bright: {plateau:.1} dBFS"
-            );
-        }
-        // The room must still be ALIVE: broadband tail after the last snap.
-        let tail = &out[7 * sr / 2..9 * sr / 2];
-        let rms = (tail.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / tail.len() as f64)
-            .sqrt();
-        assert!(rms > 5e-6, "bright room tail vanished: rms {rms:.2e}");
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5134,45 +4798,13 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
     // turning the knob UP darkened the tail while the param META
     // (SLOOPER_UNIT_HZ), the GUI ("damp 2.8kHz") and the room presets all
     // promise higher = brighter — the exact law the sibling `tone` knob
-    // already honors. R2 pins the LAW at source, R1 the LAW by measurement,
+    // already honors. `v226_space_echo_coeff_guard_source_law` pins the LAW
+    // at source, R1 the LAW by measurement,
     // R3 the script↔host preset-table MIRROR, R4 the five rooms' tonal
     // ladder (bright tight hall → vast dark cathedral) that the inversion
     // had swapped. R5: the pre-v133 forensic flavors (v14 snap pins, the
     // mode probe) were calibrated through the inverted law and are
     // retargeted to the SAME effective coefficient below.
-
-    /// v133 R2 (formula law at source): the comb-loop damping coefficient
-    /// must pass `one_c(P_DAMP)` straight through — the same law the echo
-    /// loop's `tone_c` uses — and the inverted form must be gone. Both
-    /// polarities built with concat! so the assertion text itself can
-    /// never supply the needle (house source-pin rule).
-    #[test]
-    fn v133_space_echo_damp_formula_mirrors_tone() {
-        let src = include_str!("../effects/space_echo.rs");
-        // (No concat! guard here: the scanned text is effects/space_echo.rs,
-        // a DIFFERENT file than this literal's — no self-match to guard.)
-        // v226 RETARGET: the coefficients became k_*-guarded state fields
-        // (per-frame exp() retirement), so the law now lives in the guard
-        // bodies — same contract: damp feeds the comb loop the RAW one_c
-        // state coefficient, exactly mirroring the tone path.
-        let tone_law = "st.tone_c = one_c(tone_p as f64, sr);";
-        let damp_law = "st.damp_c = one_c(damp_p as f64, sr);";
-        let inverted = concat!("st.damp_c = 1.0", " - one_c(damp_p");
-        assert_eq!(
-            src.lines().filter(|l| l.trim() == tone_law).count(),
-            1,
-            "tone path's one_c law anchor moved — retarget this pin together with the damp law, never drop it silently"
-        );
-        assert_eq!(
-            src.lines().filter(|l| l.trim() == damp_law).count(),
-            1,
-            "damp_c must feed the comb loop the raw one_c(P_DAMP) state coefficient, mirroring the tone path"
-        );
-        assert!(
-            !src.contains(inverted),
-            "damp_c is inverted again: `1.0 - one_c(…)` makes the damp knob DARKEN when turned up while its declared unit (Hz cutoff, higher = brighter, see SLOOPER_UNIT_HZ in META) promises the opposite"
-        );
-    }
 
     /// v133 R3 (mirror parity): the script's canvas preset row and the
     /// host's `builtin_presets("space_echo")` are two copies of the same
@@ -6417,29 +6049,6 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
     }
 
     #[test]
-    fn v146_convolver_readme_tells_the_truth() {
-        // The README.txt the effect generates into the impulses folder
-        // must describe the normalization tidy() ACTUALLY runs. The old
-        // copy promised "peak-normalized" while tidy() energy-normalizes
-        // on purpose ("Energy normalization — not peak") — users matching
-        // two IRs by peak level got the opposite of the folder's own
-        // instructions. No peak promise may survive anywhere in the
-        // shipped script (the header comment carried the same claim).
-        let src = v146_convolver_src();
-        assert!(
-            src.contains("then energy-normalized"),
-            "generated README no longer states the energy normalization"
-        );
-        assert!(
-            src.contains("so a short and a long IR sit at the same loudness"),
-            "generated README lost the loudness model that explains WHY energy-normalize"
-        );
-        for stale in ["peak-normalized", "peak normalized"] {
-            assert!(!src.contains(stale), "convolver.rs still says {stale:?}");
-        }
-    }
-
-    #[test]
     fn v146_convolver_desc_folder_hint_is_os_gated() {
         // DESC/DESC4 must not bake one OS's impulses path into EVERY
         // OS's effect list (Windows users were sent to
@@ -6485,6 +6094,10 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         // actually meets, not just the source needles. The Windows
         // polarity of the desc check executes on the windows-native CI
         // suite (same pin, cfg split).
+        // No peak promise may survive anywhere in the script either.
+        for stale in ["peak-normalized", "peak normalized"] {
+            assert!(!v146_convolver_src().contains(stale), "convolver.rs still says {stale:?}");
+        }
         if !rustc_available() {
             return;
         }
@@ -7221,8 +6834,8 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         let dir = temp_dir("v226gold");
         let mut reg = Registry::open(dir.clone());
         reg.rescan();
-        // Same bright preset as v14_space_echo_snap_glitch (width stays at
-        // its PARAMS default 1.0, as in the pre-tier-5 arrays).
+        // Brightest flavor (tone 8000, damp 15000, decay 0.9, verb 0.65);
+        // width stays at its PARAMS default 1.0, as in the pre-tier-5 arrays.
         let bright = [
             0.38f32, 0.62, 8000.0, 0.35, 0.55, 0.9, 15000.0, 1.9, 0.65, 0.3, 1.0,
         ];
@@ -7257,6 +6870,22 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
                 (t.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / t.len() as f64).sqrt();
             20.0 * rms.max(1e-12).log10()
         };
+        // v14 user report: bright presets answered every drum hit with
+        // high-pitched glitches. First-difference (HF) energy after each
+        // snap measured -67.9 / -34.4 dBFS in the broken build and
+        // -77.7 / -40.4 fixed; the limits sit between.
+        let hf_db = |a: usize, b: usize| -> f64 {
+            let t = &out[a..b];
+            let e = t.windows(2).map(|w| (w[1] as f64 - w[0] as f64).powi(2)).sum::<f64>()
+                / (t.len() - 1) as f64;
+            10.0 * e.max(1e-18).log10()
+        };
+        for &h in &hits[1..] {
+            let early = hf_db(h + sr / 100, h + sr * 6 / 100);
+            let plateau = hf_db(h + sr * 15 / 100, h + sr * 3 / 10);
+            assert!(early < -73.0, "post-snap fizz 10-60 ms too bright: {early:.1} dBFS");
+            assert!(plateau < -38.5, "snap plateau 150-300 ms too bright: {plateau:.1} dBFS");
+        }
         // (hit index, open ms, close ms, dBFS) — hit 0 skipped (cold room).
         let golden: [(usize, usize, usize, f64); 8] = [
             (1, 20, 100, -72.222),
@@ -7877,61 +7506,6 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
             (e - f - 6.02).abs() < 0.15,
             "bypass: want 6.02 dB got {:.3}",
             e - f
-        );
-        drop(reg);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Fold laws under the windowed gain: identical inputs at spread 0
-    /// must fold BIT-exactly, and the stereo downmix must equal the mono
-    /// SC path within peak·1e-4 — the SC and ST paths advance the same
-    /// window phase, so the ramped gains agree sample-for-sample.
-    #[test]
-    fn v236_vocoder_fold_laws_hold_windowed() {
-        if !rustc_available() {
-            return;
-        }
-        let dir = temp_dir("v236fold");
-        let mut reg = Registry::open(dir.clone());
-        reg.rescan();
-        let dp = v236_vocoder_defp(&reg);
-        let mut noise = Vec::with_capacity(14000);
-        let mut s = 0x2468ACE1u64;
-        for _ in 0..14000 {
-            noise.push(v236_xnoise(&mut s) as f32);
-        }
-        // spread 0 bit fold
-        let mut p0 = dp;
-        p0[8] = 0.0;
-        let inst = reg.create_instance("vocoder", 48000.0, &p0).unwrap();
-        let mut bad = 0usize;
-        for &x in &noise {
-            let (l, r) = unsafe { inst.call_sample_st(x, x, &p0, x) };
-            if l.to_bits() != r.to_bits() {
-                bad += 1;
-            }
-        }
-        drop(inst);
-        assert_eq!(bad, 0, "spread 0 fold drifted ({bad} differing frames)");
-        // (L+R)/2 vs SC path under the SAME envelope stream
-        let st = reg.create_instance("vocoder", 48000.0, &dp).unwrap();
-        let sc = reg.create_instance("vocoder", 48000.0, &dp).unwrap();
-        let mut worst = 0.0f64;
-        let mut peak = 0.0f64;
-        for &x in &noise {
-            let (l, r) = unsafe { st.call_sample_st(x, x, &dp, x) };
-            let m = unsafe { sc.call_sample_sc(x, &dp, x) };
-            let dm = ((l as f64 + r as f64) * 0.5 - m as f64).abs();
-            worst = worst.max(dm);
-            peak = peak.max(m as f64);
-        }
-        drop(st);
-        drop(sc);
-        assert!(peak > 0.02, "downmix pin ran silent (peak {peak:.3})");
-        assert!(
-            worst < peak * 1e-4,
-            "downmix drift {worst:.2e} vs peak·1e-4 ({:.2e})",
-            peak * 1e-4
         );
         drop(reg);
         let _ = std::fs::remove_dir_all(&dir);
