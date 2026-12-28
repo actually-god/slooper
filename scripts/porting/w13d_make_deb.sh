@@ -41,15 +41,13 @@ trap 'rm -rf "$ROOT"' EXIT
 mkdir -p "$ROOT/DEBIAN"
 # The usr/ subtree plus a doc dir — README/INSTALL at the staging root
 # belong to the tar.zst, not to /. The licenses are the exception: the
-# embedded piano blob derives from the GPL-2 TimGM6mb soundfont
-# (synths/THIRD-PARTY-NOTICES.md), and a distribution carrying GPL-2 data
-# must ship notice + license text on-media; Debian convention puts them
-# under /usr/share/doc/<pkg>/.
+# piano model's MIT notice (synths/THIRD-PARTY-NOTICES.md) must ship with
+# the binary; Debian convention puts it under /usr/share/doc/<pkg>/.
 cp -a "$PKG/usr" "$ROOT/usr"
 mkdir -p "$ROOT/usr/share/doc/slooper"
 # v336 (t_76bb6854): the bundled 24-EDO font subset (Bravura, OFL-1.1) —
 # its full license text rides under the doc dir like the others.
-cp -a "$PKG/LICENSE" "$PKG/LICENSE-GPL-2.0.txt" "$PKG/THIRD-PARTY-NOTICES.md" \
+cp -a "$PKG/LICENSE" "$PKG/THIRD-PARTY-NOTICES.md" \
   "$PKG/LICENSE-OFL-EdoAccidentals.txt" "$ROOT/usr/share/doc/slooper/"
 
 cat > "$ROOT/DEBIAN/control" <<EOF
@@ -93,8 +91,8 @@ for s in 16 24 32 48 64 128 256; do
   grep -q "usr/share/icons/hicolor/${s}x$s/apps/slooper.png$" <<<"$listing" || { echo "FATAL: deb payload missing the ${s}px icon" >&2; exit 4; }
 done
 # license-disclosure assert (t_2d1da517): read the built payload, not the
-# staging command's exit code — a deb without the GPL-2 docs is a
-# compliance defect, not a cosmetic miss.
-grep -q 'usr/share/doc/slooper/LICENSE-GPL-2.0.txt' <<<"$listing" || { echo "FATAL: deb payload missing LICENSE-GPL-2.0.txt" >&2; exit 5; }
+# staging command's exit code — a deb without its notices is a compliance
+# defect, not a cosmetic miss.
 grep -q 'usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' <<<"$listing" || { echo "FATAL: deb payload missing THIRD-PARTY-NOTICES.md" >&2; exit 5; }
+grep -q 'usr/share/doc/slooper/LICENSE-OFL-EdoAccidentals.txt' <<<"$listing" || { echo "FATAL: deb payload missing LICENSE-OFL-EdoAccidentals.txt" >&2; exit 5; }
 echo "$OUT"

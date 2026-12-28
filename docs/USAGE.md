@@ -623,10 +623,11 @@ instrument at once (Ctrl- or Shift-click selects more than one), plus any track
 armed with **MREC**. A release, sustain pedal or wheel returning to rest follows
 its key to the tracks it started on, even if you change the selection first:
 
-- **default (piano)** — a bundled **recorded grand piano**: a multisample
-  instrument (loop-aware zones across the full keyboard, real hammer and
-  damper behaviour) built from the open TimGM6mb soundfont — not a synthetic
-  model; any track without an explicit binding falls back to it.
+- **default (piano)** — a bundled **modelled piano**: every note is computed
+  from a struck-string model across the full keyboard, with no recorded
+  samples. Harder hits are brighter as well as louder, and the damper and
+  sustain pedal work as on a real piano. Any track without an explicit
+  binding falls back to it.
 - **drums** — a bundled analog drum kit driven straight from MIDI keys:
   kick (C1), snare (D1), closed/open hats (F#1/G#1, the open hat chokes on
   note-off), tom, crash, clap, ride, and a pitched tom on any other key.

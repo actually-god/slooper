@@ -897,78 +897,101 @@ mod tests {
         );
     }
 
-    // ---- GPL-2 sample-blob compliance (t_2d1da517): the embedded piano
-    // blob derives from the GPL-2 TimGM6mb soundfont, so EVERY release
-    // medium must carry the notice + full license text on-media — the
-    // repo tree alone does not travel with a released artifact.
+    // ---- third-party notices on every release medium (t_2d1da517, v1880
+    // t_5f83efb5): the piano model's MIT notice and the notation font's OFL
+    // text must travel with the binary, not just sit in the repo. Pins scan
+    // active lines, so a commented-out copy step cannot satisfy them.
+
+    fn v1880_active(rel: &str, comment: char) -> String {
+        w11_repo_file(rel)
+            .lines()
+            .filter(|l| !l.trim_start().starts_with(comment))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The installer's upgrade cleanup of a file older versions installed:
+    /// the one place that may still name the retired license text.
+    const V1880_CLEANUP: &str = concat!(r#"Delete "$INSTDIR\LICENSE-GPL-"#, r#"2.0.txt""#);
 
     #[test]
-    fn gpl2_tree_carries_the_real_gnu_gpl_v2_text() {
-        let t = w11_repo_file("LICENSE-GPL-2.0.txt");
-        assert!(t.contains("GNU GENERAL PUBLIC LICENSE"), "missing license title");
-        assert!(t.contains("Version 2, June 1991"), "not the GPLv2 header");
-        assert!(
-            t.contains("TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION"),
-            "missing the terms section"
-        );
-        assert!(t.contains("END OF TERMS AND CONDITIONS"), "truncated body");
-        assert!(
-            t.contains("How to Apply These Terms to Your New Programs"),
-            "missing the how-to-apply appendix"
-        );
-        assert!(t.len() > 17000, "GPL text suspiciously short ({} bytes)", t.len());
+    fn v1880_release_files_name_no_retired_piano_license() {
+        let gone = concat!("LICENSE-GPL-", "2.0.txt");
+        assert!(!std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(gone).exists(), "{gone} is retired");
+        for rel in [
+            ".github/workflows/release.yml",
+            "packaging/aur/PKGBUILD",
+            "packaging/slooper.nsi",
+            "scripts/porting/w13d_make_deb.sh",
+            "scripts/porting/w14_make_rpm.sh",
+            "synths/THIRD-PARTY-NOTICES.md",
+            "synths/piano.rs",
+            "docs/USAGE.md",
+            "docs/INSTALL.md",
+            "docs/AGENT-GUIDE.md",
+            "README.md",
+        ] {
+            for (i, l) in w11_repo_file(rel).lines().enumerate() {
+                if l.trim() == V1880_CLEANUP {
+                    continue;
+                }
+                for needle in [concat!("Tim", "GM"), concat!("GPL", "-2")] {
+                    assert!(!l.contains(needle), "{rel}:{} still says {needle}: {l}", i + 1);
+                }
+            }
+        }
     }
 
     #[test]
-    fn gpl2_tarball_stage_ships_notice_and_gpl_text() {
-        let wf = w11_repo_file(".github/workflows/release.yml");
-        assert!(
-            wf.contains(r#"cp README.md LICENSE docs/INSTALL.md LICENSE-GPL-2.0.txt synths/THIRD-PARTY-NOTICES.md "$P/""#),
-            "the tar.zst staging step must copy the GPL-2 text + notice into the package root"
-        );
+    fn v1880_tarball_and_zip_stage_the_notices() {
+        let wf = v1880_active(".github/workflows/release.yml", '#');
+        for need in [
+            r#"cp README.md LICENSE docs/INSTALL.md synths/THIRD-PARTY-NOTICES.md "$P/""#,
+            r#"cp assets/edo-fonts/24edo-standard/OFL.txt "$P/LICENSE-OFL-EdoAccidentals.txt""#,
+            "Copy-Item LICENSE stage/LICENSE",
+            "Copy-Item synths/THIRD-PARTY-NOTICES.md stage/THIRD-PARTY-NOTICES.md",
+            "Copy-Item assets/edo-fonts/24edo-standard/OFL.txt stage/LICENSE-OFL-EdoAccidentals.txt",
+        ] {
+            assert!(wf.contains(need), "release.yml lost: {need}");
+        }
     }
 
     #[test]
-    fn gpl2_deb_stages_licenses_into_docdir_and_self_checks_them() {
-        let s = w11_repo_file("scripts/porting/w13d_make_deb.sh");
-        assert!(
-            s.contains(r#"mkdir -p "$ROOT/usr/share/doc/slooper""#),
-            "deb must stage a docdir"
-        );
-        assert!(
-            s.contains(r#""$PKG/LICENSE" "$PKG/LICENSE-GPL-2.0.txt" "$PKG/THIRD-PARTY-NOTICES.md""#),
-            "deb docdir must get LICENSE + GPL text + notice"
-        );
-        assert!(
-            s.contains("usr/share/doc/slooper/LICENSE-GPL-2.0.txt"),
-            "deb self-check must assert the GPL text inside the built payload"
-        );
-        assert!(
-            s.contains("usr/share/doc/slooper/THIRD-PARTY-NOTICES.md"),
-            "deb self-check must assert the notice inside the built payload"
-        );
+    fn v1880_deb_ships_and_self_checks_the_notices() {
+        let s = v1880_active("scripts/porting/w13d_make_deb.sh", '#');
+        for need in [
+            r#"mkdir -p "$ROOT/usr/share/doc/slooper""#,
+            r#"cp -a "$PKG/LICENSE" "$PKG/THIRD-PARTY-NOTICES.md""#,
+            r#""$PKG/LICENSE-OFL-EdoAccidentals.txt" "$ROOT/usr/share/doc/slooper/""#,
+            "grep -q 'usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' <<<",
+            "grep -q 'usr/share/doc/slooper/LICENSE-OFL-EdoAccidentals.txt' <<<",
+        ] {
+            assert!(s.contains(need), "w13d_make_deb.sh lost: {need}");
+        }
     }
 
     #[test]
-    fn gpl2_rpm_declares_gpl_license_and_ships_the_docs() {
-        let s = w11_repo_file("scripts/porting/w14_make_rpm.sh");
-        assert!(
-            s.contains("License:        MIT and GPL-2.0-only"),
-            "rpm License tag must disclose the GPL-2.0 component"
-        );
-        assert!(s.contains("Source1:        LICENSE"), "rpm spec must declare the doc sources");
-        assert!(
-            s.contains("%doc %{_docdir}/slooper/LICENSE-GPL-2.0.txt"),
-            "rpm %files must package the GPL text"
-        );
-        assert!(
-            s.contains("%doc %{_docdir}/slooper/THIRD-PARTY-NOTICES.md"),
-            "rpm %files must package the notice"
-        );
-        assert!(
-            s.contains("/usr/share/doc/slooper/THIRD-PARTY-NOTICES.md"),
-            "rpm self-check must assert the notice inside the built payload"
-        );
+    fn v1880_rpm_and_aur_declare_mit_and_ofl_and_ship_the_notices() {
+        let s = v1880_active("scripts/porting/w14_make_rpm.sh", '#');
+        for need in [
+            "License:        MIT AND OFL-1.1\n",
+            "install -m 644 %{SOURCE1} %{SOURCE2} %{SOURCE3} %{buildroot}%{_docdir}/slooper/",
+            "%doc %{_docdir}/slooper/LICENSE\n",
+            "%doc %{_docdir}/slooper/THIRD-PARTY-NOTICES.md",
+            "%doc %{_docdir}/slooper/LICENSE-OFL-EdoAccidentals.txt",
+            "grep -q '/usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' <<<",
+            "grep -q '/usr/share/doc/slooper/LICENSE-OFL-EdoAccidentals.txt' <<<",
+        ] {
+            assert!(s.contains(need), "w14_make_rpm.sh lost: {need}");
+        }
+        let a = v1880_active("packaging/aur/PKGBUILD", '#');
+        for need in [
+            "license=('MIT AND OFL-1.1')\n",
+            "install -Dm644 LICENSE synths/THIRD-PARTY-NOTICES.md",
+            "/LICENSE-OFL-EdoAccidentals.txt\"",
+        ] {
+            assert!(a.contains(need), "PKGBUILD lost: {need}");
+        }
     }
 
     // v346 (t_1c4c0f02): the rpm packager container and the W13b smoke
@@ -1027,49 +1050,18 @@ mod tests {
     }
 
     #[test]
-    fn gpl2_win_zip_stage_ships_notice_and_gpl_text() {
-        let wf = w11_repo_file(".github/workflows/release.yml");
-        assert!(
-            wf.contains("Copy-Item LICENSE-GPL-2.0.txt stage/LICENSE-GPL-2.0.txt"),
-            "win64 zip must stage the GPL text"
-        );
-        assert!(
-            wf.contains("Copy-Item synths/THIRD-PARTY-NOTICES.md stage/THIRD-PARTY-NOTICES.md"),
-            "win64 zip must stage the notice"
-        );
-    }
-
-    #[test]
-    fn gpl2_nsis_installer_files_and_uninstalls_both() {
-        let n = w11_repo_file("packaging/slooper.nsi");
-        assert!(n.contains(r#"File "${SLOOPER_SRC}\LICENSE-GPL-2.0.txt""#), "installer must ship the GPL text");
-        assert!(n.contains(r#"File "${SLOOPER_SRC}\THIRD-PARTY-NOTICES.md""#), "installer must ship the notice");
-        assert!(n.contains(r#"Delete "$INSTDIR\LICENSE-GPL-2.0.txt""#), "uninstall must remove the GPL text");
-        assert!(n.contains(r#"Delete "$INSTDIR\THIRD-PARTY-NOTICES.md""#), "uninstall must remove the notice");
-    }
-
-    // v372 (t_b68218be): the installer WIZARD surfaces the GPL text, not just
-    // the payload. Active-line scan (a commented-out call must not satisfy it);
-    // needles split with concat! so this file never matches itself.
-    #[test]
-    fn v372_nsis_wizard_shows_gpl_license_page_after_mit() {
-        let n = w11_repo_file("packaging/slooper.nsi");
-        let active: Vec<&str> = n.lines().map(str::trim).filter(|l| !l.starts_with(';')).collect();
-        let pages: Vec<&str> = active.iter().copied().filter(|l| l.starts_with("!insertmacro MUI_PAGE_LICENSE")).collect();
-        assert_eq!(pages.len(), 2, "wizard must carry exactly two license pages: {pages:?}");
-        assert!(pages[0].ends_with(concat!(r"\LICENSE", "\"")), "first page = MIT LICENSE: {}", pages[0]);
-        assert!(pages[1].ends_with(concat!(r"\LICENSE-GPL-", "2.0.txt\"")), "second page = GPL text: {}", pages[1]);
-        let pos = |needle: &str| active.iter().position(|l| l.starts_with(needle)).unwrap();
-        assert!(
-            pos("!insertmacro MUI_PAGE_LICENSE") < pos("!insertmacro MUI_PAGE_DIRECTORY"),
-            "license pages must precede the directory page"
-        );
-        // page-scoped header defines must sit directly before the GPL page
-        let gpl_at = active.iter().rposition(|l| l.starts_with("!insertmacro MUI_PAGE_LICENSE")).unwrap();
-        assert!(
-            active[..gpl_at].iter().rev().take(3).any(|l| l.starts_with("!define MUI_PAGE_HEADER_TEXT")),
-            "GPL page must carry its own header text"
-        );
+    fn v1880_nsis_ships_the_notices_and_shows_one_license_page() {
+        let n = v1880_active("packaging/slooper.nsi", ';');
+        for f in ["LICENSE", "THIRD-PARTY-NOTICES.md", "LICENSE-OFL-EdoAccidentals.txt"] {
+            assert!(n.contains(&format!("File \"${{SLOOPER_SRC}}\\{f}\"")), "installer must ship {f}");
+            assert!(n.contains(&format!("Delete \"$INSTDIR\\{f}\"")), "uninstall must remove {f}");
+        }
+        let at = |needle: &str| n.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        let page = "!insertmacro MUI_PAGE_LICENSE";
+        assert_eq!(n.matches(page).count(), 1, "one license page: slooper's own");
+        assert!(n[at(page)..].lines().next().unwrap().ends_with(r#"\LICENSE""#));
+        assert!(at(page) < at("!insertmacro MUI_PAGE_DIRECTORY"), "license page precedes the directory page");
+        assert!(at(V1880_CLEANUP) < at("WriteUninstaller"), "the upgrade cleanup runs on install");
     }
 
     /// v940 (t_003e6fe2): tests/e2e.rs carries `#[ignore = "slow-tier: …"]`
@@ -1108,12 +1100,18 @@ mod tests {
     }
 
     #[test]
-    fn gpl2_notice_points_at_the_on_media_text_file() {
+    fn v1880_notices_keep_the_model_and_font_credits() {
         let n = w11_repo_file("synths/THIRD-PARTY-NOTICES.md");
-        assert!(n.contains("TimGM6mb"), "notice lost its provenance anchor");
-        assert!(
-            n.contains("LICENSE-GPL-2.0.txt"),
-            "notice must point at the text file that ships beside it"
-        );
+        for need in [
+            "Copyright (c) 2024 fan455",
+            "Permission is hereby granted, free of charge",
+            "Steinberg Media Technologies GmbH",
+            "SIL Open Font License, Version 1.1",
+            "LICENSE-OFL-EdoAccidentals.txt",
+        ] {
+            assert!(n.contains(need), "notices lost: {need}");
+        }
+        let ofl = w11_repo_file("assets/edo-fonts/24edo-standard/OFL.txt");
+        assert!(ofl.contains("SIL OPEN FONT LICENSE Version 1.1"), "OFL text missing");
     }
 }

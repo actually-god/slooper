@@ -16,8 +16,8 @@
 #                                           spec, packaged in a fedora
 #                                           container from the floor exe)
 #     slooper-win64.zip                    (MSVC release exe + README +
-#                                           LICENSE + LICENSE-GPL-2.0 +
-#                                           THIRD-PARTY-NOTICES — exe
+#                                           LICENSE + THIRD-PARTY-NOTICES
+#                                           + the font's OFL text — exe
 #                                           carries the embedded icon
 #                                           via winresource)
 #     slooper-<ver>-win64-setup.exe        (NSIS installer: machine-wide,
@@ -125,10 +125,9 @@ jobs:
           # The staged tree feeds the tar, the deb and the rpm.
           mkdir -p "$P/usr/share/icons"
           cp -r assets/icons/hicolor "$P/usr/share/icons/"
-          # GPL-2 compliance (t_2d1da517): the embedded piano blob derives
-          # from the GPL-2 TimGM6mb soundfont, so every medium must carry
-          # the notice + full license text on-media, not just in the repo.
-          cp README.md LICENSE docs/INSTALL.md LICENSE-GPL-2.0.txt synths/THIRD-PARTY-NOTICES.md "$P/"
+          # The notices carry the piano model's MIT copyright and permission
+          # text, so every medium ships them, not just the repo.
+          cp README.md LICENSE docs/INSTALL.md synths/THIRD-PARTY-NOTICES.md "$P/"
           # OFL compliance (v336, t_76bb6854): the bundled 24-EDO notation
           # pack subsets Bravura (SIL OFL 1.1) — the full license text rides
           # beside the notices in every artifact (the staged tree feeds the
@@ -189,7 +188,6 @@ jobs:
           Copy-Item target/winrel/slooper.exe stage/slooper.exe
           Copy-Item README.md stage/README.md
           Copy-Item LICENSE stage/LICENSE
-          Copy-Item LICENSE-GPL-2.0.txt stage/LICENSE-GPL-2.0.txt
           Copy-Item synths/THIRD-PARTY-NOTICES.md stage/THIRD-PARTY-NOTICES.md
           Copy-Item assets/edo-fonts/24edo-standard/OFL.txt stage/LICENSE-OFL-EdoAccidentals.txt
           Compress-Archive -Path stage/* -DestinationPath slooper-win64.zip -Force

@@ -91,8 +91,8 @@ src/            application source (Rust 2021 edition)
                   abort, loudly.
   synth.rs        scripted synth plugins (rust-script): ABI v1 + optional v2/v3
                 companion tables (bend; poly_at) + host
-                  vtable, global-Mutex compile cache, bundled piano (recorded
-                  physical model) + sampler seeded/updated-in-place in the
+                  vtable, global-Mutex compile cache, bundled piano (modelled
+                  strings, no samples) + sampler seeded/updated-in-place in the
                   synths folder (SLOOPER_SYNTHS_DIR override)
   synth_api.rs    the synth-script ABI contract — the ONE copy lives in
                   synths/ (compiled via #[path] + embedded via include_str!
@@ -318,7 +318,8 @@ synths/         bundled synth scripts (piano, sampler, drums, granular,
                 pad, fm, additive, pluck, tri_osc — 9 scripts, all seeded
                 + updated in place)
                 + synth_api.rs
-                + THIRD-PARTY-NOTICES.md (piano model credits)
+                + THIRD-PARTY-NOTICES.md (piano model + font credits; ships
+                in every release artifact)
 effects/        effect-script authoring kit: template.rs (start here),
                 effect_api.rs (ABI) + the bundled native suite
                 (docs/EFFECT-SUITE.md is the roster: 23 shipping effects)
@@ -515,7 +516,9 @@ so concurrent additions survive. Do not add new registrations or pin
    tarball**; at a tag, `pkgver` must equal the `Cargo.toml` version. The
    in-repo copy keeps `sha256sums=('SKIP')`, because a file inside the tag
    cannot hold that tag's checksum. The copy for the AUR package repo carries
-   the real `sha256sums` of the pushed tag, plus `.SRCINFO`. Version bumps
+   the real `sha256sums` of the pushed tag, plus `.SRCINFO`. Start it from
+   the recipe inside that tag, so its license list matches what it builds.
+   Version bumps
    commit `Cargo.lock` in the same push (`--locked` builds). GitHub
    regenerates tag assets lazily — download and hash the live tarball to
    confirm before trusting a checksum. Never run `makepkg -C` inside a
