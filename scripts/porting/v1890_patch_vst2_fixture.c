@@ -1,7 +1,8 @@
 /* v1890 (card t_72cc7128): VST2 instrument whose patch is more than its
  * parameters. Built twice by v1890_build_fixtures.sh:
- *   v1890-program : four factory programs, no state chunk
- *   v1890-chunk   : the same, plus a state chunk (effFlagsProgramChunks) and
+ *   v1890-program : four factory programs, no state chunk. Answers like Delay
+ *                   Lama: 0 for "set program" and for a program's name.
+ *   v1890-chunk   : named programs, a state chunk (effFlagsProgramChunks) and
  *                   a "preset" parameter
  * Unlike the w6 fixture every instance has its own state: the pins play a
  * live instance and its private copy side by side.
@@ -59,6 +60,7 @@ typedef struct {
 
 static intptr_t dispatch(AEffect *e, int32_t op, int32_t index, intptr_t value, void *ptr, float opt) {
     Plugin *p = (Plugin *)e->object;
+    (void)index;
     if (op >= 9000 && op < 9000 + V1890_PROGRAMS) {
         p->voice.patch.level = V1890_FACTORY[op - 9000].level * 0.8f;
         p->voice.patch.partial = V1890_FACTORY[op - 9000].partial + 0.5f;
@@ -72,17 +74,17 @@ static intptr_t dispatch(AEffect *e, int32_t op, int32_t index, intptr_t value, 
         if (value < 0 || value >= V1890_PROGRAMS)
             return -1;
         p->voice.patch = V1890_FACTORY[value];
-        return value;
+        return 0;
     case 3: /* effGetProgram */
         return p->voice.patch.program;
-    case 5: /* the crate's GetCurrentPresetName, asked per index */
-        strcpy((char *)ptr, "Program A");
-        ((char *)ptr)[8] = (char)('A' + index);
-        return 1;
     case 10: /* effSetSampleRate */
         p->voice.rate = opt;
         return 0;
 #ifdef V1890_CHUNK
+    case 5: /* the crate's GetCurrentPresetName, asked per index */
+        strcpy((char *)ptr, "Program A");
+        ((char *)ptr)[8] = (char)('A' + index);
+        return 1;
     case 23: /* effGetChunk */
         p->saved = p->voice.patch;
         *(void **)ptr = &p->saved;
@@ -91,7 +93,7 @@ static intptr_t dispatch(AEffect *e, int32_t op, int32_t index, intptr_t value, 
         if (value != sizeof p->saved)
             return 0;
         memcpy(&p->voice.patch, ptr, sizeof p->saved);
-        return 1;
+        return 0; /* what JUCE answers after loading it */
 #endif
     case 25: { /* effProcessEvents */
         const Events *ev = (const Events *)ptr;

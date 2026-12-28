@@ -27,11 +27,12 @@ fn v1890_open(f: V1890) -> V1890Entry {
     crate::vsthost::open_pid(&path, kind, None, 48_000, None, None).expect("v1890 fixture").entry
 }
 
-/// Load a preset the way a user does: the program list, or the plugin's own
-/// browser (which the host is not told about).
+/// Load a preset in the plugin's own window; the host is not told.
 fn v1890_preset(f: V1890, e: &V1890Entry) {
     match f {
-        V1890::Program => assert!(e.select_program(2)),
+        V1890::Program => {
+            e.vst2_handle().unwrap().dispatch(2, 0, 2, std::ptr::null_mut(), 0.0);
+        }
         V1890::Chunk => {
             let rt = e.as_any().downcast_ref::<crate::vsthost::RtStageEntry>().unwrap();
             assert_eq!(rt.v2_probe(9002), 1);
@@ -102,6 +103,20 @@ fn v1890_private_copy_keeps_later_knob_moves() {
     }
 }
 
+/// A patch restored without parameter values (a saved project) keeps the
+/// state's own: the open used to send the plugin's defaults over it.
+#[test]
+fn v1890_clap_state_alone_restores_its_parameters() {
+    let live = v1890_open(V1890::Clap);
+    v1890_preset(V1890::Clap, &live);
+    let patch = crate::vsthost::VstPatch { chunk: live.chunk().unwrap(), ..Default::default() };
+    let (path, kind) = live.spec().clone();
+    let again = crate::vsthost::open_pid(&path, kind, None, 48_000, None, Some(&patch)).unwrap().entry;
+    assert_eq!(again.params().get(0), 0.75, "the slider shows the restored level");
+    let off = v1890_off(&v1890_note(&again), &v1890_note(&live));
+    assert!(off < 1e-4, "off by {off}");
+}
+
 /// Taking a copy leaves the live plugin and its host cells alone.
 #[test]
 fn v1890_private_copy_does_not_disturb_the_live_plugin() {
@@ -131,7 +146,8 @@ fn v1890_export_matches_live_playback_after_a_preset_change() {
         let heard = v117_run_blocks(&mut p, 96_256, N);
         assert!(v1890_peak(&heard) > 0.05, "{f:?}: heard");
         for (what, file) in [("mix", e.render_project()), ("stem", e.render_track(0))] {
-            let off = v1890_off(&file.expect("content")[..96_000], &heard[..96_000]);
+            // Block 1 is skipped: live playback fades a starting track in over it.
+            let off = v1890_off(&file.expect("content")[N..96_000], &heard[N..96_000]);
             assert!(off < 1e-3, "{f:?} {what}: off by {off}");
         }
     }

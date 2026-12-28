@@ -425,6 +425,14 @@ pub trait StageEntry: Send + Sync {
     fn chunk(&self) -> Option<Vec<u8>> {
         None
     }
+    /// v1890: what a private copy is opened with ([`open_pid`]'s `saved` and
+    /// `patch`) to sound like this instance does now. VST2 and CLAP are asked
+    /// themselves, because a preset change reaches no parameter cell; VST3
+    /// answers with its cells and last known state. Blocks on the plugin's
+    /// control thread: never call it from the UI or audio thread.
+    fn live_patch(&self) -> (Vec<f32>, Option<VstPatch>) {
+        (self.params().values(), None)
+    }
     /// VST2 editor dispatch handle (`None` for every other format).
     fn vst2_handle(&self) -> Option<Vst2Handle> {
         None
@@ -991,6 +999,30 @@ impl StageEntry for RtStageEntry {
     }
     fn chunk(&self) -> Option<Vec<u8>> {
         self.editor_state.lock().unwrap().clone()
+    }
+    fn live_patch(&self) -> (Vec<f32>, Option<VstPatch>) {
+        let Some(h) = self.vst2.filter(|_| !self.is_dead()) else {
+            let patch = self.chunk().map(|chunk| VstPatch { chunk, ..Default::default() });
+            return (self.params.values(), patch);
+        };
+        let unsent = self.params.unsent();
+        let n = self.descs.len();
+        let asked = on_gui_thread(move || {
+            crate::ffiguard::guarded(|| {
+                let program = (h.program_count() > 0)
+                    .then(|| h.dispatch(3, 0, 0, std::ptr::null_mut(), 0.0) as i32);
+                let chunk = h.chunk().unwrap_or_default();
+                let values: Vec<f32> = (0..n).map(|k| h.get_param(k as i32)).collect();
+                (VstPatch { chunk, program, ..Default::default() }, values)
+            })
+        });
+        match asked.and_then(|r| r) {
+            Ok((patch, now)) => (self.params.merged(&unsent, &now), Some(patch)),
+            Err(e) => {
+                eprintln!("[slooper] \u{201c}{}\u{201d} did not hand over its patch: {e}", self.name);
+                (self.params.values(), None)
+            }
+        }
     }
     fn vst2_handle(&self) -> Option<Vst2Handle> {
         RtStageEntry::vst2_handle(self)
@@ -2906,6 +2938,10 @@ fn norm_to_program(v: f64, count: usize) -> i32 {
 /// for `setParameter`.
 pub struct VstParams {
     slots: Vec<AtomicU32>,
+    /// v1890: the value the plugin itself last received per slot. A slot that
+    /// differs is a host edit still on its way; otherwise the plugin's own
+    /// value is the newer one.
+    sent: Vec<AtomicU32>,
     generation: AtomicU64,
 }
 
@@ -2916,6 +2952,7 @@ impl VstParams {
                 .iter()
                 .map(|d| AtomicU32::new(d.default.to_bits()))
                 .collect(),
+            sent: descs.iter().map(|d| AtomicU32::new(d.default.to_bits())).collect(),
             generation: AtomicU64::new(1),
         })
     }
@@ -2924,17 +2961,47 @@ impl VstParams {
     /// descriptors for). Used when the plugin's *current* state — not its
     /// reported defaults — is the correct baseline; see `open_v3`.
     pub fn with_values(descs: &[VstParamDesc], values: &[f32]) -> Arc<Self> {
-        Arc::new(Self {
-            slots: descs
+        let cells = || {
+            descs
                 .iter()
                 .enumerate()
                 .map(|(k, d)| {
                     let v = values.get(k).copied().unwrap_or(d.default).clamp(0.0, 1.0);
                     AtomicU32::new(v.to_bits())
                 })
-                .collect(),
-            generation: AtomicU64::new(1),
-        })
+                .collect()
+        };
+        Arc::new(Self { slots: cells(), sent: cells(), generation: AtomicU64::new(1) })
+    }
+
+    /// Every cell, in descriptor order.
+    pub fn values(&self) -> Vec<f32> {
+        (0..self.len()).map(|k| self.get(k)).collect()
+    }
+
+    /// The value of slot `index` if the plugin has not received it yet.
+    pub(crate) fn pending(&self, index: usize) -> Option<f32> {
+        let sent = f32::from_bits(self.sent.get(index)?.load(Ordering::Relaxed));
+        let v = self.get(index);
+        ((v - sent).abs() > f32::EPSILON).then_some(v)
+    }
+
+    /// The plugin has received `value`. Audio thread, or before it starts.
+    pub(crate) fn mark_sent(&self, index: usize, value: f32) {
+        if let Some(s) = self.sent.get(index) {
+            s.store(value.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn unsent(&self) -> Vec<Option<f32>> {
+        (0..self.len()).map(|k| self.pending(k)).collect()
+    }
+
+    /// The plugin's own values `now` under the host edits it has not received
+    /// (`unsent`, taken before `now` was read).
+    pub(crate) fn merged(&self, unsent: &[Option<f32>], now: &[f32]) -> Vec<f32> {
+        let own = now.iter().enumerate().map(|(k, v)| if v.is_finite() { *v } else { self.get(k) });
+        own.zip(unsent).map(|(own, edit)| edit.unwrap_or(own)).collect()
     }
 
     /// UI side: store a normalized value and bump the generation counter.
@@ -3262,7 +3329,6 @@ struct RtState {
     /// every input channel keeps the historic all-channels=mono law).
     sc_channels: usize,
     seen_gen: u64,
-    last: Vec<f32>,
     // staging (all exactly VST_BLOCK frames, allocated at load)
     stage_l: Vec<f32>,
     stage_ol: Vec<f32>,
@@ -3573,6 +3639,24 @@ impl Vst2Handle {
             r
         }
     }
+    /// Declared programs. `RtStageEntry::programs` can be empty all the same:
+    /// Delay Lama has programs but never names them.
+    fn program_count(&self) -> usize {
+        unsafe { (*self.0).numPrograms }.clamp(0, 1024) as usize
+    }
+    /// v1890: the plugin's whole state (`effGetChunk`, bank: what other hosts
+    /// save). `None` = it has no chunks. The memory belongs to the plugin.
+    fn chunk(&self) -> Option<Vec<u8>> {
+        if unsafe { (*self.0).flags } & vst2::api::PluginFlags::PROGRAM_CHUNKS.bits() == 0 {
+            return None;
+        }
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
+        let n = self.dispatch(23, 0, 0, &mut data as *mut _ as *mut std::ffi::c_void, 0.0);
+        if n <= 0 || data.is_null() {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(data as *const u8, n as usize) }.to_vec())
+    }
     /// v22: current parameter value straight through `AEffect::getParameter`
     /// (the vendor crate's own read path; `dispatch` would launder the
     /// float return through `isize`). Used by the editor's live readback so
@@ -3606,8 +3690,7 @@ pub struct VstPatch {
     pub chunk: Vec<u8>,
     pub params: Vec<(u32, f32)>,
     /// v62: selected VST2 factory program (None / negative = leave the
-    /// plugin's own program alone). Rides the patch so a program-only
-    /// restore (VST2 has no chunk ABI on this host) needs no new vessel.
+    /// plugin's own program alone). Loaded before the chunk.
     pub program: Option<i32>,
 }
 
@@ -4036,8 +4119,7 @@ pub fn open_pid(
 /// state the editor window showed. This is how a preset or knob move
 /// made inside a VST3 editor (whose editor is a shadow instance, never
 /// the one making sound) reaches the live instance on rebuild.
-/// Chunks for VST2 are a no-op: its editor edits the live instance
-/// in place, so there is no second state to carry.
+/// A VST2 patch comes from [`StageEntry::live_patch`]: program, then chunk.
 fn open_with_state(
     path: &Path,
     kind: VstKind,
@@ -4110,17 +4192,7 @@ fn open_inner_raw(
     }
     let entry = match kind {
         VstKind::V3 => open_v3(path, plugin_id, sample_rate, saved, patch)?,
-        // VST2 editors edit the live instance: no chunk round-trip exists
-        // (v62: the factory program still rides the patch — program-only).
-        VstKind::V2 => open_v2(
-            path,
-            sample_rate,
-            saved,
-            patch
-                .and_then(|p| p.program)
-                .filter(|p| *p >= 0)
-                .map(|p| p as usize),
-        )?,
+        VstKind::V2 => open_v2(path, sample_rate, saved, patch)?,
         VstKind::Clap => unreachable!(),
     };
     Ok(VstLoad {
@@ -4277,7 +4349,7 @@ pub fn probe_editor(path: &Path, kind: VstKind, plugin_id: Option<&str>) -> Edit
     }
 }
 
-fn apply_saved(params: &VstParams, descs: &[VstParamDesc], saved: Option<&[f32]>) {
+pub(crate) fn apply_saved(params: &VstParams, descs: &[VstParamDesc], saved: Option<&[f32]>) {
     if let Some(vals) = saved {
         for (k, v) in vals.iter().enumerate() {
             if k < descs.len() && descs[k].writable {
@@ -4333,7 +4405,9 @@ fn assemble(
     editor_state: Option<Vec<u8>>,
     bend_cell: Option<BendRangeCell>,
 ) -> EntryCore {
-    let last: Vec<f32> = (0..descs.len()).map(|k| params.get(k)).collect();
+    for k in 0..descs.len() {
+        params.mark_sent(k, params.get(k)); // the open delivered them
+    }
     let seen_gen = params.generation();
     // Reserve the bounded queue AND the largest reset burst at open. VST2
     // takes the entire due batch in one processEvents call, never in chunks.
@@ -4355,7 +4429,6 @@ fn assemble(
         v3_bufs: parts.v3_bufs,
         sc_channels: parts.sc_channels,
         seen_gen,
-        last,
         stage_l: stage_buf(),
         stage_ol: stage_buf(),
         stage_sc: stage_buf(),
@@ -4868,7 +4941,7 @@ fn open_v2(
     path: &Path,
     sample_rate: u32,
     saved: Option<&[f32]>,
-    saved_program: Option<usize>,
+    patch: Option<&VstPatch>,
 ) -> Result<EntryCore, String> {
     use vst2::{
         host::PluginLoader,
@@ -4938,7 +5011,7 @@ fn open_v2(
     // numPrograms<=0 = the plugin implements no programs (VST2.4 rule).
     let (programs, program0) = {
         let h = vst2.as_ref().expect("just built");
-        let n = unsafe { (*inst.raw_effect()).numPrograms }.clamp(0, 1024) as usize;
+        let n = h.program_count();
         let mut names = Vec::with_capacity(n);
         for i in 0..n {
             let mut buf = [0 as std::ffi::c_char; 64];
@@ -4963,24 +5036,21 @@ fn open_v2(
         };
         (names, cur)
     };
-    // v62: apply the program the project/config saved, on the FRESH
-    // instance, before any parameter seeding. The plugin's answer wins
-    // (a refusal keeps the plugin's own program — same doctrine as
-    // select_program, and the snapshot stays the plugin's truth).
-    let program0 = match saved_program.filter(|w| *w < programs.len()) {
+    // v62: apply the saved program on the FRESH instance, before any
+    // parameter seeding. The plugin says where it landed: a refusal keeps its
+    // own program. (v1890: asked, because effSetProgram may answer 0.)
+    let h = vst2.expect("just built");
+    let saved_program = patch.and_then(|p| usize::try_from(p.program?).ok());
+    let program0 = match saved_program.filter(|w| *w < h.program_count()) {
         Some(want) => {
-            let r = vst2
-                .as_ref()
-                .expect("just built")
-                .dispatch(2, 0, want as isize, std::ptr::null_mut(), 0.0);
-            if r >= 0 {
-                r as i32
-            } else {
-                program0
-            }
+            h.dispatch(2, 0, want as isize, std::ptr::null_mut(), 0.0);
+            if programs.is_empty() { -1 } else { h.dispatch(3, 0, 0, std::ptr::null_mut(), 0.0) as i32 }
         }
         None => program0,
     };
+    if let Some(p) = patch.filter(|p| !p.chunk.is_empty()) {
+        inst.set_chunk(false, &p.chunk); // the answer means nothing: JUCE says 0
+    }
     let params_obj: Arc<dyn PluginParameters> = inst.get_parameter_object();
     let n = (info.parameters.max(0) as usize).min(VST_MAX_PARAMS);
     let descs: Vec<VstParamDesc> = (0..n)
@@ -5014,7 +5084,10 @@ fn open_v2(
     // for plugins whose "current value" readouts are lies).
     if saved.is_some() {
         for (k, d) in descs.iter().enumerate() {
-            if d.writable {
+            // v1890: a restored patch already holds its values; writing a preset
+            // selector again would load the factory version over it.
+            let held = patch.is_some() && (params.get(k) - d.default).abs() < 1e-6;
+            if d.writable && !held {
                 params_obj.set_parameter(d.id as i32, params.get(k));
             }
         }
@@ -5932,10 +6005,9 @@ impl RtStageEntry {
         if let Some(po) = &s.params_obj {
             s.seen_gen = gen;
             for (k, desc) in self.descs.iter().enumerate() {
-                let v = self.params.get(k);
-                if k < s.last.len() && (s.last[k] - v).abs() > f32::EPSILON {
-                    s.last[k] = v;
+                if let Some(v) = self.params.pending(k) {
                     po.set_parameter(desc.id as i32, v);
+                    self.params.mark_sent(k, v);
                 }
             }
             return;
@@ -5945,10 +6017,9 @@ impl RtStageEntry {
                 if let Some(c) = g.as_mut() {
                     let mut retry = false;
                     for (k, desc) in self.descs.iter().enumerate() {
-                        let v = self.params.get(k);
-                        if k < s.last.len() && (s.last[k] - v).abs() > f32::EPSILON {
+                        if let Some(v) = self.params.pending(k) {
                             if c.set_parameter(desc.id, v as f64) {
-                                s.last[k] = v;
+                                self.params.mark_sent(k, v);
                             } else {
                                 retry = true; // ring full: resend next block
                             }
