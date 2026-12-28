@@ -1013,8 +1013,9 @@ the note body, no separate lane to discover:
 - **Legacy glide strip**: glides drawn in the old separate lane
   migrate onto their notes automatically on load. The strip itself
   only appears for a recorded pitch wheel (below) and for projects that
-  still hold glides drawn in *gaps* (no owning note) or in chains — those keep baking and playing exactly as before,
-  never silently rewritten. Select a legacy glide to see its numeric
+  still hold glides drawn in *gaps* (no owning note) or in chains — those
+  keep baking and playing exactly as before, never silently rewritten.
+  Select a legacy glide to see its numeric
   controls in the toolbar. Press **Delete** with the glide selected and
   no notes selected, or **Shift + right-click** the glide to remove it.
 - **Recorded pitch wheel**: a wheel ride from a MIDI take or an imported
