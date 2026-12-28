@@ -373,6 +373,8 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
                 UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
+                PITCH-BEND-DESIGN.md (drawn pitch curves without the plugin's
+                wheel: design and probe results, not built yet),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
                 (series design spines — binding law for their card series;
                 INTER-INSTANCE = the multi-instance routing-graph series),

@@ -1,0 +1,271 @@
+# Pitch curves that work on every instrument: design
+
+Status: **design only**, nothing here is built yet. Card t_12d994b1, 2026-12-28.
+Probe: `examples/bent_note_probe.rs`.
+
+User report: *"The piano roll pitch bends don't work properly for some
+instruments (for example, Singing Monk is receiving a modification MIDI send
+when a pitch bend is happening, causing it to change vowel instead of pitch,
+suddenly resetting on the next note). Piano roll pitch bends should be
+independent of the functionality of each individual synth."*
+
+## 1. The design in short
+
+A note with a pitch curve is no longer played by the track's live plugin.
+
+1. A **private copy** of the plugin plays that one note, alone and unbent, on a
+   worker thread. This runs far faster than real time.
+2. slooper bends the resulting audio along the curve.
+3. The finished audio plays at the note's position, into the same place as the
+   live plugin's output: before the track's effects, volume and pan.
+
+The plugin never receives a pitch-bend or RPN0 message for a drawn curve, so it
+does not matter what it uses the wheel for. Hardware wheels and recorded wheel
+lanes stay raw MIDI and still reach the live plugin.
+
+## 2. What was measured
+
+The probe draws one 8-second curve with holds, glides and near-instant jumps
+between -24 and +24 st, and reads the sounded pitch at nine points in each of
+nine places (81 readings). It compares three ways to play it:
+
+- **wheel**: what slooper does today.
+- **grain**: cut the audio into two-period pieces at the old pitch and lay them
+  down at the new one (pitch-synchronous overlap-add). Keeps formants (the vowel)
+  and the note's timing. Needs a sound with one clear pitch.
+- **tape**: read a longer render at a varying speed, as a sampler does. Works on
+  any sound. Moves formants, and speeds up envelopes and vibrato with the pitch.
+
+### Delay Lama
+
+Readings within 50 cents of the drawn curve:
+
+| Key | wheel | grain | tape |
+|---|---|---|---|
+| 48 | 10/81 | 81/81 | 80/81 |
+| 60 | 9/81 | 76/81 | 81/81 |
+| 72 | 9/81 | 77/81 | 81/81 |
+
+The wheel's hits are almost all from the unbent hold: its pitch does not move.
+
+Vowel change, as dB between the bent note's harmonics and the unbent note's
+spectral envelope (lower = same vowel):
+
+| | dB |
+|---|---|
+| grain, whole curve | 0.4 to 5.9 |
+| for scale: the plugin's own notes an octave apart | 3.8 to 7.2 |
+| for scale: moving its Vowel knob from 0.50 to 0.40 | 6.7 to 8.9 |
+| wheel, where the curve is not 0 | 11.2 to 21.6 |
+| tape, where the curve is not 0 | 15.0 to 29.6 |
+
+So with grain the pitch follows the curve, and the vowel changes no more than it
+does between two notes the plugin plays itself.
+
+**Not solved in the probe:** 9 of grain's 243 readings are wrong. Seven are an
+octave low at +12 and +24 st, two are 65 and 97 cents sharp at -24 st. With the
+plugin's built-in echo turned off the octave errors went away, but 6 of 243
+readings between -12 and -24 st were still 51 to 175 cents off. The cause is not
+known, and it may partly be the pitch reading itself. Step 4 has to settle this.
+
+### Other instruments, default patches, key 60 (Nekobi: 48)
+
+"Distance" is how far each shifter's octave up and down is from the plugin's own
+octaves, in dB; the shifter with the smaller one is used.
+
+| Instrument | Does the wheel follow the curve today? | grain | tape | Use |
+|---|---|---|---|---|
+| Delay Lama (VST2) | no, changes the vowel | 5.4 | 31.0 | grain |
+| Nekobi (VST3) | no | 5.5 | 8.5 | grain |
+| Dexed (VST3) | no, about a quarter of the depth | 67.5 | 21.0 | tape |
+| OB-Xf (VST3) | no, stops at about 2 st | 3.3 | 0.2 | tape |
+| Surge XT (VST3) | up yes, down stops at about 2 st | 3.2 | 0.1 | tape |
+| ADLplug (VST2) | yes | 20.1 | 9.9 | tape |
+| Vitalium (VST3) | yes | 3.1 | 0.2 | tape |
+| YANES (CLAP) | yes | 19.6 | 0.2 | tape |
+
+Five of these eight instruments get drawn curves wrong today, not only Delay
+Lama. On the seven others tape's median error was under 1 cent wherever a pitch
+could be read. The choice was the same at keys 48, 60 and 72, except for Nekobi,
+which picks tape at 72.
+
+## 3. Decisions
+
+| # | Decision |
+|---|---|
+| D1 | **Every** hosted instrument uses this path, including those whose wheel works. One law, no per-plugin list. |
+| D2 | The shifter is chosen per instrument patch, not per note, so a melody keeps one character. The copy plays keys 48, 60 and 72 and their octaves, both shifters are compared with those octaves, and the majority wins. No clear pitch means tape. |
+| D3 | A note's **effective curve** = its drawn curve, or else the legacy glide in force while it sounds (a glide's last value holds until the next glide, as today), plus its tuning offset (section 7). After note-off the last value holds through the release. |
+| D4 | The copy also replays the pattern's CC, pressure, per-note aftertouch and recorded wheel messages, so the bent note gets the same expression. |
+| D5 | If the audio is not ready, or a copy cannot be opened, the note plays **unbent** on the live plugin and the status line says so. It never falls back to the wheel and is never silent. |
+| D6 | Script synths keep their exact `bend()` call. They move to private copies in step 9, only to stop one bent note from bending the others. |
+
+## 4. Chords and overlaps
+
+- Each bent note is rendered alone, so any number of overlapping notes can each
+  follow their own curve. Unbent notes keep playing on the live plugin, unbent.
+- **Limit: 32 bent notes sounding at once per track.** Further ones play unbent
+  (D5). The audio thread needs a fixed-size voice list.
+- **Limit: one-voice synths.** On a mono synth such as Delay Lama a new note
+  normally cuts off the last one. A bent note is not cut off, and does not cut
+  off others, so overlapping notes sound together.
+- **Limit: portamento.** A bent note does not slide in from the note before it.
+- **Limit: a patch that plays several pitches from one key** bends as a whole.
+- **Limit: the plugin's own echo** is bent together with the note.
+
+## 5. Latency, quality and CPU
+
+**Latency: none added.** The audio exists before the playhead arrives. Two
+offsets must match, or a bent note drifts against its neighbours:
+
+- Export already removes a plugin's reported latency
+  (`render_midi_vst_aligned`), so the bent audio starts exactly on the note.
+- Live, the plugin sounds late by its reported latency, plus a delay when the
+  audio driver's block is not a multiple of the 512 samples slooper feeds plugins
+  (read from the code, not measured). The bent audio must start late by the same
+  amount.
+
+**CPU.** The audio thread only adds finished samples. On the worker, per second
+of note (probe code, not optimised):
+
+| Work | Measured |
+|---|---|
+| Plugin render | 145x to 2,230x real time |
+| Tape | 35 to 47 ms |
+| Grain | 45 to 170 ms, worst on low notes |
+| Opening a private copy | 1 to 200 ms, once per instrument |
+
+Tape at +24 st needs up to four times as much plugin audio.
+
+**Quality at +/-24 st.** Grain kept Delay Lama's vowel within 5.7 dB there. Tape
+keeps the pitch exact, but the sound's own motion runs four times faster at
++24 st and four times slower at -24 st, so a plucked note bent far up dies away
+sooner. The sampler behaves the same way.
+
+**Near-instant jumps.** Wherever the note was still sounding, a tape reading that
+starts right at the jump already has the new pitch. Grain did the same, except on
+ADLplug's jump from -24 to +24 st, where no pitch could be read; D2 picks tape
+there. No jump left a click: the largest sample step was 1.12x the largest
+one around it.
+
+**Memory.** 192 KB per second of bent note at 48 kHz. Release tails stop at
+silence or after 10 s. At 512 MB the least recently used notes are dropped and
+rendered again when needed.
+
+## 6. Playback, preview and export
+
+- **One cache for all three.** Delay Lama does not repeat itself exactly: two
+  renders of one note differ. Export therefore reuses the audio you heard.
+- **Two layers.** The unbent render is kept apart from the bent result, so
+  dragging a curve point only repeats the shift (tape renders again when it needs
+  more audio).
+- **When it renders:** on project load, and after any change to the note, curve,
+  tempo, tuning, sample rate or instrument, once the change has settled.
+- **Playback** uses the new audio from the next time the note starts.
+- **Roll preview** waits for the notes it is about to play. If they are not ready
+  in 500 ms it starts anyway (D5).
+- **Stop, seek and mute** fade bent voices out over 5 ms. Starting in the middle
+  of a note works as for ordinary notes: playback skips it, the roll preview
+  plays the rest of it.
+- **Limit:** a bent note does not follow a plugin knob or hardware controller
+  moved while it sounds. It catches up on the next start. Automation of a plugin
+  parameter is replayed into the copy for playback; export ignores automation
+  today and that stays so.
+- Threads: one worker per project. Only that worker calls `process` on a copy.
+  Copies open through the existing plugin-thread path and are reused between
+  notes. Finished buffers are freed off the audio thread.
+
+## 7. Tuning (EDO and A4 reference)
+
+`stage_edo` sends these offsets on the wheel for plugins without per-note tuning.
+On Delay Lama that changes the vowel of every note, the same fault as the curves.
+
+- **Bent notes:** the offset is added to the curve (D3). No wheel message.
+- **Unbent pattern notes** on those plugins: treated as a bent note with a flat
+  curve (step 8). In a retuned project this renders every distinct note, which is
+  slower to prepare.
+- **Live keys** cannot be rendered ahead, so they keep the wheel. This limit
+  stays, and must be in the user docs.
+- Plugins with per-note tuning (CLAP, VST3) keep it for unbent notes.
+
+## 8. Two faults found on the way
+
+Both must be fixed first, because this design depends on them.
+
+1. **Recorded wheel rides are lost.** A pattern with a recorded wheel lane rising
+   to 5.13 st was saved and loaded twice. The first load turned the lane into
+   glide segments. The second turned those into one drawn curve that stops at
+   0.73 st; the rest was gone. The same mix-up works the other way: a saved curve
+   is also written as wheel messages, and the one at the note's end survives
+   loading and reaches the plugin.
+2. **Private copies lose state.** `spawn_entry_private` copies parameter values,
+   and saved state only for VST3. A VST2 program or state chunk and CLAP state
+   are left out. From the code, such a patch would also export with the wrong
+   sound today; this was not tested.
+
+## 9. Rejected
+
+- **Shift live, on helper copies of the plugin.** Works for chords only with one
+  running copy per overlapping note, all on the audio thread. The shifter must
+  also wait for two periods of sound, about 30 ms on a low note. Drawn curves are
+  known ahead, so nothing is gained.
+- **Shift the track's whole instrument output.** Cheapest, but one bent note
+  bends every note sounding with it.
+- **Give each bent note its own MIDI channel (MPE).** Still the wheel, so it still
+  depends on the synth.
+- **CLAP and VST3 per-note tuning for curves.** A plugin can advertise it without
+  obeying it, and VST2 has none. Possible later as a saving, if checked by
+  measuring.
+- **Drive the plugin's own pitch or portamento controls.** Different in every
+  plugin, and Delay Lama has no pitch control.
+- **Only one shifter.** Grain is 3 to 19 dB further from the real octaves on
+  synths where tape is nearly exact; tape destroys Delay Lama's vowel.
+- **A list of plugins with a broken wheel.** Five of eight failed, and the list
+  would never be complete.
+
+## 10. Steps
+
+In order. Each is one card.
+
+1. **Keep recorded wheel lanes apart from curves in saved patterns.** Mark
+   recorded and imported lanes in the file. A baked curve is never read back as a
+   wheel lane, and a wheel lane never becomes a curve until the user edits it.
+   *Check: the round trip in section 8 keeps every message; a saved curve loads
+   with no wheel messages.*
+2. **Give private plugin copies the full patch:** VST2 chunk and program, CLAP
+   state. *Check: a copy sounds like the live plugin after a preset change.*
+3. **Add the bent-note renderer with tape:** effective curve, single-note render,
+   varying-speed read. Offline function, not connected yet. *Check: within 5
+   cents on the fixture synth at holds and glides across +/-24 st.*
+4. **Add grain and the choice between the two.** *Check: Delay Lama reads 81/81
+   at keys 48, 60 and 72 with colour under 6 dB; the choices match section 2.
+   Compare early in the note: at 1 s Dexed's patch has faded and the figures are
+   poor.*
+5. **Export bent notes through the renderer.** *Check: no wheel or RPN0 message
+   from a curve in an export; a bent note over a held note leaves the held note's
+   pitch alone.*
+6. **Play bent notes live:** cache, worker, voice list, D5. *Check: same as step
+   5 in playback; the audio thread allocates nothing; the bent note lines up with
+   an unbent one at 256, 512 and 1024 frames.*
+7. **Preview bent notes in the roll.** Then delete the curve-to-wheel code
+   (`KIND_CURVE` for hosted plugins, `curve_wire`), and update USAGE.md and the
+   changelog's known limitation. *Check: dragging a point on Delay Lama is heard
+   as pitch.*
+8. **Tune unbent pattern notes without the wheel** (section 7). *Check: Delay
+   Lama in 24-EDO keeps its vowel.*
+9. **Play bent script-synth notes on their own copies.** *Check: in a two-note
+   chord with one curve, only that note bends.*
+
+After step 7 the user's report is fixed in playback, preview and export. Steps 8
+and 9 close the remaining gaps.
+
+## 11. Run the probe
+
+```sh
+export WINELOADER=$HOME/Tools/winege/bin/wine64   # Delay Lama only, see host-notes.md
+cargo run --profile citest --example bent_note_probe -- \
+  "$HOME/.vst/yabridge/Delay Lama.so" V2 60 /path/to/an/existing/folder
+```
+
+The last argument is optional and saves `unbent`, `wheel`, `grain` and `tape` as
+WAV files.
