@@ -17,7 +17,7 @@ root `AGENTS.md` file — if your tooling requires one, point it at
   metronome-defined bar grid; asset-rack drag & drop; additive child lanes;
   audio takes **and MIDI takes (MREC)** → asset + auto-placed clip; clip
   edge trimming (cut / silent extension); a full piano-roll editor;
-  per-track **synths** (bundled recorded grand piano, sampler script, scanned VSTi);
+  per-track **synths** (bundled modelled piano, sampler script, scanned VSTi);
   one **mixer chain** per track mixing runtime-compiled Rust effect scripts
   with binary **VST2/VST3 plugins**; group editing + clipboard;
   metronome-based quantize/trim; `.slooper` project files; MIDI + keyboard
@@ -167,7 +167,9 @@ src/            application source (Rust 2021 edition)
                   target-suffix helpers dylib_ext()/build_sidecar() (W3) —
                   fx.rs/synth.rs never hardcode `.so` for build artifacts
   fx.rs           effects scan/compile/cache/load, ABI validation, chains,
-                  hand-rolled user-preset JSON
+                  hand-rolled user-preset JSON. Unit tests share compiled
+                  effects (fx/shared_builds.rs); a test ABOUT compiling
+                  opens its registry with `.real_builds()`
   fxgui.rs        child editor windows (auto sliders or scripted GUIs)
   kit.rs          v54 design tokens — the single source for CHROME colors
                   (ACCENT, EDGE, KIT_BG, text/edge tokens; `Kit::of` gives
@@ -373,6 +375,8 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 LATENCY.md (the v281 latency audit: budget + rig),
                 MCP-DESIGN.md (the MCP series design spine),
                 UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
+                PITCH-BEND-DESIGN.md (drawn pitch curves without the plugin's
+                wheel: design and probe results, not built yet),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
                 (series design spines — binding law for their card series;
                 INTER-INSTANCE = the multi-instance routing-graph series),
