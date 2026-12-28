@@ -4,6 +4,23 @@ All notable changes to slooper are documented here, newest first.
 Versions are the git tags (`v<X.Y.Z>`); builds live on
 [the releases page](https://github.com/actually-god/slooper/releases).
 
+## [Unreleased]
+
+### Before you update
+
+- **The default piano sounds different**, including in existing projects that
+  use it. It is now synthesized instead of played from recordings, so it sounds
+  more synthetic. Held notes stay louder for the first few seconds, then keep
+  fading instead of settling into a quiet loop. Check any mix that uses it.
+
+### Changed
+
+- **Piano license.** The new piano is MIT-licensed, like slooper itself. Its
+  string model is adapted from
+  [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis).
+  It replaces the GPL-2 TimGM6mb samples, and slooper no longer bundles any
+  recorded piano samples.
+
 ## [0.25.0] — 2026-12-28
 
 The **mixing and arranging release**: route any track anywhere, key
