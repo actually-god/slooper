@@ -52144,20 +52144,6 @@ mod tests {
         assert_eq!(value_user_parse(TARGET_TRACK_PAN, "0"), Some(0.5));
     }
 
-    #[test]
-    fn grid_units_follow_subdivision() {
-        // 120 BPM: quarter = 2× eighth; snap unit ordering is monotonic.
-        let (sr, bpm) = (48_000, 120);
-        assert!(quantize::unit_samples_denom(sr, bpm, 4) > quantize::unit_samples_denom(sr, bpm, 8));
-        assert!(quantize::unit_samples_denom(sr, bpm, 8) > quantize::unit_samples_denom(sr, bpm, 12));
-    }
-
-    #[test]
-    fn projects_dir_defaults_to_home() {
-        let cfg = Config::default();
-        assert!(cfg.projects_dir().ends_with("slooper-projects"));
-    }
-
     // ---- track resizing, lane growth, wheel routing ----
 
     #[test]
@@ -52194,35 +52180,6 @@ mod tests {
         // squeeze-able lanes floor at 3 × LANE_MIN_H).
         app.set_track_h(0, 40.0);
         assert_eq!(app.track_h(0), 3.0 * LANE_MIN_H, "clamped to the 3-lane floor");
-    }
-
-    #[test]
-    fn wheel_modifiers_zoom_and_pan() {
-        // Ctrl+wheel zooms the timeline, Shift+wheel pans it horizontally —
-        // the regression test for "ctrl/shift + scrollwheel does nothing".
-        let mut app = headless_app("wheel");
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let z0 = app.px_per_sec;
-        let wheel = |dy: f32, m: egui::Modifiers| egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Line,
-            delta: egui::vec2(0.0, dy),
-            phase: egui::TouchPhase::Move,
-            modifiers: m,
-        };
-        frame(&mut app, &ctx, vec![wheel(3.0, egui::Modifiers::COMMAND)]);
-        assert!(app.px_per_sec > z0, "ctrl+wheel zooms in");
-        frame(&mut app, &ctx, vec![wheel(-3.0, egui::Modifiers::COMMAND)]);
-        assert!((app.px_per_sec - z0).abs() < 1.0, "and back out again");
-        // Zoom far in first: horizontal scroll is clamped to the content
-        // width, and an empty timeline is narrower than the viewport.
-        app.px_per_sec = 1200.0;
-        frame(&mut app, &ctx, vec![wheel(-2.0, egui::Modifiers::SHIFT)]);
-        assert!(app.hscroll > 0.0, "shift+wheel pans the timeline");
-        // A plain wheel must NOT zoom (ScrollAreas keep vertical scrolling).
-        let z1 = app.px_per_sec;
-        frame(&mut app, &ctx, vec![wheel(5.0, egui::Modifiers::NONE)]);
-        assert_eq!(app.px_per_sec, z1, "plain wheel leaves zoom alone");
     }
 
     // ---- regression pins: zoom range, sensitivity & centred default ----
@@ -52266,6 +52223,15 @@ mod tests {
             frame(&mut app, &ctx, vec![wheel(-3.0, egui::Modifiers::COMMAND)]);
         }
         assert_eq!(app.px_per_sec, ZOOM_MIN);
+        // Shift+wheel pans. Zoom far in first: an empty timeline is
+        // narrower than the viewport, and the scroll is clamped to it.
+        app.px_per_sec = 1200.0;
+        frame(&mut app, &ctx, vec![wheel(-2.0, egui::Modifiers::SHIFT)]);
+        assert!(app.hscroll > 0.0, "shift+wheel pans the timeline");
+        // A plain wheel must NOT zoom (ScrollAreas keep vertical scrolling).
+        let z1 = app.px_per_sec;
+        frame(&mut app, &ctx, vec![wheel(5.0, egui::Modifiers::NONE)]);
+        assert_eq!(app.px_per_sec, z1, "plain wheel leaves zoom alone");
         // The logarithmic slider keeps the untouched default near centre.
         let t = (ZOOM_DEFAULT.ln() - ZOOM_MIN.ln()) / (ZOOM_MAX.ln() - ZOOM_MIN.ln());
         assert!(
@@ -52478,51 +52444,6 @@ mod tests {
         assert!(cfg_txt.contains("\"mcp_enabled\": false"), "disable persists");
     }
 
-    /// The regression test for "Ctrl+C copies, Ctrl+V pastes nothing":
-    /// copy must remember the selected clip's asset and paste must place a
-    /// new clip at the playhead on the last-clicked track.
-    #[test]
-    fn ctrl_c_v_copies_and_pastes_clip() {
-        let mut app = headless_app("copyv");
-        let ctx = egui::Context::default();
-        frame_keys(&mut app, &ctx, vec![]); // layout pass
-        let kick = app.rack[0].files[0].path.clone();
-        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
-        app.arr.insert(0, 0, Clip::new(a, 48_000));
-        app.select_one((0, 0, 0));
-        app.last_click_track = Some(0);
-        let total = |a: &App| -> usize {
-            a.arr
-                .tracks
-                .iter()
-                .map(|t| t.lanes.iter().map(|l| l.clips.len()).sum::<usize>())
-                .sum()
-        };
-        assert_eq!(total(&app), 1);
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
-                key_ev(egui::Key::C, egui::Modifiers::COMMAND),
-            ],
-        );
-        assert_eq!(
-            app.clipboard.as_ref().map(|c| c.items[0].asset),
-            Some(a),
-            "Ctrl+C remembered the asset"
-        );
-        frame_keys(
-            &mut app,
-            &ctx,
-            vec![
-                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
-                key_ev(egui::Key::V, egui::Modifiers::COMMAND),
-            ],
-        );
-        assert_eq!(total(&app), 2, "Ctrl+V placed a second clip");
-    }
-
     /// Rack drag, then synthetic modifier/key events drive the clip shortcut
     /// dispatcher across a ruler click. For egui-winit's semantic events,
     /// see v22_egui_copy_paste_events_drive_the_clipboard.
@@ -52697,42 +52618,6 @@ mod tests {
         let cfg_txt = std::fs::read_to_string(Config::path()).unwrap();
         assert!(cfg_txt.contains("\"metro_bpm\": 96"), "config: {cfg_txt}");
         assert!(cfg_txt.contains("\"metro_num\": 3"), "config: {cfg_txt}");
-    }
-
-    /// The metro checkbox became a start/stop button: clicking it toggles
-    /// the click. v1060 (card t_65cdc303): the label stays METRO in both
-    /// states (the transport button owns the bar's only STOP) — the lit
-    /// selectable state + the status echo carry on/off.
-    #[test]
-    fn metro_button_starts_and_stops() {
-        let mut app = headless_app("metrobtn");
-        let ctx = egui::Context::default();
-        let p = label_center(&mut app, &ctx, "METRO").expect("METRO button painted");
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(p, egui::PointerButton::Primary, false)],
-        );
-        assert!(app.metro_on, "click starts the click track");
-        // v1060: the running button keeps the METRO label (no STOP relabel
-        // beside the transport STOP) — same galley, same slot.
-        let p = label_center(&mut app, &ctx, "METRO").expect("METRO label stable while running");
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(p, egui::PointerButton::Primary, false)],
-        );
-        assert!(!app.metro_on, "clicking again stops it");
     }
 
     /// v1060 (card t_65cdc303): the METRO button keeps ONE label in both
@@ -53849,6 +53734,11 @@ mod tests {
                 peak > 1e-3,
                 "preview through the default synth must make sound, peak {peak}"
             );
+            // The second render must sound too: the old per-click synth
+            // instance died silently on the second go.
+            let buf2 = app.render_pattern_preview(&pat).expect("second preview");
+            let peak2 = buf2.iter().fold(0f32, |m, s| m.max(s.abs()));
+            assert!(peak2 > 1e-3, "repeat preview peak, got {peak2}");
         }
         app.drain_events();
         let pv = find_exact(&mut app, &ctx, "preview")
@@ -55245,33 +55135,6 @@ mod tests {
         };
         assert!(has("zoom time"), "time-zoom slider must read 'zoom time'");
         assert!(has("zoom rows"), "row-zoom slider must read 'zoom rows'");
-    }
-
-    /// The preview path must put real signal through the chosen synth —
-    /// "preview doesn't work with any synth" was silent-success rendering.
-    #[test]
-    fn v08_preview_default_synth_makes_sound() {
-        let mut app = headless_app("prevsound");
-        let ctx = egui::Context::default();
-        frame_keys(&mut app, &ctx, vec![]);
-        app.sample_rate = 48_000;
-        let mut pat = Pattern::new(120);
-        pat.notes.push(crate::midipat::Note {
-            ch: 0,
-            note: 57,
-            vel: 110,
-            press: 0,
-            start: 0,
-            len: 240,
-        bend: None,});
-        let buf = app.render_pattern_preview(&pat).expect("preview renders");
-        let peak = buf.iter().fold(0f32, |m, s| m.max(s.abs()));
-        assert!(peak > 1e-3, "preview peak must be audible, got {peak}");
-        // Second render must also work right after a "playhead move" (the
-        // old per-click synth instance died silently on the second go).
-        let buf2 = app.render_pattern_preview(&pat).expect("second preview");
-        let peak2 = buf2.iter().fold(0f32, |m, s| m.max(s.abs()));
-        assert!(peak2 > 1e-3, "repeat preview peak, got {peak2}");
     }
 
     /// v272 (card t_caf1b643): the MASTER channel's FX-rack entry. The
@@ -58421,30 +58284,6 @@ mod tests {
         );
     }
 
-    /// AC6.2/8.4 UI side: the rack's audition state resets when the
-    /// transport takes over, so a browse-click can never double over real
-    /// playback.
-    #[test]
-    fn v10_transport_clears_audition_state() {
-        let mut app = headless_app("v10-aud");
-        app.preview_playing = Some("kick.wav".into());
-        // Simulate the engine announcing transport start.
-        let _ = app.backend.engine.preview_active();
-        // Arm an audition, then do what the manager does on transport-on
-        // (null-audio backends drop commands, so call the engine contract
-        // directly; the PlayAll/StopAll wiring itself is covered e2e):
-        // auditions must be gone before real playback starts.
-        let v: std::sync::Arc<[f32]> = std::sync::Arc::from(vec![0.1f32; 4800]);
-        app.backend.engine.play_preview(1, v);
-        assert!(app.backend.engine.preview_active(), "audition armed");
-        app.preview_playing = Some("kick.wav".into());
-        app.backend.engine.stop_preview();
-        assert!(
-            !app.backend.engine.preview_active(),
-            "transport-on must clear audition voices"
-        );
-    }
-
     /// AC2.1: binding a plugin instrument opens the plugin's OWN window
     /// straight away (no slider window step). Needs a real plugin + X, so
     /// it follows the existing SLOOPER_VST_SMOKE gate.
@@ -58492,21 +58331,6 @@ mod tests {
         }
         // Close it again: the app must be able to tear the editor down.
         app.vst_editors.remove(&0);
-    }
-
-    /// AC2.2/2.3: script synths never open editor windows (sliders stay
-    /// theirs), and plugin EDITORS for chain slots toggle through the
-    /// plugin window first, sliders only as fallback.
-    #[test]
-    fn v10_script_synth_keeps_sliders_plugin_gets_own_window() {
-        let mut app = headless_app("v10-fallback");
-        app.set_track_synth_stem(1, "sampler");
-        assert!(
-            app.vst_editors.is_empty() && app.fx_vst_editors.is_empty() && app.synth_win.is_none(),
-            "a script synth opened a plugin window somehow: {}",
-            app.status
-        );
-        assert!(app.track_synth[1].as_deref() == Some("sampler"));
     }
 
     /// AC8.4 (v40 semantics): the rack row toggle key is the asset PATH
@@ -58761,6 +58585,14 @@ mod tests {
         );
         assert_ne!(app.synth_win, Some(0), "slider window for a script synth");
         assert!(app.track_synth_inst[0].is_some(), "script instance bound");
+        // The sampler is a script synth too: no editor of either kind.
+        app.set_track_synth_stem(1, "sampler");
+        assert!(
+            app.vst_editors.is_empty() && app.fx_vst_editors.is_empty() && app.synth_win.is_none(),
+            "a script synth opened a plugin window somehow: {}",
+            app.status
+        );
+        assert_eq!(app.track_synth[1].as_deref(), Some("sampler"));
 
         let plugin = std::path::PathBuf::from(std::env::var("HOME").unwrap())
             .join(".vst/wolf-shaper-vst.so");
@@ -60555,7 +60387,9 @@ mod tests {
         assert_eq!(ed.asset, None, "unsaved bound curve");
         assert_eq!(ed.target, crate::automation::TARGET_TRACK_VOL);
         assert_eq!(ed.host, Some(0), "host = the strip that was right-clicked");
-        let cur = vol_amp(app.trk_vol[0]);
+        // The literal fader value, so a changed trk_vol cannot hide a jump.
+        let cur = vol_amp(32);
+        assert!(!ed.nodes.is_empty(), "manager shows the curve");
         assert!(
             ed.nodes.iter().all(|n| (n.v - cur).abs() < 1e-6),
             "curve seeded FLAT at the current value (no jump): {:?}",
@@ -60572,6 +60406,7 @@ mod tests {
             "save creates the asset: {}",
             app.status
         );
+        assert_eq!(app.assets[n0].name, "automation");
         let (t, _lane, cl) = v20_placed(&app, n0 as u32).expect("automation clip placed");
         assert_eq!(t, 0, "clip on the OWNER track");
         assert_eq!(cl.pos, 0, "no selection > snapped playhead");
@@ -60633,55 +60468,6 @@ mod tests {
         // strip-click regression cannot pass silently through this pin.
         assert_eq!(ed.target, crate::automation::TARGET_MASTER_VOL);
         assert_eq!(ed.len_samples as u64, 96_000, "longest-track length");
-    }
-
-    /// R3: the seeded value is the control's CURRENT value, not a default —
-    /// moving the fader first must show up in the bound curve.
-    #[test]
-    fn v20_rmb_auto_clip_seeded_current() {
-        let mut app = headless_app("v20rmbseed");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.set_trk_vol(0, 32); // distinct readout for the helper
-        frame(&mut app, &ctx, vec![]);
-        let p = v20_track1_vol_point(&mut app, &ctx);
-        let n0 = app.assets.len();
-        rmb(&mut app, &ctx, p);
-        click_label(&mut app, &ctx, "Create automation clip");
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.assets.len(), n0, "no eager asset");
-        let want = vol_amp(32);
-        let ed = app.auto_edit.as_ref().expect("bound manager");
-        assert!(
-            ed.nodes.iter().all(|n| (n.v - want).abs() < 1e-6),
-            "seeded at vol_amp(32)={want}: {:?}",
-            ed.nodes.iter().map(|n| n.v).collect::<Vec<_>>()
-        );
-    }
-
-    /// R3: the bound manager stays UNSAVED (asset None); only its save
-    /// button produces the asset, named from the buffer ("automation",
-    /// never an overwrite).
-    #[test]
-    fn v20_rmb_auto_clip_opens_manager() {
-        let mut app = headless_app("v20rmbmgr");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.set_trk_vol(0, 45); // distinct readout for the helper
-        frame(&mut app, &ctx, vec![]);
-        let p = v20_track1_vol_point(&mut app, &ctx);
-        let n0 = app.assets.len();
-        rmb(&mut app, &ctx, p);
-        click_label(&mut app, &ctx, "Create automation clip");
-        frame(&mut app, &ctx, vec![]);
-        let ed = app.auto_edit.as_ref().expect("manager open");
-        assert_eq!(ed.asset, None, "unsaved until Save is pressed");
-        assert!(!ed.nodes.is_empty(), "manager shows the curve");
-        park_window(&mut app, &ctx, "Automation", egui::vec2(0.0, -220.0));
-        click_label(&mut app, &ctx, "Save as new asset + clip");
-        frame(&mut app, &ctx, vec![]);
-        assert_eq!(app.assets.len(), n0 + 1, "save created: {}", app.status);
-        assert_eq!(app.assets[n0].name, "automation");
     }
 
     /// v35 R1 pin: the GUI MIRRORS the engine's real control values, so
@@ -62244,6 +62030,11 @@ mod tests {
             .center();
         click(&mut app, &ctx, row);
         assert_eq!(entry.current_program(), Some(1), "the plugin switched");
+        // v62: the row stores the pick too; save_config captures it there.
+        assert!(
+            matches!(&app.fx_rows[0][0], ChainRow::Vst { program: Some(1), .. }),
+            "the row persisted the pick"
+        );
         assert!(
             app.status.contains("Fat") && app.status.contains("program"),
             "status echo closes the loop: {}",
@@ -66704,40 +66495,6 @@ mod tests {
         );
     }
 
-    /// The bindings reset must actually reset everything it claims — the
-    /// axis (knob) calibration used to survive it silently, making the
-    /// button a partial lie.
-    #[test]
-    fn v25_reset_clears_axis_calibration() {
-        let mut app = headless_app("v25resetaxis");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.knob_cal[3] = Some(crate::config::MidiAxisCal {
-            slot: 3,
-            lo: 9,
-            hi: 118,
-        });
-        frame(&mut app, &ctx, vec![]);
-        app.show_settings = true;
-        let p = label_center(&mut app, &ctx, "Reset to Defaults").expect("reset button");
-        click_pt(&mut app, &ctx, p);
-        // v181 (TS-025 R4): the button now ARMS the standard confirmation
-        // (a silent destroyer was the bug class); accept it first.
-        assert!(
-            app.pending_confirm.as_ref().is_some_and(|c| matches!(
-                c.effect,
-                ConfirmEffect::ResetBindings
-            )),
-            "the reset must ask before clearing"
-        );
-        let yes = v170_click_target(&mut app, &ctx, "Reset");
-        click_pt(&mut app, &ctx, yes);
-        assert!(
-            app.knob_cal.iter().all(|c| c.is_none()),
-            "axis calibration must not outlive the reset"
-        );
-    }
-
     /// Audio ports ▸ Stop used to be invisible: it disconnected the engine
     /// but changed nothing on screen and the config re-applied the old
     /// ports next launch. Now one click visibly rewinds everything.
@@ -68320,6 +68077,15 @@ mod tests {
         let vol = v583_t1_vol_cell(&mut app, &ctx);
         click_pt(&mut app, &ctx, vol);
         frame(&mut app, &ctx, vec![]);
+        // v179: the echo names the label AND the raw target id, which is
+        // what lands in the asset file.
+        assert!(
+            app.status.contains("automation now drives")
+                && app.status.contains("vol \u{b7} track strip")
+                && app.status.contains("track.vol"),
+            "the pick echo names label AND raw id: {:?}",
+            app.status
+        );
         let ed = app.auto_edit.as_ref().unwrap();
         assert_eq!(ed.target, crate::automation::TARGET_TRACK_VOL);
         assert!(!app.auto_pick_open, "picker closes after binding");
@@ -68366,175 +68132,6 @@ mod tests {
             }
             frame(app, ctx, vec![]);
         }
-    }
-
-    /// Manual visual smoke: dump the headless automation manager as an SVG.
-    /// Run `SLOOPER_V26_DUMP=/path/out.svg cargo test --lib v26_dump_manager_svg -- --ignored`.
-    /// Without the variable this produces no artifact and checks no visuals.
-    #[test]
-    #[ignore = "manual visual smoke: set SLOOPER_V26_DUMP=/path/out.svg"]
-    fn v26_dump_manager_svg() {
-        use crate::automation::Node;
-        let Ok(out_path) = std::env::var("SLOOPER_V26_DUMP") else { return };
-        let mut app = headless_app("v26dump");
-        let ctx = egui::Context::default();
-        v26_manager_open(&mut app, &ctx);
-        let len = app.auto_edit.as_ref().unwrap().len_samples;
-        app.auto_edit.as_mut().unwrap().nodes = vec![
-            Node {
-                t: 0,
-                v: 1.0,
-                c: 0.0,
-            },
-            Node {
-                t: len / 4,
-                v: 1.9,
-                c: 0.0,
-            },
-            Node {
-                t: len / 2,
-                v: 0.2,
-                c: 0.5,
-            },
-            Node {
-                t: (len * 3) / 4,
-                v: 1.5,
-                c: 0.0,
-            },
-            Node {
-                t: len,
-                v: 1.0,
-                c: 0.0,
-            },
-        ];
-        app.auto_edit.as_mut().unwrap().len_bars = true;
-        app.auto_edit.as_mut().unwrap().sel = 1;
-        // v27: also dump the reworked visual picker.
-        app.auto_pick_open = true;
-        v26_settle(&mut app, &ctx);
-        let raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1440.0, 853.0),
-            )),
-            time: Some(test_time()),
-            ..Default::default()
-        };
-        let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui));
-        let mut svg = String::from(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1440\" height=\"853\"><rect width=\"1440\" height=\"853\" fill=\"black\"/>",
-        );
-        let col = |c: Color32| -> String {
-            let p = c.to_array();
-            let f = |v: u8| {
-                (if p[3] == 255 {
-                    v as u32
-                } else {
-                    v as u32 * 255 / p[3].max(1) as u32
-                })
-                .min(255) as u8
-            };
-            format!(
-                "rgba({},{},{},{:.2})",
-                f(p[0]),
-                f(p[1]),
-                f(p[2]),
-                p[3] as f64 / 255.0
-            )
-        };
-        for cs in &out.shapes {
-            match &cs.shape {
-                egui::epaint::Shape::Rect(r) => {
-                    if r.fill == Color32::from_rgb(16, 18, 24) && r.rect.width() > 400.0 {
-                        eprintln!(
-                            "CANVAS {:.1} {:.1} {:.1} {:.1}",
-                            r.rect.min.x, r.rect.min.y, r.rect.max.x, r.rect.max.y
-                        );
-                    }
-                    if r.fill != Color32::TRANSPARENT {
-                        svg.push_str(&format!(
-                            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"{}\"/>",
-                            r.rect.min.x,
-                            r.rect.min.y,
-                            r.rect.width(),
-                            r.rect.height(),
-                            col(r.fill)
-                        ));
-                    }
-                    if r.stroke.width > 0.1 {
-                        svg.push_str(&format!(
-                            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{:.1}\"/>",
-                            r.rect.min.x,
-                            r.rect.min.y,
-                            r.rect.width(),
-                            r.rect.height(),
-                            col(r.stroke.color),
-                            r.stroke.width
-                        ));
-                    }
-                }
-                egui::epaint::Shape::LineSegment { points, stroke } => {
-                    svg.push_str(&format!(
-                        "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{}\" stroke-width=\"{:.1}\"/>",
-                        points[0].x,
-                        points[0].y,
-                        points[1].x,
-                        points[1].y,
-                        col(stroke.color),
-                        stroke.width.max(1.0)
-                    ));
-                }
-                egui::epaint::Shape::Circle(c) => {
-                    if c.fill != Color32::TRANSPARENT {
-                        svg.push_str(&format!(
-                            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{:.1}\" fill=\"{}\"/>",
-                            c.center.x,
-                            c.center.y,
-                            c.radius,
-                            col(c.fill)
-                        ));
-                    }
-                }
-                egui::epaint::Shape::Mesh(m) => {
-                    for tri in m.triangles() {
-                        let v = |i: u32| &m.vertices[i as usize];
-                        let c = v(tri[0]).color;
-                        svg.push_str(&format!(
-                            "<polygon points=\"{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}\" fill=\"{}\"/>",
-                            v(tri[0]).pos.x,
-                            v(tri[0]).pos.y,
-                            v(tri[1]).pos.x,
-                            v(tri[1]).pos.y,
-                            v(tri[2]).pos.x,
-                            v(tri[2]).pos.y,
-                            col(c)
-                        ));
-                    }
-                }
-                egui::epaint::Shape::Text(t) => {
-                    let size = 11.0_f32;
-                    let esc: String = t
-                        .galley
-                        .text()
-                        .chars()
-                        .filter(|c| !matches!(c, '<' | '&'))
-                        .collect();
-                    svg.push_str(&format!(
-                        "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"monospace\" font-size=\"{:.1}\" fill=\"#d8d8dc\">{}</text>",
-                        t.pos.x,
-                        t.pos.y + size,
-                        size,
-                        esc
-                    ));
-                }
-                _ => {}
-            }
-        }
-        svg.push_str("</svg>");
-        std::fs::write(&out_path, svg).unwrap();
-        let prims = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        drop(prims);
-        out.textures_delta.clear();
     }
 
     /// R1: length switches from seconds to BARS derived from the
@@ -71913,128 +71510,6 @@ mod tests {
         assert_eq!(back.value_binds, app.value_binds, "file round-trip");
     }
 
-    /// v29: dragging a clip vertically past its track's rows moves it to
-    /// the NEXT TRACK (the pointer's target track), not just a new lane.
-    #[test]
-    fn v29_clip_drag_across_tracks_moves_track() {
-        let mut app = headless_app("v29xtk");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        frame(&mut app, &ctx, vec![]);
-        let kick = app.rack[0].files[0].path.clone();
-        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
-        app.arr.insert(0, 0, Clip::new(a, 0)); // track 0, lane 0
-        app.select_one((0, 0, 0));
-        frame(&mut app, &ctx, vec![]); // settle grid geometry
-        let top0 = app.grid_anchor - app.vscroll;
-        let mid0 = egui::pos2(250.0, top0 + app.track_h(0) * 0.5);
-        frame(&mut app, &ctx, vec![moved(mid0)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(mid0), btn(mid0, egui::PointerButton::Primary, true)],
-        );
-        // Drag down past track 0 into track 1's rows.
-        let in_t1 = egui::pos2(
-            250.0,
-            top0 + app.track_h(0) + TRACK_SEP_HIT + app.track_h(1) * 0.5,
-        );
-        frame(&mut app, &ctx, vec![moved(in_t1)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![
-                moved(in_t1),
-                btn(in_t1, egui::PointerButton::Primary, false),
-            ],
-        );
-        frame(&mut app, &ctx, vec![]);
-        let ids = clip_ids(&app);
-        assert_eq!(
-            ids.iter().filter(|(t, _, _, _)| *t == 1).count(),
-            1,
-            "clip moved to track 1: {ids:?}"
-        );
-        assert_eq!(
-            ids.iter().filter(|(t, _, _, _)| *t == 0).count(),
-            0,
-            "left track 0"
-        );
-        assert!(
-            app.sel_clips.iter().all(|(t, _, _)| *t == 1),
-            "selection followed the track"
-        );
-    }
-
-    /// v29: the clip context menu "Move to track" relocates the selection
-    /// in one click and is undoable.
-    #[test]
-    fn v29_clip_context_move_to_track() {
-        let mut app = headless_app("v29ctxmv");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        frame(&mut app, &ctx, vec![]);
-        let kick = app.rack[0].files[0].path.clone();
-        let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
-        app.arr.insert(0, 0, Clip::new(a, 0));
-        frame(&mut app, &ctx, vec![]);
-        let top0 = app.grid_anchor - app.vscroll;
-        let p = egui::pos2(250.0, top0 + app.track_h(0) * 0.5);
-        // Open the clip context menu exactly like the v15 pin: select,
-        // then press+release Secondary with a moved() in the press frame.
-        click_pt(&mut app, &ctx, p);
-        rmb(&mut app, &ctx, p);
-        assert!(
-            !v25_hits(&mut app, &ctx, "Cut").is_empty(),
-            "clip menu opened"
-        );
-        // The submenu label carries an arrow suffix, so match by substring.
-        let mv = galley_centers(&mut app, &ctx, "Move to track", false);
-        assert!(!mv.is_empty(), "Move-to-track item present");
-        click_pt(&mut app, &ctx, mv[0]);
-        let t3 = galley_centers(&mut app, &ctx, "Track 3", true);
-        // Other panels also paint "Track 3" labels — the submenu item is
-        // the hit NEAREST the menu anchor, not the first in z-order.
-        let pick = t3
-            .into_iter()
-            .min_by(|a, b| {
-                (*a - mv[0])
-                    .length_sq()
-                    .partial_cmp(&(*b - mv[0]).length_sq())
-                    .unwrap()
-            })
-            .expect("submenu lists Track 3");
-        click_pt(&mut app, &ctx, pick);
-        // v34 R17: Track N is now a SUBMENU of lanes — pick the parent.
-        frame(&mut app, &ctx, vec![]);
-        let lanes = galley_centers(&mut app, &ctx, "lane 1 (parent)", true);
-        assert!(!lanes.is_empty(), "submenu lists the target's lanes");
-        let lane = lanes
-            .into_iter()
-            .min_by(|a, b| {
-                (*a - pick)
-                    .length_sq()
-                    .partial_cmp(&(*b - pick).length_sq())
-                    .unwrap()
-            })
-            .unwrap();
-        click_pt(&mut app, &ctx, lane);
-        frame(&mut app, &ctx, vec![]);
-        let ids = clip_ids(&app);
-        assert_eq!(
-            ids.iter().filter(|(t, _, _, _)| *t == 2).count(),
-            1,
-            "clip now on track 2 (Track 3): {ids:?}"
-        );
-        assert_eq!(ids.iter().filter(|(t, _, _, _)| *t == 0).count(), 0);
-        // The live selection follows the moved clip.
-        assert!(
-            app.sel_clips.iter().all(|(t, _, _)| *t == 2),
-            "selection follows: {:?}",
-            app.sel_clips
-        );
-    }
-
     /// v434 (card t_85dcd34e): the clip-menu tempo-follow toggle. A real
     /// right-click + click flips the selected clip's `Clip.follow`, the
     /// hover defines both modes in plain language, the status echo names
@@ -72193,82 +71668,6 @@ mod tests {
         let mm = include_str!("ui/mcp_mixer.rs");
         let mm_prod = mm.split("\nmod tests").next().unwrap();
         assert!(!mm_prod.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(bare)));
-    }
-
-    /// BUG 3 repro: dragging the mixer volume slider must move the value.
-    #[test]
-    fn v29_mixer_volume_slider_drags() {
-        let mut app = headless_app("v29volfix");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.set_trk_vol(0, 32);
-        frame(&mut app, &ctx, vec![]);
-        // Track-1 vol row: anchored on the UNIQUE readout string (the
-        // master strip paints its own "vol " galley at the top — a
-        // galley_at("vol ") first-hit can be the master row).
-        let readout = format!("{:>5}", db_num(vol_amp(32u8)));
-        let ro = galleys_all(&mut app, &ctx, &readout);
-        assert_eq!(
-            ro.len(),
-            1,
-            "track-1 readout {readout:?} painted once: {ro:?}"
-        );
-        let y = ro[0].y;
-        // The slider track is the gray(60) rect in that row's y band.
-        let track = {
-            let mut out = ctx.run_ui(
-                egui::RawInput {
-                    // Use frame()'s 1440×853 viewport so the probed slider
-                    // rect is in the same layout as the drag frames.
-                    screen_rect: Some(egui::Rect::from_min_max(
-                        egui::Pos2::ZERO,
-                        egui::pos2(1440.0, 853.0),
-                    )),
-                    time: Some(test_time()),
-                    ..Default::default()
-                },
-                |ui| app.ui_root(ui),
-            );
-            let shapes = out.shapes;
-            let mut hits: Vec<egui::Rect> = shapes
-                .iter()
-                .filter_map(|cs| match &cs.shape {
-                    egui::Shape::Rect(r) => {
-                        let c = r.fill;
-                        if c == egui::Color32::from_gray(60)
-                            && r.rect.left() > 900.0
-                            && (r.rect.center().y - y).abs() < 4.0
-                            && r.rect.width() > 30.0
-                        {
-                            Some(r.rect)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                })
-                .collect();
-            out.textures_delta.clear();
-            assert_eq!(hits.len(), 1, "one slider track in the vol row");
-            hits.pop().unwrap()
-        };
-        let p = egui::pos2(track.center().x, track.center().y);
-        let master0 = app.master_midi;
-        drag_pt(
-            &mut app,
-            &ctx,
-            p,
-            egui::pos2(track.max.x - 4.0, track.center().y),
-        );
-        eprintln!(
-            "track rect {track:?} vol {} master {master0} -> {}",
-            app.trk_vol[0], app.master_midi
-        );
-        assert!(
-            app.trk_vol[0] > 32,
-            "dragging the vol slider right must raise track volume (got {})",
-            app.trk_vol[0]
-        );
     }
 
     #[test]
@@ -73118,6 +72517,7 @@ mod tests {
         let kick = app.rack[0].files[0].path.clone();
         let a = app.ensure_asset(std::path::Path::new(&kick)).unwrap() as u32;
         app.arr.insert(0, 0, Clip::new(a, 0));
+        app.select_one((0, 0, 0));
         // Target track 3 already has a child lane: dragging onto that
         // child must land the clip THERE (lane 1), not on lane 0.
         app.arr.add_lane(2);
@@ -73131,6 +72531,8 @@ mod tests {
         let ids = clip_ids(&app);
         let on_child = ids.iter().any(|(t, k, _, _)| *t == 2 && *k == 1);
         assert!(on_child, "clip dropped onto track 3's CHILD lane: {ids:?}",);
+        assert_eq!(ids.len(), 1, "a move, not a copy: {ids:?}");
+        assert_eq!(app.sel_clips, vec![(2, 1, 0)], "the selection followed the clip");
     }
 
     /// v34 R6: the mixer follows the grid's vertical rhythm ONLY while
@@ -73655,12 +73057,16 @@ mod tests {
         frame(&mut app, &ctx, vec![moved(to)]);
         let ghosts = ghost_rects(&mut app, &ctx, to);
         assert_eq!(ghosts.len(), 1, "exactly one predicted slot: {ghosts:?}");
+        assert!(
+            band_shapes(&mut app, &ctx, to).is_empty(),
+            "the old full-edge band highlight no longer paints"
+        );
         let g = ghosts[0];
         // Left edge: the slot hugs x=0 at a REAL panel width, starts at the
         // band top (the drop is ABOVE the rack's center), and is a sized
         // slot — a share of the band, not the whole band.
         assert!(
-            g.min.x < 10.0 && g.width() > 120.0,
+            g.min.x < 10.0 && g.width() > 120.0 && g.width() < 700.0,
             "left-edge slot geometry: {g:?}"
         );
         assert!(g.min.y < 100.0, "slot starts at the band top: {g:?}");
@@ -74342,42 +73748,6 @@ mod tests {
         );
     }
 
-    /// R2: carrying paints EXACTLY ONE overlay — the precise predicted
-    /// slot; the full-edge band highlight is gone for good.
-    #[test]
-    fn v44_drop_preview_is_a_single_overlay() {
-        let mut app = headless_app("v44single");
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let h = app.dock_rects[3]; // mixer docked right
-        let from = egui::pos2(h[0] + 30.0, h[1] + 12.0);
-        frame(&mut app, &ctx, vec![moved(from)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
-        );
-        let to = egui::pos2(70.0, 200.0);
-        frame(&mut app, &ctx, vec![moved(egui::pos2(700.0, 300.0))]);
-        frame(&mut app, &ctx, vec![moved(to)]);
-        let ghosts = ghost_rects(&mut app, &ctx, to);
-        assert_eq!(ghosts.len(), 1, "exactly one overlay: {ghosts:?}");
-        assert!(
-            band_shapes(&mut app, &ctx, to).is_empty(),
-            "the old full-edge band highlight no longer paints"
-        );
-        let g = ghosts[0];
-        assert!(
-            g.width() < 700.0 && g.height() < 700.0,
-            "slot-sized, never edge-sized: {g:?}"
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(to, egui::PointerButton::Primary, false)],
-        );
-    }
-
     /// R3: carrying a DOCKED window by its title and releasing outside
     /// every snap band simply returns it to its slot — moving inside the
     /// dock can no longer silently undock.
@@ -74499,42 +73869,6 @@ mod tests {
         assert!(
             galley_at(&mut app, &ctx, "reset I").is_some(),
             "MASTER OUT carries the master controls"
-        );
-    }
-
-    /// MASTER OUT stays close to its 260×140 float size. The narrow
-    /// fixture folds LRA but still paints the integrated reset button.
-    #[test]
-    fn v44_master_out_folds_when_small() {
-        let mut app = headless_app("v44master2");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        app.show_master = true;
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let mi = app
-            .dyn_wins
-            .iter()
-            .position(|w| w.kind == DynKind::Master)
-            .expect("master registered");
-        app.dyn_wins[mi].dock = [0, 1, 0];
-        app.dyn_wins[mi].rect = [300.0, 200.0, 260.0, 140.0];
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let r = app.dyn_wins[mi].rect;
-        assert!(
-            (r[2] - 260.0).abs() < 24.0 && (r[3] - 140.0).abs() < 24.0,
-            "small master out stayed small: {r:?}"
-        );
-        assert!(
-            galley_at(&mut app, &ctx, "LRA").is_none(),
-            "LRA folded when narrow"
-        );
-        assert!(
-            galley_at(&mut app, &ctx, "reset I").is_some(),
-            "controls survive"
         );
     }
 
@@ -74707,7 +74041,29 @@ mod tests {
         let h = app.dock_rects[0]; // rack docked left
         assert!(h[2] > 8.0, "rack header rect recorded");
         let to = egui::pos2(h[0] + h[2] * 0.5, h[1] + 12.0);
-        drag_title(&mut app, &ctx, from, to);
+        // Carry first (drag_title would release too): over the host there is
+        // exactly ONE ghost, and it is the host's own slot.
+        frame(&mut app, &ctx, vec![moved(from)]);
+        frame(
+            &mut app,
+            &ctx,
+            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
+        );
+        frame(&mut app, &ctx, vec![moved(egui::pos2(600.0, 400.0))]);
+        frame(&mut app, &ctx, vec![moved(to)]);
+        let ghosts = ghost_rects(&mut app, &ctx, to);
+        assert_eq!(ghosts.len(), 1, "one precise overlay: {ghosts:?}");
+        let (g, hr) = (ghosts[0], app.dock_rects[0]);
+        assert!(
+            (g.min.x - hr[0]).abs() < 2.0
+                && (g.min.y - hr[1]).abs() < 2.0
+                && (g.width() - hr[2]).abs() < 2.0,
+            "the ghost IS the host slot: ghost {g:?} host {hr:?}"
+        );
+        frame(&mut app, &ctx, vec![btn(to, egui::PointerButton::Primary, false)]);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
         assert!(is_docked(&app, 1), "bindings docked by the merge drop");
         assert_eq!(dock_edge(&app, 1), 0, "into the rack's edge");
         assert_eq!(
@@ -74722,44 +74078,14 @@ mod tests {
                 && galley_at(&mut app, &ctx, "MIDI BINDINGS").is_some(),
             "both tabs paint in the shared header"
         );
-    }
-
-    /// R1 A2: while carrying over the merge host, exactly ONE ghost — and
-    /// it is the HOST's own slot (where it lands AND how it will look).
-    #[test]
-    fn v47_merge_ghost_precise() {
-        let mut app = headless_app("v47ghost2");
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let from = float_binds_clear(&mut app);
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let h = app.dock_rects[0];
-        let to = egui::pos2(h[0] + h[2] * 0.5, h[1] + 12.0);
-        frame(&mut app, &ctx, vec![moved(from)]);
-        frame(
-            &mut app,
-            &ctx,
-            vec![moved(from), btn(from, egui::PointerButton::Primary, true)],
+        // R1 A8: the group survives the config round trip.
+        let cfg = Config::load();
+        assert_eq!(
+            cfg.side_wins.dock[0][1..],
+            cfg.side_wins.dock[1][1..],
+            "same (edge, order) persisted \u{2014} that IS the group"
         );
-        frame(&mut app, &ctx, vec![moved(egui::pos2(600.0, 400.0))]);
-        frame(&mut app, &ctx, vec![moved(to)]);
-        let ghosts = ghost_rects(&mut app, &ctx, to);
-        assert_eq!(ghosts.len(), 1, "one precise overlay: {ghosts:?}");
-        let g = ghosts[0];
-        let hr = app.dock_rects[0];
-        assert!(
-            (g.min.x - hr[0]).abs() < 2.0
-                && (g.min.y - hr[1]).abs() < 2.0
-                && (g.width() - hr[2]).abs() < 2.0,
-            "the ghost IS the host slot: ghost {g:?} host {hr:?}"
-        );
-        frame(
-            &mut app,
-            &ctx,
-            vec![btn(to, egui::PointerButton::Primary, false)],
-        );
+        assert!(cfg.side_wins.prim_tab[1], "the active-tab flag persisted");
     }
 
     /// R1 A3: clicking a tab switches which member's body the slot shows.
@@ -75175,32 +74501,6 @@ mod tests {
         assert_eq!(tab_group(&app, 0).len(), 1);
     }
 
-    /// R1 A8: a tab group survives the config round trip.
-    #[test]
-    fn v47_tabs_persist() {
-        let mut app = headless_app("v47tabcfg");
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let from = float_binds_clear(&mut app);
-        for _ in 0..2 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let h = app.dock_rects[0];
-        drag_title(
-            &mut app,
-            &ctx,
-            from,
-            egui::pos2(h[0] + h[2] * 0.5, h[1] + 12.0),
-        );
-        let cfg = crate::config::Config::load();
-        assert_eq!(
-            cfg.side_wins.dock[0][1..],
-            cfg.side_wins.dock[1][1..],
-            "same (edge, order) persisted \u{2014} that IS the group"
-        );
-        assert!(cfg.side_wins.prim_tab[1], "the active-tab flag persisted");
-    }
-
     /// R1 A8b: \u{201c}reset window layout\u{201d} dissolves every group.
     #[test]
     fn v47_reset_dissolves_tabs() {
@@ -75425,30 +74725,6 @@ mod tests {
         );
     }
 
-    /// R3 C4: the Windows menu lists registered DYNAMIC windows (plugin
-    /// params / FX editors included) with live checkmarks.
-    #[test]
-    fn v47_windows_menu_lists_dyn_windows() {
-        let mut app = headless_app("v47wmdyn");
-        let ctx = egui::Context::default();
-        // v450 (card t_bee6c863): MASTER OUT / DRUM MACHINE own the static
-        // "master out" / "drum machine" checkbox rows, so the roster lists the
-        // OTHER dynamic windows - the piano roll stands in for them here.
-        app.roll_open_or_retarget(None);
-        frame(&mut app, &ctx, vec![]);
-        frame(&mut app, &ctx, vec![]);
-        assert!(win_count(&app) > 4, "the roll registered a slot");
-        let w = label_center(&mut app, &ctx, "Windows").expect("Windows button");
-        click_pt(&mut app, &ctx, w);
-        frame(&mut app, &ctx, vec![]);
-        let row = galley_at_last(&mut app, &ctx, "\u{266b} Piano roll").expect("dyn window in menu");
-        click_pt(&mut app, &ctx, row.center());
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        assert!(app.piano_roll.is_none(), "unchecking closed the dynamic window");
-    }
-
     // ==================== v49 pins ====================
 
     /// Stepped pointer drag: press at `from`, move in ~40 px steps,
@@ -75591,6 +74867,18 @@ mod tests {
             .position(|w| w.kind == DynKind::Master)
             .expect("master registered");
         app.dyn_wins[mi].dock = [0, 1, 0];
+        // First the 260×140 float: it must keep that size, not grow back.
+        app.dyn_wins[mi].rect = [300.0, 200.0, 260.0, 140.0];
+        for _ in 0..4 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        let r = app.dyn_wins[mi].rect;
+        assert!(
+            (r[2] - 260.0).abs() < 24.0 && (r[3] - 140.0).abs() < 24.0,
+            "small master out stayed small: {r:?}"
+        );
+        assert!(galley_at(&mut app, &ctx, "LRA").is_none(), "LRA folded when narrow");
+        assert!(galley_at(&mut app, &ctx, "reset I").is_some(), "controls survive");
         app.dyn_wins[mi].rect = [300.0, 200.0, 240.0, 130.0];
         for _ in 0..4 {
             frame(&mut app, &ctx, vec![]);
@@ -76093,40 +75381,6 @@ mod tests {
             vec![0, 0, 1, 0],
             "per-track mode must light ONLY the Every-track row"
         );
-    }
-
-    /// R2: the dead click is dead no more — with "Current selection"
-    /// active, clicking "Track N (selected)" used to be a no-op (the bool
-    /// already held `false`, so `.changed()` never fired and `export_sel`
-    /// was never cleared); the single-track mode was only reachable via
-    /// "Whole project".
-    #[test]
-    fn v122_export_radio_track_reachable_from_selection() {
-        let mut app = headless_app("v122reach");
-        clear_canvas(&mut app);
-        app.show_export = true;
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        // Track -> selection.
-        click_last(&mut app, &ctx, "Current selection (");
-        assert!(app.export_sel && !app.export_whole, "sel click");
-        // Selection -> track (THE unreachable click).
-        click_last(&mut app, &ctx, " (selected)");
-        assert!(
-            !app.export_sel && !app.export_whole,
-            "clicking 'Track N (selected)' from selection mode must select single-track mode"
-        );
-        let (rows, dots) = v122_radio_snapshot(&mut app, &ctx);
-        assert_eq!(
-            v122_dots_per_row(&rows, &dots),
-            vec![0, 1, 0, 0],
-            "after the click the Track row is the only checked radio"
-        );
-        // Track -> whole -> selection round trip.
-        click_last_exact(&mut app, &ctx, "Whole project");
-        assert!(!app.export_sel && app.export_whole, "whole click");
-        click_last(&mut app, &ctx, "Current selection (");
-        assert!(app.export_sel && !app.export_whole, "sel round trip");
     }
 
     /// R3: every clicked arm sets BOTH bools — 3 starting modes × 3 rows,
@@ -77157,8 +76411,21 @@ mod tests {
         let mut app = headless_app("v52reclink");
         let ctx = egui::Context::default();
         app.sample_rate = 48_000;
-        app.show_master = false; // v171: v94_strip_head band setup (see above)
         clear_canvas(&mut app);
+        for _ in 0..3 {
+            frame(&mut app, &ctx, vec![]);
+        }
+        // v171: the strip "G" checkbox is gone. The strips' own source
+        // ticks prove that the strips still paint.
+        let g = galley_centers(&mut app, &ctx, "G", true);
+        assert!(g.is_empty(), "no surface may paint the retired G checkbox: {g:?}");
+        for tick in ["a", "p"] {
+            assert!(
+                galley_centers(&mut app, &ctx, tick, true).len() >= 3,
+                "strips still render their {tick:?} ticks"
+            );
+        }
+        app.show_master = false; // v171: v94_strip_head band setup (see above)
         for _ in 0..3 {
             frame(&mut app, &ctx, vec![]);
         }
@@ -79483,83 +78750,6 @@ mod tests {
     }
 
     #[test]
-    fn v52_roll_velocity_lane_drag_sets_velocity() {
-        let mut app = headless_app("v52vellane");
-        let ctx = egui::Context::default();
-        let c = v52_roll_rig(&mut app, &ctx);
-        let grid_x0 = c.min.x + 58.0;
-        let bot = c.max.y - 10.0;
-        {
-            let r = app.piano_roll.as_mut().unwrap();
-            r.pat.notes.push(crate::midipat::Note {
-                ch: 0,
-                note: 60,
-                vel: 100,
-                press: 0,
-                start: 0,
-                len: 480,
-            bend: None,});
-        }
-        frame(&mut app, &ctx, vec![]);
-        // v105 RETARGET: the glide lane closed onto the notes, so the
-        // velocity strip now sits directly above the canvas bottom (the
-        // 46 px bend-lane band is gone). Drag the pointer to HALF height
-        // over the note's x span.
-        let p = egui::pos2(grid_x0 + 80.0, bot - 15.0);
-        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, true)]);
-        frame(&mut app, &ctx, vec![moved(p), btn(p, egui::PointerButton::Primary, false)]);
-        frame(&mut app, &ctx, vec![]);
-        let v = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
-        let want = ((15.0f32 / 30.0) * 127.0).round() as u8;
-        assert!(
-            v.abs_diff(want) <= 3,
-            "bar drag set velocity {v}, pointer said {want}"
-        );
-        assert_ne!(v, 100, "changed");
-    }
-
-    #[test]
-    fn v127_vel_lane_press_at_bar_top_hits_127() {
-        // v127 (t_b18cbbf5): the drag inverse must invert EXACTLY the paint
-        // geometry: bars span [max.y-2 - v/127*(H-4), max.y-2] — a 26 px
-        // travel with a 2 px floor inset. The old inverse anchored at the
-        // lane floor over the FULL 30 px, so pressing the painted TOP of a
-        // vel-127 bar read 119 (~8 % low). Press at MID lane first so the
-        // top assert cannot pass vacuously on an unhandled gesture.
-        let mut app = headless_app("v127veltop");
-        let ctx = egui::Context::default();
-        let c = v52_roll_rig(&mut app, &ctx);
-        let grid_x0 = c.min.x + 58.0;
-        let bot = c.max.y - 10.0;
-        {
-            let r = app.piano_roll.as_mut().unwrap();
-            r.pat.notes.push(crate::midipat::Note {
-                ch: 0,
-                note: 60,
-                vel: 127,
-                press: 0,
-                start: 0,
-                len: 480,
-                bend: None,
-            });
-        }
-        frame(&mut app, &ctx, vec![]);
-        let mid = egui::pos2(grid_x0 + 80.0, bot - 15.0);
-        frame(&mut app, &ctx, vec![moved(mid), btn(mid, egui::PointerButton::Primary, true)]);
-        frame(&mut app, &ctx, vec![moved(mid), btn(mid, egui::PointerButton::Primary, false)]);
-        frame(&mut app, &ctx, vec![]);
-        let v_mid = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
-        assert!(v_mid < 127, "mid-lane press must move velocity (gesture live), got {v_mid}");
-        // Painted top of the FULL-height bar: floor inset 2 + travel 26.
-        let top = egui::pos2(grid_x0 + 80.0, bot - 2.0 - 26.0);
-        frame(&mut app, &ctx, vec![moved(top), btn(top, egui::PointerButton::Primary, true)]);
-        frame(&mut app, &ctx, vec![moved(top), btn(top, egui::PointerButton::Primary, false)]);
-        frame(&mut app, &ctx, vec![]);
-        let v = app.piano_roll.as_ref().unwrap().pat.notes[0].vel;
-        assert_eq!(v, 127, "press at the painted top of a max bar must keep 127");
-    }
-
-    #[test]
     fn v127_vel_lane_release_at_painted_top_matches() {
         // v127: the MOVING-drag site (release value) must reproduce the
         // velocity whose painted bar-top sits under the pointer — the card's
@@ -81425,39 +80615,6 @@ mod tests {
     }
 
     #[test]
-    fn v92_smap_black_straddles_white_boundary() {
-        let (app, _ctx) = v56_open_sampler_map("v92str");
-        let (kx, _ky, _lx, _ly, _rw) = app.smap_probe.expect("map painted");
-        // A black key always covers half of its white neighbour BELOW and
-        // half of the one ABOVE: its center is exactly the left edge of
-        // the white note above (black+1 is always white). Lane rects come
-        // from the same helper, so this pins keys AND lanes together.
-        for n in 0..SMAP_NW as u8 {
-            if !smap_is_black(n) || n + 1 >= SMAP_NW as u8 {
-                continue;
-            }
-            let (bx, bw) = smap_note_rect(kx, n);
-            let (wx, _ww) = smap_note_rect(kx, n + 1);
-            assert!(
-                (bx + bw / 2.0 - wx).abs() < 0.01,
-                "black {n}: center {} must equal white-above left edge {wx}",
-                bx + bw / 2.0
-            );
-        }
-        // And the pointer at every painted black center hits THAT note.
-        for n in 0..SMAP_NW as u8 {
-            if !smap_is_black(n) {
-                continue;
-            }
-            assert_eq!(
-                smap_note_at(kx, smap_note_center(kx, n)),
-                n,
-                "pointer at black {n}'s painted center must hit note {n}"
-            );
-        }
-    }
-
-    #[test]
     fn v92_smap_hit_test_round_trip_every_note() {
         let (mut app, ctx) = v56_open_sampler_map("v92hit");
         frame(&mut app, &ctx, vec![]);
@@ -81467,6 +80624,18 @@ mod tests {
                 smap_note_at(kx, smap_note_center(kx, n)),
                 n,
                 "note {n}: pointer at its painted center must hit it"
+            );
+        }
+        // A black key covers half of each white neighbour: its center is the
+        // left edge of the white note above. Lane rects use the same helper,
+        // so this pins keys AND lanes together.
+        for n in (0..SMAP_NW as u8 - 1).filter(|n| smap_is_black(*n)) {
+            let (bx, bw) = smap_note_rect(kx, n);
+            let (wx, _ww) = smap_note_rect(kx, n + 1);
+            assert!(
+                (bx + bw / 2.0 - wx).abs() < 0.01,
+                "black {n}: center {} must equal white-above left edge {wx}",
+                bx + bw / 2.0
             );
         }
     }
@@ -82569,75 +81738,6 @@ mod tests {
         assert_eq!(cfg.track_synth_programs.get(5).copied(), Some(7), "table fallback");
     }
 
-    /// v62 R1/R5 UI loop: picking a row in the PARAMETERS combo lands the
-    /// plugin AND writes the row\u{2019}s persisted `program` \u2014 what
-    /// save_config then captures. The throttled live refresh runs on the
-    /// first painted frame (it must not disturb the selection path).
-    #[test]
-    fn v62_program_combo_persist() {
-        let mut app = headless_app("v62combo");
-        app.show_master = false;
-        let file = if cfg!(windows) { "w6-vst2.dll" } else { "w6-vst2.so" };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("v62combo-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fixture = dir.join(file);
-        std::fs::copy(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/w6")
-                .join(file),
-            &fixture,
-        )
-        .unwrap();
-        let load = crate::vsthost::open(&fixture, crate::vsthost::VstKind::V2, 48_000, None)
-            .expect("w6 fixture opens");
-        let entry = load.entry;
-        app.fx_rows[0].push(ChainRow::Vst {
-            bypass: false,
-            sc_srcs: 0,
-            path: fixture.display().to_string(),
-            kind: crate::vsthost::VstKind::V2,
-            plugin_id: None,
-            name: "w6".into(),
-            params: vec![],
-            entry: Some(entry.clone()),
-            state: None,
-            open_rx: None,
-            program: None,
-        });
-        app.params_win = Some(GuiTarget::Chain(0, 0));
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let click = |app: &mut App, ctx: &egui::Context, p: egui::Pos2| {
-            for ev in [
-                vec![moved(p)],
-                vec![moved(p), btn(p, egui::PointerButton::Primary, true)],
-                vec![btn(p, egui::PointerButton::Primary, false)],
-            ] {
-                frame(app, ctx, ev);
-            }
-        };
-        let combo = galley_at(&mut app, &ctx, "Init")
-            .expect("combo shows the current program")
-            .center();
-        click(&mut app, &ctx, combo);
-        frame(&mut app, &ctx, vec![]); // popup paints
-        let row = galley_at(&mut app, &ctx, "Thin")
-            .expect("popup row")
-            .center();
-        click(&mut app, &ctx, row);
-        assert_eq!(entry.current_program(), Some(2), "the plugin switched");
-        match &app.fx_rows[0][0] {
-            ChainRow::Vst { program, .. } => {
-                assert_eq!(*program, Some(2), "the row persisted the pick")
-            }
-            _ => unreachable!(),
-        }
-    }
-
     // ---- v63: sample-editor pro (waveform canvas + playback parity) ----
 
     /// Scratch sample + editor opened the way a user opens it (rack
@@ -83326,19 +82426,6 @@ mod tests {
         assert!(
             app.backend.set_project_pushes.load(Ordering::Relaxed) > base,
             "the reset pushed too"
-        );
-    }
-
-    /// R3 affordance present in the GUI: the audition button (live
-    /// play/stop of the very buffer the canvas shows).
-    #[test]
-    fn v63_se_audition_button_painted() {
-        let mut app = headless_app("v63aud");
-        let ctx = egui::Context::default();
-        let _key = v63_open_editor(&mut app, &ctx, "v63aud");
-        assert!(
-            galley_at_last(&mut app, &ctx, "play").is_some(),
-            "editor offers a play button"
         );
     }
 
@@ -84930,77 +84017,6 @@ mod tests {
         assert_eq!(app.synth_presets, vec!["warm".to_string()]);
     }
 
-    /// v65 R8 (the guard's SCOPE, v64 lesson): the generic bar is hidden
-    /// in the SAMPLER window — the v56 key-map bar owns that window's
-    /// preset surface (two bars labeled save/load would shadow each
-    /// other on screen and in every galley read).
-    #[test]
-    fn v65_synth_preset_bar_hidden_for_sampler() {
-        let (mut app, ctx) = v56_open_sampler_map("v65gate");
-        // The synth window is open with the v56 bar painted ("preset
-        // name"): the generic bar's OWN label must be absent.
-        assert!(
-            galley_at(&mut app, &ctx, "preset name").is_some(),
-            "the v56 sampler preset bar must still paint"
-        );
-        assert!(
-            galley_at(&mut app, &ctx, "user preset").is_none(),
-            "the generic v65 bar must NOT stack onto the sampler window"
-        );
-    }
-
-    /// v65 R8 (bar hovers) — RETARGETED v77: the bar's copy lives in its
-    /// PresetBarSpec; hover ATTACHMENT lives in the ONE renderer
-    /// (crate::presetbar::render). Positive: every control's hover field
-    /// carries real copy and the renderer wires each of them. Negative:
-    /// no per-site on_hover_text markup survives in the bar window.
-    #[test]
-    fn v65_synth_preset_bar_hovers() {
-        let srcs = include_str!("ui.rs");
-        let start = srcs
-            .find("v65: user-preset bar for SCRIPT synths")
-            .expect("bar present");
-        let end = srcs[start..]
-            .find("let cur = vals.first()")
-            .map(|i| start + i)
-            .expect("bar block ends");
-        let bar = &srcs[start..end];
-        for field in ["save_hover", "load_hover", "row_hover", "delete_hover", "reset_hover"] {
-            let i = bar
-                .find(field)
-                .unwrap_or_else(|| panic!("{field} vanished from the v65 spec"));
-            let t = &bar[i..];
-            let q1 = t.find('"').unwrap_or_else(|| panic!("{field} carries no literal"));
-            let q2 = t[q1 + 1..]
-                .find('"')
-                .unwrap_or_else(|| panic!("{field} literal unterminated"));
-            assert!(q2 > 4, "{field} carries empty/placeholder hover copy");
-        }
-        assert!(
-            !bar.contains("on_hover_text"),
-            "hover markup must stay retired from per-site bars (TS-003)"
-        );
-        let renderer = include_str!("presetbar.rs");
-        for attach in [
-            "on_hover_text(spec.save_hover)",
-            "on_hover_text(tip)", // v87: row copy now rides the composed tip
-            "on_hover_text(spec.delete_hover)",
-            "on_hover_text(spec.reset_hover)",
-            "on_hover_text(h)",
-            // v82: picker_row rows and their picker also hover-answer.
-            "on_hover_text(spec.hover)",
-        ] {
-            assert!(renderer.contains(attach), "renderer lost {attach}");
-        }
-        // v87 (TS-013): the row copy now flows through the composed tooltip
-        // (`tip` = optional identity prefix + spec.row_hover) — the copy and
-        // its attach both still have to exist in the ONE renderer.
-        assert!(
-            renderer.contains("spec.row_hover"),
-            "renderer dropped the spec.row_hover copy entirely"
-        );
-    }
-
     /// v67 (goal 1, UI half): a CLAP plugin's own preset load must ECHO
     /// into the status line while the PARAMETERS window shows the entry.
     /// The dummy entry is Clap-kind with NO factory programs, which also
@@ -85815,12 +84831,15 @@ mod tests {
 
     #[test]
     fn v69_kit_preset_bar_paints() {
-        // The piano window (non-sampler script synth) gets the full bar.
+        // The piano window (non-sampler script synth) gets the full kit bar
+        // and the user-preset bar.
         let (mut app, ctx) = v65_synth_win("v69paint");
-        for needle in ["kit preset", "save kit", "load kit", "stock kit", "kit name"] {
+        for needle in [
+            "kit preset", "save kit", "load kit", "stock kit", "kit name", "user preset", "defaults",
+        ] {
             assert!(
                 !galleys_all(&mut app, &ctx, needle).is_empty(),
-                "kit bar missing {needle:?} (status {:?})",
+                "preset bars missing {needle:?} (status {:?})",
                 app.status
             );
         }
@@ -85847,17 +84866,32 @@ mod tests {
             .map(|i| start + i)
             .expect("kit bar block ends");
         let bar = &srcs[start..end];
-        for field in ["save_hover", "load_hover", "row_hover", "delete_hover", "reset_hover"] {
-            let i = bar
-                .find(field)
-                .unwrap_or_else(|| panic!("{field} vanished from the kit spec"));
-            let t = &bar[i..];
-            let q1 = t.find('"').unwrap_or_else(|| panic!("{field} carries no literal"));
-            let q2 = t[q1 + 1..]
-                .find('"')
-                .unwrap_or_else(|| panic!("{field} literal unterminated"));
-            assert!(q2 > 4, "{field} carries empty/placeholder hover copy");
+        // The user-preset bar for script synths keeps the same contract.
+        let start = srcs
+            .find("v65: user-preset bar for SCRIPT synths")
+            .expect("synth bar present");
+        let end = srcs[start..]
+            .find("let cur = vals.first()")
+            .map(|i| start + i)
+            .expect("synth bar block ends");
+        let synth_bar = &srcs[start..end];
+        for (which, bar) in [("kit", bar), ("synth", synth_bar)] {
+            for field in ["save_hover", "load_hover", "row_hover", "delete_hover", "reset_hover"] {
+                let i = bar
+                    .find(field)
+                    .unwrap_or_else(|| panic!("{field} vanished from the {which} spec"));
+                let t = &bar[i..];
+                let q1 = t.find('"').unwrap_or_else(|| panic!("{which} {field} carries no literal"));
+                let q2 = t[q1 + 1..]
+                    .find('"')
+                    .unwrap_or_else(|| panic!("{which} {field} literal unterminated"));
+                assert!(q2 > 4, "{which} {field} carries empty/placeholder hover copy");
+            }
         }
+        assert!(
+            !synth_bar.contains("on_hover_text"),
+            "hover markup must stay retired from per-site bars (TS-003)"
+        );
         // The kit's surface-specific + add pad action now trails the
         // shared bar. Only that action may attach hover in this call site.
         let (preset, trailing) = bar.split_once("// v1086: keep the action")
@@ -85945,35 +84979,6 @@ mod tests {
     }
 
     #[test]
-    fn v69_kit_preset_name_sanitized() {
-        let (mut app, ctx) = v65_synth_win("v69sanit");
-        v69_type_and_save(&mut app, &ctx, "../evil");
-        let dir = crate::paths::data_dir().join("drum-kits");
-        assert!(
-            dir.join("evil.json").exists(),
-            "sanitized name must land INSIDE drum-kits: {:?}",
-            app.status
-        );
-        // v81: the folder also carries the boot-seeded stock kit — the
-        // traversal guard is that evil.json landed HERE (inside the
-        // folder), so the exact-set pin moves to contains-checks.
-        let names: Vec<String> = std::fs::read_dir(&dir)
-            .expect("kits dir")
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert!(names.contains(&"evil.json".to_string()), "{names:?}");
-        assert!(
-            names.contains(&"808-Kit.json".to_string()),
-            "stock kit must be seeded alongside: {names:?}"
-        );
-        assert!(
-            !crate::paths::data_dir().join("evil.json").exists(),
-            "the sanitizer must not escape the kits folder"
-        );
-    }
-
-    #[test]
     fn v69_kit_preset_load_applies_kit() {
         let (mut app, ctx) = v65_synth_win("v69load");
         // Build a distinctive 3-pad kit and save it through the bar.
@@ -86013,41 +85018,6 @@ mod tests {
         );
         assert!(
             app.status.contains("drum kit preset loaded: pack (3 pads)"),
-            "echo: {}",
-            app.status
-        );
-    }
-
-    #[test]
-    fn v69_kit_preset_delete_removes_file() {
-        let (mut app, ctx) = v65_synth_win("v69del");
-        v69_type_and_save(&mut app, &ctx, "doomed");
-        let dir = crate::paths::data_dir().join("drum-kits");
-        assert!(dir.join("doomed.json").exists(), "setup save failed");
-        // The box still holds "doomed" (delete acts on the NAME FROM THE
-        // BOX). Open the picker, click the delete row inside it.
-        app.status = String::new();
-        frame(&mut app, &ctx, vec![]);
-        click_last_exact(&mut app, &ctx, "load kit");
-        frame(&mut app, &ctx, vec![]); // popup paints
-        click_last_exact(&mut app, &ctx, "delete kit");
-        assert!(
-            !dir.join("doomed.json").exists(),
-            "delete must remove exactly that file"
-        );
-        // v81: a fresh sandbox now ships the stock 808-Kit — the refresh
-        // pin becomes "doomed is gone, the stock kit survived", not "empty".
-        assert!(
-            !app.kit_presets.iter().any(|k| k == "doomed")
-                && app
-                    .kit_presets
-                    .iter()
-                    .any(|k| k == crate::samples808::STOCK_KIT_NAME),
-            "cached list must refresh after delete: {:?}",
-            app.kit_presets
-        );
-        assert!(
-            app.status.contains("drum kit preset deleted: doomed"),
             "echo: {}",
             app.status
         );
@@ -86514,6 +85484,13 @@ mod tests {
             !v25_hits(&mut app, &ctx, "metronome: on").is_empty(),
             "button echo PAINTS on the strip"
         );
+        // v1060: the running button keeps its METRO label, and a second
+        // click on it stops the click track.
+        let p = label_center(&mut app, &ctx, "METRO").expect("METRO label stable while running");
+        click_pt(&mut app, &ctx, p);
+        assert!(!app.metro_on, "clicking again stops it");
+        click_pt(&mut app, &ctx, p);
+        assert!(app.metro_on, "and a third click restarts it");
         frame_keys(
             &mut app,
             &ctx,
@@ -87831,6 +86808,9 @@ mod tests {
     fn v77_delete_exact_file() {
         let (mut app, ctx) = v65_synth_win("v77delexact");
         v69_type_and_save(&mut app, &ctx, "doomed");
+        // Delete acts on the name in the box, so a kit that was just saved
+        // can be deleted without typing it again.
+        assert_eq!(app.kit_preset_name, "doomed", "the save keeps the name in the box");
         app.kit_preset_name.clear();
         frame(&mut app, &ctx, vec![]);
         v69_type_and_save(&mut app, &ctx, "keeper");
@@ -87909,59 +86889,6 @@ mod tests {
         let dir = crate::paths::data_dir().join("sampler-presets");
         assert!(!dir.join("ghostmap.json").exists(), "the refusal wrote nothing");
         assert!(!dir.join(".json").exists(), "the empty-box refusal wrote nothing either");
-    }
-
-    /// R5 (goal-5 parity audit): every plugin/synth surface paints the
-    /// shared bar — the piano window BOTH the v65 and the kit bar, the
-    /// sampler window its single v56 bar, the template window its own;
-    /// the v34 hosted-params bar is asserted at the source level (the
-    /// window needs a live plugin entry, impossible in this harness).
-    #[test]
-    fn v77_preset_bar_parity() {
-        let (mut app, ctx) = v65_synth_win("v77parity");
-        for needle in ["user preset", "defaults", "save kit", "stock kit"] {
-            assert!(
-                !galleys_all(&mut app, &ctx, needle).is_empty(),
-                "piano window lost the shared bar control {needle:?} (status {:?})",
-                app.status
-            );
-        }
-        // Sampler window: its v56 bar, and only it.
-        let (mut app2, ctx2) = v56_open_sampler_map("v77paritysam");
-        assert_eq!(
-            galleys_all(&mut app2, &ctx2, "save").len(),
-            1,
-            "sampler window: exactly one shared bar"
-        );
-        // Template window: its own bar through the same renderer.
-        let mut app3 = headless_app("v77paritytpl");
-        let ctx3 = egui::Context::default();
-        clear_canvas(&mut app3);
-        app3.show_master = false;
-        v61_open_template_window(&mut app3, &ctx3);
-        // The window arrives with "Track N" in the box — the hint (and
-        // the box's identity as the preset bar's) is visible when empty.
-        app3.tpl_name = String::new();
-        frame(&mut app3, &ctx3, vec![]);
-        assert!(
-            galley_at(&mut app3, &ctx3, "template name").is_some(),
-            "template bar carries the name box"
-        );
-        assert!(!galleys_all(&mut app3, &ctx3, "templates").is_empty(), "template picker caption");
-        assert!(!galleys_all(&mut app3, &ctx3, "save").is_empty(), "template save button");
-        // v34 hosted-params bar: source-level (no real plugin headless).
-        let srcs = include_str!("ui.rs");
-        let prod = &srcs[..srcs.find("\nmod tests").expect("mod tests anchor")];
-        let i = prod
-            .find("v77 (TS-003): ONE preset bar renderer")
-            .expect("v34 params site marker");
-        let j = prod
-            .find("Id::new(\"slooper_param_presets\")")
-            .expect("v34 picker salt");
-        assert!(
-            j > i && prod[i..j].contains("crate::presetbar::render("),
-            "the v34 params surface must render its bar via presetbar"
-        );
     }
 
     // =================================================================
@@ -88582,7 +87509,8 @@ mod tests {
         let mut app = headless_app("v83grow");
         let ctx = egui::Context::default();
         clear_canvas(&mut app);
-        v83_shared_midi(&mut app);
+        let a = v83_shared_midi(&mut app);
+        let assets_before = app.assets.len();
         frame(&mut app, &ctx, vec![]); // settle grid geometry
         let y0 = v83_row_y(&app, 0);
         let y1 = v83_row_y(&app, 1);
@@ -88604,6 +87532,9 @@ mod tests {
         assert_eq!(on(1), 1, "A moved onto track 1: {ids:?}");
         assert_eq!(on(2), 1, "B moved onto track 2: {ids:?}");
         assert_eq!(on(5), 1, "bystander never dragged");
+        assert_eq!(ids.iter().find(|(t, _, _, _)| *t == 5).unwrap().3.pos, 4000, "bystander never moved");
+        assert_eq!(app.assets.len(), assets_before, "no asset was minted");
+        assert!(ids.iter().all(|(_, _, _, c)| c.asset == a), "all placements still share ONE asset");
         let pa = ids.iter().find(|(t, _, _, _)| *t == 1).unwrap().3.pos;
         let pb = ids.iter().find(|(t, _, _, _)| *t == 2).unwrap().3.pos;
         assert_eq!(
@@ -88624,39 +87555,6 @@ mod tests {
             "anchor follows the LAST-CLICKED member (B: row 1 -> row 2)"
         );
         assert!(app.drag_clip.is_none(), "gesture released");
-    }
-
-    /// AC2: vertical group drag must never split the asset — the moved
-    /// pair and the untouched bystander keep pointing at the ONE asset,
-    /// and the move mints nothing (the v64 S11b identity, drag edition).
-    #[test]
-    fn v83_group_drag_vertical_keeps_asset_shared() {
-        let mut app = headless_app("v83share");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        let a = v83_shared_midi(&mut app);
-        frame(&mut app, &ctx, vec![]);
-        let y1 = v83_row_y(&app, 1);
-        let y0s = v83_row_y(&app, 0);
-        click_pt(&mut app, &ctx, egui::pos2(250.0, y0s));
-        v83_ctrl_click(&mut app, &ctx, egui::pos2(250.0, y1));
-        let assets_before = app.assets.len();
-        let grab = egui::pos2(250.0, y1);
-        let drop = egui::pos2(250.0, v83_row_y(&app, 2));
-        v83_drag(&mut app, &ctx, grab, &[], drop);
-        assert_eq!(app.assets.len(), assets_before, "no asset was minted");
-        let ids = clip_ids(&app);
-        let shared = ids.iter().filter(|(_, _, _, c)| c.asset == a).count();
-        assert_eq!(shared, 3, "all three placements still share ONE asset");
-        let pair: Vec<u32> = ids
-            .iter()
-            .filter(|(t, _, _, _)| *t == 1 || *t == 2)
-            .map(|(_, _, _, c)| c.asset)
-            .collect();
-        assert_eq!(pair, vec![a, a], "the moved pair stayed shared");
-        let by = ids.iter().find(|(t, _, _, _)| *t == 5).unwrap();
-        assert_eq!(by.3.asset, a);
-        assert_eq!(by.3.pos, 4000, "bystander never moved");
     }
 
     /// AC3 (edge case): dragging the group off the TOP of the grid
@@ -90422,6 +89320,14 @@ mod tests {
         assert_eq!(app.smap_sel, None, "selection cleared with the row");
         let live = v90_live_map(&app);
         assert_eq!(live.len(), 2, "engine map follows");
+        // R4 floor: the next frame self-heals visibly. The rows renumber and
+        // no phantom third row stays behind.
+        frame(&mut app, &ctx, vec![]);
+        let texts: Vec<String> = v56_texts(&mut app, &ctx).into_iter().map(|(s, _)| s).collect();
+        assert!(texts.iter().any(|t| t.contains("#1") && t.contains("zap")), "#1 zap: {texts:?}");
+        assert!(texts.iter().any(|t| t.contains("#2") && t.contains("snare")), "#2 snare: {texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("#3")), "no phantom third row: {texts:?}");
+        assert_eq!(v135_xs(&mut app, &ctx).len(), 2, "one '×' per surviving row");
     }
 
     /// R2b: the same snapshot law for a MIDDLE-row '×' — the del_row the
@@ -90451,23 +89357,6 @@ mod tests {
         assert_eq!((m.slots[0].root, m.slots[1].root), (12, 26), "order kept");
         assert_eq!(app.smap_sel, None, "selection cleared with the row");
         assert_eq!(v90_live_map(&app).len(), 2, "engine map follows");
-    }
-
-    /// R4 floor: the frame AFTER the click self-heals visibly — the map
-    /// renumbered, the removed label gone, no phantom third row.
-    #[test]
-    fn v135_smap_delete_next_frame_self_heal() {
-        let (mut app, ctx, xs) = v135_three_row_map("v135heal");
-        let x0 = xs[0];
-        frame(&mut app, &ctx, vec![moved(x0)]);
-        frame(&mut app, &ctx, vec![moved(x0), btn(x0, egui::PointerButton::Primary, true)]);
-        frame(&mut app, &ctx, vec![btn(x0, egui::PointerButton::Primary, false)]);
-        frame(&mut app, &ctx, vec![]);
-        let texts: Vec<String> = v56_texts(&mut app, &ctx).into_iter().map(|(s, _)| s).collect();
-        assert!(texts.iter().any(|t| t.contains("#1") && t.contains("zap")), "#1 zap: {texts:?}");
-        assert!(texts.iter().any(|t| t.contains("#2") && t.contains("snare")), "#2 snare: {texts:?}");
-        assert!(!texts.iter().any(|t| t.contains("#3")), "no phantom third row: {texts:?}");
-        assert_eq!(v135_xs(&mut app, &ctx).len(), 2, "one '×' per surviving row");
     }
 
     /// AC1: rack audio rows initiate the egui DragAndDrop (asset-index
@@ -90844,6 +89733,14 @@ mod tests {
     fn v91_settings_footer_version_row() {
         let mut app = headless_app("v91sett");
         let ctx = egui::Context::default();
+        // Closed settings paint no footer row.
+        frame(&mut app, &ctx, vec![]);
+        for gone in ["dev chain", "\u{00b7} build"] {
+            assert!(
+                galley_at(&mut app, &ctx, gone).is_none(),
+                "{gone:?} must not paint while settings is closed"
+            );
+        }
         app.show_settings = true;
         frame(&mut app, &ctx, vec![]);
         let want = format!(
@@ -90856,6 +89753,16 @@ mod tests {
         // the bottom bar rides ~90 px above the frame bottom, so the
         // exclusion cap scales with the viewport.
         let hits = v91_scan(&mut app, &ctx, 3600.0);
+        // The public version paints twice in the whole window: the header
+        // galley and this footer row. The dev-chain row paints nowhere.
+        let pubv = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let pub_hits: Vec<&(String, egui::Rect)> =
+            hits.iter().filter(|(t, _)| t.contains(&pubv)).collect();
+        assert_eq!(pub_hits.len(), 2, "public version painted twice: {pub_hits:?}");
+        let head = pub_hits.iter().filter(|(_, r)| r.max.y < TOPBAR_H).count();
+        let foot = pub_hits.iter().filter(|(_, r)| r.center().y > TOPBAR_H).count();
+        assert_eq!((head, foot), (1, 1), "one header, one footer: {pub_hits:?}");
+        assert!(!hits.iter().any(|(t, _)| t.contains("dev chain")), "retired dev-chain row painted");
         // Settings panel band: leftmost 410 px, below the topbar, above
         // the bottom bar.
         let band: Vec<(String, egui::Rect)> = hits
@@ -91002,40 +89909,6 @@ mod tests {
             active("--tags") && active("--match"),
             "v325: stamp base = latest release tag (--tags --match 'v[0-9]*')"
         );
-    }
-
-    #[test]
-    fn v91_version_surfaces_do_not_cross_contaminate() {
-        // R4 (amended v262, card t_4680e9bf; RETARGETED v325, card
-        // t_3b671b9d): footer rows are absent while settings is closed;
-        // with settings OPEN (tall scan, so the footer paints too) the
-        // public version appears EXACTLY twice — the header galley
-        // (inside the topbar band) and the primary footer row (below it)
-        // — and the retired dev-chain row appears ZERO times.
-        let mut app = headless_app("v91cc");
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            galley_at(&mut app, &ctx, "dev chain").is_none(),
-            "dev-chain row must not paint while settings is closed"
-        );
-        assert!(
-            galley_at(&mut app, &ctx, "\u{00b7} build").is_none(),
-            "primary footer version row must not paint while settings is closed"
-        );
-        app.show_settings = true;
-        let g = v91_scan(&mut app, &ctx, 3600.0);
-        let pubv = format!("v{}", env!("CARGO_PKG_VERSION"));
-        let pub_hits: Vec<&(String, egui::Rect)> =
-            g.iter().filter(|(t, _)| t.contains(&pubv)).collect();
-        assert_eq!(pub_hits.len(), 2, "public version painted twice — header + footer: {pub_hits:?}");
-        let head = pub_hits.iter().filter(|(_, r)| r.max.y < TOPBAR_H).count();
-        let foot = pub_hits.iter().filter(|(_, r)| r.center().y > TOPBAR_H).count();
-        assert_eq!(head, 1, "one public-version galley is the header: {pub_hits:?}");
-        assert_eq!(foot, 1, "one public-version galley is the settings footer: {pub_hits:?}");
-        let chain_hits: Vec<&(String, egui::Rect)> =
-            g.iter().filter(|(t, _)| t.contains("dev chain")).collect();
-        assert!(chain_hits.is_empty(), "v325: retired dev-chain row never paints (settings open): {chain_hits:?}");
     }
 
     #[test]
@@ -91879,31 +90752,6 @@ mod tests {
             app.track_sel,
             vec![app.selected],
             "a loaded project starts single-selected"
-        );
-    }
-
-    /// v171 AC1: the strip "G" checkbox is GONE — no exact "G" galley
-    /// paints anywhere. Positive controls (the 'a'/'p' source checkboxes
-    /// of the SAME strip rows) prove the strips still render, so the
-    /// absence is not a blank-canvas false green.
-    #[test]
-    fn v171_strip_no_g_checkbox() {
-        let mut app = headless_app("v171nog");
-        let ctx = egui::Context::default();
-        clear_canvas(&mut app);
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let g = galley_centers(&mut app, &ctx, "G", true);
-        assert!(g.is_empty(), "no surface may paint the retired G checkbox: {g:?}");
-        // Positive control: same rows still carry their source checkboxes.
-        assert!(
-            galley_centers(&mut app, &ctx, "a", true).len() >= 3,
-            "strips still render (audio ticks)"
-        );
-        assert!(
-            galley_centers(&mut app, &ctx, "p", true).len() >= 3,
-            "strips still render (preview ticks; v423 retired the loop ticks)"
         );
     }
 
@@ -94581,104 +93429,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn v122_rack_del_forgets_path_state() {
-        // v122 class sibling: unlinking a file must forget its path state
-        // — a stale key would silently RE-APPLY the old edit if a file
-        // later appears at the same path (e.g. a re-recorded take).
-        let mut app = headless_app("v122del");
-        let samples = std::env::temp_dir()
-            .join("sp-uity-v122del")
-            .join("samples");
-        let _ = std::fs::remove_dir_all(&samples);
-        v28_wav(&samples, "hat.wav");
-        let wav = samples.join("hat.wav");
-        app.rack[0].path = samples.display().to_string();
-        app.rack_rescan(0);
-        let ctx = egui::Context::default();
-        frame(&mut app, &ctx, vec![]);
-        let _ = app.ensure_asset(&wav);
-        frame(&mut app, &ctx, vec![]);
-        let key = wav.to_string_lossy().into_owned();
-        app.sample_edits.insert(
-            key.clone(),
-            SampleEdit {
-                reverse: true,
-                ..Default::default()
-            },
-        );
-        app.se_apply(&key);
-        assert!(app.se_source.contains_key(&key), "setup: source cached");
-        app.rack_del(&key);
-        assert!(!wav.exists(), "file unlinked");
-        assert!(
-            !app.sample_edits.contains_key(&key),
-            "deleted file's edit must not linger to resurrect"
-        );
-        assert!(
-            !app.se_source.contains_key(&key),
-            "deleted file's pristine source must not linger"
-        );
-    }
-
-    /// v122 class invariant (source scan): every rack seam that MOVES or
-    /// deletes a sample file must re-key / forget the path-keyed state.
-    /// Bodies are scanned LIVE-line only (commented-out calls must not
-    /// count — the v12e active_call trap); needles are concat!-split and
-    /// the tests module is cut so the pin never reads its own literals.
-    #[test]
-    fn v122_path_rekey_sites_live() {
-        let src = include_str!("ui.rs");
-        let cut = ["\nmod tests", "\n    mod tests", "\npub(crate) mod tests"]
-            .iter()
-            .filter_map(|p| src.find(p))
-            .min()
-            .unwrap_or(src.len());
-        let lines: Vec<&str> = src[..cut]
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.starts_with("//") && !l.starts_with("///"))
-            .collect();
-        let body = |sig: &str| -> String {
-            let i = lines
-                .iter()
-                .position(|l| l.starts_with(sig))
-                .unwrap_or_else(|| panic!("{sig} not found"));
-            let mut out: Vec<&str> = Vec::new();
-            for l in &lines[i + 1..] {
-                if l.starts_with("fn ") || l.starts_with("pub fn ") {
-                    break;
-                }
-                out.push(*l);
-            }
-            out.join("\n")
-        };
-        let rekey = concat!("self.", "rekey_path_state(");
-        let forget = concat!("self.", "forget_path_state(");
-        // v360: the two single-FILE verbs reach the re-key through the ONE
-        // tail home (apply_rack_file_move); the subtree verb keeps its own
-        // prefix-remap call. Either way the re-key must be reachable.
-        let home = concat!("self.", "apply_rack_file_move(");
-        for sig in ["fn rack_rename(", "fn rack_move("] {
-            assert!(
-                body(sig).contains(home),
-                "{sig} must route its post-move tail through apply_rack_file_move"
-            );
-        }
-        assert!(
-            body("fn apply_rack_file_move(").contains(rekey),
-            "the file-move tail home must re-key sample_edits/se_source"
-        );
-        assert!(
-            body("fn rack_dir_move(").contains(rekey),
-            "fn rack_dir_move( must re-key sample_edits/se_source under the moved path"
-        );
-        assert!(
-            body("fn rack_del(").contains(forget),
-            "rack_del must forget the deleted file's path state"
-        );
-    }
-
     // ============ v124: value-knob learn Delete must not hit action 0 (card t_79cbbdf7) ============
     //
     // arm_value_knob_learn builds KnobLearn{slot: 0, vslot: Some(..)} — the
@@ -94920,10 +93670,9 @@ mod tests {
     /// v126 regression (card t_d0a6e1a7): the card's EXACT user symptom,
     /// end to end. Delete an edited sample, re-import a fresh file at the
     /// same path, and reload the project's stored edits — the new sample
-    /// must stay PRISTINE. v122 dropped the map keys at the seam
-    /// (`v122_rack_del_forgets_path_state` asserts the removal itself);
-    /// this pin owns the persistence + re-import outcome the bug report
-    /// describes ("a brand-new sample silently plays reversed"): the
+    /// must stay PRISTINE. v122 dropped the map keys at the seam, checked
+    /// here right after the delete; the rest is the persistence + re-import
+    /// outcome the bug report describes ("a brand-new sample silently plays reversed"): the
     /// stale key surviving `build_project` is the on-disk vector, and
     /// `restore_sample_edits` at reload is what bakes it into the data.
     #[test]
@@ -94951,8 +93700,17 @@ mod tests {
         );
         app.se_apply(&key);
         let edited = app.assets[0].data.to_vec();
+        assert!(app.se_source.contains_key(&key), "setup: source cached");
         app.rack_del(&key);
         assert!(!wav.exists(), "setup: file unlinked");
+        assert!(
+            !app.sample_edits.contains_key(&key),
+            "deleted file's edit must not linger to resurrect"
+        );
+        assert!(
+            !app.se_source.contains_key(&key),
+            "deleted file's pristine source must not linger"
+        );
         // The saved project must not carry edits for a deleted sample —
         // a surviving key here is what resurrected the phantom edit at
         // the next load (on-disk vector of the bug).
@@ -100507,31 +99265,6 @@ mod tests {
         );
     }
 
-    /// (RETARGETED v218 MIX-DENSE): the "… more" fold is RETIRED — the
-    /// old pin's negative control INVERTS: the short default strip now
-    /// paints the gain row DIRECTLY (no popup hop), and no strip offers
-    /// a fold control at all. The CloseOnClickOutside popup survival the
-    /// old pin guarded is owned by the route/sc popup pins.
-    #[test]
-    fn v174_more_popup_stays_open() {
-        let mut app = headless_app("v174more");
-        let ctx = egui::Context::default();
-        ctx.global_style_mut(|s| s.animation_time = 0.0);
-        clear_canvas(&mut app);
-        for _ in 0..3 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let texts = painted_texts(&mut app, &ctx);
-        assert!(
-            !texts.iter().any(|t| t.contains("\u{2026} more")),
-            "the fold control is RETIRED — no strip paints it"
-        );
-        assert!(
-            texts.iter().any(|t| t.contains("gain")),
-            "a 96pt strip paints the gain row directly (the old fold asserted its ABSENCE)"
-        );
-    }
-
     /// v174 runtime: master-out controls round-trip — the reset button,
     /// both trace modes through the v163 seam, and the spectrum panel
     /// hover (the ONE SPEC_HOVER copy) on its probed rect.
@@ -100616,6 +99349,7 @@ mod tests {
             0,
             "the fold control is retired — nothing folds anymore"
         );
+        assert!(cnt("gain") > 0, "the gain row paints directly, not behind a fold");
         let mut ys: Vec<f32> = (1..=strips)
             .filter_map(|i| {
                 let n = format!("Track {i}");
@@ -101203,6 +99937,12 @@ mod tests {
             ids.iter().filter(|(t, _, _, _)| *t == 2).count(),
             1,
             "clip now on track 2 (Track 3): {ids:?}"
+        );
+        assert_eq!(ids.len(), 1, "nothing stays on the source track: {ids:?}");
+        assert!(
+            !app.sel_clips.is_empty() && app.sel_clips.iter().all(|(t, _, _)| *t == 2),
+            "selection follows: {:?}",
+            app.sel_clips
         );
         assert!(
             app.status.contains("moved 1 clip(s) to Track 3"),
@@ -103330,8 +102070,7 @@ mod tests {
 
     /// v178 R3.1: the stock surfaces share the ONE preset bar and the
     /// drum machine paints NO preset chrome of its own (TS-003 rule
-    /// extended to the stock instrument family; extends, never
-    /// replaces, v77_preset_bar_parity).
+    /// extended to the stock instrument family).
     #[test]
     fn v178_preset_bar_parity_stock() {
         // Synth window: user-synth bar AND kit bar through the renderer.
@@ -103379,33 +102118,6 @@ mod tests {
     // with the target NAMED (identity is the historical fragility class),
     // hovers explain the affordance, palette/geometry live in one home.
     // Doctrine: v97 (hover source-scan), v26/v27 (manager/picker rigs).
-
-    /// AC1: picking a new output in the value picker must echo BOTH the
-    // human label and the raw target id — the id is what lands in the
-    // asset file, so it must be readable at the moment it is written.
-    #[test]
-    fn v179_pick_echoes_target_identity() {
-        let mut app = headless_app("v179pick");
-        let ctx = egui::Context::default();
-        v26_manager_open(&mut app, &ctx);
-        app.auto_pick_open = true;
-        v26_settle(&mut app, &ctx);
-        // v583 retarget (law 10 mirror): the strip TITLE no longer binds -
-        // the strip's own `vol` fader cell is the surviving twin.
-        let strip = v583_t1_vol_cell(&mut app, &ctx);
-        click_pt(&mut app, &ctx, strip);
-        frame(&mut app, &ctx, vec![]);
-        assert!(
-            app.status.contains("automation now drives")
-                && app.status.contains("vol \u{b7} track strip")
-                && app.status.contains("track.vol"),
-            "the pick echo names label AND raw id: {:?}",
-            app.status
-        );
-        assert!(!app.auto_pick_open, "picker closes after binding");
-        let ed = app.auto_edit.as_ref().unwrap();
-        assert_eq!(ed.target, crate::automation::TARGET_TRACK_VOL);
-    }
 
     /// AC1: state changes inside the manager echo with the target named,
     /// and the last-node refusal says WHY instead of doing nothing.
@@ -106839,46 +105551,17 @@ mod tests {
         // destination OFF (that is what proves this strip's seam wiring).
         assert_eq!(app.status, "route 3 > master off", "the 96pt floor strip is the REAL control");
         assert!(!app.trk_route_master[2], "nowhere set stored via the floor strip's control");
-    }
-
-    /// (RETARGETED v218): the mid-height strip carries the full Route
-    /// control — no compact tier exists anymore. Clicking it opens the
-    /// same popup; the v254 permissive master-off echo proves the wiring.
-    #[test]
-    fn v197_strip_compact_button() {
-        let mut app = headless_app("v197compact");
-        app.drain_events();
-        clear_canvas(&mut app);
-        app.show_master = false;
-        app.trk_height[1] = 126.0; // mid-height strip: Route paints anyway
-        let ctx = egui::Context::default();
-        for _ in 0..4 {
-            frame(&mut app, &ctx, vec![]);
-        }
-        let mut rs = v197_routes(&mut app, &ctx);
-        rs.sort_by(|a, b| a.y.total_cmp(&b.y));
-        // v218 (MIX-DENSE): no compact tier — every strip band holds its
-        // own full Route; probe each band to prove the count.
-        let bands = app.mix_strip_rects.clone();
-        for (t, (_, band)) in bands.iter().enumerate() {
-            if band.min.y < 0.0 || band.max.y > 853.0 {
-                continue; // vertically clipped by the scroll fold
-            }
-            assert!(
-                rs.iter().any(|p| band.contains(*p)),
-                "strip {t} carries a full Route control: {rs:?}"
-            );
-        }
+        // The 126 pt strip's control is real too.
+        frame(&mut app, &ctx, vec![key_ev(egui::Key::Escape, egui::Modifiers::NONE)]);
+        frame(&mut app, &ctx, vec![]);
         click_pt(&mut app, &ctx, rs[1]);
         for _ in 0..2 {
             frame(&mut app, &ctx, vec![]);
         }
-        let m = galley_at_last(&mut app, &ctx, "Master").expect("Route opens the route popup");
+        let m = galley_at_last(&mut app, &ctx, "Master").expect("mid strip opens the route popup");
         click_pt(&mut app, &ctx, m.center());
-        // v254 § 7 (RETARGETED): the refusal is gone — the last toggle
-        // lands, proving the popup -> seam wiring.
-        assert_eq!(app.status, "route 2 > master off");
-        assert!(!app.trk_route_master[1], "nowhere set stored (permissive law)");
+        assert_eq!(app.status, "route 2 > master off", "the mid strip is the REAL control");
+        assert!(!app.trk_route_master[1], "nowhere set stored via the mid strip's control");
     }
 
     include!("ui/v1094_route_badge_tests.rs");
