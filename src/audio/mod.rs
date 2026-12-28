@@ -16669,6 +16669,7 @@ mod v118_tests {
         ] {
             assert!(!body.contains(banned), "notify thread `{banned}` is back");
         }
+        assert!(!src.contains("send_ports_try"), "the push helper is back");
         // New contract: exact active-form store, exactly one per handler.
         assert_eq!(
             body.matches("self.ports_dirty.store(true, Ordering::Relaxed);")
