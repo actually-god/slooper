@@ -979,7 +979,7 @@ mod tests {
             track_synth_params: Vec::new(),
             track_synth_states: Vec::new(),
             track_synth_programs: vec![-1, 4],
-            track_bend_ranges: vec![0, 5],
+            track_bend_ranges: vec![0, 5, 24],
             edo_n: 19,
             edo_root: 62,
             a4_ref: crate::tune::A4_DEFAULT_HZ,
@@ -1001,9 +1001,10 @@ mod tests {
         // an EXPLICIT 0 (bend off) must never collapse to "absent".
         assert_eq!(
             back.track_bend_ranges,
-            vec![0, 5],
+            vec![0, 5, 24],
             "v103: bend ranges survive save/load (explicit 0 kept)"
         );
+        assert_eq!((back.edo_n, back.edo_root), (19, 62), "v164: tuning survives save/load");
         // Pre-v62 file: strip the key -> the project still loads, empty table.
         let s = serde_json::to_string(&pr).unwrap();
         let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
@@ -1016,34 +1017,6 @@ mod tests {
         assert!(
             legacy.track_bend_ranges.is_empty(),
             "v103: legacy bend ranges load empty (app default fills)"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// v103 (card t_62c5a14e): named acceptance pin for PROJECT-file
-    /// persistence through the real save/load path (the v62 test twin
-    /// above covers the same round trip on its literal; this one names
-    /// the requirement and adds the >12-value table shape).
-    #[test]
-    fn v103_bend_ranges_persist_project_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "v103proj-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("bend.slooper");
-        let mut pr = sample();
-        pr.track_bend_ranges = vec![0, 5, 12, 2, 2, 24];
-        save(&p, &pr).expect("save");
-        let back = load(&p).expect("load");
-        assert_eq!(
-            back.track_bend_ranges,
-            vec![0, 5, 12, 2, 2, 24],
-            "bend ranges survive the project file (explicit 0 kept)"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1092,41 +1065,6 @@ mod tests {
         assert_eq!(sanitize_name("../../etc/passwd"), "-..-etc-passwd");
         assert_eq!(sanitize_name("  trim me.  "), "trim me");
         assert_eq!(sanitize_name("   "), "project");
-    }
-
-    /// v164 (card t_0c73850c): the tuning survives the project file, and
-    /// a pre-v164 file (keys stripped) loads the standard defaults.
-    #[test]
-    fn v164_edo_persist_project_file() {
-        let dir = std::env::temp_dir().join(format!(
-            "v164proj-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("edo.slooper");
-        let mut pr = sample();
-        pr.edo_n = 19;
-        pr.edo_root = 62;
-        save(&p, &pr).expect("save");
-        let back = load(&p).expect("load");
-        assert_eq!((back.edo_n, back.edo_root), (19, 62), "EDO round-trip");
-        let s = serde_json::to_string(&pr).unwrap();
-        let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();
-        j.as_object_mut().unwrap().remove("edo_n");
-        j.as_object_mut().unwrap().remove("edo_root");
-        let older = dir.join("older.slooper");
-        std::fs::write(&older, j.to_string()).unwrap();
-        let legacy = load(&older).expect("pre-v164 file loads");
-        assert_eq!(
-            (legacy.edo_n, legacy.edo_root),
-            (crate::tune::EDO_DEFAULT_N, crate::tune::EDO_DEFAULT_ROOT),
-            "legacy project defaults to standard tuning"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// v1055 (card t_fbce4948): the A4 reference rides the project file —

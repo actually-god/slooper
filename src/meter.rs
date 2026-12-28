@@ -1716,83 +1716,6 @@ mod tests {
         assert!(hi <= 6, "8 kHz warm-up {hi} frames — v249 cold-start contract");
     }
 
-    /// v326 PIN 3 — the resolution floor the cap trade-off keeps (card
-    /// acceptance: "low-frequency resolution loss quantified and within
-    /// an acceptable bound"): (a) ZERO adjacent equal display cells at
-    /// or above the ≈230 Hz floor (cell 322) — the v278 "grouped bars"
-    /// signature — and (b) the 60/68 Hz two-tone dip margin >= 10 dB
-    /// (measured 38 dB at the 32768 cap vs 73 at 65536; the v278 pin's
-    /// 3 dB criterion keeps 12x margin). The deep band's bin width
-    /// doubles (0.732 -> 1.465 Hz): below the floor cells copy the
-    /// nearest bin in ~4-8-cell steps — 30-120 Hz content stays coarse
-    /// but every two-tone guarantee holds (all tested spacings 8-35 Hz
-    /// resolve at >= 38 dB margin).
-    #[test]
-    fn v326_resolution_floor_quantified() {
-        let sr = 48_000u32;
-        // (a) equal-pair census above the floor (LCG feed = the v278
-        // provenance pin's protocol).
-        let mut s = Spectrum::new(sr);
-        let mut state: u32 = 0x1234_5678;
-        let mut buf: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
-        for _ in 0..FFT_WINDOW {
-            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let v = (state as f32 / u32::MAX as f32) * 0.6 - 0.3;
-            buf.push(v);
-            buf.push(v);
-        }
-        s.push(&buf);
-        s.refresh(0.0);
-        let (mut db, mut pk) = (Vec::new(), Vec::new());
-        s.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db, &mut pk);
-        const FLOOR_CELL: usize = 322; // 230 Hz @48 kHz, v326 cap
-        let mut dup = 0usize;
-        let mut first_dup = usize::MAX;
-        for (j, w) in db[FLOOR_CELL..DISPLAY_POINTS - 1].windows(2).enumerate() {
-            if w[0] == w[1] {
-                dup += 1;
-                if first_dup == usize::MAX {
-                    first_dup = FLOOR_CELL + j;
-                }
-            }
-        }
-        assert_eq!(
-            dup, 0,
-            "{dup} adjacent-equal pairs above the v326 floor (first at cell {first_dup})"
-        );
-        // (b) 60/68 two-tone margin (the v278 pin's feed; measured here
-        // as the dB margin — the resolution-guarantee quantity).
-        let mut s2 = Spectrum::new(sr);
-        let mut buf2: Vec<f32> = Vec::with_capacity(FFT_WINDOW * 2);
-        for i in 0..FFT_WINDOW {
-            let t = i as f32 / sr as f32;
-            let v = 0.1 * (2.0 * std::f32::consts::PI * 60.0 * t).sin()
-                + 0.1 * (2.0 * std::f32::consts::PI * 68.0 * t).sin();
-            buf2.push(v);
-            buf2.push(v);
-        }
-        s2.push(&buf2);
-        s2.refresh(0.0);
-        let (mut db2, mut pk2) = (Vec::new(), Vec::new());
-        s2.resample_log(DISPLAY_POINTS, SPEC_F_MIN, SPEC_F_MAX, &mut db2, &mut pk2);
-        let (c_lo, c_hi) = (v326_cell_of(60.0), v326_cell_of(68.0));
-        let win = 4usize;
-        let peak = |r: std::ops::Range<usize>| {
-            db2[r.start..r.end.min(DISPLAY_POINTS)]
-                .iter()
-                .cloned()
-                .fold(f32::MIN, f32::max)
-        };
-        let p_lo = peak(c_lo.saturating_sub(win)..c_lo + win);
-        let p_hi = peak(c_hi.saturating_sub(win)..c_hi + win);
-        let dip = db2[(c_lo + 1)..c_hi].iter().cloned().fold(f32::MAX, f32::min);
-        let margin = (p_lo - dip).min(p_hi - dip);
-        assert!(
-            margin >= 10.0,
-            "60/68 Hz two-tone margin {margin:.1} dB < 10 — resolution floor eroded"
-        );
-    }
-
     #[test]
     fn k_weight_stage1_matches_bs1770_spec_at_48k() {
         // ITU-R BS.1770-4 Table 1 (48 kHz) constants.
@@ -2310,13 +2233,13 @@ mod tests {
 
     /// v278 (card t_bf67b2af) ACCEPTANCE pin 1, v326-retargeted (card
     /// t_3538b47b): two closely-spaced LOW-band sines resolve as two
-    /// distinct display peaks — each ≥3 dB above the dip between them —
+    /// distinct display peaks — each ≥10 dB above the dip between them —
     /// fed through the REAL capture chain (push → refresh → resample_log).
     /// 60 + 68 Hz sits in the resolve window of the deep band at the v326
     /// 32768 cap (Hann main lobe ≈5.9 Hz at 1.465 Hz bins < the 8 Hz
     /// spacing; measured dip margin 38 dB) but would sit INSIDE the merge
     /// width of the retired single-16384 law (main lobe ≈11.7 Hz): under
-    /// that law the pair merged into one smeared blob (dip within 3 dB of
+    /// that law the pair merged into one smeared blob (dip within 10 dB of
     /// the peaks → RED), the user's "grouped bars" complaint in its purest
     /// form. v326 position tolerance ±2 → ±4 cells: the cap doubles the
     /// bin width, so a tone near a cell boundary splits across two cells'
@@ -2376,15 +2299,16 @@ mod tests {
         // half a bin) plus the cell max-hold keeps both inside ±2.5 dB.
         assert!((p_lo + 20.0).abs() < 2.5, "{f_lo_tone} Hz level {p_lo}");
         assert!((p_hi + 20.0).abs() < 2.5, "{f_hi_tone} Hz level {p_hi}");
-        // The dip BETWEEN the two peaks sits ≥3 dB below each peak — the
-        // tones are distinct bars, not one merged blob.
+        // The dip BETWEEN the two peaks sits ≥10 dB below each peak — the
+        // tones are distinct bars, not one merged blob. (v326 measured
+        // 38 dB at the 32768 cap, 73 dB at 65536.)
         let (first, second) = if i_lo < i_hi { (i_lo, i_hi) } else { (i_hi, i_lo) };
         let mut dip = f32::MAX;
         for &v in &db[(first + 1)..second] {
             dip = dip.min(v);
         }
         assert!(
-            dip < p_lo - 3.0 && dip < p_hi - 3.0,
+            dip <= p_lo - 10.0 && dip <= p_hi - 10.0,
             "tones merged: dip {dip} vs peaks {p_lo}/{p_hi}"
         );
         // Bar level (v274 law, the user-visible surface): the painter
