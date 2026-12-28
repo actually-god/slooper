@@ -17,6 +17,12 @@ unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
         let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
         unsafe { std::alloc::System.alloc(l) }
     }
+    // The default would fill the block by hand. `Engine::new` asks for 1.5 GB
+    // of zeros, which the OS hands out without touching a page.
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        unsafe { std::alloc::System.alloc_zeroed(l) }
+    }
     unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
         unsafe { std::alloc::System.dealloc(p, l) }
     }
@@ -34,4 +40,26 @@ pub fn allocs_during(f: impl FnOnce()) -> usize {
     let before = ALLOCS.with(|c| c.get());
     f();
     ALLOCS.with(|c| c.get()) - before
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every headless app builds an engine with 1.5 GB of zeroed buffers, so
+    /// writing those zeros by hand slows the whole suite.
+    #[test]
+    fn v1940_zeroed_blocks_are_counted_but_not_written() {
+        const LEN: usize = 256 << 20;
+        let resident = || -> usize {
+            // Second field: resident pages. Not available outside Linux.
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+            statm.split_whitespace().nth(1).map_or(0, |n| n.parse().unwrap())
+        };
+        let before = resident();
+        let mut block = Vec::new();
+        let n = super::allocs_during(|| block = std::hint::black_box(vec![0u8; LEN]));
+        let grown = resident().saturating_sub(before) * 4096;
+        assert_eq!(n, 1, "a zeroed block counts as one allocation");
+        assert!(grown < LEN / 2, "{grown} of {LEN} bytes were written");
+        assert_eq!((block[0], block[LEN - 1]), (0, 0));
+    }
 }
