@@ -85,6 +85,70 @@ So with grain the pitch follows the curve, and every vowel figure is below the
 smallest one from a 0.10 turn of the Vowel knob. Key for key it can be a little
 above the plugin's own repeats (5.9 against 4.2 at key 60).
 
+### Follow-up: fix the two pitch misses with echo off
+
+The probe's `PROBE_HARMONIC=1` renders a third option for voiced sounds:
+measure the source's harmonic envelope in Hz, read it at the target harmonic
+frequencies, and drive all the harmonics from one phase accumulator at the
+bent fundamental. Unlike the grain renderer, this never leaves gaps between
+synthesis periods at large downward shifts. It is an offline reference, not
+an RT implementation.
+
+At **key 60, echo off (`PROBE_ECHO_OFF=1`)**, both readers independently hit
+**81/81** points within the stated **50-cent tolerance**. Median / worst
+absolute pitch error: **0.6 / 7.0 cents** (period), **2.0 / 17.0 cents**
+(spectrum). The specific -24 st failures were rechecked:
+
+| Time | Grain (period / spectrum) | Harmonic (period / spectrum) |
+|---|---|---|
+| 5.952 s | 170 / 1,063 cents off | +7.0 / +14.0 cents |
+| 5.984 s | 175 / 1,063 cents off | +4.4 / +14.0 cents |
+
+With echo off at key 72 both readers also hit 81/81 (max 5.1 / 26.0 cents).
+At key 48 the readers still disagree on some windows, including the spectrum
+reader locking one third harmonic away at -24 st while the period reader
+is within 27 cents there. At all three keys each of the 243 points was within
+tolerance by at least one reader. Only keys 60 and 72 are a two-reader pass;
+the table above is not a claim that all very low notes are solved. The two
+readers agree at the audited failures on key 60. Their disagreement on grain
+there is not evidence of a different exact pitch: the spectrum shows strong
+between-harmonic energy from the irregular grains. Harmonic resynthesis can
+also change timbre without changing the Vowel knob, especially on low or
+strongly modulated sounds.
+
+**Pitch-aware vowel control.** Straighten the curve within each analysis
+window, measure harmonic levels, then map the harmonics back to their actual
+frequencies in Hz. Compare the amplitude-normalized envelope to the *same*
+unbent take at the same time, not to harmonics with the same ordinal number.
+Use five independent playback captures of the same key at the same Vowel
+setting to measure repeat variation; capture the same key with Vowel reduced
+by 0.10 for the deliberate change. The 81 sampled times per capture give
+these median / 95th percentile distances in dB with echo off:
+
+| Key | Harmonic shift | Same-key repeat | Vowel -0.10 |
+|---|---|---|---|
+| 48 | 1.6 / 6.6 | 1.5 / 3.4 | 6.6 / 7.5 |
+| 60 | 1.4 / 5.7 | 1.5 / 2.7 | 6.2 / 6.7 |
+| 72 | 1.3 / 5.7 | 1.7 / 3.1 | 5.3 / 6.2 |
+
+At key 60 the median is inside repeat variation and well separated from the
+Vowel-knob control. There are audible-timbre risks this metric does not rule
+out: the shift's upper tail is above normal repeats (max 8.7 dB vs 3.7 dB),
+and the biggest jump's largest sample step was 1.91x its surroundings.
+With default echo, at key 60 the medians were 2.6 / 4.2 / 7.6 dB in the same
+order. The design must retain the vowel; it need not retain the Vowel control's
+wheel side effect. These are spectral comparisons, not human listening scores.
+
+Measured harmonic cost with echo off: 95–647 ms per second of note over keys
+48–72 (213 ms at 60), compared with 35–47 ms/s for tape and 45–170 ms/s for
+the original grains. That's another reason to precompute, and to keep tape for
+sounds it matches. For the voiced branch, the harmonic probe is the reference
+for validating an optimized implementation, not a demand to run the probe's
+analysis loop in the product. At the jump the target pitch is immediate in
+phase; the measured arrival was 0–18 ms and the sample step 0.24–2.85x nearby
+steps in the echo-off runs. Set a discontinuity budget in the implementation,
+using a short amplitude crossfade if needed without changing the pitch clock.
+
 ### Other instruments, default patches, key 60 (Nekobi: 48)
 
 "Distance" is how far each shifter's octave up and down is from the plugin's own
@@ -111,7 +175,7 @@ which picks tape at 72.
 | # | Decision |
 |---|---|
 | D1 | **Every** hosted instrument uses this path, including those whose wheel works. One law, no per-plugin list. |
-| D2 | The shifter is chosen per instrument patch, not per note, so a melody keeps one character. The copy plays keys 48, 60 and 72 and their octaves, both shifters are compared with those octaves, and the majority wins. No clear pitch means tape. |
+| D2 | The shifter is chosen per instrument patch, not per note, so a melody keeps one character. The copy plays keys 48, 60 and 72 and their octaves, voiced (grain or harmonic) and tape are compared with those octaves, and the majority wins. No clear pitch means tape. |
 | D3 | A note's **effective curve** = its drawn curve, or else the legacy glide in force while it sounds (a glide's last value holds until the next glide, as today), plus its tuning offset (section 7). After note-off the last value holds through the release. |
 | D4 | The copy also replays the pattern's CC, pressure, per-note aftertouch and recorded wheel messages, so the bent note gets the same expression. |
 | D5 | If the audio is not ready, or a copy cannot be opened, the note plays **unbent** on the live plugin and the status line says so. It never falls back to the wheel and is never silent. |
@@ -258,7 +322,7 @@ In order. Each is one card.
 3. **Add the bent-note renderer with tape:** effective curve, single-note render,
    varying-speed read. Offline function, not connected yet. *Check: within 5
    cents on the fixture synth at holds and glides across +/-24 st.*
-4. **Add grain and the choice between the two.** *Check: on Delay Lama
+4. **Add the formant-preserving shifter selection.** Use harmonic resynthesis as the reference for a voiced instrument; keep the existing tape baseline. *Check: on Delay Lama
    at keys 48, 60 and 72, echo on and off, no point is missed by both readers and
    colour stays under 6 dB; roughness at -24 st is lower than in section 2; the
    choices match section 2.
@@ -291,4 +355,5 @@ cargo run --profile citest --example bent_note_probe -- \
 ```
 
 The last argument is optional and saves `unbent`, `wheel`, `grain` and `tape` as
-WAV files.
+WAV files. Set `PROBE_HARMONIC=1 PROBE_ECHO_OFF=1` to reproduce the echo-off
+follow-up and save `harmonic` instead of `grain`.
