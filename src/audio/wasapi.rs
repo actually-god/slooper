@@ -252,6 +252,11 @@ fn friendly_name(dev: &IMMDevice, id: &str) -> String {
     id.to_string()
 }
 
+/// The root of every endpoint lookup. COM must be initialized.
+fn device_enumerator() -> windows::core::Result<IMMDeviceEnumerator> {
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
 /// Enumerate ACTIVE endpoints of one flow with parsed mix formats.
 fn enumerate(en: &IMMDeviceEnumerator, render: bool) -> Vec<DevInfo> {
     let mut out = Vec::new();
@@ -796,10 +801,7 @@ pub fn run(
         return ManagerExit::Quit;
     }
     let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-    let en = unsafe {
-        CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-    };
-    let Ok(en) = en else {
+    let Ok(en) = device_enumerator() else {
         let _ = evt_tx.send(Evt::Unavailable(
             "No WASAPI device enumerator (COM failure)".into(),
         ));
@@ -1563,10 +1565,7 @@ mod v1870_stream_tests {
     #[test]
     fn v1870_device_enumerator_can_be_created() {
         let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-        let en = unsafe {
-            CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        };
-        let failure = en.err();
+        let failure = device_enumerator().err();
         if com_ok {
             unsafe { CoUninitialize() }
         }
