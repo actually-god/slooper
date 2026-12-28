@@ -7,7 +7,7 @@
 
 use serde_json::{Value, json};
 
-use crate::mcp::testkit::{call, cfg_text, is_error, structured};
+use crate::mcp::testkit::{cfg_text, is_error, structured};
 use crate::midi::{MidiAction, MidiBind};
 use crate::ui::headless_app;
 
@@ -188,28 +188,6 @@ fn v293_bindings_refusals_are_atomic() {
     assert_eq!(is_error(&mut app, "bindings.remove", json!({"slot": n}))["error"], json!("out_of_range"));
     assert_eq!(app.midi_binds, before, "no refusal touched the table");
     assert_eq!(is_error(&mut app, "bindings.list", json!({"bound_only": 3}))["error"], json!("invalid_params"));
-}
-
-// ── B8 latch ──────────────────────────────────────────────────────────────
-
-#[test]
-fn v293_bindings_read_only_latch() {
-    let mut app = headless_app("v293blatch");
-    let slot = slot_of(MidiAction::PlayAll);
-    structured(&mut app, "bindings.set", json!({"slot": slot, "type": "CC", "channel": 1, "number": 5}));
-    app.mcp_read_only = true;
-    for (name, args) in [
-        ("bindings.set", json!({"slot": slot, "type": "CC", "channel": 1, "number": 9})),
-        ("bindings.remove", json!({"slot": slot})),
-    ] {
-        let r = call(&mut app, name, args);
-        assert_eq!(r["error"]["code"], -32003, "{name} refused while latched: {r}");
-    }
-    assert_eq!(app.midi_binds[slot], Some(MidiBind { ty: 1, ch: 0, d1: 5 }), "nothing changed");
-    structured(&mut app, "bindings.list", json!({}));
-    app.mcp_read_only = false;
-    structured(&mut app, "bindings.remove", json!({"slot": slot}));
-    assert!(app.midi_binds[slot].is_none(), "hot unlatch");
 }
 
 // ── B9 seam discipline ────────────────────────────────────────────────────

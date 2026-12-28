@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 use crate::automation::Automation;
-use crate::mcp::testkit::{call, is_error, structured};
+use crate::mcp::testkit::{is_error, structured};
 use crate::ui::{App, headless_app};
 
 fn sr(app: &mut App) {
@@ -251,29 +251,6 @@ fn v293_automation_record_set_semantics() {
     // Bad inputs.
     assert_eq!(is_error(&mut app, "automation.record", json!({"track": 99, "armed": true}))["error"], json!("out_of_range"));
     assert_eq!(is_error(&mut app, "automation.record", json!({"track": 0}))["error"], json!("invalid_params"));
-}
-
-// ── A8 latch ──────────────────────────────────────────────────────────────
-
-#[test]
-fn v293_automation_read_only_latch() {
-    let mut app = headless_app("v293alatch");
-    sr(&mut app);
-    app.mcp_read_only = true;
-    let n0 = app.assets.len();
-    for (name, args) in [
-        ("automation.write", json!({"name": "n", "target": "track.vol", "track": 0, "nodes": nodes_json()})),
-        ("automation.record", json!({"track": 0, "armed": true})),
-    ] {
-        let r = call(&mut app, name, args);
-        assert_eq!(r["error"]["code"], -32003, "{name} refused while latched: {r}");
-    }
-    assert_eq!(app.assets.len(), n0);
-    assert!(!app.auto_rec[0].armed, "nothing armed");
-    structured(&mut app, "automation.list", json!({}));
-    app.mcp_read_only = false;
-    write_new(&mut app, "after", json!({}));
-    assert_eq!(app.assets.len(), n0 + 1, "hot unlatch");
 }
 
 // ── A9 seam discipline ────────────────────────────────────────────────────

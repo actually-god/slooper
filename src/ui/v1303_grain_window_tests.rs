@@ -216,15 +216,3 @@ fn v1303_grain_window_follows_a_slider_drag() {
     let after = drawn(&shapes).span();
     assert!(after > before * 4.0, "the window follows it: {before} -> {after}");
 }
-
-#[test]
-fn v1303_only_the_granular_instrument_has_a_grain_window() {
-    for (file, _) in crate::synth::BUNDLED {
-        let Some(stem) = file.strip_suffix(".rs").filter(|&s| s != "drums") else { continue };
-        let (mut app, ctx) = open(&format!("v1303-{stem}"), stem);
-        let shapes = run(&mut app, &ctx, vec![]);
-        find(&shapes, OUTPUT); // premise: the editor painted
-        let drawn = texts(&shapes).iter().any(|t| t.0.starts_with(TITLE));
-        assert_eq!(drawn, stem == "granular", "{stem}: the grain window belongs to granular alone");
-    }
-}

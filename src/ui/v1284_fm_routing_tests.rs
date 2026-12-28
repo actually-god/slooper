@@ -83,8 +83,16 @@ fn v1284_fm_routing_follows_the_live_sliders() {
     }
 }
 
+/// v1302-v1304: the additive, granular and tri_osc panels follow the same
+/// rule, so one pass over the bundled instruments checks all four.
 #[test]
 fn v1284_only_the_fm_instrument_has_operator_routing() {
+    let panels = [
+        ("fm", TITLE),
+        ("additive", "Partial levels"),
+        ("granular", "Grain window"),
+        ("tri_osc", "Oscillator mix"),
+    ];
     let mut app = headless_app("v1284-others");
     let ctx = egui::Context::default();
     app.show_rack = false;
@@ -104,8 +112,11 @@ fn v1284_only_the_fm_instrument_has_operator_routing() {
         }
         let shapes = run(&mut app, &ctx, vec![]);
         find(&shapes, "Output waveform / spectrum"); // premise: the editor painted
-        let drawn = texts(&shapes).iter().any(|t| t.0 == TITLE);
-        assert_eq!(drawn, stem == "fm", "{stem}: operator routing belongs to FM alone");
+        let all = texts(&shapes);
+        for (owner, title) in panels {
+            let drawn = all.iter().any(|t| t.0.starts_with(title));
+            assert_eq!(drawn, stem == owner, "{stem}: {title:?} belongs to {owner} alone");
+        }
         app.synth_win = None;
         run(&mut app, &ctx, vec![]);
     }

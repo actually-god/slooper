@@ -4,9 +4,9 @@
 ;   makensis -DSLOOPER_VER=<ver> -DSLOOPER_SRC=<staged-dir> packaging\slooper.nsi
 ;
 ; staged dir = the win job's stage\ tree (slooper.exe + README + LICENSE
-; + LICENSE-GPL-2.0.txt + THIRD-PARTY-NOTICES.md — the piano sample blob
-; derives from the GPL-2 TimGM6mb soundfont, so notice + license text must
-; live in $INSTDIR next to the exe).
+; + THIRD-PARTY-NOTICES.md + LICENSE-OFL-EdoAccidentals.txt — the piano
+; model's MIT notice and the notation font's license must live in $INSTDIR
+; next to the exe).
 ; Machine-wide install (elevation via RequestExecutionLevel admin), with
 ; uninstall registry entry, Start-menu group and an optional desktop
 ; shortcut. Unicode build; x64-only build refuses to install to
@@ -38,14 +38,6 @@ SetCompressor /SOLID lzma
 !define MUI_UNICON "..\assets\icon.ico"
 
 !insertmacro MUI_PAGE_LICENSE "${SLOOPER_SRC}\LICENSE"
-; Second license page (t_b68218be): the piano sample blob derives from the
-; GPL-2 TimGM6mb soundfont, so the wizard surfaces the GPL text next to the
-; MIT one — same notice + full-text standard as the deb/rpm/zip media.
-; (MUI_PAGE_* page-scoped defines reset after each insertmacro.)
-!define MUI_PAGE_HEADER_TEXT "Third-party license: GPL-2.0"
-!define MUI_PAGE_HEADER_SUBTEXT "The bundled piano samples derive from the GPL-2.0 TimGM6mb soundfont."
-!define MUI_LICENSEPAGE_TEXT_TOP "Bundled piano samples (see THIRD-PARTY-NOTICES.md):"
-!insertmacro MUI_PAGE_LICENSE "${SLOOPER_SRC}\LICENSE-GPL-2.0.txt"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\slooper.exe"
@@ -83,7 +75,6 @@ Section "slooper"
   File "${SLOOPER_SRC}\slooper.exe"
   File "${SLOOPER_SRC}\README.md"
   File "${SLOOPER_SRC}\LICENSE"
-  File "${SLOOPER_SRC}\LICENSE-GPL-2.0.txt"
   File "${SLOOPER_SRC}\THIRD-PARTY-NOTICES.md"
   File "${SLOOPER_SRC}\LICENSE-OFL-EdoAccidentals.txt"
 
@@ -119,7 +110,6 @@ Section "Uninstall"
   Delete "$INSTDIR\slooper.exe"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\LICENSE"
-  Delete "$INSTDIR\LICENSE-GPL-2.0.txt"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"
   Delete "$INSTDIR\LICENSE-OFL-EdoAccidentals.txt"
   Delete "$INSTDIR\uninstall.exe"

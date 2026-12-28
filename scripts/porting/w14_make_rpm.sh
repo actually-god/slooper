@@ -53,11 +53,10 @@ for s in $ICON_SIZES; do
     "$SRC/usr/share/icons/hicolor/${s}x$s/apps/slooper.png"
 done
 tar -C "$SRC" -czf "$SRC/slooper-$RPMVER-usr.tar.gz" usr
-# License docs ride as separate sources (t_2d1da517): the embedded piano
-# blob derives from the GPL-2 TimGM6mb soundfont, so the rpm must ship
-# notice + full GPL-2 text in its docdir. v336 (t_76bb6854): the bundled
-# 24-EDO pack subsets Bravura (SIL OFL 1.1) — its full text rides too.
-cp -a "$PKG/LICENSE" "$PKG/LICENSE-GPL-2.0.txt" "$PKG/THIRD-PARTY-NOTICES.md" \
+# License docs ride as separate sources (t_2d1da517): the notices carry
+# the piano model's MIT text. v336 (t_76bb6854): the bundled 24-EDO pack
+# subsets Bravura (SIL OFL 1.1) — its full text rides too.
+cp -a "$PKG/LICENSE" "$PKG/THIRD-PARTY-NOTICES.md" \
   "$PKG/LICENSE-OFL-EdoAccidentals.txt" "$SRC/"
 
 cat > "$ROOT/SPECS/slooper.spec" <<EOF
@@ -70,13 +69,12 @@ Name:           slooper
 Version:        $RPMVER
 Release:        $RPMREL%{?dist}
 Summary:        Clip-based DAW with MIDI and keyboard control (JACK)
-License:        MIT and GPL-2.0-only and OFL-1.1
+License:        MIT AND OFL-1.1
 URL:            https://github.com/actually-god/slooper
 Source0:        slooper-%{version}-usr.tar.gz
 Source1:        LICENSE
-Source2:        LICENSE-GPL-2.0.txt
-Source3:        THIRD-PARTY-NOTICES.md
-Source4:        LICENSE-OFL-EdoAccidentals.txt
+Source2:        THIRD-PARTY-NOTICES.md
+Source3:        LICENSE-OFL-EdoAccidentals.txt
 BuildArch:      x86_64
 
 # Hard deps ride rpm's automatic requires (the binary's real NEEDED set).
@@ -120,10 +118,10 @@ for s in $ICON_SIZES; do
   install -Dm644 usr/share/icons/hicolor/\${s}x\$s/apps/slooper.png \\
     %{buildroot}/usr/share/icons/hicolor/\${s}x\$s/apps/slooper.png
 done
-# t_2d1da517: GPL-2 notice + text must travel on-media with the binary
+# t_2d1da517: the third-party notices must travel on-media with the binary
 # v336: the OFL text for the bundled 24-EDO font subset rides along
 install -d %{buildroot}%{_docdir}/slooper
-install -m 644 %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} %{buildroot}%{_docdir}/slooper/
+install -m 644 %{SOURCE1} %{SOURCE2} %{SOURCE3} %{buildroot}%{_docdir}/slooper/
 
 %post
 touch --no-create %{_datadir}/icons/hicolor &>/dev/null || :
@@ -142,7 +140,6 @@ update-desktop-database -q %{_datadir}/applications &>/dev/null || :
 /usr/share/pixmaps/slooper.png
 /usr/share/icons/hicolor/*/apps/slooper.png
 %doc %{_docdir}/slooper/LICENSE
-%doc %{_docdir}/slooper/LICENSE-GPL-2.0.txt
 %doc %{_docdir}/slooper/THIRD-PARTY-NOTICES.md
 %doc %{_docdir}/slooper/LICENSE-OFL-EdoAccidentals.txt
 
@@ -168,7 +165,6 @@ for s in $ICON_SIZES; do
   grep -qx "/usr/share/icons/hicolor/${s}x$s/apps/slooper.png" <<<"$listing" || { echo "FATAL: rpm payload missing the ${s}px icon" >&2; exit 4; }
 done
 # t_2d1da517 license-disclosure assert: read the built payload
-grep -q '/usr/share/doc/slooper/LICENSE-GPL-2.0.txt' <<<"$listing" || { echo "FATAL: rpm payload missing LICENSE-GPL-2.0.txt" >&2; exit 5; }
 grep -q '/usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' <<<"$listing" || { echo "FATAL: rpm payload missing THIRD-PARTY-NOTICES.md" >&2; exit 5; }
 # v336 (t_76bb6854): the bundled font subset's OFL text must ride too
 grep -q '/usr/share/doc/slooper/LICENSE-OFL-EdoAccidentals.txt' <<<"$listing" || { echo "FATAL: rpm payload missing LICENSE-OFL-EdoAccidentals.txt" >&2; exit 5; }

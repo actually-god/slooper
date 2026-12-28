@@ -157,6 +157,8 @@ fn v1308_eq_stale_install_copy_is_replaced() {
     let old = V1308_BUNDLED.replace("cx2 = 10.0 + band_w + 16.0", "cx2 = 10.0 + 90.0");
     assert_ne!(old, V1308_BUNDLED);
     std::fs::write(&path, &old).unwrap();
+    // This folder outlives the run: an older .bak would hide a missing one.
+    let _ = std::fs::remove_file(path.with_extension("rs.bak"));
     app.rescan_fx();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), V1308_BUNDLED);
     assert_eq!(std::fs::read_to_string(path.with_extension("rs.bak")).unwrap(), old);
