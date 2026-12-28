@@ -167,7 +167,9 @@ src/            application source (Rust 2021 edition)
                   target-suffix helpers dylib_ext()/build_sidecar() (W3) —
                   fx.rs/synth.rs never hardcode `.so` for build artifacts
   fx.rs           effects scan/compile/cache/load, ABI validation, chains,
-                  hand-rolled user-preset JSON
+                  hand-rolled user-preset JSON. Unit tests share compiled
+                  effects (fx/shared_builds.rs); a test ABOUT compiling
+                  opens its registry with `.real_builds()`
   fxgui.rs        child editor windows (auto sliders or scripted GUIs)
   kit.rs          v54 design tokens — the single source for CHROME colors
                   (ACCENT, EDGE, KIT_BG, text/edge tokens; `Kit::of` gives

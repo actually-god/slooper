@@ -1661,7 +1661,15 @@ pub struct EffectEntry {
 pub struct Registry {
     dir: PathBuf,
     items: Vec<EffectEntry>,
+    #[cfg(test)]
+    build: BuildFn,
 }
+
+/// Compiles one script (first path) into one artifact (second path).
+type BuildFn = fn(&Path, &Path) -> Result<(), String>;
+
+#[cfg(test)]
+mod shared_builds;
 
 /// v1450: only paths and build results cross the startup thread boundary.
 #[derive(Default)]
@@ -1675,6 +1683,27 @@ impl Registry {
         Registry {
             dir,
             items: Vec::new(),
+            #[cfg(test)]
+            build: shared_builds::build,
+        }
+    }
+
+    /// For tests ABOUT compiling: run rustc for every script instead of
+    /// reusing a build another test already made (see `shared_builds`).
+    #[cfg(test)]
+    pub(crate) fn real_builds(mut self) -> Self {
+        self.build = compile_effect;
+        self
+    }
+
+    fn build_fn(&self) -> BuildFn {
+        #[cfg(test)]
+        {
+            self.build
+        }
+        #[cfg(not(test))]
+        {
+            compile_effect
         }
     }
 
@@ -1816,11 +1845,12 @@ impl Registry {
                 }
             }
         }
+        let build = self.build_fn();
         let built = crate::scriptbuild::run_bounded(&jobs, |&i| {
             // Jobs are only queued for artifacts that hashed successfully.
             let (_, src, so) = &planned[i];
             match so {
-                Ok(so) => compile_effect(src, so),
+                Ok(so) => build(src, so),
                 Err(e) => Err(e.clone()),
             }
         });
@@ -1845,7 +1875,7 @@ impl Registry {
                     // Artifact was current at plan time — reuse it, or (it
                     // vanished mid-scan) compile it solo on this thread.
                     None if so.is_file() => self.load_effect(&stem, &so),
-                    None => match compile_effect(&src, &so) {
+                    None => match self.build_fn()(&src, &so) {
                         Ok(()) => {
                             self.prune_stale(&stem, &so);
                             self.load_effect(&stem, &so)
@@ -2537,7 +2567,7 @@ mod tests {
             return; // CI without rustc: nothing to verify
         }
         let dir = temp_dir("examples");
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         let want = ["template", "parametric_eq", "space_echo"];
         for name in want {
@@ -3294,7 +3324,7 @@ mod tests {
         let dir = temp_dir("template");
         std::fs::write(dir.join(API_FILE), API_SRC).unwrap();
         std::fs::write(dir.join(TEMPLATE_FILE), TEMPLATE_SRC).unwrap();
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         // Expected rows DERIVE from the bundle — a hard-coded list once
         // silently demanded an edit for every new stock effect.
@@ -3480,7 +3510,7 @@ mod tests {
         let dir = temp_dir("v144skel");
         std::fs::write(dir.join(API_FILE), API_SRC).unwrap();
         std::fs::write(dir.join("template_v4.rs"), format!("{TEMPLATE_SRC}\n{sk}")).unwrap();
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         let it = reg
             .items()
@@ -3647,7 +3677,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
         std::fs::write(dir.join("ok.rs"), TEMPLATE_SRC).unwrap();
         std::fs::write(dir.join("broken.rs"), "fn main() { this is not rust }").unwrap();
         std::fs::write(dir.join("noinfo.rs"), "// compiles, but exports nothing\n").unwrap();
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         // A missing compiler is an environment issue, not a code bug.
         if !rustc_available() {
@@ -8416,7 +8446,7 @@ pub extern "C" fn slooper_effect_gui() -> *const EffectGuiV1 { &GUI }
                 .filter(|l| l.contains(&mine))
                 .count()
         };
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         assert!(reg.desc("crush").is_some(), "crush must load");
         let n1 = maps();
@@ -8594,7 +8624,7 @@ mod v248_pool_tests {
             std::fs::write(dir.join(format!("{name}.rs")), TEMPLATE_SRC).unwrap();
         }
         std::fs::write(dir.join("v248broken.rs"), "fn broken( {").unwrap();
-        let mut reg = Registry::open(dir.clone());
+        let mut reg = Registry::open(dir.clone()).real_builds();
         reg.rescan();
         for name in ["v248one", "v248two", "v248three"] {
             assert!(
