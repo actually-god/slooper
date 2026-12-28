@@ -298,6 +298,12 @@ fields; no project-format bump beyond adding them):
 4. pb-3 hides the lane strip whenever no orphan segs exist; the v52
    lane pins migrate to on-note gesture pins in the same commit.
 
+**Since v0.26:** `bends` holds only the recorded or imported wheel. Glides bake
+into `glide_bends`. A file with glides or curves also stores the wheel in a
+`slooper-whl` text record (`<ch>:<value>:<tick>`), because its 0xE events mix
+all three. Glides that one curve cannot hold (several on a note, or a chain)
+stay glides.
+
 ## 7. Acceptance handed down
 
 - pb-2 done when: `note_bends` + interpolation + ABI delivery have

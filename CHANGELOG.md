@@ -28,6 +28,14 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Windows:** WASAPI audio now works. A wrong system class ID, a rejected
   device format and a stream that was never started each left it silent, with
   the playhead stuck.
+- **A recorded pitch wheel survives saving and reloading.** After two reloads
+  most of the ride was gone: it became glides, then one short pitch curve. It
+  now stays as recorded, also when you edit notes or curves in the same
+  pattern. Files saved by 0.25.0 get the recording back if only that first
+  conversion had happened.
+- **A saved pitch curve no longer adds pitch-wheel messages.** One was left at
+  the end of the note after a reload, and it reached the plugin.
+- **Merging MIDI clips keeps each note's pitch curve.**
 
 ## [0.25.0] — 2026-12-28
 

@@ -10473,7 +10473,12 @@ impl App {
                         continue; // trimmed away by the clip edges
                     }
                     let st = s_tick(at - base as f64);
-                    out.notes.push(Note { start: st, ..*n });
+                    // The curve table is per pattern: bring the entry along.
+                    let bend = n.bend.and_then(|i| pat.note_bends.get(i as usize)).map(|nb| {
+                        out.note_bends.push(nb.clone());
+                        out.note_bends.len() as u32 - 1
+                    });
+                    out.notes.push(Note { start: st, bend, ..*n });
                     out.len_ticks = out.len_ticks.max(st + n.len + 1);
                 }
                 for e in pat.ccs.iter() {
@@ -10503,6 +10508,28 @@ impl App {
                         });
                     }
                 }
+                // Glides stay glides. One that a clip edge cuts keeps its
+                // shape as straight pieces.
+                if out.bend_segs.is_empty() {
+                    out.glide_ch = pat.glide_ch;
+                }
+                for g in pat.bend_segs.iter() {
+                    let place = |t: u32| (cl.pos as f64) + tick_s(t, pat.bpm);
+                    let inside = |t: u32| place(t) >= w0 && place(t) < w1;
+                    let mut parts = vec![*g];
+                    if !inside(g.t0) || !inside(g.t1) {
+                        let mut baked = Vec::new();
+                        crate::midipat::bake_seg(g, 8, &mut baked);
+                        baked.retain(|b| inside(b.at));
+                        parts = Pattern::glides_through(&baked);
+                    }
+                    let shift = |t: u32| s_tick(place(t) - base as f64);
+                    out.bend_segs.extend(parts.iter().map(|g| crate::midipat::BendSeg {
+                        t0: shift(g.t0),
+                        t1: shift(g.t1),
+                        ..*g
+                    }));
+                }
                 for e in pat.polys.iter() {
                     let at = (cl.pos as f64) + tick_s(e.at, pat.bpm);
                     if at >= w0 && at < w1 {
@@ -10514,6 +10541,7 @@ impl App {
                 }
             }
             out.sort();
+            out.bake_bends();
             let id = self.assets.len() as u32;
             // v339: the selection merge is a project render — the flag
             // keeps its row even after a save-in-place clears dirty.
@@ -18484,7 +18512,7 @@ impl App {
         // an owned curve's window are skipped, the curve itself rides as
         // sample-accurate kind-7 events.
         let regs = pat.curve_regions();
-        for m in pat.bends.iter() {
+        for m in pat.lane_bends() {
             if Pattern::in_curve_region(&regs, m.at) {
                 continue;
             }
@@ -19596,6 +19624,7 @@ impl App {
             roll.pat.press.clear();
             roll.pat.bends.clear();
             roll.pat.bend_segs.clear();
+            roll.pat.glide_bends.clear();
             roll.sel_notes.clear();
             roll.sel_nb_pt = None;
             roll.nb_pts.clear();
@@ -20753,10 +20782,12 @@ impl App {
         };
         const BEND_LANE_H: f32 = 46.0;
         // v105 (pb-3): the GLIDE LANE RETIRED onto the notes (spec § 4
-        // "Retire"). The strip exists only while a loaded project still
-        // has legacy ORPHAN segments (glides drawn into gaps — never lose
-        // sound on load, spec § 6); drawing new bends happens on the note.
-        let lane_open = !roll.pat.bend_segs.is_empty();
+        // "Retire"). The strip exists only while the pattern has legacy
+        // ORPHAN segments (glides drawn into gaps — never lose sound on
+        // load, spec § 6) or a recorded wheel; new bends go on the note.
+        let lane_open = !roll.pat.strip_segs().is_empty();
+        // The strip shows the recorded wheel, not glides.
+        let wheel_strip = lane_open && roll.pat.bend_segs.is_empty();
         let bend_h = if lane_open { BEND_LANE_H } else { 0.0 };
         // Lane bottoms ride the PREVIOUS frame's canvas bottom: the
         // toolbar readout row shifts `rect` by one row, and the wheel
@@ -21031,17 +21062,21 @@ impl App {
                     // v582: the SAME +3 caption inset as the velocity lane's.
                     egui::pos2(bend_lane.min.x + 3.0, bend_lane.min.y + 3.0),
                     egui::Align2::LEFT_TOP,
-                    "legacy glide lane \u{b7} drag its dots to fix \u{b7} Shift+RMB deletes",
+                    if wheel_strip {
+                        "recorded pitch wheel \u{b7} drag a dot to turn it into glides \u{b7} Shift+RMB deletes it"
+                    } else {
+                        "legacy glide lane \u{b7} drag its dots to fix \u{b7} Shift+RMB deletes"
+                    },
                     egui::FontId::proportional(8.0),
                     COL_VALUE_DIM,
                 );
             }
             let live_segs: Vec<(crate::midipat::BendSeg, bool)> = roll
                 .pat
-                .bend_segs
+                .strip_segs()
                 .iter()
                 .enumerate()
-                .map(|(i, g)| (*g, roll.sel_bend == Some(i)))
+                .map(|(i, g)| (*g, roll.selected_glide() == Some(i)))
                 .collect();
             let mut tmp: Vec<crate::midipat::Bend> = Vec::new();
             for (g, sel) in live_segs.iter() {
@@ -21236,6 +21271,7 @@ impl App {
                     if !in_grid(p) || in_ruler(p) || in_vel(p) || !in_bend(p) {
                         continue;
                     }
+                    // Glides only: a sweep must not take a whole recorded wheel.
                     if let Some((i, _)) = bend_hit_at(&pat.bend_segs, p) {
                         let mut ch = false;
                         if roll_delete_glide(pat, sel_bend, &mut ch, i) {
@@ -21580,9 +21616,10 @@ impl App {
                         // v52 R6: Shift+RMB deletes a glide (same language
                         // as deleting a note). Clearing the LAST glide must
                         // also clear the baked events (bake skips empties).
-                        if let Some((i, _)) = bend_hit_at(&roll.pat.bend_segs, pt) {
+                        if let Some((i, _)) = bend_hit_at(&roll.pat.strip_segs(), pt) {
                             roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, i);
-                            self.status = "glide deleted".into();
+                            self.status =
+                                if wheel_strip { "recorded wheel deleted" } else { "glide deleted" }.into();
                         }
                     } else if let Some((i, _, _)) = note_hit(&roll.pat.notes, &roll.pat.note_bends, pt) {
                         let has_curve = roll
@@ -21693,7 +21730,7 @@ impl App {
                     // everything it crosses from here.
                     let (mut n, mut g) = (0, 0);
                     if in_bend(pt) {
-                        if let Some((i, _)) = bend_hit_at(&roll.pat.bend_segs, pt) {
+                        if let Some((i, _)) = bend_hit_at(&roll.pat.strip_segs(), pt) {
                             roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, i);
                             g = 1;
                         }
@@ -21715,7 +21752,7 @@ impl App {
                     );
                 // v52 R6: the expression lanes own their bands.
                 } else if in_bend(pt) {
-                    match bend_hit_at(&roll.pat.bend_segs, pt) {
+                    match bend_hit_at(&roll.pat.strip_segs(), pt) {
                         Some((i, 0)) => {
                             roll.sel_bend = Some(i);
                             roll.gesture = RollGesture::BendEP { idx: i, end: 0 };
@@ -21733,10 +21770,13 @@ impl App {
                                 "curve drag \u{b7} up bends early, down bends late".into();
                         }
                         Some((i, _)) => {
-                            roll.sel_bend = Some(i);
-                            self.status =
+                            roll.sel_bend = (!wheel_strip).then_some(i);
+                            self.status = if wheel_strip {
+                                "recorded pitch wheel \u{b7} drag a dot to turn it into glides"
+                            } else {
                                 "glide selected \u{b7} drag a dot \u{b7} right-click = menu"
-                                    .into();
+                            }
+                            .into();
                         }
                         None => {
                             // v105: the retired lane creates NOTHING — a
@@ -22358,6 +22398,7 @@ impl App {
                         }
                     }
                     RollGesture::BendEP { idx, end } => {
+                        roll.pat.wheel_to_glides();
                         if let Some(g) = roll.pat.bend_segs.get_mut(idx) {
                             let t = tick_of(snap(sec_at(pt.x)));
                             let v = st_at(pt.y);
@@ -22373,6 +22414,7 @@ impl App {
                         }
                     }
                     RollGesture::BendCurve { idx } => {
+                        roll.pat.wheel_to_glides();
                         if let Some(g) = roll.pat.bend_segs.get_mut(idx) {
                             g.curve =
                                 ((bend_c - pt.y) / bend_amp * 100.0).clamp(-100.0, 100.0);
@@ -22796,7 +22838,7 @@ impl App {
         // the menu itself attaches at the function's end.
         let rmb_hit = roll.menu_anchor.filter(|p| in_grid(*p)).map(|p| {
             if in_bend(p) {
-                match bend_hit_at(&roll.pat.bend_segs, p) {
+                match bend_hit_at(&roll.pat.strip_segs(), p) {
                     Some((gi, _)) => RollRmbHit::Glide(gi),
                     None => RollRmbHit::Empty,
                 }
@@ -37559,21 +37601,21 @@ fn roll_sweep_samples(a: egui::Pos2, b: egui::Pos2) -> Vec<egui::Pos2> {
 
 /// v365 (card t_7cc00c74): THE glide-removal body — Shift+RMB, the glide menu
 /// row and Delete/Backspace on the selected glide all land here (v447: the
-/// lane's `del glide` button is retired). Clearing the LAST glide also clears
-/// the baked events (bake skips empties).
+/// lane's `del glide` button is retired). Without glides the strip shows the
+/// recorded wheel, which goes as a whole.
 fn roll_delete_glide(
     pat: &mut Pattern,
     sel_bend: &mut Option<usize>,
     changed: &mut bool,
     i: usize,
 ) -> bool {
-    if i >= pat.bend_segs.len() {
+    if i >= pat.strip_segs().len() {
         return false;
     }
-    pat.bend_segs.remove(i);
     if pat.bend_segs.is_empty() {
         pat.bends.clear();
     } else {
+        pat.bend_segs.remove(i);
         pat.bake_bends();
     }
     *sel_bend = None;
@@ -46760,27 +46802,32 @@ fn roll_rmb_menu(
             ui.separator();
             roll_clipboard_rows(ui, clip_n, !roll.sel_notes.is_empty(), defer);
         }
-        Some(RollRmbHit::Glide(i)) if i < roll.pat.bend_segs.len() => {
-            let s = &roll.pat.bend_segs[i];
-            ui.label(
-                RichText::new(format!("glide \u{b7} {}–{} ticks", s.t0, s.t1)).strong(),
-            )
-            .on_hover_text(
-                "A glide bends pitch from its start value to its end value \
-                 \u{b7} drag its dots in the legacy lane; this strip holds \
-                 glides that no longer sit on a note",
-            );
-            if ui
-                .button("Delete glide (Shift+RMB)")
-                .on_hover_text(
+        Some(RollRmbHit::Glide(i)) if i < roll.pat.strip_segs().len() => {
+            let (title, tip, verb, verb_tip, done) = match roll.pat.bend_segs.get(i) {
+                Some(s) => (
+                    format!("glide \u{b7} {}–{} ticks", s.t0, s.t1),
+                    "A glide bends pitch from its start value to its end value \
+                     \u{b7} drag its dots in the legacy lane; this strip holds \
+                     glides that no longer sit on a note",
+                    "Delete glide (Shift+RMB)",
                     "Remove this glide now \u{2014} or Shift+right-click it \u{b7} \
                      Shift+right-DRAG sweeps many away",
-                )
-                .clicked()
-            {
+                    "glide deleted",
+                ),
+                None => (
+                    "recorded pitch wheel".to_string(),
+                    "Pitch-wheel messages from a recording or an imported file \
+                     \u{b7} drag a dot to turn them into glides you can edit",
+                    "Delete recorded wheel (Shift+RMB)",
+                    "Remove every recorded pitch-wheel message from this pattern",
+                    "recorded wheel deleted",
+                ),
+            };
+            ui.label(RichText::new(title).strong()).on_hover_text(tip);
+            if ui.button(verb).on_hover_text(verb_tip).clicked() {
                 roll_delete_glide(&mut roll.pat, &mut roll.sel_bend, &mut roll.changed, i);
                 roll.menu_anchor = None;
-                *status = "glide deleted".into();
+                *status = done.into();
                 ui.close();
             }
         }
@@ -77399,7 +77446,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let r = app.piano_roll.as_ref().unwrap();
         assert!(r.pat.bend_segs.is_empty(), "lane drag must NOT create glides now");
-        assert!(r.pat.bends.is_empty(), "no baked pitch-bend either");
+        assert!(r.pat.lane_bends().next().is_none(), "no baked pitch-bend either");
         assert!(r.pat.note_bends.is_empty(), "and no curve was drawn from there");
     }
 
@@ -77481,7 +77528,7 @@ mod tests {
             // v167 (pbc-1): the curve is NOT baked to the audible lane —
             // it plays as sample-accurate kind-7 events, and owns its
             // note window for the lane-skip law.
-            assert!(r.pat.bends.is_empty(), "v167: lane excludes owned curves");
+            assert!(r.pat.lane_bends().next().is_none(), "v167: lane excludes owned curves");
             assert!(!r.pat.curve_regions().is_empty(), "curve owns its playback window");
         }
         // The gesture must NOT move the source note, and must echo.
@@ -77510,7 +77557,7 @@ mod tests {
             r.pat.bake_bends();
         }
         frame(&mut app, &ctx, vec![]);
-        assert!(!app.piano_roll.as_ref().unwrap().pat.bends.is_empty());
+        assert!(!app.piano_roll.as_ref().unwrap().pat.glide_bends.is_empty());
         // END dot: x = grid_x0 + 1440/3; y = lane center − 3/12 * (46*0.42).
         let bend_c = bot - 23.0;
         let dot = egui::pos2(grid_x0 + 480.0, bend_c - 3.0 / 12.0 * (46.0 * 0.42));
@@ -77545,7 +77592,7 @@ mod tests {
         {
             let r = app.piano_roll.as_ref().unwrap();
             assert!(r.pat.bend_segs.is_empty(), "glide deleted");
-            assert!(r.pat.bends.is_empty(), "no ghost pitch-bend left");
+            assert!(r.pat.lane_bends().next().is_none(), "no ghost pitch-bend left");
             assert!(app.status.contains("deleted"), "status: {}", app.status);
         }
     }
@@ -77628,7 +77675,7 @@ mod tests {
             assert_eq!(nb.pts.len(), 2, "collinear stroke -> line: {:?}", nb.pts);
             // v167 (pbc-1): audible carrier = kind-7 curve events, not the
             // baked lane (which now stays legacy-shape).
-            assert!(r.pat.bends.is_empty(), "v167: lane excludes owned curves");
+            assert!(r.pat.lane_bends().next().is_none(), "v167: lane excludes owned curves");
             assert!(!r.pat.curve_regions().is_empty(), "curve audible via its window");
         }
         assert!(app.status.contains("pitch curve"), "status: {}", app.status);
@@ -77676,7 +77723,7 @@ mod tests {
             assert!(nb.pts[1].cents > 800.0, "endpoint pulled way up: {}", nb.pts[1].cents);
             // v167 (pbc-1): edits keep the curve OUT of the audible lane;
             // the window bookkeeping is what must stay live.
-            assert!(r.pat.bends.is_empty(), "v167: lane excludes owned curves");
+            assert!(r.pat.lane_bends().next().is_none(), "v167: lane excludes owned curves");
             assert!(!r.pat.curve_regions().is_empty(), "window still owned after edit");
         }
         assert!(app.status.contains("curve point"), "echo: {}", app.status);
@@ -77755,7 +77802,7 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             assert_eq!(r.pat.notes.len(), 1, "note KEPT");
             assert!(r.pat.notes[0].bend.is_none(), "curve handle gone");
-            assert!(r.pat.bends.is_empty(), "audible lane cleaned");
+            assert!(r.pat.lane_bends().next().is_none(), "audible lane cleaned");
             assert!(r.pat.note_bends.is_empty(), "table compacted");
         }
         assert!(app.status.contains("curve removed"), "echo: {}", app.status);
@@ -77787,7 +77834,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let r = app.piano_roll.as_ref().unwrap();
         assert!(r.pat.notes.is_empty(), "note gone");
-        assert!(r.pat.bends.is_empty(), "curve left the audible lane");
+        assert!(r.pat.lane_bends().next().is_none(), "curve left the audible lane");
         assert!(r.pat.note_bends.is_empty(), "table compacted");
     }
 
@@ -77820,7 +77867,7 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             assert_eq!(r.pat.notes.len(), 1, "note kept");
             assert!(r.pat.notes[0].bend.is_none(), "menu cleared the curve");
-            assert!(r.pat.bends.is_empty(), "lane cleaned");
+            assert!(r.pat.lane_bends().next().is_none(), "lane cleaned");
         }
         assert!(app.status.contains("curve removed"), "echo: {}", app.status);
         // ---- toolbar button path (re-arm a curve, select, one click) ----
@@ -77841,7 +77888,7 @@ mod tests {
             let r = app.piano_roll.as_ref().unwrap();
             assert_eq!(r.pat.notes.len(), 1, "notes stay");
             assert!(r.pat.notes[0].bend.is_none(), "button cleared the curve");
-            assert!(r.pat.bends.is_empty(), "lane cleaned again");
+            assert!(r.pat.lane_bends().next().is_none(), "lane cleaned again");
         }
         assert!(app.status.contains("cleared"), "echo: {}", app.status);
     }
@@ -77865,10 +77912,10 @@ mod tests {
             .lines()
             .filter(|l| {
                 let t = l.trim_start();
-                !t.starts_with("//") && t.contains("lane_open = !roll.pat.bend_segs.is_empty()")
+                !t.starts_with("//") && t.contains("lane_open = !roll.pat.strip_segs().is_empty()")
             })
             .count();
-        assert_eq!(active, 1, "the legacy strip opens ONLY from orphan segs");
+        assert_eq!(active, 1, "the strip opens ONLY from orphan segs or a recorded wheel");
     }
 
     #[test]
@@ -78615,6 +78662,7 @@ mod tests {
     include!("ui/v1790_roll_note_move_buttons_tests.rs");
     include!("ui/v1800_roll_tool_modes_tests.rs");
     include!("ui/v1810_roll_advanced_commands_tests.rs");
+    include!("ui/v1860_wheel_strip_tests.rs");
     include!("ui/v1820_roll_toolbar_docs_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
@@ -79190,7 +79238,7 @@ mod tests {
         frame(&mut app, &ctx, vec![]);
         let r = app.piano_roll.as_ref().unwrap();
         assert!(r.pat.bend_segs.is_empty(), "the sweep removed the glide");
-        assert!(r.pat.bends.is_empty(), "and its baked events");
+        assert!(r.pat.lane_bends().next().is_none(), "and its baked events");
         assert!(app.status.contains("glide"), "echo names glides: {}", app.status);
     }
 
@@ -126982,12 +127030,12 @@ mod tests {
             r.focused = true;
         }
         frame(&mut app, &ctx, vec![]);
-        assert!(!app.piano_roll.as_ref().unwrap().pat.bends.is_empty());
+        assert!(!app.piano_roll.as_ref().unwrap().pat.glide_bends.is_empty());
         frame_keys(&mut app, &ctx, v124_tap(egui::Key::Delete));
         frame(&mut app, &ctx, vec![]);
         let r = app.piano_roll.as_ref().unwrap();
         assert!(r.pat.bend_segs.is_empty(), "selected glide deleted");
-        assert!(r.pat.bends.is_empty(), "no ghost pitch-bend left");
+        assert!(r.pat.lane_bends().next().is_none(), "no ghost pitch-bend left");
         assert!(r.sel_bend.is_none());
         assert_eq!(app.status, "glide deleted");
     }

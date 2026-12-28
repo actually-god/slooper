@@ -5117,11 +5117,10 @@ fn stage_midi_events(
     // v42/MPE lanes: bends (kind 5, 14-bit split) and per-note AT (kind 4).
     // v167 (pbc-1): events inside an owned note curve's tick window are
     // SKIPPED — the drawn curve is the carrier there (materialized below as
-    // sample-accurate kind-7 events, full ±2400¢). The baked lane keeps
-    // carrying orphan segments and hand-imported bends, and `bake_bends`
-    // still writes it as the SMF-export/legacy shape.
+    // sample-accurate kind-7 events, full ±2400¢). The lane carries orphan
+    // segments and the recorded or imported wheel.
     let regs = pat.curve_regions();
-    for m in pat.bends.iter() {
+    for m in pat.lane_bends() {
         if crate::midipat::Pattern::in_curve_region(&regs, m.at) {
             continue;
         }
@@ -6058,7 +6057,7 @@ fn stage_track_events(
                 .get(cl.asset as usize)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            for m in pat.bends.iter() {
+            for m in pat.lane_bends() {
                 if crate::midipat::Pattern::in_curve_region(regs, m.at) {
                     continue;
                 }
@@ -15933,6 +15932,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
     include!("v1700_one_instrument_tests.rs");
+    include!("v1860_wheel_lane_tests.rs");
 }
 
 #[cfg(test)]
