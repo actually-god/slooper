@@ -1255,7 +1255,7 @@ impl NotificationHandler for Notif {
         // Latest-wins is safe because `Evt::Ports` always carries the FULL
         // current list (never a delta) and the GUI replaces its mirror
         // wholesale (ui.rs `Evt::Ports` arm); pinned by
-        // v224_dirty_slot_single_origin / v224_send_ports_try_retired.
+        // v224_dirty_slot_single_origin / v224_notify_path_only_marks_dirty.
         self.ports_dirty.store(true, Ordering::Relaxed);
     }
 

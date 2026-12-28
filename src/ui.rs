@@ -29459,7 +29459,7 @@ impl eframe::App for App {
 
         // Mirror the recorder arms into the RT flag. Whole-project LOOP
         // suspends wrapping while that flag is set; ordinary play runs past
-        // the project end regardless (`v203_rt_transport_rolls_past_end_with_or_without_recorder`).
+        // the project end regardless (`v474_transport_rolls_past_project_end_until_stop`).
         let rec_any = (0..MAX_LOOPS).any(|t| {
             self.backend.engine.rec_state_of(t) == TR_REC
                 || self.midi_rec[t].armed

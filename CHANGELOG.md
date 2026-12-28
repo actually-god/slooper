@@ -11,6 +11,12 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
 - **Windows:** slooper now starts on machines without OpenGL 2.0 (virtual
   machines, Remote Desktop, no GPU driver) by drawing with Direct3D 12. It
   used to exit at launch without any message; a startup failure now shows one.
+- **Exports use the preset a VST2 or CLAP plugin is playing.** After you picked
+  a preset in the plugin's own window, an export could play the old sound,
+  because it copied the knob positions but not the rest of the patch.
+- **A CLAP plugin reopened from its saved state keeps that state's knob
+  values.** slooper used to send it the default ones.
+
 ### Before you update
 
 - **The default piano sounds different**, including in existing projects that

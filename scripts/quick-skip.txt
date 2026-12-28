@@ -7,7 +7,6 @@
 audio::tests::v189_slot_edges_grow_past_initial_table
 audio::tests::v207_stock_compressor_slot_keys_duck_only_chosen_source
 audio::tests::v215_solo_never_gates_sc_taps
-audio::tests::v253_route_prefx_chain_processes_received
 audio::tests::v272_default_master_chain_bit_exact
 audio::tests::v272_export_master_chain_full_only
 audio::tests::v272_master_chain_processes_the_sum
