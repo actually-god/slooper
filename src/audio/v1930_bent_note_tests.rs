@@ -304,12 +304,22 @@ fn v1930_audio_starts_and_ends_with_the_note() {
     // A copy that still rings from the note before gives the same audio.
     let copy = V1930Synth::new(700, 4_800);
     v1930_render(&v1930_pattern(50, 100, &[]), &copy);
-    copy.process_with_midi(&[0.0; 512], &mut [0.0; 512], &[(0, [0x90, 40, 100])]);
+    crate::vsthost::StageEntry::process_with_midi(&copy, &[0.0; 512], &mut [0.0; 512], &[(0, [0x90, 40, 100])]);
     assert_eq!(v1930_render(&steady, &copy), plain);
     // A release that never ends is faded out after 10 s.
     let long = v1930_render(&steady, &V1930Synth::new(0, usize::MAX));
     assert_eq!(long.len(), 24_000 + 480_000);
     assert!(v1890_peak(&long[503_000..503_700]) > 0.9 && long[503_999] == 0.0);
+}
+
+/// Two octaves above this key is past what 48 kHz can hold: silence, not a
+/// wrong tone.
+#[test]
+fn v1930_fast_reads_do_not_alias() {
+    let top = v1930_render(&v1930_pattern(120, 480, &[(0.0, 0.0), (0.4, 0.0), (0.6, 2400.0)]), &V1930Synth::new(0, 0));
+    let peak = |r: std::ops::Range<usize>| v1890_peak(&top[r]);
+    assert!(peak(1_000..9_000) > 0.99);
+    assert!(peak(15_000..23_900) < 0.001, "{}", peak(15_000..23_900));
 }
 
 /// Without a bend it is the export's note: velocity, trim and tempo included.

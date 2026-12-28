@@ -96,7 +96,8 @@ impl BentNote {
     /// has crashed.
     ///
     /// Takes milliseconds to seconds: never call it on the UI or audio thread.
-    /// A copy can be used again, but it keeps the controller values it was sent.
+    /// A copy can be used again, but it keeps controller values this note set
+    /// (pedals and the wheel are reset).
     pub fn render(&self, copy: &dyn StageEntry, tp: &HostTransport) -> Option<Vec<f32>> {
         let sr = self.sr as usize;
         let len = self.bend.len() - 1;
@@ -110,14 +111,14 @@ impl BentNote {
             at += speed(i);
         }
 
-        // The copy may still ring from the note before.
-        let parked = HostTransport { playing: false, ..*tp };
+        // Release what still rings from the note before, set the controllers,
+        // then wait for silence. That also gives them a second to settle.
         copy.all_notes_off();
-        play(copy, &[], 0, TAIL_S * sr, sr, &parked);
         for msgs in self.before.chunks(BEFORE_PER_BLOCK) {
             let msgs: Vec<_> = msgs.iter().map(|m| (0, *m)).collect();
             copy.process_with_midi(&[0.0; VST_BLOCK], &mut [0.0; VST_BLOCK], &msgs);
         }
+        play(copy, &[], 0, TAIL_S * sr, sr, &HostTransport { playing: false, ..*tp });
 
         // On the tape every message moves to where it will be read at its time.
         let events: Vec<_> = self

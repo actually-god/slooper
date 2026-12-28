@@ -5,7 +5,9 @@
 // real time; the curve is then applied to that audio. Two shifters:
 //   grain = pitch-synchronous overlap-add: keeps formants and note timing.
 //   tape  = variable-rate read of a longer render: works on any sound, moves
-//           formants, and speeds the sound's own motion with the pitch.
+//           formants, and speeds the sound's own motion with the pitch. This is
+//           slooper's own `audio::bent_note`. It is measured against another
+//           take, so a plugin that drifts from note to note shows that drift.
 // `wheel` is the path before that design: the curve as MIDI pitch bend.
 //
 //   cargo run --profile citest --example bent_note_probe -- <plugin> <V2|V3|CLAP> [key] [wav dir]
@@ -463,7 +465,7 @@ fn main() {
     let note = BentNote::new(&pat, &Clip::new(0, 0), 0, SR as u32, TickCtx::legacy()).expect("the clip plays it");
     let mut taped = note.render(&*e, &HostTransport::idle()).expect("the plugin crashed");
     let tape_ms = t.elapsed().as_secs_f64() * 1e3 / (LEN / SR) as f64;
-    println!("cost per second of note: {method} {g_ms:.1} ms, tape {tape_ms:.1} ms with its plugin render, {:.2} s of release", (taped.len() - LEN) as f64 / SR as f64);
+    println!("cost per second of note: {method} {g_ms:.1} ms, tape {tape_ms:.1} ms with its plugin render, sounds for {:.2} s", taped.len() as f64 / SR as f64);
     taped.resize(LEN, 0.0);
 
     // The same curve as slooper sends it before the design: kind 7 -> wheel.
@@ -614,7 +616,8 @@ fn main() {
     };
     let home = level(&*e, key);
     for _ in 0..3 {
-        println!("scale: key {key} played again, unbent: colour {:.1}", colour(&level(&*e, key).0, &home.0));
+        let (l, f) = level(&*e, key);
+        println!("scale: key {key} played again, unbent: colour {:.1}, {:+.1} cents", colour(&l, &home.0), 1200.0 * (f / home.1).log2());
     }
     for k in [key - 12, key + 12] {
         let (l, f) = level(&*e, k);

@@ -1,7 +1,7 @@
 # Pitch curves that work on every instrument: design
 
-Status: steps 1 and 2 are built, curves still go out as pitch bend. Card
-t_12d994b1, 2026-12-28.
+Status: steps 1 to 3 are built, but nothing uses the renderer yet: curves still
+go out as pitch bend. Card t_12d994b1, 2026-12-28.
 Probe: `examples/bent_note_probe.rs`.
 
 User report: *"The piano roll pitch bends don't work properly for some
@@ -323,6 +323,9 @@ In order. Each is one card.
 3. **Add the bent-note renderer with tape:** effective curve, single-note render,
    varying-speed read. Offline function, not connected yet. *Check: within 5
    cents on the fixture synth at holds and glides across +/-24 st.*
+   **Built in v1930**: `src/audio/bent_note.rs`, worst error 0.8 cents. The
+   caller opens the copy and makes the choice of shifter. What the note cannot
+   see: a pedal or glide that an earlier clip left in force.
 4. **Add the formant-preserving shifter selection.** Use harmonic resynthesis as the reference for a voiced instrument; keep the existing tape baseline. *Check: on Delay Lama
    at keys 48, 60 and 72, echo on and off, no point is missed by both readers and
    colour stays under 6 dB; roughness at -24 st is lower than in section 2; the
