@@ -71,7 +71,10 @@ impl crate::vsthost::StageEntry for V1930Synth {
             for &(_, m) in events.iter().filter(|e| e.0 == i) {
                 s.msgs.push((s.now, m));
                 match (m[0] & 0xF0, m[1]) {
-                    (0x90, key) => s.note = Some((key, s.now, None)),
+                    (0x90, key) => {
+                        assert!(s.note.is_none_or(|n| n.2.is_some()), "a held note is released first");
+                        s.note = Some((key, s.now, None));
+                    }
                     (0x80, _) => s.note = s.note.map(|n| (n.0, n.1, Some(s.now))),
                     (0xB0, 7) => s.level = m[2] as f32 / 127.0,
                     _ => {}
