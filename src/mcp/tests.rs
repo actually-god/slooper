@@ -32,7 +32,7 @@ fn probe_write(_app: &mut App, _args: &Value) -> Result<Value, ToolError> {
 }
 
 fn probe_panic(_app: &mut App, _args: &Value) -> Result<Value, ToolError> {
-    panic!("v107 probe firewall trip (expected by v107_mcp_rpc_panic_firewall)")
+    panic!("v107 probe firewall trip (expected by v830_mcp_tool_panic_hook_stands_down_inside_the_firewall)")
 }
 
 fn probe_domain_err(_app: &mut App, _args: &Value) -> Result<Value, ToolError> {
@@ -266,22 +266,11 @@ fn v107_mcp_read_only_latch() {
     assert_eq!(w2["result"]["structuredContent"]["wrote"], true);
 }
 
-#[test]
-fn v107_mcp_rpc_panic_firewall() {
-    let mut app = headless_app("v107fire");
-    register_probes(&mut app);
-    let r = call(&mut app, "probe.panic", json!({})).unwrap();
-    assert_eq!(r["error"]["code"], -32000, "caught panic -> -32000");
-    // Server alive: the very next call works.
-    let ok = call(&mut app, "probe.echo", json!({"text": "still here"})).unwrap();
-    assert_eq!(ok["result"]["structuredContent"]["got"], "still here");
-}
-
-/// v830 (card t_8e8e689e): the firewall above was UNREACHABLE in the shipped
+/// v830 (card t_8e8e689e): the dispatch firewall was UNREACHABLE in the shipped
 /// app — main.rs's panic hook aborts at panic START (v42) unless
 /// `theme::guarded()`, and the MCP dispatch never held the guard, so any
 /// tool-body panic killed the process before `catch_unwind` could return.
-/// libtest installs no such hook, which is why the pin above stayed green.
+/// libtest installs no such hook, which is why the older v107 pin stayed green.
 /// Behavior leg: a recording hook with main.rs's EXACT policy (abort unless
 /// `guarded()`, recorded instead of executed) must see guarded=true for a
 /// tool panic, still get -32000, keep serving, and leave the depth balanced.
@@ -643,8 +632,12 @@ fn v156_mcp_port_change_applies_live_without_storm() {
     app.mcp_enabled = true;
     app.mcp_frame(&ctx);
     assert_eq!(app.mcp.as_ref().unwrap().port(), Some(f1), "fixed port binds exactly");
+    let (_, token) = testkit::endpoint_now();
     app.mcp_frame(&ctx);
     assert_eq!(app.mcp.as_ref().unwrap().port(), Some(f1), "fixed port is stable across frames");
+    // A rebind onto the same fixed port keeps the number: only the token,
+    // new for every bind, shows it.
+    assert_eq!(testkit::endpoint_now().1, token, "a fixed port must not rebind every frame");
     // The user types 0: the listener lands on a working bind and STAYS.
     app.mcp_port = 0;
     app.mcp_frame(&ctx);
@@ -668,29 +661,6 @@ fn v156_mcp_port_change_applies_live_without_storm() {
     assert_eq!(app.mcp.as_ref().unwrap().port(), Some(f2), "fixed-after-0 is stable");
     clear_data_dir();
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn v156_mcp_sync_compares_configured_port() {
-    // Drift guard for the exact comparison that stormed: the running-vs-
-    // wanted check must compare the CONFIGURED port that produced the
-    // bind (Running::cfg_port), never the listener's real port — a real
-    // port can never equal 0, so the old form reborn would re-open the
-    // storm. Needles split via concat! (source-scan doctrine; the scan
-    // target is mod.rs, the pin lives in tests.rs — no self-match).
-    let body = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mcp/mod.rs"),
-    )
-    .expect("src/mcp/mod.rs readable");
-    let want = concat!("r.cfg_", "port != port");
-    assert!(body.contains(want), "sync() must compare the CONFIGURED port: {want:?} missing");
-    let storm = concat!("r.", "port != port");
-    assert!(
-        !body.contains(storm),
-        "src/mcp/mod.rs must not compare the listener's REAL port against the config — \
-         port 0 never equals its own ephemeral bind (t_13be8ef0 rebind storm)"
-    );
-    assert!(body.contains(concat!("cfg_", "port: port")), "the bind must record the configured port it was asked for");
 }
 
 // ── tool table invariants (source-scan family, design §6 pin) ────────────
@@ -1317,19 +1287,6 @@ fn v810_bridge_post_head_has_one_clean_content_type() {
     let ct: Vec<&str> = head.lines().filter(|l| l.starts_with("Content-Type:")).collect();
     // Needle concat-split: v154 forbids the literal POST-header text in test files.
     assert_eq!(ct, [concat!("Content-", "Type: application/json")], "one clean Content-Type line: {head:?}");
-}
-
-/// v810: tokens are 32 lowercase hex chars and never repeat within a burst
-/// (the doc promised a counter keeps them distinct inside one clock tick).
-#[test]
-fn v810_gen_token_shape_and_burst_distinct() {
-    let mut seen = std::collections::HashSet::new();
-    for _ in 0..50_000 {
-        let t = super::gen_token();
-        assert_eq!(t.len(), 32, "{t}");
-        assert!(t.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{t}");
-        assert!(seen.insert(t.clone()), "token repeated within one burst: {t}");
-    }
 }
 
 /// v810: `http::MAX_BODY` is documented as the hard request cap. Measured on

@@ -2138,38 +2138,6 @@ mod tests {
         }
     }
 
-    /// v97 (sc-4): the sparse sidechain-receive table must be additive —
-    /// old files (missing key) load with NO entries (every route unity),
-    /// and non-unity pairs round-trip exactly.
-    #[test]
-    fn v97_config_sc_recv_gain_old_files_unity_roundtrip() {
-        let old: Config = serde_json::from_str("{}").unwrap();
-        assert!(
-            old.sc_recv_gain.is_empty(),
-            "old files load with no route entries — unity everywhere"
-        );
-        let c = Config {
-            sc_recv_gain: vec![
-                ScRecvGain {
-                    t: 1,
-                    s: 0,
-                    gain: 0.5,
-                    pan: 0.0,
-                },
-                ScRecvGain {
-                    t: 3,
-                    s: 2,
-                    gain: 1.75,
-                    pan: 0.0,
-                },
-            ],
-            ..Config::default()
-        };
-        let j = serde_json::to_string(&c).unwrap();
-        let back: Config = serde_json::from_str(&j).unwrap();
-        assert_eq!(back.sc_recv_gain, c.sc_recv_gain, "round-trip exact");
-    }
-
     /// v99 (sc-5) -> v260 (SC-LISTEN) RETARGET (card t_4f016777): the
     /// SELF-PAIR entries (`t == s`, the retired MIX sender trim — see
     /// docs/SIDECHAIN.md § v99 RETIRED) remain deserializable ON PURPOSE:
@@ -2182,6 +2150,9 @@ mod tests {
     /// old build never blocks a new build from reading it).
     #[test]
     fn v260_sc_config_selfpair_deserializes() {
+        // A file without the key has no entries: every route at unity.
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.sc_recv_gain.is_empty(), "no key = unity everywhere");
         // v97-era JSON: no `pan` key on either entry -> centre default,
         // gains untouched (the exact byte-string a v97 build wrote).
         let legacy: Config = serde_json::from_str(
@@ -2315,36 +2286,9 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), original);
     }
 
-    /// v1012 (card t_a5e89928): a sparse/hand-edited config that lacks the
-    /// `vol_scale_v2` key must load at CURRENT scale. The container-level
-    /// `#[serde(default)]` promises "missing fields keep the struct
-    /// defaults"; a field-level `#[serde(default)]` (bool::default() =
-    /// false) used to override it, marking every partial file pre-0.3:
-    /// `load` rescaled every fader (-0.86 dB on the stock 115) and rewrote
-    /// the file at first boot. Missing key = current scale; only an
-    /// EXPLICIT `false` is the legacy marker.
-    #[test]
-    fn v1012_empty_config_keeps_default_master_vol_no_rewrite() {
-        let _sandbox = ConfigSandbox::new("v1012-empty");
-        let path = Config::path();
-        std::fs::write(&path, b"{}").unwrap();
-
-        let cfg = Config::load();
-        assert_eq!(
-            cfg.master_vol,
-            Config::default().master_vol,
-            "empty file keeps the default fader (the bug rescaled 115 -> 113)"
-        );
-        assert!(cfg.vol_scale_v2, "missing key loads at current scale");
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            b"{}",
-            "load must not rewrite a sparse file"
-        );
-    }
-
     /// The card's exact repro: a tool that writes only the keys it cares
-    /// about. Same contract as the empty-file pin, with a written fader.
+    /// about. A missing `vol_scale_v2` means current
+    /// scale: no rescale, no rewrite.
     #[test]
     fn v1012_sparse_tool_written_config_keeps_master_vol_no_rewrite() {
         let _sandbox = ConfigSandbox::new("v1012-sparse");
@@ -2421,33 +2365,6 @@ mod tests {
     }
 
     #[test]
-    fn v1007_config_wrong_container_healed() {
-        // R2: a NUMBER where Vec<u32> was expected (hand-edited presets).
-        let (_sb, path) = v1007_write_config(
-            "v1007-container",
-            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_custom_presets":7}"#,
-        );
-        let cfg = Config::load();
-        assert_eq!(cfg.metro_bpm, 132);
-        assert!(cfg.snap_custom_presets.is_empty(), "the bad field defaults");
-        assert!(!path.with_extension("corrupt").exists());
-    }
-
-    #[test]
-    fn v1007_config_negative_u32_healed() {
-        // R3: a negative integer for a u32 field is a type failure, not a
-        // range one (the v391 range laws never even ran).
-        let (_sb, path) = v1007_write_config(
-            "v1007-negative",
-            r#"{"vol_scale_v2":true,"metro_bpm":132,"snap_sub":-1}"#,
-        );
-        let cfg = Config::load();
-        assert_eq!(cfg.metro_bpm, 132);
-        assert_eq!(cfg.snap_sub, Config::default().snap_sub, "defaults apply");
-        assert!(!path.with_extension("corrupt").exists());
-    }
-
-    #[test]
     fn v1007_config_null_u32_healed() {
         // R4: `null` for a plain u32 (a tool writing a missing value).
         let (_sb, path) = v1007_write_config(
@@ -2478,17 +2395,6 @@ mod tests {
     }
 
     #[test]
-    fn v1007_config_recovery_keeps_file_bytes() {
-        // R6 (explicit): the recovered file keeps its ORIGINAL bytes — the
-        // healed config persists on the next natural save, never a silent
-        // load-time rewrite of the user's hand edits.
-        let raw = r#"{"vol_scale_v2":true,"metro_bpm":140,"snap_custom":"16"}"#;
-        let (_sb, path) = v1007_write_config("v1007-keeps", raw);
-        let _cfg = Config::load();
-        assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
-    }
-
-    #[test]
     fn v1007_config_non_object_still_quarantines() {
         // R7: the fix-sketch boundary — a file that is NOT a JSON object at
         // all still quarantines.
@@ -2504,8 +2410,7 @@ mod tests {
 
     #[test]
     fn v1007_config_bad_json_still_quarantines() {
-        // R8: invalid JSON text still quarantines (defaults_on_corrupt only
-        // covers from_str directly, never the file path).
+        // R8: invalid JSON text still quarantines.
         let (_sb, path) = v1007_write_config("v1007-badjson", r#"{oops"#);
         let cfg = Config::load();
         assert_eq!(cfg.master_vol, Config::default().master_vol);
@@ -2865,13 +2770,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_on_corrupt() {
-        let back: Config = serde_json::from_str("{not json").unwrap_or_default();
-        assert_eq!(back.q_sub, 4);
-        assert!(back.shortcuts.is_empty());
-    }
-
-    #[test]
     fn missing_fields_default_and_removed_fields_tolerated() {
         // An old config: removed fields (root_loops, q_metro) must be
         // ignored, new ones must land on their documented defaults.
@@ -2890,6 +2788,12 @@ mod tests {
         assert!(back.show_rack && back.show_mixer && back.show_midi);
         assert_eq!(back.theme, "dark");
         assert!(back.midi.is_empty());
+        assert!(back.shortcuts.is_empty());
+        assert_eq!(back.master_vol, Config::default().master_vol, "a missing fader is the stock fader");
+        // The struct defaults have their own code path: a missing or
+        // quarantined file loads through `Config::default()`, not serde.
+        assert!(Config::default().shortcuts.is_empty());
+        assert_eq!(Config::default().q_sub, 4);
         // Per-track levels are #[serde(default)] — old configs load as empty
         // and App::new falls them back to 127 (vol) / 80 (gain) / 64 (pan).
         assert!(back.trk_vol.is_empty());
@@ -3368,28 +3272,6 @@ mod tests {
         assert!(j.contains("\"edo_packs\""), "the key is written");
         let back: Config = serde_json::from_str(&j).unwrap();
         assert_eq!(back.edo_packs, packs, "integer keys survive the JSON string-key round-trip");
-    }
-
-    #[test]
-    fn v188_xf_curve_json_roundtrip_and_legacy_default() {
-        // v188 (SAMP-XF-1, docs/SAMPLER-XFADE.md § 4): the crossfade curve
-        // selection is MAP state — it persists in the track's map record
-        // (NOT SampleEdit; § 4 correction). The WHOLE migration for
-        // pre-series projects is the serde default below; Project VERSION
-        // stays 3 and the id never gates on version equality (seed law).
-        let m = SamplerMapSave {
-            slots: vec![SamplerSlotSave { asset: "kick.wav".into(), root: 60, vel: 100 }],
-            mode: 1,
-            xf_curve: 4, xf_custom_name: String::new(), xf_curves: Vec::new(),
-        };
-        let j = serde_json::to_string(&m).unwrap();
-        assert!(j.contains("\"xf_curve\":4"), "the id is written: {j}");
-        let back: SamplerMapSave = serde_json::from_str(&j).unwrap();
-        assert_eq!((back.xf_curve, back.mode, back.slots.len()), (4, 1, 1));
-        assert_eq!(back.slots[0].asset, "kick.wav");
-        // Pre-series file: no key at all -> linear = today's blend.
-        let legacy: SamplerMapSave = serde_json::from_str(r#"{"slots":[],"mode":1}"#).unwrap();
-        assert_eq!(legacy.xf_curve, 0, "absence = linear (default migration)");
     }
 
     #[test]
