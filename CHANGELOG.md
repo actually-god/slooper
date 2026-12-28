@@ -4,6 +4,14 @@ All notable changes to slooper are documented here, newest first.
 Versions are the git tags (`v<X.Y.Z>`); builds live on
 [the releases page](https://github.com/actually-god/slooper/releases).
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows:** WASAPI audio now works. A wrong system class ID, a rejected
+  device format and a stream that was never started each left it silent, with
+  the playhead stuck.
+
 ## [0.25.0] — 2026-12-28
 
 The **mixing and arranging release**: route any track anywhere, key

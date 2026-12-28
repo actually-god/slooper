@@ -1791,3 +1791,12 @@ distro's image and memcheck, not with ASan on a different host.
   this session failed 1/605 (test name lost to output truncation —
   do not read anything into it); the post-fix unskipped monolith run
   is the authoritative verdict.
+- **2026-12-28 v1870 — WASAPI never played on real Windows**: the W5 backend
+  had only been compiled and source-pinned. Three faults hid behind each other:
+  the hand-typed enumerator CLSID was wrong (0x80040154; windows-rs does ship
+  `MMDeviceEnumerator`), `Initialize` got an 18-byte copy of a 40-byte
+  `WAVEFORMATEXTENSIBLE` (0x80070057), and no client was ever `Start`ed, so the
+  RT wait never woke. `apply` also cleared the fault slot after spawning the RT
+  thread, which could erase a start failure and skip recovery. Stream events
+  are now `Owned<HANDLE>`. `v1870_applied_output_serves_blocks` drives a real
+  device; hosted CI runners have none, so there it prints `skipped`.
