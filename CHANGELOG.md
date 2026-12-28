@@ -25,6 +25,9 @@ Versions are the git tags (`v<X.Y.Z>`); builds live on
   [fan455_piano_synthesis](https://github.com/fan455/fan455_piano_synthesis).
   It replaces the GPL-2 TimGM6mb samples, and slooper no longer bundles any
   recorded piano samples.
+- **Windows:** WASAPI audio now works. A wrong system class ID, a rejected
+  device format and a stream that was never started each left it silent, with
+  the playhead stuck.
 
 ## [0.25.0] — 2026-12-28
 
