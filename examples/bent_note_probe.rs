@@ -1,0 +1,476 @@
+// Design probe for docs/PITCH-BEND-DESIGN.md: bend ONE note of a hosted
+// instrument without its pitch wheel.
+//
+// A private copy of the plugin plays the note alone and unbent, faster than
+// real time; the curve is then applied to that audio. Two shifters:
+//   grain = pitch-synchronous overlap-add: keeps formants and note timing.
+//   tape  = variable-rate read of a longer render: works on any sound, moves
+//           formants, and speeds the sound's own motion with the pitch.
+// `wheel` is the path before that design: the curve as MIDI pitch bend.
+//
+//   cargo run --profile citest --example bent_note_probe -- <plugin> <V2|V3|CLAP> [key] [wav dir]
+//   (Delay Lama needs WINELOADER, see docs/host-notes.md)
+//
+// Columns, per plateau or glide of the curve, from nine points each:
+//   err    = sounded pitch minus (unbent pitch at that moment + curve), cents,
+//            median, then how many of the nine are within 50 cents
+//   colour = median RMS dB between the harmonic levels and the unbent note's
+//            spectral envelope at the same frequencies up to 4 kHz, overall
+//            level removed: small = same vowel. The `scale` lines say what a
+//            figure is worth.
+use slooper::audio::{stage_edo_probe, EdoRes};
+use slooper::midipat::{NBPt, NoteBend};
+use slooper::vsthost::{open, StageEntry, VstKind};
+use std::f64::consts::TAU;
+use std::path::Path;
+use std::time::Instant;
+
+const SR: usize = 48_000;
+const BLK: usize = 512;
+const LEN: usize = SR * 8;
+/// Above this YIN dip a sound has no usable single period.
+const PERIODIC: f64 = 0.15;
+
+/// Play `key` alone for `off` samples, plus raw events, for `len` samples.
+fn play(e: &dyn StageEntry, key: u8, off: usize, len: usize, raw: &[(usize, [u8; 3])]) -> Vec<f32> {
+    let mut ev = raw.to_vec();
+    ev.push((0, [0x90, key, 100]));
+    ev.push((off, [0x80, key, 0]));
+    ev.sort_by_key(|e| e.0);
+    let sil = [0.0f32; BLK];
+    let mut out = vec![0.0f32; len.div_ceil(BLK) * BLK];
+    let mut i = 0;
+    for (b, o) in out.chunks_mut(BLK).enumerate() {
+        let mut q = Vec::new();
+        while i < ev.len() && ev[i].0 < (b + 1) * BLK {
+            q.push((ev[i].0 - b * BLK, ev[i].1));
+            i += 1;
+        }
+        e.process_with_midi(&sil, o, &q);
+    }
+    out.truncate(len);
+    out
+}
+
+/// Let the copy ring out so the next render starts from silence.
+fn drain(e: &dyn StageEntry) {
+    e.all_notes_off();
+    let sil = [0.0f32; BLK];
+    let mut o = [0.0f32; BLK];
+    let mut quiet = 0;
+    for _ in 0..SR * 20 / BLK {
+        e.process_with_midi(&sil, &mut o, &[]);
+        quiet = if o.iter().all(|x| x.abs() < 1e-5) { quiet + 1 } else { 0 };
+        if quiet > 8 {
+            break;
+        }
+    }
+}
+
+/// YIN period around sample `c`, searched between `lo` and `hi` samples.
+/// Returns (period, dip); a dip near 0 is a clean period.
+fn yin(x: &[f32], c: usize, lo: f64, hi: f64) -> Option<(f64, f64)> {
+    let b = hi.ceil() as usize + 1;
+    let w = (b * 3 / 2).max(256);
+    let at = c.checked_sub((w + b) / 2)?;
+    let s = x.get(at..at + w + b + 1)?;
+    if s.iter().all(|v| v.abs() < 1e-4) {
+        return None;
+    }
+    let mut cum = 0.0;
+    let n: Vec<f64> = (0..=b)
+        .map(|t| {
+            let d: f64 = (0..w).map(|i| (s[i] as f64 - s[i + t] as f64).powi(2)).sum();
+            cum += d;
+            if t == 0 { 1.0 } else { d * t as f64 / cum.max(1e-12) }
+        })
+        .collect();
+    let r = (lo as usize).max(2)..b;
+    let best = r.clone().min_by(|&p, &q| n[p].total_cmp(&n[q]))?;
+    // Two periods fit as well as one: take the shortest that is as good.
+    let mut t = r.clone().find(|&t| n[t] < n[best] + 0.02).unwrap_or(best);
+    while t + 1 < b && n[t + 1] < n[t] {
+        t += 1;
+    }
+    let (p, q, r) = (n[t - 1], n[t], n[t + 1]);
+    let k = p - 2.0 * q + r;
+    Some((t as f64 + if k.abs() > 1e-12 { (0.5 * (p - r) / k).clamp(-0.5, 0.5) } else { 0.0 }, q))
+}
+
+/// Read `x` at a fractional position with a Hann-windowed sinc; `cut` < 1
+/// lowers the cutoff (needed when reading faster than real time).
+fn sinc(x: &[f32], pos: f64, cut: f64) -> f64 {
+    let h = 16.0 / cut;
+    let (a, b) = ((pos - h).ceil().max(0.0) as usize, (pos + h).floor().max(0.0) as usize);
+    (a..=b.min(x.len() - 1))
+        .map(|i| {
+            let d = pos - i as f64;
+            let s = if d.abs() < 1e-9 { 1.0 } else { (TAU * 0.5 * d * cut).sin() / (TAU * 0.5 * d * cut) };
+            x[i] as f64 * s * cut * (0.5 + 0.5 * (TAU * 0.5 * d / h).cos())
+        })
+        .sum()
+}
+
+/// Pitch marks one period apart, each aligned to the last by correlation.
+/// They start on the loudest sample of a period: a grain cut anywhere else
+/// loses the harmonics that fall between the old ones.
+fn marks(x: &[f32], guess: f64) -> Vec<(f64, f64)> {
+    let from = SR / 5;
+    let top = (from..from + guess as usize).max_by(|&a, &b| x[a].abs().total_cmp(&x[b].abs())).unwrap_or(from);
+    let walk = |dir: f64| {
+        let mut m: Vec<(f64, f64)> = Vec::new();
+        let (mut t, mut per) = (top as f64, guess);
+        while t >= 0.0 && (t as usize) < x.len() {
+            if let Some((p, dip)) = yin(x, t as usize, guess / 1.5, guess * 1.5) {
+                if dip < PERIODIC {
+                    per = p;
+                }
+            }
+            if let Some(&(q, _)) = m.last() {
+                let half = (per * 0.5) as i64;
+                // Between samples too: whole-sample marks jitter the pitch.
+                let g = |c: f64| {
+                    let j = c.max(0.0) as usize;
+                    let at = |j: usize| x.get(j).map_or(0.0, |v| *v as f64);
+                    at(j) + (at(j + 1) - at(j)) * c.max(0.0).fract()
+                };
+                let score = |d: f64| -> f64 {
+                    (-half..=half).map(|i| (g(q + i as f64) - g(t + d + i as f64)).powi(2)).sum()
+                };
+                let best = |ds: Vec<f64>| ds.into_iter().min_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap_or(0.0);
+                let r = (per * 0.12).ceil() as i64;
+                let d = best((-r..=r).map(|d| d as f64).collect());
+                t += best((-10..=10).map(|k| d + k as f64 * 0.1).collect());
+            }
+            m.push((t, per));
+            t += per * dir;
+        }
+        m
+    };
+    let mut m = walk(-1.0);
+    m.reverse();
+    m.pop();
+    m.extend(walk(1.0));
+    m
+}
+
+/// Formant-keeping shift: two-period grains taken at the unbent pitch marks,
+/// laid down at the bent period.
+fn grain(x: &[f32], guess: f64, st: &dyn Fn(usize) -> f64) -> Vec<f32> {
+    let m = marks(x, guess);
+    let mut out = vec![0.0f64; x.len()];
+    let (mut t, mut i) = (m[0].0.max(0.0), 0);
+    while (t as usize) < x.len() {
+        while i + 1 < m.len() && (m[i + 1].0 - t).abs() <= (m[i].0 - t).abs() {
+            i += 1;
+        }
+        let (c, per) = m[i];
+        let r = (st(t as usize) / 12.0).exp2();
+        let (a, b) = ((t - per).ceil().max(0.0) as usize, (t + per) as usize);
+        for (k, o) in out.iter_mut().enumerate().take(b + 1).skip(a) {
+            let d = k as f64 - t;
+            let w = 0.5 + 0.5 * (TAU * 0.5 * d / per).cos();
+            let p = c + d;
+            if p >= 0.0 {
+                let j = p as usize;
+                let g = |j: usize| x.get(j).map_or(0.0, |v| *v as f64);
+                let f = p - j as f64;
+                // Whole-sample source reads would jitter the period.
+                let (y0, y1, y2, y3) = (g(j.saturating_sub(1)), g(j), g(j + 1), g(j + 2));
+                let v = y1 + 0.5 * f * (y2 - y0 + f * (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3 + f * (3.0 * (y1 - y2) + y3 - y0)));
+                *o += v * w / r.sqrt();
+            }
+        }
+        // The next grain comes when one bent period has passed, following the
+        // curve: a jump takes effect at once, not after the old period.
+        let mut left = 1.0;
+        while left > 1e-9 && (t as usize) < x.len() {
+            let speed = (st(t as usize) / 12.0).exp2() / per;
+            let d = (left / speed).min(1.0);
+            left -= speed * d;
+            t += d;
+        }
+    }
+    out.iter().map(|v| *v as f32).collect()
+}
+
+/// Where a tape read at the curve's speed has got to after `n` samples.
+fn tape_pos(n: usize, st: &dyn Fn(usize) -> f64) -> Vec<f64> {
+    let mut p = 0.0;
+    (0..=n)
+        .map(|i| {
+            let q = p;
+            p += (st(i) / 12.0).exp2();
+            q
+        })
+        .collect()
+}
+
+/// Undo the curve around sample `c`: a sound that follows it comes out at the
+/// unbent pitch, and a glide stops smearing the reading.
+fn unbend(y: &[f32], c: usize, half: usize, st: &dyn Fn(usize) -> f64) -> Vec<f32> {
+    let step = |p: f64| (-st(p.max(0.0) as usize) / 12.0).exp2();
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    let (mut p, mut q) = (c as f64, c as f64);
+    for _ in 0..half {
+        right.push(sinc(y, p, 1.0) as f32);
+        p += step(p);
+        q -= step(q);
+        left.push(if q >= 0.0 { sinc(y, q, 1.0) as f32 } else { 0.0 });
+    }
+    left.reverse();
+    left.extend(right);
+    left
+}
+
+fn db_levels(x: &[f32], at: usize, f0: f64) -> Vec<(f64, f64)> {
+    let w = 8192;
+    let s = &x[at - w / 2..at + w / 2];
+    (1..)
+        .map(|k| k as f64 * f0)
+        .take_while(|f| *f < 4000.0)
+        .map(|f| {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (i, v) in s.iter().enumerate() {
+                let h = 0.5 - 0.5 * (TAU * i as f64 / w as f64).cos();
+                let a = TAU * f * i as f64 / SR as f64;
+                re += *v as f64 * h * a.cos();
+                im += *v as f64 * h * a.sin();
+            }
+            (f, 10.0 * (re * re + im * im).max(1e-9).log10())
+        })
+        .collect()
+}
+
+/// RMS dB between the harmonic levels `y` and the envelope drawn by `dry`.
+fn colour(y: &[(f64, f64)], dry: &[(f64, f64)]) -> f64 {
+    let top = dry.iter().fold(-200.0f64, |m, v| m.max(v.1));
+    let d: Vec<f64> = y
+        .iter()
+        .filter(|(f, _)| *f >= dry[0].0)
+        .filter_map(|&(f, l)| {
+            let j = dry.iter().position(|v| v.0 >= f)?;
+            let (a, b) = (dry[j.saturating_sub(1)], dry[j]);
+            let e = if b.0 > a.0 { a.1 + (b.1 - a.1) * (f - a.0) / (b.0 - a.0) } else { b.1 };
+            (e > top - 45.0).then_some(l - e)
+        })
+        .collect();
+    let mean = d.iter().sum::<f64>() / d.len().max(1) as f64;
+    (d.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / d.len().max(1) as f64).sqrt()
+}
+
+fn wav(path: &Path, x: &[f32]) {
+    let n = (x.len() * 2) as u32;
+    let mut b = b"RIFF".to_vec();
+    b.extend((36 + n).to_le_bytes());
+    b.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    b.extend((SR as u32).to_le_bytes());
+    b.extend((SR as u32 * 2).to_le_bytes());
+    b.extend(b"\x02\0\x10\0data");
+    b.extend(n.to_le_bytes());
+    for v in x {
+        b.extend(((v.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(path, b).expect("write wav");
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let kind = match a[2].as_str() {
+        "V2" => VstKind::V2,
+        "V3" => VstKind::V3,
+        _ => VstKind::Clap,
+    };
+    let key: u8 = a.get(3).map_or(60, |k| k.parse().expect("key"));
+    let t = Instant::now();
+    let live = open(Path::new(&a[1]), kind, SR as u32, None).expect("open").entry;
+    let first = t.elapsed();
+    let t = Instant::now();
+    let e = open(Path::new(&a[1]), kind, SR as u32, None).expect("open").entry;
+    println!("{} | open {:.0} ms, private copy {:.0} ms", live.name(), first.as_secs_f64() * 1e3, t.elapsed().as_secs_f64() * 1e3);
+
+    // Holds, glides, two near-instant jumps, both ends of the range.
+    let pts = [
+        (0.0, 0.0), (0.12, 0.0), (0.24, 1200.0), (0.32, 1200.0), (0.44, 0.0), (0.48, 0.0), (0.4801, -1200.0),
+        (0.56, -1200.0), (0.70, -2400.0), (0.78, -2400.0), (0.7801, 2400.0), (0.86, 2400.0), (1.0, 0.0),
+    ];
+    let nb = NoteBend::new(pts.map(|(t, c)| NBPt::plain(t, c)));
+    let st = |i: usize| nb.cents_at((i as f32 / LEN as f32).min(1.0)) as f64 * 0.01;
+
+    drain(&*e);
+    let t = Instant::now();
+    let dry = play(&*e, key, LEN, LEN, &[]);
+    let speed = LEN as f64 / SR as f64 / t.elapsed().as_secs_f64();
+    let want = SR as f64 / (440.0 * ((key as f64 - 69.0) / 12.0).exp2());
+    let mut seen: Vec<(f64, f64)> = (SR / 2..LEN - SR / 2)
+        .step_by(SR / 20)
+        .filter_map(|c| yin(&dry, c, want / 2.6, want * 2.6))
+        .collect();
+    seen.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if seen.is_empty() {
+        println!("silent: needs a patch first");
+        std::process::exit(1);
+    }
+    let guess = seen[seen.len() / 2].0;
+    let mut dips: Vec<f64> = seen.iter().map(|v| v.1).collect();
+    dips.sort_by(f64::total_cmp);
+    let dip = dips[dips.len() / 2];
+    println!("render {speed:.0}x real time | key {key} sounds at {:.1} Hz | period dip {dip:.3}", SR as f64 / guess);
+
+    let t = Instant::now();
+    let grained = grain(&dry, guess, &st);
+    let g_ms = t.elapsed().as_secs_f64() * 1e3 / (LEN / SR) as f64;
+    let pos = tape_pos(LEN, &st);
+    drain(&*e);
+    let src = play(&*e, key, pos[LEN] as usize, pos[LEN] as usize + 64, &[]);
+    let t = Instant::now();
+    let taped: Vec<f32> = (0..LEN).map(|i| sinc(&src, pos[i], (-st(i) / 12.0).exp2().min(1.0)) as f32).collect();
+    println!("shift cost per second of note: grain {g_ms:.1} ms, tape {:.1} ms", t.elapsed().as_secs_f64() * 1e3 / (LEN / SR) as f64);
+
+    // The same curve as slooper sends it before the design: kind 7 -> wheel.
+    let (mut res, mut raw, mut last) = (EdoRes::default(), Vec::new(), i16::MIN);
+    for i in 0..LEN {
+        let u = (st(i) * 1000.0).round() as i16;
+        if i % 16 == 0 && u != last {
+            let [lo, hi] = u.to_le_bytes();
+            stage_edo_probe(&mut raw, i, 7, 0, lo, hi, &mut res, false);
+            last = u;
+        }
+    }
+    drain(&*live);
+    let wheel = play(&*live, key, LEN, LEN, &raw);
+
+    let tape_ref = |i: usize| yin(&src, pos[i] as usize, guess / 1.5, guess * 1.5);
+    let dry_ref = |i: usize| yin(&dry, i, guess / 1.5, guess * 1.5);
+    let spots: [(&str, f64); 9] = [
+        ("hold 0", 0.09), ("glide 0..+12", 0.18), ("hold +12", 0.28), ("glide +12..0", 0.38), ("hold -12", 0.52),
+        ("glide -12..-24", 0.63), ("hold -24", 0.74), ("hold +24", 0.82), ("glide +24..0", 0.93),
+    ];
+    println!("{:<16}{:>21}{:>21}{:>21}", "", "wheel err ok colour", "grain err ok colour", "tape err ok colour");
+    for (name, at) in spots {
+        print!("{name:<16}");
+        for (k, y) in [&wheel, &grained, &taped].into_iter().enumerate() {
+            let (mut errs, mut cols) = (Vec::new(), Vec::new());
+            for q in -4..=4 {
+                let i = ((at + q as f64 * 0.004) * LEN as f64) as usize;
+                let base = if k == 2 { tape_ref(i) } else { dry_ref(i) };
+                let (Some((p0, _)), Some((d0, _))) = (base, dry_ref(i)) else { continue };
+                // Wide enough to hold both a followed and an ignored curve.
+                let k = (st(i) / 12.0).exp2();
+                let (lo, hi) = (p0.min(p0 * k) / 1.4, p0.max(p0 * k) * 1.4);
+                let half = (hi * 2.0) as usize + 256;
+                let Some((flat, _)) = yin(&unbend(y, i, half, &st), half, lo, hi) else { continue };
+                errs.push(1200.0 * (p0 / flat).log2());
+                let got = flat / k;
+                cols.push(colour(&db_levels(y, i, SR as f64 / got), &db_levels(&dry, i, SR as f64 / d0)));
+            }
+            let ok = errs.iter().filter(|e| e.abs() < 50.0).count();
+            errs.sort_by(f64::total_cmp);
+            cols.sort_by(f64::total_cmp);
+            match errs.get(errs.len() / 2) {
+                Some(e) => print!("{e:>10.1} {ok}/{} {:>6.1}", errs.len(), cols[cols.len() / 2]),
+                None => print!("{:>21}", "-"),
+            }
+        }
+        println!();
+    }
+    // Jumps: is there a click?
+    let jumps = [("0 -> -12", 0.48), ("-24 -> +24", 0.78)];
+    for (name, at) in jumps {
+        for (tag, y) in [("grain", &grained), ("tape", &taped)] {
+            let i = (at * LEN as f64) as usize;
+            let step = |r: std::ops::Range<usize>| r.map(|k| (y[k] - y[k - 1]).abs()).fold(0.0f32, f32::max);
+            let near = step(i - 240..i + 240);
+            let usual = step(i - SR / 5..i - 480).max(step(i + 480..i + SR / 5));
+            let new = i + SR / 500;
+            let p = dry_ref(i).map_or(guess, |v| v.0) * (-st(new) / 12.0).exp2();
+            let w = ((p * 1.2).ceil() as usize + 1) * 5 / 4 + 130;
+            let ok = |d: usize| {
+                yin(y, new - SR / 500 + d * SR / 1000 + w, p / 1.2, p * 1.2).is_some_and(|(g, _)| (1200.0 * (g / p).log2()).abs() < 50.0)
+            };
+            let settle = (0..200).find(|&d| (d..d + 5).all(ok));
+            println!(
+                "jump {name} {tag}: largest sample step {:.2}x the largest around it, new pitch holds from {} ms",
+                near / usual, settle.map_or("-".into(), |d| d.to_string())
+            );
+        }
+    }
+    // What a colour figure means: the plugin's own octaves, and its own vowel.
+    let level = |e: &dyn StageEntry, k: u8| {
+        drain(e);
+        let x = play(e, k, SR * 2, SR * 2, &[]);
+        let p = yin(&x, SR, guess / 4.5, guess * 4.5).map_or(guess, |v| v.0);
+        (db_levels(&x, SR, SR as f64 / p), SR as f64 / p)
+    };
+    let home = level(&*e, key);
+    for k in [key - 12, key + 12] {
+        let (l, f) = level(&*e, k);
+        println!("scale: key {k} played by the plugin ({f:.1} Hz) vs key {key}: colour {:.1}", colour(&l, &home.0));
+    }
+    if let Some(v) = e.descs().iter().position(|d| d.name.trim() == "Vowel") {
+        let was = e.params().get(v);
+        for x in [0.0, 0.25, 0.4, 0.6, 0.75, 1.0] {
+            e.set_param(v, x);
+            println!("scale: Vowel {was:.2} -> {x:.2}: colour {:.1}", colour(&level(&*e, key).0, &home.0));
+        }
+        e.set_param(v, was);
+    }
+    // Does the note before it change a note (portamento, one voice)?
+    for prev in [key - 12, key + 7] {
+        drain(&*e);
+        play(&*e, prev, SR / 2, SR / 2, &[]);
+        drain(&*e);
+        let x = play(&*e, key, SR, SR, &[]);
+        let c: Vec<String> = [0.05, 0.1, 0.2, 0.4, 0.8]
+            .iter()
+            .map(|t| match yin(&x, (t * SR as f64) as usize, guess / 2.6, guess * 2.6) {
+                Some((p, _)) => format!("{:.0}", 1200.0 * (guess / p).log2()),
+                None => "-".into(),
+            })
+            .collect();
+        println!("after key {prev} rang out: cents at 50/100/200/400/800 ms = {}", c.join(" "));
+    }
+    // Which shifter? The right answer exists: the plugin's own octaves.
+    let mut miss = [0.0; 2];
+    drain(&*e);
+    let held = play(&*e, key, SR * 3, SR * 3, &[]);
+    for (k, oct) in [(key - 12, -1.0f64), (key + 12, 1.0)] {
+        drain(&*e);
+        let own = play(&*e, k, SR * 2, SR * 2, &[]);
+        let ratio = oct.exp2();
+        let p = yin(&held, SR, guess / 1.5, guess * 1.5).map_or(guess, |v| v.0) / ratio;
+        let f_own = SR as f64 / yin(&own, SR, p / 1.2, p * 1.2).map_or(p, |v| v.0);
+        let own = db_levels(&own, SR, f_own);
+        let top = own.iter().fold(-200.0f64, |m, v| m.max(v.1));
+        let tape: Vec<f32> = (0..SR * 3 / 2).map(|i| sinc(&held, i as f64 * ratio, (1.0 / ratio).min(1.0)) as f32).collect();
+        let shifted = [grain(&held[..SR * 2], guess, &|_| oct * 12.0), tape];
+        for (m, y) in miss.iter_mut().zip(&shifted) {
+            // Level counts too: a shifter that loses the sound is no match.
+            let d: Vec<f64> = own
+                .iter()
+                .zip(db_levels(y, SR, SR as f64 / p))
+                .filter(|(o, _)| o.1 > top - 45.0)
+                .map(|(o, y)| (o.1 - y.1).powi(2))
+                .collect();
+            *m += (d.iter().sum::<f64>() / d.len().max(1) as f64).sqrt() / 2.0;
+        }
+    }
+    println!(
+        "distance from the plugin's own octaves: grain {:.1} dB, tape {:.1} dB -> {}",
+        miss[0], miss[1], if miss[0] < miss[1] { "grain" } else { "tape" }
+    );
+    // One voice or many: a held key, then a fifth on top of it.
+    drain(&*e);
+    let two = play(&*e, key, SR, SR, &[(SR / 4, [0x90, key + 7, 100])]);
+    let up = guess * (-7.0f64 / 12.0).exp2();
+    if let Some((p, dip)) = yin(&two, SR * 3 / 4, up / 1.2, guess * 2.2) {
+        println!("held key {key} plus key {}: {:.1} Hz, dip {dip:.3}", key + 7, SR as f64 / p);
+    }
+    if let Some(d) = a.get(4) {
+        for (n, x) in [("unbent", &dry), ("wheel", &wheel), ("grain", &grained), ("tape", &taped)] {
+            wav(&Path::new(d).join(format!("{n}.wav")), x);
+        }
+    }
+    // Plugin libraries are never unloaded; skip their exit handlers too.
+    std::process::exit(0);
+}
