@@ -862,8 +862,8 @@ new asset:
   room; the height persists with your settings.
 - **Velocity curve draw** — the piano roll's icon row carries a **Velocity
   curve** toggle (lit = curve mode, unlit = bars; saved with your settings;
-  hover says which mode is on). Right-click the row to hide the icon; hiding it
-  or press `Esc` in the focused roll, to return the lane to bars. In **curve**
+  hover says which mode is on). Click it again, hide the icon or press `Esc`
+  in the focused roll to return the lane to bars. In **curve**
   mode the pointer carries the icon's bars and curve; drag across the lane to draw ONE freehand curve (a gold polyline while
   you drag); on release every bar under the stroke snaps to it — each bar's
   value is the curve's height at the bar's horizontal **midpoint**
@@ -886,36 +886,10 @@ new asset:
   tenth of a second, so it is never too short to hear.
   A note you place, paint, click or drag previews at its own velocity; the
   piano keys at the left of the roll play at 100.
-- The roll's icon row carries **Cut notes** (the selected notes move to the
-  note clipboard, same as `Ctrl+X`), **Copy notes** (the selected notes go
-  to the note clipboard and stay in the pattern, same as `Ctrl+C`),
-  **Paste notes** (the note clipboard lands at the playhead, in any track's
-  roll, same as `Ctrl+V`), **Duplicate notes** (a copy of the selected notes
-  goes right after them, same as `Ctrl+D`), **Delete notes** (the selected
-  notes or the selected legacy glide, same as `Delete`), **Undo note edit**
-  and **Redo note edit** (one step in this roll's own history, same as
-  `Ctrl+Z` / `Ctrl+Y`; the project's history stays as it is), **Select all
-  notes** (same as `Ctrl+A`), **Deselect notes** (clears the selection; an
-  active tool stays on) and **Quantize notes** (snap every note start onto
-  the NEAREST quantize grid line — ties round up — and each length to the
-  nearest step, never below one step). Right-click the row to add more
-  tools: **Invert selection** swaps selected and unselected notes (with
-  none selected, it selects them all); **Nudge notes earlier** / **later**
-  move the selected notes one snap step, same as `ArrowLeft` /
-  `ArrowRight`; **Transpose down** / **up** move them one semitone, same as
-  `ArrowDown` / `ArrowUp`; **Octave down** / **up** move them an octave,
-  same as `PageDown` / `PageUp`; **Split notes** cuts the selected notes at
-  the playhead (the start marker while stopped), or every note it crosses
-  when none is selected, and each half keeps its part of the pitch curve;
-  **Join notes** makes one note out of the selected notes of each pitch, from
-  the first start to the last end, with the first note's velocity and pitch
-  curve (it leaves a pitch alone when an unselected note of that pitch lies
-  between them); **Legato** makes each selected note (or every note) end
-  where the next one starts, or at an unselected note of the same pitch if
-  that comes first, and the last ones keep their length; **Zoom to fit**
-  zooms and scrolls to the selected notes, or to all of them. The controls
-  row below it carries **preview** (reads **STOP** while auditioning),
-  **clear**, and **save**.
+- The icon row has a button for each note command; every one is listed under
+  [Piano-roll toolbar](#piano-roll-toolbar). The controls row below it
+  carries **preview** (reads **STOP** while auditioning), **clear**, and
+  **save**.
   The pattern has no length control — it ends at the last note's tail. The
   status shows `notes · seconds · bpm` — the tempo **is** the metronome's;
   change the bpm up top and the roll follows.
@@ -945,6 +919,52 @@ new asset:
   roll takes keyboard focus when clicked. While it holds focus,
   main-window shortcuts (Space included) don't fire; the title-bar **X**
   closes just the roll.
+
+### Piano-roll toolbar
+
+The icon row at the top of the roll, in order. Hover a button for its key,
+or for the reason it is grayed out. The keys work while the roll has focus.
+**Right-click the row** to choose which buttons it shows; the choice is saved.
+
+Shown by default:
+
+| Button | Key | What it does |
+| --- | --- | --- |
+| **Paint notes** | – | mode: drag along a row to paint a line of notes. Same as `Shift`+drag |
+| **Select** | – | mode: drag a box over empty grid to select notes. Same as `Ctrl`+drag |
+| **Erase** | – | mode: click a note, or drag across several, to delete them. Same as `Shift`+right-drag |
+| **Pitch curve** | – | mode: drag across a note to draw its [pitch curve](#pitch-curves-on-the-notes). Same as `Z`+drag |
+| **Cut notes** | `Ctrl+X` | move the selected notes to the note clipboard |
+| **Copy notes** | `Ctrl+C` | copy the selected notes to the note clipboard |
+| **Paste notes** | `Ctrl+V` | paste the note clipboard at the roll's playhead, in any track's roll |
+| **Duplicate notes** | `Ctrl+D` | place a copy of the selected notes right after them |
+| **Delete notes** | `Delete` | delete the selected notes, or the selected legacy glide. A selected pitch-curve point goes first |
+| **Undo note edit** | `Ctrl+Z` | undo the last edit in this roll. The project keeps its own history |
+| **Redo note edit** | `Ctrl+Y` | redo the last undone edit in this roll |
+| **Select all notes** | `Ctrl+A` | select every note |
+| **Deselect notes** | `Esc` | clear the selection. The button leaves an active mode on; `Esc` turns the mode off first |
+| **Quantize notes** | – | snap every note's start to the nearest line of the grid toolbar's **quantize** setting (ties round up), and its length to the nearest step, never below one |
+| **Velocity curve** | – | switch the velocity lane between bars and drawing one curve across many notes |
+
+Hidden by default:
+
+| Button | Key | What it does |
+| --- | --- | --- |
+| **Invert selection** | – | swap selected and unselected notes. With none selected, it selects them all |
+| **Nudge notes earlier** | `ArrowLeft` | move the selected notes one snap step earlier (one tick with snap off) |
+| **Nudge notes later** | `ArrowRight` | move the selected notes one snap step later (one tick with snap off) |
+| **Transpose down** | `ArrowDown` | move the selected notes one semitone down |
+| **Transpose up** | `ArrowUp` | move the selected notes one semitone up |
+| **Octave down** | `PageDown` | move the selected notes an octave down |
+| **Octave up** | `PageUp` | move the selected notes an octave up |
+| **Split notes** | – | cut the selected notes at the roll's playhead, or every note it crosses when none is selected. Each half keeps its part of the pitch curve |
+| **Join notes** | – | make one note out of the selected notes of each pitch, from the first start to the last end, with the first note's velocity and pitch curve. A pitch stays as it is when an unselected note of that pitch lies between them |
+| **Legato** | – | make each selected note, or every note when none is selected, end where the next one starts, or at an unselected note of the same pitch if that comes first. The last notes keep their length |
+| **Zoom to fit** | – | zoom and scroll to the selected notes, or to all of them. Changes no notes |
+
+The roll's playhead is the start marker while stopped, and the moving bar
+during a preview. The Undo, Redo and arrow keys are defaults; you can change
+them in Settings.
 
 ### Pitch curves on the notes
 
@@ -1373,7 +1393,8 @@ instead (with a pitch-curve point selected, `Delete` removes that point) —
 answers in the status line) — and `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo those note
 edits (the roll keeps its own history, separate from the project's). `Space` stays
 the roll's own preview play/stop until focus leaves the roll; `Home` / `End` still
-move the playhead.
+move the playhead. The [piano-roll toolbar](#piano-roll-toolbar) lists each
+button with its key.
 
 **Confirm dialogs block the keyboard.** While a "are you sure?" dialog is open
 (for example *Remove child track?* or *Delete asset?*), Space, Delete, Backspace
