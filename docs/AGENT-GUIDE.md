@@ -69,6 +69,10 @@ src/            application source (Rust 2021 edition)
                   multi-destination edges fed by the mono pre-chain,
                   post-trim tap (design authority: docs/MIXER-ROUTING.md,
                   § 4 as amended by v253)
+  audio/bent_note.rs
+                  v1930: one bent note rendered offline on a private plugin
+                  copy, without the pitch wheel (not connected yet; steps in
+                  docs/PITCH-BEND-DESIGN.md)
   arrange.rs      arrangement model: tracks → lanes → clips
                   (asset id + start sample + `cut` trim offset + `play_len`
                   — `play_len > avail` renders a silent extension);
@@ -380,7 +384,7 @@ docs/           INSTALL.md, USAGE.md, PLUGINS.md, EFFECT-SUITE.md,
                 MCP-DESIGN.md (the MCP series design spine),
                 UNDO-DESIGN.md (undo/redo: snapshot-at-rest history, scope, bound),
                 PITCH-BEND-DESIGN.md (drawn pitch curves without the plugin's
-                wheel: design and probe results, not built yet),
+                wheel: design, probe results and what is built so far),
                 MIXER-ROUTING.md / SAMPLER-XFADE.md / INTER-INSTANCE.md
                 (series design spines — binding law for their card series;
                 INTER-INSTANCE = the multi-instance routing-graph series),
