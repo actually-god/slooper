@@ -64,7 +64,7 @@ The single-reader misses are reading errors, not wrong pitch:
 **Grain does have a real flaw at -24 st.** Neighbouring periods come out unequal,
 which should sound rough (nobody has listened yet): at key 60 the level halfway
 between harmonics rises from about -25 dB to as much as -2 dB. In a run with the plugin's
-echo turned off, neither reader finds the drawn pitch at two points there (5.95
+echo turned off (its `Delay` parameter at 0; the probe has no switch for this), neither reader finds the drawn pitch at two points there (5.95
 and 5.98 s), and they disagree about what is there instead (170 and 1,063 cents
 off), so the audio is irregular at those points. Step 4 has to fix this.
 
@@ -76,7 +76,7 @@ unchanged note reads 0:
 |---|---|
 | grain, whole curve | 0.4 to 5.9 |
 | baseline: the same unbent note played again | 3.0 to 8.4 |
-| for scale: the plugin's own notes an octave apart | 4.0 to 7.9 |
+| for scale: the plugin's own notes an octave apart (one left out, its pitch was misread) | 4.0 to 7.9 |
 | for scale: moving its Vowel knob from 0.50 to 0.40 | 6.8 to 9.1 |
 | wheel, where the curve is not 0 | 11.2 to 21.6 |
 | tape, where the curve is not 0 | 15.0 to 29.6 |
