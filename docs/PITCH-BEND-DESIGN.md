@@ -27,7 +27,9 @@ lanes stay raw MIDI and still reach the live plugin.
 
 The probe draws one 8-second curve with holds, glides and near-instant jumps
 between -24 and +24 st, and reads the sounded pitch at nine points in each of
-nine places (81 readings). It compares three ways to play it:
+nine places (81 readings). Two readers that share no code measure each point: one
+finds the repeating period, the other fits a harmonic series to the spectrum. It
+compares three ways to play the curve:
 
 - **wheel**: what slooper does today.
 - **grain**: cut the audio into two-period pieces at the old pitch and lay them
@@ -38,35 +40,48 @@ nine places (81 readings). It compares three ways to play it:
 
 ### Delay Lama
 
-Readings within 50 cents of the drawn curve:
+Readings within 50 cents of the drawn curve, period reader / spectrum reader, of
+81:
 
 | Key | wheel | grain | tape |
 |---|---|---|---|
-| 48 | 10/81 | 81/81 | 80/81 |
-| 60 | 9/81 | 76/81 | 81/81 |
-| 72 | 9/81 | 77/81 | 81/81 |
+| 48 | 10 / 9 | 81 / 81 | 80 / 81 |
+| 60 | 9 / 9 | 76 / 80 | 81 / 81 |
+| 72 | 9 / 9 | 77 / 75 | 81 / 52 |
+| missed by **both** readers, all keys | 215 of 243 | **0 of 243** | **0 of 243** |
 
 The wheel's hits are almost all from the unbent hold: its pitch does not move.
 
+The single-reader misses are reading errors, not wrong pitch:
+
+- The period reader misses 9 grain points: seven an octave low, two 65 and 97
+  cents sharp. The spectrum reader puts all nine within 15 cents of the curve.
+- The spectrum reader misses 7 other grain points, and 29 tape points at key 72.
+  The period reader puts those on the curve. On the grain points the spectrum
+  reader is off by about 1,900 cents, a third harmonic taken for the note or the
+  reverse.
+
+**Grain does have a real flaw at -24 st.** Neighbouring periods come out unequal,
+which is heard as roughness: at key 60 the level halfway between harmonics rises
+from about -25 dB to as much as -2 dB. With the plugin's echo turned off, two
+points there (5.95 and 5.98 s) are missed by both readers, so the pitch itself is
+wrong at those two. Step 4 has to fix this.
+
 Vowel change, as dB between the bent note's harmonics and the unbent note's
-spectral envelope (lower = same vowel):
+spectral envelope (lower = same vowel). The same render is the reference, so an
+unchanged note reads 0:
 
 | | dB |
 |---|---|
 | grain, whole curve | 0.4 to 5.9 |
-| for scale: the plugin's own notes an octave apart | 3.8 to 7.2 |
-| for scale: moving its Vowel knob from 0.50 to 0.40 | 6.7 to 8.9 |
+| baseline: the same unbent note played again | 3.0 to 8.4 |
+| for scale: the plugin's own notes an octave apart | 4.0 to 7.9 |
+| for scale: moving its Vowel knob from 0.50 to 0.40 | 6.8 to 9.1 |
 | wheel, where the curve is not 0 | 11.2 to 21.6 |
 | tape, where the curve is not 0 | 15.0 to 29.6 |
 
 So with grain the pitch follows the curve, and the vowel changes no more than it
-does between two notes the plugin plays itself.
-
-**Not solved in the probe:** 9 of grain's 243 readings are wrong. Seven are an
-octave low at +12 and +24 st, two are 65 and 97 cents sharp at -24 st. With the
-plugin's built-in echo turned off the octave errors went away, but 6 of 243
-readings between -12 and -24 st were still 51 to 175 cents off. The cause is not
-known, and it may partly be the pitch reading itself. Step 4 has to settle this.
+does when the plugin plays the same note twice.
 
 ### Other instruments, default patches, key 60 (Nekobi: 48)
 
@@ -237,8 +252,10 @@ In order. Each is one card.
 3. **Add the bent-note renderer with tape:** effective curve, single-note render,
    varying-speed read. Offline function, not connected yet. *Check: within 5
    cents on the fixture synth at holds and glides across +/-24 st.*
-4. **Add grain and the choice between the two.** *Check: Delay Lama reads 81/81
-   at keys 48, 60 and 72 with colour under 6 dB; the choices match section 2.
+4. **Add grain and the choice between the two.** *Check: on Delay Lama
+   at keys 48, 60 and 72, echo on and off, no point is missed by both readers and
+   colour stays under 6 dB; roughness at -24 st is lower than in section 2; the
+   choices match section 2.
    Compare early in the note: at 1 s Dexed's patch has faded and the figures are
    poor.*
 5. **Export bent notes through the renderer.** *Check: no wheel or RPN0 message

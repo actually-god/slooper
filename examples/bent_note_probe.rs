@@ -223,6 +223,58 @@ fn unbend(y: &[f32], c: usize, half: usize, st: &dyn Fn(usize) -> f64) -> Vec<f3
     left
 }
 
+/// Magnitude spectrum of `x` under a Hann window, zero-padded to 2^17.
+fn spectrum(x: &[f32]) -> Vec<f64> {
+    let n = 1usize << 17;
+    let mut a = vec![(0.0f64, 0.0f64); n];
+    for (i, v) in x.iter().enumerate() {
+        let w = 0.5 - 0.5 * (TAU * i as f64 / x.len() as f64).cos();
+        a[i.reverse_bits() >> (usize::BITS - 17)].0 = *v as f64 * w;
+    }
+    let mut len = 2;
+    while len <= n {
+        let tw: Vec<(f64, f64)> = (0..len / 2).map(|k| (-TAU * k as f64 / len as f64).sin_cos()).collect();
+        for c in a.chunks_mut(len) {
+            for (k, &(s, co)) in tw.iter().enumerate() {
+                let (p, q) = (c[k], c[k + len / 2]);
+                let t = (q.0 * co - q.1 * s, q.0 * s + q.1 * co);
+                c[k] = (p.0 + t.0, p.1 + t.1);
+                c[k + len / 2] = (p.0 - t.0, p.1 - t.1);
+            }
+        }
+        len *= 2;
+    }
+    a[..n / 2].iter().map(|v| v.0.hypot(v.1)).collect()
+}
+
+/// Second opinion on pitch, sharing nothing with `yin`: the harmonic series
+/// that best fits the spectrum (energy on the harmonics, none halfway
+/// between them). Cents from `f0`, and how far the halfway points lie below
+/// the harmonics of `f0` in dB (near 0 = the sound really is an octave low).
+fn comb(x: &[f32], f0: f64) -> (f64, f64) {
+    let sp = spectrum(x);
+    let at = |f: f64| {
+        let b = f * (1usize << 17) as f64 / SR as f64;
+        let i = b as usize;
+        if i + 1 < sp.len() { sp[i] + (sp[i + 1] - sp[i]) * b.fract() } else { 0.0 }
+    };
+    let score = |f: f64| {
+        let (mut sum, mut norm) = (0.0, 0.0);
+        for k in 1..=((4000.0 / f) as usize).max(1) {
+            let w = 1.0 / (k as f64).sqrt();
+            sum += w * (at(k as f64 * f).sqrt() - at((k as f64 - 0.5) * f).sqrt());
+            norm += w * w;
+        }
+        sum / f64::sqrt(norm)
+    };
+    let hz = |c: i32| f0 * (c as f64 / 1200.0).exp2();
+    let best = (-2600..=2600).max_by(|&a, &b| score(hz(a)).total_cmp(&score(hz(b)))).unwrap_or(0);
+    let n = ((4000.0 / f0) as usize).max(1);
+    let on: f64 = (1..=n).map(|k| at(k as f64 * f0).powi(2)).sum();
+    let off: f64 = (1..=n).map(|k| at((k as f64 - 0.5) * f0).powi(2)).sum();
+    (best as f64, 10.0 * (off / on).log10())
+}
+
 fn db_levels(x: &[f32], at: usize, f0: f64) -> Vec<(f64, f64)> {
     let w = 8192;
     let s = &x[at - w / 2..at + w / 2];
@@ -347,6 +399,9 @@ fn main() {
         ("glide -12..-24", 0.63), ("hold -24", 0.74), ("hold +24", 0.82), ("glide +24..0", 0.93),
     ];
     println!("{:<16}{:>21}{:>21}{:>21}", "", "wheel err ok colour", "grain err ok colour", "tape err ok colour");
+    let mut second = [[0usize; 2]; 3];
+    let mut odd = Vec::new();
+    let mut both = [0usize; 3];
     for (name, at) in spots {
         print!("{name:<16}");
         for (k, y) in [&wheel, &grained, &taped].into_iter().enumerate() {
@@ -356,12 +411,27 @@ fn main() {
                 let base = if k == 2 { tape_ref(i) } else { dry_ref(i) };
                 let (Some((p0, _)), Some((d0, _))) = (base, dry_ref(i)) else { continue };
                 // Wide enough to hold both a followed and an ignored curve.
-                let k = (st(i) / 12.0).exp2();
-                let (lo, hi) = (p0.min(p0 * k) / 1.4, p0.max(p0 * k) * 1.4);
+                let ratio = (st(i) / 12.0).exp2();
+                let (lo, hi) = (p0.min(p0 * ratio) / 1.4, p0.max(p0 * ratio) * 1.4);
                 let half = (hi * 2.0) as usize + 256;
                 let Some((flat, _)) = yin(&unbend(y, i, half, &st), half, lo, hi) else { continue };
-                errs.push(1200.0 * (p0 / flat).log2());
-                let got = flat / k;
+                let e = 1200.0 * (p0 / flat).log2();
+                errs.push(e);
+                // Same quarter second for both, the bent one straightened.
+                let (src, c) = if k == 2 { (&src, pos[i] as usize) } else { (&dry, i) };
+                let span = |r: f64| (6144.0 * r) as usize;
+                let f = SR as f64 / p0;
+                let near = span(if k == 2 { ratio } else { 1.0 });
+                let (base, dry_sub) = comb(&src[c.saturating_sub(near)..(c + near).min(src.len())], f);
+                let (got2, sub) = comb(&unbend(y, i, span(1.0), &st), f);
+                let e2 = got2 - base;
+                second[k][0] += (e2.abs() < 50.0) as usize;
+                second[k][1] += 1;
+                both[k] += (e.abs() >= 50.0 && e2.abs() >= 50.0) as usize;
+                if k == 1 && (e.abs() >= 50.0 || e2.abs() >= 50.0) {
+                    odd.push(format!("{name} at {:.2} s: period reader {e:.0}, spectrum reader {e2:.0} cents; halfway level {sub:.0} dB (unbent {dry_sub:.0})", i as f64 / SR as f64));
+                }
+                let got = flat / ratio;
                 cols.push(colour(&db_levels(y, i, SR as f64 / got), &db_levels(&dry, i, SR as f64 / d0)));
             }
             let ok = errs.iter().filter(|e| e.abs() < 50.0).count();
@@ -373,6 +443,12 @@ fn main() {
             }
         }
         println!();
+    }
+    let [w, g, t] = second.map(|v| format!("{}/{}", v[0], v[1]));
+    println!("spectrum reader, within 50 cents: wheel {w}, grain {g}, tape {t}");
+    println!("missed by both readers: wheel {}, grain {}, tape {}", both[0], both[1], both[2]);
+    for o in odd {
+        println!("grain reader conflict: {o}");
     }
     // Jumps: is there a click?
     let jumps = [("0 -> -12", 0.48), ("-24 -> +24", 0.78)];
@@ -403,6 +479,9 @@ fn main() {
         (db_levels(&x, SR, SR as f64 / p), SR as f64 / p)
     };
     let home = level(&*e, key);
+    for _ in 0..3 {
+        println!("scale: key {key} played again, unbent: colour {:.1}", colour(&level(&*e, key).0, &home.0));
+    }
     for k in [key - 12, key + 12] {
         let (l, f) = level(&*e, k);
         println!("scale: key {k} played by the plugin ({f:.1} Hz) vs key {key}: colour {:.1}", colour(&l, &home.0));
