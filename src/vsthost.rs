@@ -7329,35 +7329,41 @@ mod tests {
         // The REAL vendor chunk: raw-load, save_state immediately (the
         // sweep proved a fresh save_state already reverts live values —
         // this is exactly what a chunk-only rebuild replays).
-        let raw = match vst3_host::simple::load_plugin_with_settings(
-            &kr,
-            48000.0,
-            crate::vsthost::VST_BLOCK,
-        ) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("skip: KR-106 raw load failed ({e})");
-                return;
-            }
-        };
-        let params_ids: Vec<(u32, f32)> = match raw.get_parameters() {
-            Ok(ps) => ps
+        // On the GUI thread, like every app load: JUCE binds its message
+        // thread to the first thread that loads the plugin, and after an
+        // earlier test opened KR-106 there, a raw load on this thread waited
+        // forever for that message loop (the old lib-slow stall).
+        let kr_raw = kr.clone();
+        let raw = on_gui_thread(move || {
+            let raw = vst3_host::simple::load_plugin_with_settings(
+                &kr_raw,
+                48000.0,
+                crate::vsthost::VST_BLOCK,
+            )
+            .map_err(|e| format!("raw load failed ({e})"))?;
+            let ids: Vec<(u32, f32)> = raw
+                .get_parameters()
+                .map_err(|e| format!("no parameters ({e})"))?
                 .into_iter()
                 .filter(|x| x.flags & 0x2 == 0) // skip readonly (canEdit)
                 .take(8)
                 .map(|x| (x.id, 0.613f32))
-                .collect(),
-            Err(_) => return,
+                .collect();
+            let chunk = raw.save_state().map_err(|e| format!("no state ({e})"))?;
+            Ok::<_, String>((ids, chunk))
+        })
+        .and_then(|r| r);
+        let (params_ids, chunk) = match raw {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("skip: KR-106 {e}");
+                return;
+            }
         };
         if params_ids.len() < 4 {
             eprintln!("skip: KR-106 exposed too few writable params");
             return;
         }
-        let chunk = match raw.save_state() {
-            Ok(b) => b,
-            Err(_) => return,
-        };
-        drop(raw);
 
         // Chunk alone must NOT reproduce the values (that is the bug);
         // if a future vendor build carries them, the pin is vacuous — skip.
