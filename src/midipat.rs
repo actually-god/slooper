@@ -2269,6 +2269,9 @@ mod tests {
         p.note_bends.push(NoteBend::new(vec![(0.0, -1200.0), (1.0, 1200.0)]));
         n.bend = Some(0);
         p.notes.push(n);
+        // A plain note starting where the curve ends must not lose the
+        // hand-back (it would inherit the curve's end value).
+        p.notes.push(Note { note: 40, start: 480, bend: None, ..n });
         p.bake_bends();
         assert!(p.lane_bends().next().is_none(), "v167: the audible lane EXCLUDES owned curves");
         assert_eq!(p.curve_regions(), vec![(0, 480)], "the curve owns its note window");
@@ -2664,42 +2667,47 @@ mod tests {
     /// default tune is v164-owned and untouched here.
     #[test]
     fn v167_curve_migration_pitch() {
-        let mut p = Pattern::new(120);
-        p.notes.push(Note {
-            ch: 0,
-            note: 60,
-            vel: 100,
-            press: 0,
-            start: 0,
-            len: 480,
-            bend: None,
-        });
-        p.bend_segs.push(BendSeg { t0: 0, t1: 480, v0: 0.0, v1: 6.0, curve: 0.0 });
-        p.migrate_bend_segs();
-        let i = p.notes[0].bend.expect("owned seg became a curve");
-        let nb = &p.note_bends[i as usize];
-        assert_eq!(nb.pts.len(), 2);
-        assert_eq!(nb.pts[0], NBPt::plain(0.0, 0.0));
-        assert_eq!(nb.pts[1], NBPt::plain(1.0, 600.0), "curve cents == old seg x100, bit-exact");
-        // v167: the curve is the carrier.
-        assert_eq!(p.curve_regions(), vec![(0, 480)], "curve owns its note window");
-        assert_eq!(p.curve_demand_st(), 6, "RPN0 demand == widest curve (st)");
-        p.bake_bends();
-        assert!(p.lane_bends().next().is_none(), "migrated owned curves left the audible lane");
-        let ev = crate::audio::pattern_curve_events(&p, 48_000);
-        assert!(!ev.is_empty() && ev.iter().all(|e| e.1 == crate::audio::KIND_CURVE));
-        // SMF consumers get the OLD shape, bit-identically — with ONE
-        // v214 addition: the exported lane hands the channel back to
-        // CENTER at the curve note's end tick (the lane's final entry).
-        let mut legacy = Vec::new();
-        bake_seg(&BendSeg { t0: 0, t1: 480, v0: 0.0, v1: 6.0, curve: 0.0 }, 8, &mut legacy);
-        legacy.sort_by_key(|b| b.at);
-        legacy.last_mut().unwrap().val = st_to_bend(0.0);
-        assert_eq!(
-            p.bake_bends_for_export(),
-            legacy,
-            "migrated curve's export bake == old bake_seg (v214: +center hand-back at end)"
-        );
+        for (v1, cents, demand) in [(6.0f32, 600.0f32, 6), (-3.5, -350.0, 4)] {
+            let seg = BendSeg { t0: 0, t1: 480, v0: 0.0, v1, curve: 0.0 };
+            let mut p = Pattern::new(120);
+            p.notes.push(Note {
+                ch: 0,
+                note: 60,
+                vel: 100,
+                press: 0,
+                start: 0,
+                len: 480,
+                bend: None,
+            });
+            p.bend_segs.push(seg);
+            p.bake_bends(); // the old lane, which the re-bake below must clear
+            p.migrate_bend_segs();
+            let i = p.notes[0].bend.expect("owned seg became a curve");
+            let nb = &p.note_bends[i as usize];
+            assert_eq!(nb.pts.len(), 2);
+            assert_eq!(nb.pts[0], NBPt::plain(0.0, 0.0));
+            assert_eq!(nb.pts[1], NBPt::plain(1.0, cents), "curve cents == old seg x100, bit-exact");
+            // v167: the curve is the carrier.
+            assert_eq!(p.curve_regions(), vec![(0, 480)], "curve owns its note window");
+            assert_eq!(p.curve_demand_st(), demand, "RPN0 demand == widest curve (st)");
+            p.bake_bends();
+            assert!(p.lane_bends().next().is_none(), "migrated owned curves left the audible lane");
+            let ev = crate::audio::pattern_curve_events(&p, 48_000);
+            assert!(!ev.is_empty() && ev.iter().all(|e| e.1 == crate::audio::KIND_CURVE));
+            // SMF consumers get the OLD shape, bit-identically — with ONE
+            // v214 addition: the exported lane hands the channel back to
+            // CENTER at the curve note's end tick (the lane's final entry).
+            let mut legacy = Vec::new();
+            bake_seg(&seg, 8, &mut legacy);
+            legacy.sort_by_key(|b| b.at);
+            assert_eq!(legacy.len(), 61);
+            legacy.last_mut().unwrap().val = st_to_bend(0.0);
+            assert_eq!(
+                p.bake_bends_for_export(),
+                legacy,
+                "migrated curve's export bake == old bake_seg (v214: +center hand-back at end)"
+            );
+        }
     }
 
     /// A drawn curve (on the milli-t / hundredth-cent storage grid)

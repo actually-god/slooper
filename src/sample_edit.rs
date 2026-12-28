@@ -1056,15 +1056,16 @@ mod tests {
 
     #[test]
     fn v187_sampleedit_old_json_defaults() {
-        // A project saved before v187: no loop fields at all. It must
-        // load as OFF (serde defaults), never error, never loop.
-        let old = r#"{"reverse":true,"pingpong":false,"pitch_cents":100.0,
+        // A project saved before v187: no loop or trim (v190) fields at
+        // all. It must load as OFF (serde defaults), never error, never loop.
+        let old = r#"{"reverse":true,"pingpong":true,"pitch_cents":100.0,
             "bend_start_cents":0.0,"bend_end_cents":0.0,"stretch":1.0,
             "preserve_pitch":true,"fade_in_ms":0.0,"fade_in":"Sin",
             "fade_out_ms":0.0,"fade_out":"Sin"}"#;
         let e: SampleEdit = serde_json::from_str(old).unwrap();
-        assert!(e.reverse && (e.pitch_cents - 100.0).abs() < 1e-6, "old fields kept");
+        assert!(e.reverse && e.pingpong && (e.pitch_cents - 100.0).abs() < 1e-6, "old fields kept");
         assert!(!e.loop_on && e.loop_start_ms == 0.0 && e.loop_end_ms == 0.0, "old project = OFF");
+        assert!(e.attack_offset_ms == 0.0 && e.tail_cut_ms == 0.0, "old project = untrimmed");
     }
 
     #[test]

@@ -10569,6 +10569,15 @@ mod tests {
         // Shrink / clip deletion leave it alone.
         e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 100);
         assert_eq!(e.pos(), ten_h, "shrink does not drag the playhead back");
+        assert_eq!(e.proj_len(), 100, "only the project length moves");
+        // A push during a take leaves it alone too (a clamp here would cut
+        // the recording short).
+        assert!(!e.recording(), "not recording by default");
+        e.set_recording(true);
+        assert!(e.recording());
+        e.set_project(Arc::new(vec![]), Arc::new(Arrangement::new()), 100);
+        assert_eq!(e.pos(), ten_h, "a push during a take keeps the playhead");
+        e.set_recording(false);
         // RT consumes the (legal) seek verbatim: transport off, no re-clamp.
         e.set_transport(false);
         e.seek_to(ten_h);
@@ -12890,9 +12899,11 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
         let e = Engine::new();
         // Receive table: v97 law intact (unity default, clamp, per-pair).
         assert_eq!(e.sc_recv_gain(0, 1), 1.0, "unity default");
+        assert_eq!(e.sc_recv_gain(7, 7), 1.0, "every slot exists");
         e.set_sc_recv_gain(3, 1, 0.5);
         assert!((e.sc_recv_gain(3, 1) - 0.5).abs() < 1e-6);
         assert_eq!(e.sc_recv_gain(3, 2), 1.0, "neighbour pair independent");
+        assert_eq!(e.sc_recv_gain(1, 3), 1.0, "reverse pair independent");
         e.set_sc_recv_gain(4, 1, -2.0);
         assert_eq!(e.sc_recv_gain(4, 1), 0.0, "negative clamps to silence");
         // The listen-row seam keeps the v32 self-bit law untouched.
@@ -15582,6 +15593,15 @@ pub extern "C" fn slooper_effect_info() -> *const EffectInfoV1 { &DESC }
         let mut p3 = v117_proc(&e3);
         v117_run_blocks(&mut p3, 8_192, 512);
         assert!(e3.pos() <= 1_000, "loop on keeps wrapping: {}", e3.pos());
+        // (d) an armed recorder rolls past the end the same way.
+        let e4 = mk(false);
+        e4.set_recording(true);
+        e4.seek_to(900);
+        e4.set_transport(true);
+        let mut p4 = v117_proc(&e4);
+        v117_run_blocks(&mut p4, 2_048, 512);
+        assert!(e4.transport_on(), "an armed recorder has no auto-stop either");
+        assert!(e4.pos() >= 900 + 2_048, "recording rolls past the end: {}", e4.pos());
     }
 
     // ---- v239 (OPT-R2 sweep finding #5): offline render reads the ----
@@ -16329,7 +16349,13 @@ mod w5_tests {
             1,
             "wasapi builds new_proc once"
         );
-        // one process_block call site per shim (w4 pins guard the jack one)
+        // one process_block call site per shim
+        assert_eq!(
+            jack.matches("self.proc.process_block(n, &mut evs, &io);")
+                .count(),
+            1,
+            "jack shim must hand off exactly once"
+        );
         assert_eq!(
             wasapi
                 .matches("self.proc.process_block(n, evs, &io);")
@@ -17203,7 +17229,12 @@ mod w12g_tests {
             lin.contains("jack::run") && lin.contains("let _ ="),
             "Linux dispatches jack and DISCARDS the verdict"
         );
-        for banned in ["resolve_backend", "NullSession", "ManagerExit::Switch"] {
+        for banned in [
+            "resolve_backend",
+            "NullSession",
+            "ManagerExit::Switch",
+            "dll::found",
+        ] {
             assert!(
                 !lin.contains(banned),
                 "Linux dispatch must stay inert: {banned}"
@@ -17220,6 +17251,7 @@ mod w12g_tests {
             "wasapi::run(",
             "jack::dll::found()",
             "resolve_backend(",
+            "SLOOPER_AUDIO_BACKEND",
         ] {
             assert!(win.contains(shape), "Windows switch loop lost `{shape}`");
         }
@@ -18273,6 +18305,7 @@ mod w12g_tests {
             "capable path injects NO channel pitch bend: {evq:?}"
         );
         assert_eq!(res[1], 0.0, "no shared channel residual state");
+        assert_eq!(res.tracked(), 0, "per-note-tuned entries keep no voice table");
         for (i, k) in keys.iter().enumerate() {
             let (key, r) = crate::tune::residual(19, 60, *k);
             let (car, on) = (evq[2 * i].1, evq[2 * i + 1].1);
@@ -19154,6 +19187,15 @@ mod w12g_tests {
                 .any(|l| l.trim_start().starts_with(concat!("#[cfg(", "test)]")));
             assert!(gated, "{name}: zero production callers => must be cfg(test) (v585)");
         }
+        // v345: these two stay private, and the monitor_on doc must not
+        // claim the RT gates through monitor_amp (it gates inline).
+        for name in ["rec_read", "monitor_amp"] {
+            assert!(!src.contains(&format!("pub fn {name}(")), "{name} must stay private (v345)");
+        }
+        assert!(
+            !src.contains(concat!("Gate on the RT thread ", "via")),
+            "the false monitor_on doc claim must stay retired (v345)"
+        );
         assert!(
             !src.contains(concat!("fn publish_count_in", "_left")),
             "the unused v439 publish seam must stay retired (v585)"

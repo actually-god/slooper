@@ -358,6 +358,8 @@ mod tests {
         // other tracks must materialize EVERY edge (no silent cap — the
         // t_7609b30f law). Also assert the structural bound itself.
         assert_eq!(MAX_ROUTE_EDGES, 16384);
+        assert_eq!(MAX_ROUTE_EDGES, MAX_LOOPS * MAX_LOOPS, "the full matrix");
+        assert_eq!(MASTER_DEST, 255);
         let mut masks = [0u128; MAX_LOOPS];
         for d in 1..MAX_LOOPS {
             masks[0] |= 1u128 << d;
@@ -506,8 +508,11 @@ mod tests {
         // ZERO edges, ZERO receive targets and ZERO senders.
         let masks = [0u128; MAX_LOOPS];
         let mut master = [true; MAX_LOOPS];
-        master[5] = false;
         let mut dsts = Vec::new();
+        // Untouched project: the fast verdict, and nothing in the graph.
+        let g = RouteGraph::build(&masks, &master, &mut dsts);
+        assert!(g.fast && g.n_topo == 0 && dsts.is_empty());
+        master[5] = false;
         let g = RouteGraph::build(&masks, &master, &mut dsts);
         assert!(!g.fast, "a nowhere set flips the fast verdict");
         assert_eq!(g.n_topo, 0, "nowhere is not graph-involved");

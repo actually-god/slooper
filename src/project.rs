@@ -979,7 +979,7 @@ mod tests {
             track_synth_params: Vec::new(),
             track_synth_states: Vec::new(),
             track_synth_programs: vec![-1, 4],
-            track_bend_ranges: vec![0, 5],
+            track_bend_ranges: vec![0, 5, 24],
             edo_n: 19,
             edo_root: 62,
             a4_ref: crate::tune::A4_DEFAULT_HZ,
@@ -1001,9 +1001,10 @@ mod tests {
         // an EXPLICIT 0 (bend off) must never collapse to "absent".
         assert_eq!(
             back.track_bend_ranges,
-            vec![0, 5],
+            vec![0, 5, 24],
             "v103: bend ranges survive save/load (explicit 0 kept)"
         );
+        assert_eq!((back.edo_n, back.edo_root), (19, 62), "v164: tuning survives save/load");
         // Pre-v62 file: strip the key -> the project still loads, empty table.
         let s = serde_json::to_string(&pr).unwrap();
         let mut j: serde_json::Value = serde_json::from_str(&s).unwrap();

@@ -2310,13 +2310,13 @@ mod tests {
 
     /// v278 (card t_bf67b2af) ACCEPTANCE pin 1, v326-retargeted (card
     /// t_3538b47b): two closely-spaced LOW-band sines resolve as two
-    /// distinct display peaks — each ≥3 dB above the dip between them —
+    /// distinct display peaks — each ≥10 dB above the dip between them —
     /// fed through the REAL capture chain (push → refresh → resample_log).
     /// 60 + 68 Hz sits in the resolve window of the deep band at the v326
     /// 32768 cap (Hann main lobe ≈5.9 Hz at 1.465 Hz bins < the 8 Hz
     /// spacing; measured dip margin 38 dB) but would sit INSIDE the merge
     /// width of the retired single-16384 law (main lobe ≈11.7 Hz): under
-    /// that law the pair merged into one smeared blob (dip within 3 dB of
+    /// that law the pair merged into one smeared blob (dip within 10 dB of
     /// the peaks → RED), the user's "grouped bars" complaint in its purest
     /// form. v326 position tolerance ±2 → ±4 cells: the cap doubles the
     /// bin width, so a tone near a cell boundary splits across two cells'
@@ -2376,15 +2376,16 @@ mod tests {
         // half a bin) plus the cell max-hold keeps both inside ±2.5 dB.
         assert!((p_lo + 20.0).abs() < 2.5, "{f_lo_tone} Hz level {p_lo}");
         assert!((p_hi + 20.0).abs() < 2.5, "{f_hi_tone} Hz level {p_hi}");
-        // The dip BETWEEN the two peaks sits ≥3 dB below each peak — the
-        // tones are distinct bars, not one merged blob.
+        // The dip BETWEEN the two peaks sits ≥10 dB below each peak — the
+        // tones are distinct bars, not one merged blob. (v326 measured
+        // 38 dB at the 32768 cap, 73 dB at 65536.)
         let (first, second) = if i_lo < i_hi { (i_lo, i_hi) } else { (i_hi, i_lo) };
         let mut dip = f32::MAX;
         for &v in &db[(first + 1)..second] {
             dip = dip.min(v);
         }
         assert!(
-            dip < p_lo - 3.0 && dip < p_hi - 3.0,
+            dip <= p_lo - 10.0 && dip <= p_hi - 10.0,
             "tones merged: dip {dip} vs peaks {p_lo}/{p_hi}"
         );
         // Bar level (v274 law, the user-visible surface): the painter

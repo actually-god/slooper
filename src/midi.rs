@@ -1099,6 +1099,7 @@ mod tests {
         assert_eq!(MidiAction::ALL[90], MidiAction::GotoStart);
         assert_eq!(MidiAction::ALL[91], MidiAction::GotoEnd);
         assert_eq!(MidiAction::ALL[92], MidiAction::SplitSelection);
+        assert_eq!(MidiAction::ALL[100], MidiAction::CommandPalette);
         assert_eq!(MidiAction::ALL[103], MidiAction::ToggleSnap);
         // No hole (Reserved) and exactly one continuous slot in the table.
         let cont: Vec<_> = MidiAction::ALL.iter().filter(|a| a.is_continuous()).collect();
@@ -1108,6 +1109,7 @@ mod tests {
         // IN the table, so the loaders' Reserved filter is the whole story.
         for a in MidiAction::ALL.iter() {
             assert_eq!(MidiAction::ALL[MidiAction::idx(*a)], *a);
+            assert!(!a.label().is_empty(), "{a:?} needs a settings label");
         }
     }
 
