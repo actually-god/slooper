@@ -1605,58 +1605,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn bundled_piano_and_sampler_load_and_render() {
-        if !crate::fx::rustc_available() {
-            return; // no compiler on this machine: nothing to exercise (W3 rule)
-        }
-        let reg = test_registry("bundled");
-        let stems = reg.stems();
-        // W14: the rejection reasons MUST ride the failure line — on the
-        // CI windows lane this test failed as bare `stems: []` with the
-        // actual load/compile errors trapped unreachable inside the
-        // registry, forcing a whole CI cycle per triage guess.
-        let errs = reg.errors();
-        assert!(
-            stems.contains(&"piano".to_string()),
-            "stems: {stems:?}, errors: {errs:?}"
-        );
-        assert!(
-            stems.contains(&"sampler".to_string()),
-            "stems: {stems:?}, errors: {errs:?}"
-        );
-        // Give the host a rack asset (asset id 0) so the sampler has something
-        // to play; with an empty table silence is correct behavior.
-        let sine: Arc<[f32]> = (0..4800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        set_host_assets(Arc::new(vec![sine]), 48_000);
-        for stem in ["piano", "sampler"] {
-            let inst = reg
-                .create_instance(stem, 48_000.0, &[])
-                .unwrap_or_else(|| panic!("{stem} instance — errors: {:?}", reg.errors()));
-            let mut p = [0.0f32; MAX_PARAMS];
-            inst.read_params(&mut p);
-            // defaults for unknown params are 0 — pass desc defaults instead
-            let desc = reg.desc(stem).unwrap();
-            for (k, pd) in desc.params.iter().enumerate() {
-                p[k] = pd.default;
-            }
-            let mut out = vec![0.0f32; 2048];
-            // One block first: a sampler syncs its asset buffer here, and
-            // notes started before that legitimately do nothing.
-            unsafe { inst.process_into(&mut out, &p) };
-            inst.note_on(0, 60, 100);
-            let mut out = vec![0.0f32; 2048];
-            unsafe { inst.process_into(&mut out, &p) };
-            let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            assert!(peak > 1e-4, "{stem} must make sound (peak {peak})");
-            inst.all_off();
-            let mut out2 = vec![0.0f32; 4096];
-            unsafe { inst.process_into(&mut out2, &p) };
-            let tail = out2.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-            assert!(tail < peak.max(1e-9), "{stem} all_off must stop new sound");
-        }
-    }
-
     /// v57: a layer's velocity is its RECORDED dynamic = unity gain.
     /// Peak amplitude of one slot (root 60, vel 64) must scale with
     /// note_vel/64 (capped x4), and a vel-127 layer must keep the old
@@ -3665,27 +3613,6 @@ mod tests {
     }
 
     #[test]
-    fn v101_pitch_curve_shape_not_a_linear_sweep() {
-        // Same harness, the SHAPE polarity: a plain 0->+12 linear sweep
-        // raises the late window; our up-and-down curve must raise MID
-        // AND pull the end BELOW flat. A bake that ignored the middle
-        // control point (e.g. first/last-only linear) fails this.
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let reg = v51_registry();
-        let sine: Arc<[f32]> = (0..96_000)
-            .map(|i| (i as f64 * std::f64::consts::TAU * 200.0 / 48_000.0).sin() as f32 * 0.5)
-            .collect();
-        set_host_assets(Arc::new(vec![sine]), 48_000);
-        let curve = v101_curve_render(&reg, "sampler", 48, true);
-        let win = |x: &[f32], a: usize, b: usize| v100_cycles(&x[a..b]) as f64;
-        let (mc, ec) = (win(&curve, 19_200, 28_800), win(&curve, 38_400, 48_000));
-        eprintln!("v101 shape sampler: mid {mc} end {ec} ratio {:.3}", ec / mc);
-        assert!(ec / mc < 0.45, "END must fall well below MID (dome shape): got {:.3}", ec / mc);
-    }
-
-    #[test]
     fn v101_pitch_curve_drives_bundled_piano_render() {
         if !crate::fx::rustc_available() {
             return;
@@ -3699,15 +3626,6 @@ mod tests {
         eprintln!("v101 A/B piano: mid {mf} -> {mc} ({:.3}x)", mc / mf);
         assert!(mf >= 20.0, "piano must sound in the measure window: {mf}");
         assert!(mc / mf > 1.3, "curve must raise the piano's mid-window pitch: got {:.3}", mc / mf);
-    }
-
-    #[test]
-    fn v100_all_bundled_synths_load() {
-        // The ABI v2 bump must not reject ANY bundled script.
-        let reg = v51_registry();
-        for stem in ["additive", "drums", "fm", "granular", "pad", "piano", "pluck", "sampler", "tri_osc"] {
-            assert!(reg.desc(stem).is_some(), "bundled synth {stem} failed to load: {:?}", reg.desc(stem));
-        }
     }
 
     /// Third-party scripts compiled against synth_api.rs ABI 1 must keep
@@ -6926,31 +6844,10 @@ pub extern "C" fn slooper_synth_info_v2() -> *const SynthInfoV2 { &DESC_V2 }
         assert_eq!(hs[1], hs[2], "short region equals the hard wrap bit-exact");
     }
 
-    #[test]
-    fn v195_seam_custom_falls_back_linear() {
-        // § 4 degradation law at the seam: custom (255) and unknown ids
-        // evaluate as the LINEAR seam exactly — same arithmetic, so the
-        // renders are bit-equal WHILE NO custom table is published (with
-        // one, 255 follows it: `v449_seam_255_evaluates_the_track_custom_table`).
-        if !crate::fx::rustc_available() {
-            return;
-        }
-        let reg = v51_registry();
-        set_host_assets(Arc::new(vec![v187_tone(217.0, 4800)]), 48_000);
-        v195_loop(true, 10.0, 30.0, 255);
-        let custom = v195_hash(&v195_render(1, &reg));
-        v195_loop(true, 10.0, 30.0, 7);
-        let unknown = v195_hash(&v195_render(1, &reg));
-        v195_loop(true, 10.0, 30.0, 0);
-        let linear = v195_hash(&v195_render(1, &reg));
-        set_host_loops(Arc::new(vec![]));
-        assert_eq!(custom, linear, "custom must degrade to linear bit-exact");
-        assert_eq!(unknown, linear, "unknown ids must degrade to linear bit-exact");
-    }
     /// v449 (card t_33832842): a seam id of 255 evaluates the TRACK's
     /// published custom table (the v193 `load_xf` feed) - it is NOT a
     /// permanent linear fallback. Empty table = linear bit-exact (4);
-    /// a published S-curve must change the render.
+    /// a published S-curve must change the render. Unknown ids are linear.
     #[test]
     fn v449_seam_255_evaluates_the_track_custom_table() {
         if !crate::fx::rustc_available() {

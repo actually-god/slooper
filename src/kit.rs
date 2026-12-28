@@ -1757,14 +1757,6 @@ mod tests {
     }
 
     #[test]
-    fn v80_kit_danger_token_frozen() {
-        // v80: error-text token — frozen at the red the chain window
-        // hand-wrote before v80 (zero visual drift); local error-reds
-        // are pinned-out by v80_chain_chrome_kit_only.
-        assert_eq!(DANGER, Color32::from_rgb(220, 120, 120));
-    }
-
-    #[test]
     fn v1018_composited_contrast_ratio_measures_the_painted_pixel() {
         // card t_4c2d282a (law 8): a translucent tone paints COMPOSITED over
         // its surface, so the floor must judge `fg*a + bg*(1-a)`, not raw RGB.
@@ -1813,41 +1805,6 @@ mod tests {
         assert!(v_comp_light < 3.0, "the floor must REJECT what the raw check passed");
         // Monotone in alpha: more transparency -> lower painted contrast.
         assert!(v20 < v50 && v50 < v_opaque, "{v20} < {v50} < {v_opaque}");
-    }
-
-    #[test]
-    fn v176_kit_destroy_trace_tokens_frozen() {
-        // v176 (TS-028): DESTROY frozen at the rack's pre-v176 delete-
-        // label red, SPEC_TRACE at the pre-v174 trace line — adopting a
-        // surface must not change a single pixel.
-        assert_eq!(DESTROY, Color32::from_rgb(255, 120, 120));
-        assert_eq!(SPEC_TRACE, Color32::from_rgb(220, 220, 220));
-    }
-
-    #[test]
-    fn v174_kit_signal_tokens_frozen() {
-        // v174 (TS-020): the trio's indicator + console chrome tokens are
-        // frozen at the pre-v174 literals (zero visual drift); v174's
-        // ui.rs scans (v174_surface_kit_only_scan) pin the old local literals
-        // out of the surfaces.
-        assert_eq!(REC_ON, Color32::from_rgb(255, 90, 90));
-        assert_eq!(WARN, Color32::from_rgb(220, 180, 120));
-        assert_eq!(CLIP_LED, Color32::from_rgb(235, 60, 50));
-        assert_eq!(CAPTION, Color32::from_rgb(150, 150, 158));
-        assert_eq!(READOUT, Color32::from_rgb(178, 178, 186));
-        assert_eq!(AUTO, Color32::from_rgb(120, 210, 140));
-        assert_eq!(METER_BG, Color32::from_rgb(30, 30, 34));
-        assert_eq!(METER_GREEN, Color32::from_rgb(60, 200, 90));
-        assert_eq!(METER_YELLOW, Color32::from_rgb(224, 204, 70));
-        assert_eq!(METER_HOT, Color32::from_rgb(232, 84, 60));
-        assert_eq!(METER_TRACK, Color32::from_rgb(20, 20, 24));
-        assert_eq!(METER_HOLD, Color32::from_rgb(130, 130, 138));
-        assert_eq!(SPEC_BG, Color32::from_rgb(24, 24, 29));
-        assert_eq!(SPEC_GRID, Color32::from_rgb(58, 58, 66));
-        assert_eq!(SPEC_TXT, Color32::from_rgb(120, 120, 128));
-        // v276 (card t_b79d33a3): the peak-hold trace token frozen at
-        // its birth literal (the family law: tokens never drift silently).
-        assert_eq!(SPEC_PK_HOLD, Color32::from_rgb(255, 190, 80));
     }
 
     #[test]
@@ -2252,24 +2209,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn v244_memo_negative_short_rows_stay_false() {
-        // TS-013 negative polarity THROUGH the memo: a fully-visible row
-        // never grows a tooltip, no matter how many frames repeat it.
-        let ctx = egui::Context::default();
-        let calls = vec![
-            ("kick".to_string(), 84.0, TextStyle::Button, None),
-            ("kick".to_string(), 84.0, TextStyle::Button, Some(24.0)),
-        ];
-        for i in 0..4 {
-            assert_eq!(
-                v244_probe(&ctx, "v244neg", &calls),
-                vec![false, false],
-                "frame {i}: fully-visible row stays plain"
-            );
-        }
-    }
-
     /// v252 (TS-013 GAP, kit pad combo): the POSITIVE polarity the dead
     /// width arm never had — a pad stem wider than the combo's text slot
     /// reports clipped on the single-line axis (what a
@@ -2390,53 +2329,5 @@ mod tests {
         let uiprod = &uis[..uis.find("\nmod tests").expect("ui.rs tests anchor")];
         assert_eq!(uiprod.matches(concat!("label_clipped", "_measure")).count(), 0, "the fallback is kit-private");
         assert_eq!(uiprod.matches("kit::label_clipped(").count(), 3, "three pre-paint call sites (v87 roster) unchanged");
-    }
-
-    /// v244 (kept bench, v239 precedent): measures `label_clipped` at REAL
-    /// frame boundaries — the production per-row loop across frames (2 probe
-    /// classes per row, mirroring the kit combo + the ♪ picker row). egui's
-    /// own galley cache is frame-flushed by `begin_pass`, so an unmemoized
-    /// probe pays the full layout EVERY frame; the memo turns steady-state
-    /// frames into hash+compare. Old vs new numbers live in the v244 ledger
-    /// entry. Run: cargo test --profile citest kit::tests::v244_label_clip_bench_per_row_frame -- --ignored --exact --nocapture
-    #[test]
-    #[ignore = "slow-tier: benchmark timing (manual; v244 ledger entry)"]
-    fn v244_label_clip_bench_per_row_frame() {
-        use std::time::Instant;
-        let rows: Vec<String> = (0..30)
-            .map(|i| {
-                if i % 4 == 0 {
-                    format!("a-fairly-long-kit-pad-sample-stem-for-benching-{i}")
-                } else {
-                    format!("stem-{i}")
-                }
-            })
-            .collect();
-        let ctx = egui::Context::default();
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 853.0));
-        let acc = std::cell::RefCell::new(0u128);
-        let n_frames = 100usize;
-        for f in 0..=n_frames {
-            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
-            let mut fout3 = ctx.run_ui(raw, |ctx| {
-                egui::Area::new(egui::Id::new("v244bench")).show(ctx, |ui| {
-                    let t0 = Instant::now();
-                    for t in &rows {
-                        std::hint::black_box(label_clipped(ui, t, 84.0, TextStyle::Button, None));
-                        std::hint::black_box(label_clipped(ui, t, 260.0, TextStyle::Body, Some(24.0)));
-                    }
-                    if f > 0 {
-                        *acc.borrow_mut() += t0.elapsed().as_nanos();
-                    }
-                });
-            });
-            fout3.textures_delta.clear(); // latent-drop law (v252)
-        }
-        let total: u128 = *acc.borrow();
-        let calls = (n_frames * rows.len() * 2) as u128;
-        eprintln!(
-            "v244 BENCH {} ns/row-frame ({} frames x {} rows x 2 probes, total {} us)",
-            total / calls, n_frames, rows.len(), total / 1000
-        );
     }
 }

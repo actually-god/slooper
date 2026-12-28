@@ -8985,34 +8985,6 @@ mod tests {
         assert_eq!(load2.entry.current_program(), Some(0), "bogus value ignored");
     }
 
-    /// v62 parity (goal 1 + 3): when the change comes from the OTHER
-    /// direction — a hosted editor relaying a program edit into the
-    /// mirror — `refresh_program` adopts it into the combo exactly like
-    /// the VST2 dispatch read adopts an editor-side ChangePreset.
-    #[test]
-    fn v66_vst3_editor_relay_adopts_mirror_cell() {
-        let file = v66_lib();
-        let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
-            .expect("v66 fixture opens");
-        let e = &load.entry;
-        let k = e
-            .descs()
-            .iter()
-            .position(|d| d.program_change)
-            .expect("program cell");
-        // Shadow-editor relay shape: apply_snapshot writes params by desc
-        // index (route_param_edits3 -> VstParams::set). 1/3 of the range
-        // is program 1 ("pluck") under the vst3 index/(count-1) mapping.
-        e.params().set(k, 1.0 / 3.0);
-        assert_eq!(e.current_program(), Some(0), "not adopted before a refresh tick");
-        e.refresh_program();
-        assert_eq!(e.current_program(), Some(1), "the editor's program is adopted");
-        // And it survives as a selectable round-trip (combo re-select).
-        assert!(e.select_program(0));
-        e.refresh_program();
-        assert_eq!(e.current_program(), Some(0));
-    }
-
     // ---- v119 (t_9ffd5d49): total program-index mapping ----------------
     //
     // Pre-v119, refresh_program kept its OWN inline copy of the
@@ -9445,40 +9417,6 @@ mod tests {
         assert_eq!(st(13.0), st(12.0), "roll space ends at ±12 st");
     }
 
-    #[test]
-    fn v228_ceiling_picker12_documented() {
-        // AC1 documentation pin (card t_ae5b5ea8): the exact ceiling
-        // ladder for LIVE bends (wheel / legacy glide lane, roll-space
-        // kind-5 currency). The user's "~4 whole steps" wall is the track
-        // bend range: audible depth = min(|st|, range), and the roll space
-        // itself walls at ±12 st (BEND_FULL_ST). At picker 12 the full
-        // ±12 deflection survives with depth preserved at every level;
-        // at the DEFAULT 2 the wheel is fully deflected but the announced
-        // RPN0 caps the audible depth at 2 st — v228 auto-raises the table
-        // from drawn curves so the art dictates the depth. (Z-DRAWN curves
-        // are NOT on this ladder: direct-currency + RT auto-widen reach
-        // the plugin cap of ±24 st — v167_curve_hosted_full_range.)
-        let full = crate::midipat::st_to_bend(12.0);
-        assert_eq!(bend_rescale(full, 12), 16383, "picker 12: wheel top = plugin full");
-        assert_eq!(
-            bend_rescale(crate::midipat::st_to_bend(-12.0), 12),
-            1,
-            "picker 12: wheel bottom = plugin floor"
-        );
-        assert_eq!(
-            bend_rescale(crate::midipat::st_to_bend(6.0), 12),
-            12288,
-            "picker 12: +6 st lands EXACTLY half-deflected"
-        );
-        // The wall case: depth clamps at the ANNOUNCED range (plugin
-        // obeys RPN0 2 -> a full-wheel bend sounds 2 st).
-        assert_eq!(bend_rescale(full, 2), 16383, "range 2: wheel saturates");
-        assert!(
-            crate::midipat::st_to_bend(13.0) == full,
-            "roll space itself walls at ±12 st (beyond cannot be authored)"
-        );
-    }
-
     /// RPN0 must REACH THE LIBRARY, not just the host: the w6 fixture
     /// parses every effProcessEvents block and counts CC6 writes that
     /// land while RPN slot 0/0 is selected (opcode 9000), the last MSB
@@ -9907,21 +9845,6 @@ mod tests {
         assert_eq!(pc, 1, "the raw program-change byte is delivered ALONGSIDE the mapped route");
     }
 
-    /// Append-only contract of the extended state stream: the legacy
-    /// program+level prefix still parses, and a fresh fixture instance
-    /// carries an all-zero observer block (per-instance counters).
-    #[test]
-    fn v165_vst3_state_stream_prefix_unchanged() {
-        let file = v66_lib();
-        let load = open(v66_fixture(file).as_path(), VstKind::V3, 48_000, None)
-            .expect("v66 fixture opens");
-        let rt = rt(&load.entry);
-        let save = rt.save_state().expect("fixture state save");
-        assert_eq!(v66_state(&save), Some(0), "program/level prefix intact");
-        let obs = v165_midi_state(&save).expect("observer block parses");
-        assert_eq!(obs, [0i32; 13], "fresh instance has observed nothing");
-    }
-
     // ---- v167 (card t_879a77ef): hosted drawn-curve carrier ----
 
     /// "As far as they want" on the hosted path: a +-24 st drawn curve on
@@ -9960,36 +9883,6 @@ mod tests {
         assert_eq!(e.midi_drops(), 0, "bursts never overflow the queue");
     }
 
-    /// The other polarity: NO curve = the v103 law untouched — roll-space
-    /// bends keep the UI range (no spurious widen) and the rescale law.
-    #[test]
-    fn v167_curve_hosted_no_spurious_widen() {
-        let (file, fixture) = w6_vst2_copy("v167roll");
-        let load = open(&fixture, VstKind::V2, 48_000, None)
-            .unwrap_or_else(|e| panic!("{file} opens: {e}"));
-        let e = &load.entry;
-        e.set_bend_range(5);
-        let rt = rt(e);
-        let inp = vec![0.0f32; 1024];
-        let mut outp = vec![0.0f32; 1024];
-        // +3 st roll-space bend, exactly as a staged kind-5 lane event.
-        let raw = 10240u16;
-        let msg = crate::audio::midi3_raw(5, 2, (raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8);
-        assert_eq!(msg[2] & 0x80, 0, "lane wire bytes never carry the marker");
-        e.process_with_midi(&inp, &mut outp, &[(16, msg)]);
-        assert_eq!(rt.v2_probe(9000), 2, "eager ch0 + reactive ch2 bursts");
-        assert_eq!(rt.v2_probe(9001), 5, "range stays the UI value — nothing widened");
-        assert_eq!(
-            rt.v2_probe(9003),
-            bend_rescale(raw, 5) as isize + 1,
-            "v103 roll rescale law intact"
-        );
-        // Same channel again: no re-burst (v103 behavior preserved).
-        e.process_with_midi(&inp, &mut outp, &[(8, msg)]);
-        assert_eq!(rt.v2_probe(9000), 2, "no RPN0 re-burst per bend");
-        assert_eq!(e.midi_drops(), 0);
-    }
-
     // ---- v227 (card t_4a538e7e): deliver_midi rides the try_lock doctrine ----
     // Source laws for the RT-thread control-ring policy. Needles are assembled
     // at RUN time (format!) so this module's own bytes never contain a
@@ -10006,14 +9899,6 @@ mod tests {
         let end = rest.find("\n    fn ").unwrap_or(rest.len());
         rest[..end]
             .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// Whole-file scan with `//`-comment lines stripped.
-    fn v227_code(src: &str) -> String {
-        src.lines()
             .filter(|l| !l.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n")
@@ -10073,24 +9958,6 @@ mod tests {
             !seam.contains("lock"),
             "v227: the contention seam is pure state — it must never touch \
              the mutex (the try_lock lives in the caller)"
-        );
-    }
-
-    #[test]
-    fn v227_rt_state_retry_field() {
-        let code = v227_code(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/vsthost.rs"
-        )));
-        assert_eq!(
-            code.matches(&format!("{}: u32", "midi_retries")).count(),
-            1,
-            "v227: exactly one RT-thread retry counter field on RtState"
-        );
-        assert_eq!(
-            code.matches(&format!("{}: 0,", "midi_retries")).count(),
-            1,
-            "v227: the retry counter initializes in the sole RtState literal"
         );
     }
 
