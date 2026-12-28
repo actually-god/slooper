@@ -45,21 +45,27 @@ pub fn allocs_during(f: impl FnOnce()) -> usize {
 #[cfg(test)]
 mod tests {
     /// Every headless app builds an engine with 1.5 GB of zeroed buffers, so
-    /// writing those zeros by hand slows the whole suite.
+    /// writing those zeros by hand slows the whole suite. The layout is hidden
+    /// from the optimizer: seeing it, LLVM turns the slow default into calloc
+    /// right here, and the test passes while `Engine::new` stays slow.
+    #[cfg(target_os = "linux")] // counts resident pages through /proc
     #[test]
     fn v1940_zeroed_blocks_are_counted_but_not_written() {
         const LEN: usize = 256 << 20;
+        let layout = std::hint::black_box(std::alloc::Layout::array::<f32>(LEN / 4).unwrap());
         let resident = || -> usize {
-            // Second field: resident pages. Not available outside Linux.
-            let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
-            statm.split_whitespace().nth(1).map_or(0, |n| n.parse().unwrap())
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+            statm.split_whitespace().nth(1).unwrap().parse().unwrap()
         };
         let before = resident();
-        let mut block = Vec::new();
-        let n = super::allocs_during(|| block = std::hint::black_box(vec![0u8; LEN]));
+        let mut p = std::ptr::null_mut();
+        let n = super::allocs_during(|| p = unsafe { std::alloc::alloc_zeroed(layout) });
+        assert!(!p.is_null());
         let grown = resident().saturating_sub(before) * 4096;
+        let ends = unsafe { (*p, *p.add(LEN - 1)) };
+        unsafe { std::alloc::dealloc(p, layout) };
         assert_eq!(n, 1, "a zeroed block counts as one allocation");
         assert!(grown < LEN / 2, "{grown} of {LEN} bytes were written");
-        assert_eq!((block[0], block[LEN - 1]), (0, 0));
+        assert_eq!(ends, (0, 0));
     }
 }
