@@ -1989,7 +1989,8 @@ mod tests {
     /// Incoherent band power: SUM of |X(f')|² over the ±0.6 % stretch band
     /// around `f` (stiff-string partial tolerance, same band as the v08
     /// pin's `line_power`). Powers, NOT a max: rectangular-window Goertzel
-    /// phases cancel destructively between close partials, which made a max-based estimator read phantom
+    /// phases cancel destructively between close partials, which made a
+    /// max-based estimator read phantom
     /// peaks ~10 cents off the real line (found while tuning this pin —
     /// the player was never at fault).
     fn v332_band_power(x: &[f32], sr: f64, a: usize, b: usize, f: f64) -> f64 {
