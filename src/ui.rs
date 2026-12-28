@@ -78636,6 +78636,7 @@ mod tests {
     include!("ui/v1790_roll_note_move_buttons_tests.rs");
     include!("ui/v1800_roll_tool_modes_tests.rs");
     include!("ui/v1810_roll_advanced_commands_tests.rs");
+    include!("ui/v1820_roll_toolbar_docs_tests.rs");
     include!("ui/v1252_arranger_paint_tests.rs");
     include!("ui/v1260_roll_vel_curve_tests.rs");
     include!("ui/v1256_roll_quantize_tests.rs");
