@@ -163,7 +163,10 @@ src/            application source (Rust 2021 edition)
   paths.rs        SINGLE source of base dirs (W2): config_dir()/data_dir()/
                   cache_home() — XDG+HOME on Linux, %APPDATA%/%LOCALAPPDATA%
                   on Windows, SLOOPER_DATA_DIR/SLOOPER_CONFIG_DIR override;
-                  never memoized (tests swap HOME/XDG mid-suite). Also the
+                  never memoized (tests swap HOME/XDG mid-suite). A test
+                  binary that resolves the launch account's data/config
+                  folder gets a temp one instead (test_sandbox.rs), so
+                  unsandboxed tests cannot rewrite installed scripts. Also the
                   target-suffix helpers dylib_ext()/build_sidecar() (W3) —
                   fx.rs/synth.rs never hardcode `.so` for build artifacts
   fx.rs           effects scan/compile/cache/load, ABI validation, chains,
