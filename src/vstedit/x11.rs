@@ -3928,7 +3928,7 @@ mod tests {
 
     /// v287 (card t_ac31c384): the LIVE-DESKTOP failure class — a JUCE
     /// CLAP editor whose child window MAPS but never DRAWS (blue sentinel
-    /// / black band forever). The v259 pin above stayed green over exactly
+    /// / black band forever). The v259 pin (`v259_real_clap_editor_paints_any_os`) stayed green over exactly
     /// this state because `painted` is satisfied by a merely-mapped sized
     /// child (`child_live`); THIS pin censuses server-side pixels and
     /// demands real content. RED pre-fix (0 content px on this boot),
