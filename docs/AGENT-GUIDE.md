@@ -91,8 +91,8 @@ src/            application source (Rust 2021 edition)
                   abort, loudly.
   synth.rs        scripted synth plugins (rust-script): ABI v1 + optional v2/v3
                 companion tables (bend; poly_at) + host
-                  vtable, global-Mutex compile cache, bundled piano (recorded
-                  physical model) + sampler seeded/updated-in-place in the
+                  vtable, global-Mutex compile cache, bundled piano (modelled
+                  strings, no samples) + sampler seeded/updated-in-place in the
                   synths folder (SLOOPER_SYNTHS_DIR override)
   synth_api.rs    the synth-script ABI contract — the ONE copy lives in
                   synths/ (compiled via #[path] + embedded via include_str!

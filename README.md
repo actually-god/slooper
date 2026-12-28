@@ -54,7 +54,7 @@ and a Linux tarball.
   clip; takes are written as WAV / `.mid` assets into your recordings folder
   and placed at the playhead, with a live ghost while you play and an
   optional count-in.
-- **Instruments** — bundled grand piano, sampler (piano-style key map with
+- **Instruments** — bundled modelled piano, sampler (piano-style key map with
   velocity layers, for drums and multisampling), drums kit, pad, and
   fm / additive / pluck / tri-osc / granular script synths,
   or any hosted VSTi/CLAP instrument — native plugin editor windows
