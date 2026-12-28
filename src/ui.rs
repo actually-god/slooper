@@ -127689,9 +127689,12 @@ mod tests {
         let usage = include_str!("../docs/USAGE.md");
         assert!(usage.contains("Velocity curve draw"), "USAGE roll section names the mode");
         let log = include_str!("../CHANGELOG.md");
-        let unrel = &log[log.find("## [Unreleased]").unwrap()..];
-        let unrel = &unrel[..unrel[3..].find("\n## [").map(|i| i + 3).unwrap_or(unrel.len())];
-        assert!(unrel.contains("velocity") && unrel.contains("curve"), "CHANGELOG Unreleased entry");
+        // The section that shipped the mode: headed [Unreleased] until the v0.25.0 cut.
+        let sec = log
+            .split("\n## [")
+            .find(|s| s.lines().next().is_some_and(|h| h.contains("0.25.0")))
+            .expect("CHANGELOG has a v0.25.0 section");
+        assert!(sec.contains("velocity") && sec.contains("curve"), "CHANGELOG v0.25.0 entry");
         let src = include_str!("ui.rs");
         let prod = &src[..src.find(concat!("#[cfg(", "test)]\n", "mod tests")).unwrap_or(src.len())];
         assert!(prod.contains(concat!("Z+drag in the velocity lane ", "= curve")), "roll hint string");
