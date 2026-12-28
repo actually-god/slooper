@@ -125,6 +125,47 @@ fn v1950_voiced_follows_the_curve_and_keeps_the_vowel() {
     }
 }
 
+/// Three ways to sound bad at the right pitch and level. The limits lie between
+/// what was measured with and without the code that prevents each one.
+#[test]
+fn v1950_voiced_is_smooth() {
+    let render = |tone, key, curve: &[(f32, f32)]| {
+        v1950_render(&v1930_pattern(key, 480 * 4, curve), &v1950_synth(tone, 0, 0), Shifter::Voiced)
+    };
+    let low = [(0.0, -2400.0), (1.0, -2400.0)];
+
+    // Harmonics that all start together make one spike per period, which clips.
+    // 0.85 of it with resonant phases, 0.98 without.
+    let f = v1950_hz(60) / 4.0;
+    let spike: f64 = (1..(9000.0 / f) as usize).map(|k| v1950_vowel(k as f64 * f) / 2.0).sum();
+    let peak = v1890_peak(&render(v1950_voice, 60, &low)[20_000..70_000]) as f64 / spike;
+    eprintln!("v1950 peak {peak:.2} of a spike");
+    assert!(peak < 0.92, "{peak:.2}");
+
+    // Two octaves down, a period is longer than a quick change in level: it
+    // must not make neighbouring periods unequal. -12.7 dB with averaging, -7.1
+    // without; the wobble itself puts sound between the harmonics too.
+    let y = render(|hz, t| v1950_voice(hz, t) * (1.0 + 0.8 * (std::f64::consts::TAU * 17.0 * t).sin()), 48, &low);
+    let cycles: Vec<f64> = (0..=y.len()).map(|i| v1950_cycles(v1950_hz(48), i as f64 / 48_000.0) / 4.0).collect();
+    let (mut on, mut between) = (0.0, 0.0);
+    for at in (20_000..76_000).step_by(1_500) {
+        for k in 1..100 {
+            on += v1950_partial(&y, &cycles, at, 11_744, k as f64).0.powi(2);
+            between += v1950_partial(&y, &cycles, at, 11_744, k as f64 + 0.5).0.powi(2);
+        }
+    }
+    let rough = 10.0 * (between / on as f64).log10();
+    eprintln!("v1950 between the harmonics {rough:.1} dB");
+    assert!(rough < -10.0, "{rough:.1} dB");
+
+    // A jump from a dull low note to a bright high one.
+    let y = render(v1950_wave, 48, &[(0.0, -2400.0), (0.5, -2400.0), (0.5001, 2400.0), (1.0, 2400.0)]);
+    let step = |r: std::ops::Range<usize>| r.map(|i| (y[i] - y[i - 1]).abs()).fold(0.0, f32::max);
+    let click = step(47_800..48_400) / step(40_000..47_500).max(step(48_700..56_000));
+    eprintln!("v1950 jump {click:.2} times the usual step");
+    assert!(click < 1.5, "{click:.2}");
+}
+
 /// Unlike tape: the release keeps its length and expression comes unmoved.
 #[test]
 fn v1950_voiced_keeps_the_timing() {
@@ -144,9 +185,12 @@ fn v1950_voiced_keeps_the_timing() {
 #[test]
 fn v1950_a_note_without_pitch_is_bent_like_tape() {
     let p = v1930_pattern(60, 480, &[(0.0, 700.0), (1.0, -700.0)]);
-    let [voiced, tape] = [Shifter::Voiced, Shifter::Tape].map(|s| v1950_render(&p, &v1950_synth(v1950_noise, 0, 0), s));
-    assert!(v1890_peak(&tape) > 0.1);
-    assert_eq!(voiced, tape);
+    // Noise, and noise with a pitch for less than half of its length.
+    for tone in [v1950_noise, |hz, t| if t < 0.15 { v1950_voice(hz, t) } else { v1950_noise(hz, t) }] {
+        let [voiced, tape] = [Shifter::Voiced, Shifter::Tape].map(|s| v1950_render(&p, &v1950_synth(tone, 0, 0), s));
+        assert!(v1890_peak(&tape) > 0.1);
+        assert_eq!(voiced, tape);
+    }
     // And a sound with a clear pitch is not.
     let [voiced, tape] = [Shifter::Voiced, Shifter::Tape].map(|s| v1950_render(&p, &v1950_synth(v1950_voice, 0, 0), s));
     assert_ne!(voiced, tape);
@@ -191,4 +235,7 @@ fn v1950_the_choice_fits_the_instrument() {
     assert_eq!(pick(v1950_wave, 0), Some(Shifter::Tape), "one waveform on every key");
     assert_eq!(pick(v1950_noise, 0), Some(Shifter::Tape), "no pitch");
     assert_eq!(pick(|_, _| 0.0, 0), Some(Shifter::Tape), "silence");
+    // Patches that sound two octaves away from their key.
+    assert_eq!(pick(|hz, t| v1950_wave(hz / 4.0, t), 0), Some(Shifter::Tape), "a sub bass");
+    assert_eq!(pick(|hz, t| v1950_wave(hz * 4.0, t), 0), Some(Shifter::Tape), "a whistle");
 }

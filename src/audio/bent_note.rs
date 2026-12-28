@@ -78,10 +78,11 @@ impl Shifter {
 }
 
 /// Level in dB of every harmonic up to 4 kHz around sample `at`, for a sound
-/// with a period near `guess`. Looks at eight periods, short enough for vibrato.
+/// with a period near `guess`. Looks at eight periods, short enough for vibrato,
+/// or fewer on a very low note. `x` has to reach half as far again as `at`.
 fn levels(x: &[f32], at: usize, sr: usize, guess: f64) -> Vec<f64> {
     let period = period(x, at, guess / 1.2, guess * 1.2).map_or(guess, |p| p.0);
-    let half = (4.0 * period) as usize;
+    let half = ((4.0 * period) as usize).min(at / 2);
     let x = &x[at - half..at + half];
     (1..=(4000.0 * guess / sr as f64) as usize)
         .map(|k| {
