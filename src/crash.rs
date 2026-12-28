@@ -266,6 +266,21 @@ pub fn note_crash(title: &str, detail: &str) {
 #[cfg(not(windows))]
 pub fn note_crash(_title: &str, _detail: &str) {}
 
+/// The window could not be created: write a note and tell the user, because a
+/// GUI-subsystem exe has nowhere to print. `SLOOPER_CRASH_QUIET` silences the
+/// dialog. Windows only — Linux launches keep their stderr.
+#[cfg(windows)]
+pub fn note_startup_failure(detail: &str) {
+    note_crash("startup", detail);
+    if quiet_suppressed(|k| std::env::var_os(k)) {
+        return;
+    }
+    error_box(&format!(
+        "slooper could not start:\n{detail}\n\nA report was written to:\n{}",
+        crash_dir().display()
+    ));
+}
+
 /// Whether the hard-fault message box must be suppressed (unattended /
 /// CI runs set the env var).
 pub fn quiet_suppressed(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
@@ -463,13 +478,17 @@ fn write_dump_at(
 /// has no other mouth. Suppressed by SLOOPER_CRASH_QUIET.
 #[cfg(windows)]
 fn announce_crash(stem: &std::path::Path) {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
-    let text = format!(
+    error_box(&format!(
         "slooper hit a fatal error and wrote a crash report next to:\n{}\n\n\
          (SLOOPER_CRASH_QUIET=1 silences this dialog.)",
         stem.display()
-    );
+    ));
+}
+
+#[cfg(windows)]
+fn error_box(text: &str) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
     let wtext: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let wcap: Vec<u16> = "slooper".encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
@@ -633,6 +652,37 @@ mod tests {
             off += line.len() + 1;
         }
         None
+    }
+
+    /// Windows without a GPU driver has only OpenGL 1.1, so slooper must
+    /// retry on Direct3D 12 instead of exiting silently. Compiling wgpu in
+    /// flips eframe's default renderer, so the first attempt must name Glow.
+    #[test]
+    fn w15_windows_renderer_falls_back_from_opengl_to_d3d12() {
+        let src = include_str!("main.rs");
+        let active: Vec<&str> = src
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//"))
+            .collect();
+        let at = |line: &str| {
+            active
+                .iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("main.rs must contain {line}"))
+        };
+        let glow = at(concat!("renderer: eframe::Renderer::", "Glow,"));
+        let guard = at(concat!("Err(e) if opengl_", "unavailable(&e) => {"));
+        let wgpu = at(concat!("renderer: eframe::Renderer::", "Wgpu,"));
+        let note = at(concat!("slooper::crash::note_startup_", "failure(&e.to_string());"));
+        assert!(glow < guard && guard < wgpu && wgpu < note);
+        let manifest = include_str!("../Cargo.toml");
+        let windows = manifest
+            .split("[target.'cfg(windows)'.dependencies]")
+            .nth(1)
+            .expect("windows dependency table");
+        assert!(windows.contains("wgpu_no_default_features"));
+        assert!(windows.contains("\"dx12\""), "no D3D12 backend = no fallback");
     }
 
     #[test]

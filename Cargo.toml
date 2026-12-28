@@ -81,6 +81,15 @@ jack = "0.13.5"
 
 [target.'cfg(windows)'.dependencies]
 midir = "0.11"
+# Windows-only renderer fallback (src/main.rs). Without a GPU driver (VMs,
+# Remote Desktop, fresh installs) Windows offers only OpenGL 1.1, so `glow`
+# cannot start; Direct3D 12 still works there through the built-in WARP
+# software adapter. Enabling eframe's wgpu makes it the DEFAULT renderer, so
+# main.rs must keep selecting `Glow` explicitly for the first attempt.
+eframe = { version = "0.36.2", default-features = false, features = [
+    "wgpu_no_default_features",
+] }
+wgpu = { version = "30", default-features = false, features = ["dx12", "std", "wgsl"] }
 # W12f: native JACK-on-Windows. Same crate, same version — the jack crate's
 # DEFAULT `dynamic_loading` feature already dlopens libjack at runtime (that
 # is why the Linux binary never links libjack either; see jack-sys

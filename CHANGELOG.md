@@ -4,6 +4,14 @@ All notable changes to slooper are documented here, newest first.
 Versions are the git tags (`v<X.Y.Z>`); builds live on
 [the releases page](https://github.com/actually-god/slooper/releases).
 
+## [Unreleased]
+
+### Fixed
+
+- **Windows:** slooper now starts on machines without OpenGL 2.0 (virtual
+  machines, Remote Desktop, no GPU driver) by drawing with Direct3D 12. It
+  used to exit at launch without any message; a startup failure now shows one.
+
 ## [0.25.0] — 2026-12-28
 
 The **mixing and arranging release**: route any track anywhere, key

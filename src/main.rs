@@ -145,9 +145,29 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(icon);
     }
 
+    // OpenGL first on every OS. Windows also compiles wgpu (the fallback
+    // below), which would otherwise become eframe's default renderer.
     let options = eframe::NativeOptions {
-        viewport,
+        viewport: viewport.clone(),
+        renderer: eframe::Renderer::Glow,
         ..Default::default()
+    };
+    // The backend moves into the app exactly once. A renderer that fails to
+    // start never calls its creator, so a second attempt still finds it.
+    let backend = std::rc::Rc::new(std::cell::Cell::new(Some(backend)));
+    let creator = || -> eframe::AppCreator<'static> {
+        let slot = std::rc::Rc::clone(&backend);
+        Box::new(move |cc| {
+            #[cfg(windows)]
+            if let Some(rs) = &cc.wgpu_render_state {
+                let a = rs.adapter.get_info();
+                eprintln!("[slooper] adapter: {} ({:?}, {:?})", a.name, a.backend, a.device_type);
+            }
+            #[cfg(not(windows))]
+            let _ = cc;
+            let backend = slot.take().ok_or("slooper: the app was already created")?;
+            Ok(Box::new(slooper::ui::Startup::new(backend)))
+        })
     };
 
     // v73 (S8): the event loop is over — every slooper-side end task is
@@ -157,14 +177,41 @@ fn main() -> eframe::Result {
     // from a static destructor it can never be talked out of) cannot
     // murder the quit. Mid-session SIGTRAPs stay fatal: the handler
     // exists only in this last sliver of process life.
-    let out = eframe::run_native(
-        "slooper",
-        options,
-        Box::new(move |_cc| Ok(Box::new(slooper::ui::Startup::new(backend)))),
-    );
+    let out = eframe::run_native("slooper", options, creator());
+    // No usable OpenGL (no GPU driver: VM, Remote Desktop, fresh Windows):
+    // retry on Direct3D 12, which falls back to the WARP software adapter.
+    #[cfg(windows)]
+    let out = match out {
+        Err(e) if opengl_unavailable(&e) => {
+            eprintln!("[slooper] OpenGL unavailable ({e}); using Direct3D 12");
+            let options = eframe::NativeOptions {
+                viewport,
+                renderer: eframe::Renderer::Wgpu,
+                ..Default::default()
+            };
+            eframe::run_native("slooper", options, creator())
+        }
+        other => other,
+    };
+    // A GUI-subsystem exe has no console: without a dialog a startup error
+    // is a silent exit (the user just sees nothing happen).
+    #[cfg(windows)]
+    if let Err(e) = &out {
+        slooper::crash::note_startup_failure(&e.to_string());
+    }
     #[cfg(unix)]
     slooper::hush_vendor_exit_trap();
     out
+}
+
+/// True when eframe could not get a working OpenGL context or painter — the
+/// failures a different renderer can get past.
+#[cfg(windows)]
+fn opengl_unavailable(e: &eframe::Error) -> bool {
+    matches!(
+        e,
+        eframe::Error::OpenGL(_) | eframe::Error::Glutin(_) | eframe::Error::NoGlutinConfigs(..)
+    )
 }
 
 /// v41: main-window backend policy (see `main` for the why). True =

@@ -183,7 +183,7 @@ jobs:
         # covers the whole W12 polish family: w12a_, w12b_, …)
         # --include-ignored: tier-2 (slow-tier) port pins live in the ignored
         # set — a bare filter run would silently skip them.
-        run: bash scripts/ci-suite-guard.sh win-port-pins target/test-logs/ci-win-portpins.log cargo test --profile citest --lib --locked -- --include-ignored w2_ w3_ w4_ w5_ w6_ w7_ w8_ w8b_ w8c_ w9_ w11_ w12 w14_
+        run: bash scripts/ci-suite-guard.sh win-port-pins target/test-logs/ci-win-portpins.log cargo test --profile citest --lib --locked -- --include-ignored w2_ w3_ w4_ w5_ w6_ w7_ w8_ w8b_ w8c_ w9_ w11_ w12 w14_ w15_
       - name: Release build proof (shipping profile = winrel, W12e)
         # `winrel` IS what ships (release.yml builds the zip with it):
         # release minus strip, plus minimal debuginfo, so the minidumps
