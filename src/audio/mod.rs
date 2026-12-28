@@ -15931,6 +15931,7 @@ pub extern "C" fn slooper_effect_info_v2() -> *const EffectInfoV2 { &DESC2 }
     include!("v1630_short_click_tests.rs");
     include!("v1650_transport_tests.rs");
     include!("v1670_note_route_tests.rs");
+    include!("v1890_private_copy_tests.rs");
     include!("v1700_one_instrument_tests.rs");
     include!("v1860_wheel_lane_tests.rs");
 }
