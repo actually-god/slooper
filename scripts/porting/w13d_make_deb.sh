@@ -85,6 +85,9 @@ dpkg-deb --root-owner-group -Zzstd -b "$ROOT" "$OUT" >/dev/null
 # and never silently rewrites the version we computed
 test "$(dpkg-deb -f "$OUT" Version)" = "$DEBVER"
 test "$(dpkg-deb -f "$OUT" Package)" = "slooper"
+# Check a stored listing, never `dpkg-deb -c | grep -q`: grep -q quits at the
+# match, tar then hits the closed pipe, and pipefail reports a complete
+# payload as missing its license (failed the first v0.25.0 release run).
 listing="$(dpkg-deb -c "$OUT")"
 for s in 16 24 32 48 64 128 256; do
   grep -q "usr/share/icons/hicolor/${s}x$s/apps/slooper.png$" <<<"$listing" || { echo "FATAL: deb payload missing the ${s}px icon" >&2; exit 4; }
@@ -92,6 +95,6 @@ done
 # license-disclosure assert (t_2d1da517): read the built payload, not the
 # staging command's exit code — a deb without the GPL-2 docs is a
 # compliance defect, not a cosmetic miss.
-dpkg-deb -c "$OUT" | grep -q 'usr/share/doc/slooper/LICENSE-GPL-2.0.txt' || { echo "FATAL: deb payload missing LICENSE-GPL-2.0.txt" >&2; exit 5; }
-dpkg-deb -c "$OUT" | grep -q 'usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' || { echo "FATAL: deb payload missing THIRD-PARTY-NOTICES.md" >&2; exit 5; }
+grep -q 'usr/share/doc/slooper/LICENSE-GPL-2.0.txt' <<<"$listing" || { echo "FATAL: deb payload missing LICENSE-GPL-2.0.txt" >&2; exit 5; }
+grep -q 'usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' <<<"$listing" || { echo "FATAL: deb payload missing THIRD-PARTY-NOTICES.md" >&2; exit 5; }
 echo "$OUT"

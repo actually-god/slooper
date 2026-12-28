@@ -160,16 +160,18 @@ BUILT="$(find "$ROOT/RPMS" -name 'slooper-*.x86_64.rpm' | head -1)"
 # self-check: rpm's own header reader agrees on name/version, and the
 # payload actually contains the binary (verify the artifact, not the build)
 test "$(rpm -qp --qf '%{NAME}-%{VERSION}' "$BUILT")" = "slooper-$RPMVER"
-rpm -qpl "$BUILT" | grep -qx '/usr/bin/slooper' || { echo "FATAL: rpm payload missing /usr/bin/slooper" >&2; exit 4; }
+# Check a stored listing, never `rpm -qpl | grep -q`: grep -q quits at the
+# match and pipefail turns the writer's closed pipe into a false "missing".
 listing="$(rpm -qpl "$BUILT")"
+grep -qx '/usr/bin/slooper' <<<"$listing" || { echo "FATAL: rpm payload missing /usr/bin/slooper" >&2; exit 4; }
 for s in $ICON_SIZES; do
   grep -qx "/usr/share/icons/hicolor/${s}x$s/apps/slooper.png" <<<"$listing" || { echo "FATAL: rpm payload missing the ${s}px icon" >&2; exit 4; }
 done
 # t_2d1da517 license-disclosure assert: read the built payload
-rpm -qpl "$BUILT" | grep -q '/usr/share/doc/slooper/LICENSE-GPL-2.0.txt' || { echo "FATAL: rpm payload missing LICENSE-GPL-2.0.txt" >&2; exit 5; }
-rpm -qpl "$BUILT" | grep -q '/usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' || { echo "FATAL: rpm payload missing THIRD-PARTY-NOTICES.md" >&2; exit 5; }
+grep -q '/usr/share/doc/slooper/LICENSE-GPL-2.0.txt' <<<"$listing" || { echo "FATAL: rpm payload missing LICENSE-GPL-2.0.txt" >&2; exit 5; }
+grep -q '/usr/share/doc/slooper/THIRD-PARTY-NOTICES.md' <<<"$listing" || { echo "FATAL: rpm payload missing THIRD-PARTY-NOTICES.md" >&2; exit 5; }
 # v336 (t_76bb6854): the bundled font subset's OFL text must ride too
-rpm -qpl "$BUILT" | grep -q '/usr/share/doc/slooper/LICENSE-OFL-EdoAccidentals.txt' || { echo "FATAL: rpm payload missing LICENSE-OFL-EdoAccidentals.txt" >&2; exit 5; }
+grep -q '/usr/share/doc/slooper/LICENSE-OFL-EdoAccidentals.txt' <<<"$listing" || { echo "FATAL: rpm payload missing LICENSE-OFL-EdoAccidentals.txt" >&2; exit 5; }
 OUT="$(pwd)/$(basename "$BUILT")"
 cp "$BUILT" "$OUT"
 echo "$OUT"

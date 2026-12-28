@@ -1001,6 +1001,31 @@ mod tests {
         );
     }
 
+    // v1830 (t_065dd41a): a payload check that pipes the listing into
+    // `grep -q` fails at random under pipefail, because grep quits at the
+    // match and the writer dies on the closed pipe. Both packagers must
+    // grep a stored listing instead.
+    #[test]
+    fn v1830_package_self_checks_never_pipe_into_grep_q() {
+        for path in ["scripts/porting/w13d_make_deb.sh", "scripts/porting/w14_make_rpm.sh"] {
+            let s = w11_repo_file(path);
+            let active: Vec<&str> = s.lines().filter(|l| !l.trim_start().starts_with('#')).collect();
+            assert!(active.iter().any(|l| l.contains("pipefail")), "{path} must keep pipefail");
+            assert!(active.iter().any(|l| l.starts_with("listing=")), "{path} must store the listing");
+            for l in active {
+                let piped = l.replace("||", ";");
+                let quiet = piped.split('|').skip(1).any(|seg| {
+                    let mut words = seg.split_whitespace();
+                    words.next() == Some("grep")
+                        && words
+                            .take_while(|w| w.starts_with('-'))
+                            .any(|w| w == "--quiet" || (!w.starts_with("--") && w.contains('q')))
+                });
+                assert!(!quiet, "{path} pipes into grep -q: {l}");
+            }
+        }
+    }
+
     #[test]
     fn gpl2_win_zip_stage_ships_notice_and_gpl_text() {
         let wf = w11_repo_file(".github/workflows/release.yml");
