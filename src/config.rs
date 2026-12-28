@@ -1734,7 +1734,7 @@ fn default_roll_vel_step() -> u8 {
 /// v271: the pre-v271 velocity-lane height — mirrors the `ui::VEL_LANE_H`
 /// home (config.rs owns its literal like every other default; the
 /// `v271_config_vel_lane_h_serde_defaults` pin + `ui::tests::
-/// v271_vel_lane_default_geometry_unchanged` freeze the pair in step).
+/// v271_vel_lane_seam_handle_paints_hover` freeze the pair in step).
 fn default_vel_lane_h() -> f32 {
     30.0
 }

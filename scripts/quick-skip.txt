@@ -79,7 +79,6 @@ ui::tests::v338_toggle_led_seams
 ui::tests::v339_monitor_body_renders_name_at_every_width
 ui::tests::v342_lone_bottom_empty_grows_and_sticks
 ui::tests::v34_rack_drag_onto_folder_header_moves_file
-ui::tests::v389_roll_nudge_steps_by_custom_denominator
 ui::tests::v38_roll_coalesced_click_still_places_a_note
 ui::tests::v393_quantize_entry_shares_the_list_keeps_own_pick
 ui::tests::v418_dock_chip_hidden_under_covering_window
@@ -99,7 +98,6 @@ ui::tests::v54_knob_chrome_follows_theme
 ui::tests::v55_roll_rmb_length_selection
 ui::tests::v585_node_ring_and_readout_stay_inside_canvas_clear_of_axis_labels
 ui::tests::v58_clip_color_reset_to_track_default
-ui::tests::v592_pair_strip_readout_vs_marker
 ui::tests::v592_sample_edit_canvas_pairs_disjoint
 ui::tests::v598_overlap_sweep_clean
 ui::tests::v63_se_bend_endpoint_controls_drag
