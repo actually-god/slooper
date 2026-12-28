@@ -59,6 +59,7 @@ pub mod scriptbuild;
 pub mod synth;
 pub mod hosttransport;
 pub mod tempo;
+mod test_sandbox;
 pub mod theme;
 /// v164: arbitrary N-EDO tuning (single primitive + live atomics).
 pub mod tune;
