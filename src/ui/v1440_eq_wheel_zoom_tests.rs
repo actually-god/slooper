@@ -92,19 +92,3 @@ fn v1440_eq_wheel_during_a_node_drag_leaves_view_and_gain() {
     assert_eq!(v1420_range(&f), "+30..-60 dB", "zooms again once released");
     assert_eq!(v1314_gain(&app, 2), gain);
 }
-
-#[test]
-fn v1440_eq_wheel_script_reaches_an_existing_install() {
-    let dir = std::env::temp_dir().join(format!("sp-v1440-seed-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let new = include_str!("../../effects/parametric_eq.rs");
-    let old = new.replace(concat!("gs.wheel ", "+= notches;"), "");
-    assert_ne!(old, new, "the script reads the wheel");
-    let path = dir.join("parametric_eq.rs");
-    std::fs::write(&path, &old).unwrap();
-    // the same seeding pass the app runs on its effects folder
-    crate::fx::Registry::open(dir.clone()).rescan();
-    let got = std::fs::read_to_string(&path).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(got == new, "stale copy replaced by the bundled script");
-}

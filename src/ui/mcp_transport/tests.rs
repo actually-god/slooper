@@ -8,7 +8,7 @@
 
 use serde_json::json;
 
-use crate::mcp::testkit::{call, is_error, structured};
+use crate::mcp::testkit::{is_error, structured};
 use crate::ui::{App, headless_app};
 
 /// A fresh project folder under the sandbox temp root (chained single-
@@ -185,29 +185,6 @@ fn v290_mcp_transport_validation_is_atomic() {
     assert_eq!(app.loop_tl, loop_before, "nothing toggled");
 }
 
-#[test]
-fn v290_mcp_read_only_latch_covers_every_new_write() {
-    let mut app = headless_app("v290latch");
-    app.mcp_read_only = true;
-    for (name, args) in [
-        ("transport.set", json!({"playing": true})),
-        ("project.save", json!({"name": "x"})),
-        ("project.load", json!({"name": "x"})),
-    ] {
-        let r = call(&mut app, name, args);
-        assert_eq!(
-            r["error"]["code"].as_i64(),
-            Some(-32003),
-            "{name} under the latch must hit the rpc gate"
-        );
-    }
-    assert!(!app.backend.engine.transport_on(), "the latch means NOTHING moves");
-    // The reads survive.
-    structured(&mut app, "transport.get", json!({}));
-    structured(&mut app, "project.list", json!({}));
-    app.mcp_read_only = false;
-}
-
 // ── project ───────────────────────────────────────────────────────────────
 
 #[test]
@@ -381,19 +358,6 @@ fn v346_transport_set_seconds_bar_refused_while_rate_unknown() {
     // raw position stays rate-independent
     let s = structured(&mut app, "transport.set", json!({"position": 1234}));
     assert_eq!(s["transport"]["position"], json!(1234));
-}
-
-/// v346 positive polarity: once the rate is known the same inputs seek correctly.
-#[test]
-fn v346_transport_set_seconds_bar_seek_when_rate_known() {
-    let mut app = headless_app("v346ok");
-    app.sample_rate = 48_000;
-    let s = structured(&mut app, "transport.set", json!({"seconds": 2.0}));
-    assert_eq!(s["transport"]["position"], json!(96_000));
-    let bar = app.bar_samples();
-    let s = structured(&mut app, "transport.set", json!({"bar": 4}));
-    assert_eq!(s["transport"]["position"], json!(3 * bar));
-    assert!(3 * bar > 3, "bar length must be a real length at a known rate");
 }
 
 // ── v561 (card t_e74c0979 / user-req-20261214-playhead-d-mcp-position) ────

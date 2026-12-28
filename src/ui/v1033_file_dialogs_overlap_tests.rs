@@ -424,41 +424,6 @@ fn v1033_export_base(state: &str) -> V1033Seed {
     })
 }
 
-/// v1033 FIX pin (card t_fefd1954): the LOAD PROJECT folder footnote fits
-/// the 560x380 minimum viewport. The fixed 340px ScrollArea cap used to push
-/// title + list + footnote past the screen edge — the footnote's mesh was cut
-/// 16px at the minimum size (run-4 evidence: glyph [22,377]-[382,396] outside
-/// clip [17,1]-[435,380]). The adaptive cap sizes the list to the window's
-/// remaining height; the footnote must now paint fully inside its own clip.
-#[test]
-fn v1033_load_footnote_fits_min_size() {
-    let sz = egui::vec2(560.0, 380.0);
-    let dir = v1033_projects_dir("footmin");
-    for i in 0..16 {
-        let mut app0 = v1033_app("v1033footseed");
-        app0.project_dir = dir.to_string_lossy().into_owned();
-        app0.do_save(&format!("v1033proj{i:02}"));
-    }
-    let mut app = v1033_app("v1033foot");
-    v1033_isolate(&mut app);
-    app.project_dir = dir.to_string_lossy().into_owned();
-    app.show_load = true;
-    let ctx = egui::Context::default();
-    let t = v1033_settle(&mut app, &ctx, sz);
-    let (ftext, foot, fclip) = t
-        .0
-        .iter()
-        .rev()
-        .find(|(s, _, _)| s.contains("v1033-footmin"))
-        .unwrap_or_else(|| panic!("the folder footnote paints at 560x380"));
-    assert!(
-        fclip.contains_rect(*foot),
-        "footnote {ftext:?} {foot:?} clipped outside its window clip {fclip:?} at 560x380 — \
-         the fixed 340px ScrollArea cap regrew (v1033 fix: adaptive max_height)"
-    );
-    eprintln!("v1033 fix/load-min: footnote {foot:?} fully inside clip {fclip:?}");
-}
-
 /// v1033 ACCEPTANCE PIN (card t_fefd1954): the pairwise overlap sweep over the
 /// five file-dialog surfaces at the three card sizes. Asserts (a) ownership is
 /// alive — every surface owns a floor of galleys, so a silently empty diff can

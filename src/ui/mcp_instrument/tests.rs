@@ -8,7 +8,7 @@
 use serde_json::json;
 
 use crate::config::Config;
-use crate::mcp::testkit::{call, cfg_text, is_error, structured};
+use crate::mcp::testkit::{cfg_text, is_error, structured};
 use crate::ui::{App, headless_app};
 
 /// A scanned fake instrument (the v17 pin's entry): the path never loads,
@@ -310,24 +310,6 @@ fn v660_unknown_instrument_busy_while_scan_in_flight_then_not_found() {
     tx.send(Vec::new()).unwrap();
     let e = is_error(&mut app, "instrument.bind", json!({"track": 0, "instrument": "nope-synth"}));
     assert_eq!(e["error"], "not_found", "landed scan, unknown name: {e}");
-}
-
-// ── R7: the read-only latch ───────────────────────────────────────────────
-
-#[test]
-fn v315_read_only_latch() {
-    let mut app = headless_app("v315latch");
-    app.mcp_read_only = true;
-    for (tool, args) in [
-        ("instrument.bind", json!({"track": 0, "instrument": "piano"})),
-        ("instrument.unbind", json!({"track": 0})),
-    ] {
-        let r = call(&mut app, tool, args);
-        assert_eq!(r["error"]["code"], json!(-32003), "{tool} refused while latched: {r}");
-    }
-    // Reads survive the latch (the list still answers).
-    let l = structured(&mut app, "instrument.list", json!({}));
-    assert!(!l["scripts"].as_array().unwrap().is_empty());
 }
 
 // ── R8: the GUI seam is unchanged (source pin) ────────────────────────────

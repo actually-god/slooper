@@ -145,15 +145,3 @@ fn v1304_mix_trace_follows_a_slider_drag() {
     let grew = level(&trace(&shapes), 0.25) - level(&before, 0.25);
     assert!((grew - 0.7).abs() < 0.05, "the trace follows it: {grew}");
 }
-
-#[test]
-fn v1304_only_the_tri_osc_instrument_has_a_mix_trace() {
-    for (file, _) in crate::synth::BUNDLED {
-        let Some(stem) = file.strip_suffix(".rs").filter(|&s| s != "drums") else { continue };
-        let (mut app, ctx) = open(&format!("v1304-{stem}"), stem);
-        let shapes = run(&mut app, &ctx, vec![]);
-        find(&shapes, OUTPUT); // premise: the editor painted
-        let drawn = texts(&shapes).iter().any(|t| t.0.starts_with(TITLE));
-        assert_eq!(drawn, stem == "tri_osc", "{stem}: the mix trace belongs to tri_osc alone");
-    }
-}

@@ -119,7 +119,6 @@ ui::v1008_header_pins::v1008_synth_header_desc_author_share_one_row
 ui::v1032_panels_overlap_pins::v1032_chain_window_overlap_sweep
 ui::v1032_panels_overlap_pins::v1032_synth_picker_overlap_sweep
 ui::v1033_overlap_pins::v1033_file_dialogs_overlap_sweep
-ui::v1033_overlap_pins::v1033_load_footnote_fits_min_size
 ui::v1045_native_fx_overlap_pins::v1045_native_fx_overlap_sweep
 ui::v1066_native_fx_align_pins::v1066_native_fx_script_captions_centre_on_their_controls
 ui::v1066_native_fx_align_pins::v1066_native_fx_stock_rows_share_one_column

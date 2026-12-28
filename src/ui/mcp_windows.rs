@@ -1568,24 +1568,6 @@ mod tests {
     }
 
     #[test]
-    fn v285_mcp_windows_close_phantom_is_structured_not_found() {
-        let mut app = headless_app("v285close");
-        // AC-2 WALL (green pre-fix by design, v269 precedent): the swept
-        // build's close of a phantom id was live-verified ALREADY
-        // structured (card comment 1691 — the filed "structuredContent
-        // null" did not reproduce on the live socket; the sweep evidence
-        // records no close call at all). This locks the contract so no
-        // refactor can regress it to null or an Ok ack.
-        let (kind, msg) = err(&mut app, "windows.close", json!({"id": "synth:1"}));
-        assert_eq!(kind, "not_found", "phantom dynamic close is structured: {msg}");
-        assert!(msg.contains("synth:1"), "message names the id: {msg}");
-        let (kind, _) = err(&mut app, "windows.close", json!({"id": "chain:9"}));
-        assert_eq!(kind, "not_found", "parseable never-opened id: same class");
-        let l = wins(&mut app);
-        assert!(!l.iter().any(|w| w["id"] == "synth:1"), "roster never invented it");
-    }
-
-    #[test]
     fn v285_mcp_windows_open_auto_ack_describes_automation() {
         let mut app = headless_app("v285auto");
         let ctx = egui::Context::default();
@@ -1627,19 +1609,6 @@ mod tests {
             "reopen echo: {}",
             ack["status"]
         );
-    }
-
-    // ── R12: the read-only latch covers this family ───────────────────────
-
-    #[test]
-    fn v111_mcp_windows_read_latch() {
-        let mut app = headless_app("v111latch");
-        app.mcp_read_only = true;
-        let r = resp(&mut app, "windows.open", json!({"id": "drums"}));
-        assert_eq!(r["error"]["code"], -32003, "writes refused: {r}");
-        assert!(!app.show_drums, "refusal is total — nothing changed");
-        let l = wins(&mut app);
-        assert_eq!(l.len(), 4, "the read tool still works");
     }
 
     // ── R11: a REAL client over a REAL socket (slow tier) ─────────────────

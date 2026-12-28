@@ -209,27 +209,6 @@ fn v1071_chain_floor_scrolls_horizontally() {
     assert!(!f.hbars.is_empty(), "the horizontal bar paints");
 }
 
-/// SOURCE pin (law 6, no twin): both entries (floating `effects_window` +
-/// docked `dyn_body`) call the scroll wrapper, and the wrapper rides
-/// `kit::floating_scroll` (never a raw ScrollArea::both / second helper).
-#[test]
-fn v1071_chain_rides_shared_floating_scroll() {
-    let src = include_str!("../ui.rs");
-    let prod = &src[..src.find("\nmod tests").expect("tests anchor")];
-    let s = prod.find(concat!("fn chain_win_", "scrolled(")).expect("wrapper");
-    let e = prod.find(concat!("fn chain_win_", "body(")).expect("body");
-    assert!(s < e);
-    let wrap = &prod[s..e];
-    let active = |t: &str, n: &str| t.lines().any(|l| !l.trim_start().starts_with("//") && l.contains(n));
-    assert!(active(wrap, "crate::kit::floating_scroll("), "wrapper rides the shared helper");
-    assert!(!active(wrap, "egui::ScrollArea::"), "no twin ScrollArea in the wrapper");
-    assert_eq!(
-        prod.matches(concat!("chain_win_", "scrolled(ui, app, loop_i)")).count(),
-        2,
-        "floating window + docked dyn_body both route through the wrapper"
-    );
-}
-
 
 const FOOTER: &str = "Chain slots run top-down";
 

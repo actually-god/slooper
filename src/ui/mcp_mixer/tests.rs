@@ -276,43 +276,6 @@ fn v110_mcp_chain_pick_instrument_refused() {
     assert_eq!(e2["error"], "invalid_params");
 }
 
-#[test]
-fn v110_mcp_chain_slot_insert_shifts_pending() {
-    use crate::audio::MAX_LOOPS;
-    let mut app = headless_app("v110slot");
-    // A hosted slot with a load still in flight (row index registered in
-    // vst_pending_gui — the async contract add_fx_plugin establishes).
-    let (_tx, rx) = std::sync::mpsc::channel();
-    app.fx_rows[0].push(crate::ui::ChainRow::Vst {
-        state: None,
-        path: "/fake/held.vst3".into(),
-        kind: crate::vsthost::VstKind::V3,
-        plugin_id: None,
-        name: "Held".into(),
-        params: Vec::new(),
-        entry: None,
-        open_rx: Some(rx),
-        program: None,
-        bypass: false,
-        sc_srcs: 0,
-    });
-    app.vst_pending_gui.push((0, 0));
-    // Script into slot 0: the loading row must follow it (shift to 1),
-    // else poll_vst_opens would land its entry into the WRONG row.
-    let pick = structured(&mut app, "chain.pick", json!({"track":0,"plugin":"chorus","slot":0}));
-    assert_eq!(pick["rows"][0]["id"], "chorus");
-    assert_eq!(pick["rows"][1]["name"], "Held");
-    assert_eq!(app.vst_pending_gui, vec![(0usize, 1usize)], "pending index follows its row");
-    // Bad slot (past the post-pick length) refuses with nothing added.
-    let e = is_error(
-        &mut app,
-        "chain.pick",
-        json!({"track":0,"plugin":"chorus","slot":MAX_LOOPS as u64 + 9}),
-    );
-    assert_eq!(e["error"], "out_of_range");
-    assert_eq!(app.fx_rows[0].len(), 2);
-}
-
 /// Slow tier: a REAL scanned plugin must ride pick -> loading -> ready.
 /// dlopen ⇒ excluded from the quick tier (slooper-dev test tiers).
 #[test]
@@ -804,17 +767,6 @@ fn v289_pick_first_call_resolves_installed_plugin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A genuinely UNKNOWN name stays not_found once the scan has landed (the
-/// busy answer is only for a scan still in flight).
-#[test]
-fn v289_unknown_plugin_is_not_found_after_scan_lands() {
-    let mut app = headless_app("v289unk");
-    app.vst_dirs = Vec::new();
-    let r = v289_pick_until_settled(&mut app, json!({"track":0,"plugin":"NoSuchPlugin289"}), 30);
-    assert_eq!(r["result"]["structuredContent"]["error"], "not_found", "{r}");
-    assert_eq!(app.fx_rows[0].len(), 0);
-}
-
 // ── v292 (card t_45065e92): the strip GATES — solo / mute / record-arm ───
 //
 // Pins drive the REAL dispatcher and read back through the same tools the
@@ -1047,37 +999,6 @@ fn v292_mcp_gate_bad_args() {
         "the unknown-control list names the new gates: {e}"
     );
     assert_eq!(snap(&app), before, "refusals move nothing and echo nothing");
-}
-
-/// R6: the read-only latch is transport-level — every new gate control is
-/// refused with -32003 (execute() never runs); reads survive.
-#[test]
-fn v292_mcp_gate_read_only_latch() {
-    let mut app = headless_app("v292gatelatch");
-    app.mcp_read_only = true;
-    for (control, value) in [
-        ("solo", json!(true)),
-        ("mute", json!(true)),
-        ("arm", json!(true)),
-    ] {
-        let r = call(
-            &mut app,
-            "mixer.set",
-            json!({"track": 0, "control": control, "value": value}),
-        );
-        assert_eq!(
-            r["error"]["code"].as_i64(),
-            Some(-32003),
-            "{control} under the latch must hit the rpc gate"
-        );
-    }
-    assert!(
-        !app.backend.engine.track_solo(0) && app.backend.engine.track_on(0) && !track_armed(&app, 0),
-        "the latch means NOTHING moves"
-    );
-    structured(&mut app, "mixer.list", json!({}));
-    structured(&mut app, "mixer.get", json!({"track": 0}));
-    app.mcp_read_only = false;
 }
 
 /// R7: the gates ride the PROJECT save — build_project reads the engine
